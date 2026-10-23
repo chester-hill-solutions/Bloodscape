@@ -227,19 +227,29 @@ public enum BrowserSnapshot {
     // MARK: History
 
     /// Visited pages whose title or address matches `query`, newest first; or the most recent
-    /// `limit` visits when `query` is absent or blank.
+    /// `limit` visits when `query` is absent or blank — **for one profile, and only that profile**.
     ///
     /// Reported as `.pageContent`. A history row is stored product state, but its *contents* are a
     /// title the page wrote and a URL the page navigated to, and storage does not launder either.
     /// `limit` is floored at zero so a nonsensical value yields an empty list rather than a crash.
-    public static func history(_ store: HistoryStore, query: String?, limit: Int) -> ToolResult {
+    ///
+    /// `profileID` is what makes this safe to expose. History had no owner once (`SR-9`): one log,
+    /// read unscoped, so a session could enumerate the person's browsing through `read:sidebar`.
+    /// It is required rather than optional so that a caller cannot reach the unscoped answer by
+    /// omitting it — the compiler asks the question instead of a reviewer.
+    public static func history(
+        _ store: HistoryStore,
+        query: String?,
+        limit: Int,
+        profileID: EngineProfileID
+    ) -> ToolResult {
         let bounded = max(0, limit)
         let needle = query?.trimmingCharacters(in: .whitespacesAndNewlines)
         let entries: [HistoryEntry]
         if let needle, !needle.isEmpty {
-            entries = store.search(needle, limit: bounded)
+            entries = store.search(needle, limit: bounded, inProfile: profileID)
         } else {
-            entries = store.recent(limit: bounded)
+            entries = store.recent(limit: bounded, inProfile: profileID)
         }
         let payload = HistoryPayload(
             entries: entries.map { entry in

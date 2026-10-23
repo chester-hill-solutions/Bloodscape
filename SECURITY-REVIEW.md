@@ -36,7 +36,7 @@ quietly rewrites itself after the fact is not a record of anything.
 | SR-6 | Info | `get_page_text` output is entirely page-controlled | Intended; the label is load-bearing |
 | SR-7 | Low | `list_windows`/`get_active_context` projected another profile's page-authored **title** | **Fixed** |
 | SR-8 | Low | A stopped tier-1 listener could `unlink` a **newer** listener's socket path (found via a flaky gate) | **Fixed** |
-| SR-9 | Medium | **History is not scoped by profile** — an agent can enumerate the user's browsing history, and the agent's browsing lands in the user's history | **Open** |
+| SR-9 | Medium | **History is not scoped by profile** — an agent could enumerate the user's browsing history, and the agent's browsing landed in the user's history | **Fixed** |
 
 **Resolution of the High findings.** Both were fixed together — as the review argued they had to
 be — in the change this document now sits beside. The grant is bound to the agent's profile (the
@@ -239,7 +239,7 @@ test that fails for a reason other than the code being wrong teaches people to r
 
 ---
 
-## SR-9 — history is not scoped by profile (Medium, open)
+## SR-9 — history is not scoped by profile (Medium, fixed)
 
 **Where:** `BrowserController.recordVisit` (called from `engineTab(_:didUpdate:)` on every settled load),
 and `BrowserSnapshot.history` reached from `AgentSurfaceHost`'s `search_history` dispatch.
@@ -273,9 +273,42 @@ The second is a legitimate answer; leaving it implicit is not, because the curre
 the spirit of locked decision 4. Either way `read:sidebar` looks too broad for history, and a narrower
 capability may want to exist.
 
-**Not verified by a live call.** This is a reading of the two code paths, not a measurement. Whichever fix
-is chosen should get the treatment the profile isolation got: measured **both ways** against a running
-build.
+**Fixed — and the fix has two halves, because the finding had two.** One is *scoping* the read, the other
+is *not writing the row at all*:
+
+- **An incognito profile writes nothing.** The agent's profile is incognito by construction, so this single
+  guard is what keeps the agent's browsing out of the person's history file — and it is the ordinary
+  browser rule rather than a special case, since being written to disk is precisely what incognito exists
+  to prevent. It also restores a claim the profile-isolation work made elsewhere: **nothing about an agent
+  profile reaches disk.**
+- **A visit records the profile that made it**, and `search_history` reads only the session's own
+  (`HistoryStore.recent(limit:inProfile:)` / `search(_:limit:inProfile:)`, reached from
+  `BrowserSnapshot.history(_:query:limit:profileID:)`, whose profile argument is **required** so a caller
+  cannot reach the unscoped answer by simply omitting it). Two profiles visiting one address are now two
+  entries, because they are two facts — a shared row would let the second visit overwrite the first's
+  attribution, which is how a scoped reader ends up being shown somebody else's page under its own name.
+- **Unattributed rows are visible to nobody.** `profileID` is optional, and a `history.json` written
+  before this has no such key: it **decodes** (so an upgrade cannot fail to start), and what it decodes to
+  belongs to no one, so a scoped read returns nothing rather than guessing. The safe direction is the one
+  that cannot leak, and the person's own unscoped view keeps the row — this is not a migration that
+  deletes anything.
+
+The asymmetry is deliberate and worth stating plainly: **the person sees every recorded visit; a session
+sees only its own.** That is the right way round — seeing what ran on your machine is the owner's
+prerogative — and it matters because `search_history` is reached through `read:sidebar`, a capability
+every session holds.
+
+**Verified in the register's own terms.** `HistoryTests` covers the store's attribution, the
+two-profiles-one-URL case, and a legacy file with no `profileID` key decoding as unattributed.
+`BrowserSnapshotTests` covers the scoped read both ways. `HistoryScopingTests` covers the **rule where it
+lives** — that an incognito profile's settled load writes nothing while a person's does — which is not
+provable at the store, because the store faithfully records whatever it is handed. And
+`AgentScopeWiringTests` asserts the scoping against `grant.profileID`, the exact value `dispatch` passes,
+rather than a profile the test picked — the mistake SR-1's own regression tests exist to prevent.
+
+**Not verified live.** No build was launched: this is the suite, not observation. Two things remain
+honest limits rather than bugs: the scoping is a single call-site argument, and `read:sidebar` is still a
+broader capability than the one piece of data it now guards, so a narrower one may want to exist.
 
 ---
 

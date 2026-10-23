@@ -44,7 +44,7 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 6 (distilled DOM) · step 8 (tier 3, deferred by decision) | §10 |
-| Open review items | SR-4, SR-9 | `SECURITY-REVIEW.md` |
+| Open review items | SR-4 | `SECURITY-REVIEW.md` |
 
 **There are no dead shortcuts left.** Six advertised keys did nothing; all six are now released or
 implemented — `⌘N` / `⌘S` / `⌘P` released with S3 (the commands stay, drawn disabled, because the kit has no

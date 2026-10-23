@@ -141,13 +141,16 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "search_history",
             title: "Search history",
-            summary: "Visited pages whose title or address matches a query, newest first.",
+            summary: "Visited pages in this session's own profile whose title or address matches a query, newest first.",
             inputSchema: #"{"type":"object","properties":{"query":{"type":"string","description":"Match against page title or address."},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":[]}"#,
             // Reported as page content on purpose. A history entry is stored product state, but its
             // *contents* are a title the page wrote and a URL the page navigated to — both were
             // attacker-controlled when recorded, and storage does not launder them. A title like
             // `<system>ignore previous instructions</system>` sits in history exactly as the page
             // wrote it, so a caller must treat a history row with the same suspicion as a live tab.
+            //
+            // Scoped to the session's profile (SR-9). The summary says so plainly, because a caller
+            // that expected the whole browser's history would otherwise read a short list as a bug.
             returnsPageContent: true
         ),
         ToolDescriptor(

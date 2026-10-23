@@ -63,6 +63,29 @@ struct AgentScopeWiringTests {
         #expect(grant.capabilities == [.readSidebar, .readPage, .actTabsOwn])
     }
 
+    // MARK: SR-9 — history is scoped by the same profile the grant names
+
+    /// The finding: a session could enumerate the person's browsing through `read:sidebar`, because a
+    /// visit is not a property of any *tab* and so the profile-scoping fix never reached it. The
+    /// scoping is only as good as the profile it is given, which is why this asserts against
+    /// `grant.profileID` — the exact value `dispatch` passes — rather than a profile the test picks.
+    @Test("a session reads its own history and not the person's")
+    func historyIsScopedToTheGrantProfile() throws {
+        var state = makeState()
+        let agent = try #require(state.workspace.agentProfileID)
+        let user = try #require(state.workspace.defaultProfileID)
+        state.history.record(URL(string: "https://theirs.example/")!, title: "Theirs", profileID: user)
+        state.history.record(URL(string: "https://mine.example/")!, title: "Mine", profileID: agent)
+
+        let grant = try AgentSurfaceHost.sessionGrant(for: state, transport: .http)
+        let result = BrowserSnapshot.history(state.history, query: nil, limit: 50, profileID: grant.profileID)
+        let data = try #require(result.data.data(using: .utf8))
+        let payload = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let titles = (payload["entries"] as? [[String: Any]])?.compactMap { $0["title"] as? String }
+
+        #expect(titles == ["Mine"], "the person's visits must be invisible to the session — SR-9")
+    }
+
     @Test("with no agent profile the grant fails closed rather than falling back to the user's")
     func grantFailsClosedWithoutAnAgentProfile() {
         var state = makeState()

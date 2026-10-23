@@ -668,10 +668,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         case "list_profiles":
             result = BrowserSnapshot.profiles(state.workspace)
         case "search_history":
+            // Scoped to the session's profile, which is the fix for SR-9: history is the one place a
+            // session could still have read the person's data, because it is not a property of any tab.
             result = BrowserSnapshot.history(
                 state.history,
                 query: arguments["query"],
-                limit: Int(arguments["limit"] ?? "") ?? Self.defaultLimit
+                limit: Int(arguments["limit"] ?? "") ?? Self.defaultLimit,
+                profileID: profile
             )
         case "list_downloads":
             result = BrowserSnapshot.downloads(state.downloads, limit: Int(arguments["limit"] ?? "") ?? Self.defaultLimit)

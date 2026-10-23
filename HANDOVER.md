@@ -150,7 +150,7 @@ MCP tools**, **6 event types**. Measured today; the count gate makes the test fi
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
 | Agent surface | **16 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
-| Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation** | `PolicyEngineTests`, `AgentScope*Tests`; SR-1/2/7 fixed |
+| Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
 | Events | `GET /mcp` SSE, 6 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
 | DevTools | CDP **off** by default, opt-in, ephemeral port read from CEF's own file | Playwright/Puppeteer connected; `CDPOptInTests` |
@@ -255,7 +255,8 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   Keychain is unusable unsigned, which is also why the tier-2 token is in-memory); **permission prompts**
   and per-site permission memory.
 - **Needs:** signing (blocker #1) before anything keychain-shaped; a permission surface; a decision on
-  **whether history is per-profile** — see §5, it currently is not, in either direction.
+  a capability narrower than `read:sidebar` for history — SR-9 scoped it by profile, but the capability is
+  still broader than the one piece of data it guards.
 
 ### H. Privacy and content blocking
 
@@ -357,14 +358,19 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 Things that were **not** recorded anywhere before, found by enumerating rather than remembering:
 
-1. **History is not scoped by profile — in either direction.** `recordVisit` is called for every settled
-   load regardless of which profile the tab belongs to, and `search_history` takes the store with **no
-   profile filter**. So an agent can enumerate the user's browsing history, and an agent's own browsing
-   lands in the history the user reads. §6 forbids the agent *reaching the user's profile*, and SR-1/2/7
-   closed exactly this class of gap for tabs — history was missed. **This is a boundary gap, not a
-   feature gap**, and it belongs in the register (see `SECURITY-REVIEW.md`).
-2. **The four dead shortcuts that remain** advertise keys that do nothing: ⌘F/⌘G/⇧⌘G (find), ⌘N (new
-   window), ⌘S (save page), ⌘P (print). Two of those are **[kit]** absent.
+1. **History scoping — closed, and it was a boundary gap rather than a feature gap.** `recordVisit`
+   recorded every settled load regardless of which profile the tab belonged to, and `search_history`
+   read the store with **no filter**, so an agent could enumerate the person's browsing and the agent's
+   own browsing landed in the history the person reads. §6 forbids the agent *reaching the user's
+   profile*, and SR-1/2/7 had closed exactly this class of gap for tabs — history was missed because a
+   visit is not a property of any tab, so there was nothing to scope by. **Fixed as SR-9**: an incognito
+   profile writes nothing, a visit carries the profile that made it, `search_history` reads only the
+   session's own, and unattributed legacy rows are visible to nobody. The asymmetry is deliberate — the
+   person sees every recorded visit, a session sees only its own.
+2. **Every dead shortcut is gone.** Six advertised keys did nothing (⌘F/⌘G/⇧⌘G, ⌘N, ⌘S, ⌘P) — found by
+   enumerating the catalogue against `perform` rather than by using the app. All six now either work or
+   were released, and the guard test expects an **empty** set, so a new dead key fails it. Two of them —
+   save and print — are **[kit]** absent, so their commands can only ever be drawn disabled.
 3. **Easels and documents have no creation path.** `SidebarItemContent` has the cases and the sidebar can
    render them, but `cmd.newEasel`/`cmd.newNote` are unimplemented and nothing else constructs one — so the
    Library is an empty room with furniture in it.
@@ -433,7 +439,9 @@ Every one of these was measured the hard way. They are here so they are not re-l
 
 **Open — needs the maintainer, not more code:**
 
-1. **Is history per-profile?** (See §5.1.) This is a boundary decision, not a preference.
+1. **History scoping — decided and shipped (SR-9).** Scoped by profile, with an incognito profile writing
+   nothing. What is left open is narrower: is `read:sidebar` the right capability for history, or does the
+   one piece of data that is not a property of any tab want a capability of its own?
 2. **Does the window stay non-fullscreenable?** It was a workaround for a destructive bug. Proper page
    fullscreen (**[kit]** `didChangeFullscreen`) may make the workaround unnecessary for video.
 3. **Should extensions be promised?** It is the one feature that could force the engine decision. Spike

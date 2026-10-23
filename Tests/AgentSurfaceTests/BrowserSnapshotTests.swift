@@ -191,7 +191,7 @@ final class BrowserSnapshotTests: XCTestCase {
             ("get_tab", existingTab, .pageContent),
             ("get_active_context", BrowserSnapshot.activeContext(workspace, windowID: WindowID(rawValue: "ws_a"), as: defaultProfileID), .pageContent),
             ("list_profiles", BrowserSnapshot.profiles(workspace), .appState),
-            ("search_history", BrowserSnapshot.history(history, query: nil, limit: 10), .pageContent),
+            ("search_history", BrowserSnapshot.history(history, query: nil, limit: 10, profileID: defaultProfileID), .pageContent),
             ("list_downloads", BrowserSnapshot.downloads(downloads, limit: 10), .pageContent),
             ("capabilities", BrowserSnapshot.capabilities(), .appState),
         ]
@@ -447,15 +447,17 @@ final class BrowserSnapshotTests: XCTestCase {
     private func makeHistoryStore(_ fileURL: URL) -> HistoryStore {
         var store = HistoryStore(fileURL: fileURL, limit: 100)
         let base = Date(timeIntervalSince1970: 1_700_000_000)
-        store.record(URL(string: "https://one.example/")!, title: "One", at: base)
-        store.record(URL(string: "https://two.example/")!, title: "Two", at: base.addingTimeInterval(60))
-        store.record(URL(string: "https://three.example/")!, title: "Three", at: base.addingTimeInterval(120))
+        // Attributed deliberately: a scoped query is the only kind `search_history` can make now
+        // (SR-9), so a fixture of unattributed entries would quietly test nothing.
+        store.record(URL(string: "https://one.example/")!, title: "One", profileID: defaultProfileID, at: base)
+        store.record(URL(string: "https://two.example/")!, title: "Two", profileID: defaultProfileID, at: base.addingTimeInterval(60))
+        store.record(URL(string: "https://three.example/")!, title: "Three", profileID: defaultProfileID, at: base.addingTimeInterval(120))
         return store
     }
 
     func testHistoryRespectsLimitAndIsMostRecentFirst() throws {
         let store = makeHistoryStore(temporaryURL("history.json"))
-        let result = BrowserSnapshot.history(store, query: nil, limit: 2)
+        let result = BrowserSnapshot.history(store, query: nil, limit: 2, profileID: defaultProfileID)
         let object = try object(from: result)
 
         XCTAssertEqual(object["count"] as? Int, 2)
@@ -470,14 +472,45 @@ final class BrowserSnapshotTests: XCTestCase {
 
     func testHistorySearchRespectsLimit() throws {
         let store = makeHistoryStore(temporaryURL("history.json"))
-        let result = BrowserSnapshot.history(store, query: "example", limit: 2)
+        let result = BrowserSnapshot.history(store, query: "example", limit: 2, profileID: defaultProfileID)
         XCTAssertEqual(try object(from: result)["count"] as? Int, 2)
     }
 
     func testHistorySearchThatMatchesNothingIsEmptyNotAnError() throws {
         let store = makeHistoryStore(temporaryURL("history.json"))
-        let result = BrowserSnapshot.history(store, query: "no-such-page", limit: 10)
+        let result = BrowserSnapshot.history(store, query: "no-such-page", limit: 10, profileID: defaultProfileID)
         XCTAssertEqual(try object(from: result)["count"] as? Int, 0)
+    }
+
+    /// SR-9. History is the one place a session could read the person's data without a *tab* being
+    /// involved, because a visit is not a property of anything the profile already scopes.
+    func testHistoryIsScopedToTheRequestingProfile() throws {
+        var store = HistoryStore(fileURL: temporaryURL("history.json"), limit: 100)
+        let other = EngineProfileID(rawValue: "pf_b")
+        store.record(URL(string: "https://mine.example/")!, title: "Mine", profileID: defaultProfileID)
+        store.record(URL(string: "https://theirs.example/")!, title: "Theirs", profileID: other)
+
+        let mine = try object(from: BrowserSnapshot.history(store, query: nil, limit: 10, profileID: defaultProfileID))
+        XCTAssertEqual(try XCTUnwrap(mine["entries"] as? [[String: Any]]).compactMap { $0["title"] as? String },
+                       ["Mine"], "a scoped read must not see another profile's visits — in either direction")
+
+        let theirs = try object(from: BrowserSnapshot.history(store, query: nil, limit: 10, profileID: other))
+        XCTAssertEqual(try XCTUnwrap(theirs["entries"] as? [[String: Any]]).compactMap { $0["title"] as? String },
+                       ["Theirs"])
+    }
+
+    /// Entries written before history was attributed have no owner, and the safe answer for a scoped
+    /// reader is to see nothing rather than to guess — the direction that cannot leak.
+    func testUnattributedHistoryIsInvisibleToAScopedRead() throws {
+        var store = HistoryStore(fileURL: temporaryURL("history.json"), limit: 100)
+        store.record(URL(string: "https://legacy.example/")!, title: "Legacy")  // no profile: pre-SR-9 data
+
+        let scoped = try object(from: BrowserSnapshot.history(store, query: nil, limit: 10, profileID: defaultProfileID))
+        XCTAssertEqual(scoped["count"] as? Int, 0,
+                       "an unattributed visit belongs to nobody, so it must not be handed to anybody")
+
+        // While the person's own unscoped view still has it: the safe direction is not "delete".
+        XCTAssertEqual(store.recent(limit: 10).count, 1)
     }
 
     // MARK: list_downloads
@@ -510,9 +543,9 @@ final class BrowserSnapshotTests: XCTestCase {
     func testTimestampsAreISO8601StringsThatParseBack() throws {
         let visited = Date(timeIntervalSince1970: 1_700_000_000)
         var history = HistoryStore(fileURL: temporaryURL("history.json"), limit: 10)
-        history.record(URL(string: "https://one.example/")!, title: "One", at: visited)
+        history.record(URL(string: "https://one.example/")!, title: "One", profileID: defaultProfileID, at: visited)
 
-        let historyObject = try object(from: BrowserSnapshot.history(history, query: nil, limit: 10))
+        let historyObject = try object(from: BrowserSnapshot.history(history, query: nil, limit: 10, profileID: defaultProfileID))
         let historyEntries = try XCTUnwrap(historyObject["entries"] as? [[String: Any]])
         let historyStamp = try XCTUnwrap(historyEntries.first?["visited_at"] as? String,
                                          "the timestamp must be a JSON string, never a Date object")

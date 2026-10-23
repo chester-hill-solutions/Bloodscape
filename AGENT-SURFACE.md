@@ -356,7 +356,12 @@ acting.
   impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
 - **Never expose secrets.** No tool returns cookies, the password store, keychain items,
   autofill data, or raw `CefRequestContext` internals. `search_history` returns
-  titles/URLs/timestamps, never payloads.
+  titles/URLs/timestamps, never payloads — and only for the session's **own profile**. That scoping was
+  missed for a while (SR-9): history is not a property of any *tab*, so the profile-scoping that covers
+  tabs, titles and URLs never reached it. The rules now are that an **incognito** profile writes no
+  history at all (which is also what keeps "an agent profile leaves nothing on disk" true), that a visit
+  carries the profile that made it, and that a row written before attribution belongs to nobody and is
+  therefore visible to nobody.
 - **Deny by default on dangerous verbs.** Downloads, file uploads, `execute_javascript` on
   privileged origins, navigating to `file://`, and anything touching extensions require
   explicit per-call approval or a pre-granted capability.

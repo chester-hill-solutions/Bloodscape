@@ -1,3 +1,4 @@
+import EngineBridge
 import Foundation
 
 /// One visited page.
@@ -8,10 +9,27 @@ public struct HistoryEntry: Identifiable, Sendable, Codable, Equatable {
     public var visitedAt: Date
     public var visitCount: Int
 
-    public init(id: UUID = UUID(), url: URL, title: String, visitedAt: Date = Date(), visitCount: Int = 1) {
+    /// The profile the visit happened in, when one was recorded.
+    ///
+    /// Optional on purpose, and `nil` is a *real value* rather than "unknown": it means the entry is
+    /// **unattributed** — written before this was tracked, or written by a profile nobody can name.
+    /// Unattributed entries belong to no one in particular, which is why the profile-scoped query
+    /// (`search(_:limit:inProfile:)`) never returns them. The safe direction for a scoped reader is to
+    /// see *less*, so an entry with no owner must not be handed to one (`AGENT-SURFACE.md` §6, SR-9).
+    public var profileID: EngineProfileID?
+
+    public init(
+        id: UUID = UUID(),
+        url: URL,
+        title: String,
+        profileID: EngineProfileID? = nil,
+        visitedAt: Date = Date(),
+        visitCount: Int = 1
+    ) {
         self.id = id
         self.url = url
         self.title = title
+        self.profileID = profileID
         self.visitedAt = visitedAt
         self.visitCount = visitCount
     }
@@ -63,12 +81,22 @@ public struct HistoryStore: Sendable {
 
     // MARK: Recording
 
-    /// Records a visit, or updates the existing entry for that URL.
+    /// Records a visit, or updates the existing entry for that URL **in that profile**.
+    ///
+    /// `profileID` is optional only so that a caller with no profile to name does not have to invent
+    /// one; the app always has one and always passes it. Two profiles visiting the same address get
+    /// two entries, because they are two different facts — the dedupe is per `(url, profile)`, not per
+    /// URL, so neither profile's visit erases the other's attribution.
     @discardableResult
-    public mutating func record(_ url: URL, title: String, at date: Date = Date()) -> Bool {
+    public mutating func record(
+        _ url: URL,
+        title: String,
+        profileID: EngineProfileID? = nil,
+        at date: Date = Date()
+    ) -> Bool {
         guard Self.isRecordable(url) else { return false }
 
-        if let index = entries.firstIndex(where: { $0.url == url }) {
+        if let index = entries.firstIndex(where: { $0.url == url && $0.profileID == profileID }) {
             var existing = entries.remove(at: index)
             existing.visitedAt = date
             existing.visitCount += 1
@@ -78,7 +106,7 @@ public struct HistoryStore: Sendable {
             return true
         }
 
-        entries.insert(HistoryEntry(url: url, title: title, visitedAt: date), at: 0)
+        entries.insert(HistoryEntry(url: url, title: title, profileID: profileID, visitedAt: date), at: 0)
         if entries.count > limit {
             entries.removeLast(entries.count - limit)
         }
@@ -99,6 +127,12 @@ public struct HistoryStore: Sendable {
 
     // MARK: Querying
 
+    /// Every recorded visit, newest first — the **person's** view, and the unscoped one.
+    ///
+    /// Unscoped by design: it is their machine and their log, so the history panel and the omnibox read
+    /// this form. The agent surface must never reach it — it reads
+    /// ``recent(limit:inProfile:)``/``search(_:limit:inProfile:)``, which is what makes "bound to one
+    /// profile" true of history and not only of tabs (`SECURITY-REVIEW.md` SR-9).
     public func recent(limit: Int = 20) -> [HistoryEntry] {
         Array(entries.prefix(limit))
     }
@@ -106,10 +140,35 @@ public struct HistoryStore: Sendable {
     /// Matches title or address, most recent first. Ranked so a title hit beats a URL hit —
     /// people remember what a page was called far more often than its path.
     public func search(_ query: String, limit: Int = 20) -> [HistoryEntry] {
+        Self.match(in: entries, query: query, limit: limit)
+    }
+
+    /// One profile's visits, newest first — the **scoped** view, and the only one an agent gets.
+    ///
+    /// This exists because history had no owner (`SECURITY-REVIEW.md` SR-9): every visit was written to
+    /// one log and read back unscoped, so an agent bound to its own profile could enumerate the person's
+    /// browsing — the same class of reach SR-1/SR-2/SR-7 closed for tabs and titles — through a
+    /// capability (`read:sidebar`) that every session holds.
+    ///
+    /// Unattributed entries (`profileID == nil`) are **not** returned: they predate attribution, so
+    /// nobody can say whose they are, and the safe answer for a scoped reader is to see nothing rather
+    /// than to guess.
+    public func recent(limit: Int = 20, inProfile profileID: EngineProfileID) -> [HistoryEntry] {
+        Array(entries.lazy.filter { $0.profileID == profileID }.prefix(limit))
+    }
+
+    /// As ``search(_:limit:)``, but confined to one profile — see ``recent(limit:inProfile:)``.
+    public func search(_ query: String, limit: Int = 20, inProfile profileID: EngineProfileID) -> [HistoryEntry] {
+        Self.match(in: entries.filter { $0.profileID == profileID }, query: query, limit: limit)
+    }
+
+    /// The ranking both `search` forms share, so a scoped answer cannot rank differently from an
+    /// unscoped one — a match's score is a property of the entry, not of who is asking.
+    private static func match(in entries: [HistoryEntry], query: String, limit: Int) -> [HistoryEntry] {
         let needle = query
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-        guard !needle.isEmpty else { return recent(limit: limit) }
+        guard !needle.isEmpty else { return Array(entries.prefix(limit)) }
 
         var hits: [(index: Int, entry: HistoryEntry, score: Int)] = []
         for (index, entry) in entries.enumerated() {

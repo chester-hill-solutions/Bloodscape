@@ -1,3 +1,4 @@
+import EngineBridge
 import XCTest
 
 @testable import BaseKit
@@ -166,5 +167,71 @@ final class HistoryTests: XCTestCase {
         try JSONEncoder().encode(snapshot).write(to: file)
 
         XCTAssertEqual(HistoryStore.load(from: file).recent().map(\.title), ["New", "Old"])
+    }
+
+    // MARK: Attribution (SR-9)
+
+    /// Two profiles visiting one address are two facts, not one. A shared entry would let the second
+    /// visit overwrite the first's attribution, which is how a scoped reader ends up being shown
+    /// somebody else's visit under its own name.
+    func testTwoProfilesVisitingTheSameAddressAreTwoEntries() {
+        let profileA = EngineProfileID(rawValue: "pf_a")
+        let profileB = EngineProfileID(rawValue: "pf_b")
+        var history = HistoryStore(fileURL: tempURL())
+
+        history.record(url("https://example.com"), title: "A saw it", profileID: profileA)
+        history.record(url("https://example.com"), title: "B saw it", profileID: profileB)
+
+        XCTAssertEqual(history.entries.count, 2)
+        XCTAssertEqual(history.recent(limit: 10, inProfile: profileA).map(\.title), ["A saw it"])
+        XCTAssertEqual(history.recent(limit: 10, inProfile: profileB).map(\.title), ["B saw it"])
+    }
+
+    /// The dedupe still applies *within* a profile — the rule it was originally written for.
+    func testRevisitingWithinOneProfileStillUpdatesRatherThanDuplicates() {
+        let profile = EngineProfileID(rawValue: "pf_a")
+        var history = HistoryStore(fileURL: tempURL())
+        history.record(url("https://example.com"), title: "First", profileID: profile)
+        history.record(url("https://example.com"), title: "Second", profileID: profile)
+
+        XCTAssertEqual(history.entries.count, 1)
+        XCTAssertEqual(history.entries.first?.title, "Second")
+    }
+
+    func testAScopedQuerySeesOnlyItsOwnProfile() {
+        let mine = EngineProfileID(rawValue: "pf_a")
+        let theirs = EngineProfileID(rawValue: "pf_b")
+        var history = HistoryStore(fileURL: tempURL())
+        history.record(url("https://needle.example/mine"), title: "needle mine", profileID: mine)
+        history.record(url("https://needle.example/theirs"), title: "needle theirs", profileID: theirs)
+        history.record(url("https://quiet.example"), title: "quiet", profileID: mine)
+
+        XCTAssertEqual(history.search("needle", limit: 10, inProfile: mine).map(\.title), ["needle mine"])
+        XCTAssertEqual(history.search("needle", limit: 10).count, 2, "the unscoped form is the person's view")
+    }
+
+    /// A visit recorded before attribution has no owner, and "nobody's" must not resolve to "whoever
+    /// is asking" — the safe direction for a scoped reader is to see less, never to guess.
+    func testUnattributedEntriesAreInvisibleToAScopedQuery() {
+        let profile = EngineProfileID(rawValue: "pf_a")
+        var history = HistoryStore(fileURL: tempURL())
+        history.record(url("https://legacy.example"), title: "Legacy")  // no profile at all
+
+        XCTAssertTrue(history.recent(limit: 10, inProfile: profile).isEmpty)
+        XCTAssertEqual(history.recent(limit: 10).count, 1, "…but the person's own view still has it")
+    }
+
+    /// A `history.json` written before this existed has no `profileID` key. It must **decode** rather
+    /// than fail, and what it decodes to must be unattributed — so an upgrade cannot silently
+    /// attribute the person's old browsing to whoever asks first.
+    func testAFileWrittenBeforeAttributionDecodesAsUnattributed() throws {
+        let file = tempURL()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let legacy = #"{"entries":[{"id":"\#(UUID().uuidString)","url":"https://old.example","title":"Old","visitedAt":0,"visitCount":1}]}"#
+        try Data(legacy.utf8).write(to: file)
+
+        let loaded = HistoryStore.load(from: file)
+        XCTAssertEqual(loaded.entries.count, 1)
+        XCTAssertNil(loaded.entries.first?.profileID)
     }
 }

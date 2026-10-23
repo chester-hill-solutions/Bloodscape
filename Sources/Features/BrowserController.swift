@@ -1426,10 +1426,17 @@ public final class BrowserController {
     // MARK: Persistence
 
     /// Records a visit, saving only when the log actually changed.
-    private func recordVisit(_ url: URL, title: String) {
+    ///
+    /// **An incognito profile writes nothing**, which is the ordinary browser rule and here is also a
+    /// boundary rule. The agent's profile is incognito by construction, so this single guard is what
+    /// keeps the agent's browsing out of the person's history file *and* keeps "an agent's browsing
+    /// leaves nothing behind" true — persisting an ephemeral profile's visits would be the opposite of
+    /// what the profile is for. See `SECURITY-REVIEW.md` SR-9.
+    private func recordVisit(_ url: URL, title: String, profileID: EngineProfileID) {
+        guard workspace.profile(profileID)?.isIncognito != true else { return }
         guard url != lastRecordedURL else { return }
         lastRecordedURL = url
-        guard history.record(url, title: title) else { return }
+        guard history.record(url, title: title, profileID: profileID) else { return }
         do {
             try history.save()
         } catch {
@@ -1475,9 +1482,11 @@ extension BrowserController: EngineTabDelegate {
         }
 
         // Record only once a load has settled, so a redirect chain records where it *landed*
-        // rather than every hop along the way.
-        if !state.isLoading, let url = state.url {
-            recordVisit(url, title: state.title)
+        // rather than every hop along the way. The profile comes from the tab's own space, because
+        // history is attributed per profile now (SR-9) and "which profile visited this" cannot be
+        // recovered later from the URL alone.
+        if !state.isLoading, let url = state.url, let host = profileHosting(itemID) {
+            recordVisit(url, title: state.title, profileID: host.profile)
         }
 
         // The settle transition: a load that was in progress has stopped. Emitted on the *edge*, so a
