@@ -162,6 +162,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// from `stateProvider` for the same reason: the state provider hands back a value that is
     /// already computed, while this one has to *ask the page* and wait.
     private let pageReader: (any AgentPageReading)?
+    /// Acts on a *page* — clicks and typing, on the main actor. A sibling of `pageReader`, and separate
+    /// from `actionPerformer` for the reason the seam itself is separate: a page action changes no browser
+    /// state, so it does not belong on the menu's undoable path, and it has to *ask the page* where the
+    /// element is before it can act.
+    private let pageActor: (any AgentPageActing)?
     /// Waits for a navigation to settle, on the main actor. The third seam, and the one that makes an
     /// act loop possible for a client with **no event stream** (`AGENT-SURFACE.md` §5): the loopback
     /// port can be told a navigation finished, and stdio cannot be told anything.
@@ -241,6 +246,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         stateProvider: @escaping @MainActor () -> AgentSurfaceState?,
         actionPerformer: (any AgentActionPerforming)? = nil,
         pageReader: (any AgentPageReading)? = nil,
+        pageActor: (any AgentPageActing)? = nil,
         navigationObserver: (any AgentNavigationObserving)? = nil
     ) {
         self.configuration = configuration
@@ -248,6 +254,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         self.stateProvider = stateProvider
         self.actionPerformer = actionPerformer
         self.pageReader = pageReader
+        self.pageActor = pageActor
         self.navigationObserver = navigationObserver
         self.auditLog = AuditLog(
             fileURL: configuration.supportDirectory.appendingPathComponent("audit.jsonl")
@@ -754,6 +761,46 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     : "Read the whole addressable element list. \(stability)"
             )
 
+        // MARK: The page-acting verbs
+        //
+        // These reach the *page* rather than the browser's model, so they need `act:page` and run through
+        // the page-action seam. They return **evidence** — what was clicked or typed into and where — not a
+        // boolean, because that is what makes a mis-click diagnosable.
+
+        case "click":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let handle = arguments["handle"] else { throw ToolArgumentError.missing("handle") }
+            guard let clickCount = arguments["click_count"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("click_count", arguments["click_count"] ?? "(missing)")
+            }
+            let click = try clickElement(itemID: itemID, handle: handle, clickCount: clickCount)
+            result = BrowserSnapshot.pageClick(
+                tool: "click",
+                itemID: itemID,
+                click: click,
+                // The note is ours and carries nothing page-authored: what the page reported — the role and
+                // the point — is in the data, where `provenance: pageContent` labels it.
+                note: click.clickCount == 1
+                    ? "Clicked the element. The result records the point the click was sent to."
+                    : "Double-clicked the element. The result records the point the click was sent to."
+            )
+
+        case "type_text":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let handle = arguments["handle"] else { throw ToolArgumentError.missing("handle") }
+            guard let text = arguments["text"] else { throw ToolArgumentError.missing("text") }
+            let typing = try typeIntoElement(itemID: itemID, handle: handle, text: text)
+            result = BrowserSnapshot.typeText(
+                tool: "type_text",
+                itemID: itemID,
+                typing: typing,
+                note: typing.characterCount == 1
+                    ? "Typed 1 character."
+                    : "Typed \(typing.characterCount) characters."
+            )
+
         case "wait_for_navigation":
             guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
             // The catalogue validated the id's shape and normalised the timeout; whether the tab exists
@@ -880,6 +927,26 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 maxHandles: maxHandles,
                 timeout: Self.pageReadTimeout
             )
+        }
+    }
+
+    /// Clicks a page element, blocking this connection's thread until the page reports where the element
+    /// is — or the budget fires. The same shape and the same reasoning as the reads above: the action has to
+    /// *ask the page* for the element's current box before it can act, and the synchronous call path waits
+    /// in the one place that was already waiting.
+    private func clickElement(itemID: SidebarItemID, handle: String, clickCount: Int) throws -> AgentPageClick {
+        guard let pageActor else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await pageActor.agentClick(itemID: itemID, handle: handle, clickCount: clickCount)
+        }
+    }
+
+    /// Types into a page element, blocking this connection's thread while the element's box is re-derived
+    /// and the character events are sent. The same shape and reasoning as ``clickElement(itemID:handle:clickCount:)``.
+    private func typeIntoElement(itemID: SidebarItemID, handle: String, text: String) throws -> AgentPageTyping {
+        guard let pageActor else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await pageActor.agentTypeText(itemID: itemID, handle: handle, text: text)
         }
     }
 

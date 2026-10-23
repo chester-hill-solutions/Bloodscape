@@ -152,7 +152,7 @@ self-correcting, so a number that goes stale here fails the build rather than mi
 | Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view, **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
-| Agent surface | **17 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Agent surface | **20 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
 | Events | `GET /mcp` SSE, 6 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
@@ -340,23 +340,22 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### N. The agent surface (the differentiator)
 
-- **Now:** 17 tools (10 read-only + 7 acting, including `get_page_text`, `get_distilled_dom` and
-  `wait_for_navigation`), the L0
+- **Now:** 20 tools (10 read-only + 10 acting, including `get_distilled_dom`, `get_element_handles`,
+  `click`, `type_text` and `wait_for_navigation`), the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
   SSE event stream (6 events, profile-scoped), CDP opt-in, and profile isolation that has been **measured**.
   A security review exists with its findings on record.
-- **Landed this wave:** **`get_distilled_dom`** — title, lang, headings and links, on the console channel
-  `get_page_text` proved, bounded by a **node** budget the *script* enforces rather than a byte cap in
-  transit (truncating JSON yields invalid JSON), so `truncated` means "there was more structure" rather
-  than "the transport lost the end". The script's logic was verified in isolation under `node` against a
-  stub DOM; its behaviour **against a live page is not verified** — `spike/tools/cdp-drive.mjs` is what
-  would.
+- **Landed in Wave 2:** `get_distilled_dom` (title, lang, headings, links); **`get_element_handles`** — the
+  page's addressable elements with role + text + box, addressed by attributes the script writes **into the
+  DOM**, so a stale handle is detected by *absence* rather than by bookkeeping on our side; and the **acting
+  half of §10 step 5** — `click` and `type_text`, which send *real* input through Chromium's own pipeline
+  (which is why a page sees `isTrusted === true`, and why the script fallback was refused). A separate
+  `get_accessibility_tree` is deliberately **not** built: CEF's AX tree is unreachable, so it would be a second
+  DOM-derived element list under a different name.
+  **Unverified, plainly:** nothing has been run against a live page. The scripts' logic is verified under
+  `node` against a stub DOM — with the *real* script bytes extracted from the Swift source — but layout, CEF's
+  input delivery, `isTrusted`, and text insertion from a `.char` event are reasoning until item 1 of §8.
 - **Missing and required, in order of what makes it *useful*:**
-  - **Addressable element handles + `click` / `type_text`** — the thing that makes this competitive with
-    Playwright. **[kit]** `sendKeyEvent` and mouse events exist, so it is possible; the seam needs its own
-    CEF-free event type. The **hard** part is handle *stability across calls*. (§10 step 5.)
-  - `get_accessibility_tree` — **not** CEF's AX tree (**[kit]** the handler is not surfaced): build an
-    element list **from the DOM** instead, as the spike did.
   - `wait_for_selector` / `wait_for_load_state`; the three deferred events (`title_changed`,
     `download_started`, `agent_action_completed`); `agent_action_completed` + the **agent cursor** (§8)
     with the acting family.
@@ -488,6 +487,10 @@ Every one of these was measured the hard way. They are here so they are not re-l
 Chosen so each one is small, verifiable, and either removes a lie or makes the product demonstrably better.
 The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
 
+**Status, mid-Wave-2:** items 3 and 4 below are rewritten because their predecessors landed (S13 and S14);
+items 1 and 10 are the same thing seen twice — both need a window, which no agent can open. This list gets a
+full pass at the wave's integration step rather than a half-pass now.
+
 1. **Verify Wave 1 in a running window.** The one item no agent can do: launch the app and confirm the find
    bar receives focus, ⌘1–⌘9, mute and the toolbar toggle do what they say, the cheat-sheet and the sidebar
    reveal render, and `get_distilled_dom` returns real structure from a real page (`spike/tools/cdp-drive.mjs`
@@ -496,10 +499,11 @@ The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
 2. **The L1/L2 injection-detection layer and its eval harness** (§12) — the safety work the acting surface
    makes urgent, because `click` and `type_text` are the first verbs whose *input* a page can influence. Every
    payload that works becomes a permanent test; that harness does not exist yet.
-3. **Addressable element handles** (S13). The hard part is *stability across calls*, and that is the part to
-   design before writing any of it.
-4. **`click` / `type_text`** (S14) over those handles, with the CEF-free input event type the seam needs.
-   This is where the browser becomes competitive with Playwright.
+3. **`press_key` / `scroll` / `select_option`** — the rest of §4's Act list, each now a small verb on the
+   seam `click` built (S13 and S14 landed in Wave 2, so this list's previous items 3 and 4 are done).
+4. **A scripted acting harness** — a local page with a click handler and an `input` listener, driven over
+   `spike/tools/cdp-drive.mjs`, proving a page sees `isTrusted === true` and observes the typed text. That is
+   the *evidence* for Wave 2's central claim, and until it exists the claim is reasoning.
 5. **The page context menu** — our own, instead of CEF's default.
 6. **Permission prompts** — the trust surface camera, microphone and geolocation need, and a prerequisite
    for §E.

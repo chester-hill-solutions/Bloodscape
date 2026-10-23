@@ -21,6 +21,14 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         case actTabsOwn = "act:tabs(own)"
         /// Act on any tab, the user's included.
         case actTabsAny = "act:tabs(any)"
+        /// Act on the *page* inside a tab — click an element, type into it.
+        ///
+        /// Separate from ``actTabsOwn`` because it is a different reach: that capability changes the
+        /// browser's own model (which tab exists, where it points, whether it is pinned), while this one
+        /// drives the page a tab is showing. It is scoped to a tab the session already owns, exactly as the
+        /// tab verbs are — the boundary ``actTabsOwn`` draws — so it widens *what* a session may do to its
+        /// own page, not *whose* pages it can reach.
+        case actPage = "act:page"
         case actSpaces = "act:spaces"
         /// Change which profile a session is using. This is the escalation that can reach the user's
         /// logged-in identity, which is why it is granted per session and never by default (§6,
@@ -81,6 +89,12 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     ///     tab the user is reading. The request does not carry a tab's provenance, so keeping a call to
     ///     the session's own tabs is the host's job when it resolves a target; this grant's part is
     ///     that the verb needs this capability at all, so a session cannot ask to act without it.
+    ///   * ``Capability/actPage`` — the authority to **act on the page** inside a tab the session owns:
+    ///     ``click`` and ``type_text``. It is in the default grant because it can only ever reach a tab
+    ///     this session already owns, in the session's own profile — the boundary ``actTabsOwn`` draws —
+    ///     so it adds no reach the grant did not already have; it widens *what* a session may do to its
+    ///     own page, not *whose* pages it can reach. The verbs go through the engine's own input pipeline
+    ///     so the page sees real input, and they have no undo entry because they change no browser state.
     ///
     /// Deliberately **not** held, each because it is an authority the user has to grant on purpose and
     /// none is implied by "may act": ``Capability/navigateFile`` (a file navigation is L3's and is a
@@ -90,7 +104,7 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     /// and ``Capability/netLocal``.
     public static func acting(profileID: EngineProfileID, transport: Transport) -> SessionGrant {
         SessionGrant(
-            capabilities: [.readSidebar, .readPage, .actTabsOwn],
+            capabilities: [.readSidebar, .readPage, .actTabsOwn, .actPage],
             profileID: profileID,
             transport: transport
         )

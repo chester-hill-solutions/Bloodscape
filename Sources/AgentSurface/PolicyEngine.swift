@@ -206,12 +206,13 @@ extension PolicyEngine {
     /// the opposite of least privilege — and the reason `SessionGrant.readOnly` can honestly be one
     /// capability.
     ///
-    /// The acting verbs map to the capability that authorizes *changing* the browser — `act:tabs(own)`
-    /// for the five tab verbs, `read:page` for the one page-content read — so a session that may act
-    /// holds a capability for every verb it may call and no verb is allowed by omission. `navigate` is
-    /// the one row whose required capability is not fixed by its name: a `file:` destination resolves
-    /// to ``SessionGrant/Capability/navigateFile`` instead. The table names the ordinary case because a
-    /// tool is a single row in `tools/list`; the scheme is resolved by ``requiredCapability(for:)``.
+    /// The acting verbs map to the capability that authorizes the reach — `act:tabs(own)` for the five tab
+    /// verbs, `read:page` for the three page-content reads, and `act:page` for the two page-acting verbs —
+    /// so a session that may act holds a capability for every verb it may call and no verb is allowed by
+    /// omission. `navigate` is the one row whose required capability is not fixed by its name: a `file:`
+    /// destination resolves to ``SessionGrant/Capability/navigateFile`` instead. The table names the
+    /// ordinary case because a tool is a single row in `tools/list`; the scheme is resolved by
+    /// ``requiredCapability(for:)``.
     public static func capability(forTool tool: String) -> SessionGrant.Capability? {
         toolCapabilities[tool]
     }
@@ -280,5 +281,12 @@ extension PolicyEngine {
         // raw material `click`/`type_text` will use, but this verb only *lists*; the acting comes later
         // and will carry an act capability of its own rather than borrowing this one.
         "get_element_handles": .readPage,
+        // The page-acting verbs — click and type — reach the *page* rather than the browser's model, so
+        // they need `act:page` and not `act:tabs(own)`. The two are separate authorities: a capability to
+        // change which tab exists is not the same as a capability to drive the page in one. Like the tab
+        // verbs, `(own)` scoping is the host's job when it resolves the target — the element's tab — so a
+        // session cannot ask to act on a page without holding this, and cannot reach a tab it does not own.
+        "click": .actPage,
+        "type_text": .actPage,
     ]
 }

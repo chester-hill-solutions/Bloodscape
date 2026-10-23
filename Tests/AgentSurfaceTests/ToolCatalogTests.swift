@@ -37,16 +37,17 @@ final class ToolCatalogTests: XCTestCase {
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Eight, and two of them are reads.** `get_page_text` was written alongside the acting verbs
+    /// **Ten, and four of them are page tools.** `get_page_text` was written alongside the acting verbs
     /// and held back while it could only fail — its engine read is asynchronous and the call path is not.
     /// It leads the list now, for two reasons: reading before acting is the order a caller should work
     /// in, and its capability is `read:page` rather than `act:*`. `get_distilled_dom` follows it as the
     /// second read (the page's structure) and `get_element_handles` as the third (the page's addressable
-    /// elements), all on the same console channel and the same `read:page` authority. That is why
+    /// elements), all on the same console channel and the same `read:page` authority. Then `click` and
+    /// `type_text` put those handles to use under `act:page`. That is why
     /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
-        "get_page_text", "get_distilled_dom", "get_element_handles",
+        "get_page_text", "get_distilled_dom", "get_element_handles", "click", "type_text",
         "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
     ]
 
@@ -56,6 +57,8 @@ final class ToolCatalogTests: XCTestCase {
         "get_page_text": ["tab_id": "si_1", "limit": "1024"],
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
         "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
+        "click": ["tab_id": "si_1", "handle": "eh_1", "click_count": "1"],
+        "type_text": ["tab_id": "si_1", "handle": "eh_1", "text": "hello"],
         "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
         "navigate": ["tab_id": "si_1", "url": "https://example.com"],
         "close_tab": ["tab_id": "si_1"],
@@ -257,10 +260,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: The acting verbs (M5b)
 
-    func testTheCatalogueBeyondReadOnlyIsExactlyTheseEightInContractOrder() {
+    func testTheCatalogueBeyondReadOnlyIsExactlyTheseTenInContractOrder() {
         XCTAssertEqual(
             Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
-            "an extra or renamed verb changes what an agent may do; this pass ships exactly these eight"
+            "an extra or renamed verb changes what an agent may do; this pass ships exactly these ten"
         )
         XCTAssertEqual(
             ToolCatalog.acting.map(\.name), actingNames,
@@ -339,6 +342,8 @@ final class ToolCatalogTests: XCTestCase {
             "get_page_text": ["tab_id"],
             "get_distilled_dom": ["tab_id"],
             "get_element_handles": ["tab_id"],
+            "click": ["tab_id", "handle"],
+            "type_text": ["tab_id", "handle", "text"],
             ]
         XCTAssertEqual(Set(expected.keys), Set(actingNames))
         for (name, required) in expected {
@@ -350,25 +355,25 @@ final class ToolCatalogTests: XCTestCase {
         }
     }
 
-    /// A verb that **changes** the browser reports that it did, and not what the page says.
+    /// A verb that **changes the browser's model** reports that it did, and not what the page says.
     ///
     /// The rule is stated over the *capability* rather than over the array, because the array is
-    /// "everything `readOnly` does not cover" and it holds a read: `get_page_text`. What actually
-    /// matters is that anything gated by an `act:` (or `download`, or `execute:`) capability never
-    /// hands a caller page-authored text to mistake for the state it just set — and stated that way
-    /// the invariant keeps holding for verbs nobody has written yet, which an array-shaped rule does
-    /// not.
-    func testNoToolThatActsReturnsPageContent() throws {
-        let acting = ToolCatalog.all.filter { descriptor in
-            guard let capability = PolicyEngine.capability(forTool: descriptor.name) else { return false }
-            return !capability.rawValue.hasPrefix("read:")
+    /// "everything `readOnly` does not cover" and it now holds the page-acting verbs too. Those two are a
+    /// deliberate exception and are excluded by their capability: `click`/`type_text` change *the page*,
+    /// not the browser, and their evidence includes the element's role, which the page authored — so they
+    /// are flagged `pageContent` on purpose, and it would be a lie to call them model reads. A verb gated
+    /// by `act:tabs(own)`, by contrast, mutates the model and has no business handing back page-authored
+    /// text to be mistaken for the state it just set.
+    func testNoBrowserModelVerbReturnsPageContent() throws {
+        let mutating = ToolCatalog.all.filter { descriptor in
+            PolicyEngine.capability(forTool: descriptor.name) == .actTabsOwn
         }
         XCTAssertEqual(
-            acting.count, 5,
-            "this filter must actually find the five mutating verbs, or it proves nothing"
+            mutating.count, 5,
+            "this filter must actually find the five tab verbs, or it proves nothing"
         )
         XCTAssertEqual(
-            acting.filter(\.returnsPageContent).map(\.name), [],
+            mutating.filter(\.returnsPageContent).map(\.name), [],
             "a verb that changes a tab reports that it did, not what the page says"
         )
         for name in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab"] {
@@ -376,6 +381,19 @@ final class ToolCatalogTests: XCTestCase {
             XCTAssertFalse(
                 descriptor.returnsPageContent,
                 "\(name) mutates; flagging it would train a caller to ignore the warning"
+            )
+        }
+    }
+
+    /// The page-acting verbs *are* page content, and say so on their descriptors: their evidence echoes the
+    /// page's own handle and the element's role as re-derived when acting, so a caller is warned before it
+    /// treats either as ours. It is the same warning the three page reads carry.
+    func testPageActingVerbsReturnPageContent() throws {
+        for name in ["click", "type_text"] {
+            let descriptor = try actingDescriptor(name)
+            XCTAssertTrue(
+                descriptor.returnsPageContent,
+                "\(name)'s evidence includes the page's own handle and the element's role, so it must warn before the payload is parsed"
             )
         }
     }
@@ -525,6 +543,89 @@ final class ToolCatalogTests: XCTestCase {
             ToolCatalog.validate("get_element_handles", arguments: ["tab_id": "si_1", "max_handles": "many"]),
             .failure(.unknownValue("max_handles", "many")),
             "a bound that is not a number must name max_handles, not max_nodes"
+        )
+
+        // `click`'s click count: the schema advertises 1…2 defaulting to 1, and the validator enforces
+        // exactly that. A mismatch would make `tools/list` a lie, so the two are cross-checked both ways.
+        let click = try actingDescriptor("click")
+        let clickCount = try XCTUnwrap(schemaProperties(click)["click_count"] as? [String: Any])
+        XCTAssertEqual(clickCount["type"] as? String, "integer")
+        XCTAssertEqual(clickCount["minimum"] as? Int, 1)
+        XCTAssertEqual(clickCount["maximum"] as? Int, 2, "the advertised ceiling must be the enforced one")
+        XCTAssertEqual(clickCount["default"] as? Int, 1)
+
+        XCTAssertEqual(
+            ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1", "click_count": "1"]),
+            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1", "click_count": "2"]),
+            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "2"]),
+            "a double click is the largest count this pass supports"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1", "click_count": "3"]),
+            .failure(.outOfRange("click_count", 3, 1...2)),
+            "a triple click is a selection gesture, not an activation, and must be refused"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1"]),
+            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "1"]),
+            "an absent click count normalises to a single click"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1", "click_count": "twice"]),
+            .failure(.unknownValue("click_count", "twice")),
+            "a count that is not a number must name click_count"
+        )
+    }
+
+    // MARK: The element handle — the `eh_` prefix the addressable model requires
+
+    /// The handle argument of `click`/`type_text` accepts the `eh_` shape the element script writes and
+    /// refuses the *other* kinds of id. Refusing with `.notAnID` — rather than looking the value up and
+    /// reporting "no such element" — is the difference between "you passed a tab id" and "that element is
+    /// gone", and the caller needs the first one to know it sent the wrong field.
+    func testPageActingHandleArgumentsRequireTheEhPrefix() throws {
+        for tool in ["click", "type_text"] {
+            var arguments: [String: String] = ["tab_id": "si_1", "handle": "eh_7"]
+            // `type_text` needs a body too; the handle is what this test varies.
+            if tool == "type_text" { arguments["text"] = "x" }
+            guard case .success(let normalised) = ToolCatalog.validate(tool, arguments: arguments) else {
+                return XCTFail("\(tool) must accept an `eh_` handle: \(arguments)")
+            }
+            XCTAssertEqual(normalised["handle"], "eh_7")
+
+            let bad = ["si_1", "tb_1", "sp_1", "1", "eh_"]
+            for handle in bad {
+                var refused: [String: String] = ["tab_id": "si_1", "handle": handle]
+                if tool == "type_text" { refused["text"] = "x" }
+                XCTAssertEqual(
+                    ToolCatalog.validate(tool, arguments: refused),
+                    .failure(.notAnID("handle", handle)),
+                    "\(tool) must refuse a handle of the wrong kind (\(handle)), not look it up"
+                )
+            }
+        }
+    }
+
+    /// `type_text`'s text is **content**, not an id or a filter, so it is kept verbatim — a leading or
+    /// trailing space is a character the caller asked to type, and trimming it would be the silent mangling
+    /// the verb promises to avoid. Only a truly empty string is refused.
+    func testTypeTextKeepsItsTextVerbatimAndRefusesOnlyAnEmptyOne() {
+        XCTAssertEqual(
+            ToolCatalog.validate("type_text", arguments: ["tab_id": "si_1", "handle": "eh_1", "text": "  a b  "]),
+            .success(["tab_id": "si_1", "handle": "eh_1", "text": "  a b  "]),
+            "whitespace is content here; trimming would type something the caller did not ask for"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("type_text", arguments: ["tab_id": "si_1", "handle": "eh_1", "text": ""]),
+            .failure(.missing("text")),
+            "an empty string is a call that names nothing to type"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("type_text", arguments: ["tab_id": "si_1", "handle": "eh_1"]),
+            .failure(.missing("text"))
         )
     }
 

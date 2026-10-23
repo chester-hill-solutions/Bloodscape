@@ -213,8 +213,8 @@ struct PageReadTests {
         giveTheTabABrowser(harness)
         harness.engine.createdTabs[0].elementHandles = EngineElementHandles(
             elements: [
-                .init(handle: "1", role: "link", text: "Docs", box: .init(x: 1, y: 2, width: 3, height: 4)),
-                .init(handle: "2", role: "button", text: "Go", box: nil),
+                .init(handle: "eh_1", role: "link", text: "Docs", box: .init(x: 1, y: 2, width: 3, height: 4)),
+                .init(handle: "eh_2", role: "button", text: "Go", box: nil),
             ],
             isTruncated: false
         )
@@ -224,11 +224,11 @@ struct PageReadTests {
         )
 
         #expect(page.elements.count == 2)
-        #expect(page.elements[0].handle == "1")
+        #expect(page.elements[0].handle == "eh_1")
         #expect(page.elements[0].role == "link")
         #expect(page.elements[0].text == "Docs")
         #expect(page.elements[0].box == EngineElementHandles.Box(x: 1, y: 2, width: 3, height: 4))
-        #expect(page.elements[1].handle == "2")
+        #expect(page.elements[1].handle == "eh_2")
         #expect(page.elements[1].box == nil)
         #expect(page.isTruncated == false)
         #expect(
@@ -244,7 +244,7 @@ struct PageReadTests {
         let harness = makeController()
         giveTheTabABrowser(harness)
         harness.engine.createdTabs[0].elementHandles = EngineElementHandles(
-            elements: [.init(handle: "1", role: "button", text: "Go", box: nil)],
+            elements: [.init(handle: "eh_1", role: "button", text: "Go", box: nil)],
             isTruncated: true
         )
 

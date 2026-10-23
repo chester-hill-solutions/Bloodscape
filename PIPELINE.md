@@ -43,7 +43,7 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
-| `AGENT-SURFACE.md` §10, still open | step 5's acting half (`click`/`type_text`) · step 8 (tier 3, deferred by decision) | §10 |
+| `AGENT-SURFACE.md` §10, still open | step 7's L3 confirmation for irreversible verbs · step 8 (tier 3, deferred by decision) | §10 |
 | Open review items | SR-4 | `SECURITY-REVIEW.md` |
 
 **There are no dead shortcuts left.** Six advertised keys did nothing; all six are now released or
@@ -107,6 +107,15 @@ which is why staleness is detected by absence rather than by bookkeeping on our 
 slice is handled by *not* solving it in the model. Its script's real bytes were extracted from the Swift
 source and run under `node` against a stub DOM, which is the only automated evidence available for a script.
 
+**Then S14 landed** — `click` and `type_text`, over CEF-free `EnginePoint`/`EngineKeyEvent`, sending **real
+input through Chromium's own pipeline**: focus, a move, then press and release at the box's centre — where the
+box is *re-derived* immediately before the click, because the box from the read may be stale. A handle the DOM
+no longer has is refused by *absence*. The cheap alternative — focus the element and set its value in a script
+— was refused on purpose: it is synthetic input pretending to be real, and it would make the whole claim
+vacuous. Page acting is its own seam (`AgentPageActing`) rather than a member of `AgentActionPerforming`,
+because the latter exists so a mutation takes the *menu's* path, which is what gives it undo — and a click has
+no undo entry.
+
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
@@ -125,7 +134,6 @@ rather than a new row here.
 
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
-| S14 | **`click` / `type_text`** over those handles. Needs the CEF-free input event type the table calls for. | §10 step 5 | L |
 | S15 | **`wait_for_selector` / `wait_for_load_state`.** Falls out of S13 for free; the load-state vocabulary does not. | README "not built yet" | S |
 
 ### P2 — the agent surface's leftovers

@@ -1,4 +1,5 @@
 import AppKit
+import CCef
 import CefKit
 import EngineBridge
 
@@ -245,6 +246,187 @@ final class CefEngineTab: EngineTab {
         return await CefElementHandlesRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
+    /// One element's current box, by asking the page to measure it.
+    ///
+    /// The same inverted direction as the reads above — the page *pushes* its answer back through the
+    /// console channel and this waits — and the one exchange whose answer is itself an *absence* when the
+    /// handle no longer addresses anything. That is why the seam returns a *report* and not the value:
+    /// `nil` here means the page never answered (the read timed out), while a report with a
+    /// `found == false` slot means the page answered, and the answer was "no such element".
+    func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? {
+        let nonce = UUID().uuidString
+        CefElementBoxRelay.shared.expect(nonce)
+        // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
+        evaluateJavaScript(Self.elementBoxScript(nonce: nonce, handle: handle))
+        guard let slot = await CefElementBoxRelay.shared.wait(for: nonce, timeout: timeout) else { return nil }
+        return EngineElementBoxReport(nonce: nonce, slot: slot)
+    }
+
+    /// Sends a keyboard event through CEF's own input pipeline.
+    ///
+    /// **This is the reason the page will see `isTrusted === true`.** CEF hands the event to Chromium's
+    /// renderer input handling exactly as it does an event from the host view, so the page's DOM sees an
+    /// event a person could have produced. A click or key made from an evaluated script is *synthetic*
+    /// (`isTrusted === false`) and a page is free to ignore it; nothing above this line can fix that,
+    /// which is why input is a seam verb rather than a script.
+    ///
+    /// The mapping, field by field:
+    ///
+    ///   * ``EngineKeyEvent/Kind`` selects CEF's event type — `.keyDown → KEYEVENT_KEYDOWN`,
+    ///     `.keyUp → KEYEVENT_KEYUP`, `.char → KEYEVENT_CHAR` (the one that inserts text).
+    ///   * ``EngineKeyEvent/character`` becomes CEF's `character` **and** `unmodified_character`, both
+    ///     `char16_t`: one UTF-16 code unit. A character outside the Basic Multilingual Plane is a
+    ///     surrogate pair and cannot fit one field, which is one of the documented reasons non-ASCII
+    ///     input through this path is unreliable — it is a limit of the field, not a choice here.
+    ///   * ``EngineKeyEvent/keyCode`` becomes `windows_key_code`, the DOM key code Chromium acts on.
+    ///     `native_key_code` is deliberately left `0`: it is a *platform* code, and a synthetic one would
+    ///     be a guess with nothing behind it.
+    ///   * ``EngineKeyEvent/modifiers`` becomes the `cef_event_flags_t` bitmask.
+    func sendKey(_ event: EngineKeyEvent) {
+        var raw = cef_key_event_t()
+        raw.size = MemoryLayout<cef_key_event_t>.stride
+        raw.type = Self.cefKeyType(event.kind)
+        raw.modifiers = Self.cefModifiers(event.modifiers)
+        raw.windows_key_code = Int32(event.keyCode)
+        if let unit = event.character.utf16.first {
+            raw.character = unit
+            raw.unmodified_character = unit
+        }
+        browser.sendKeyEvent(raw)
+    }
+
+    /// Sends a left-button click through CEF's own input pipeline; see ``sendKey(_:)`` for why that
+    /// matters. Focus is taken first, a move is sent before the press, and then the press and release —
+    /// mirroring the host view's own `mouseDown`/`mouseUp` so a synthetic click produces the same sequence
+    /// a real one does, rather than a press that arrives at a point the page never saw the pointer reach.
+    func sendClick(at point: EnginePoint, clickCount: Int) {
+        let cgPoint = CGPoint(x: point.x, y: point.y)
+        browser.setFocus(true)
+        browser.sendMouseMove(to: cgPoint, modifiers: 0)
+        browser.sendMouseDown(at: cgPoint, button: .left, clickCount: clickCount, modifiers: 0)
+        browser.sendMouseUp(at: cgPoint, button: .left, clickCount: clickCount, modifiers: 0)
+    }
+
+    /// The CEF event type for a seam key phase.
+    private static func cefKeyType(_ kind: EngineKeyEvent.Kind) -> cef_key_event_type_t {
+        switch kind {
+        case .keyDown: KEYEVENT_KEYDOWN
+        case .keyUp: KEYEVENT_KEYUP
+        case .char: KEYEVENT_CHAR
+        }
+    }
+
+    /// The `cef_event_flags_t` bitmask for the seam's modifier set.
+    ///
+    /// The four flags are mapped by name rather than by value: the seam's option set has its own bit
+    /// assignments, and assuming the two agree would work until one of them changed.
+    private static func cefModifiers(_ modifiers: EngineKeyModifiers) -> UInt32 {
+        var flags: UInt32 = 0
+        if modifiers.contains(.shift) { flags |= UInt32(EVENTFLAG_SHIFT_DOWN.rawValue) }
+        if modifiers.contains(.control) { flags |= UInt32(EVENTFLAG_CONTROL_DOWN.rawValue) }
+        if modifiers.contains(.option) { flags |= UInt32(EVENTFLAG_ALT_DOWN.rawValue) }
+        if modifiers.contains(.command) { flags |= UInt32(EVENTFLAG_COMMAND_DOWN.rawValue) }
+        return flags
+    }
+
+    /// The element-role vocabulary and the two helpers both element scripts share.
+    ///
+    /// Extracted rather than written twice, because the list script and the box re-derivation must agree
+    /// about what an element *is*: a role computed one way in the read and another way at click time
+    /// would make the same element look like two different things, and the disagreement would show up
+    /// only as a puzzling `role` in a click result. `roleOf` classifies by declared `role` first and by
+    /// tag/`type` second; `boxOf` returns `nil` for a zero-area element, because a click needs a point
+    /// and an invisible element has nothing to offer — that rule lives once, in the one place that can
+    /// measure it.
+    private static let elementHelpersJS = """
+            var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
+            function roleOf(el) {
+              var attr = el.getAttribute ? el.getAttribute('role') : null;
+              if (attr) {
+                var named = String(attr).trim().toLowerCase();
+                if (roles.indexOf(named) !== -1) return named;
+              }
+              var tag = el.tagName ? el.tagName.toLowerCase() : '';
+              if (tag === 'a') return 'link';
+              if (tag === 'button') return 'button';
+              if (tag === 'select') return 'combobox';
+              if (tag === 'textarea') return 'textbox';
+              if (tag === 'input') {
+                var type = String((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+                if (type === 'checkbox') return 'checkbox';
+                if (type === 'radio') return 'radio';
+                if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') return 'button';
+                return 'textbox';
+              }
+              return 'button';
+            }
+            function boxOf(el) {
+              var rect = el.getBoundingClientRect();
+              if (!rect || !(rect.width > 0 && rect.height > 0)) return null;
+              return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+            }
+            """
+
+    /// A Swift string as a **JS string literal**.
+    ///
+    /// Used for the one value that is neither ours nor a number: a handle an agent passed in. A handle is
+    /// validated only by prefix, so it is untrusted text as far as this string is concerned, and splicing
+    /// it raw into a script would let a crafted handle close the literal and run. JSON's string encoding
+    /// is a subset of JavaScript's literal syntax, so encoding through it is escaping that is already
+    /// correct rather than a hand-rolled table.
+    private static func jsStringLiteral(_ value: String) -> String {
+        let data = (try? JSONEncoder().encode(value)) ?? Data("\"\"".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The script that re-derives **one** element's current box, by the handle the read assigned it.
+    ///
+    /// ### Why re-derive rather than remember
+    ///
+    /// The read that handed out the handle also reported a box, and that box may be stale by the time a
+    /// caller acts: the page may have scrolled or re-laid-out in between. So the box is measured *here*,
+    /// in the same walk that resolves the handle, which is the only way the position and the element are
+    /// guaranteed to belong to the same moment. Re-deriving is a correctness step, not an optimisation.
+    ///
+    /// ### The handle is looked up by equality, not by selector
+    ///
+    /// The script scans `[data-crab-h]` and compares the **attribute value** to the wanted handle, rather
+    /// than building an attribute selector out of it. A selector would need the handle escaped for CSS,
+    /// and an agent-supplied string reaching a selector unescaped is the same injection the string-literal
+    /// encoding above exists to prevent. Equality on the attribute needs no escaping at all.
+    ///
+    /// ### Absence is an answer
+    ///
+    /// A handle whose node a re-render replaced finds nothing, and the report is `{ found: false }` — the
+    /// staleness signal the handle model is built on, delivered as *evidence* rather than resolved to a
+    /// guessed position. An element found without a box (collapsed or hidden) reports the same thing, for
+    /// the same reason ``elementHelpersJS``'s `boxOf` gives: a click needs a point.
+    private static func elementBoxScript(nonce: String, handle: String) -> String {
+        """
+        (function () {
+          try {
+        \(elementHelpersJS)
+            var wanted = \(jsStringLiteral(handle));
+            var el = null;
+            var tagged = document.querySelectorAll('[data-crab-h]');
+            for (var i = 0; i < tagged.length; i++) {
+              if (String(tagged[i].getAttribute('data-crab-h')) === wanted) { el = tagged[i]; break; }
+            }
+            var slot = { found: false };
+            if (el) {
+              var box = boxOf(el);
+              if (box) slot = { found: true, role: roleOf(el), box: box };
+            }
+            console.log('\(EngineElementBoxReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the call times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // acted on it and how.
+          }
+        })();
+        """
+    }
+
     /// The script that asks the page to report the elements an agent can act on.
     ///
     /// ### What is addressable, in one readable list
@@ -257,7 +439,7 @@ final class CefEngineTab: EngineTab {
     ///
     /// ### The DOM is the handle table
     ///
-    /// The script lazily writes `data-crab-h="<n>"` onto each addressable element and reports the same
+    /// The script lazily writes `data-crab-h="eh_<n>"` onto each addressable element and reports the same
     /// token. A handle already present is **kept**, so an element that survives a re-render keeps its
     /// address while a replacement gets a fresh number — and that is what makes a stale handle find
     /// *nothing* rather than a different element. There is no generation counter and no registry here;
@@ -281,7 +463,7 @@ final class CefEngineTab: EngineTab {
         (function () {
           try {
             var doc = document;
-            var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
+        \(elementHelpersJS)
             var roleSelector = roles.map(function (r) { return '[role=' + r + ']'; }).join(',');
             var selector = 'a[href],button,input:not([type=hidden]),select,textarea,' + roleSelector;
 
@@ -292,46 +474,22 @@ final class CefEngineTab: EngineTab {
               // prose, not a label, and would make the report cost more than the page is worth reading.
               return text.length > 200 ? text.slice(0, 200) : text;
             }
-            function roleOf(el) {
-              var attr = el.getAttribute ? el.getAttribute('role') : null;
-              if (attr) {
-                var named = String(attr).trim().toLowerCase();
-                if (roles.indexOf(named) !== -1) return named;
-              }
-              var tag = el.tagName ? el.tagName.toLowerCase() : '';
-              if (tag === 'a') return 'link';
-              if (tag === 'button') return 'button';
-              if (tag === 'select') return 'combobox';
-              if (tag === 'textarea') return 'textbox';
-              if (tag === 'input') {
-                var type = String((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
-                if (type === 'checkbox') return 'checkbox';
-                if (type === 'radio') return 'radio';
-                if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') return 'button';
-                return 'textbox';
-              }
-              return 'button';
-            }
-            function boxOf(el) {
-              var rect = el.getBoundingClientRect();
-              // A click needs a point, so a zero-area element has nothing to offer: a hidden element, a
-              // collapsed one and one with no layout all report a box we must not turn into a handle.
-              if (!rect || !(rect.width > 0 && rect.height > 0)) return null;
-              return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
-            }
 
             // New handles continue above anything already assigned, so a number is never reused for a
-            // second element while the first is still on the page.
+            // second element while the first is still on the page. The `eh_` prefix is the addressing
+            // model's (`AGENT-SURFACE.md` §3): a handle is opaque and prefixed by kind, which is what
+            // lets the layer that validates ids tell a handle from a tab id or a space id at all — a bare
+            // integer cannot be validated by that layer, an `eh_`-prefixed one can.
             var next = 1;
             var existing = doc.querySelectorAll('[data-crab-h]');
             for (var e = 0; e < existing.length; e++) {
-              var seen = parseInt(existing[e].getAttribute('data-crab-h'), 10);
+              var seen = parseInt(String(existing[e].getAttribute('data-crab-h')).replace(/^eh_/, ''), 10);
               if (!isNaN(seen) && seen >= next) next = seen + 1;
             }
             function handleFor(el) {
               var current = el.getAttribute ? el.getAttribute('data-crab-h') : null;
               if (current != null && String(current) !== '') return String(current);
-              var minted = String(next);
+              var minted = 'eh_' + next;
               next += 1;
               if (el.setAttribute) el.setAttribute('data-crab-h', minted);
               return minted;
@@ -437,12 +595,12 @@ extension CefEngineTab: CefBrowserDelegate {
     /// before its nonce is read. Routing is structural rather than cryptographic, and the nonce then
     /// only has to separate the read in flight from a stale or invented report.
     ///
-    /// Three reads share the channel — page text, the distilled DOM and the element list — so the message
-    /// is split into its **frame** once (``EngineConsoleReport``) and routed **by sentinel** rather than by
-    /// asking each report type in turn. That matters as the family grows: a fourth read is a decode-and-deliver
-    /// case, not a fourth prose-shaped prefix check. The sentinels are distinct and none is a prefix of
-    /// another, so matching one is enough to know the rest cannot match — which is what makes a page's own
-    /// console noise cheap to drop.
+    /// Four reads share the channel — page text, the distilled DOM, the element list and the
+    /// single-element box — so the message is split into its **frame** once (``EngineConsoleReport``) and
+    /// routed **by sentinel** rather than by asking each report type in turn. That matters as the family
+    /// grows: a fifth read is a decode-and-deliver case, not a fifth prose-shaped prefix check. The
+    /// sentinels are distinct and none is a prefix of another, so matching one is enough to know the rest
+    /// cannot match — which is what makes a page's own console noise cheap to drop.
     func browser(
         _ b: CefBrowser,
         didReceiveConsoleMessage message: String,
@@ -458,7 +616,11 @@ extension CefEngineTab: CefBrowserDelegate {
         }
         guard let frame = EngineConsoleReport.parse(
             message,
-            sentinels: [EngineDistilledDOMReport.sentinel, EngineElementHandlesReport.sentinel]
+            sentinels: [
+                EngineDistilledDOMReport.sentinel,
+                EngineElementHandlesReport.sentinel,
+                EngineElementBoxReport.sentinel,
+            ]
         ) else { return }
 
         switch frame.sentinel {
@@ -469,6 +631,10 @@ extension CefEngineTab: CefBrowserDelegate {
         case EngineElementHandlesReport.sentinel:
             if let report = EngineElementHandlesReport.decode(frame) {
                 CefElementHandlesRelay.shared.deliver(report)
+            }
+        case EngineElementBoxReport.sentinel:
+            if let report = EngineElementBoxReport.decode(frame) {
+                CefElementBoxRelay.shared.deliver(report)
             }
         default:
             break

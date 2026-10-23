@@ -22,6 +22,7 @@ final class SessionGrantTests: XCTestCase {
             .readPage: "read:page",
             .actTabsOwn: "act:tabs(own)",
             .actTabsAny: "act:tabs(any)",
+            .actPage: "act:page",
             .actSpaces: "act:spaces",
             .actProfile: "act:profile",
             .navigateFile: "navigate:file",
@@ -89,26 +90,44 @@ final class SessionGrantTests: XCTestCase {
     // MARK: The first grant that can change the browser
 
     /// `acting` is the first grant that is not read-only, and this test's job is to keep it from
-    /// quietly becoming a superset of everything. It holds exactly the capabilities the six acting
-    /// verbs need; every authority that would let a session touch the user's own tabs, the user's
-    /// profile or the machine is absent, and each absence is a thing the user never approved.
+    /// quietly becoming a superset of everything. It holds exactly the capabilities the acting verbs
+    /// need — the tab verbs, the three page reads, and the page-acting verbs — and every authority that
+    /// would let a session touch the user's own tabs, the user's profile or the machine is absent, and
+    /// each absence is a thing the user never approved.
     func testActingHoldsTheOwnTabAndPageCapabilitiesAndNothingDangerous() {
         let grant = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
 
         XCTAssertEqual(
-            grant.capabilities, [.readSidebar, .readPage, .actTabsOwn],
+            grant.capabilities, [.readSidebar, .readPage, .actTabsOwn, .actPage],
             "acting is a superset of read-only that adds only the capabilities the acting verbs need"
         )
         XCTAssertEqual(grant.profileID, agentProfile, "an acting grant is still bound to the profile it was minted for")
         XCTAssertEqual(grant.transport, .stdio)
 
-        let intended: Set<SessionGrant.Capability> = [.readSidebar, .readPage, .actTabsOwn]
+        let intended: Set<SessionGrant.Capability> = [.readSidebar, .readPage, .actTabsOwn, .actPage]
         for capability in SessionGrant.Capability.allCases where !intended.contains(capability) {
             XCTAssertFalse(
                 grant.permits(capability),
                 "an acting session must not hold '\(capability.rawValue)'; it is authority the user did not approve by letting the agent act"
             )
         }
+    }
+
+    /// `act:page` drives the page inside a tab the session already owns, so its reach is bounded by the
+    /// same `(own)` scope `act:tabs(own)` draws: holding it widens *what* a session may do to its own page,
+    /// not *whose* pages it can reach. This pins that it is in the default acting grant and that holding it
+    /// did not smuggle in any of the capabilities that would reach beyond the session's own space.
+    func testActingHoldsThePageCapabilityWithoutWideningTheTabScope() {
+        let grant = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+
+        XCTAssertTrue(grant.permits(.actPage), "click and type_text need act:page, so the default acting grant must hold it")
+        XCTAssertFalse(
+            grant.permits(.actTabsAny),
+            "act:page acts on a page in a tab the session already owns; it must not open the user's own tabs to acting"
+        )
+        XCTAssertFalse(grant.permits(.actProfile), "driving a page in one's own tab is not a way to reach the user's profile")
+        XCTAssertFalse(grant.permits(.executeScript), "act:page is not a licence to run arbitrary script in the page")
+        XCTAssertFalse(grant.permits(.navigateFile), "a page action is not a file navigation")
     }
 
     /// The promise ``readOnly`` makes must survive the arrival of a grant that acts: if the old factory

@@ -119,6 +119,54 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// is JSON and truncating JSON in transit yields invalid JSON.
     func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles?
 
+    /// The page's current addressable box for **one** element handle, or `nil` if it could not be read.
+    ///
+    /// This exists for exactly one caller and one moment: `click`/`type_text` re-derive an element's
+    /// box immediately before they act on it. The box a read returned may be stale by then — the page
+    /// may have scrolled, or re-laid-out, between the read and the click — so re-deriving is a
+    /// correctness step and not an optimisation. What comes back is therefore the page's answer *now*,
+    /// not a cached position.
+    ///
+    /// The handle is looked up **by equality against the page's own `data-crab-h` attribute**, the same
+    /// address the element read handed out, so a handle whose node a re-render replaced finds nothing
+    /// and this reports *absence* rather than a guessed position. Absence is a *successful read of a
+    /// fact* — it is `EngineElementBoxSlot.found == false`, not a `nil` return; the `nil` return is the
+    /// page not answering at all, which is what ``EngineElementBoxReport`` distinguishes from a handle
+    /// that no longer addresses anything.
+    ///
+    /// The same inversion as the other reads: `evaluateJavaScript` cannot return a value across this
+    /// seam, so a script makes the page report itself and the report returns over the console channel
+    /// the engine owns. There is no `maxHandles` here and no bound to enforce — the answer is about one
+    /// element, so there is nothing to truncate.
+    func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport?
+
+    /// Sends one keyboard event to the page.
+    ///
+    /// **This is a real input event, and that is the whole point.** A backend implements it by handing
+    /// the event to the engine's *own* input pipeline, which is what makes the page observe it as a
+    /// trusted event (`isTrusted === true` on the resulting DOM event). `element.click()` from an
+    /// evaluated script cannot achieve that: it produces a *synthetic* event whose `isTrusted` is
+    /// `false`, which a page can — and increasingly many do — notice and refuse. Anything that acts on a
+    /// page the way a person would has to go through this path, and a backend that cannot must inherit
+    /// the default below rather than pretending it sent something.
+    ///
+    /// The default is a no-op and the method has one deliberately: see the extension. A backend with no
+    /// input path should not have to write a method that lies.
+    func sendKey(_ event: EngineKeyEvent)
+
+    /// Sends a left-button click at a point in the page's viewport.
+    ///
+    /// `point` is in the same space `getBoundingClientRect()` reports — CSS pixels, top-left origin —
+    /// so a caller takes a box's centre and passes it straight through. A click is one **press and
+    /// release** at that point, and `clickCount` says how many clicks the pair represents: a single click
+    /// is `1`, and a double-click is one call with `2` (not two calls), which is how the page's own
+    /// `detail`/`dblclick` sees it. A caller that wants two separate clicks makes two calls.
+    ///
+    /// As with ``sendKey(_:)``, this is a real input event through the engine's own pipeline, so the
+    /// page sees something a person could have done rather than a scripted one. The default is a no-op;
+    /// see the extension.
+    func sendClick(at point: EnginePoint, clickCount: Int)
+
     func close()
 }
 
@@ -168,6 +216,27 @@ extension EngineTab {
     /// including the test double — keeps compiling while being honest about what it can do. The CEF
     /// backend overrides it; see `CefEngineTab`.
     public func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? { nil }
+
+    /// Default: **this backend cannot re-derive an element's box**, and says so by returning `nil`.
+    ///
+    /// A default rather than a requirement, for exactly the reason the three reads above have one: a
+    /// backend with no way to answer should not have to write a method that lies, and every existing
+    /// conformer — including the test double — keeps compiling while being honest about what it can do.
+    /// The CEF backend overrides it; see `CefEngineTab`. A caller must treat `nil` as "not obtainable"
+    /// (the read's `noBrowser`/`timedOut`), never as "the handle is gone" — absence of the *handle* is
+    /// the distinct, successful answer described on the requirement.
+    public func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? { nil }
+
+    /// Default: **this backend cannot send input**, so the event is dropped.
+    ///
+    /// A no-op rather than a requirement, and the honesty is the point: a backend with no input path
+    /// must not have to write a method that pretends to have sent an event. A page therefore simply
+    /// does not see it, which is the truthful outcome — better a click that does nothing than a click
+    /// that claims to have happened. The CEF backend overrides it; see `CefEngineTab`.
+    public func sendKey(_ event: EngineKeyEvent) {}
+
+    /// Default: **this backend cannot send input**, so the click is dropped. See ``sendKey(_:)``.
+    public func sendClick(at point: EnginePoint, clickCount: Int) {}
 
     /// Default: **this backend cannot search a page**, so this does nothing.
     ///
@@ -561,6 +630,112 @@ public struct EngineElementHandlesReport: Sendable, Equatable {
         return EngineElementHandlesReport(nonce: frame.nonce, handles: handles)
     }
 }
+
+/// What a page said about **one** element's current box, via
+/// ``EngineTab/requestElementBox(handle:timeout:)``.
+///
+/// The element read's single-element counterpart, and the difference is the whole reason it exists: the
+/// list read is bounded and describes many elements, while this answers precisely "where is *this*
+/// handle **now**". A caller that already has a handle uses this to re-derive the point to click, so the
+/// answer must be current rather than cached — the page answers in the same walk that resolves the
+/// handle, so there is no window between resolving and measuring.
+///
+/// `box` is the `getBoundingClientRect()` rectangle, the same shape ``EngineElementHandles/Box`` is, and
+/// reuse rather than a parallel type is deliberate: a second rectangle type would be a second place for
+/// "which corner is the origin" to be answered differently.
+public struct EngineElementBox: Sendable, Equatable {
+    public var role: String
+    public var box: EngineElementHandles.Box
+
+    public init(role: String, box: EngineElementHandles.Box) {
+        self.role = role
+        self.box = box
+    }
+}
+
+/// The body of a box re-derivation: whether the page found the handle, and what it found.
+///
+/// `found` is carried rather than inferred from optional fields, because the two absences are different
+/// facts and one of them is not an absence at all. `found == false` is the page saying "no element
+/// carries this handle" — a **successful, meaningful answer** that is exactly the staleness signal the
+/// handle model is built on. A `nil` report from the engine is "the page never answered", which is a
+/// different failure with a different repair.
+///
+/// A handle that resolves to an element with no box (a collapsed or hidden one) decodes with
+/// `found == false` as well, and that is the same rule the element-list script applies when it excludes
+/// zero-area elements: a click needs a point, so an element with no rectangle is not addressable. The
+/// script enforces it once, in the one place that can measure.
+///
+/// `Decodable` and deliberately **not** `Encodable`, exactly as the other reports are: the page reports
+/// this to us, and the coding keys are the agreement between the injected script and this type.
+public struct EngineElementBoxSlot: Sendable, Equatable, Decodable {
+    /// Whether the page found an element for this handle with a usable box.
+    public var found: Bool
+    /// The element's role, when it was found.
+    public var role: String?
+    /// The element's viewport rectangle, when it was found.
+    public var box: EngineElementHandles.Box?
+
+    public init(found: Bool, role: String? = nil, box: EngineElementHandles.Box? = nil) {
+        self.found = found
+        self.role = role
+        self.box = box
+    }
+
+    /// The element as an addressable value, or `nil` for a handle that addresses nothing clickable.
+    ///
+    /// The single place the three fields are read together, so "found but no box" cannot be interpreted
+    /// two ways by two callers: it is an absence, here as it is in the script.
+    public var element: EngineElementBox? {
+        guard found, let box else { return nil }
+        return EngineElementBox(role: role ?? "", box: box)
+    }
+}
+
+/// A page's report of one element's current box, as the page sends it.
+///
+/// The transport is one string and the frame is ``EngineConsoleReport``, shared with the other JSON-bodied
+/// reads: a sentinel that marks the report as ours, a nonce that ties it to the read, and then the JSON
+/// body. What differs is only the body's type, which is why this shares the framing implementation and
+/// adds only its decode.
+///
+/// There is no bound in the frame, unlike ``EngineElementHandlesReport``: the answer is about a single
+/// element, so there is nothing for the script to stop walking and nothing to report as truncated.
+public struct EngineElementBoxReport: Sendable, Equatable {
+    /// The marker the injected script prefixes its report with.
+    ///
+    /// Distinct from the other three sentinels — none is a prefix of another — so all four reads share
+    /// one console channel without any mistaking another's traffic for its own.
+    public static let sentinel = "__crab_element_box__"
+
+    /// The nonce the read minted, so a report can be matched to the read that asked for it. A stale
+    /// report, or one a page invented, carries the wrong nonce and is dropped.
+    public var nonce: String
+    /// Whether the handle resolved, and to what.
+    public var slot: EngineElementBoxSlot
+
+    public init(nonce: String, slot: EngineElementBoxSlot) {
+        self.nonce = nonce
+        self.slot = slot
+    }
+
+    /// Parses one report, or `nil` for anything that is not one of ours. Strict about the frame and the
+    /// body, exactly as ``EngineElementHandlesReport/parse(_:)`` is, and for the same reason.
+    public static func parse(_ message: String) -> EngineElementBoxReport? {
+        guard let frame = EngineConsoleReport.parse(message, sentinel: sentinel) else { return nil }
+        return decode(frame)
+    }
+
+    /// Decodes the body of a frame that already matched ``sentinel``; see
+    /// ``EngineDistilledDOMReport/decode(_:)`` for why this is separate from ``parse(_:)``.
+    public static func decode(_ frame: EngineConsoleReport) -> EngineElementBoxReport? {
+        guard let data = frame.body.data(using: .utf8),
+              let slot = try? JSONDecoder().decode(EngineElementBoxSlot.self, from: data)
+        else { return nil }
+        return EngineElementBoxReport(nonce: frame.nonce, slot: slot)
+    }
+}
+
 
 /// A request from a page to open something new (`target=_blank`, `window.open`, ⌘-click).
 public struct EngineNewTabRequest: Sendable, Equatable {

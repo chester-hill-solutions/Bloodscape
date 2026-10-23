@@ -2113,3 +2113,96 @@ extension BrowserController: AgentPageReading {
         return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated)
     }
 }
+
+// MARK: - AgentPageActing
+
+/// The agent's **page action** — a click or a typing session, reached through the controller's own engine
+/// tab. A sibling of the read conformance above rather than part of it: a page action has no undo entry and
+/// no workspace effect, so it does not belong on the menu's mutating path (see ``AgentPageActing``).
+///
+/// It is still the controller that owns the gate. Every method here resolves the item against the model and
+/// enforces the same per-profile scope the reads and the acting verbs enforce (SR-2), so a page action can
+/// only ever reach a tab the session already owns — which is exactly why granting `act:page` by default
+/// widens *what* a session may do to its own page, not *whose* pages it can reach.
+extension BrowserController: AgentPageActing {
+
+    /// How long a handle re-derivation may take before the action is reported as "the page did not answer".
+    ///
+    /// The same budget as the surface's page read (`AgentSurfaceHost.pageReadTimeout`) and for the same
+    /// reason: the round trip is entirely local, so a loaded page answers in milliseconds, and five seconds
+    /// distinguishes "slow" from "not coming" without turning a tool call into a hang. It lives here because
+    /// the action seam does not take a timeout — unlike `wait_for_navigation`, a page action has no
+    /// user-facing budget a caller would know how to set, so the seam owns a sensible one.
+    private static let agentPageActionTimeout: Duration = .seconds(5)
+
+    /// Clicks the element a handle addresses.
+    ///
+    /// **The box is re-derived immediately before the click**, never taken from the read that handed out
+    /// the handle: the page may have scrolled or re-laid-out in between, so re-deriving is the correctness
+    /// step rather than an optimisation. The result carries the point that was clicked, so a mis-click is
+    /// diagnosable from the answer instead of mysterious.
+    public func agentClick(itemID: SidebarItemID, handle: String, clickCount: Int) async throws -> AgentPageClick {
+        let tab = try agentActableTab(itemID)
+        let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        let point = Self.centre(of: element.box)
+        tab.sendClick(at: point, clickCount: clickCount)
+        return AgentPageClick(handle: handle, role: element.role, point: point, clickCount: clickCount)
+    }
+
+    /// Types `text` into the element a handle addresses, one character at a time.
+    ///
+    /// Focus is taken by clicking the element's re-derived box before anything is typed, because a
+    /// character event goes to whatever the page has focused and an unfocused page drops all of them. Each
+    /// character of `text` becomes one ``EngineKeyEvent/Kind/char`` event; the count actually sent is
+    /// carried back, and the limits of the character-carrying path are documented on ``AgentPageActing``
+    /// rather than enforced here.
+    public func agentTypeText(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
+        let tab = try agentActableTab(itemID)
+        let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        tab.sendClick(at: Self.centre(of: element.box), clickCount: 1)
+
+        var sent = 0
+        for character in text {
+            // Non-ASCII is sent as characters too — the limit is documented, not enforced by dropping or
+            // folding what the caller asked to type, which would be the silent mangling to avoid.
+            tab.sendKey(EngineKeyEvent(kind: .char, character: String(character), keyCode: 0, modifiers: []))
+            sent += 1
+        }
+        return AgentPageTyping(handle: handle, role: element.role, characterCount: sent)
+    }
+
+    /// The preconditions every page action shares, in the order that gives the most useful answer first:
+    /// the item must exist, be the session's own, be a page, and have a live browser.
+    ///
+    /// Extracted so the two verbs cannot drift apart in *which* tab they consider actable — the failure
+    /// that would make typing reach somewhere clicking could not.
+    private func agentActableTab(_ itemID: SidebarItemID) throws -> any EngineTab {
+        guard let item = workspace.item(itemID) else { throw AgentPageActionError.noSuchItem(itemID) }
+        guard isInAgentSpace(itemID) else { throw AgentPageActionError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageActionError.notAPage(itemID) }
+        // A tab with no browser is refused, not given one — the same decision the reads make, and for the
+        // same reason: this capability does not include making the browser fetch anything.
+        guard let tab = tabsByItem[itemID] else { throw AgentPageActionError.noBrowser(itemID) }
+        return tab
+    }
+
+    /// Re-derives the element's current box, or throws the typed error for whichever absence it is:
+    /// no answer at all is ``AgentPageActionError/timedOut(_:)``, and an answered "no such element" —
+    /// the staleness signal — is ``AgentPageActionError/noSuchHandle(_:)``.
+    private func reDeriveBox(
+        tab: any EngineTab,
+        itemID: SidebarItemID,
+        handle: String
+    ) async throws -> EngineElementBox {
+        guard let report = await tab.requestElementBox(handle: handle, timeout: Self.agentPageActionTimeout) else {
+            throw AgentPageActionError.timedOut(itemID)
+        }
+        guard let element = report.slot.element else { throw AgentPageActionError.noSuchHandle(handle) }
+        return element
+    }
+
+    /// The centre of a box: the point a click is aimed at.
+    private static func centre(of box: EngineElementHandles.Box) -> EnginePoint {
+        EnginePoint(x: box.x + box.width / 2, y: box.y + box.height / 2)
+    }
+}

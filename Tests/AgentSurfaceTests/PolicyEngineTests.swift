@@ -259,7 +259,7 @@ final class PolicyEngineTests: XCTestCase {
 
     // MARK: The acting verbs — the first verbs that change the browser
 
-    /// The eight acting verbs' mappings, kept as a literal so a drift in the engine fails here rather
+    /// The ten acting verbs' mappings, kept as a literal so a drift in the engine fails here rather
     /// than passing silently. A tool whose capability is missing is a verb nothing authorizes, which is
     /// a verb that walks around the boundary; a tool mapped to the wrong capability is a verb and its
     /// authority drifted apart. This is the same contract as ``expectedToolCapabilities``, applied to
@@ -274,6 +274,8 @@ final class PolicyEngineTests: XCTestCase {
         "get_page_text": .readPage,
         "get_distilled_dom": .readPage,
         "get_element_handles": .readPage,
+        "click": .actPage,
+        "type_text": .actPage,
     ]
 
     func testEveryActingToolMapsToExactlyOneCapability() {
@@ -304,6 +306,30 @@ final class PolicyEngineTests: XCTestCase {
     func testTheTabVerbsAllRequireTheOwnTabCapability() {
         for tool in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab"] {
             XCTAssertEqual(PolicyEngine.capability(forTool: tool), .actTabsOwn)
+        }
+    }
+
+    /// The two **page-acting** verbs need `act:page`, a different authority from the tab verbs': changing
+    /// which tab exists is not the same reach as driving the page inside one. Mapping either to
+    /// `act:tabs(own)` would let a session that may open and close tabs also drive pages, and mapping
+    /// either to `read:page` would let a read reach the page's controls — neither is right, and both are
+    /// asserted rather than assumed.
+    func testThePageActingVerbsRequireThePageCapability() {
+        for tool in ["click", "type_text"] {
+            XCTAssertEqual(
+                PolicyEngine.capability(forTool: tool), .actPage,
+                "\(tool) drives the page inside a tab, so it is gated by act:page and not by a tab authority"
+            )
+            XCTAssertEqual(
+                engine.evaluate(request(tool, .actPage), grant: grant(.actPage)),
+                .allow,
+                "act:page is a normal capability: held means allowed"
+            )
+            let decision = engine.evaluate(request(tool, .actPage), grant: grant(.actTabsOwn))
+            guard case .deny(let missing, _) = decision else {
+                return XCTFail("\(tool) must be refused without act:page: \(decision)")
+            }
+            XCTAssertEqual(missing, .actPage, "the denial names the capability that would allow it")
         }
     }
 
@@ -404,7 +430,7 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(missing, .navigateFile)
     }
 
-    /// An end-to-end pass over the acting grant: every one of the eight verbs it is minted for is
+    /// An end-to-end pass over the acting grant: every one of the ten verbs it is minted for is
     /// allowed, with a normal URL for `navigate`. This is the mirror of
     /// ``testTheReadOnlyGrantAllowsEveryShippedTool`` for the verbs that change the browser.
     func testTheActingGrantAllowsEveryActingVerbItCovers() {
@@ -418,12 +444,14 @@ final class PolicyEngineTests: XCTestCase {
             ("get_page_text", .readPage, nil),
             ("get_distilled_dom", .readPage, nil),
             ("get_element_handles", .readPage, nil),
+            ("click", .actPage, nil),
+            ("type_text", .actPage, nil),
         ]
         for call in calls {
             XCTAssertEqual(
                 engine.evaluate(request(call.tool, call.capability, url: call.url), grant: acting),
                 .allow,
-                "\(call.tool) is one of the eight the acting grant is minted for, so it must work without further escalation"
+                "\(call.tool) is one of the ten the acting grant is minted for, so it must work without further escalation"
             )
         }
     }

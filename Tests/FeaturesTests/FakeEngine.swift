@@ -79,6 +79,8 @@ final class FakeEngineTab: EngineTab {
         case evaluateJavaScript(String)
         case find(String, forward: Bool, matchCase: Bool)
         case setMuted(Bool)
+        case sendKey(EngineKeyEvent)
+        case sendClick(EnginePoint, clickCount: Int)
         case close
     }
 
@@ -187,6 +189,32 @@ final class FakeEngineTab: EngineTab {
         return elementHandles
     }
 
+    /// The slots this page returns from `requestElementBox`, in order.
+    ///
+    /// An empty list is "the page never answers" — the timeout path, the same default the reads have. A slot
+    /// with `found == false` models a handle the page no longer carries. When the list has more than one
+    /// entry it is consumed as calls arrive and the **last one repeats**, which is what lets a test move the
+    /// box between two re-derivations and prove the second is the one the click used.
+    var elementBoxSlots: [EngineElementBoxSlot] = []
+    /// The handles the controller asked to re-derive, in order — the element read's counterpart of
+    /// ``requestedHandleBudgets``, proving the re-derivation actually happened and for which handle.
+    private(set) var requestedElementBoxHandles: [String] = []
+
+    /// Re-derives the fake page's box for one handle.
+    ///
+    /// The re-derivation is the point of the seam, so the fake models it as a *fresh* answer each call rather
+    /// than a cached box: a test that never changed the value would not exercise the difference between the
+    /// box a read returned and the box at action time.
+    func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? {
+        requestedElementBoxHandles.append(handle)
+        // An empty list means the page never answers — the timeout path — and it is modelled *without*
+        // sleeping, because the controller owns its own multi-second budget and a test that honoured it
+        // literally would idle for five seconds to prove nothing the empty answer does not.
+        guard !elementBoxSlots.isEmpty else { return nil }
+        let slot = elementBoxSlots.count == 1 ? elementBoxSlots[0] : elementBoxSlots.removeFirst()
+        return EngineElementBoxReport(nonce: "fake-box", slot: slot)
+    }
+
     func load(_ url: URL) { calls.append(.load(url)) }
     func reload(ignoringCache: Bool) { calls.append(.reload(ignoringCache: ignoringCache)) }
     func stopLoading() { calls.append(.stopLoading) }
@@ -201,6 +229,10 @@ final class FakeEngineTab: EngineTab {
     func setMuted(_ muted: Bool) {
         isMuted = muted
         calls.append(.setMuted(muted))
+    }
+    func sendKey(_ event: EngineKeyEvent) { calls.append(.sendKey(event)) }
+    func sendClick(at point: EnginePoint, clickCount: Int) {
+        calls.append(.sendClick(point, clickCount: clickCount))
     }
     func close() { calls.append(.close) }
 }

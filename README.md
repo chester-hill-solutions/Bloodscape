@@ -66,7 +66,7 @@ split came from. The evidence is in the repo.
 | **Blocking waits** | `wait_for_navigation` — waits for a tab to settle and returns **evidence** (url, title, `is_loading`, `timed_out`, a timestamp), not a bare boolean. This is what gives a **stdio** client the act loop: the loopback port can be *told* an event, stdio cannot, so for that client a blocking call is the only way to "navigate and wait" |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **748 tests (597 XCTest + 151 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
+| **Delivery discipline** | `./scripts/check.sh` → **781 tests (619 XCTest + 162 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
 
 **Not built yet, and deliberately recorded rather than implied:** there is no multi-window (so `⌘N` is
 disabled) and no permission prompts. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
@@ -80,15 +80,17 @@ events that arrive with their own surfaces (`title_changed`, `download_started`,
 `agent_action_completed`). The agent's **read family** has begun: `get_distilled_dom` returns a page's
 title, language, headings and links, on the console channel `get_page_text` proved — and
 `get_element_handles` returns the page's addressable elements (role, text and a box) as handles that are
-stable only while the DOM is, so an agent can **find** what to act on. What remains is the acting half that
-makes this competitive with Playwright: `click` and `type_text` (§10 step 5).
+stable only while the DOM is, so an agent can **find** what to act on — and `click` / `type_text` act on them
+with **real input events** through Chromium's own input pipeline, which is what makes this competitive with
+Playwright rather than a script pretending to be a person. **That claim is tested at the seam and not yet
+observed in a live page** — `HANDOVER.md` §8, item 1.
 
 ## Try it
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 748 tests
+./scripts/check.sh                      # engine seam + build + 781 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

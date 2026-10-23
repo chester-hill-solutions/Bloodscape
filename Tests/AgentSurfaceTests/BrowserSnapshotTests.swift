@@ -759,12 +759,12 @@ final class BrowserSnapshotTests: XCTestCase {
         let page = AgentPageElements(
             elements: [
                 .init(
-                    handle: "1",
+                    handle: "eh_1",
                     role: "button",
                     text: text,
                     box: .init(x: 12.5, y: 40, width: 100, height: 24)
                 ),
-                .init(handle: "2", role: "link", text: "Docs", box: nil),
+                .init(handle: "eh_2", role: "link", text: "Docs", box: nil),
             ],
             isTruncated: true
         )
@@ -788,7 +788,7 @@ final class BrowserSnapshotTests: XCTestCase {
 
         let elements = try XCTUnwrap(payload["elements"] as? [[String: Any]])
         XCTAssertEqual(elements.count, 2)
-        XCTAssertEqual(elements[0]["handle"] as? String, "1")
+        XCTAssertEqual(elements[0]["handle"] as? String, "eh_1")
         XCTAssertEqual(elements[0]["role"] as? String, "button")
         XCTAssertEqual(elements[0]["text"] as? String, text, "page text must come back byte-for-byte")
         let box = try XCTUnwrap(elements[0]["box"] as? [String: Any])
@@ -818,5 +818,62 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertTrue(payload.keys.contains("elements"), "an empty list is `[]`, not a missing field")
         XCTAssertEqual((payload["elements"] as? [Any])?.count, 0)
         XCTAssertEqual(payload["truncated"] as? Bool, false)
+    }
+
+    // MARK: Page actions
+
+    /// The click result is **evidence**, and labelled page content: the handle is the page's, and the role
+    /// and point are what the page reported at click time. A caller reads them to diagnose a mis-click, and
+    /// none of it is an instruction.
+    func testPageClickResultCarriesTheEvidenceAndIsPageContent() throws {
+        let click = AgentPageClick(
+            handle: "eh_3",
+            role: "button",
+            point: EnginePoint(x: 12.5, y: 40),
+            clickCount: 2
+        )
+
+        let result = BrowserSnapshot.pageClick(
+            tool: "click",
+            itemID: SidebarItemID(rawValue: "si_a"),
+            click: click,
+            note: "Clicked."
+        )
+
+        XCTAssertEqual(result.tool, "click")
+        XCTAssertEqual(
+            result.provenance, .pageContent,
+            "the handle, role and point are the page's, so a caller must be warned before trusting them"
+        )
+
+        let payload = try object(from: result)
+        XCTAssertEqual(payload["tab_id"] as? String, "si_a")
+        XCTAssertEqual(payload["handle"] as? String, "eh_3")
+        XCTAssertEqual(payload["role"] as? String, "button")
+        XCTAssertEqual(payload["x"] as? Double, 12.5)
+        XCTAssertEqual(payload["y"] as? Double, 40)
+        XCTAssertEqual(payload["click_count"] as? Int, 2)
+    }
+
+    /// The typing result reports how many character events were sent — a fact about the *action*, not a
+    /// promise about the page — beside the page-authored handle and role.
+    func testTypeTextResultCarriesTheSentCountAndIsPageContent() throws {
+        let typing = AgentPageTyping(handle: "eh_4", role: "textbox", characterCount: 5)
+
+        let result = BrowserSnapshot.typeText(
+            tool: "type_text",
+            itemID: SidebarItemID(rawValue: "si_a"),
+            typing: typing,
+            note: "Typed 5 characters."
+        )
+
+        XCTAssertEqual(result.tool, "type_text")
+        XCTAssertEqual(result.provenance, .pageContent)
+
+        let payload = try object(from: result)
+        XCTAssertEqual(payload["tab_id"] as? String, "si_a")
+        XCTAssertEqual(payload["handle"] as? String, "eh_4")
+        XCTAssertEqual(payload["role"] as? String, "textbox")
+        XCTAssertEqual(payload["characters"] as? Int, 5)
     }
 }

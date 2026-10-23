@@ -596,6 +596,69 @@ public enum BrowserSnapshot {
         var height: Double
     }
 
+    // MARK: Page actions
+
+    /// The result of a **page action** — evidence of what was clicked, not a boolean.
+    ///
+    /// `provenance: .pageContent`, on the same argument the element read makes: the `role` the page
+    /// reported, the point the page laid the element out at, and the page's own handle are all
+    /// page-authored. Returning them is what makes a mis-click diagnosable — a bare `true` would hide the
+    /// one fact that tells a caller it aimed at the wrong thing.
+    public static func pageClick(
+        tool: String,
+        itemID: SidebarItemID,
+        click: AgentPageClick,
+        note: String
+    ) -> ToolResult {
+        let payload = PageClickPayload(
+            tab_id: itemID.rawValue,
+            handle: click.handle,
+            role: click.role,
+            x: click.point.x,
+            y: click.point.y,
+            click_count: click.clickCount
+        )
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct PageClickPayload: Encodable {
+        var tab_id: String
+        var handle: String
+        var role: String
+        /// The centre of the re-derived box — the point the mouse events were sent to.
+        var x: Double
+        var y: Double
+        var click_count: Int
+    }
+
+    /// The result of a **typing action** — evidence of what was typed into, and how much was sent.
+    ///
+    /// `characters` describes the *action* rather than the page: it is how many key events we sent, not a
+    /// promise about what the page received. The limits of that path are documented on the tool itself.
+    /// The handle and role are page-authored, which is why the result is `.pageContent`.
+    public static func typeText(
+        tool: String,
+        itemID: SidebarItemID,
+        typing: AgentPageTyping,
+        note: String
+    ) -> ToolResult {
+        let payload = TypeTextPayload(
+            tab_id: itemID.rawValue,
+            handle: typing.handle,
+            role: typing.role,
+            characters: typing.characterCount
+        )
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct TypeTextPayload: Encodable {
+        var tab_id: String
+        var handle: String
+        var role: String
+        /// How many character events were sent — not a promise about what the page received.
+        var characters: Int
+    }
+
     // MARK: Wait for navigation
 
     /// The **evidence** a blocking wait came back with (`AGENT-SURFACE.md` §5: "return *evidence* (the

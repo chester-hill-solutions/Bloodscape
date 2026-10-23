@@ -225,6 +225,24 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "click",
+            title: "Click an element",
+            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."}},"required":["tab_id","handle"]}"#,
+            // The result echoes the page's own handle and the element's role as re-derived at click time,
+            // so a mis-click is diagnosable — and both are page-authored, which is why this is flagged.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "type_text",
+            title: "Type into an element",
+            summary: "Type text into an element a tab's page offers, one character per key event — non-ASCII and input-method composition are not reliable, and whether the element is editable is not checked.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"handle":{"type":"string","description":"The element to type into, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"text":{"type":"string","description":"The characters to send, one key event each. Non-ASCII is not reliable and IME composition is not simulated; typing into a non-editable element is a no-op the page performs."}},"required":["tab_id","handle","text"]}"#,
+            // The result echoes the page's own handle and the element's role as re-derived before typing,
+            // which are page-authored — the same warning the other page-acting verb carries.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "open_tab",
             title: "Open tab",
             summary: "Open a new tab, optionally at a URL and in a chosen space.",
@@ -365,6 +383,12 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "click":
+            return validateClick(arguments)
+
+        case "type_text":
+            return validateTypeText(arguments)
+
         case "wait_for_navigation":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
                 .flatMap { id in
@@ -421,6 +445,12 @@ public enum ToolCatalog {
     /// `SidebarItem`; the doc is what is wrong there, not the code.)
     private static let tabIDPrefixes = ["si_", "tb_"]
     private static let profileIDPrefix = "pf_"
+    /// The element-handle prefix (`AGENT-SURFACE.md` §3): a handle is opaque and prefixed by kind, which
+    /// is the only property this layer can check without knowing how handles are minted. A bare integer —
+    /// which is what the element script used to write — could not be validated at all here, which is why
+    /// the script now writes `eh_<n>`; the prefix is what turns "you passed a tab id" into a refusal the
+    /// caller can act on rather than a lookup that finds nothing.
+    private static let elementHandlePrefix = "eh_"
 
     private static let limitRange = 1...200
     /// Chosen to match the `default` advertised in the `limit` schema, and asserted equal by
@@ -468,6 +498,15 @@ public enum ToolCatalog {
     /// same range and default, and `ToolCatalogTests` asserts the two agree.
     private static let elementHandleRange = 1...1_000
     private static let defaultElementHandles = 200
+
+    /// The two click counts a click may carry: 1 and 2.
+    ///
+    /// A double click is the only thing beyond a single one this pass supports, because a triple click is a
+    /// *selection* gesture rather than an activation, and advertising it would be a promise about the page
+    /// we cannot keep. The schema advertises the same range and default, and `ToolCatalogTests` asserts the
+    /// two agree — a silent disagreement would make `tools/list` a lie about the contract it publishes.
+    private static let clickCountRange = 1...2
+    private static let defaultClickCount = 1
 
     /// The budget for a blocking wait. Two minutes is a ceiling, not a target: a caller who waits that
     /// long on a local load has a page that is not coming, and the result says so (`timed_out`) rather
@@ -523,6 +562,29 @@ public enum ToolCatalog {
     /// An ID is its prefix *plus* something. `"tb_"` alone is a prefix, not an identifier.
     private static func hasIDPrefix(_ value: String, _ prefix: String) -> Bool {
         value.hasPrefix(prefix) && value.count > prefix.count
+    }
+
+    /// A required element handle: it must carry the `eh_` prefix the element script writes.
+    ///
+    /// The same shape as ``requireID(_:_:prefix:)`` and for the same reason: a value that is a handle's
+    /// shape is distinguishable from a tab id or a space id, and saying so — rather than looking the handle
+    /// up and reporting "no such element" — is the difference between "you passed the wrong kind of id" and
+    /// "that element is gone", which need different repairs.
+    private static func requireHandle(_ field: String, _ raw: String?) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        guard hasIDPrefix(value, elementHandlePrefix) else { return .failure(.notAnID(field, value)) }
+        return .success(value)
+    }
+
+    /// The `text` argument of `type_text`, which is **content** rather than an identifier or a filter.
+    ///
+    /// Deliberately **not trimmed**, unlike every other required field in this catalogue: a leading or
+    /// trailing space is a character the caller asked to type, and trimming it would be the silent mangling
+    /// the verb's own documentation promises to avoid. Only a truly empty string is refused, as a call that
+    /// names nothing to type.
+    private static func requireText(_ field: String, _ raw: String?) -> Result<String, ToolArgumentError> {
+        guard let value = raw, !value.isEmpty else { return .failure(.missing(field)) }
+        return .success(value)
     }
 
     /// A URL has to be *absolute*: `URL(string:)` alone accepts `"example.com"` and even
@@ -650,6 +712,20 @@ public enum ToolCatalog {
         return .success(number)
     }
 
+    /// The `click_count` argument of `click`, defaulting to a single click.
+    ///
+    /// Its own helper for the same reason the budgets have theirs: the range is `1...2`, not any of the
+    /// count or byte ranges, and the failure has to name that range at the moment a caller is fixing the
+    /// call. An absent count normalises to `1` so nothing downstream has to interpret "absent".
+    private static func optionalClickCount(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultClickCount) }
+        guard let number = Int(value) else { return .failure(.unknownValue("click_count", value)) }
+        guard clickCountRange.contains(number) else {
+            return .failure(.outOfRange("click_count", number, clickCountRange))
+        }
+        return .success(number)
+    }
+
     private static func optionalTimeoutMs(_ raw: String?) -> Result<Int, ToolArgumentError> {
         guard let value = trimmed(raw) else { return .success(defaultNavigationTimeoutMs) }
         guard let number = Int(value) else { return .failure(.unknownValue("timeout_ms", value)) }
@@ -748,6 +824,48 @@ public enum ToolCatalog {
         return .success(["tab_id": id, "to": destination])
     }
 
-    /// The one new tool that returns page content. `max_bytes` is filled in whenever it is absent, so
-    /// the byte budget the caller gets is always the one `tools/list` advertised.
+    /// `click` takes a tab, an element handle and an optional click count. The handle is checked for its
+    /// `eh_` shape here rather than looked up: whether the element still exists is a fact about the page,
+    /// and the action seam is where that question belongs — it answers with `noSuchHandle`.
+    private static func validateClick(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let handle = requireHandle("handle", arguments["handle"])
+        let count = optionalClickCount(arguments["click_count"])
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = handle { return .failure(error) }
+        if case .failure(let error) = count { return .failure(error) }
+
+        guard case .success(let id) = tabID,
+              case .success(let element) = handle,
+              case .success(let clicks) = count
+        else {
+            return .failure(.missing("handle"))
+        }
+        return .success(["tab_id": id, "handle": element, "click_count": String(clicks)])
+    }
+
+    /// `type_text` takes a tab, a handle and the text to send. The text is required and is kept verbatim —
+    /// see ``requireText(_:_:)`` — and the click count is not a thing typing has, so it is not accepted.
+    private static func validateTypeText(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let handle = requireHandle("handle", arguments["handle"])
+        let text = requireText("text", arguments["text"])
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = handle { return .failure(error) }
+        if case .failure(let error) = text { return .failure(error) }
+
+        guard case .success(let id) = tabID,
+              case .success(let element) = handle,
+              case .success(let body) = text
+        else {
+            return .failure(.missing("text"))
+        }
+        return .success(["tab_id": id, "handle": element, "text": body])
+    }
 }

@@ -45,4 +45,25 @@ final class EngineTabDefaultsTests: XCTestCase {
     func testFindHasADefaultSoABackendNeedNotWriteOne() {
         DefaultTab().find("crab", forward: true, matchCase: false)
     }
+
+    /// W4: the input defaults are honest. A backend with no way to send input must not have to write a
+    /// method that lies, so ``EngineTab/sendKey(_:)`` and ``EngineTab/sendClick(at:clickCount:)`` are no-ops
+    /// — the page simply does not see the event, which is the truthful outcome. `DefaultTab` writes neither,
+    /// so this exercises exactly the seam's defaults; that it compiles at all is the guarantee.
+    func testABackendThatCannotSendInputNeedNotWriteAnInputMethodAndClaimsNothing() {
+        let tab = DefaultTab()
+        // There is deliberately nothing to observe: a no-op that recorded or returned something would be the
+        // claim this default exists to avoid.
+        tab.sendKey(EngineKeyEvent(kind: .char, character: "a", keyCode: 0, modifiers: []))
+        tab.sendClick(at: EnginePoint(x: 10, y: 20), clickCount: 1)
+    }
+
+    /// W5: the box re-derivation default is honest too. A backend that cannot measure an element reports
+    /// `nil` — "not obtainable" — and **not** a fabricated `found: false`, which would be a *claim* that the
+    /// handle no longer addresses anything. The two are different facts, and collapsing them is the error
+    /// this default is written to avoid.
+    func testABackendThatCannotReDeriveABoxReportsNotObtainable() async {
+        let box = await DefaultTab().requestElementBox(handle: "eh_1", timeout: .milliseconds(1))
+        XCTAssertNil(box, "a backend that cannot measure must say so, not invent an absence")
+    }
 }
