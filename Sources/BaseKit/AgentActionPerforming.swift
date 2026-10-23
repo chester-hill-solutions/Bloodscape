@@ -1,0 +1,87 @@
+import Foundation
+
+/// What the agent surface needs in order to **change** the browser, expressed where the surface can
+/// see it.
+///
+/// The same seam as `AgentSurfaceControlling`, and for the same reason: `AGENT-SURFACE.md` §9 makes
+/// `AgentSurface` a leaf, so it cannot name `BrowserController`, and letting `Features` into the
+/// surface's dependency graph would put a tool-serving module inside the window.
+///
+/// **Every method here is the operation the menu already performs** (§2, "one registry, many
+/// surfaces"). The conformance calls the controller's own mutation methods, so an agent's `close_tab`
+/// and a human's ⌘W go down one code path — which is what makes undo, persistence and the
+/// last-pane rule apply to both without being reimplemented. A second mutation path is how the two
+/// drift apart, and the drift shows up as an agent that can do something the menu cannot.
+///
+/// `@MainActor` because the model is main-actor state: a caller on another queue hops to the main
+/// actor, exactly as the read-only tools already do to read state.
+@MainActor
+public protocol AgentActionPerforming: AnyObject {
+
+    /// Opens a tab, optionally at a URL and in a chosen space, and returns the new item's id so the
+    /// caller can act on it.
+    ///
+    /// `spaceID` defaults to the active space. It is an explicit parameter because the tool advertises
+    /// `space_id`, and an advertised argument the implementation ignores is the exact class of lie this
+    /// codebase keeps finding — `OpenTabEdit` already carried a space, so honouring it was cheaper than
+    /// removing it.
+    ///
+    /// There is deliberately **no tier argument**: opening into Favourites or Pinned is what
+    /// `agentMoveTab` is for, and two ways to set a tier is how they drift.
+    @discardableResult
+    func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID
+
+    /// Navigates an existing item to a URL.
+    func agentNavigate(itemID: SidebarItemID, to url: URL) throws
+
+    /// Closes a tab by **archiving** it, which is reversible — and that is the reason an agent's
+    /// close needs no confirmation prompt: §12's L3 is for the irreversible, and this is not.
+    func agentCloseTab(itemID: SidebarItemID) throws
+
+    /// Sets pinned state explicitly.
+    ///
+    /// **Idempotent, unlike the menu's Pin/Unpin toggle** — and the asymmetry is deliberate. A person
+    /// can see which way a toggle will go; an agent cannot, so a tool that flipped a state it could
+    /// not read would make the same call mean two different things across two runs.
+    func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws
+
+    /// Moves a tab to a tier. One edit, one undo entry.
+    func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws
+}
+
+/// Why an action could not be performed.
+///
+/// Typed, and separate from `ToolCallError` (which lives in `AgentSurface`), because this is the
+/// vocabulary of the *model* — the surface maps it to whatever it tells a caller.
+public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertible {
+    case noSuchItem(SidebarItemID)
+    /// A tab exists in the model but is not open in a pane, so there is nothing to close. Archiving a
+    /// background tab is a real want that this pass does not implement; saying so is better than a
+    /// silent no-op that looks like success.
+    case notOpenInPane(SidebarItemID)
+    /// The product rule from `Workspace.canClosePane`: a window keeps something to show.
+    case lastTab
+    case noActiveSpace
+    case noSuchSpace(SpaceID)
+    case openFailed
+    case moveFailed
+
+    public var description: String {
+        switch self {
+        case .noSuchItem(let id):
+            "No tab with id \(id). Call list_tabs to see the ids that exist."
+        case .notOpenInPane(let id):
+            "Tab \(id) is not open in a pane, so there is nothing to close. This surface can only close tabs that are open."
+        case .lastTab:
+            "The last tab in a window cannot be closed — the window would have nothing to show."
+        case .noActiveSpace:
+            "There is no active space to open a tab in."
+        case .noSuchSpace(let id):
+            "No space with id \(id). Call list_spaces to see the ids that exist."
+        case .openFailed:
+            "The tab could not be opened."
+        case .moveFailed:
+            "The tab could not be moved."
+        }
+    }
+}

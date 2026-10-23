@@ -72,5 +72,13 @@ let package = Package(
             name: "AgentSurfaceTests",
             dependencies: ["AgentSurface", "BaseKit", "EngineBridge"]
         ),
+
+        // `Features` had no test target and there was no engine double anywhere in the repo, so
+        // the controller's mutating path could only be verified by hand. The fake engine this
+        // target carries is what makes that path drivable (W2).
+        .testTarget(
+            name: "FeaturesTests",
+            dependencies: ["Features", "BaseKit", "EngineBridge", "UI"]
+        ),
     ]
 )

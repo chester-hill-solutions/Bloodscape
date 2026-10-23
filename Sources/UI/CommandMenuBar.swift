@@ -142,6 +142,7 @@ public struct CommandMenuBar: Commands {
         }
     }
 
+
     @ViewBuilder
     private func menu(_ category: CommandCategory) -> some View {
         ForEach(registry.commands(in: category)) { command in

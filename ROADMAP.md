@@ -186,15 +186,61 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   instance's network service and renderer with it; and the known CefSwift main-thread races
   (`BrowserClient.swift:404-405`) print continuously, which is exactly the shape of a lock
   inversion. Relaunch without any `pkill` in play, and with the GPU disabled, to separate them.
-- **⌘W does nothing, and fixing it is a menu-group change rather than a one-liner.** The File menu
-  declares "Close Window" (`cmd.closeWindow`, inert) and it precedes SwiftUI's own "Close", so the
-  dead item wins the key equivalent. Implementing it as *close the window* would be worse than
-  leaving it dead: with `cmd.newWindow` also unimplemented, ⌘W would appear to quit the browser and
-  leave no way back except the Dock. The right fix is the Arc behaviour — claim the group and bind
-  ⌘W to `cmd.archiveTab`, which already exists and is precisely what the Archive subsystem is for —
-  together with a decision for `cmd.newWindow`. ⌘M and ⌃⌘F *have* been implemented
-  (`miniaturize`, `toggleFullScreen`), because those were shadowing working SwiftUI items with
-  inert ones and both are trivially reversible.
+
+  **Two window-loss mechanisms, both measured — and neither was the original report.** The report that
+  started this ("it keeps closing") turned out to be a misattributed keystroke: the person had tabbed to
+  another application, so the ⌘W they pressed went to *that* window. Normal macOS behaviour, and worth
+  recording precisely because it is the kind of report that sends an investigation somewhere wrong. What
+  the investigation then found, by measurement rather than inference, is two real faults:
+
+  1. **⌃⌘F (`cmd.toggleFullScreen`) destroys the window and it never comes back.** Sampled per second:
+     `count of windows` goes `1 → 2 → 0`, and `CGWindowList` — independent of the accessibility tree, so
+     this is not an a11y artefact — reports *no windows owned by the pid*, while `NSRunningApplication`
+     says `hidden=false, active=true, activationPolicy=regular`. A live app that cannot be seen, and
+     unrecoverable by relaunching because ⌘N is unimplemented. Worse, macOS *saves* that state
+     (`~/Library/Saved Application State/…savedState`, timestamped to the second of the test), so every
+     later launch restores a windowless app. Recovery: delete that directory. **Not fixed** — fullscreen
+     on this stack needs its own pass; until then the toggle is one keystroke away from losing the window.
+  2. **Closing a tab destroyed the window — root-caused and fixed.** `CefEngineTab.close()` called
+     `browser.close(force: true)` → CEF's `close_browser`, which tears down the window hosting its view —
+     and that window is **ours**. Localised by instrumenting the dispatch: the model was right every time
+     (`panes` 2 → 1, the tab reached the archive, `workspace.windows` stayed 1) while `count of windows`
+     went to 0. Isolated by bypassing one call: with `tab.close()` skipped, the window survives. Fixed by
+     detaching first — `browser.nativeView?.removeFromSuperview()` — so CEF's teardown has no window to
+     reach. Verified over four consecutive closes: `1 window | 3 → 2 → 1 → 1 → 1 panes`, window intact
+     throughout. This one is why an earlier session's `close_tab` verification passed a broken build: it
+     checked tab counts and never the window count.
+
+  What the first mechanism **eliminates** for the *other* observation: the network-service/GPU crash story
+  this entry originally proposed. The log's last write was 49 minutes before that window went, with no
+  crash, GPU or network-service lines near it, and a stray `pkill` would have taken the process too rather
+  than leaving it active. A *separate, still-unexplained* occurrence was seen once — 35 s with no window,
+  then the window returned on its own — so a third mechanism may exist; the two above are the ones that
+  reproduce on demand.
+- **Clicking into a pane's page now activates that pane — and the gesture for it never worked.**
+  `.onTapGesture { controller.activate(pane:) }` was already in the pane view, and it *never fired*:
+  each pane hosts a CEF `NSView`, which consumes mouse events, so SwiftUI was never consulted. The
+  visible effect was that the sidebar highlight, the omnibox and every keyboard command kept pointing
+  at whichever pane had been active before, while the person clicked somewhere else. Fixed by moving the
+  decision above AppKit's dispatch — `ActivatePaneOnClick`, a local event monitor that **returns the
+  event** so the page still gets the click (the opposite of `EscapeToDismiss`, deliberately). Verified
+  with real HID clicks: activates the clicked pane, no-ops on the pane already active, and ignores
+  clicks that land in no pane. Four tests in `FeaturesTests` cover the hit test; the monitor itself is
+  only verifiable live, which is why the live check above matters.
+- **⌘W now closes the active tab. (Resolved — and how it got there is the interesting part.)** A
+  `.file` command carrying `cmd.archiveTab`'s implementation holds ⌘W, titled "Close Tab": it archives
+  (recoverable with ⌘Z) and refuses on the last pane via `Workspace.canClosePane`. `cmd.closeWindow` —
+  which previously held ⌘W while doing nothing — is now in `unimplemented`, so that set finally has **no
+  exceptions**. Two wrong turns are recorded rather than deleted, because both were *plausible*: the first
+  fix blamed **key precedence** and moved the command's menu placement, which was wrong (measured
+  afterwards — plain ⌘W reaches the item wherever it sits; SwiftUI contributes a "Close" with **no** key
+  equivalent, and "Close All" is ⌥⌘W); and ⌘W appeared to "close the window" for a while, which was not a
+  key problem at all but the `tab.close()` fault recorded above. **A keystroke that did nothing, a
+  plausible explanation that fit, and a real bug underneath — separated only by measurement.**
+  `cmd.newWindow` is still unimplemented, which is what makes the fullscreen fault unrecoverable; a
+  "New Window" command is now the more valuable of the two. ⌘M and ⌃⌘F *are* implemented (`miniaturize`,
+  `toggleFullScreen`) — but see the ⌃⌘F entry above: `toggleFullScreen` is one keystroke away from losing
+  the window until fullscreen is actually supported.
 - **Eight more shortcut-bound commands are unimplemented** — ⌘N, ⌘S, ⌘P, ⌘F, ⌘G, ⇧⌘G, ⌃Tab and
   ⌃⇧Tab (⌘W and ⌘Q are accounted for above). Clicking one says so honestly in the status bar;
   pressing the key silently does nothing. A command that cannot honour its shortcut should not
@@ -335,9 +381,14 @@ guidance now reads: read `agent-surface.json` (not `DevToolsActivePort`) and key
 - **The audit log grows without rotation.** The in-memory ring is bounded at 2,000 entries; the file is
   deliberately append-only and unbounded, which is correct for an audit log and wrong for a file sitting
   in Application Support forever. Rotation is owed before this is used in anger.
-- **No mutating tool**, and therefore no undo integration.
-- **The surface is not visible.** There is no UI indication that a socket is listening — that
-  belongs with tier 2's controls (`AGENT-SURFACE.md` §7).
+- **No mutating tool**, and therefore no undo integration. (M5b.)
+- **The surface *is* visible now — on tier 2, which is where it matters.** This entry previously read
+  "there is no UI indication that a socket is listening". That is still true of **tier 1** and
+  deliberate: its boundary is the process and the socket's `0600` permissions, so §7 requires no
+  consent and no chrome. The indication §7 *does* require applies where a **port** makes the surface
+  reachable by something other than a process the user started, and that landed with M5a: a status-bar
+  indicator carrying the port and the live client count, a settings panel that states the condition and
+  reveals the token **once**, and a switch that ends every session and revokes the token.
 - **AppleScript parity is not started.**
 - **Playwright over CDP is now verified — by the field session.** `chromium.connectOverCDP`
   connected on the first try and drove an authenticated SPA end to end, and persistent cookies
@@ -362,6 +413,60 @@ guidance now reads: read `agent-surface.json` (not `DevToolsActivePort`) and key
   why it is written down rather than deleted: the *port* had been verified and the *file* had not,
   and the wrong field was the unchecked one (`ARCHITECTURE.md` §1, "As built (M4, read-only)";
   blocker 2 below).
+- **A CDP-created target lands in a CEF-owned top-level window, in the foreground — and bypasses the
+  offscreen host.** Observed while an external agent captured a dozen pages over CDP: calling
+  `Target.createTarget` (the *page-level* surface) produced separate top-level windows rather than
+  sidebar tabs, and each came to the front. Three windows were present at once — the user's `crab`
+  window plus windows CEF had minted for the agent's targets. The mechanism is CEF's, not a defect in
+  the model: a browser created with no `parent_view` gets **its own `NSWindow`** (`CefKit`, "parent_view
+  stays nil so CEF creates its own NSWindow"), and `Target.createTarget` defaults `background: false`
+  (foreground). It matters because CrabApp's entire focus-safety design lives in
+  `BrowserController.ensureBackgroundHost()` — an invisible window (`alphaValue = 0`,
+  `ignoresMouseEvents`, `.ignoresCycle`, deliberately never ordered front and *cannot become key*) —
+  which only the app's `ensureTab(for:)` path reaches; raw CDP never touches it. This is §1's "two
+  surfaces" mismatch in one observation: **creating tabs is a browser-level act performed over the
+  page-level surface.** A client-side mitigation exists (`background: true`, or drive tabs that already
+  exist), but the product fix is `AGENT-SURFACE.md` §8, "Agent tabs" — agent tabs born in the hidden
+  host and reclaimed with the session — not a client convention. Not fixed. Reproduction: call
+  `Target.createTarget` against a running build (one CDP connection is enough — no page script
+  required) and read `/json/list`; the new target appears with no `SidebarItem` behind it.
+- **An agent asked to *read the web* cannot do it on the authorized surface, so it must use CDP.**
+  The strongest finding of the second field session, and it is about **ordering** rather than a
+  missing feature. Every shipped tool is a read-only browser-model query, so there is **no navigate
+  and no read-a-page verb** (distilled DOM is step 6 per §10, and the accessibility tree is step 5).
+  An agent given "read these twelve pages" therefore has no authorized way to do it and no way to
+  avoid the unauthorized one — the surface `AGENT-SURFACE.md` §7 itself documents as having no grant,
+  no capability check and no audit. The blast radius today is small (a read can only talk the agent
+  into another read), but it means **the only channel for the product's main task is the one with no
+  boundary**: M5a's boundary governs a surface that cannot perform the task it exists for.
+  [`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2. **Implication for M5b's ordering:** a coarse
+  `get_page_text` is not an afterthought to the mutating verbs — until it exists, every real agent task
+  runs outside the boundary. It should land *with* the first mutating verb, not after it.
+- **`--auto-connect` does not find crab, and the reason is in the client.** `chrome-devtools-mcp` with
+  `--auto-connect` fails naming a *Chrome* path (`…/Google/Chrome/DevToolsActivePort`): it resolves the
+  Chrome channel's user-data dir, while crab publishes to its own support dir, so the two never meet.
+  Pointing the client at crab explicitly (`--browser-url http://127.0.0.1:<cdpPort>`, or bridging the
+  discovery file) attaches immediately. Not our bug, but a usability fact worth a client-facing line: a
+  client's default assumption is Chrome, not "whatever is publishing a port"
+  ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F3; guidance added to `AGENT-SURFACE.md` §7).
+- **Puppeteer's `newPage()` fails with a page target *present* — a second, distinct failure.** Not the
+  zero-target case above: here `about:blank` exists and the call still returns
+  `Failed to create a page for context (id = undefined)`. Same workaround (do not depend on `newPage`),
+  different trigger — and worth separating, because the "keep one target alive" idea that was rejected
+  for the zero-target case would not have helped here ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F5).
+- **A rebuild resets the whole drivable surface, not just the port.** Mid-session relaunch: `pid`
+  `65940 → 98256`, `cdpPort` `57896 → 63313`, and **every tab and window the agent had opened was
+  gone**. The port re-minting is documented above; this adds that a rebuild also discards what the agent
+  was driving, so a long agent run must tolerate "reconnect *and* lose your tabs", not only
+  "reconnect" ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F6).
+- **A client-side hook was used to make CDP discovery work, and it was a local misdirection.**
+  To work around the `--auto-connect` mismatch, the field session replaced
+  `~/Library/Application Support/Google/Chrome/DevToolsActivePort` with crab's port, keeping Chrome's
+  own file beside it as a backup. The effect: anything resolving *Chrome's* discovery file would attach
+  to crab's **unauthenticated** port instead — the same class of failure as §7's "second port nobody
+  remembers", reached from the other direction. **Reverted** — Chrome's own file is restored and nothing
+  points at crab. Recorded because the workaround a client *needs* is a client the app should be able to
+  point at itself, which is F3 ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F7).
 
 **Deliverables**
 - stdio MCP server; tools generated from the M2 registry.
@@ -382,18 +487,39 @@ guidance now reads: read `agent-surface.json` (not `DevToolsActivePort`) and key
 
 **Goal:** loopback HTTP, and **L0 policy** in place *before* the first mutating tool exists.
 
-**Deliverables**
-- MCP streamable HTTP on `127.0.0.1`; bearer token (Keychain, revocable per client);
-  `Host` + `Origin` validation; `Content-Type` enforcement; no CORS — the four non-negotiables
-  in `AGENT-SURFACE.md` §7.
-- Session IDs, rate limit, max sessions, listening indicator, kill switch.
-- Audit log (L4) and L0 deterministic policy on every tool call.
-- Mutating tools: `open_tab`, `navigate`, `close_tab`, `move_tab`, `pin_tab`.
+**Status: the safety half has landed; the mutating half has not. The ordering is the point — see the
+note at the end.**
 
-**Exit criteria:** a security review signs off that the four non-negotiables hold; a hostile
-page cannot reach the listener (DNS-rebinding and CSRF tests both fail closed).
+**Landed (M5a) — the boundary first, on the *existing* stdio transport, then the port:**
 
-**Depends on:** M4. **Never do this after the mutating tools exist.**
+- **L0 deterministic policy on every tool call**, enforced in the broker rather than in a harness
+  (§12.1 — a harness is a *client*, and authorization in a client is bypassed by any other client).
+  `PolicyRequest` **has no field capable of holding page content**, so a decision cannot be influenced
+  by whatever the agent just read. That is structural, not conventional.
+- **L4 audit log**: append-only JSONL, the arguments' **digest** rather than their values, and the
+  **transport** on every line, so a call can be attributed to the path it arrived on.
+- **MCP streamable HTTP on `127.0.0.1`** — loopback only, on an ephemeral port read back from the
+  kernel with `getsockname`, never assumed. Bearer token (256-bit, constant-time comparison, **in
+  memory only**: §7 forbids persisting it, and the Keychain is unusable unsigned, so the *shipping*
+  credential path is blocked on blocker 1 below). `Host` + `Origin` validation, `Content-Type`
+  enforcement, no CORS ever — the four non-negotiables of `AGENT-SURFACE.md` §7.
+- **Sessions and controls**: `Mcp-Session-Id`, max 4 concurrent sessions, a per-session rate limit, a
+  listening indicator in the status bar carrying the live client count, and a kill switch that ends
+  every session and revokes the token. `POST /mcp`, `GET /healthz`, `DELETE /mcp`; `GET /mcp` answers
+  `405` because SSE is deferred to M5b.
+
+**Remaining (M5b):** the mutating verbs — `open_tab`, `navigate`, `close_tab`, `move_tab`, `pin_tab`
+— and the events/SSE channel they need. **Blocked by this milestone's own rule**, and deliberately
+not reordered.
+
+**Exit criteria:** a security review signs off that the four non-negotiables hold; a hostile page
+cannot reach the listener (DNS-rebinding and CSRF tests both fail closed). The refusals themselves are
+**verified against the running app over a real socket**, not argued from the code — a foreign `Host`
+(421), a missing and a wrong token (401), a hostile `Origin` (403), a form content-type (415), and no
+`Access-Control-*` header on any response. The independent security *review* is still outstanding.
+
+**Depends on:** M4. **Never do this after the mutating tools exist** — upheld: the boundary landed
+before the first mutating tool exists, which is the whole reason the work was split 3a/3b.
 
 ---
 
@@ -402,6 +528,31 @@ page cannot reach the listener (DNS-rebinding and CSRF tests both fail closed).
 Split view · Spaces + `SpaceStyleEditor`/`WindowThemeUI` theming · Little Arc · Library
 (Easels/Notes/Documents) · Import from another browser · accessibility-tree addressing +
 `click`/`type_text` · distilled DOM · Boosts · Command Bar ranking · shortcuts education.
+
+**Planned: video fullscreen with two selectable scopes.**
+
+- **Fill pane/tab:** expand the video to fill its current pane (or the tab's content area
+  when unsplit), keeping neighbouring panes and browser navigation usable.
+- **Fill screen:** expand the video to the entire screen, hiding browser chrome and other
+  panes for immersive playback.
+- Make both choices discoverable from video/fullscreen controls, and allow switching between
+  them during playback. Video fullscreen is separate from the existing whole-window fullscreen
+  command (`⌃⌘F`).
+- **Acceptance:** verify both scopes in a single tab and in split view; switching scopes and
+  exiting with Escape or an exit control preserves playback position, the prior pane layout,
+  and the window's previous fullscreen state.
+
+**Planned: Picture-in-Picture for any tab and any content.**
+
+- Float any live tab — video, a webpage, or an interactive web app — in a movable, resizable,
+  always-on-top window. Keep the content interactive and running while using other tabs or apps.
+- Keep it above other windows and apps across desktop Spaces, including fullscreen apps, even
+  when Crab is in the background or its main window is minimised.
+- Preserve the same live tab, session, page state, and playback position when entering PiP or
+  returning to the browser. Closing the floating view returns the tab without closing or reloading it.
+- **Acceptance:** verify video and non-video tabs, interaction and resizing, switching tabs/apps
+  and Spaces, floating over fullscreen apps, and returning to the prior tab/pane layout without
+  losing state.
 
 This is where the Arc deep-dive pays off — see `re/DECOMPILE-TARGETS.md`. The three
 decompilations feed: command-bar ranking, the Boost execution contract, and space-theme colour
@@ -423,6 +574,25 @@ with the rule that every payload that ever works becomes a permanent test.
 
 ## Cross-cutting (continuous, not milestones)
 
+- **Visual verification is solved, and it should stop being a caveat.** Every milestone has carried
+  some version of "`screencapture` will not composite the window on this machine, so verify through
+  the a11y tree or the JSON on disk". That is no longer necessary: `spike/tools/cdp-drive.mjs` already
+  captures the rendered page with `Page.captureScreenshot`, dependency-free, and the renderer hands
+  out its own pixels — so the macOS compositing problem simply does not apply. Verified against a
+  running build: a real page was navigated, distilled (`title`/`lang`/headings/text/links), its AX
+  tree depth-limited to 38 nodes with 18 clickable handles, and the screenshot read back **as an
+  image**. Use it instead of inferring a UI state from a tree. Two limits worth knowing: it captures
+  the *page* viewport, not crab's own chrome (sidebar/omnibox/status bar still need the a11y tree),
+  and it needs CDP on, so it is a development and verification tool rather than a shipped feature.
+- **A synthesized click is not a click, and believing otherwise cost a false negative.**
+  `System Events`' `click at {x,y}` performs an **accessibility press** — it hit-tests the element at
+  that point and invokes its action. It does **not** generate a mouse event, so
+  `NSEvent.addLocalMonitorForEvents` never sees it, and a working click handler looked broken. Posting
+  a real HID event does (`CGEventCreateMouseEvent` + `CGEventPost(kCGHIDEventTap, …)` — the helper is
+  `real-click.sh` in the session scratch dir). The general rule worth keeping: **when the thing under
+  test is an event handler, the harness has to produce the event, not an equivalent-looking side
+  effect.** The false negative was indistinguishable from a real failure until the monitor was
+  instrumented and reported that it had never fired at all.
 - **CEF update cadence.** We own engine security patches now — the cost we accepted in
   `ARCHITECTURE.md` §1. Define a rebase cadence and a way to see how far behind `CEF_VERSION` we
   are. This is a standing obligation, not a task.
@@ -472,11 +642,21 @@ with the rule that every payload that ever works becomes a permanent test.
 
 ## Next three actions
 
-1. **Clear blocker 1** (Team ID) — external lead time, so start it now.
-2. **Build M0**: target split + `EngineBridge` protocols + `CefEngine`, with the spike rebuilt
-   behind the seam and the import guard in CI.
-3. **Then M1** (`SidebarItem` enum + stable IDs + `Storable*`), which is the real foundation —
-   the earlier the enum exists, the less gets rewritten.
+1. **M5b: a read verb first, then the mutating verbs + events.** A coarse `get_page_text` **first** —
+   on its own it is the difference between an authorized surface that can do the product's main task
+   and one that cannot: the field session had to reach for unauthenticated CDP to read a page at all
+   ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2) — then `open_tab` / `navigate` / `close_tab` /
+   `move_tab` / `pin_tab` and the SSE channel they need. Unblocked, and unblocked in the right order:
+   M5a's boundary is already enforced on both transports ahead of them.
+2. **Clear blocker 1** (the signing identity). External lead time, so start it now — and it is now
+   on the critical path for the agent surface too, not only for distribution: the tier-2 token is
+   in-memory in these builds precisely because the Keychain is unusable unsigned.
+3. **Chase the window-vanishing defect** (M3's top recorded gap). It does not block the agent path —
+   CDP and MCP both keep driving every page through it — but it does block "use it for a day", which
+   is M3's own exit criterion.
+
+(Completed since this list was written: M0 EngineBridge, M1 domain + persistence, M2 command
+registry, M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary.)
 
 ## Explicitly not now
 

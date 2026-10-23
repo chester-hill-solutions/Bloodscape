@@ -209,6 +209,31 @@ from an absence.
 An MCP server attached to a browser is **a key to every logged-in session the user has**.
 Treat it as a privileged capability, not a convenience.
 
+**Resolved (M5b): the surface can now *change* the browser, and the grant says so rather than
+implying it.** Until this milestone `SessionGrant.readOnly` was accurate, because every tool only
+read. The acting verbs need `act:tabs(own)`, so the broker mints `SessionGrant.acting` —
+`read:sidebar`, `read:page`, `act:tabs(own)`, and nothing else. Three consequences worth stating
+plainly rather than leaving to be discovered:
+
+- **A local agent that connects can change this browser. There is no confirmation prompt**, because
+  §12's L3 covers *irreversible* verbs and this pass has none: `close_tab` maps to **archive**, which
+  undoes with ⌘Z (verified — the same tab id returns). The capability is therefore the only gate, and
+  an approval flow is still owed before anything irreversible ships.
+- **Every mutation is the menu's mutation.** The verbs are dispatched to `BrowserController`'s own
+  operations — the ones ⌘W and Pin/Unpin call — so undo, persistence and the last-pane rule apply to
+  an agent exactly as to a person (§2, "one registry, many surfaces"). A second mutation path is how
+  the two drift, and the drift shows as an agent that can do something the UI cannot.
+- **`navigate:file` is deliberately not granted**, and the rule is about the **destination, not the
+  tool name**: any call carrying a `file:` URL resolves to `navigate:file` and is denied. That
+  generalisation is not theoretical — keying it on `navigate` left `open_tab` to
+  `file:///etc/hosts` **allowed**, which every unit test and review missed and a live call found.
+  `PolicyEngineTests.testOpenTabToAFileURLIsAlsoDenied` is the regression test.
+
+**Still not addressable: reading a page.** `get_page_text` was written alongside these verbs and is
+**not advertised**, because its engine read is asynchronous while the tool call path is synchronous —
+so it would be a verb in `tools/list` that can only fail, which is the advertised-contract lie this
+codebase keeps finding. It lands when the call handler grows an async form.
+
 **Non-negotiables**
 - **Off by default, and loopback by default.** stdio, or HTTP bound to `127.0.0.1`. A
   non-loopback bind is a separate, explicit, loudly-confirmed decision — see §7.
@@ -302,6 +327,18 @@ Mitigations, all mandatory at tier 2 and above:
 - **Rate limit and cap concurrent sessions.** One misbehaving agent must not wedge the UI.
 - **Audit log records the remote address and client identity**, not just the tool call.
 
+**As built (M4) — which of these exist, and which do not.** The **local** controls are all in: never
+auto-enabled, off by default and fail-closed on an unrecognised opt-in value, a visible indicator in
+the status bar carrying the live client count, a "disconnect all clients" action, a session cap of
+four, and a per-session rate limit. The audit log records the **transport** (`stdio` or `http`) on
+every line, so a call can be attributed to the path it arrived on.
+
+The **remote** controls — non-loopback bind with a confirmation dialog, mandatory TLS, tighter
+per-remote capability defaults, remote-address auditing — are deliberately **not built**. Tier 3 is
+deferred indefinitely (§4 S7), and a non-loopback bind is refused outright in this pass, so the
+failure mode these controls exist for is currently unreachable rather than unmitigated. Implementing
+a refusal is cheaper and safer than implementing the tier.
+
 ### The second port nobody remembers
 
 CEF's `--remote-debugging-port` is a *separate*, **completely unauthenticated** endpoint — by
@@ -393,6 +430,17 @@ relaunched, drop the cached port and ws URL and re-discover"; and key reconnecti
 not on the port. `DevToolsActivePort` remains CEF's own publication and the source
 `agent-surface.json` copies from — a client should not read it directly.
 
+**A client will not find crab by guessing at Chrome.** `chrome-devtools-mcp --auto-connect` fails
+against crab and names a *Chrome* path: it resolves the Chrome channel's user-data dir, while crab
+publishes to its own support dir, so the two never meet. Point the client at crab explicitly —
+`--browser-url http://127.0.0.1:<cdpPort>`, or feed it the port out of `agent-surface.json` — and it
+attaches on the first try ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F3). The general rule is worth
+stating because it will recur for every client: **a tool's default assumption is Chrome, not "whatever
+is publishing a port"**, so crab has to be named. This also removes the temptation that produced the
+worst client-side workaround of the session — replacing Chrome's own `DevToolsActivePort` with crab's
+port, which silently redirects Chrome tooling at crab's *unauthenticated* listener
+([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F7, since reverted).
+
 Two client-facing facts the field session measured, both recorded as **known gaps, not fixed**:
 
 - **`browserContext.newPage()` throws when the browser has zero page targets**
@@ -482,6 +530,51 @@ One design point is locked: `agent_cursor` is **both an explicit tool and implic
 callable for "look here", and `click` / `type_text` (step 5) draw it automatically, because §8
 makes visibility the **default**, not something a user has to request.
 
+### Agent tabs — a distinct, reclaimable surface (design decision)
+
+The first rule above ("everything the agent does is visible") needs a place for agent-opened tabs to
+*live*, not just a marking on them. The field session shows why: driving a dozen pages over CDP by
+calling `Target.createTarget` produced top-level windows beside the user's, not tabs in it — the
+page-level surface minting *browser-level* state (§1, "Two surfaces, deliberately"), which is the
+same mistake §7 records at rest when `browser.close()` leaves the navigated target behind. An agent
+run that puts tabs into a window the model doesn't own is neither attributable nor reclaimable.
+
+The model, and what each part reuses rather than invents:
+
+- **Provenance.** An agent-opened tab is an ordinary `SidebarItem` carrying agent provenance, so it
+  sorts into its **own sidebar section** rather than the user's unpinned tier. The sidebar already
+  carries an origin field "for provenance and permission decisions" (`BaseKit/SidebarItem.swift`),
+  and the tier taxonomy (`topApp | pinned | unpinned`) gains the agent grouping as a *view over
+  provenance*, not a fourth domain case.
+- **Birth in the offscreen host.** Agent tabs are created where nothing displays them —
+  `BrowserController.ensureBackgroundHost()`, the invisible window that "can neither flash on screen
+  nor take focus from the person" — and are addressed by `SidebarItemID` like any other tab (§3).
+  Creating a tab is therefore a *browser-level* act and must go through the model; it must not be
+  reachable as a side effect of a page-level CDP call (see the enforcement point below).
+- **An activity list, from the audit log.** §8's "running activity list" is a view over the **L4
+  append-only audit log** (tool, args digest, target IDs, outcome, timestamp) — the log already
+  exists and is enforced on the stdio path (§10, "Step 2, as built"); the missing piece is a
+  *surface*, not a store. `agent_cursor` marks *where* in the pane; the list marks *what*, in order.
+- **Click to view, without a second browser.** Selecting an agent tab in its section adopts it into a
+  pane: the existing `makeTab` / `retireBackgroundTab` pair already retires a background browser so
+  the pane can create its own — a controlled reload, deliberately, because windowed CEF cannot be
+  reparented across `NSWindow`s. The user watches the live tab, not a screenshot of it.
+- **Reclaim on session end.** Agent tabs are **session-scoped** and reclaimed when the transport
+  closes (§7), so "an agent used my browser" leaves a visible *and reversible* trace rather than a
+  stray tab.
+
+**Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
+request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw
+`Target.createTarget` on the CDP surface must either be **refused**, or **routed into the session's
+hidden host as an agent tab**. Which of those two it should be is a genuine open decision and is left
+open here; what is *not* open is that the current outcome — a CEF-owned top-level window, in the
+foreground — is one of the allowed ones.
+
+**Status: designed, not built.** What exists: the offscreen host, the provenance envelope, the audit
+log, the sidebar tiers, and the retire/adopt machinery. What does not: the agent grouping, the
+activity surface, session-scoped reclamation, and the enforcement point. Recorded here so the gap is
+a rule with a mechanism owed, not a preference — see `ROADMAP.md`, M4 known gaps.
+
 ## 9. Architecture impact
 
 Add one module next to `EngineBridge`, and keep it just as narrow:
@@ -509,7 +602,9 @@ honest way to ship it behind a flag.
 2. **stdio MCP + read-only `list_*` / `get_*` tools.** Zero network surface, zero risk.
 3. **Loopback HTTP transport (tier 2).** Token, `Host`/`Origin` validation, session IDs,
    the listening indicator and kill switch — *before* the first mutating tool exists, so the
-   enforcement is never retrofitted around working code.
+   enforcement is never retrofitted around working code. **Landed** (with 3a's boundary ahead of it —
+   see "Step 3, as built" below). SSE is deferred to step 4 (§4 S5); `GET /mcp` therefore answers
+   `405` with `Allow` rather than pretending to stream.
 4. **`open_tab` / `navigate` / `close_tab` + events.** The first useful act loop.
 5. **Accessibility tree + `click` / `type_text`.** Where it becomes competitive with
    Playwright, and where Arc's design choices are worth copying. `agent_cursor` (§8) lands with
@@ -539,16 +634,90 @@ envelope with the *first* tool is that retrofitting provenance onto a bare strin
 What this slice **does** include beyond the tools themselves: the **L0 policy engine and the L4 audit
 log**, enforced on the stdio path. A call naming a profile other than the session's is denied and
 recorded as `denied` — verified, not designed. What it deliberately does **not** include: any page
-content from any tool; authentication (§7 tier 1 needs none, and tier 2 is not built); *per-session*
-grants, because there is no approval flow yet to mint one, so the grant is fixed at the least it can
-be; any mutating tool; AppleScript parity. And the surface is not yet **visible** — there is no UI indication that a
-socket is listening, which belongs with tier 2's controls (§7, "Controls required before the port
-can be enabled"), not with a tier that needs no consent.
+content from any tool; authentication (§7 tier 1 needs none); *per-session* grants, because there is no
+approval flow yet to mint one, so the grant is fixed at the least it can be; any mutating tool;
+AppleScript parity. **And tier 1 is still not visible — deliberately.** This paragraph used to say the
+surface was not visible at all, which was true when it was written and is no longer: tier 2 landed its
+indicator with M5a (see "Step 3, as built"). The *tier-1 socket* still has none, and should not: its
+boundary is the process and the socket's `0600` permissions, so §7 puts the indication where a port
+makes the surface reachable by something other than a process the user started.
 
 The four decisions this slice locked are recorded where they bind: **D1** (ephemeral CDP port) in
 §7, "The second port nobody remembers"; **D2** (L0 policy engine, in-house) in §12; **D3** (the
 provenance envelope) in §11 rule 2 and here; **D4** (the Unix-domain-socket tier-1 channel) in §7,
 "How a spawned `crab-mcp` reaches a running browser".
+
+### Step 3, as built (M4, tier 2 + the L0 boundary)
+
+Step 3 landed in two halves **in this order**, and the order is the decision: **3a the boundary**
+first, enforced on the *existing* stdio transport, then **3b the port**. Building the port first
+would have added attack surface before the thing that governs it. That mattered here rather than in
+theory, because the injection channel was already open — `list_tabs` returns a page-authored title
+marked `pageContent`, so a page could already carry an instruction into an agent's context. The blast
+radius was small only because every tool was read-only. §10's rule ("enforcement before the first
+mutating tool") was therefore overdue, not merely next.
+
+**3a — the boundary, on every call.** `SessionGrant` (capabilities, a per-profile scope, the
+transport), a deterministic in-house `PolicyEngine`, and an append-only `AuditLog` recording the
+**digest** of the arguments rather than their values. Enforced in exactly one place —
+`AgentSurfaceHost.call` — because §12.1's point is that a harness is a *client*: authorization that
+lives in a client is bypassed by any other client. A denial names the missing capability rather than
+failing silently, and it is audited either way. The guarantee that carries the most weight is
+structural: **`PolicyRequest` has no field that can hold page content**, so a decision cannot be
+influenced by whatever the agent just read (§11.2, L1). A type with nowhere to put page text promises
+more than a rule saying not to pass it.
+
+**3b — the port.** `POST /mcp` (JSON-RPC), `GET /healthz` (200, empty, no information), `DELETE /mcp`
+(end session). `GET /mcp` is refused with `Allow: POST, DELETE` because SSE is deferred (§4 S5) —
+better an honest status than an endpoint that accepts a connection and then never speaks on it. Bound
+to `127.0.0.1` only, on an **ephemeral** port read back from the kernel with `getsockname`, never
+assumed, for the same reason the CDP port is read from CEF's own file. A 256-bit token from the system
+CSPRNG, compared in constant time, **never written to disk**: revocation is forgetting it. Sessions
+are capped at four and rate-limited per session, and the boundary runs on this transport too — the
+same `call`, the same policy engine, with `transport: http` in the audit line.
+
+Five behavioural choices worth recording, because each is a refusal rather than a feature:
+
+- **One request per connection, then close.** The strongest available form of "no pipelining": a
+  second request on the wire cannot be mistaken for part of the first, because the connection is gone.
+  Keep-alive would mean owning a request queue whose only purpose is to be a desync surface.
+- **The header vocabulary is an allowlist, not a filter.** The type has no word for
+  `Access-Control-Allow-*`, so non-negotiable 5 cannot be violated by a later edit — a filter is one
+  spelling away from leaking it.
+- **`healthz` needs an allowed `Host` but no token.** A page must not even be able to *probe* the
+  listener by rebinding a hostname to `127.0.0.1`.
+- **Raw sockets, not `NWListener`** — a deliberate deviation from the plan's W8. Everything that makes
+  the listener safe is framing and policy, which `NWListener` does not help with, while the accept
+  loop it does own already exists twice in this module with hard-won notes attached (SIGPIPE, the
+  double-close, a backlog once too small to survive a burst). A second accept path would re-learn
+  those lessons in a new framework for no gain.
+- **The discovery record says whether the port is *listening*, not just what port it bound.** The kill
+  switch turns the listener off without the port becoming meaningless, so a client that checked only
+  the port would keep knocking on a door that has been closed.
+
+**Off by default, and fail-closed.** `CRAB_AGENT_HTTP` (or the setting, after a relaunch) turns it on;
+an unrecognised value leaves it off, because a typo must never be the thing that exposes a session.
+A token supplied by `CRAB_AGENT_HTTP_TOKEN` exists for tests and for a shell driving the surface, and
+is documented as **not** the product path: a token from the environment is visible to anything that
+can read the process.
+
+**The token is absent from `agent-surface.json` on purpose.** §7 forbids persisting it, and that file
+is readable by every process the user runs — a secret there would be readable by exactly the thing
+tier 2 adds a token to defend against. The record gained the HTTP address, port and listening flag
+instead, and decodes a file written before tier 2 existed (a client must see "no HTTP endpoint", not
+"no browser").
+
+**Visibility, as §7 requires.** The listener is not merely off by default: when it is on, the status
+bar shows the port and the live client count, the settings panel shows the state and reveals the token
+**once**, and either can end every session at once. The chrome reaches the listener through
+`AgentSurfaceControlling`, a protocol in `BaseKit`, rather than through `AgentSurfaceHost` — because
+§9 makes `AgentSurface` a leaf and the window must not be able to name it.
+
+Verified live, from outside the process, over a real socket: a foreign `Host` is refused with 421
+(the DNS-rebinding defence), a wrong token and a missing one are both 401, a hostile `Origin` is 403,
+a form content-type is 415, `Transfer-Encoding: chunked` and a second `Host` header and a pipelined
+second request are all refused, `healthz` returns an empty 200 with no token, and no response carried
+an `Access-Control-*` header.
 
 ## 11. The untrusted-agent rule (standing)
 

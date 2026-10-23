@@ -1,5 +1,10 @@
 # crab-browser
 
+**The application is called CrabScape.** Only the app is renamed: the repository, the SwiftPM
+targets, the Application Support directory and the `CRAB_*` environment variables keep their original
+names deliberately, so `pkill -9 -f CrabApp`, AppleScript's process name, and every path in these
+docs stay correct.
+
 A macOS browser built so that **agents can drive it safely** — not a browser with an automation
 bolt-on, but one where the agent surface and the safety boundary were designed into the structure
 before the first feature.
@@ -61,20 +66,24 @@ split came from. The evidence is in the repo.
 | **Delivery discipline** | `./scripts/check.sh` → **480 tests, all gates pass**. Nothing ships without it |
 
 **Not built yet, and deliberately recorded rather than implied:** agents cannot yet *change*
-anything (the boundary lands first, by design), there is no find-in-page, no multi-window, no
-permission prompts, and no visible indication that the agent surface is listening.
+anything (the boundary lands first, by design), there is no find-in-page, no multi-window, and no
+permission prompts.
 
 ## Try it
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 480 tests
+./scripts/check.sh                      # engine seam + build + 568 tests
 
-swift package --allow-writing-to-package-directory --allow-network-connections all \
-      cef bundle --product CrabApp
-open dist/CrabApp.app
+./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
+open dist/CrabScape.app
 ```
+
+`scripts/bundle.sh` is a wrapper rather than a copy-paste of `swift package cef bundle` because the
+icon has to be applied **after** the bundler signs the app, and the bundle then has to be re-signed.
+Editing a signed bundle invalidates its seal, and the symptom — "CrabApp is damaged and can't be
+opened" — does not point back at the missing step.
 
 Everything it persists lives in `~/Library/Application Support/crab-browser/` — deleting
 `workspace.json` gives you a fresh start.
@@ -87,10 +96,21 @@ swift build --product crab-mcp
 # ~/Library/Application Support/crab-browser/agent-surface.json to find the browser
 ```
 
+**To let an agent reach it over a port** (tier 2 — a token is required):
+
+```sh
+CRAB_AGENT_HTTP=1 open dist/CrabScape.app
+# the address is published to agent-surface.json as agentHTTPAddress/agentHTTPPort;
+# the token is shown once in Settings → Agent access, and is never written to disk
+```
+
+The listener binds `127.0.0.1` only, off by default, and says so in the status bar while it is on —
+with a live client count and a switch that ends every session and revokes the token.
+
 **To let Playwright or Puppeteer drive it** (unauthenticated — see below):
 
 ```sh
-CRAB_CDP=1 open dist/CrabApp.app
+CRAB_CDP=1 open dist/CrabScape.app
 # the port is published to ~/Library/Application Support/crab-browser/DevToolsActivePort
 ```
 

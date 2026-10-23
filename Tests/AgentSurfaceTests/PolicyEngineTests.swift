@@ -131,7 +131,10 @@ final class PolicyEngineTests: XCTestCase {
     // MARK: Rule 4 — L3's verbs are never simply allowed
 
     func testNavigateFileRequiresConfirmationWhenHeld() {
-        let decision = engine.evaluate(request("navigate", .navigateFile), grant: grant(.navigateFile))
+        let decision = engine.evaluate(
+            request("navigate", .navigateFile, url: URL(string: "file:///Users/me/notes.html")),
+            grant: grant(.navigateFile)
+        )
         guard case .requireConfirmation(let reason) = decision else {
             return XCTFail("navigate:file is L3's, and holding it must buy a prompt, not a pass: \(decision)")
         }
@@ -139,7 +142,10 @@ final class PolicyEngineTests: XCTestCase {
     }
 
     func testNavigateFileIsDeniedWhenNotHeld() {
-        let decision = engine.evaluate(request("navigate", .navigateFile), grant: grant(.readSidebar))
+        let decision = engine.evaluate(
+            request("navigate", .navigateFile, url: URL(string: "file:///Users/me/notes.html")),
+            grant: grant(.readSidebar)
+        )
         guard case .deny(let missing, _) = decision else {
             return XCTFail("an unheld dangerous verb is a denial, not a prompt: \(decision)")
         }
@@ -208,6 +214,173 @@ final class PolicyEngineTests: XCTestCase {
         }
     }
 
+    // MARK: The acting verbs — the first verbs that change the browser
+
+    /// The six acting verbs' mappings, kept as a literal so a drift in the engine fails here rather
+    /// than passing silently. A tool whose capability is missing is a verb nothing authorizes, which is
+    /// a verb that walks around the boundary; a tool mapped to the wrong capability is a verb and its
+    /// authority drifted apart. This is the same contract as ``expectedToolCapabilities``, applied to
+    /// the verbs that change the browser instead of the ones that read it — and, like that one, closure
+    /// is asserted against the catalogue itself, not against this list.
+    private let expectedActingToolCapabilities: [String: SessionGrant.Capability] = [
+        "open_tab": .actTabsOwn,
+        "navigate": .actTabsOwn,
+        "close_tab": .actTabsOwn,
+        "pin_tab": .actTabsOwn,
+        "move_tab": .actTabsOwn,
+        "get_page_text": .readPage,
+    ]
+
+    func testEveryActingToolMapsToExactlyOneCapability() {
+        // **Every advertised verb must be mapped** — that is the direction that matters, and it is the
+        // direction in which a mistake is dangerous: an advertised verb with no capability would be
+        // authorized by omission. The reverse is deliberately allowed, because a mapping may cover a
+        // verb that is not yet advertised (that is where `get_page_text` sits until its read path
+        // lands), and asserting equality would make finishing that verb look like a regression.
+        XCTAssertTrue(
+            Set(ToolCatalog.acting.map(\.name)).isSubset(of: Set(expectedActingToolCapabilities.keys)),
+            "an advertised acting verb has no capability mapping, so nothing authorizes it"
+        )
+        for descriptor in ToolCatalog.acting {
+            let mapped = PolicyEngine.capability(forTool: descriptor.name)
+            XCTAssertNotNil(
+                mapped,
+                "\(descriptor.name) has no capability, so nothing authorizes a verb that changes the browser"
+            )
+            XCTAssertEqual(
+                mapped, expectedActingToolCapabilities[descriptor.name],
+                "\(descriptor.name) maps to the wrong capability, so the verb and the authority it needs have drifted apart"
+            )
+        }
+    }
+
+    /// The five tab verbs all need `act:tabs(own)`, and `navigate`'s *base* mapping is that too — its
+    /// `file:` exception is a property of a call, not of the tool row (see ``requiredCapability``).
+    func testTheTabVerbsAllRequireTheOwnTabCapability() {
+        for tool in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab"] {
+            XCTAssertEqual(PolicyEngine.capability(forTool: tool), .actTabsOwn)
+        }
+    }
+
+    // MARK: The navigate scheme rule — the subtle part of the contract
+
+    /// An ordinary web navigation is just `act:tabs(own)`, and a session that may act on its own tabs
+    /// must be able to make one.
+    func testAnHTTPSNavigateIsAllowedForASessionHoldingTheTabCapability() {
+        XCTAssertEqual(
+            engine.evaluate(
+                request("navigate", .actTabsOwn, url: URL(string: "https://example.com/read")),
+                grant: SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+            ),
+            .allow,
+            "an https: navigation is act:tabs(own); gating it behind navigate:file would deny every normal navigation"
+        )
+    }
+
+    /// A `file:` navigation is L3's `navigate:file`, so a read-only session — which holds neither the
+    /// file capability nor any tab capability — is refused outright, not offered a prompt.
+    func testAFileNavigateIsDeniedWithoutTheFileCapability() {
+        let decision = engine.evaluate(
+            request("navigate", .navigateFile, url: URL(string: "file:///Users/me/notes.html")),
+            grant: SessionGrant.readOnly(profileID: agentProfile, transport: .stdio)
+        )
+        guard case .deny(let missing, let reason) = decision else {
+            return XCTFail("a file: navigation needs navigate:file; without it the call must be a denial, not \(decision)")
+        }
+        XCTAssertEqual(missing, .navigateFile)
+        XCTAssertTrue(reason.contains("navigate:file"), "the denial must name the capability that would allow it: \(reason)")
+    }
+
+    /// The scheme rule is enforced at rule 6, not left to the caller: declaring the tab capability does
+    /// **not** buy a file navigation, because the engine resolves the requirement from the URL itself.
+    /// If this ever returns `.allow`, an acting session could reach the local filesystem by lying about
+    /// which capability the call needs.
+    /// The same rule, for the *other* tool that carries a URL.
+    ///
+    /// This is a regression test for a hole that survived review and every unit test and was found by
+    /// calling the tool: the rule named `navigate`, so `open_tab` to `file:///etc/hosts` was **allowed**
+    /// while `navigate` to the same kind of URL was denied. The lesson the test encodes is that the
+    /// requirement belongs to the *destination*, so adding a URL-taking verb must not add a way past it.
+    func testOpenTabToAFileURLIsAlsoDenied() {
+        let decision = engine.evaluate(
+            request("open_tab", .actTabsOwn, url: URL(string: "file:///etc/hosts")),
+            grant: SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+        )
+        guard case .deny(let missing, _) = decision else {
+            return XCTFail("opening a local file is the same reach as navigating to one: \(decision)")
+        }
+        XCTAssertEqual(missing, .navigateFile)
+    }
+
+    /// And an ordinary web `open_tab` is still allowed, so the rule above is not simply refusing.
+    func testOpenTabToAnHTTPSURLIsAllowed() {
+        XCTAssertEqual(
+            engine.evaluate(
+                request("open_tab", .actTabsOwn, url: URL(string: "https://example.com")),
+                grant: SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+            ),
+            .allow
+        )
+    }
+
+    func testDeclaringTheTabCapabilityDoesNotAuthorizeAFileNavigate() {
+        let decision = engine.evaluate(
+            request("navigate", .actTabsOwn, url: URL(string: "file:///Users/me/notes.html")),
+            grant: SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+        )
+        guard case .deny(let missing, let reason) = decision else {
+            return XCTFail("a file: target resolves to navigate:file whatever the caller declared: \(decision)")
+        }
+        XCTAssertEqual(missing, .navigateFile)
+        XCTAssertTrue(reason.contains("navigate:file"), "the denial names the resolved requirement: \(reason)")
+    }
+
+    /// With `navigate:file` actually held, the best a grant buys is a prompt — never a pass.
+    func testAFileNavigateAsksTheUserWhenTheFileCapabilityIsHeld() {
+        let decision = engine.evaluate(
+            request("navigate", .navigateFile, url: URL(string: "file:///Users/me/notes.html")),
+            grant: grant(.navigateFile)
+        )
+        guard case .requireConfirmation = decision else {
+            return XCTFail("navigate:file is L3's; holding it must never be an allow: \(decision)")
+        }
+    }
+
+    /// The `file:` rule keys on the scheme, and `URL` does not promise to lowercase it, so `FILE:` must
+    /// resolve the same way as `file:` — a case mismatch must not be a way around the stricter check.
+    func testTheFileSchemeRuleIsCaseInsensitive() {
+        let decision = engine.evaluate(
+            request("navigate", .actTabsOwn, url: URL(string: "FILE:///Users/me/notes.html")),
+            grant: SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+        )
+        guard case .deny(let missing, _) = decision else {
+            return XCTFail("'FILE:' is the same scheme as 'file:' and must not be an allow for an acting session: \(decision)")
+        }
+        XCTAssertEqual(missing, .navigateFile)
+    }
+
+    /// An end-to-end pass over the acting grant: every one of the six verbs it is minted for is
+    /// allowed, with a normal URL for `navigate`. This is the mirror of
+    /// ``testTheReadOnlyGrantAllowsEveryShippedTool`` for the verbs that change the browser.
+    func testTheActingGrantAllowsEveryActingVerbItCovers() {
+        let acting = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+        let calls: [(tool: String, capability: SessionGrant.Capability, url: URL?)] = [
+            ("open_tab", .actTabsOwn, nil),
+            ("navigate", .actTabsOwn, URL(string: "https://example.com/read")),
+            ("close_tab", .actTabsOwn, nil),
+            ("pin_tab", .actTabsOwn, nil),
+            ("move_tab", .actTabsOwn, nil),
+            ("get_page_text", .readPage, nil),
+        ]
+        for call in calls {
+            XCTAssertEqual(
+                engine.evaluate(request(call.tool, call.capability, url: call.url), grant: acting),
+                .allow,
+                "\(call.tool) is one of the six the acting grant is minted for, so it must work without further escalation"
+            )
+        }
+    }
+
     // MARK: Rule 6 — every tool maps to exactly one capability
 
     /// The table as the tests understand it, kept as a literal so a change to the engine's mapping
@@ -257,7 +430,7 @@ final class PolicyEngineTests: XCTestCase {
     }
 
     func testAnUnknownToolHasNoCapabilitySoNothingCanAuthorizeIt() {
-        for unknown in ["open_tab", "execute_javascript", "get_page_text", ""] {
+        for unknown in ["launch_missiles", "not_a_tool", ""] {
             XCTAssertNil(
                 PolicyEngine.capability(forTool: unknown),
                 "'\(unknown)' is not in the catalogue, so it must have no mapping — a made-up capability for an unknown tool is a hole"

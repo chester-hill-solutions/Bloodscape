@@ -89,6 +89,13 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
     /// measured incident behind it.
     public var remoteDebuggingEnabled: Bool = false
 
+    /// Whether the user asked for the **tier-2 agent HTTP** listener. Off by default for the same
+    /// reason and with the same history: a bound port is reachable by every process on the machine.
+    /// Unlike CDP this endpoint *is* authenticated — a bearer token, minted when it is switched on
+    /// and shown once — so turning it on is a smaller decision than turning CDP on, but it is still
+    /// a decision rather than a default.
+    public var agentHTTPEnabled: Bool = false
+
     public static let `default` = BrowserSettings()
 
     public init(
@@ -100,7 +107,8 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         additionalBlockedHosts: [String] = [],
         allowedHosts: [String] = [],
         restoreSessionOnLaunch: Bool = true,
-        remoteDebuggingEnabled: Bool = false
+        remoteDebuggingEnabled: Bool = false,
+        agentHTTPEnabled: Bool = false
     ) {
         self.homepage = homepage
         self.newTabURL = newTabURL
@@ -110,6 +118,13 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         self.additionalBlockedHosts = additionalBlockedHosts
         self.allowedHosts = allowedHosts
         self.restoreSessionOnLaunch = restoreSessionOnLaunch
+        // Both of these were **inert parameters** until now: the properties carry `= false`
+        // declaration defaults, so an initializer that took them and never assigned them meant
+        // `BrowserSettings(remoteDebuggingEnabled: true)` built an object with it `false` — a
+        // parameter that silently did nothing. Same class as the `togglePin` bug this codebase
+        // already dug out once: a signature that promises something the body does not do.
+        self.remoteDebuggingEnabled = remoteDebuggingEnabled
+        self.agentHTTPEnabled = agentHTTPEnabled
     }
 
     // MARK: Decoding
@@ -133,6 +148,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         // Without this line the property would keep its declaration default on every load and the
         // user's "on" would silently revert to "off" on the next save.
         remoteDebuggingEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteDebuggingEnabled) ?? false
+        agentHTTPEnabled = try container.decodeIfPresent(Bool.self, forKey: .agentHTTPEnabled) ?? false
     }
 
     // MARK: Host bookkeeping

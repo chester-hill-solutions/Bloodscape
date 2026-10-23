@@ -54,7 +54,7 @@ public enum PolicyDecision: Sendable, Equatable {
     case allow
     /// Denied, with the missing capability named so the caller can ask for it rather than guess.
     case deny(missing: SessionGrant.Capability, reason: String)
-    /// L3's hook. Nothing consumes this yet — no irreversible verb exists in this pass — but the
+    /// L3's hook. Nothing consumes this yet — no L3 verb is carried out in this pass — but the
     /// engine models it now so the dangerous verbs do not have to be retrofitted with a third outcome
     /// once they land. **It is not an allow.** A caller that treats everything which is not `.deny` as
     /// permission would run the verb, so the discriminator between "yes", "no" and "ask the user" is
@@ -145,9 +145,12 @@ public struct PolicyEngine: Sendable {
         // tool requires, so a request that pairs `list_downloads` with a `download` authority — or any
         // other pairing the catalogue disagrees with — is refused instead of evaluated. A caller who
         // could pick the capability would pick one it holds, and the boundary would be a suggestion.
-        // Only a tool the catalogue knows is cross-checked, so a verb that does not exist yet (a
-        // step-6 `get_page_text`, a step-4 `navigate`) is still decided on its capability.
-        if let required = Self.capability(forTool: request.tool), required != request.capability {
+        // Only a tool the catalogue knows is cross-checked, so a verb that does not exist yet is still
+        // decided on its capability. For `navigate` the catalogue's answer depends on the destination
+        // that travels in the request: a `file:` target resolves to `navigate:file` (see
+        // ``requiredCapability(for:)``), so a caller cannot declare the tab capability to reach a
+        // local file.
+        if let required = Self.requiredCapability(for: request), required != request.capability {
             return .deny(
                 missing: required,
                 reason: "\(request.tool) requires '\(required.rawValue)', but the request declared '\(request.capability.rawValue)'. A capability the caller chooses is not an authorization."
@@ -202,8 +205,44 @@ extension PolicyEngine {
     /// act verb would force a read-only grant to hold a dangerous capability in order to read, which is
     /// the opposite of least privilege — and the reason `SessionGrant.readOnly` can honestly be one
     /// capability.
+    ///
+    /// The acting verbs map to the capability that authorizes *changing* the browser — `act:tabs(own)`
+    /// for the five tab verbs, `read:page` for the one page-content read — so a session that may act
+    /// holds a capability for every verb it may call and no verb is allowed by omission. `navigate` is
+    /// the one row whose required capability is not fixed by its name: a `file:` destination resolves
+    /// to ``SessionGrant/Capability/navigateFile`` instead. The table names the ordinary case because a
+    /// tool is a single row in `tools/list`; the scheme is resolved by ``requiredCapability(for:)``.
     public static func capability(forTool tool: String) -> SessionGrant.Capability? {
         toolCapabilities[tool]
+    }
+
+    /// The capability a **call** requires, which for `navigate` is not a function of the tool name
+    /// alone. `AGENT-SURFACE.md` §12 puts a `file:` navigation behind L3 as `navigate:file`, while an
+    /// ordinary web navigation is just `act:tabs(own)`, so the scheme the request already carries
+    /// selects which check applies.
+    ///
+    /// The scheme is read and never trusted: it decides *which* capability is demanded, and that demand
+    /// then runs through the same rules as any other call. A hostile page that could steer a navigation
+    /// to `file:` does not buy a weaker decision — it gets the stricter one, and one it cannot satisfy
+    /// by declaring `act:tabs(own)`, because rule 6 compares this resolved requirement rather than the
+    /// capability the caller declared. A tool the catalogue does not know returns `nil`, exactly as
+    /// ``capability(forTool:)`` does, so an uncatalogued verb is still decided on its capability alone.
+    static func requiredCapability(for request: PolicyRequest) -> SessionGrant.Capability? {
+        guard let mapped = capability(forTool: request.tool) else { return nil }
+
+        // The rule is about the **destination, not the tool name** — and that distinction was a real
+        // hole until this was run rather than reasoned about: `navigate` to `file:` was denied while
+        // `open_tab` to `file:///etc/hosts` was **allowed**, because the check named one tool. Opening
+        // a local file is the same reach as navigating to one, and arguably greater, since it needs no
+        // existing tab. So *any* tool that can carry a URL is subject to it, which is also what keeps
+        // a future URL-taking verb from being born with the hole.
+        //
+        // Case-insensitive: `URL` does not promise to lowercase a scheme, and `FILE:` is the same
+        // scheme as `file:` to everyone but a string comparison.
+        if request.targetURL?.scheme?.lowercased() == "file" {
+            return .navigateFile
+        }
+        return mapped
     }
 
     private static let toolCapabilities: [String: SessionGrant.Capability] = [
@@ -216,5 +255,17 @@ extension PolicyEngine {
         "search_history": .readSidebar,
         "list_downloads": .readSidebar,
         "capabilities": .readSidebar,
+        // The acting verbs — the first that change the browser. Open, navigate, close, pin and move a
+        // tab this session opened all need `act:tabs(own)`. The `(own)` scope names which tabs may be
+        // touched, and the request does not carry a tab's provenance, so the engine's part is that the
+        // verb cannot be called at all without the capability; keeping the call to the session's own
+        // tabs is the host's job when it resolves a target. `get_page_text` is a read of page content
+        // and needs `read:page`.
+        "open_tab": .actTabsOwn,
+        "navigate": .actTabsOwn,
+        "close_tab": .actTabsOwn,
+        "pin_tab": .actTabsOwn,
+        "move_tab": .actTabsOwn,
+        "get_page_text": .readPage,
     ]
 }

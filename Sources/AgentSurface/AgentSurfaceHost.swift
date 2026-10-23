@@ -72,15 +72,39 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         public var socketPath: String?
         /// Whether to wait for CEF to publish its CDP port before writing the discovery file.
         public var waitForCDPPort: Bool
+        /// Whether the **tier-2** loopback HTTP listener runs.
+        ///
+        /// Off by default, and that is the design rather than an oversight (§7): a bound port is a
+        /// real increase in attack surface, and this project has the scar to prove the default
+        /// matters — with a port published and discoverable, an uninvited local process read a
+        /// logged-in session. Tier 1 needs no consent because its boundary is the process and the
+        /// socket's `0600` permissions; tier 2 needs an explicit yes.
+        public var agentHTTPEnabled: Bool
+        /// A specific token, instead of minting one.
+        ///
+        /// Only tests and a developer driving the surface from a shell set this. Production mints a
+        /// token and shows it once, because a token that arrives from the environment is a token in
+        /// the environment — visible to anything that can read the process, and a worse credential
+        /// than one that is only ever in memory.
+        public var agentHTTPToken: String?
+        /// A fixed agent-HTTP port. Zero asks the kernel for an ephemeral one, which is the default
+        /// for the same reason the CDP port is ephemeral: a fixed port is "whoever gets there first".
+        public var agentHTTPPort: UInt16
 
         public init(
             supportDirectory: URL,
             socketPath: String? = nil,
-            waitForCDPPort: Bool = true
+            waitForCDPPort: Bool = true,
+            agentHTTPEnabled: Bool = false,
+            agentHTTPToken: String? = nil,
+            agentHTTPPort: UInt16 = 0
         ) {
             self.supportDirectory = supportDirectory
             self.socketPath = socketPath
             self.waitForCDPPort = waitForCDPPort
+            self.agentHTTPEnabled = agentHTTPEnabled
+            self.agentHTTPToken = agentHTTPToken
+            self.agentHTTPPort = agentHTTPPort
         }
     }
 
@@ -101,10 +125,6 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// page-derived text back from an agent and an audit log is the wrong place to accumulate it.
     private var auditLog: AuditLog
 
-    /// Tier 1 is stdio. Tier 2 mints a per-session grant on approval; until that exists the grant is
-    /// fixed, and fixed at the least it can be.
-    private let grantedTransport: SessionGrant.Transport = .stdio
-
     /// The live connection. The channel keeps itself alive while it is open (so a dropped reference
     /// can never silently kill a session), but the host tracks it as well: `isClientConnected` has to
     /// be truthful, and a kill switch needs something to close.
@@ -114,12 +134,70 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// Reads the app's state, on the main actor. The tools run on the socket's queue while the
     /// model is main-actor state, so the two have to be bridged explicitly rather than raced.
     private let stateProvider: @MainActor () -> AgentSurfaceState?
+    /// Performs the agent's mutations, on the main actor. Nil until the composition root hands the
+    /// controller over; a tool that mutates with no performer is refused rather than silently doing
+    /// nothing, because "the call succeeded and changed nothing" is the worst answer a mutating tool
+    /// can give.
+    private let actionPerformer: (any AgentActionPerforming)?
     private let identity: MCPServer.Identity
     private let queue = DispatchQueue(label: "crab.agent-surface")
     private var listener: UnixSocketListener?
 
     /// The socket path actually used, after the length fallback.
     public private(set) var socketPath: String = ""
+
+    // MARK: Tier 2 — the loopback HTTP listener
+
+    /// The tier-2 listener, when it is running. Nil is the normal state: it is off unless asked for.
+    private var httpServer: LoopbackHTTPServer?
+
+    /// Whether the agent HTTP listener is up. Read by the discovery file and by the chrome's
+    /// indicator, which is why it is published rather than private: an unobservable listener is the
+    /// thing §7 is written against.
+    public private(set) var isAgentHTTPListening = false
+
+    /// The port the agent HTTP listener bound, or `0`. Read back from the kernel, never assumed.
+    public private(set) var agentHTTPPort: Int = 0
+
+    /// The token for this run, held **in memory only**.
+    ///
+    /// Never written anywhere: §7 forbids persisting it, and the discovery file is world-readable.
+    /// A caller (the settings overlay) shows it once and then has no way to read it again, which is
+    /// the intended shape — "shown once" is not a nicety, it is what stops it accumulating on disk.
+    public private(set) var mintedToken: AgentToken?
+
+    /// Whether the listener is *meant* to be running, as distinct from whether it is. A bind can
+    /// fail, and the two answers differ; the chrome shows both.
+    public private(set) var isAgentHTTPEnabled = false
+
+    /// Called whenever the tier-2 state changes — up, down, a token minted or revoked, a session
+    /// opened or closed. The chrome subscribes, so its indicator is a fact rather than a guess.
+    public var onStatusChange: (@Sendable () -> Void)?
+
+    /// The listener's state as the chrome sees it.
+    ///
+    /// The *type* lives in `BaseKit` (`AgentHTTPStatusSnapshot`) rather than here, because the chrome
+    /// cannot reach this module: `AGENT-SURFACE.md` §9 makes `AgentSurface` a leaf, and
+    /// `AgentSurfaceControlling` is the seam that keeps it one.
+    public var agentHTTPStatus: AgentHTTPStatusSnapshot {
+        AgentHTTPStatusSnapshot(
+            isEnabled: isAgentHTTPEnabled,
+            isListening: isAgentHTTPListening,
+            port: agentHTTPPort,
+            sessionCount: liveAgentSessionCount,
+            tokenHex: mintedToken?.hex
+        )
+    }
+
+    /// Cached so a *re*-publish (the kill switch, a settings change) does not re-wait up to twenty
+    /// seconds for a CDP port that was already resolved.
+    private var resolvedCDPAddress: String = ""
+    private var resolvedCDPPort: Int = 0
+    private var hasResolvedCDP = false
+
+    /// The moment this host came up. Recorded once because clients key reconnection on it, so a
+    /// value that changed on every re-publish would look like a new process each time.
+    private let startInstant = Date()
 
     /// Must equal the `default` advertised in the `limit` schemas, which `ToolCatalog` owns and
     /// asserts. Duplicated rather than shared because `ToolCatalog`'s is private, and a *disagreeing*
@@ -133,11 +211,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     public init(
         configuration: Configuration,
         identity: MCPServer.Identity = .init(name: "crab-browser", version: "0.1", tools: true),
-        stateProvider: @escaping @MainActor () -> AgentSurfaceState?
+        stateProvider: @escaping @MainActor () -> AgentSurfaceState?,
+        actionPerformer: (any AgentActionPerforming)? = nil
     ) {
         self.configuration = configuration
         self.identity = identity
         self.stateProvider = stateProvider
+        self.actionPerformer = actionPerformer
         self.auditLog = AuditLog(
             fileURL: configuration.supportDirectory.appendingPathComponent("audit.jsonl")
         )
@@ -154,24 +234,117 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             listener.start()
             self.listener = listener
         } catch {
-            // Not fatal. A browser that cannot offer an agent surface is still a browser, and the
-            // failure belongs in the log rather than in the user's way.
+            // Not fatal, and deliberately not an early `return`: tier 2 does not depend on tier 1,
+            // and a socket that failed to bind must not silently take the port down with it. A
+            // browser that cannot offer an agent surface is still a browser.
             log("agent surface unavailable: \(error)")
-            return
         }
 
-        // Bound and accepting now; the discovery file — which has to wait for CEF's port — lands
-        // shortly after, off the launch path.
-        let directory = configuration.supportDirectory
-        let shouldWait = configuration.waitForCDPPort
-        publishQueue.async { [weak self] in
-            self?.publishDiscovery(supportDirectory: directory, waitForPort: shouldWait)
+        if configuration.agentHTTPEnabled {
+            startAgentHTTP()
         }
+
+        // Bound and accepting now; the discovery file — which may have to wait for CEF's port —
+        // lands shortly after, off the launch path.
+        publishDiscoveryAsync()
     }
 
     public func stop() {
         listener?.stop()
         listener = nil
+        stopAgentHTTP()
+    }
+
+    // MARK: Tier 2 lifecycle
+
+    /// Brings the loopback HTTP listener up. Idempotent: asking twice is a no-op, never a second bind.
+    public func startAgentHTTP() {
+        guard httpServer == nil else { return }
+        // Enabled is set before the bind is even attempted, and that ordering is the point: "you
+        // asked for it" and "it came up" are two different facts, and a bind failure must not look
+        // like the setting reverting itself.
+        isAgentHTTPEnabled = true
+
+        // A supplied token is for tests and for a developer driving the surface from a shell, and it
+        // is deliberately *not* the product path: a token from the environment is visible to anything
+        // that can read the process. Production mints one and shows it once.
+        let token = configuration.agentHTTPToken.map(AgentToken.init(hex:)) ?? AgentToken.mint()
+
+        do {
+            let server = try LoopbackHTTPServer(
+                configuration: .init(token: token.hex, port: configuration.agentHTTPPort),
+                identity: identity,
+                tools: ToolCatalog.all,
+                call: { [weak self] name, arguments in
+                    // The *same* `call` the socket uses, including the same policy engine and the
+                    // same audit log — only the recorded transport differs. §12.1 is explicit that
+                    // authorization lives in the broker precisely so a second transport cannot
+                    // arrive with a weaker one.
+                    try self?.call(name, arguments: arguments, transport: .http) ?? "{}"
+                }
+            )
+            // The indicator has to move when a session opens or closes, not only when the listener
+            // starts: "2 clients connected" is exactly the kind of fact a person needs in order to
+            // decide whether to hit the kill switch.
+            server.onSessionsChanged = { [weak self] in self?.onStatusChange?() }
+            try server.start()
+            httpServer = server
+            mintedToken = token
+            agentHTTPPort = server.port
+            isAgentHTTPListening = true
+            log("agent HTTP listening on 127.0.0.1:\(server.port), bearer token required")
+        } catch {
+            log("agent HTTP listener unavailable: \(error)")
+            httpServer = nil
+            mintedToken = nil
+            agentHTTPPort = 0
+            isAgentHTTPListening = false
+        }
+        // Publish immediately, so the port is discoverable without waiting for CEF's file.
+        republishDiscovery()
+        onStatusChange?()
+    }
+
+    /// The kill switch (§7). Ends every live session, stops accepting, and revokes the token.
+    ///
+    /// Revocation is *forgetting*: the token was never written anywhere, so dropping the only
+    /// reference to it is the entire revocation. A client still holding the string has a credential
+    /// that matches nothing — which is a stronger guarantee than deleting a stored secret could be,
+    /// because there is no stored secret to have been copied in the meantime.
+    @discardableResult
+    public func stopAgentHTTP() -> Int {
+        isAgentHTTPEnabled = false
+        guard let server = httpServer else {
+            // Still republish: the state may have been "enabled but failed to bind", and a client
+            // deserves a discovery file that says so rather than one that keeps hoping.
+            isAgentHTTPListening = false
+            agentHTTPPort = 0
+            mintedToken = nil
+            republishDiscovery()
+            onStatusChange?()
+            return 0
+        }
+        let ended = server.disconnectAllClients()
+        server.stop()
+        httpServer = nil
+        mintedToken = nil
+        isAgentHTTPListening = false
+        agentHTTPPort = 0
+        log("agent HTTP stopped; \(ended) session(s) ended")
+        republishDiscovery()
+        onStatusChange?()
+        return ended
+    }
+
+    /// Ends every live HTTP session without stopping the listener. Returns how many were ended, so a
+    /// UI can say "nothing was connected" instead of implying it disconnected something.
+    @discardableResult
+    public func disconnectAllAgentClients() -> Int {
+        httpServer?.disconnectAllClients() ?? 0
+    }
+
+    public var liveAgentSessionCount: Int {
+        httpServer?.liveSessionIDs.count ?? 0
     }
 
     // MARK: Connections
@@ -187,8 +360,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
         // A fresh server per connection: it holds no session state beyond the channel, so this
         // avoids inventing re-attach semantics for something that has nothing to re-attach.
-        let server = MCPServer(identity: identity, tools: ToolCatalog.readOnly) { [weak self] name, arguments in
-            try self?.call(name, arguments: arguments) ?? "{}"
+        let server = MCPServer(identity: identity, tools: ToolCatalog.all) { [weak self] name, arguments in
+            try self?.call(name, arguments: arguments, transport: .stdio) ?? "{}"
         }
         server.attach(channel)
 
@@ -217,14 +390,18 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     // MARK: Tool dispatch
 
-    private func call(_ name: String, arguments rawArguments: [String: String]) throws -> String {
+    private func call(
+        _ name: String,
+        arguments rawArguments: [String: String],
+        transport: SessionGrant.Transport
+    ) throws -> String {
         // The catalogue validates — this function must not re-implement it, and originally did.
         // `tools/list` advertises an `inputSchema`; if the server does not enforce it then the schema
         // is decoration, and an advertised contract the implementation ignores is the exact class of
         // lie this codebase keeps finding. An independent verifier caught the consequence:
         // `limit=999`, `limit=0` and `pinned=yes` were all silently accepted, and a wrong-prefix id
         // came back as "no such tab" instead of "that is not an id".
-        guard ToolCatalog.readOnly.contains(where: { $0.name == name }) else {
+        guard ToolCatalog.all.contains(where: { $0.name == name }) else {
             throw ToolCallError.unknownTool(name)
         }
         let arguments: [String: String]
@@ -248,11 +425,25 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         guard let profileID = state.workspace.defaultProfileID else {
             throw ToolCallError.stateUnavailable
         }
-        let grant = SessionGrant.readOnly(profileID: profileID, transport: grantedTransport)
+        // **The posture change.** Until this milestone the grant was `readOnly`, which was true: every
+        // tool only read. The acting verbs need `act:tabs(own)`, so the broker now mints an *acting*
+        // grant, and that means a local agent that connects can change the browser. §12's L3 is for
+        // the irreversible and this pass has none — close is *archive*, which is undoable — so the
+        // capability is the only gate, and it is recorded here rather than arriving quietly.
+        // `navigate:file` is deliberately **not** in the grant: a `file:` URL still resolves to a
+        // denial, because reaching the local disk is a different decision from reaching the web.
+        let grant = SessionGrant.acting(profileID: profileID, transport: transport)
         let request = PolicyRequest(
             tool: name,
             capability: capability,
-            targetProfileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) }
+            targetProfileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) },
+            // This field is not decoration, and leaving it nil was a real hole: `navigate`'s
+            // requirement is **destination-derived**, so a `file:` target resolves to `navigate:file`
+            // and is denied however the caller described itself. Without it the rule is unreachable —
+            // a security rule that passes its own tests and protects nothing, which is the failure
+            // mode this codebase keeps finding. `open_tab` carries a URL for the same reason:
+            // opening a local file is the same reach as navigating to one.
+            targetURL: arguments["url"].flatMap(URL.init(string:))
         )
 
         // The request carries no page content and cannot: see `PolicyRequest`. A decision that could
@@ -261,13 +452,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         case .allow:
             break
         case .deny(let missing, let reason):
-            audit(name, arguments, outcome: .denied)
+            audit(name, arguments, outcome: .denied, transport: transport)
             throw PolicyDenial.denied(missing: missing, reason: reason)
         case .requireConfirmation(let reason):
             // Nothing consumes this yet: no shipped tool is an irreversible verb, and L3 is its own
             // layer (§12). Refusing is the fail-closed reading; it becomes a prompt when the first
             // such verb exists.
-            audit(name, arguments, outcome: .denied)
+            audit(name, arguments, outcome: .denied, transport: transport)
             throw PolicyDenial.confirmationRequired(reason: reason)
         }
 
@@ -275,10 +466,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         do {
             result = try dispatch(name, arguments: arguments, state: state)
         } catch {
-            audit(name, arguments, outcome: .failed)
+            audit(name, arguments, outcome: .failed, transport: transport)
             throw error
         }
-        audit(name, arguments, outcome: .allowed)
+        audit(name, arguments, outcome: .allowed, transport: transport)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -289,10 +480,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     /// Appends one line. A failure here is logged and **not** thrown: losing an audit line is bad, but
     /// turning it into a failed tool call would make the log itself a way to break every call.
-    private func audit(_ tool: String, _ arguments: [String: String], outcome: AuditEntry.Outcome) {
+    private func audit(
+        _ tool: String,
+        _ arguments: [String: String],
+        outcome: AuditEntry.Outcome,
+        transport: SessionGrant.Transport
+    ) {
         let entry = AuditEntry(
             timestamp: Date(),
-            transport: grantedTransport,
+            transport: transport,
             tool: tool,
             argumentsDigest: AuditEntry.digest(tool: tool, arguments: arguments),
             targetIDs: targetIDs(in: arguments),
@@ -316,6 +512,21 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     /// The catalogue → payload mapping. Split out of `call` so authorization and auditing bracket it
     /// exactly once, rather than being repeated per branch.
+    /// The tool vocabulary for sidebar tiers, mapped to the model's.
+    ///
+    /// The tool says `favourites` and the model says `topApp`; the model's name is historical and the
+    /// tool's is the one a caller can read. **Mapped in one place on purpose** — two spellings of the
+    /// same tier, translated at two call sites, is how a `move_tab(to: "favourites")` ends up quietly
+    /// meaning `pinned`.
+    private static func tier(named raw: String) -> SidebarTier? {
+        switch raw {
+        case "favourites": .topApp
+        case "pinned": .pinned
+        case "unpinned": .unpinned
+        default: nil
+        }
+    }
+
     private func dispatch(
         _ name: String,
         arguments: [String: String],
@@ -361,6 +572,63 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             result = BrowserSnapshot.downloads(state.downloads, limit: Int(arguments["limit"] ?? "") ?? Self.defaultLimit)
         case "capabilities":
             result = BrowserSnapshot.capabilities()
+        // MARK: The acting verbs
+        //
+        // The first tools that **change** the browser. Every one of them goes through `performAction`
+        // to the same controller operations the menu uses (§2, "one registry, many surfaces"), so
+        // nothing here reimplements a mutation and undo, persistence and the last-pane rule apply to
+        // an agent's call exactly as they do to a person's keystroke.
+
+        case "open_tab":
+            // A URL that will not parse is `validate`'s job to refuse; if one arrives it is treated as
+            // a tab with no address rather than as an error, matching `cmd.newTab`.
+            let openURL = arguments["url"].flatMap { URL(string: $0) }
+            let space = arguments["space_id"].map { SpaceID(rawValue: $0) }
+            let created = try performAction { try $0.agentOpenTab(url: openURL, spaceID: space) }
+            result = BrowserSnapshot.action("open_tab", itemID: created, url: openURL, note: "Opened a tab.")
+
+        case "navigate":
+            guard let id = arguments["tab_id"], let rawURL = arguments["url"], let url = URL(string: rawURL) else {
+                throw ToolCallError.noSuchTab(arguments["tab_id"] ?? "(missing)")
+            }
+            try performAction { try $0.agentNavigate(itemID: SidebarItemID(rawValue: id), to: url) }
+            result = BrowserSnapshot.action(
+                "navigate", itemID: SidebarItemID(rawValue: id), url: url, note: "Navigating."
+            )
+
+        case "close_tab":
+            guard let id = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            try performAction { try $0.agentCloseTab(itemID: SidebarItemID(rawValue: id)) }
+            result = BrowserSnapshot.action(
+                "close_tab", itemID: SidebarItemID(rawValue: id),
+                note: "Archived, not deleted — this is undoable."
+            )
+
+        case "pin_tab":
+            guard let id = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            guard let pinned = arguments["pinned"].flatMap({ $0 == "true" ? true : ($0 == "false" ? false : nil) }) else {
+                throw ToolArgumentError.unknownValue("pinned", arguments["pinned"] ?? "(missing)")
+            }
+            try performAction { try $0.agentSetPinned(itemID: SidebarItemID(rawValue: id), pinned: pinned) }
+            result = BrowserSnapshot.action(
+                "pin_tab", itemID: SidebarItemID(rawValue: id), pinned: pinned,
+                note: pinned ? "Pinned." : "Unpinned."
+            )
+
+        case "move_tab":
+            guard let id = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            guard let rawTier = arguments["to"], let tier = Self.tier(named: rawTier) else {
+                throw ToolArgumentError.unknownValue("to", arguments["to"] ?? "(missing)")
+            }
+            try performAction { try $0.agentMoveTab(itemID: SidebarItemID(rawValue: id), to: tier) }
+            // The note uses the *tool's* word, not the model's: a live check showed "Moved to the
+            // topApp tier", which is `SidebarTier`'s historical spelling leaking into a caller-facing
+            // string. The caller asked for `favourites`; telling it `topApp` invites a bug in a client.
+            result = BrowserSnapshot.action(
+                "move_tab", itemID: SidebarItemID(rawValue: id), tier: tier,
+                note: "Moved to the \(rawTier) group."
+            )
+
         default:
             throw ToolCallError.unknownTool(name)
         }
@@ -380,6 +648,19 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return DispatchQueue.main.sync { MainActor.assumeIsolated { stateProvider() } }
     }
 
+    /// Hops to the main actor to *change* something, from whichever queue asked.
+    ///
+    /// A `sync` hop, for the same reason `currentState` uses one: the result has to describe the state
+    /// at the moment of the call, and a request/response protocol has nothing useful to do while it
+    /// waits. The cost is the honest one — a wedged main thread wedges tool calls.
+    private func performAction<T: Sendable>(_ body: @MainActor (any AgentActionPerforming) throws -> T) throws -> T {
+        guard let actionPerformer else { throw ToolCallError.stateUnavailable }
+        if Thread.isMainThread {
+            return try MainActor.assumeIsolated { try body(actionPerformer) }
+        }
+        return try DispatchQueue.main.sync { try MainActor.assumeIsolated { try body(actionPerformer) } }
+    }
+
     // MARK: Discovery
 
     private func chooseSocketPath() -> String {
@@ -394,31 +675,71 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             .appendingPathComponent("crab-\(getuid()).sock").path
     }
 
-    private func publishDiscovery(supportDirectory: URL, waitForPort: Bool) {
-        let port = waitForPort
-            ? AgentSurfaceDiscovery.waitForDevToolsActivePort(cacheDirectory: supportDirectory)
-            : nil
+    /// Resolves the CDP port once, then publishes.
+    ///
+    /// The wait happens **only for the first publish** and only on the publish queue: waiting on a
+    /// file another process writes must never hold up the window appearing. Later publishes — the
+    /// kill switch, a settings change — reuse the cached answer rather than re-waiting twenty
+    /// seconds for a fact that cannot have changed.
+    private func publishDiscoveryAsync() {
+        let directory = configuration.supportDirectory
+        let shouldWait = configuration.waitForCDPPort
+        publishQueue.async { [weak self] in
+            guard let self else { return }
+            self.resolveCDPIfNeeded(supportDirectory: directory, waitForPort: shouldWait)
+            self.writeDiscoveryFile()
+        }
+    }
 
-        // Which loopback family CEF bound is not reported to us, and it varies between runs — this
-        // build answered on `127.0.0.1` while an earlier one bound IPv6. So the address is measured
-        // rather than assumed: publishing `[::1]` when the listener is on IPv4 moves the guess one
-        // field to the right, and the file then looks correct while leading a client to nothing.
+    /// Rewrites the discovery file from cached facts.
+    ///
+    /// This exists because the file is a client's *map*, and a map that still shows a door the kill
+    /// switch has closed is worse than no map: it sends a client to a port that answers nothing, and
+    /// the client cannot tell that from a browser that has died. `agentHTTPListening` is the field
+    /// that makes the distinction sayable.
+    private func republishDiscovery() {
+        publishQueue.async { [weak self] in
+            self?.writeDiscoveryFile()
+        }
+    }
+
+    /// Which loopback family CEF bound is not reported to us, and it varies between runs — this build
+    /// answered on `127.0.0.1` while an earlier one bound IPv6. So the address is measured rather than
+    /// assumed: publishing `[::1]` when the listener is on IPv4 moves the guess one field to the
+    /// right, and the file then looks correct while leading a client to nothing.
+    private func resolveCDPIfNeeded(supportDirectory: URL, waitForPort: Bool) {
+        guard !hasResolvedCDP else { return }
+        hasResolvedCDP = true
+        guard waitForPort else { return }
+
+        let port = AgentSurfaceDiscovery.waitForDevToolsActivePort(cacheDirectory: supportDirectory)
         let address = port.flatMap { LoopbackProbe.reachableAddress(port: $0) }
         if let port, address == nil {
             log("CEF published port \(port) but nothing answered on loopback; recording it as unavailable")
         }
+        // A port of 0 means "no CDP endpoint". The address is then meaningless rather than a hint,
+        // and the empty string says so — a client cannot accidentally build a plausible URL out of
+        // it, which is the failure this record was created to prevent.
+        resolvedCDPAddress = address?.rawValue ?? ""
+        resolvedCDPPort = address == nil ? 0 : (port ?? 0)
+    }
 
+    private func writeDiscoveryFile() {
         let record = AgentSurfaceDiscovery(
-            // A port of 0 means "no CDP endpoint". The address is then meaningless rather than a
-            // hint, and the empty string says so — a client cannot accidentally build a plausible URL
-            // out of it, which is the failure this record was created to prevent.
-            cdpAddress: address?.rawValue ?? "",
+            cdpAddress: resolvedCDPAddress,
             // Zero means "not available", which is honest. Publishing a port nothing answers on
             // would be a worse lie than publishing none.
-            cdpPort: address == nil ? 0 : (port ?? 0),
+            cdpPort: resolvedCDPPort,
             mcpSocketPath: socketPath,
+            // Only ever loopback: a non-loopback bind is refused outright (§4 S7), so the address is
+            // a fact about the design rather than something to discover.
+            agentHTTPAddress: isAgentHTTPListening ? "127.0.0.1" : "",
+            agentHTTPPort: agentHTTPPort,
+            agentHTTPListening: isAgentHTTPListening,
             pid: getpid(),
-            startedAt: Date()
+            // Stable across re-publishes: clients key reconnection on `pid` and this instant, so a
+            // value that drifted on every write would look like a new process every time.
+            startedAt: startInstant
         )
         do {
             try record.save(to: AgentSurfaceDiscovery.defaultURL())
@@ -427,10 +748,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             return
         }
         log("agent surface listening on \(socketPath)"
-            + (address.map { ", CDP reachable at \($0.rawValue):\(port ?? 0)" } ?? ", CDP not reachable on loopback"))
+            + (resolvedCDPPort == 0
+                ? ", CDP not reachable on loopback"
+                : ", CDP reachable at \(resolvedCDPAddress):\(resolvedCDPPort)")
+            + (isAgentHTTPListening ? ", agent HTTP on 127.0.0.1:\(agentHTTPPort)" : ", agent HTTP off"))
     }
 
     private func log(_ message: String) {
         FileHandle.standardError.write(Data("crab agent surface: \(message)\n".utf8))
     }
 }
+
+// MARK: - AgentSurfaceControlling
+
+/// The chrome drives the listener through `BaseKit`'s protocol, so `AgentSurface` stays a leaf (§9)
+/// and the window never names this type.
+///
+/// Every member required here already existed for the surface's own use — the conformance adds no
+/// behaviour, it makes the shape explicit and *checkable*, which is the difference between a rule
+/// and a convention.
+extension AgentSurfaceHost: AgentSurfaceControlling {}

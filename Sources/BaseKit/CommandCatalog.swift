@@ -31,15 +31,16 @@ public enum CommandCatalog {
     /// forgetting is a working command that is greyed out, which is immediately visible in the UI
     /// rather than silent — and `testUnimplementedIsASubsetOfTheCatalogue` catches typos.
     ///
-    /// `cmd.closeWindow` is deliberately **not** here, and it is the only exception. It claims ⌘W and
-    /// no longer being enabled risks handing that key to SwiftUI's own "Close", which would close the
-    /// window — and while the window-loss defect is live, that strands the app with no way back
-    /// because `cmd.newWindow` is unimplemented. The right fix is for ⌘W to archive the tab, which
-    /// needs the menu group SwiftUI's Close lives in to be claimed, and that deserves its own change
-    /// rather than a line in a polish pass. Recorded in `ROADMAP.md`.
+    /// **There is no longer an exception to this set.** `cmd.closeWindow` was the one, and its reason
+    /// is gone: it held ⌘W purely so SwiftUI's own "Close" could not take it and close the window,
+    /// stranding an app with no `cmd.newWindow`. ⌘W now archives the active tab — placed in the File
+    /// menu so it wins the key on menu order (equivalents resolve in order, and File precedes Tab) —
+    /// so `cmd.closeWindow` is disabled like everything else that can only fail. That the exception was
+    /// ever needed is the real finding: **a dead menu item was load-bearing.**
     public static let unimplemented: Set<CommandID> = [
             CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
             CommandID("cmd.checkForUpdates"), CommandID("cmd.clearArchive"),
+            CommandID("cmd.closeWindow"),
             CommandID("cmd.clearUnpinnedTabs"), CommandID("cmd.collapseAllFolders"),
             CommandID("cmd.copyURLAsQuote"), CommandID("cmd.editSpaceTheme"),
             CommandID("cmd.essentialKeyboardShortcuts"), CommandID("cmd.expandAllFolders"),
@@ -167,12 +168,30 @@ public enum CommandCatalog {
             requirements: [.activeTab]
         ),
         Command(
+            id: CommandID("cmd.archiveTab"),
+            title: "Close Tab",
+            category: .file,
+            symbol: "archivebox",
+            keywords: ["archive", "close", "unload", "deselect", "park", "close tab"],
+            // ⌘W, and it is a `.file` command because that is where a person looks for "close this tab".
+            //
+            // **Not** because of key precedence — and that is worth recording, because the first fix
+            // blamed precedence and was wrong. Measured afterwards: plain ⌘W reaches this item however it
+            // is placed (SwiftUI contributes a "Close" with *no* key equivalent, and "Close All" is ⌥⌘W),
+            // so no key was ever being stolen. What actually happened was worse: this command's action
+            // reached `closePane`, which called `tab.close()`, which tore down the window CEF was hosting
+            // its view in. ⌘W "closed the window" because **closing a tab closed the window**. See
+            // `CefEngineTab.close()` and `ROADMAP.md`.
+            shortcut: KeyChord("w", .command),
+            requirements: [.activeTab],
+            summary: "Close the active tab into the archive — so ⌘W is recoverable"
+        ),
+        Command(
             id: CommandID("cmd.closeWindow"),
             title: "Close Window",
             category: .file,
             symbol: "xmark.circle",
-            keywords: ["close", "window", "dismiss"],
-            shortcut: KeyChord("w", .command)
+            keywords: ["close", "window", "dismiss"]
         ),
         Command(
             id: CommandID("cmd.minimize"),
@@ -384,15 +403,6 @@ public enum CommandCatalog {
             symbol: "pin",
             keywords: ["pin", "unpin", "stick", "keep"],
             requirements: [.activeTab]
-        ),
-        Command(
-            id: CommandID("cmd.archiveTab"),
-            title: "Archive Tab",
-            category: .tab,
-            symbol: "archivebox",
-            keywords: ["archive", "close", "unload", "deselect", "park"],
-            requirements: [.activeTab],
-            summary: "Close the tab without losing it"
         ),
         Command(
             id: CommandID("cmd.reopenClosedTab"),

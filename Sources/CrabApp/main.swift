@@ -42,6 +42,24 @@ struct CrabMain: CefSwiftApp {
             .settings.remoteDebuggingEnabled
     }
 
+    /// Whether the tier-2 agent HTTP listener runs: the environment asked for it, or the persisted
+    /// setting did. Off unless asked for, and fail-closed on an unrecognised value — see
+    /// `AgentHTTPOptIn`, which makes the same two promises CDP's opt-in makes.
+    @MainActor static var resolvedAgentHTTP: Bool {
+        AgentHTTPOptIn.enabled(settingsEnabled: agentHTTPRequestedInSettings)
+    }
+
+    /// A token supplied by the environment, for a shell driving the surface. `nil` in the product
+    /// path, where a token is minted and shown once.
+    @MainActor static var agentHTTPTokenOverride: String? {
+        AgentHTTPOptIn.tokenOverride()
+    }
+
+    @MainActor private static var agentHTTPRequestedInSettings: Bool {
+        SettingsStore.load(from: supportDirectory.appendingPathComponent("settings.json"))
+            .settings.agentHTTPEnabled
+    }
+
     /// Built in `init()`, *not* as a property default.
     ///
     /// The controller reaches the engine, which traps if no backend is installed. A
@@ -75,7 +93,12 @@ struct CrabMain: CefSwiftApp {
                 // With CDP off there is no port to wait for, and CEF writes nothing — so waiting would
                 // delay the *socket* path by the full timeout, making the MCP surface undiscoverable
                 // for twenty seconds for no reason at all.
-                waitForCDPPort: Self.resolvedRemoteDebugging != .disabled
+                waitForCDPPort: Self.resolvedRemoteDebugging != .disabled,
+                // Tier 2 is off unless asked for, by the environment or by the setting — the same
+                // fail-closed rule as CDP, because it is the same kind of decision (a port every
+                // local process can reach).
+                agentHTTPEnabled: Self.resolvedAgentHTTP,
+                agentHTTPToken: Self.agentHTTPTokenOverride
             ),
             stateProvider: {
                 AgentSurfaceState(
@@ -84,9 +107,17 @@ struct CrabMain: CefSwiftApp {
                     downloads: built.downloads,
                     activeWindowID: built.windowID
                 )
-            }
+            },
+            // The controller is the agent's hands as well as its eyes. Passing it here is what makes
+            // an agent's `close_tab` the same call as the menu's ⌘W, rather than a second mutation
+            // path that would drift from it.
+            actionPerformer: built
         )
         agentSurface = host
+
+        // The chrome reaches the listener through `BaseKit`'s protocol rather than through this
+        // type: `AgentSurface` is a leaf (§9), so the window must not be able to name it.
+        built.attachAgentSurface(host)
 
         // Started on the next main-queue turn, not inline. `start()` binds a socket that accepts
         // immediately, and a tool call reads main-actor state with a `sync` hop — so accepting
@@ -96,7 +127,7 @@ struct CrabMain: CefSwiftApp {
     }
 
     var body: some Scene {
-        WindowGroup("crab") {
+        WindowGroup("CrabScape") {
             BrowserRootView(controller: controller)
         }
         // Explicit: a stack of CEF views reports no intrinsic size, so `.frame(minWidth:)` alone
@@ -148,7 +179,10 @@ extension EngineConfiguration {
             // missing signing identity — see SIGNING.md.
             sandboxEnabled: false,
             credentialStorage: .ephemeral,
-            userAgentProduct: "crab-browser/0.1"
+            // What servers see. The app is **CrabScape**; the repository, the SwiftPM targets, the
+            // support directory and the `CRAB_*` environment variables keep their original names on
+            // purpose, so this string is the one place the product name leaves the machine.
+            userAgentProduct: "CrabScape/0.1"
         )
     }
 }

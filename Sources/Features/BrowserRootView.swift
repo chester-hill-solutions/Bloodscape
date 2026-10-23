@@ -86,6 +86,14 @@ public struct BrowserRootView: View {
             },
             dismiss: { controller.dismissTopmostOverlay() }
         )
+        // Clicking into a pane's page has to activate that pane, and the same structural problem
+        // applies as for Escape: the CEF view consumes the mouse, so the `.onTapGesture` on the pane
+        // (which is still there, and still does nothing for page clicks) never ran. This is a monitor
+        // rather than a gesture because the click has to be seen *above* AppKit's dispatch — and unlike
+        // Escape it is passed through, because the page must still receive it.
+        .activatePaneOnClick { point, window in
+            controller.activatePane(at: point, in: window)
+        }
     }
 
     private var paneRow: some View {
@@ -128,6 +136,10 @@ public struct BrowserRootView: View {
             if let failure = live.failure { failureBanner(failure, itemID: pane.itemID) }
         }
         .contentShape(Rectangle())
+        // This gesture does **not** catch clicks on the page, and saying so is better than
+        // leaving it looking like the mechanism: the CEF view consumes those, so page clicks are
+        // handled by `activatePaneOnClick`. What this still covers is the pane's own overlay chrome —
+        // the interactive parts of the failure banner — which is not nothing.
         .onTapGesture { controller.activate(pane: pane.id) }
     }
 
@@ -212,6 +224,29 @@ public struct BrowserRootView: View {
 
             if let message = controller.statusMessage {
                 Text(message).foregroundStyle(.secondary).lineLimit(1)
+            }
+
+            // The tier-2 listener, when it is on. §7 asks for the port to be *visible* rather than
+            // silently open: a person should be able to see that an agent can reach this browser
+            // without opening a settings panel and remembering where to look.
+            if controller.agentStatus.isEnabled {
+                Button {
+                    controller.isSettingsPresented = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(controller.agentStatus.isListening ? .green : .orange)
+                            .frame(width: 7, height: 7)
+                        Text(
+                            controller.agentStatus.sessionCount == 0
+                                ? "Agent port \(controller.agentStatus.port)"
+                                : "Agent port \(controller.agentStatus.port) · \(controller.agentStatus.sessionCount)"
+                        )
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(controller.agentStatus.stateDescription)
             }
 
             // The status bar used to read "⌘K · engine: cef · 66 commands". The ⌘K half is a genuine

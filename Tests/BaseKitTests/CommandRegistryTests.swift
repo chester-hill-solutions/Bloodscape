@@ -80,13 +80,32 @@ final class CommandRegistryTests: XCTestCase {
         }
     }
 
-    /// `cmd.closeWindow` is the one deliberate exception: it claims ⌘W, and ceasing to be enabled
-    /// risks handing that key to SwiftUI's own Close, which would close the window — and while the
-    /// window-loss defect is live that strands the app, because `cmd.newWindow` is unimplemented.
-    /// Pinned so the exception stays a decision somebody made rather than an omission.
-    func testCloseWindowIsTheOnlyDocumentedException() {
-        XCTAssertFalse(CommandCatalog.isUnimplemented(CommandID("cmd.closeWindow")),
-                       "see the comment on `unimplemented`: ⌘W must not fall through to Close")
+    /// ⌘W closes the active **tab**, and both halves are pinned together: the shortcut belongs to
+    /// `cmd.archiveTab`, and `cmd.closeWindow` — which used to hold ⌘W while doing nothing — is now
+    /// disabled like any other command that can only fail.
+    ///
+    /// This is asserted rather than commented because the key is **load-bearing**. If ⌘W stops being
+    /// claimed by an enabled command placed in the File menu, SwiftUI's own "Close" takes the key and
+    /// closes the *window*; with `cmd.newWindow` unimplemented, that strands the app with no way back.
+    /// The window-loss defect is live (`ROADMAP.md`), so the difference between "archives a tab" and
+    /// "destroys the only window" is one shortcut row.
+    func testCommandWArchivesTheActiveTabInsteadOfClosingTheWindow() {
+        let archive = CommandCatalog.all.first { $0.id == CommandID("cmd.archiveTab") }
+        XCTAssertEqual(archive?.shortcut, KeyChord("w", .command),
+                       "⌘W must be claimed by the archiving command, or it falls through to Close")
+        // Asserted as *placement* — ⌘W belongs in the File menu because that is where someone looks for
+        // closing a tab. Deliberately not asserted for key precedence: an earlier version of this comment
+        // claimed precedence was the mechanism, and measurement disproved it (plain ⌘W reaches the item
+        // wherever it sits). The window it "closed" was being destroyed by the close path itself.
+        XCTAssertEqual(archive?.category, .file,
+                       "⌘W belongs in the File menu, where a person looks for closing a tab")
+        XCTAssertFalse(CommandCatalog.isUnimplemented(CommandID("cmd.archiveTab")),
+                       "the command holding ⌘W must be enabled, or the key does nothing again")
+
+        XCTAssertNil(CommandCatalog.all.first { $0.id == CommandID("cmd.closeWindow") }?.shortcut,
+                     "⌘W no longer belongs to Close Window, which cannot honour it")
+        XCTAssertTrue(CommandCatalog.isUnimplemented(CommandID("cmd.closeWindow")),
+                      "Close Window can only fail, so it is disabled rather than enabled-and-inert")
     }
 
     /// Eight commands claim a keyboard shortcut they cannot honour. A command that cannot honour its

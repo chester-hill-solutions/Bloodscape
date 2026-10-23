@@ -170,13 +170,80 @@ public enum ToolCatalog {
         ),
     ]
 
+    /// The verbs M5b adds: everything that *changes* the browser rather than describing it.
+    ///
+    /// Kept in its own array rather than appended to ``readOnly`` because the name of that array is a
+    /// promise: a session holding only ``SessionGrant/Capability/readSidebar`` must be able to call
+    /// every descriptor in it, and none of it may change a tab. Folding the mutating verbs in would
+    /// make `readOnly` false and would silently hand a read-only grant six verbs it does not hold.
+    ///
+    /// All of these are gated by ``SessionGrant/Capability/actTabsOwn`` (`read:page` for
+    /// ``get_page_text``), except ``navigate`` to a `file:` URL, which the policy engine gates as
+    /// ``SessionGrant/Capability/navigateFile`` — that rule lives in ``PolicyEngine``, not here.
+    /// Order is the order `tools/list` returns, and is part of the contract.
+    public static let acting: [ToolDescriptor] = [
+        ToolDescriptor(
+            name: "open_tab",
+            title: "Open tab",
+            summary: "Open a new tab, optionally at a URL and in a chosen space.",
+            inputSchema: #"{"type":"object","properties":{"url":{"type":"string","description":"Address to load in the new tab, as an absolute URL."},"space_id":{"type":"string","description":"Open the tab in this space (sp_*). Defaults to the active space."}},"required":[]}"#,
+            // Opening a tab is a verb; it reports that the tab exists, not what its page says.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "navigate",
+            title: "Navigate",
+            summary: "Send an existing tab to a URL, replacing what it shows.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to navigate: its durable `si_*` id (preferred) or a live `tb_*` handle."},"url":{"type":"string","description":"Address to load, as an absolute URL. A `file:` URL is gated by 'navigate:file'."}},"required":["tab_id","url"]}"#,
+            // A navigation is a verb, and its acknowledgement carries no page-authored value.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "close_tab",
+            title: "Close tab",
+            summary: "Close a tab this session opened.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to close: its durable `si_*` id (preferred) or a live `tb_*` handle."}},"required":["tab_id"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "pin_tab",
+            title: "Pin tab",
+            summary: "Pin a tab so it stays put, or unpin it.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to pin or unpin: its durable `si_*` id (preferred) or a live `tb_*` handle."},"pinned":{"type":"boolean","description":"true: pin the tab; false: unpin it."}},"required":["tab_id","pinned"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "move_tab",
+            title: "Move tab",
+            summary: "Move a tab into the favourites, pinned or unpinned group.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to move: its durable `si_*` id (preferred) or a live `tb_*` handle."},"to":{"type":"string","enum":["favourites","pinned","unpinned"],"description":"Which group the tab should end up in."}},"required":["tab_id","to"]}"#,
+            returnsPageContent: false
+        ),
+        // `get_page_text` is deliberately **not here yet**, and its absence is a decision rather than
+        // an oversight. Its engine read is asynchronous (it asks the page through the JS bridge and
+        // waits for the answer) while the tool call path is synchronous, so it needs the call handler
+        // to grow an async form — its own pass. Advertising it before that would put a tool in
+        // `tools/list` that can only fail, which is precisely the "advertised contract the
+        // implementation ignores" this catalogue exists to prevent. `AGENT-SURFACE.md` §10 step 6 / the
+        // M5b plan's W9 carry it.
+    ]
+
+    /// Everything this surface serves: the read-only tools, then the acting verbs.
+    ///
+    /// The two arrays stay separate and this is only their concatenation, so `readOnly` keeps meaning
+    /// what its name says while a server that wants the whole surface has one list to serve. Order is
+    /// `readOnly` followed by `acting`, and is part of the contract `tools/list` returns.
+    public static let all: [ToolDescriptor] = readOnly + acting
+
     /// Tools that take no arguments, for tests and for the `capabilities` tool.
     ///
     /// Derived from the schema rather than from a hand-kept name list, so the two cannot drift:
     /// every no-argument tool is built from the same `noArgumentsSchema` constant, and a tool that
     /// grows an argument stops being parameterless without anyone remembering to update this.
+    /// Derived from ``all``, not ``readOnly``, so an argument-less acting verb would be recognised
+    /// rather than silently left out of a caller's reach.
     public static var parameterless: [ToolDescriptor] {
-        readOnly.filter { $0.inputSchema == noArgumentsSchema }
+        all.filter { $0.inputSchema == noArgumentsSchema }
     }
 
     /// Validates `arguments` against the descriptor's schema. Returns the parsed values or a
@@ -223,6 +290,22 @@ public enum ToolCatalog {
         case "list_downloads":
             return optionalLimit(arguments["limit"]).map { ["limit": String($0)] }
 
+        case "open_tab":
+            return validateOpenTab(arguments)
+
+        case "navigate":
+            return validateNavigate(arguments)
+
+        case "close_tab":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .map { ["tab_id": $0] }
+
+        case "pin_tab":
+            return validatePinTab(arguments)
+
+        case "move_tab":
+            return validateMoveTab(arguments)
+
         default:
             // The server rejects an unknown tool before it reaches here, so this is the typed
             // backstop: a stray name must produce a decode-able MCP error, never a trap.
@@ -258,6 +341,16 @@ public enum ToolCatalog {
     /// Chosen to match the `default` advertised in the `limit` schema, and asserted equal by
     /// `ToolCatalogTests`. A silent disagreement between the two would make `tools/list` lie.
     private static let defaultLimit = 50
+
+    /// The three groups `move_tab` can move a tab into, and the whole of what the `to` schema's
+    /// `enum` advertises. Exactly one spelling each: `favourite`, `pin` and `unpin` are near-misses
+    /// that would otherwise be a silent mis-move rather than an error.
+    private static let moveTabTargets = ["favourites", "pinned", "unpinned"]
+
+    // The page-text byte budget (`pageTextByteRange` / `defaultPageTextBytes`) went with
+    // `get_page_text` and comes back with it. Left out rather than left in: this catalogue's point is
+    // that an advertised contract and its validation agree, and a range constant sitting beside no
+    // tool is the kind of residue that later looks like a working feature.
 
     /// Shared by every no-argument tool so `parameterless` can recognise them by construction.
     private static let noArgumentsSchema = #"{"type":"object","properties":{},"required":[]}"#
@@ -309,6 +402,63 @@ public enum ToolCatalog {
         value.hasPrefix(prefix) && value.count > prefix.count
     }
 
+    /// A URL has to be *absolute*: `URL(string:)` alone accepts `"example.com"` and even
+    /// `"not a url"` as a relative reference, so a scheme is the only thing separating "an address"
+    /// from "a string an agent just made up". Every scheme is allowed through — `file:` is refused
+    /// later by ``PolicyEngine`` on its capability, not here on its spelling, and `about:blank` is a
+    /// legitimate place to point a tab.
+    private static func isAbsoluteURL(_ value: String) -> Bool {
+        guard let url = URL(string: value), let scheme = url.scheme else { return false }
+        return !scheme.isEmpty
+    }
+
+    /// A required URL: absent is `.missing`, present-but-not-absolute is `.unknownValue`. It is
+    /// deliberately *not* `.notAnID` — the caller sent a value that is not an address, and calling it
+    /// a malformed id would point at the wrong repair.
+    private static func requireURL(
+        _ field: String,
+        _ raw: String?
+    ) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        guard isAbsoluteURL(value) else { return .failure(.unknownValue(field, value)) }
+        return .success(value)
+    }
+
+    /// Same as `requireURL(_:_:)`, but an absent URL means "the caller did not ask for this".
+    private static func optionalURL(
+        _ field: String,
+        _ raw: String?
+    ) -> Result<String?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        guard isAbsoluteURL(value) else { return .failure(.unknownValue(field, value)) }
+        return .success(value)
+    }
+
+    /// The required sibling of `optionalBool(_:_:)`. `pin_tab` must be *told* whether to pin: an
+    /// absent `pinned` cannot default, because defaulting to "unpinned" would silently undo a pin.
+    private static func requireBool(
+        _ field: String,
+        _ raw: String?
+    ) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        switch value {
+        case "true", "false": return .success(value)
+        default: return .failure(.unknownValue(field, value))
+        }
+    }
+
+    /// A required value from a closed set. Absent is `.missing`; anything not in `allowed` is
+    /// `.unknownValue`, so `to: "favourite"` says what it is rather than picking the nearest group.
+    private static func requireEnum(
+        _ field: String,
+        _ raw: String?,
+        allowed: [String]
+    ) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        guard allowed.contains(value) else { return .failure(.unknownValue(field, value)) }
+        return .success(value)
+    }
+
     /// Strictly `"true"` or `"false"`. `"yes"`, `"1"` and `"TRUE"` are rejected because a filter
     /// that silently means "not pinned" when the caller meant "pinned" is worse than an error.
     private static func optionalBool(
@@ -353,4 +503,76 @@ public enum ToolCatalog {
         if case .success(let id) = profileID, let id { normalised["profile_id"] = id }
         return .success(normalised)
     }
+
+    /// `open_tab` is the one new tool whose arguments are all optional: a bare call opens a tab at
+    /// the browser's own start page. Every rejection is still checked before anything is accepted,
+    /// and reported in schema order (`url` then `space_id`).
+    private static func validateOpenTab(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let url = optionalURL("url", arguments["url"])
+        let spaceID = optionalID("space_id", arguments["space_id"], prefix: spaceIDPrefix)
+
+        if case .failure(let error) = url { return .failure(error) }
+        if case .failure(let error) = spaceID { return .failure(error) }
+
+        var normalised: [String: String] = [:]
+        if case .success(let value) = url, let value { normalised["url"] = value }
+        if case .success(let id) = spaceID, let id { normalised["space_id"] = id }
+        return .success(normalised)
+    }
+
+    /// `navigate` carries the only pair of required arguments in the acting set, and the URL is the
+    /// one field a page could have influenced — the engine judges it by capability rather than by
+    /// content, but the catalogue still has to insist it is an address at all.
+    private static func validateNavigate(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let url = requireURL("url", arguments["url"])
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = url { return .failure(error) }
+
+        guard case .success(let id) = tabID, case .success(let address) = url else {
+            return .failure(.unknownValue("url", arguments["url"] ?? ""))
+        }
+        return .success(["tab_id": id, "url": address])
+    }
+
+    /// Required `pinned`, and required for a reason: an absent flag must not be read as "unpin".
+    private static func validatePinTab(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let pinned = requireBool("pinned", arguments["pinned"])
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = pinned { return .failure(error) }
+
+        guard case .success(let id) = tabID, case .success(let flag) = pinned else {
+            return .failure(.missing("pinned"))
+        }
+        return .success(["tab_id": id, "pinned": flag])
+    }
+
+    /// `to` is a closed set, so the schema's `enum` and ``moveTabTargets`` have to say the same three
+    /// things or `tools/list` would advertise a destination the validator refuses.
+    private static func validateMoveTab(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let target = requireEnum("to", arguments["to"], allowed: moveTabTargets)
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = target { return .failure(error) }
+
+        guard case .success(let id) = tabID, case .success(let destination) = target else {
+            return .failure(.unknownValue("to", arguments["to"] ?? ""))
+        }
+        return .success(["tab_id": id, "to": destination])
+    }
+
+    /// The one new tool that returns page content. `max_bytes` is filled in whenever it is absent, so
+    /// the byte budget the caller gets is always the one `tools/list` advertised.
 }

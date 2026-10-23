@@ -86,6 +86,41 @@ final class SessionGrantTests: XCTestCase {
         }
     }
 
+    // MARK: The first grant that can change the browser
+
+    /// `acting` is the first grant that is not read-only, and this test's job is to keep it from
+    /// quietly becoming a superset of everything. It holds exactly the capabilities the six acting
+    /// verbs need; every authority that would let a session touch the user's own tabs, the user's
+    /// profile or the machine is absent, and each absence is a thing the user never approved.
+    func testActingHoldsTheOwnTabAndPageCapabilitiesAndNothingDangerous() {
+        let grant = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+
+        XCTAssertEqual(
+            grant.capabilities, [.readSidebar, .readPage, .actTabsOwn],
+            "acting is a superset of read-only that adds only the capabilities the acting verbs need"
+        )
+        XCTAssertEqual(grant.profileID, agentProfile, "an acting grant is still bound to the profile it was minted for")
+        XCTAssertEqual(grant.transport, .stdio)
+
+        let intended: Set<SessionGrant.Capability> = [.readSidebar, .readPage, .actTabsOwn]
+        for capability in SessionGrant.Capability.allCases where !intended.contains(capability) {
+            XCTAssertFalse(
+                grant.permits(capability),
+                "an acting session must not hold '\(capability.rawValue)'; it is authority the user did not approve by letting the agent act"
+            )
+        }
+    }
+
+    /// The promise ``readOnly`` makes must survive the arrival of a grant that acts: if the old factory
+    /// grew an acting capability, every read-only session that already exists would silently gain the
+    /// ability to change the browser.
+    func testReadOnlyDidNotGrowAnActingCapability() {
+        let readOnly = SessionGrant.readOnly(profileID: agentProfile, transport: .stdio)
+        XCTAssertFalse(readOnly.permits(.actTabsOwn), "read-only must not gain the authority to change a tab")
+        XCTAssertFalse(readOnly.permits(.readPage), "read-only is the browser model read, not page content")
+        XCTAssertFalse(readOnly.permits(.navigateFile), "a file navigation is L3's and is not part of read-only")
+    }
+
     // MARK: Serialization
 
     func testGrantRoundTripsThroughJSON() throws {

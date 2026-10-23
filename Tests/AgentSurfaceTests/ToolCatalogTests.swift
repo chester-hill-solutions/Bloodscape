@@ -32,6 +32,34 @@ final class ToolCatalogTests: XCTestCase {
         "capabilities": [:],
     ]
 
+    /// The acting verbs M5b adds, in `tools/list` order. A literal for the same reason as
+    /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
+    /// change what an agent may call.
+    ///
+    /// **Five, not six.** `get_page_text` was written with these and then held back: its engine read
+    /// is asynchronous while the tool call path is synchronous, so advertising it now would put a verb
+    /// in `tools/list` that can only fail. It returns when the call handler grows an async form.
+    private let actingNames = [
+        "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+    ]
+
+    /// The arguments each acting verb is documented to accept. Used to prove the happy path validates
+    /// and to cross-check that the validator only normalises keys the schema declares.
+    private let actingHappyPath: [String: [String: String]] = [
+        "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
+        "navigate": ["tab_id": "si_1", "url": "https://example.com"],
+        "close_tab": ["tab_id": "si_1"],
+        "pin_tab": ["tab_id": "si_1", "pinned": "true"],
+        "move_tab": ["tab_id": "si_1", "to": "pinned"],
+    ]
+
+    private func actingDescriptor(_ name: String) throws -> ToolDescriptor {
+        try XCTUnwrap(
+            ToolCatalog.acting.first { $0.name == name },
+            "\(name) is missing from the acting catalogue"
+        )
+    }
+
     private func schemaObject(_ descriptor: ToolDescriptor) throws -> [String: Any] {
         let data = try XCTUnwrap(descriptor.inputSchema.data(using: .utf8))
         return try XCTUnwrap(
@@ -206,6 +234,304 @@ final class ToolCatalogTests: XCTestCase {
         }
     }
 
+    // MARK: The acting verbs (M5b)
+
+    func testActingCatalogueIsExactlyTheFiveVerbsInContractOrder() {
+        XCTAssertEqual(
+            Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
+            "an extra or renamed verb changes what an agent may do; M5b ships exactly these five"
+        )
+        XCTAssertEqual(
+            ToolCatalog.acting.map(\.name), actingNames,
+            "tools/list order is part of the contract and must not depend on hashing"
+        )
+        XCTAssertEqual(
+            ToolCatalog.acting.count, actingNames.count,
+            "a duplicate descriptor would make one verb silently shadow another"
+        )
+    }
+
+    /// The split is the point of W4: `readOnly` must keep meaning "nothing here changes the browser"
+    /// even though the same server now serves mutating verbs.
+    func testAllIsReadOnlyThenActingAndReadOnlyStaysReadOnly() {
+        XCTAssertEqual(
+            ToolCatalog.all.map(\.name),
+            ToolCatalog.readOnly.map(\.name) + ToolCatalog.acting.map(\.name),
+            "all is the concatenation the server serves, in read-only-then-acting order"
+        )
+        XCTAssertEqual(
+            ToolCatalog.all.count, ToolCatalog.readOnly.count + ToolCatalog.acting.count,
+            "a duplicated name would appear twice in tools/list"
+        )
+        XCTAssertEqual(
+            Set(ToolCatalog.all.map(\.name)).count, ToolCatalog.all.count,
+            "every served tool name must be unique"
+        )
+        XCTAssertTrue(
+            Set(ToolCatalog.readOnly.map(\.name)).isDisjoint(with: Set(actingNames)),
+            "a mutating verb folded into readOnly would make that name a lie and widen a read-only grant"
+        )
+    }
+
+    func testEveryActingToolNameIsLowercaseSnakeCase() {
+        for name in ToolCatalog.acting.map(\.name) {
+            XCTAssertEqual(name, name.lowercased(), "\(name) must be lowercase — it is a wire identifier")
+            XCTAssertFalse(name.contains("-") || name.contains(" "), "\(name) must be snake_case")
+        }
+    }
+
+    func testEveryActingDescriptorCarriesATitleAndASingleLineSummary() {
+        for descriptor in ToolCatalog.acting {
+            XCTAssertFalse(descriptor.title.isEmpty, "\(descriptor.name) has no title")
+            XCTAssertFalse(descriptor.summary.isEmpty, "\(descriptor.name) has no summary, so an agent cannot choose it")
+            XCTAssertFalse(
+                descriptor.summary.contains("\n"),
+                "\(descriptor.name)'s summary must be one sentence — tools/list reads it as prose"
+            )
+        }
+    }
+
+    func testEveryActingInputSchemaIsAValidJSONSchemaObject() throws {
+        for descriptor in ToolCatalog.acting {
+            let root = try schemaObject(descriptor)
+            XCTAssertEqual(root["type"] as? String, "object", "\(descriptor.name) must declare type:object")
+            let properties = try schemaProperties(descriptor)
+            let required = try XCTUnwrap(root["required"] as? [String], "\(descriptor.name) has no required array")
+            for key in required {
+                XCTAssertNotNil(
+                    properties[key],
+                    "\(descriptor.name) marks '\(key)' required but never declares it, so the schema contradicts itself"
+                )
+            }
+        }
+    }
+
+    /// The frozen contract's argument table, encoded so a drift is a test failure rather than a
+    /// schema/validator disagreement discovered by a caller.
+    func testActingRequiredArgumentsMatchTheContract() throws {
+        let expected: [String: [String]] = [
+            "open_tab": [],
+            "navigate": ["tab_id", "url"],
+            "close_tab": ["tab_id"],
+            "pin_tab": ["tab_id", "pinned"],
+            "move_tab": ["tab_id", "to"],
+            ]
+        XCTAssertEqual(Set(expected.keys), Set(actingNames))
+        for (name, required) in expected {
+            let descriptor = try actingDescriptor(name)
+            XCTAssertEqual(
+                try schemaObject(descriptor)["required"] as? [String], required,
+                "\(name)'s required list drifted from the frozen contract"
+            )
+        }
+    }
+
+    func testNoActingVerbReturnsPageContent() {
+        let flagged = Set(ToolCatalog.acting.filter(\.returnsPageContent).map(\.name))
+        XCTAssertEqual(
+            flagged, [],
+            "no acting verb returns page content — a verb that changes a tab reports that it did, not what the page says"
+        )
+        for name in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab"] {
+            let descriptor = try? actingDescriptor(name)
+            XCTAssertFalse(
+                descriptor?.returnsPageContent ?? true,
+                "\(name) mutates; flagging it would train a caller to ignore the warning"
+            )
+        }
+    }
+
+    func testEveryActingToolValidatesItsHappyPathAndEveryArgumentIsDeclaredInItsSchema() throws {
+        XCTAssertEqual(
+            Set(actingHappyPath.keys), Set(ToolCatalog.acting.map(\.name)),
+            "the happy-path table must cover every acting verb, or a new one can go untested"
+        )
+        for descriptor in ToolCatalog.acting {
+            let arguments = try XCTUnwrap(actingHappyPath[descriptor.name])
+            guard case .success(let normalised) = ToolCatalog.validate(descriptor.name, arguments: arguments) else {
+                return XCTFail("\(descriptor.name) must accept its documented happy path: \(arguments)")
+            }
+            let properties = try schemaProperties(descriptor)
+            for key in normalised.keys {
+                XCTAssertNotNil(
+                    properties[key],
+                    "\(descriptor.name) normalised '\(key)', which its schema never declares — the validator and the schema have drifted"
+                )
+            }
+        }
+    }
+
+    /// The core W4 invariant: every argument the schema marks `required` must actually be *rejected*
+    /// when absent. A schema without a matching rule is a contract the server does not honour.
+    func testAnArgumentTheSchemaMarksRequiredIsRejectedWhenMissing() throws {
+        for descriptor in ToolCatalog.acting {
+            let required = try XCTUnwrap(schemaObject(descriptor)["required"] as? [String])
+            for field in required {
+                var arguments = try XCTUnwrap(actingHappyPath[descriptor.name])
+                arguments.removeValue(forKey: field)
+                guard case .failure(let error) = ToolCatalog.validate(descriptor.name, arguments: arguments) else {
+                    return XCTFail("\(descriptor.name) advertises '\(field)' as required but accepts it absent")
+                }
+                XCTAssertEqual(
+                    error, .missing(field),
+                    "an absent required argument must be .missing, and must name the field the schema named"
+                )
+            }
+        }
+    }
+
+    func testActingSchemaBoundsAndEnumsMatchTheValidator() throws {
+        let move = try actingDescriptor("move_tab")
+        let to = try XCTUnwrap(schemaProperties(move)["to"] as? [String: Any])
+        XCTAssertEqual(to["type"] as? String, "string", "a destination is a name, not a number")
+        XCTAssertEqual(
+            to["enum"] as? [String], ["favourites", "pinned", "unpinned"],
+            "the advertised destinations must be exactly the three the validator accepts"
+        )
+
+        // `get_page_text`'s bounds assertions lived here and moved out with the verb: it has no
+        // descriptor to cross-check until its read path lands, so an assertion about it would be an
+        // assertion about nothing.
+    }
+
+    // MARK: Accepted acting calls
+
+    func testOpenTabAcceptsAnAbsoluteURLAndASpaceIDAndTrimsBoth() {
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "open_tab",
+                arguments: ["url": "  https://example.com/x ", "space_id": " sp_3 "]
+            ),
+            .success(["url": "https://example.com/x", "space_id": "sp_3"])
+        )
+    }
+
+    func testOpenTabAllowsEveryArgumentToBeAbsent() {
+        XCTAssertEqual(
+            ToolCatalog.validate("open_tab", arguments: [:]),
+            .success([:]),
+            "a bare open_tab is valid — it opens at the browser's own start page"
+        )
+    }
+
+    func testOpenTabAcceptsANonHTTPScheme() {
+        XCTAssertEqual(
+            ToolCatalog.validate("open_tab", arguments: ["url": "about:blank"]),
+            .success(["url": "about:blank"]),
+            "the catalogue checks that a URL is absolute, not that it is http — file: is gated by policy, not by spelling"
+        )
+    }
+
+    func testNavigateAcceptsAnAddressAndATabID() {
+        XCTAssertEqual(
+            ToolCatalog.validate("navigate", arguments: ["tab_id": " tb_7 ", "url": " https://example.com/path "]),
+            .success(["tab_id": "tb_7", "url": "https://example.com/path"])
+        )
+    }
+
+    func testCloseTabAcceptsATabID() {
+        XCTAssertEqual(ToolCatalog.validate("close_tab", arguments: ["tab_id": "si_9"]), .success(["tab_id": "si_9"]))
+    }
+
+    func testPinTabAcceptsOnlyTheLiteralTrueAndFalse() {
+        XCTAssertEqual(
+            ToolCatalog.validate("pin_tab", arguments: ["tab_id": "si_1", "pinned": "true"]),
+            .success(["tab_id": "si_1", "pinned": "true"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("pin_tab", arguments: ["tab_id": "si_1", "pinned": "false"]),
+            .success(["tab_id": "si_1", "pinned": "false"])
+        )
+    }
+
+    func testMoveTabAcceptsEachOfTheThreeGroups() {
+        for target in ["favourites", "pinned", "unpinned"] {
+            XCTAssertEqual(
+                ToolCatalog.validate("move_tab", arguments: ["tab_id": "si_1", "to": target]),
+                .success(["tab_id": "si_1", "to": target]),
+                "\(target) is one of the three groups the schema advertises"
+            )
+        }
+    }
+
+    // MARK: Rejected acting calls
+
+    func testOpenTabRejectsANonURL() {
+        for bad in ["not a url", "example.com", "://nope"] {
+            guard case .failure(let error) = ToolCatalog.validate("open_tab", arguments: ["url": bad]) else {
+                return XCTFail("url: \(bad) is not an absolute URL and must be rejected")
+            }
+            XCTAssertEqual(error, .unknownValue("url", bad))
+        }
+    }
+
+    func testOpenTabRejectsASpaceIDWithTheWrongPrefix() {
+        XCTAssertEqual(
+            ToolCatalog.validate("open_tab", arguments: ["space_id": "tb_1"]),
+            .failure(.notAnID("space_id", "tb_1"))
+        )
+    }
+
+    func testNavigateWithoutURLIsMissing() {
+        guard case .failure(let error) = ToolCatalog.validate("navigate", arguments: ["tab_id": "si_1"]) else {
+            return XCTFail("navigate's url is required by the schema, so its absence must fail")
+        }
+        XCTAssertEqual(error, .missing("url"))
+    }
+
+    func testNavigateRejectsANonURL() {
+        XCTAssertEqual(
+            ToolCatalog.validate("navigate", arguments: ["tab_id": "si_1", "url": "example.com"]),
+            .failure(.unknownValue("url", "example.com"))
+        )
+    }
+
+    func testNavigateRejectsATabIDWithTheWrongPrefix() {
+        XCTAssertEqual(
+            ToolCatalog.validate("navigate", arguments: ["tab_id": "sp_1", "url": "https://example.com"]),
+            .failure(.notAnID("tab_id", "sp_1"))
+        )
+    }
+
+    func testCloseTabWithoutTabIDIsMissing() {
+        guard case .failure(let error) = ToolCatalog.validate("close_tab", arguments: [:]) else {
+            return XCTFail("a required tab_id that is absent must fail, not close some tab")
+        }
+        XCTAssertEqual(error, .missing("tab_id"))
+    }
+
+    func testPinTabWithoutPinnedIsMissingNotUnpinned() {
+        guard case .failure(let error) = ToolCatalog.validate("pin_tab", arguments: ["tab_id": "si_1"]) else {
+            return XCTFail("an absent pinned must not default to false — that would silently undo a pin")
+        }
+        XCTAssertEqual(error, .missing("pinned"))
+    }
+
+    func testPinTabRejectsATruthyNearMiss() {
+        for bad in ["yes", "1", "TRUE"] {
+            guard case .failure(let error) = ToolCatalog.validate("pin_tab", arguments: ["tab_id": "si_1", "pinned": bad]) else {
+                return XCTFail("pinned: \(bad) must be rejected; a truthy near-miss would pin when the caller meant not to")
+            }
+            XCTAssertEqual(error, .unknownValue("pinned", bad))
+        }
+    }
+
+    func testMoveTabWithoutToIsMissing() {
+        XCTAssertEqual(
+            ToolCatalog.validate("move_tab", arguments: ["tab_id": "si_1"]),
+            .failure(.missing("to"))
+        )
+    }
+
+    func testMoveTabRejectsAnUnknownGroup() {
+        for bad in ["favourite", "pin", "unpin", "FAVOURITES"] {
+            guard case .failure(let error) = ToolCatalog.validate("move_tab", arguments: ["tab_id": "si_1", "to": bad]) else {
+                return XCTFail("to: \(bad) is not one of the three groups and must be rejected")
+            }
+            XCTAssertEqual(error, .unknownValue("to", bad))
+        }
+    }
+
     // MARK: Accepted calls
 
     func testGetTabTrimsSurroundingWhitespace() {
@@ -339,11 +665,11 @@ final class ToolCatalogTests: XCTestCase {
     }
 
     func testUnknownToolIsRejectedWithATypedError() {
-        guard case .failure(let error) = ToolCatalog.validate("open_tab", arguments: [:]) else {
-            return XCTFail("a mutating tool name must not validate; M4 is read-only")
+        guard case .failure(let error) = ToolCatalog.validate("delete_everything", arguments: [:]) else {
+            return XCTFail("an unknown tool name must not validate")
         }
         XCTAssertEqual(
-            error, .unknownValue("tool", "open_tab"),
+            error, .unknownValue("tool", "delete_everything"),
             "an unknown tool must produce a decode-able error, never a trap"
         )
     }

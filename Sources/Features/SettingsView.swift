@@ -40,6 +40,8 @@ public struct SettingsView: View {
                     Divider()
                     downloadsSection
                     Divider()
+                    agentSection
+                    Divider()
                     advancedSection
                     Divider()
                     aboutSection
@@ -163,6 +165,79 @@ public struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    /// Tier 2: the loopback listener an agent can reach without spawning a child process.
+    ///
+    /// This is the one place the port is *sayable* — whether it is on, that it is bound to loopback,
+    /// how many clients are connected, the token (shown once), and a way to end every session at
+    /// once. `AGENT-SURFACE.md` §7 requires exactly that: the listener must not merely be off by
+    /// default, it must be visible when it is on, because an unobservable port is the thing that
+    /// section is written against.
+    private var agentSection: some View {
+        section("Agent access") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(
+                    "Let local agents connect over a port",
+                    // Bound to the **effective** state, not to the stored setting, and the difference
+                    // is the whole point: the listener can also be started by `CRAB_AGENT_HTTP`, and a
+                    // toggle reading "off" while a port is open is exactly the failure §7 is written
+                    // against — an unobservable listener. Switching it off from here still stops it and
+                    // revokes the token, whichever way it was started.
+                    isOn: Binding(
+                        get: { controller.agentStatus.isEnabled },
+                        set: { controller.setAgentHTTPEnabled($0) }
+                    )
+                )
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(agentIndicatorColor)
+                        .frame(width: 8, height: 8)
+                    Text(controller.agentStatus.stateDescription)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let token = controller.revealedAgentToken {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Copy this token now. It is not stored anywhere, so this is the only time it is shown.")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        HStack(spacing: 8) {
+                            Text(token)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button("Done") { controller.dismissAgentToken() }
+                                .buttonStyle(.link)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                if controller.agentStatus.isListening {
+                    Button("Disconnect all clients") { controller.disconnectAgentClients() }
+                        .buttonStyle(.link)
+                }
+
+                Text("Binds loopback only, and requires a bearer token. Unlike the DevTools port this one **is** authenticated, and switching it off revokes the token — it lives in memory and is never written to disk.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Text("Read-only today: the same nine browser-model tools the MCP socket serves. It can change nothing yet.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private var agentIndicatorColor: Color {
+        guard controller.agentStatus.isEnabled else { return .secondary }
+        return controller.agentStatus.isListening ? .green : .orange
     }
 
     /// The one setting that can expose the machine, so it says what it costs rather than reading like

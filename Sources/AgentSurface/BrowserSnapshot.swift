@@ -381,6 +381,40 @@ public enum BrowserSnapshot {
         date.formatted(.iso8601)
     }
 
+    // MARK: Actions
+
+    /// The result of an *action*, rather than a snapshot.
+    ///
+    /// Provenance is `.appState`, and that is a decision rather than a default. What comes back is the
+    /// browser's own account of what it did: an id it minted, a tier it now holds, a URL it was
+    /// *given*. Marking this `pageContent` would be wrong in the direction that costs nothing, and
+    /// marking a genuine page value `appState` would be wrong in the direction that costs everything —
+    /// so the one field worth arguing about is `url`, which is the caller's own argument echoed back.
+    /// Echoing an argument is not trusting it: the caller already had that string.
+    public static func action(
+        _ tool: String,
+        itemID: SidebarItemID?,
+        url: URL? = nil,
+        tier: SidebarTier? = nil,
+        pinned: Bool? = nil,
+        note: String
+    ) -> ToolResult {
+        let payload = ActionPayload(
+            tab_id: itemID?.rawValue,
+            url: url?.absoluteString,
+            tier: tier?.rawValue,
+            pinned: pinned
+        )
+        return ToolResult(tool: tool, provenance: .appState, data: encode(payload), note: note)
+    }
+
+    private struct ActionPayload: Encodable {
+        var tab_id: String?
+        var url: String?
+        var tier: String?
+        var pinned: Bool?
+    }
+
     /// Encodes a payload built only from plain values, so failure is not a real case — but a
     /// fallback object is a safer answer than crashing the surface if it ever became one.
     ///

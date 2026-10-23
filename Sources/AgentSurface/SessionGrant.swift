@@ -61,6 +61,41 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         SessionGrant(capabilities: [.readSidebar], profileID: profileID, transport: transport)
     }
 
+    /// The first grant that can **change** the user's browser, rather than only read it.
+    ///
+    /// Every grant before this one was a read, and a session holding ``Capability/readSidebar`` could
+    /// not alter anything a user would notice. ``Capability/actTabsOwn`` is the first capability that
+    /// opens, navigates, closes, pins or moves a tab: the browser's state changes and the user's screen
+    /// changes with it. That is why a session that may act is a *named, separate* thing instead of a
+    /// widening of ``readOnly`` — a user approving "may act on its own tabs" is shown a different list
+    /// than one approving "may read", and ``readOnly`` has to keep meaning exactly what it says.
+    ///
+    /// The capabilities are the ones the acting verbs need and no others:
+    ///
+    ///   * ``Capability/readSidebar`` — the browser-model reads still work. Acting is a superset of
+    ///     ``readOnly``, not a replacement: opening a tab does not make reading the model unsafe.
+    ///   * ``Capability/readPage`` — ``get_page_text`` reads page content and is one of the six verbs
+    ///     this grant is minted for.
+    ///   * ``Capability/actTabsOwn`` — the authority to change a tab *this session opened*, and no
+    ///     other. The `(own)` scope is the safety property: an acting session still cannot touch the
+    ///     tab the user is reading. The request does not carry a tab's provenance, so keeping a call to
+    ///     the session's own tabs is the host's job when it resolves a target; this grant's part is
+    ///     that the verb needs this capability at all, so a session cannot ask to act without it.
+    ///
+    /// Deliberately **not** held, each because it is an authority the user has to grant on purpose and
+    /// none is implied by "may act": ``Capability/navigateFile`` (a file navigation is L3's and is a
+    /// separate thing to approve, not a side effect of acting on tabs), ``Capability/actTabsAny`` (the
+    /// user's own tabs), ``Capability/actSpaces``, ``Capability/actProfile`` (the escalation that
+    /// reaches the user's logged-in identity), ``Capability/executeScript``, ``Capability/download``
+    /// and ``Capability/netLocal``.
+    public static func acting(profileID: EngineProfileID, transport: Transport) -> SessionGrant {
+        SessionGrant(
+            capabilities: [.readSidebar, .readPage, .actTabsOwn],
+            profileID: profileID,
+            transport: transport
+        )
+    }
+
     /// Membership, and nothing else: no implication, no role, no wildcard. A capability is held or it
     /// is not, so `capabilities` can be shown to a user as the whole of what a session may do.
     public func permits(_ capability: Capability) -> Bool {

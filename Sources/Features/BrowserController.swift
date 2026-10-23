@@ -64,6 +64,84 @@ public final class BrowserController {
 
     public var isSettingsPresented = false
 
+    // MARK: The agent surface (tier 2)
+
+    /// Handed over by the composition root, and owned there — `CrabMain` outlives the controller and
+    /// the surface must outlive the window.
+    ///
+    /// `weak`, and that is not tidiness: the host already reaches the controller through its state
+    /// provider, so a strong reference back would be a retain *cycle* rather than a second owner.
+    /// The surface going away while the window stays open is the state `agentStatus` describes.
+    public weak var agentSurface: (any AgentSurfaceControlling)?
+
+    /// The last state the surface reported, as a value, so the UI cannot render a listener that is
+    /// being switched off underneath it.
+    public private(set) var agentStatus = AgentHTTPStatusSnapshot(
+        isEnabled: false, isListening: false, port: 0, sessionCount: 0, tokenHex: nil
+    )
+
+    /// The token, held only until the person acknowledges it.
+    ///
+    /// "Shown once" is a promise about *the browser*, not about a dialog: the token is never written
+    /// anywhere, so this copy is the only one that will ever exist, and dismissing it makes it
+    /// unrecoverable on purpose.
+    public private(set) var revealedAgentToken: String?
+
+    public func attachAgentSurface(_ surface: any AgentSurfaceControlling) {
+        agentSurface = surface
+        // The surface reports from its own queues; the UI is main-actor state.
+        surface.onStatusChange = { [weak self] in
+            Task { @MainActor in self?.refreshAgentStatus() }
+        }
+        refreshAgentStatus()
+    }
+
+    /// Pulls the surface's state across. Called on every reported change *and* after every action
+    /// here, so the indicator cannot lag behind a state this controller just caused.
+    public func refreshAgentStatus() {
+        guard let surface = agentSurface else { return }
+        let next = surface.agentHTTPStatus
+        // The reveal is one-way. A token that has gone away does not come back, and one that has
+        // arrived is shown exactly once.
+        if next.tokenHex == nil {
+            revealedAgentToken = nil
+        } else if revealedAgentToken == nil {
+            revealedAgentToken = next.tokenHex
+        }
+        agentStatus = next
+    }
+
+    /// Turns the tier-2 listener on or off, persisting the choice.
+    ///
+    /// The setting is written **first** and the listener is the attempt. If the bind fails, the
+    /// person's choice is still recorded and the failure is visible — rather than the switch
+    /// appearing to flip itself back, which is what makes a port's state impossible to reason about.
+    public func setAgentHTTPEnabled(_ enabled: Bool) {
+        var next = settings
+        next.agentHTTPEnabled = enabled
+        settings = next
+        if enabled {
+            agentSurface?.startAgentHTTP()
+        } else {
+            agentSurface?.stopAgentHTTP()
+            revealedAgentToken = nil
+        }
+        refreshAgentStatus()
+    }
+
+    /// The kill switch's button. Returns how many sessions were ended, so the UI can say "nothing was
+    /// connected" instead of implying it disconnected something.
+    @discardableResult
+    public func disconnectAgentClients() -> Int {
+        let ended = agentSurface?.disconnectAllAgentClients() ?? 0
+        refreshAgentStatus()
+        return ended
+    }
+
+    public func dismissAgentToken() {
+        revealedAgentToken = nil
+    }
+
     public private(set) var history: HistoryStore
     public private(set) var downloads: DownloadStore
     /// Guards against recording the same page repeatedly while a load settles.
@@ -331,8 +409,35 @@ public final class BrowserController {
         omniboxText = Omnibox.displayString(for: activeItem?.url)
     }
 
-    public func openTab(url: URL?, in tier: SidebarTier = .unpinned) {
-        guard let spaceID = activeSpace?.id else { return }
+    /// Activates the pane a click at `point` (in **window** coordinates) landed in.
+    ///
+    /// Hit-tested against each pane's *engine* view rather than the SwiftUI wrapper, because that view
+    /// is the thing occupying the pane — and the thing that swallows the click, which is why the
+    /// `.onTapGesture` in the view never ran. See `ActivatePaneOnClick`.
+    ///
+    /// Returns early when the click is already in the active pane, so a normal click in the pane you
+    /// are using does not churn the model — or rewrite the omnibox text — on every mouse-down.
+    public func activatePane(at point: CGPoint, in window: NSWindow?) {
+        // One pane means there is nothing to activate, and returning early keeps a single-pane window
+        // from doing this work on every click.
+        guard let window, panes.count > 1 else { return }
+
+        for pane in panes {
+            guard let view = tabsByItem[pane.itemID]?.view, view.window === window else { continue }
+            // `convert(_:to: nil)` yields window coordinates with the same bottom-left origin as
+            // `NSEvent.locationInWindow`, so the two are directly comparable.
+            guard view.convert(view.bounds, to: nil).contains(point) else { continue }
+            if pane.id != activePane?.id { activate(pane: pane.id) }
+            return
+        }
+    }
+
+    public func openTab(url: URL?, in tier: SidebarTier = .unpinned, spaceID requestedSpace: SpaceID? = nil) {
+        // The space is a parameter, not always the active one, because the agent surface advertises
+        // `space_id` and `OpenTabEdit` already took one — the only thing hardcoding the active space
+        // was this line. An advertised argument the implementation ignored would be worse than not
+        // offering it.
+        guard let spaceID = requestedSpace ?? activeSpace?.id else { return }
 
         // A tab opened *without* an address lands on the configured new-tab page. A tab opened
         // *with* one is honoured as given — including the URL a page asked for on `target=_blank`.
@@ -627,22 +732,39 @@ public final class BrowserController {
     /// so choosing Pin on one moves it into the Pinned tier. That is the honest reading of the
     /// model's three tiers, and preferable to a special case that silently did nothing.
     private func togglePin(itemID: SidebarItemID) {
+        let current = workspace.spaceContaining(item: itemID).flatMap { $0.tier(of: itemID) }
+        let destination: SidebarTier = current == .pinned ? .unpinned : .pinned
+        guard move(itemID: itemID, to: destination) else { return }
+        note(destination == .pinned ? "Pinned" : "Unpinned")
+    }
+
+    /// The one place a tab changes tier.
+    ///
+    /// Extracted when the agent surface needed a move between *any* two tiers. The two callers could
+    /// only express `pinned <-> unpinned` and `anything -> topApp`, so an agent's
+    /// `move_tab(to: "unpinned")` on a favourite would have needed **two** edits — and two edits is
+    /// two undo entries for one action, which a single ⌘Z exposes as a half-undone tab.
+    ///
+    /// Returns whether anything changed, so each caller keeps its own user-facing note.
+    @discardableResult
+    private func move(itemID: SidebarItemID, to destination: SidebarTier) -> Bool {
         guard let space = workspace.spaceContaining(item: itemID),
               let tier = space.tier(of: itemID)
         else {
+            // Verbatim from the original: it is the message the human already sees.
             note("That tab is not in this space")
-            return
+            return false
         }
+        guard tier != destination else { return false }
 
-        let destination: SidebarTier = tier == .pinned ? .unpinned : .pinned
         let edit = MoveSidebarItemEdit(
             spaceID: space.id,
             itemID: itemID,
             destination: SidebarPosition(tier: destination, index: 0)
         )
-        guard undoStack.perform(edit, on: &workspace) else { return }
+        guard undoStack.perform(edit, on: &workspace) else { return false }
         persist()
-        note(destination == .pinned ? "Pinned" : "Unpinned")
+        return true
     }
 
     /// Promotes a tab into the Favourites tier.
@@ -651,23 +773,11 @@ public final class BrowserController {
     /// nothing could put anything in it, so "Favourites" was a permanently empty section. A dead
     /// surface is worse than a missing one, because it looks like a feature that is failing.
     private func moveToFavourites(itemID: SidebarItemID) {
-        guard let space = workspace.spaceContaining(item: itemID),
-              let tier = space.tier(of: itemID)
-        else {
-            note("That tab is not in this space")
-            return
-        }
-        guard tier != .topApp else {
+        if workspace.spaceContaining(item: itemID).flatMap({ $0.tier(of: itemID) }) == .topApp {
             note("Already a favourite")
             return
         }
-        let edit = MoveSidebarItemEdit(
-            spaceID: space.id,
-            itemID: itemID,
-            destination: SidebarPosition(tier: .topApp, index: 0)
-        )
-        guard undoStack.perform(edit, on: &workspace) else { return }
-        persist()
+        guard move(itemID: itemID, to: .topApp) else { return }
         note("Moved to Favourites")
     }
 
@@ -1093,5 +1203,72 @@ extension BrowserController {
         }
 
         return controller(with: workspace, windowID: window.id, isFreshStart: isFreshStart)
+    }
+}
+
+// MARK: - AgentActionPerforming
+
+/// The agent's mutations are the **menu's** mutations.
+///
+/// Declared in this file rather than in its own, for one concrete reason: `closePane(showing:)` is
+/// `private`, and `private` is file-scoped, so an extension elsewhere could not call it without
+/// widening the access — and widening an access level for the agent's convenience is the wrong
+/// direction of fit. The seam adapts to the controller, not the other way round.
+extension BrowserController: AgentActionPerforming {
+
+    @discardableResult
+    public func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID {
+        guard let spaceID = spaceID ?? activeSpace?.id else { throw AgentActionError.noActiveSpace }
+        // Checked before opening, not after: `prev` diffing against a space that does not exist would
+        // find the wrong item rather than fail, which is the kind of success worth refusing.
+        guard let space = workspace.space(spaceID) else { throw AgentActionError.noSuchSpace(spaceID) }
+        let before = Set(space.allItems.map(\.id))
+        openTab(url: url, spaceID: spaceID)
+
+        // `openTab` returns nothing, because it is a UI action and the UI does not need the id back —
+        // while `Workspace.openTab` *does* return one, so the value exists and is simply dropped one
+        // layer down. Recovered by diffing the space here, which is a wart: if `OpenTabEdit` ever
+        // carries its id out through `UndoStack.perform`, this should use that instead of guessing.
+        guard let created = workspace.space(spaceID)?.allItems.map(\.id).first(where: { !before.contains($0) }) else {
+            throw AgentActionError.openFailed
+        }
+        return created
+    }
+
+    public func agentNavigate(itemID: SidebarItemID, to url: URL) throws {
+        guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+        navigate(itemID: itemID, to: url)
+    }
+
+    public func agentCloseTab(itemID: SidebarItemID) throws {
+        guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+
+        // These two preconditions are deliberately repeated from `closePane(paneID:)`. That method
+        // reports by *noting*, which is right for a person and useless to an agent that needs to know
+        // whether its call did anything — so they are checked here, where the failure can be typed.
+        guard let pane = panes.first(where: { $0.itemID == itemID }) else {
+            throw AgentActionError.notOpenInPane(itemID)
+        }
+        guard workspace.canClosePane(pane.id) else { throw AgentActionError.lastTab }
+        closePane(showing: itemID)
+    }
+
+    public func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {
+        guard let space = workspace.spaceContaining(item: itemID),
+              let tier = space.tier(of: itemID)
+        else { throw AgentActionError.noSuchItem(itemID) }
+
+        let destination: SidebarTier = pinned ? .pinned : .unpinned
+        // Already in the asked-for state: a **success with no edit**, which is what makes this
+        // idempotent. Reporting an error here would be wrong — the caller asked for a state that
+        // already holds, and an agent cannot see the current tier to know not to ask.
+        guard tier != destination else { return }
+        guard move(itemID: itemID, to: destination) else { throw AgentActionError.moveFailed }
+    }
+
+    public func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws {
+        guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+        guard workspace.spaceContaining(item: itemID)?.tier(of: itemID) != tier else { return }
+        guard move(itemID: itemID, to: tier) else { throw AgentActionError.moveFailed }
     }
 }

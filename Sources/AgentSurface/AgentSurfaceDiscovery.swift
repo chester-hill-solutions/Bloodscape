@@ -3,15 +3,26 @@ import Foundation
 
 /// Everything a local client needs in order to reach a running crab-browser.
 ///
-/// Two ports matter and they are not the same port (`AGENT-SURFACE.md` §7, "The second port nobody
-/// remembers"). The **CDP** endpoint is unauthenticated by design and exists for page-level tooling;
-/// the **agent surface** is reached over a Unix-domain socket. Neither is discoverable by guessing
-/// on a real machine, so both are published here.
+/// **Three endpoints matter and no two of them are the same port** (`AGENT-SURFACE.md` §7, "The
+/// second port nobody remembers"), and they are not interchangeable:
+///
+/// - the **CDP** endpoint is unauthenticated by design and exists for page-level tooling — off
+///   unless explicitly asked for;
+/// - the **agent surface** over a Unix-domain socket, whose boundary is filesystem permissions
+///   (`0600`), needs no token because the socket *is* the credential;
+/// - the **agent HTTP** endpoint, whose boundary has to be an explicit token because TCP carries no
+///   filesystem permission with it.
+///
+/// None of them is discoverable by guessing on a real machine, so all three are published here.
 ///
 /// The point of this file is to remove a guess. A fixed CDP port means "whoever gets there first",
 /// and this project watched that go wrong: a real Chrome held `127.0.0.1:9222` (IPv4) while crab
 /// held `[::1]:9222` (IPv6), both binds succeeded, and a client pointed at IPv4 silently drove
 /// Chrome. Reading a published port instead of assuming one is the whole mitigation.
+///
+/// **The bearer token is deliberately absent from this file.** §7's second non-negotiable forbids
+/// persisting it across a restart, and this file is readable by every process the user runs — a
+/// secret here would be readable by exactly the thing tier 2 adds a token to defend against.
 public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
     /// Written into the application-support directory next to the workspace.
     public static let fileName = "agent-surface.json"
@@ -22,6 +33,18 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
     public var cdpPort: Int
     /// Absolute path of the socket the agent surface listens on.
     public var mcpSocketPath: String
+    /// The address the **agent HTTP** listener bound, or `""` when it is not running. Only ever
+    /// `127.0.0.1`: a non-loopback bind is refused outright (§4 S7).
+    public var agentHTTPAddress: String
+    /// The agent HTTP port, or `0` when the listener is not running.
+    public var agentHTTPPort: Int
+    /// Whether the agent HTTP listener is up *right now*.
+    ///
+    /// Distinct from `agentHTTPPort != 0`, and deliberately so: the port is a fact about the
+    /// process's whole life while this flag is a fact about this moment. The kill switch turns the
+    /// listener off without the port becoming meaningless, and a client that only checked the port
+    /// would keep knocking on a door that has been closed and re-published as closed.
+    public var agentHTTPListening: Bool
     /// The process that wrote this, so a stale file can be told from a live one.
     public var pid: Int32
     public var startedAt: Date
@@ -30,18 +53,50 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
         cdpAddress: String,
         cdpPort: Int,
         mcpSocketPath: String,
+        agentHTTPAddress: String = "",
+        agentHTTPPort: Int = 0,
+        agentHTTPListening: Bool = false,
         pid: Int32,
         startedAt: Date
     ) {
         self.cdpAddress = cdpAddress
         self.cdpPort = cdpPort
         self.mcpSocketPath = mcpSocketPath
+        self.agentHTTPAddress = agentHTTPAddress
+        self.agentHTTPPort = agentHTTPPort
+        self.agentHTTPListening = agentHTTPListening
         self.pid = pid
         self.startedAt = startedAt
     }
 
+    /// Decoded by hand, with a default for every key, for the same reason `BrowserSettings` is: the
+    /// synthesized decoder treats a key added in a *later* build as fatal on the older file it is
+    /// missing from, and a client reading a discovery file written before tier 2 existed must see
+    /// "no HTTP endpoint", not "no browser". A discovery file that fails to parse is worse than one
+    /// that is merely old — it sends the client looking for a browser that is actually running.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        cdpAddress = try container.decode(String.self, forKey: .cdpAddress)
+        cdpPort = try container.decode(Int.self, forKey: .cdpPort)
+        mcpSocketPath = try container.decode(String.self, forKey: .mcpSocketPath)
+        agentHTTPAddress = try container.decodeIfPresent(String.self, forKey: .agentHTTPAddress) ?? ""
+        agentHTTPPort = try container.decodeIfPresent(Int.self, forKey: .agentHTTPPort) ?? 0
+        agentHTTPListening = try container.decodeIfPresent(Bool.self, forKey: .agentHTTPListening) ?? false
+        pid = try container.decode(Int32.self, forKey: .pid)
+        startedAt = try container.decode(Date.self, forKey: .startedAt)
+    }
+
     /// The base a CDP client should talk to, e.g. `http://[::1]:41234`.
     public var cdpBaseURL: String { "http://\(cdpAddress):\(cdpPort)" }
+
+    /// The base an MCP-over-HTTP client should talk to, e.g. `http://127.0.0.1:41234`, or `nil`
+    /// when the listener is not up. `nil` rather than a URL built from a zero port, because a
+    /// plausible-looking address that answers nothing is precisely the failure this record exists to
+    /// prevent — the same reason `cdpBaseURL` is allowed to be meaningless when CDP is off.
+    public var agentHTTPBaseURL: String? {
+        guard agentHTTPListening, agentHTTPPort != 0, !agentHTTPAddress.isEmpty else { return nil }
+        return "http://\(agentHTTPAddress):\(agentHTTPPort)"
+    }
 
     /// The default location, alongside `workspace.json`.
     public static func defaultURL() -> URL {
