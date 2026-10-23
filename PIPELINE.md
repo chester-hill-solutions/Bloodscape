@@ -39,8 +39,8 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | Ledger | Count | Source |
 |---|---|---|
 | Commands in the catalogue | 78 | `Sources/BaseKit/CommandCatalog.swift` |
-| …implemented in the controller | 50 | the `perform(_:)` switch |
-| …**advertised and not built** | **28** | `CommandCatalog.unimplemented` |
+| …implemented in the controller | 51 | the `perform(_:)` switch |
+| …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 6 (distilled DOM) · step 8 (tier 3, deferred by decision) | §10 |
@@ -92,18 +92,24 @@ keys the kit cannot honour — ⌘N, ⌘S, ⌘P — were released, the commands 
 model keeps the slot for the day a signal exists). And `cmd.copyURLAsQuote` was built as the sibling of the
 Markdown form that already existed.
 
-**Then S2, S4, S6, S8, S10 and S11 landed** — ⌘1–⌘9 tab selection, find in page (with no count, because the
-kit has no result callback), tab mute, an undoable "tidy the sidebar", a sidebar reveal, and a toolbar
-toggle. The dead-shortcut set is now **empty**, which is the first time that has been true.
+**Then S2, S4, S6, S8, S9, S10 and S11 landed** — ⌘1–⌘9 tab selection, find in page (with no count, because
+the kit has no result callback), tab mute, an undoable "tidy the sidebar", a cheat-sheet generated from the
+catalogue, a sidebar reveal, and a toolbar toggle. The dead-shortcut set is now **empty**, which is the
+first time that has been true.
 
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
-### P0 — delete the lies (all cheap, all certain)
+### P0 — delete the lies (**complete**)
 
-| # | Slice | Ledger row deleted | Size |
-|---|---|---|---|
-| S9 | **`cmd.essentialKeyboardShortcuts`.** A cheat-sheet overlay built **from `CommandCatalog`**, so it cannot drift from the real bindings and cannot advertise a key that does nothing. With the dead-shortcut set now empty, this is also how the bindings become *discoverable* — M6's "shortcuts education", and the last row in P0. | 1 command | S |
+Every slice landed: **S2** ⌘1–⌘9 · **S3** the three keys the kit cannot honour, released · **S4** find in
+page · **S5** `is_audible` out of the payload · **S6** tab mute · **S7** `copyURLAsQuote` · **S8** an
+undoable tidy · **S9** the generated cheat-sheet · **S10** reveal the active row · **S11** the toolbar
+toggle.
+
+The outcome worth stating: **nothing in the catalogue advertises something it cannot do**, and the guard
+test asserts that as an *empty* set rather than a shrinking list — so a new dead key is a failing test
+rather than a new row here.
 
 ### P1 — the read family (the product's point)
 

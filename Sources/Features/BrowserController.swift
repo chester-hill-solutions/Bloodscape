@@ -57,6 +57,9 @@ public final class BrowserController {
     public private(set) var revealRequestToken = 0
     public var isHistoryPresented = false
     public var isDownloadsPresented = false
+    /// The cheat-sheet's visibility — an overlay flag like the rest, so it opens and closes on the
+    /// same paths (`perform`, `dismissTopmostOverlay`, the Escape monitor) rather than a fourth way.
+    public var isShortcutsPresented = false
     public var historyQuery = ""
     public var statusMessage: String?
     public var omniboxText = ""
@@ -777,6 +780,12 @@ public final class BrowserController {
 
         case "cmd.preferences":
             isSettingsPresented = true
+
+        // The cheat-sheet is opened as its own overlay rather than routed through the palette, and
+        // its contents are generated (`CommandCatalog.shortcutSheet`) so this case only shows it —
+        // there is nothing here to keep in step with the bindings.
+        case "cmd.essentialKeyboardShortcuts":
+            isShortcutsPresented = true
 
         // Find's three, one command each so the menu bar can claim ⌘F, ⌘G and ⇧⌘G as separate rows.
         // All three land on the controller's own verbs rather than the engine directly: ⌘G has to say
@@ -1552,6 +1561,10 @@ extension BrowserController: EngineTabDelegate {
         // a settings sheet. Closing it first is what makes Escape mean "the thing on top" — and it is
         // also why it is in the `isOverlayPresented` closure in `BrowserRootView` at all.
         if isFindPresented { dismissFind(); return true }
+        // The cheat-sheet is drawn just below find and above every other full overlay (`BrowserRootView`
+        // stacks it last but one), so when two are somehow open Escape must close *it* first — otherwise
+        // Escape would close the sheet's neighbour and leave the thing on top untouched.
+        if isShortcutsPresented { isShortcutsPresented = false; return true }
         if isPalettePresented { isPalettePresented = false; return true }
         if isSettingsPresented { isSettingsPresented = false; return true }
         if isHistoryPresented { isHistoryPresented = false; return true }

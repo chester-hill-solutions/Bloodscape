@@ -79,6 +79,15 @@ public struct BrowserRootView: View {
                     .padding(.top, 56)
             }
 
+            if controller.isShortcutsPresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isShortcutsPresented = false }
+
+                ShortcutsView(controller: controller)
+                    .padding(.top, 56)
+            }
+
             // Drawn **last**, so the find bar sits above every other overlay — which is why Escape
             // closes it before anything else (`dismissTopmostOverlay` checks it first). It is
             // deliberately compact and trailing-aligned rather than a full sheet: a find bar belongs
@@ -98,6 +107,7 @@ public struct BrowserRootView: View {
                 controller.isFindPresented
                     || controller.isPalettePresented || controller.isSettingsPresented
                     || controller.isHistoryPresented || controller.isDownloadsPresented
+                    || controller.isShortcutsPresented
             },
             dismiss: { controller.dismissTopmostOverlay() }
         )

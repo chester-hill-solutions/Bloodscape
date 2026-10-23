@@ -52,7 +52,7 @@ public enum CommandCatalog {
             CommandID("cmd.closeWindow"),
             CommandID("cmd.collapseAllFolders"),
             CommandID("cmd.editSpaceTheme"),
-            CommandID("cmd.essentialKeyboardShortcuts"), CommandID("cmd.expandAllFolders"),
+            CommandID("cmd.expandAllFolders"),
             CommandID("cmd.expandSplitPane"),
             CommandID("cmd.importFromBrowser"), CommandID("cmd.manageSpaces"),
             CommandID("cmd.newBoost"), CommandID("cmd.newEasel"),
