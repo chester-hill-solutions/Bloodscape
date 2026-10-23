@@ -27,6 +27,11 @@ import Foundation
 /// Concretely: `list_windows`, `list_tabs`, `get_tab`, `get_active_context`, `search_history` and
 /// `list_downloads` report `.pageContent`; `list_spaces`, `list_profiles` and `capabilities` report
 /// `.appState`. Each function's note repeats the reason where it is not obvious.
+///
+/// The split's structure — the space's `arrangement` and each pane's `share` — is **browser state**
+/// and rides in those payloads without changing their label: a proportion and a slot id are ours,
+/// not values a page can write, so `list_windows`' `pageContent` claim is still decided by its active
+/// tab's title alone. See ``PaneSharePayload`` for where the distinction is kept.
 public enum BrowserSnapshot {
 
     // MARK: Windows
@@ -52,7 +57,7 @@ public enum BrowserSnapshot {
             tool: "list_windows",
             provenance: projectedALabel ? .pageContent : .appState,
             data: encode(payload),
-            note: "Window identity, mode and counts; `title` is the active entry's label when that entry is in this session's profile, and empty otherwise."
+            note: "Window identity, mode and counts; `title` is the active entry's label when that entry is in this session's profile, and empty otherwise. The split's `arrangement` and each pane's `share` are browser state."
         )
     }
 
@@ -77,7 +82,7 @@ public enum BrowserSnapshot {
             tool: "list_spaces",
             provenance: .appState,
             data: encode(payload),
-            note: "Space identity, title, profile and tab counts — all browser state."
+            note: "Space identity, title, profile, tab counts, and the split's `arrangement` with each pane's `share` — all browser state."
         )
     }
 
@@ -166,10 +171,17 @@ public enum BrowserSnapshot {
         var spaceTitle: String?
         var paneID: String?
         var tab: ItemPayload?
+        var arrangement: String?
+        var panes: [PaneSharePayload] = []
         if let window, let space = window.activeSpace {
             spaceID = space.id.rawValue
             spaceTitle = space.title
             paneID = window.activePane?.id.rawValue
+            // The split's shape is browser state and is reported for every session, whether or not
+            // the active entry is this profile's — the structure is not page-authored (SR-7), and an
+            // agent needs it to tell a vertical split from a horizontal one.
+            arrangement = space.arrangement.rawValue
+            panes = space.content.map(panePayload)
             // The entry is page-authored and belongs to the active space's profile, so it is projected
             // only when that profile is the session's own. The window/space/pane **structure** is
             // browser state and stays: an agent may know the browser has windows, and may not read
@@ -185,15 +197,17 @@ public enum BrowserSnapshot {
             spaceID: spaceID,
             spaceTitle: spaceTitle,
             paneID: paneID,
-            tab: tab
+            tab: tab,
+            arrangement: arrangement,
+            panes: panes
         )
         return ToolResult(
             tool: "get_active_context",
             provenance: tab == nil ? .appState : .pageContent,
             data: encode(payload),
             note: tab == nil
-                ? "The active window, space and pane — browser state. The active entry's page-authored title and URL are withheld because it is not in this session's profile."
-                : "The active window, space and entry; the entry's title and URL are page-authored."
+                ? "The active window, space and pane — browser state, including the split's arrangement and each pane's share. The active entry's page-authored title and URL are withheld because it is not in this session's profile."
+                : "The active window, space and entry; the split's arrangement and pane shares are browser state, the entry's title and URL are page-authored."
         )
     }
 
@@ -353,7 +367,9 @@ public enum BrowserSnapshot {
             activeSpaceID: window.activeSpace?.id.rawValue,
             activePaneID: window.activePane?.id.rawValue,
             spaceCount: window.spaces.count,
-            paneCount: window.panes.count
+            paneCount: window.panes.count,
+            arrangement: window.activeSpace?.arrangement.rawValue,
+            panes: window.panes.map(panePayload)
         )
     }
 
@@ -369,8 +385,18 @@ public enum BrowserSnapshot {
                 pinned: space.pinned.count,
                 unpinned: space.unpinned.count
             ),
-            itemCount: space.allItems.count
+            itemCount: space.allItems.count,
+            arrangement: space.arrangement.rawValue,
+            paneCount: space.content.count,
+            panes: space.content.map(panePayload)
         )
+    }
+
+    /// A pane as the wire sees it: its id and its weight. The one place the projection turns a
+    /// `ContentPane` into a `PaneSharePayload`, so the three payloads that carry pane structure cannot
+    /// disagree about which fields a pane has.
+    private static func panePayload(_ pane: ContentPane) -> PaneSharePayload {
+        PaneSharePayload(id: pane.id.rawValue, share: pane.share)
     }
 
     private static func itemPayload(
@@ -829,6 +855,31 @@ private struct WindowsPayload: Encodable {
     var count: Int
 }
 
+/// One pane's place in a space's split: its identity and the weight it owns.
+///
+/// **Provenance, because it is not obvious in a payload that also carries a page's title:** this is
+/// **browser state**, entirely ours. A pane's `id` names a slot *we* made to lay out a space, and
+/// `share` is the proportion of the window *we* divided — neither is a value a page can write. That
+/// is why these fields may ride inside `list_windows`, whose provenance is `pageContent` *because of
+/// the active tab's title*: the arrangement and shares do not raise that claim, and a payload that
+/// carries both is still worst-field-labelled by the title. A tab's title is the page's; a pane's
+/// share is not, and this comment is where the distinction is kept rather than folded.
+///
+/// The same shape is used in `list_windows`, `get_active_context` and `list_spaces`, so one struct
+/// is what keeps the three from spelling the fields differently — the synthesised coding keys are
+/// the wire contract for all three.
+private struct PaneSharePayload: Encodable {
+    var id: String
+    /// The pane's persisted weight, or **absent** for an equal share.
+    ///
+    /// Absent rather than `0.0`, and the difference is the whole reason the field is optional: `nil`
+    /// means "divide equally" (`ContentPane.share`), and reporting that as `0.0` would tell an agent
+    /// the person had dragged the pane down to nothing when they had not touched it. The synthesised
+    /// `Encodable` omits a `nil`, so "equal" is representable and is not a lie — the same convention
+    /// an absent `lang` or `url` already uses.
+    var share: Double?
+}
+
 private struct WindowPayload: Encodable {
     var id: String
     var mode: String
@@ -837,9 +888,14 @@ private struct WindowPayload: Encodable {
     var activePaneID: String?
     var spaceCount: Int
     var paneCount: Int
+    /// How the window's active space lays its panes out — `"row"` or `"column"`. Absent when the
+    /// window has no space at all, the same shape an absent `active_space_id` has.
+    var arrangement: String?
+    /// The active space's panes, in layout order. See ``PaneSharePayload``.
+    var panes: [PaneSharePayload]
 
     enum CodingKeys: String, CodingKey {
-        case id, mode, title
+        case id, mode, title, arrangement, panes
         case activeSpaceID = "active_space_id"
         case activePaneID = "active_pane_id"
         case spaceCount = "space_count"
@@ -860,13 +916,23 @@ private struct SpacePayload: Encodable {
     var isActive: Bool
     var counts: TierCounts
     var itemCount: Int
+    /// How this space lays its panes out — `"row"` (side by side) or `"column"` (stacked). A space
+    /// always has one, so this is never absent; the v3 format had no arrangement and every migration
+    /// lands on `"row"` (`Space.arrangement`).
+    var arrangement: String
+    /// How many panes the space shows. The pane structure of a space nothing is displaying — the
+    /// agent's own space, most importantly — is still browser state and is still described.
+    var paneCount: Int
+    /// This space's panes, in layout order. See ``PaneSharePayload``.
+    var panes: [PaneSharePayload]
 
     enum CodingKeys: String, CodingKey {
-        case id, title, counts
+        case id, title, counts, arrangement, panes
         case profileID = "profile_id"
         case windowID = "window_id"
         case isActive = "is_active"
         case itemCount = "item_count"
+        case paneCount = "pane_count"
     }
 }
 
@@ -922,9 +988,15 @@ private struct ActiveContextPayload: Encodable {
     var spaceTitle: String?
     var paneID: String?
     var tab: ItemPayload?
+    /// How the active space lays its panes out — `"row"` or `"column"`. Structure, so it stays even
+    /// when the active entry is withheld from another profile's session (SR-7).
+    var arrangement: String?
+    /// The active space's panes, in layout order — the structure an agent needs to know it is looking
+    /// at a vertical split rather than a horizontal one. See ``PaneSharePayload``.
+    var panes: [PaneSharePayload]
 
     enum CodingKeys: String, CodingKey {
-        case found, tab
+        case found, tab, arrangement, panes
         case windowID = "window_id"
         case windowMode = "window_mode"
         case spaceID = "space_id"

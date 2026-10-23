@@ -53,7 +53,6 @@ public enum CommandCatalog {
             CommandID("cmd.collapseAllFolders"),
             CommandID("cmd.editSpaceTheme"),
             CommandID("cmd.expandAllFolders"),
-            CommandID("cmd.expandSplitPane"),
             CommandID("cmd.importFromBrowser"), CommandID("cmd.manageSpaces"),
             CommandID("cmd.newBoost"), CommandID("cmd.newEasel"),
             CommandID("cmd.newFolder"), CommandID("cmd.newIncognitoWindow"),
@@ -61,7 +60,7 @@ public enum CommandCatalog {
             CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
             CommandID("cmd.openLibrary"),
             CommandID("cmd.print"), CommandID("cmd.renameSpace"),
-            CommandID("cmd.savePageAs"), CommandID("cmd.separateFromSplit"),
+            CommandID("cmd.savePageAs"),
             CommandID("cmd.toggleFullScreen"),
             CommandID("cmd.viewArchive"),
             CommandID("cmd.viewBoosts")
@@ -437,6 +436,50 @@ public enum CommandCatalog {
             keywords: ["previous tab", "switch tabs", "cycle"],
             shortcut: KeyChord("tab", [.control, .shift])
         ),
+        // Pane focus — the other half of the ⌃⇥ fork. `HANDOVER.md` §7 locked ⌃⇥ to **tabs** and
+        // recorded, in the same breath, that pane focus "wants its own binding when splits matter".
+        // Splits now matter (a pane per open tab, a draggable divider, a per-space arrangement), so
+        // this is the binding that was owed. ⌃⇥ is deliberately **untouched**: it still cycles tabs,
+        // and a test pins that.
+        //
+        // **The convention, and the key that was free.** The macOS split-pane movement is iTerm2's
+        // ⌥⌘arrow family. This app had already spent ⌥⌘←/→ on **spaces** — a locked binding — so the
+        // panes take the surviving axis of the same family: ⌥⌘↑/↓ are the vertical siblings of the
+        // space switcher, which is the right reading because a pane is *inside* a space (the space is
+        // the container the switcher moves between). The alternatives were refused for stated
+        // reasons: ⌃←/→ and ⌃↑/↓ are macOS's own Mission Control space/app-exposé keys and would be
+        // stolen at the OS level, `⌃` is free but has no convention behind it, and `⌘`` is the macOS
+        // "cycle windows" key, which would collide the day multi-window lands.
+        //
+        // The pair moves **in layout order**, not by compass direction: a row runs left→right and a
+        // column top→bottom, so "next" is the next pane in the space's `content` order whichever way
+        // the split lies — which is why one pair serves both arrangements. It **wraps** at both ends,
+        // matching ⌃⇥ and the space switcher: a cycle key that stops at the last pane is a key that
+        // sometimes does nothing, which reads as broken.
+        //
+        // `supportsSplitView` is the honest gate, the same one `toggleSplitOrientation` carries: a
+        // single pane is nothing to move between, so the command is drawn disabled and says so rather
+        // than being a key that appears dead.
+        Command(
+            id: CommandID("cmd.nextPane"),
+            title: "Next Pane",
+            category: .tab,
+            symbol: "arrow.down.circle",
+            keywords: ["pane", "focus", "split", "next", "switch"],
+            shortcut: KeyChord("down", [.command, .option]),
+            requirements: [.supportsSplitView],
+            summary: "Move focus to the next split pane"
+        ),
+        Command(
+            id: CommandID("cmd.previousPane"),
+            title: "Previous Pane",
+            category: .tab,
+            symbol: "arrow.up.circle",
+            keywords: ["pane", "focus", "split", "previous", "switch"],
+            shortcut: KeyChord("up", [.command, .option]),
+            requirements: [.supportsSplitView],
+            summary: "Move focus to the previous split pane"
+        ),
         // ⌘1–⌘9 select a tab by its position in the sidebar's **Tabs** section. The tier is the
         // unpinned one, in the order the sidebar draws it, so the number names what the person can
         // see; pinned and favourite rows are addressed by clicking them, and folding them into the
@@ -577,7 +620,7 @@ public enum CommandCatalog {
         ),
         // Flips the whole space between a row and a column. `supportsSplitView` (more than one pane)
         // is the honest gate: a single pane is both at once, so there is nothing a toggle could show
-        // — the same requirement `expandSplitPane` and `closeSplitPane` carry.
+        // — the same requirement `closeSplitPane` carries.
         //
         // **No `shortcut:`**, deliberately, and for the reason the dead-shortcut test exists: there is
         // no convention for this key, and inventing one would put a real binding on a verb whose
@@ -595,28 +638,24 @@ public enum CommandCatalog {
             requirements: [.supportsSplitView],
             summary: "Swap a split between side by side and stacked"
         ),
-        Command(
-            id: CommandID("cmd.expandSplitPane"),
-            title: "Expand Current Split",
-            category: .tab,
-            symbol: "arrow.up.left.and.arrow.down.right",
-            keywords: ["expand", "maximize", "split", "pane"],
-            requirements: [.supportsSplitView]
-        ),
+        // `cmd.expandSplitPane` ("Expand Current Split") and `cmd.separateFromSplit` ("Separate Page
+        // from Split View") were **deleted**, not implemented and not left declared.
+        //
+        // Both are the inverse operations of a model where a "split view" is a *mode* with a hidden
+        // member list — a page can be in a split without being shown, and can be pulled out of it.
+        // This model is the opposite and says so in `Workspace.openTab`: every open tab is already
+        // its own pane, and "a tab that is not shown, or a pane showing nothing, are both invalid
+        // states". So there is nothing to "expand" a split *into* (one pane filling the space would
+        // leave the others showing at their minimum, not hidden) and nothing to separate a page
+        // *from* (it is already the only thing that pane shows). Leaving them in
+        // `CommandCatalog.unimplemented` would be roadmap for a feature the model cannot express —
+        // the thing this codebase deletes rather than stores. See `PIPELINE.md`'s ledger.
         Command(
             id: CommandID("cmd.closeSplitPane"),
             title: "Close this Split Pane",
             category: .tab,
             symbol: "xmark.square",
             keywords: ["close", "split", "pane", "remove"],
-            requirements: [.supportsSplitView]
-        ),
-        Command(
-            id: CommandID("cmd.separateFromSplit"),
-            title: "Separate Page from Split View",
-            category: .tab,
-            symbol: "scissors",
-            keywords: ["separate", "unsplit", "split", "detach"],
             requirements: [.supportsSplitView]
         ),
     ]

@@ -39,8 +39,8 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | Ledger | Count | Source |
 |---|---|---|
 | Commands in the catalogue | 79 | `Sources/BaseKit/CommandCatalog.swift` |
-| …implemented in the controller | 52 | the `perform(_:)` switch |
-| …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
+| …implemented in the controller | 54 | the `perform(_:)` switch |
+| …**advertised and not built** | **25** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | multi-window · permission prompts | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 7's L3 confirmation for irreversible verbs · step 8 (tier 3, deferred by decision) | §10 |

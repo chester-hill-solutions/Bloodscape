@@ -430,6 +430,120 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(result.provenance, .appState, "with the entry gone, nothing page-authored remains")
     }
 
+    // MARK: Pane structure (SP7)
+
+    /// A space with two panes in a **column**, the second given an explicit weight, so the payloads
+    /// can be checked for both the arrangement and a `nil` share beside a non-nil one.
+    private func makeSplitWorkspace() -> Workspace {
+        let profile = Profile(id: defaultProfileID, name: "Default")
+        let left = SidebarItem(
+            id: SidebarItemID(rawValue: "si_l"),
+            content: .tab(TabContent(url: URL(string: "https://left.example/")))
+        )
+        let right = SidebarItem(
+            id: SidebarItemID(rawValue: "si_r"),
+            content: .tab(TabContent(url: URL(string: "https://right.example/")))
+        )
+        var space = Space(
+            id: SpaceID(rawValue: "sp_split"),
+            title: "Split",
+            profileID: defaultProfileID,
+            arrangement: .column
+        )
+        space.append(left, to: .unpinned)
+        space.append(right, to: .unpinned)
+        space.addPane(showing: left.id)   // equal share → nil
+        space.addPane(showing: right.id)
+        space.content[1].share = 0.25      // the second is weighted
+        let window = Window(id: WindowID(rawValue: "ws_split"), spaces: [space])
+        return Workspace(profiles: [profile], windows: [window])
+    }
+
+    private func splitPaneIDs(_ workspace: Workspace) -> [String] {
+        workspace.window(WindowID(rawValue: "ws_split"))?.spaces.first?.content.map(\.id.rawValue) ?? []
+    }
+
+    /// `list_windows` tells an agent the active space's arrangement and each pane's share, so it can
+    /// tell a vertical split from a horizontal one and see the proportions. All of it is browser
+    /// state, riding in a payload whose `.pageContent` label is still decided by the active tab's title.
+    func testListWindowsCarriesTheArrangementAndPaneShares() throws {
+        let workspace = makeSplitWorkspace()
+        let windows = try XCTUnwrap(
+            try object(from: BrowserSnapshot.windows(workspace, as: defaultProfileID))["windows"] as? [[String: Any]]
+        )
+        let window = try XCTUnwrap(windows.first)
+
+        XCTAssertEqual(window["arrangement"] as? String, "column")
+        XCTAssertEqual(window["pane_count"] as? Int, 2)
+        let panes = try XCTUnwrap(window["panes"] as? [[String: Any]])
+        XCTAssertEqual(panes.compactMap { $0["id"] as? String }, splitPaneIDs(workspace))
+        XCTAssertEqual(panes[1]["share"] as? Double, 0.25)
+    }
+
+    /// A `nil` share is "divide equally", and it must arrive **absent** — never as `0.0`, which would
+    /// report an untouched pane as dragged down to nothing. That distinction is why the field is optional.
+    func testAnEqualShareIsAbsentNotZero() throws {
+        let workspace = makeSplitWorkspace()
+        let windows = try XCTUnwrap(
+            try object(from: BrowserSnapshot.windows(workspace, as: defaultProfileID))["windows"] as? [[String: Any]]
+        )
+        let panes = try XCTUnwrap(try XCTUnwrap(windows.first)["panes"] as? [[String: Any]])
+
+        XCTAssertFalse(panes[0].keys.contains("share"), "an equal share omits the key rather than reporting a value")
+        XCTAssertNil(panes[0]["share"] as? Double)
+        XCTAssertNotEqual(panes[0]["share"] as? Double, 0.0, "and it must not read as a pane dragged to nothing")
+    }
+
+    /// `get_active_context` describes the pane structure too — so an agent asking "what am I looking
+    /// at?" learns the orientation and the proportions, not only the active pane's entry.
+    func testActiveContextCarriesTheArrangementAndPaneShares() throws {
+        let workspace = makeSplitWorkspace()
+        let object = try object(
+            from: BrowserSnapshot.activeContext(
+                workspace, windowID: WindowID(rawValue: "ws_split"), as: defaultProfileID
+            )
+        )
+
+        XCTAssertEqual(object["arrangement"] as? String, "column")
+        XCTAssertNotNil(object["pane_id"] as? String)
+        let panes = try XCTUnwrap(object["panes"] as? [[String: Any]])
+        XCTAssertEqual(panes.count, 2)
+        XCTAssertEqual(panes.map { $0["share"] as? Double }, [nil, 0.25])
+    }
+
+    /// `list_spaces` is the natural home for the per-space shape: a space nothing is displaying still
+    /// reports its arrangement and panes, because the structure is browser state.
+    func testSpacesCarryTheArrangementAndPaneShares() throws {
+        let workspace = makeSplitWorkspace()
+        let spaces = try XCTUnwrap(
+            try object(from: BrowserSnapshot.spaces(workspace, windowID: nil))["spaces"] as? [[String: Any]]
+        )
+        let space = try XCTUnwrap(spaces.first)
+
+        XCTAssertEqual(space["arrangement"] as? String, "column")
+        XCTAssertEqual(space["pane_count"] as? Int, 2)
+        let panes = try XCTUnwrap(space["panes"] as? [[String: Any]])
+        XCTAssertEqual(panes.compactMap { $0["id"] as? String }, splitPaneIDs(workspace))
+    }
+
+    /// A space with nothing open is a normal state: the fields are present and empty/`"row"`, not
+    /// missing — an agent must be able to tell "no panes" from a projection that dropped the field.
+    func testAnEmptySpaceReportsTheDefaultArrangementAndNoPanes() throws {
+        let profileID = EngineProfileID(rawValue: "pf_empty")
+        let space = Space(id: SpaceID(rawValue: "sp_empty"), title: "Empty", profileID: profileID)
+        let workspace = Workspace(
+            profiles: [Profile(id: profileID, name: "Default")],
+            windows: [Window(id: WindowID(rawValue: "ws_empty"), spaces: [space])]
+        )
+        let spaces = try XCTUnwrap(
+            try object(from: BrowserSnapshot.spaces(workspace, windowID: nil))["spaces"] as? [[String: Any]]
+        )
+        let one = try XCTUnwrap(spaces.first)
+        XCTAssertEqual(one["arrangement"] as? String, "row", "a space with no arrangement recorded is a row, as v3 migrates")
+        XCTAssertEqual(one["pane_count"] as? Int, 0)
+        XCTAssertEqual((one["panes"] as? [Any])?.count, 0, "an empty list is `[]`, not a missing field")
+    }
+
     // MARK: list_profiles
 
     func testProfilesMarksTheDefaultProfile() throws {

@@ -191,6 +191,46 @@ struct BrowserControllerTests {
         #expect(controller.paneArrangement == .row)
     }
 
+    /// Pane focus, the other half of the ⌃⇥ fork. ⌃⇥ moves the **tab** the active pane shows
+    /// (`cyclingTabs` above); this moves focus **between the panes**, and the model's active pane is
+    /// what changes — which is the accent line, the omnibox and the agent surface all following from
+    /// one place. It wraps like the tab cycle and the space switcher, so the key always reaches a pane.
+    @Test("next and previous pane move the active pane, and wrap at both ends")
+    func cyclingPaneFocus() throws {
+        let (controller, _) = makeController()
+        controller.openTab(url: nil)
+        controller.openTab(url: nil)
+        let panes = try #require(controller.activeSpace?.content.map(\.id))
+        #expect(panes.count == 3, "the bootstrapped pane plus two opened ones")
+        #expect(controller.activePane?.id == panes[2], "a newly opened tab becomes the active pane")
+
+        controller.perform(CommandID("cmd.nextPane"))
+        #expect(controller.activePane?.id == panes[0], "next wraps past the last pane")
+
+        controller.perform(CommandID("cmd.previousPane"))
+        #expect(controller.activePane?.id == panes[2], "previous wraps back past the first")
+
+        controller.perform(CommandID("cmd.previousPane"))
+        #expect(controller.activePane?.id == panes[1], "and steps back one more")
+    }
+
+    /// The pane count is what gates this, unlike the tab cycle: with one pane there is no other pane
+    /// to move to, so the command says so rather than appearing to do nothing. The requirement
+    /// (`.supportsSplitView`) greys it out in the menu; this is the model's answer for a palette call
+    /// that raced the requirement — the same two-layer posture `toggleSplitOrientation` takes.
+    @Test("pane focus refuses a lone pane rather than pretending to move")
+    func paneFocusWithOnePane() throws {
+        let (controller, _) = makeController()
+        let only = try #require(controller.activePane?.id)
+        #expect(controller.panes.count == 1)
+
+        controller.perform(CommandID("cmd.nextPane"))
+        #expect(controller.activePane?.id == only, "one pane is nothing to move between")
+
+        controller.perform(CommandID("cmd.previousPane"))
+        #expect(controller.activePane?.id == only)
+    }
+
     /// Escape while editing, and a click away from a half-typed address, both mean "never mind". Without
     /// this the bar keeps the abandoned typing, so the next ⌘L reads as though the page changed — the one
     /// thing an address bar must never imply.

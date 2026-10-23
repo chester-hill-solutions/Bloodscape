@@ -1,6 +1,39 @@
 import BaseKit
 import SwiftUI
 
+extension Command {
+    /// Explains *why* a command is unavailable, rather than just greying it out — or `nil` when it
+    /// can run.
+    ///
+    /// Public, and extracted from `CommandPalette` (its only home until the tab context menu needed
+    /// the same answer), because a second copy of this mapping is exactly how two surfaces start
+    /// disagreeing about whether an item is available. ⌘K and the tab's right-click menu now ask this
+    /// one function.
+    ///
+    /// "Not built yet" is a different fact from "not available right now", and the difference matters
+    /// to someone searching for a feature: one means stop looking, the other means change what you
+    /// are doing. Reporting them identically is why the distinction kept getting lost.
+    public func unavailableReason(in context: CommandContext) -> String? {
+        if CommandCatalog.isUnimplemented(id) { return "Not built yet" }
+        guard !isEnabled(in: context) else { return nil }
+        let unmet = requirements.filter { !context.satisfies($0) }
+        guard let first = unmet.first else { return "Unavailable" }
+        switch first {
+        case .activeTab: return "Needs an open tab"
+        case .selection: return "Needs a selection"
+        case .canGoBack: return "Nothing to go back to"
+        case .canGoForward: return "Nothing to go forward to"
+        case .isLoading: return "Only while loading"
+        case .isNotLoading: return "Only when not loading"
+        case .archiveNotEmpty: return "Archive is empty"
+        case .editableTextFocus: return "Needs a text field"
+        case .supportsSplitView: return "Needs a split view"
+        case .canUndo: return "Nothing to undo"
+        case .canRedo: return "Nothing to redo"
+        }
+    }
+}
+
 /// The ⌘K palette — a projection of the registry, like the menu bar.
 ///
 /// It shows *matching* commands including disabled ones, greyed with the reason, because a
@@ -105,7 +138,7 @@ public struct CommandPalette: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(command.title)
                     .foregroundStyle(enabled ? .primary : .secondary)
-                if let reason = disabledReason(for: command) {
+                if let reason = command.unavailableReason(in: context) {
                     Text(reason)
                         .font(.caption)
                         .foregroundStyle(.tertiary)
@@ -134,30 +167,6 @@ public struct CommandPalette: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(isSelected ? Color.accentColor.opacity(0.18) : .clear)
-    }
-
-    /// Explains *why* a command is unavailable, rather than just greying it out.
-    private func disabledReason(for command: Command) -> String? {
-        // "Not built yet" is a different fact from "not available right now", and the difference
-        // matters to someone searching for a feature: one means stop looking, the other means change
-        // what you are doing. Reporting them identically is why the distinction kept getting lost.
-        if CommandCatalog.isUnimplemented(command.id) { return "Not built yet" }
-        guard !command.isEnabled(in: context) else { return nil }
-        let unmet = command.requirements.filter { !context.satisfies($0) }
-        guard let first = unmet.first else { return "Unavailable" }
-        switch first {
-        case .activeTab: return "Needs an open tab"
-        case .selection: return "Needs a selection"
-        case .canGoBack: return "Nothing to go back to"
-        case .canGoForward: return "Nothing to go forward to"
-        case .isLoading: return "Only while loading"
-        case .isNotLoading: return "Only when not loading"
-        case .archiveNotEmpty: return "Archive is empty"
-        case .editableTextFocus: return "Needs a text field"
-        case .supportsSplitView: return "Needs a split view"
-        case .canUndo: return "Nothing to undo"
-        case .canRedo: return "Nothing to redo"
-        }
     }
 
     private var footer: some View {

@@ -363,6 +363,14 @@ acting.
   structure with the entry **withheld**, its provenance dropping to `appState` rather than
   over-claiming `pageContent` (`SECURITY-REVIEW.md` SR-7). Per-profile *persistence* is still
   impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
+
+  **The split's shape is reported too, as of Wave 4's SP7.** `list_windows`, `get_active_context` and
+  `list_spaces` each carry the space's `arrangement` (`row` / `column`) and every pane's `share`, so an
+  agent can tell a vertical split from a horizontal one and read the proportions without a new tool.
+  All of it is **browser state** — a proportion and a slot id *we* made, never a value a page can write
+  — so it does not change any payload's provenance: `list_windows` is still `pageContent` only because
+  of the active entry's page-authored title. A `share` of `nil` means "divide equally" and is encoded
+  as an **absent** key, never as `0.0`, which would report an untouched pane as dragged to nothing.
 - **Never expose secrets.** No tool returns cookies, the password store, keychain items,
   autofill data, or raw `CefRequestContext` internals. `search_history` returns
   titles/URLs/timestamps, never payloads — and only for the session's **own profile**. That scoping was

@@ -149,7 +149,7 @@ honest by `check.sh`, which compares README's stated count against the count der
 
 | Subsystem | State | How it is known |
 |---|---|---|
-| Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view (a row or a column, per space), **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
+| Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view (a row or a column, per space), pane focus (⌥⌘↑/↓), **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
 | Agent surface | **21 tools served** of 22 declared (`type_text` is declared and withheld — §4.N); tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
@@ -190,16 +190,25 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   toggled by `cmd.toggleSplitOrientation` and persisted) with a **draggable boundary** — the divider
   between two panes resizes just those two, clamped to a 160 pt minimum, and writes their `share` on drag
   end (not undoable, matching per-pane width); archive ("close ≠ quit") with ⌘Z; space switcher;
-  ⌘W; **⌃⇥/⌃⇧⇥**; new tab
+  ⌘W; **⌃⇥/⌃⇧⇥**; pane focus (**⌥⌘↑/↓**) that moves the model's active pane; new tab
   focuses the address bar; pin/unpin; move to favourites.
 - **Missing:** drag to reorder **anywhere** (the split divider's resize is the only drag gesture in the
   repo — there is no `onDrag`/`onMove`/`NSDragging` at all — so no tab reorder, no drag-to-split, no file
   drop); **folders** (the commands exist, the concept
-  does not); tab search (⌘⇧A); duplicate tab; "close others"/"close to the right"; an **audible
+  does not); tab search (⌘⇧A); "close others"/"close to the right"; an **audible
   indicator** (**[kit]** there is no "is playing" signal, so it is not buildable — mute is, and landed);
-  split-view extras (`expandSplitPane`, `separateFromSplit`); space rename / reorder / manage /
+  space rename / reorder / manage /
   **theming** (`SpaceTheme` exists in the model and nothing uses it); sidebar width/position; tab previews
   on hover; a visual "this tab is loading" beyond the button glyph.
+- **Deleted, not deferred:** `cmd.expandSplitPane` ("Expand Current Split") and
+  `cmd.separateFromSplit` ("Separate Page from Split View") are gone from the catalogue rather than
+  sitting in `CommandCatalog.unimplemented`. Both are the inverse operations of a model where a
+  "split view" is a *mode* whose members can be hidden — but here every open tab is already its own
+  pane (`Workspace.openTab`: "a tab that is not shown, or a pane showing nothing, are both invalid
+  states"), so there is nothing to expand a split into and nothing to separate a page from. Leaving
+  them declared would be roadmap for a feature the model cannot express; the palette would keep
+  honestly offering "Not built yet" for a thing that will never be built. The four pane verbs the
+  model *can* express (duplicate, orientation, close, cycle width) are in a tab's right-click menu.
 - **Needs:** model work for folders; undoable reorder edits; a theming surface; a tab-search overlay
   (the palette's plumbing already searches tabs).
 - **Bar:** the sidebar should be *better than a tab strip* — which is Arc's whole bet — or it is just an
@@ -511,7 +520,7 @@ Every one of these was measured the hard way. They are here so they are not re-l
 | — | **D1** ephemeral CDP port read from CEF's own file. **D2** in-house deterministic L0 in Swift (no OPA/Cedar). **D3** provenance on every result. |
 | — | **App Sandbox off** (like Arc). Bundle id `com.chesterhillsolutions.crabscape`. |
 | — | **No telemetry.** (Which is also why §5.4 — nothing is measured — is a problem to solve another way.) |
-| — | **⌃⇥/⌃⇧⇥ and ⌘1…⌘9 both address the sidebar's unpinned tabs.** The unit of "tab" is therefore what a person can *see*, and the cost is stated: with a split open, ⌃⇥ switches the tab the active pane shows rather than moving focus between panes. Pane **focus** has no key (clicking a pane focuses it) and wants its own binding when splits are worth one — which is a decision to make then, not a gap now. |
+| — | **⌃⇥/⌃⇧⇥ and ⌘1…⌘9 both address the sidebar's unpinned tabs.** The unit of "tab" is therefore what a person can *see*, and the cost is stated: with a split open, ⌃⇥ switches the tab the active pane shows rather than moving focus between panes. Pane **focus** now has its own binding — **⌥⌘↑/↓** move the active pane in layout order and wrap (resolved in Wave 4's SP5; `CommandCatalog.cmd.nextPane` carries why the *vertical* siblings of the space switcher, rather than iTerm's ⌥⌘←/→, which this app spent on spaces). ⌃⇥ is unchanged. |
 
 **Open — needs the maintainer, not more code:**
 

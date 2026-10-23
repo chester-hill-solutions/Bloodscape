@@ -921,14 +921,19 @@ public final class BrowserController {
         case "cmd.zoomIn": adjustZoom(by: 0.25)
         case "cmd.zoomOut": adjustZoom(by: -0.25)
         case "cmd.zoomActualSize": setZoom(0)
-        case "cmd.cyclePaneWidth": cyclePaneWidth()
+        case "cmd.cyclePaneWidth": cyclePaneWidth(itemID: target)
 
+        // Pane verbs, all addressed by the **target** the caller carried — the row a context menu
+        // was opened on. Each previously meant the active pane, which is fine from the menu bar but
+        // wrong from a right-click: closing or resizing a pane other than the one you clicked is the
+        // failure `perform(_:target:)` exists to prevent.
         case "cmd.addSplitView":
-            duplicateActiveTab()
+            duplicateTab(itemID: target)
         case "cmd.toggleSplitOrientation":
-            toggleSplitOrientation()
+            toggleSplitOrientation(inSpaceOf: target)
         case "cmd.closeSplitPane":
-            if let paneID = activePane?.id { closePane(paneID: paneID) }
+            guard let target else { note("Nothing to close"); break }
+            closePane(showing: target)
         case "cmd.archiveTab":
             guard let target else { note("Nothing to archive"); break }
             closePane(showing: target)
@@ -938,6 +943,8 @@ public final class BrowserController {
             clearUnpinnedTabs()
         case "cmd.nextTab": cycleTab(by: 1)
         case "cmd.previousTab": cycleTab(by: -1)
+        case "cmd.nextPane": focusPane(by: 1)
+        case "cmd.previousPane": focusPane(by: -1)
         case "cmd.selectTab1": selectTab(at: 1)
         case "cmd.selectTab2": selectTab(at: 2)
         case "cmd.selectTab3": selectTab(at: 3)
@@ -1058,12 +1065,21 @@ public final class BrowserController {
 
     // MARK: Pane operations
 
-    /// Flips the active space between a row and a column.
+    /// Flips the space **showing `itemID`** between a row and a column.
     ///
     /// This is the reason `Space.arrangement` exists now rather than with the draggable divider: a
     /// field nothing writes is dead code, and this repo deletes that class of thing rather than
     /// storing it "for later". The divider slice still owns *sizing* the split; this owns *which way*
     /// it runs.
+    ///
+    /// **Addressed by the item, not the active pane.** Unlike the pane verbs beside it, this one's
+    /// unit is the *space* — the arrangement is the space's, so every pane flips together — which is
+    /// why the target resolves to a space rather than to a pane. The sidebar only ever lists the
+    /// active space's items, so this is the active space in every case today; the lookup is here so
+    /// the verb's subject is the row that was clicked *by construction* rather than by the accident
+    /// that only one space is ever on screen, and so a future surface that lists another space's tabs
+    /// cannot toggle the wrong one. `nil` (the menu bar and palette path) falls back to the active
+    /// space, which is what every non-context caller means.
     ///
     /// Deliberately **not** an undo entry, matching `cyclePaneWidth`: rearranging the view has no
     /// destructive effect, and a layout change on the undo stack would make ⌘Z undo a toggle before
@@ -1074,8 +1090,10 @@ public final class BrowserController {
     /// so "toggled" would be a change no one could see; the command's `supportsSplitView` requirement
     /// already greys it out, and this guard is the backstop for a palette invocation that raced the
     /// requirement — the same two-layer posture `canClosePane` takes for the last pane.
-    public func toggleSplitOrientation() {
-        guard panes.count > 1, let space = activeSpace else {
+    public func toggleSplitOrientation(inSpaceOf itemID: SidebarItemID?) {
+        guard let space = (itemID.flatMap { workspace.spaceContaining(item: $0) }) ?? activeSpace,
+              space.content.count > 1
+        else {
             note("Split a tab first")
             return
         }
@@ -1085,14 +1103,45 @@ public final class BrowserController {
         note(next.label)
     }
 
-    /// Duplicates the active tab: a new tab with the same address.
+    /// Moves focus to the next or previous pane, in layout order.
+    ///
+    /// It moves the **model's** active pane (`Space.activePaneID`) rather than a highlight in the
+    /// view, and that is the whole design: the accent line, the omnibox and the agent surface all
+    /// read `activePane`, so making the destination the active pane here is what makes them follow
+    /// from one place. It routes through ``activate(pane:)`` — the same path a click takes — so the
+    /// omnibox refresh and the persistence live in exactly one place rather than a second copy.
+    ///
+    /// **Wraps at both ends**, matching ``cycleTab(by:)`` and ``cycleSpace(by:)``: a cycle key that
+    /// stopped at the last pane would be a key that sometimes does nothing, and "next" in a ring is
+    /// the idiom all three share. The order is the space's `content` order — the same order the
+    /// panes are drawn in — so "next" is well-defined for a row and a column alike.
+    ///
+    /// It refuses below two panes and says why — the same two-layer posture ``toggleSplitOrientation``
+    /// takes: the `.supportsSplitView` requirement already greys the command out, and this guard is the
+    /// backstop for a palette invocation that raced the requirement.
+    public func focusPane(by delta: Int) {
+        guard panes.count > 1 else {
+            note("Split a tab first")
+            return
+        }
+        let current = panes.firstIndex { $0.id == activePane?.id } ?? 0
+        let next = (current + delta + panes.count) % panes.count
+        activate(pane: panes[next].id)
+    }
+
+    /// Duplicates the tab at `itemID`: a new tab with the same address.
     ///
     /// In this model that also means a new **pane**, because `Workspace.openTab` creates the sidebar item and
     /// the pane that shows it together. That is the whole reason the command this backs is now titled
     /// "Duplicate Tab" rather than "Add Split View": a split is not a thing a command adds here, it is what
     /// having more than one tab *is*.
-    private func duplicateActiveTab() {
-        guard let itemID = activePane?.itemID,
+    ///
+    /// Addressed by the **item** rather than the active pane, so a context menu duplicates the row that was
+    /// right-clicked — duplicating a different tab than the one you clicked is the failure `perform(_:target:)`
+    /// exists to prevent. `nil` (the menu bar and palette path) keeps the old meaning: duplicate the active
+    /// tab, or open a blank one when there is nothing to copy.
+    private func duplicateTab(itemID: SidebarItemID?) {
+        guard let itemID,
               let url = item(itemID)?.url ?? live(itemID).url
         else {
             openTab(url: nil)
@@ -1400,13 +1449,19 @@ public final class BrowserController {
 
     // MARK: Pane width
 
-    /// Advances the active pane through the width presets: contain → 1024 → 1280 → 1440 → contain.
+    /// Advances the pane **showing `itemID`** through the width presets: contain → 1024 → 1280 →
+    /// 1440 → contain.
+    ///
+    /// Addressed by the item the pane shows rather than the active pane, so a context menu's cycle
+    /// resizes the row that was right-clicked — `setPaneWidth` already takes a pane precisely because
+    /// a pane is addressable without being active, and this is the same idea one step earlier. `nil`
+    /// (the menu bar and palette path) falls back to the active pane, unchanged.
     ///
     /// Deliberately not an undo entry. It has no destructive effect, and a resize on the undo stack
     /// would mean ⌘Z undid a *view* change before it undid the thing you actually did. The way back
     /// is to keep cycling, which is always available.
-    public func cyclePaneWidth() {
-        guard let pane = activePane else {
+    private func cyclePaneWidth(itemID: SidebarItemID?) {
+        guard let itemID, let pane = panes.first(where: { $0.itemID == itemID }) else {
             note("No pane to resize")
             return
         }

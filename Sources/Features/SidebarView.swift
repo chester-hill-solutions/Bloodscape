@@ -163,7 +163,11 @@ public struct SidebarView: View {
             ItemContextMenu(
                 item: item,
                 // Asked at display time so the verbs never go stale (see `ItemContextMenu`).
-                tier: { controller.activeSpace?.tier(of: item.id) ?? tier }
+                tier: { controller.activeSpace?.tier(of: item.id) ?? tier },
+                // The one registry and the live context, so a pane verb's availability is the same
+                // answer ⌘K gives rather than a second copy of the rule.
+                registry: controller.registry,
+                context: { controller.commandContext }
             ) { command in
                 // The target travels with the closure, so a menu opened on a background tab acts
                 // on *that* tab rather than on whichever pane happens to be active.

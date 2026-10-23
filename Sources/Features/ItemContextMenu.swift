@@ -1,5 +1,6 @@
 import BaseKit
 import SwiftUI
+import UI
 
 /// The right-click menu for a single sidebar row.
 ///
@@ -16,21 +17,38 @@ import SwiftUI
 /// `perform` carries the target. The menu never talks to the controller itself — it only names a
 /// command — and the caller closes over the right-clicked item, so every verb acts on the row that
 /// was clicked rather than on whatever happens to be the active pane.
+///
+/// The **pane section** works the same way, with one extra rule that is the reason it reads the
+/// registry rather than hardcoding a list the way the tab verbs above do: whether a pane verb is
+/// available must be the same answer ⌘K gives, so each item is looked up in the registry and asked
+/// `unavailableReason(in:)` — the palette's own question and wording. A hand-rolled `panes.count > 1`
+/// here would be a second copy of the rule, which is exactly how two surfaces start disagreeing about
+/// whether an item exists at all.
 public struct ItemContextMenu: View {
     private let item: SidebarItem
     /// Asked at display time (see the note above), and asked for the whole tier rather than a single
     /// yes/no: two verbs need two different questions — "is it pinned?" and "is it a favourite?" —
     /// and one closure answering both cannot go stale in one of them.
     private let tier: () -> SidebarTier
+    /// The one registry, so a pane verb's availability and wording come from the same place ⌘K gets
+    /// them (see the note above).
+    private let registry: CommandRegistry
+    /// Asked at display time, like `tier`, so a menu opened after a pane is added or closed reflects
+    /// that rather than a stale snapshot.
+    private let context: () -> CommandContext
     private let perform: (CommandID) -> Void
 
     public init(
         item: SidebarItem,
         tier: @escaping () -> SidebarTier,
+        registry: CommandRegistry,
+        context: @escaping () -> CommandContext,
         perform: @escaping (CommandID) -> Void
     ) {
         self.item = item
         self.tier = tier
+        self.registry = registry
+        self.context = context
         self.perform = perform
     }
 
@@ -103,10 +121,47 @@ public struct ItemContextMenu: View {
 
         Divider()
 
+        // The pane section. Every verb here acts on the **pane showing this row**, and each is
+        // addressed by the item id the caller closes over (`perform(_:target:)` carries it), so
+        // closing or resizing a pane opposite to the one that was right-clicked cannot happen —
+        // the failure the target overload exists to prevent, and worse than a disabled item.
+        //
+        // Read from the registry, not written out: the title, symbol and — crucially — the
+        // availability answer and its wording all come from the same `Command` ⌘K shows. A disabled
+        // item keeps that reason in its own label, because a context menu cannot draw the palette's
+        // second line the way ⌘K does.
+        paneButton(CommandID("cmd.addSplitView"))
+        paneButton(CommandID("cmd.toggleSplitOrientation"))
+        paneButton(CommandID("cmd.closeSplitPane"))
+        paneButton(CommandID("cmd.cyclePaneWidth"))
+
+        Divider()
+
         Button {
             perform(CommandID("cmd.newTab"))
         } label: {
             Label("New Tab", systemImage: "plus")
+        }
+    }
+
+    /// One pane verb as a menu item, with availability taken from the registry.
+    ///
+    /// The reason is folded into the label only when the command is unavailable, so an enabled item
+    /// keeps its catalogue title and a disabled one is not a mystery. The lookup can miss (a command
+    /// removed from the catalogue) — then nothing is drawn, rather than a dead row.
+    @ViewBuilder
+    private func paneButton(_ id: CommandID) -> some View {
+        if let command = registry.command(id) {
+            let reason = command.unavailableReason(in: context())
+            Button {
+                perform(id)
+            } label: {
+                Label(
+                    reason.map { "\(command.title) — \($0)" } ?? command.title,
+                    systemImage: command.symbol
+                )
+            }
+            .disabled(reason != nil)
         }
     }
 }

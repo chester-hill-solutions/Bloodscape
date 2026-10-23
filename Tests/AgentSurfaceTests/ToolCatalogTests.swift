@@ -325,6 +325,22 @@ final class ToolCatalogTests: XCTestCase {
         )
     }
 
+    /// The pane structure SP7 exposes rides in payloads that already exist; it adds **no tool**, and
+    /// this pins that. The served count is 21 of 22 declared because `type_text` is withheld — a
+    /// number a change to the surface must move deliberately rather than by accident.
+    func testExposingThePaneStructureAddedNoTool() {
+        XCTAssertEqual(
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 22,
+            "22 tools are declared (11 read-only + 11 acting)"
+        )
+        XCTAssertEqual(
+            ToolCatalog.all.count, 21,
+            "21 are served: SP7 reports the arrangement and shares inside existing payloads, so a change here is a new tool arriving unannounced"
+        )
+        XCTAssertEqual(ToolCatalog.unimplemented, ["type_text"], "the one withheld tool is still the only one")
+        XCTAssertFalse(ToolCatalog.all.contains { $0.name == "type_text" }, "and it must not be re-enabled")
+    }
+
     func testEveryActingToolNameIsLowercaseSnakeCase() {
         for name in ToolCatalog.acting.map(\.name) {
             XCTAssertEqual(name, name.lowercased(), "\(name) must be lowercase — it is a wire identifier")
