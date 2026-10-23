@@ -509,6 +509,18 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   slice is narrow and testable: carry a native key code in the seam and set it. A by-product worth fixing in the
   same pass — our map returns `0` for Return, Tab and the arrows, where the kit has a table, so `type_text` could
   never send those meaningfully either.
+- **Attempt four, and it retires the whole *contents* family.** Both changes above are now in the tree: the seam
+  carries `nativeKeyCode`, the engine sets it, and the controller derives it from Apple's `kVK_ANSI_*` constants
+  (with the special-key DOM codes mirrored from the kit's own table). Re-measured on a scratch instance — field
+  focused by the app's own click, `type_text` answering *"Typed 5 characters"* — the page still saw **nothing**.
+  So our key event now matches the kit's working construction **field for field** (`is_system_key` and
+  `focus_on_editable_field` are left `0` by both), and six hypotheses about the event's *contents* are retired
+  together. What remains is the **path**: the only key injection this dependency demonstrably exercises is the
+  OSR host view's (`CefSwiftUI`'s `osrBrowser?.sendKeyEvent`), while this app runs a **windowed** browser. CEF's
+  vendored header does **not** restrict `SendKeyEvent` to off-screen rendering, so that is a standing suspect and
+  not an established fact — checked, not assumed. The route worth testing follows from something already
+  measured: an **OS-level keystroke does reach this renderer** once the view is first responder, so delivering a
+  synthesised `NSEvent` to the host view is the next thing to try — in-process, not global synthetic input.
 - **Missing and required, in order of what makes it *useful*:**
   - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in
     CI** with the rule that every payload that ever works becomes a permanent test — **and L3 confirmation

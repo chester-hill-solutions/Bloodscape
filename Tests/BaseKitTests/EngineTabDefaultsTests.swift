@@ -58,6 +58,22 @@ final class EngineTabDefaultsTests: XCTestCase {
         tab.sendClick(at: EnginePoint(x: 10, y: 20), clickCount: 1)
     }
 
+    /// S27: the seam carries a **platform** key code alongside the DOM one, and its default is `0`. That
+    /// default is what keeps every existing call site compiling and lets a backend or caller with no platform
+    /// code say so honestly, so this pins both halves: the absence is `0` when nothing is given, and a value
+    /// that *is* given crosses the seam unaltered and takes part in the event's identity.
+    func testAPlatformKeyCodeIsCarriedAndDefaultsToNone() {
+        let unnamed = EngineKeyEvent(kind: .keyDown, character: "h", keyCode: 0x48, modifiers: [])
+        XCTAssertEqual(unnamed.nativeKeyCode, 0, "a caller that names no platform key says so with 0")
+
+        let named = EngineKeyEvent(
+            kind: .keyDown, character: "h", keyCode: 0x48, nativeKeyCode: 0x04, modifiers: []
+        )
+        XCTAssertEqual(named.nativeKeyCode, 0x04, "the platform key code crosses the seam unaltered")
+        XCTAssertEqual(named.keyCode, 0x48, "and the DOM key code is still carried beside it")
+        XCTAssertNotEqual(unnamed, named, "the two codes are part of the event, so the event compares on them")
+    }
+
     /// W5: the box re-derivation default is honest too. A backend that cannot measure an element reports
     /// `nil` — "not obtainable" — and **not** a fabricated `found: false`, which would be a *claim* that the
     /// handle no longer addresses anything. The two are different facts, and collapsing them is the error

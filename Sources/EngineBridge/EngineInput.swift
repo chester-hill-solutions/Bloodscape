@@ -57,11 +57,17 @@ public struct EngineKeyModifiers: OptionSet, Sendable {
 ///     must be able to say which one it means rather than have the seam guess.
 ///   * ``Kind/keyUp`` — a physical key released, which is what a page's `keyup` listener sees.
 ///
-/// ``keyCode`` is the **DOM / virtual key code**, which is the value CEF's `windows_key_code` field
-/// carries and the one Chromium uses to decide which key a page saw. It is deliberately **not** a
-/// platform "native" code: a synthetic native code would be a guess with no information behind it, and
-/// CEF's own `native_key_code` is left unset as a result. The name says "key code" rather than naming a
-/// CEF field so the seam does not mention the backend at all — what it *means* is underneath.
+/// Two key codes cross the seam, because a key's identity is two facts and CEF's key event carries
+/// both. The names say "key code" rather than naming a CEF field so the seam does not mention the
+/// backend at all — what each one *means* is underneath.
+///
+///   * ``keyCode`` is the **DOM / virtual key code** — the value CEF's `windows_key_code` field
+///     carries and the one Chromium uses to decide which key a page saw. It is derived from the
+///     character, so two physical keys that type the same character report the same value.
+///   * ``nativeKeyCode`` is the **platform** key code — on macOS the hardware virtual key code
+///     (`NSEvent.keyCode`), which names the physical key rather than the character it produces. It is
+///     the value CEF's `native_key_code` field carries, and it is **not** derivable from ``keyCode``,
+///     which is why it is carried separately rather than recovered underneath.
 ///
 /// ``character`` is what the event inserts, and is empty for a key that inserts nothing (every `keyUp`,
 /// a `rawKeyDown`, and a `keyDown` for a control key). It is a `String` rather than a `Character` so an
@@ -84,12 +90,29 @@ public struct EngineKeyEvent: Sendable, Equatable {
     public var character: String
     /// The DOM / virtual key code (CEF's `windows_key_code`); ignored by ``Kind/char``.
     public var keyCode: Int
+    /// The platform key code (CEF's `native_key_code`) — on macOS the hardware virtual key code from
+    /// `NSEvent.keyCode`; ignored by ``Kind/char``.
+    ///
+    /// Separate from ``keyCode`` because the two answer different questions: this names the physical
+    /// key, where ``keyCode`` names the DOM key the character produces. `0` means "this event carries no
+    /// platform code" — the honest answer for a caller that cannot name a key, rather than a value
+    /// invented from nothing. It has a default only so an event that has no platform code need not
+    /// restate the absence; a caller that *can* name the key should, because the engine kit's own
+    /// working key path always sets this field from the event.
+    public var nativeKeyCode: Int
     public var modifiers: EngineKeyModifiers
 
-    public init(kind: Kind, character: String, keyCode: Int, modifiers: EngineKeyModifiers) {
+    public init(
+        kind: Kind,
+        character: String,
+        keyCode: Int,
+        nativeKeyCode: Int = 0,
+        modifiers: EngineKeyModifiers
+    ) {
         self.kind = kind
         self.character = character
         self.keyCode = keyCode
+        self.nativeKeyCode = nativeKeyCode
         self.modifiers = modifiers
     }
 }

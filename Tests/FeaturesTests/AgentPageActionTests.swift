@@ -1,5 +1,6 @@
 import AppKit
 import BaseKit
+import Carbon.HIToolbox
 import EngineBridge
 import Features
 import Foundation
@@ -125,6 +126,13 @@ struct AgentPageActionTests {
             if case .sendKey(let event) = call { return event }
             return nil
         }
+    }
+
+    /// The `(DOM code, platform code)` pair each key-down carried — the two halves of a key's identity, in the
+    /// order the seam declares them. Read from the key-down rather than the character event because that is
+    /// the phase that carries a key's identity.
+    private func keyDownCodePairs(_ tab: FakeEngineTab) -> [(keyCode: Int, nativeKeyCode: Int)] {
+        keyEvents(tab).filter { $0.kind == .keyDown }.map { ($0.keyCode, $0.nativeKeyCode) }
     }
 
     // MARK: Clicking — the re-derivation is the point
@@ -320,6 +328,80 @@ struct AgentPageActionTests {
         let codes = keyEvents(tab).filter { $0.kind == .keyDown }.map(\.keyCode)
         // a→0x41, Z→0x5A, 7→0x37, space→0x20, é→0 (not printable ASCII, so no derivable DOM key).
         #expect(codes == [0x41, 0x5A, 0x37, 0x20, 0])
+    }
+
+    // MARK: The platform key code — S27's missing field
+
+    /// Each key-down now carries a platform key code as well as the DOM one, taken from Apple's own ANSI/US
+    /// virtual key constants. The two are asserted together because the fix's whole claim is that *both* code
+    /// the same key: a path that sent the DOM code and left the platform code at 0 was the state before this.
+    ///
+    /// The constants used here are the same ones the controller uses (`Carbon.HIToolbox`'s `Events.h`), so the
+    /// expected values are documented facts rather than the numbers the implementation happens to produce.
+    @Test("each key-down carries the ANSI/US platform key code for its character, beside the DOM code")
+    func platformKeyCodesAreDerivedFromTheCharacter() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        // h, 1, space, Return, and the left arrow — a letter, a digit, space, a named control key and an arrow.
+        _ = try await harness.controller.agentTypeText(
+            itemID: harness.agentTab, handle: "eh_2", text: "h1 \r\u{F702}"
+        )
+
+        let pairs = keyDownCodePairs(tab)
+        #expect(
+            pairs.map(\.keyCode) == [0x48, 0x31, 0x20, 0x0D, 0x25],
+            "DOM codes: VK_H, VK_1, VK_SPACE, VK_RETURN, VK_LEFT (the kit's printable fallback, then its special table)"
+        )
+        #expect(
+            pairs.map(\.nativeKeyCode) == [kVK_ANSI_H, kVK_ANSI_1, kVK_Space, kVK_Return, kVK_LeftArrow],
+            "platform codes: the ANSI/US positions for h, 1, space, Return and the left arrow"
+        )
+    }
+
+    /// A character the mapping cannot place sends **no** platform code rather than a guessed one. `é` is not an
+    /// ANSI/US key at all; `!` has a DOM code (its code point, the kit's printable fallback) but no *unshifted*
+    /// key position, and naming Shift+1 without sending Shift would describe an event that never happened.
+    @Test("a character with no ANSI/US key sends no platform code rather than a guessed one")
+    func unplaceableCharactersSendNoPlatformCode() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "é!")
+
+        let pairs = keyDownCodePairs(tab)
+        #expect(pairs.map(\.keyCode) == [0, 0x21], "é has no DOM key; ! still names its code point")
+        #expect(pairs.map(\.nativeKeyCode) == [0, 0], "neither places an unshifted ANSI/US key, so neither invents one")
+    }
+
+    /// The derivation is a pure function of the character: the same character yields the same pair whether it
+    /// appears twice in one call or again in a later call. The pair is keyed on the character alone, so nothing
+    /// here can drift with position or with the keys sent before it.
+    @Test("the same character produces the same pair of codes, in order and across calls")
+    func keyCodePairsAreNotOrderDependent() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10)),
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10)),
+        ]
+
+        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "hehe")
+        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "he")
+
+        let pairs = keyDownCodePairs(tab)
+        #expect(pairs.count == 6, "four characters from the first call and two from the second")
+        #expect(pairs[0] == pairs[2] && pairs[0] == pairs[4], "h is the same pair both times in the first call, and again in the second")
+        #expect(pairs[1] == pairs[3] && pairs[1] == pairs[5], "e is the same pair both times in the first call, and again in the second")
     }
 
     // MARK: Scope and shape — the same rules the reads and the tab verbs enforce

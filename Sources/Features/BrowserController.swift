@@ -1,5 +1,6 @@
 import AppKit
 import BaseKit
+import Carbon.HIToolbox
 import EngineBridge
 import Foundation
 
@@ -2581,21 +2582,34 @@ extension BrowserController: AgentPageActing {
         for character in text {
             // Non-ASCII is sent as characters too — the limit is documented, not enforced by dropping or
             // folding what the caller asked to type, which would be the silent mangling to avoid. The key
-            // code is derived from the character so the key-down that opens the sequence names a real key
-            // instead of 0; see `keyCode(for:)`.
+            // codes are derived from the character so the key-down that opens the sequence names a real key
+            // instead of 0; see `keyCode(for:)` and `nativeKeyCode(for:)`.
             let keyCode = Self.keyCode(for: character)
-            // Attempt three, and every step is a live measurement rather than a preference:
+            let nativeKeyCode = Self.nativeKeyCode(for: character)
+            // Attempt four, and every step is a live measurement rather than a preference:
             //   * sent as `KEYEVENT_RAWKEYDOWN` the page recorded nothing at all, so this uses `KEYEVENT_KEYDOWN`
             //     — the phase the engine kit's own working key path sends.
             //   * the key-down carries the character, because the seam's own doc says `character` is empty only
             //     for a keyUp and for the key-down of a *control* key; and the kit sets it from `event.characters`
             //     on its key-down. Sending it empty contradicted that contract.
+            //   * the event carries the **platform** key code as well as the DOM one. Comparing this path field
+            //     by field against the kit's working `makeKeyEvent`, the platform code was the only field the two
+            //     did not agree on — the kit always sets it, and this path always sent 0. See `nativeKeyCode(for:)`.
             // A real keystroke makes the page log `keydown → keypress → beforeinput → input → keyup`. Anything
             // less means the renderer never received the event — which a synthetic mouse click in the same
             // session does not suffer from, and that asymmetry is the whole of this bug.
-            tab.sendKey(EngineKeyEvent(kind: .keyDown, character: String(character), keyCode: keyCode, modifiers: []))
-            tab.sendKey(EngineKeyEvent(kind: .char, character: String(character), keyCode: keyCode, modifiers: []))
-            tab.sendKey(EngineKeyEvent(kind: .keyUp, character: "", keyCode: keyCode, modifiers: []))
+            tab.sendKey(EngineKeyEvent(
+                kind: .keyDown, character: String(character), keyCode: keyCode,
+                nativeKeyCode: nativeKeyCode, modifiers: []
+            ))
+            tab.sendKey(EngineKeyEvent(
+                kind: .char, character: String(character), keyCode: keyCode,
+                nativeKeyCode: nativeKeyCode, modifiers: []
+            ))
+            tab.sendKey(EngineKeyEvent(
+                kind: .keyUp, character: "", keyCode: keyCode,
+                nativeKeyCode: nativeKeyCode, modifiers: []
+            ))
             sent += 1
         }
         // Focus was taken by a real click at the element's centre, so this verb knows a point too — the same
@@ -2617,16 +2631,129 @@ extension BrowserController: AgentPageActing {
     /// what the engine kit's own macOS key conversion does for a printable key (`CefSwiftUI`'s
     /// `CefKeyCodes.windowsKeyCode` falls back to the uppercased code point below 128). VK_A…VK_Z are
     /// 0x41…0x5A and VK_0…VK_9 are 0x30…0x39, so an ASCII letter, digit, space or punctuation character
-    /// names its own virtual key. A character with no such scalar — non-ASCII, or a control character whose
-    /// virtual key is not recoverable from the character — yields `0` rather than a value invented from
-    /// nothing; the key code is the *DOM* key, and CEF ignores it on the character event either way.
+    /// names its own virtual key.
+    ///
+    /// The control and function keys are the exception, and the character scalar cannot reach them: Return,
+    /// Tab and Escape are below 0x20 and the arrows are in the 0xF700 function-key range, so the scalar rule
+    /// would answer `0` — a value Chromium cannot identify. Their DOM codes are read from the engine kit's own
+    /// table of keys that *do not* map by character (`CefSwiftUI`'s `CefMetalHostView+Input.swift`, the
+    /// `CefKeyCodes.specialKeys` dictionary, mac key code → Windows VK code), quoted here rather than
+    /// re-derived.
+    ///
+    /// A character with no such scalar — non-ASCII, or a control character with no key — yields `0` rather
+    /// than a value invented from nothing; the key code is the *DOM* key, and CEF ignores it on the character
+    /// event either way.
     private static func keyCode(for character: Character) -> Int {
+        // Control and function keys first, because they are below 0x20 or above 0x7E and the scalar rule
+        // below cannot name them. Each value mirrors the kit's `specialKeys` entry for the same key; the
+        // character in the pattern is what AppKit's `NSEvent.characters` carries for that key.
+        switch character {
+        case "\r", "\n": return 0x0D  // Return          → VK_RETURN
+        case "\t": return 0x09  // Tab             → VK_TAB
+        case "\u{1B}": return 0x1B  // Escape          → VK_ESCAPE
+        case "\u{7F}": return 0x08  // Delete (Backspace) → VK_BACK
+        case "\u{F728}": return 0x2E  // NSDeleteFunctionKey (ForwardDelete) → VK_DELETE
+        case "\u{F700}": return 0x26  // NSUpArrowFunctionKey    → VK_UP
+        case "\u{F701}": return 0x28  // NSDownArrowFunctionKey  → VK_DOWN
+        case "\u{F702}": return 0x25  // NSLeftArrowFunctionKey  → VK_LEFT
+        case "\u{F703}": return 0x27  // NSRightArrowFunctionKey → VK_RIGHT
+        case "\u{F729}": return 0x24  // NSHomeFunctionKey       → VK_HOME
+        case "\u{F72B}": return 0x23  // NSEndFunctionKey        → VK_END
+        case "\u{F72C}": return 0x21  // NSPageUpFunctionKey     → VK_PRIOR
+        case "\u{F72D}": return 0x22  // NSPageDownFunctionKey   → VK_NEXT
+        default: break
+        }
         let uppercased = String(character).uppercased()
         guard uppercased.unicodeScalars.count == 1, let scalar = uppercased.unicodeScalars.first else { return 0 }
         // Printable ASCII only: below 0x20 are control characters, and 0x7F is DELETE — neither has a
         // printable virtual key derivable from its code point.
         guard scalar.value >= 0x20, scalar.value < 0x7F else { return 0 }
         return Int(scalar.value)
+    }
+
+    /// The platform key code (`native_key_code`) for a character being typed, or `0` when the character
+    /// cannot place a key.
+    ///
+    /// This is the **inverse** of the conversion the engine kit performs on a real key event: where
+    /// `CefKeyCodes` goes mac key code → DOM key code, this goes character → mac key code, because the
+    /// character is all this path has. The codes are Apple's own `kVK_ANSI_*` constants (`Carbon.HIToolbox`'s
+    /// `Events.h`) rather than hand-copied numbers, so each value is a documented fact about the layout
+    /// rather than a guess: `kVK_ANSI_H` is 0x04, `kVK_ANSI_E` is 0x0E, `kVK_Space` is 0x31, `kVK_Return` is
+    /// 0x24, `kVK_LeftArrow` is 0x7B and so on, exactly as the header defines them.
+    ///
+    /// **The assumption, stated rather than hidden:** these are ANSI/US *key positions*. A virtual key code
+    /// names where a key sits on a US keyboard, so a character whose position differs on another layout — a
+    /// `z` on a QWERTZ keyboard, say — would send the position for the US key, not the one the person's
+    /// layout uses. That is a limit of deriving a key code from a character alone, and it is the same kind of
+    /// limit the seam already documents for non-ASCII and IME input; it is not worth a keyboard-layout query
+    /// that would still not answer for a page that never saw a real key. A character that is not a key on
+    /// ANSI/US — a shifted symbol such as `!`, a letter outside ASCII, or a control character with no named
+    /// key — yields `0`, which says "no platform code" rather than sending a wrong one.
+    private static func nativeKeyCode(for character: Character) -> Int {
+        switch character {
+        case "a", "A": return kVK_ANSI_A
+        case "b", "B": return kVK_ANSI_B
+        case "c", "C": return kVK_ANSI_C
+        case "d", "D": return kVK_ANSI_D
+        case "e", "E": return kVK_ANSI_E
+        case "f", "F": return kVK_ANSI_F
+        case "g", "G": return kVK_ANSI_G
+        case "h", "H": return kVK_ANSI_H
+        case "i", "I": return kVK_ANSI_I
+        case "j", "J": return kVK_ANSI_J
+        case "k", "K": return kVK_ANSI_K
+        case "l", "L": return kVK_ANSI_L
+        case "m", "M": return kVK_ANSI_M
+        case "n", "N": return kVK_ANSI_N
+        case "o", "O": return kVK_ANSI_O
+        case "p", "P": return kVK_ANSI_P
+        case "q", "Q": return kVK_ANSI_Q
+        case "r", "R": return kVK_ANSI_R
+        case "s", "S": return kVK_ANSI_S
+        case "t", "T": return kVK_ANSI_T
+        case "u", "U": return kVK_ANSI_U
+        case "v", "V": return kVK_ANSI_V
+        case "w", "W": return kVK_ANSI_W
+        case "x", "X": return kVK_ANSI_X
+        case "y", "Y": return kVK_ANSI_Y
+        case "z", "Z": return kVK_ANSI_Z
+        case "0": return kVK_ANSI_0
+        case "1": return kVK_ANSI_1
+        case "2": return kVK_ANSI_2
+        case "3": return kVK_ANSI_3
+        case "4": return kVK_ANSI_4
+        case "5": return kVK_ANSI_5
+        case "6": return kVK_ANSI_6
+        case "7": return kVK_ANSI_7
+        case "8": return kVK_ANSI_8
+        case "9": return kVK_ANSI_9
+        // The unshifted punctuation keys, which sit at their own ANSI positions. Their *shifted* forms
+        // (`!`, `@`, …) are deliberately absent: they are the same physical key plus Shift, and this path
+        // sends no modifier, so naming the key without the shift would describe an event that never happened.
+        case "-": return kVK_ANSI_Minus
+        case "=": return kVK_ANSI_Equal
+        case "[": return kVK_ANSI_LeftBracket
+        case "]": return kVK_ANSI_RightBracket
+        case "\\": return kVK_ANSI_Backslash
+        case ";": return kVK_ANSI_Semicolon
+        case "'": return kVK_ANSI_Quote
+        case "`": return kVK_ANSI_Grave
+        case ",": return kVK_ANSI_Comma
+        case ".": return kVK_ANSI_Period
+        case "/": return kVK_ANSI_Slash
+        case " ": return kVK_Space
+        // The named special keys, as the seam can express them as characters.
+        case "\r", "\n": return kVK_Return
+        case "\t": return kVK_Tab
+        case "\u{1B}": return kVK_Escape
+        case "\u{7F}": return kVK_Delete
+        case "\u{F728}": return kVK_ForwardDelete
+        case "\u{F700}": return kVK_UpArrow
+        case "\u{F701}": return kVK_DownArrow
+        case "\u{F702}": return kVK_LeftArrow
+        case "\u{F703}": return kVK_RightArrow
+        default: return 0
+        }
     }
 
     /// The preconditions every page action shares, in the order that gives the most useful answer first:
