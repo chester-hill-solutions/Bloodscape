@@ -32,20 +32,24 @@ final class ToolCatalogTests: XCTestCase {
         "capabilities": [:],
     ]
 
-    /// The acting verbs M5b adds, in `tools/list` order. A literal for the same reason as
+    /// Everything beyond `readOnly`, in `tools/list` order. A literal for the same reason as
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Five, not six.** `get_page_text` was written with these and then held back: its engine read
-    /// is asynchronous while the tool call path is synchronous, so advertising it now would put a verb
-    /// in `tools/list` that can only fail. It returns when the call handler grows an async form.
+    /// **Six, and the sixth is a read.** `get_page_text` was written alongside the acting verbs and
+    /// held back while it could only fail — its engine read is asynchronous and the call path is not.
+    /// It leads the list now, for two reasons: reading before acting is the order a caller should
+    /// work in, and its capability is `read:page` rather than `act:*`. That second reason is why
+    /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than
+    /// in terms of which array a tool happens to sit in.
     private let actingNames = [
-        "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+        "get_page_text", "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
     ]
 
     /// The arguments each acting verb is documented to accept. Used to prove the happy path validates
     /// and to cross-check that the validator only normalises keys the schema declares.
     private let actingHappyPath: [String: [String: String]] = [
+        "get_page_text": ["tab_id": "si_1", "limit": "1024"],
         "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
         "navigate": ["tab_id": "si_1", "url": "https://example.com"],
         "close_tab": ["tab_id": "si_1"],
@@ -236,10 +240,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: The acting verbs (M5b)
 
-    func testActingCatalogueIsExactlyTheFiveVerbsInContractOrder() {
+    func testTheCatalogueBeyondReadOnlyIsExactlyTheseSixInContractOrder() {
         XCTAssertEqual(
             Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
-            "an extra or renamed verb changes what an agent may do; M5b ships exactly these five"
+            "an extra or renamed verb changes what an agent may do; this pass ships exactly these six"
         )
         XCTAssertEqual(
             ToolCatalog.acting.map(\.name), actingNames,
@@ -315,6 +319,7 @@ final class ToolCatalogTests: XCTestCase {
             "close_tab": ["tab_id"],
             "pin_tab": ["tab_id", "pinned"],
             "move_tab": ["tab_id", "to"],
+            "get_page_text": ["tab_id"],
             ]
         XCTAssertEqual(Set(expected.keys), Set(actingNames))
         for (name, required) in expected {
@@ -326,16 +331,31 @@ final class ToolCatalogTests: XCTestCase {
         }
     }
 
-    func testNoActingVerbReturnsPageContent() {
-        let flagged = Set(ToolCatalog.acting.filter(\.returnsPageContent).map(\.name))
+    /// A verb that **changes** the browser reports that it did, and not what the page says.
+    ///
+    /// The rule is stated over the *capability* rather than over the array, because the array is
+    /// "everything `readOnly` does not cover" and it holds a read: `get_page_text`. What actually
+    /// matters is that anything gated by an `act:` (or `download`, or `execute:`) capability never
+    /// hands a caller page-authored text to mistake for the state it just set — and stated that way
+    /// the invariant keeps holding for verbs nobody has written yet, which an array-shaped rule does
+    /// not.
+    func testNoToolThatActsReturnsPageContent() throws {
+        let acting = ToolCatalog.all.filter { descriptor in
+            guard let capability = PolicyEngine.capability(forTool: descriptor.name) else { return false }
+            return !capability.rawValue.hasPrefix("read:")
+        }
         XCTAssertEqual(
-            flagged, [],
-            "no acting verb returns page content — a verb that changes a tab reports that it did, not what the page says"
+            acting.count, 5,
+            "this filter must actually find the five mutating verbs, or it proves nothing"
+        )
+        XCTAssertEqual(
+            acting.filter(\.returnsPageContent).map(\.name), [],
+            "a verb that changes a tab reports that it did, not what the page says"
         )
         for name in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab"] {
-            let descriptor = try? actingDescriptor(name)
+            let descriptor = try actingDescriptor(name)
             XCTAssertFalse(
-                descriptor?.returnsPageContent ?? true,
+                descriptor.returnsPageContent,
                 "\(name) mutates; flagging it would train a caller to ignore the warning"
             )
         }
@@ -389,9 +409,36 @@ final class ToolCatalogTests: XCTestCase {
             "the advertised destinations must be exactly the three the validator accepts"
         )
 
-        // `get_page_text`'s bounds assertions lived here and moved out with the verb: it has no
-        // descriptor to cross-check until its read path lands, so an assertion about it would be an
-        // assertion about nothing.
+        // `get_page_text`'s bounds assertions, restored with the verb. They are the point of this
+        // test: the schema advertises a byte budget, the validator enforces one, and a silent
+        // disagreement between the two would make `tools/list` a lie about the contract it publishes.
+        let read = try actingDescriptor("get_page_text")
+        let limit = try XCTUnwrap(schemaProperties(read)["limit"] as? [String: Any])
+        XCTAssertEqual(limit["type"] as? String, "integer")
+        XCTAssertEqual(limit["minimum"] as? Int, 1)
+        XCTAssertEqual(limit["maximum"] as? Int, 32_768, "the advertised ceiling must be the enforced one")
+        XCTAssertEqual(limit["default"] as? Int, 8_192)
+
+        // And the enforced range is the advertised one, from both ends: the minimum and the maximum
+        // are accepted, one past either is refused, and the refusal names the range it enforced.
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "1"]),
+            .success(["tab_id": "si_1", "limit": "1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "32768"]),
+            .success(["tab_id": "si_1", "limit": "32768"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "32769"]),
+            .failure(.outOfRange("limit", 32_769, 1...32_768)),
+            "the bound must be a byte budget, not the 1...200 that counts use"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1"]),
+            .success(["tab_id": "si_1", "limit": "8192"]),
+            "an absent budget normalises to the advertised default, so nothing downstream sees an absent one"
+        )
     }
 
     // MARK: Accepted acting calls

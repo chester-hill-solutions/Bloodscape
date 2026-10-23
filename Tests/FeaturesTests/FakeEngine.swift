@@ -85,10 +85,43 @@ final class FakeEngineTab: EngineTab {
 
     private(set) var calls: [Call] = []
 
+    /// What this page reports when it is read, or `nil` for a page that never answers.
+    ///
+    /// `nil` is the default and models the timeout case, so a test sets it only when it means to
+    /// exercise a read — a fake that answered by default would make "the read worked" untestable
+    /// against "the read was never attempted".
+    var pageText: String?
+    /// Whether this page burns the clock instead of answering, which is how the timeout path is
+    /// exercised without waiting for a real 5-second budget.
+    var stallsReads = false
+    /// The byte budgets the controller asked for, in order, so a test can prove the *cap* reached the
+    /// engine rather than being applied somewhere above it.
+    private(set) var requestedPageTextBudgets: [Int] = []
+
     init(profileID: EngineProfileID, initialURL: URL? = nil) {
         self.profileID = profileID
         self.state = EngineNavigationState(url: initialURL)
         self.view = NSView()
+    }
+
+    /// Reads the fake page, applying the cap **in bytes**, which is what the real engine does.
+    ///
+    /// Reproducing the decision here rather than returning the whole string matters: truncation is
+    /// the engine's to decide, so a fake that never truncated would let the controller pass its own
+    /// tests while the seam it depends on was never exercised.
+    func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+        requestedPageTextBudgets.append(maxBytes)
+        if stallsReads {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        guard let pageText else { return nil }
+        let bytes = pageText.utf8.count
+        guard bytes > maxBytes else { return EnginePageText(text: pageText, isTruncated: false) }
+        return EnginePageText(
+            text: String(decoding: pageText.utf8.prefix(maxBytes), as: UTF8.self),
+            isTruncated: true
+        )
     }
 
     func load(_ url: URL) { calls.append(.load(url)) }

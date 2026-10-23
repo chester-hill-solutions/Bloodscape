@@ -111,7 +111,10 @@ struct CrabMain: CefSwiftApp {
             // The controller is the agent's hands as well as its eyes. Passing it here is what makes
             // an agent's `close_tab` the same call as the menu's ⌘W, rather than a second mutation
             // path that would drift from it.
-            actionPerformer: built
+            actionPerformer: built,
+            // And its *page* reader, which is a separate seam because it is a separate kind of act:
+            // it asks the page rather than the model, and it is the only read that has to wait.
+            pageReader: built
         )
         agentSurface = host
 

@@ -27,6 +27,10 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
     case noSuchWindow(String)
     case unknownTool(String)
     case stateUnavailable
+    /// A page read was attempted from the main thread, where it cannot complete: the read needs the
+    /// main actor, and blocking the main actor while waiting for it is a deadlock by definition.
+    /// Refused rather than attempted, because the alternative is a tool call that appears to hang.
+    case readOnMainThread
 
     public var description: String {
         switch self {
@@ -35,6 +39,8 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
         case .unknownTool(let name):
             "No tool named \(name). Call tools/list to see what this session may do."
         case .stateUnavailable: "The browser has no state yet — it may still be starting."
+        case .readOnMainThread:
+            "Internal error: a page read cannot be performed on the main thread."
         }
     }
 }
@@ -139,6 +145,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// nothing, because "the call succeeded and changed nothing" is the worst answer a mutating tool
     /// can give.
     private let actionPerformer: (any AgentActionPerforming)?
+    /// Reads a *page*, on the main actor. The read counterpart of `actionPerformer`, and separate
+    /// from `stateProvider` for the same reason: the state provider hands back a value that is
+    /// already computed, while this one has to *ask the page* and wait.
+    private let pageReader: (any AgentPageReading)?
     private let identity: MCPServer.Identity
     private let queue = DispatchQueue(label: "crab.agent-surface")
     private var listener: UnixSocketListener?
@@ -212,12 +222,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         configuration: Configuration,
         identity: MCPServer.Identity = .init(name: "crab-browser", version: "0.1", tools: true),
         stateProvider: @escaping @MainActor () -> AgentSurfaceState?,
-        actionPerformer: (any AgentActionPerforming)? = nil
+        actionPerformer: (any AgentActionPerforming)? = nil,
+        pageReader: (any AgentPageReading)? = nil
     ) {
         self.configuration = configuration
         self.identity = identity
         self.stateProvider = stateProvider
         self.actionPerformer = actionPerformer
+        self.pageReader = pageReader
         self.auditLog = AuditLog(
             fileURL: configuration.supportDirectory.appendingPathComponent("audit.jsonl")
         )
@@ -579,6 +591,31 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // nothing here reimplements a mutation and undo, persistence and the last-pane rule apply to
         // an agent's call exactly as they do to a person's keystroke.
 
+        // MARK: The read verb
+        //
+        // The one tool whose answer is not already in the model. Everything else this file serves can
+        // be projected from state it was handed; this one has to ask the page, which is why it is the
+        // only case here that blocks (see `blockingMainActorRead`).
+
+        case "get_page_text":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            // The catalogue validated the id's *shape*. Whether such a tab exists is a fact about the
+            // world, and the reader is where that question belongs — it answers with `noSuchItem`,
+            // which is the same distinction `get_tab` makes one tool over.
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let maxBytes = arguments["limit"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("limit", arguments["limit"] ?? "(missing)")
+            }
+            let page = try readPageText(itemID: itemID, maxBytes: maxBytes)
+            result = BrowserSnapshot.pageText(
+                tool: "get_page_text",
+                itemID: itemID,
+                page: page,
+                note: page.isTruncated
+                    ? "Read the first \(maxBytes) bytes of this page; it had more."
+                    : "Read the whole page."
+            )
+
         case "open_tab":
             // A URL that will not parse is `validate`'s job to refuse; if one arrives it is treated as
             // a tab with no address rather than as an error, matching `cmd.newTab`.
@@ -646,6 +683,76 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             return MainActor.assumeIsolated { stateProvider() }
         }
         return DispatchQueue.main.sync { MainActor.assumeIsolated { stateProvider() } }
+    }
+
+    /// How long a page read may take before it is reported as "did not answer".
+    ///
+    /// Generous, and deliberately so: the round trip is entirely local (the page calls a Swift
+    /// function in this process), so a loaded page answers in milliseconds — but a page that is still
+    /// *loading* has no bridge shim yet, and the read can only be distinguished from a slow one by
+    /// waiting. Five seconds is long past any honest local round trip and short enough that a tool call
+    /// is still a tool call rather than a hang.
+    private static let pageReadTimeout: Duration = .seconds(5)
+
+    /// Reads a page, blocking this connection's thread until the page answers or the timeout fires.
+    private func readPageText(itemID: SidebarItemID, maxBytes: Int) throws -> AgentPageText {
+        guard let pageReader else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await pageReader.agentPageText(
+                itemID: itemID,
+                maxBytes: maxBytes,
+                timeout: Self.pageReadTimeout
+            )
+        }
+    }
+
+    /// Runs a main-actor read to completion for a synchronous caller.
+    ///
+    /// **The one place this file blocks a thread on purpose**, and the reasoning is worth stating
+    /// because the obvious alternative was worse. The tool call path is synchronous by construction —
+    /// `MCPServer`'s own doc says "one channel, one thread, in order", and MCP clients match responses
+    /// *positionally*, so a reordered response desynchronises a session permanently. Making the
+    /// handler async would mean either two call paths that can drift or a reordering hazard inside the
+    /// leaf, in exchange for one verb out of fifteen. A page read is genuinely asynchronous, so
+    /// *something* has to wait; the only question is where. Waiting here preserves every ordering
+    /// guarantee by construction, and it waits in the place that was already waiting — this file
+    /// already blocks this same thread to reach the main actor in `currentState` and `performAction`.
+    ///
+    /// It cannot run on the main thread, and **refuses rather than deadlocking**: the work needs the
+    /// main actor, and blocking the main actor while waiting for it is a deadlock by definition. In
+    /// production this is reached from a socket or HTTP connection thread; a main-thread call would be
+    /// a programming error, so it is reported as one instead of appearing to hang.
+    private func blockingMainActorRead<T: Sendable>(
+        _ body: @escaping @MainActor () async throws -> T
+    ) throws -> T {
+        guard !Thread.isMainThread else { throw ToolCallError.readOnMainThread }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = OneShotResult<T>()
+        // `sync` to *start* it on the main actor (the same hop the rest of this file makes, and the
+        // reason no `Sendable` requirement is needed on `body` — it is called inside the isolated
+        // region, not sent across a boundary), then wait for the asynchronous part to finish.
+        DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                Task { @MainActor in
+                    do {
+                        box.value = .success(try await body())
+                    } catch {
+                        box.value = .failure(error)
+                    }
+                    semaphore.signal()
+                }
+            }
+        }
+
+        semaphore.wait()
+        guard let result = box.value else {
+            // Unreachable: the signal happens after the store, so a woken waiter always sees a value.
+            // Reported rather than force-unwrapped, because a trap in a tool call is a worse failure
+            // than a tool call that says it failed.
+            throw ToolCallError.stateUnavailable
+        }
+        return try result.get()
     }
 
     /// Hops to the main actor to *change* something, from whichever queue asked.
@@ -757,6 +864,16 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func log(_ message: String) {
         FileHandle.standardError.write(Data("crab agent surface: \(message)\n".utf8))
     }
+}
+
+/// A value written on one thread and read on another, exactly once.
+///
+/// `@unchecked Sendable` with no lock of its own, because the semaphore *is* the synchronisation: the
+/// writer stores and then signals, and the reader reads only after being woken. That is a
+/// happens-before edge, which is what makes this sound rather than lucky — and adding a lock would
+/// describe a relationship that is already exactly one write followed by one read.
+private final class OneShotResult<T: Sendable>: @unchecked Sendable {
+    var value: Result<T, Error>?
 }
 
 // MARK: - AgentSurfaceControlling

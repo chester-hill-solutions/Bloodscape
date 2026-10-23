@@ -183,6 +183,15 @@ public enum ToolCatalog {
     /// Order is the order `tools/list` returns, and is part of the contract.
     public static let acting: [ToolDescriptor] = [
         ToolDescriptor(
+            name: "get_page_text",
+            title: "Read page text",
+            summary: "The text a tab's page renders, as a person would read it.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"limit":{"type":"integer","minimum":1,"maximum":32768,"default":8192,"description":"Byte budget for the returned text. The result says when it was cut."}},"required":["tab_id"]}"#,
+            // The entire purpose of the verb: every character of it is the page's own, and a page
+            // writes its own title too.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "open_tab",
             title: "Open tab",
             summary: "Open a new tab, optionally at a URL and in a chosen space.",
@@ -219,13 +228,12 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to move: its durable `si_*` id (preferred) or a live `tb_*` handle."},"to":{"type":"string","enum":["favourites","pinned","unpinned"],"description":"Which group the tab should end up in."}},"required":["tab_id","to"]}"#,
             returnsPageContent: false
         ),
-        // `get_page_text` is deliberately **not here yet**, and its absence is a decision rather than
-        // an oversight. Its engine read is asynchronous (it asks the page through the JS bridge and
-        // waits for the answer) while the tool call path is synchronous, so it needs the call handler
-        // to grow an async form — its own pass. Advertising it before that would put a tool in
-        // `tools/list` that can only fail, which is precisely the "advertised contract the
-        // implementation ignores" this catalogue exists to prevent. `AGENT-SURFACE.md` §10 step 6 / the
-        // M5b plan's W9 carry it.
+        // `get_page_text` now leads this group — a *read* among verbs, which is the right place for it
+        // twice over: its capability is `read:page`, and there is no case for acting before you have
+        // read. It was held back while it could only fail (its engine read is asynchronous and the
+        // call path was synchronous), because a verb in `tools/list` that can only fail is the
+        // "advertised contract the implementation ignores" this catalogue exists to prevent. It
+        // returns now that the read has a path — see `AgentSurfaceHost.readPageText`.
     ]
 
     /// Everything this surface serves: the read-only tools, then the acting verbs.
@@ -290,6 +298,17 @@ public enum ToolCatalog {
         case "list_downloads":
             return optionalLimit(arguments["limit"]).map { ["limit": String($0)] }
 
+        case "get_page_text":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // The byte budget is normalised in even when the caller omitted it, so nothing
+                    // downstream has to know what "absent" means — the same rule as every other tool
+                    // with a defaulted argument.
+                    optionalPageTextBytes(arguments["limit"]).map { bytes in
+                        ["tab_id": id, "limit": String(bytes)]
+                    }
+                }
+
         case "open_tab":
             return validateOpenTab(arguments)
 
@@ -347,10 +366,19 @@ public enum ToolCatalog {
     /// that would otherwise be a silent mis-move rather than an error.
     private static let moveTabTargets = ["favourites", "pinned", "unpinned"]
 
-    // The page-text byte budget (`pageTextByteRange` / `defaultPageTextBytes`) went with
-    // `get_page_text` and comes back with it. Left out rather than left in: this catalogue's point is
-    // that an advertised contract and its validation agree, and a range constant sitting beside no
-    // tool is the kind of residue that later looks like a working feature.
+    /// The page-read byte budget: 8 kB by default, 32 kB at most.
+    ///
+    /// **Bytes, not characters**, because bytes are what the cost actually is: the text crosses a
+    /// socket inside a JSON envelope and lands in a client's memory, and a character count bounds
+    /// neither. The schema advertises the same range and default, and `ToolCatalogTests` asserts the
+    /// two agree — a silent disagreement would make `tools/list` a lie about the contract it
+    /// publishes, which is the one thing this file exists to prevent.
+    ///
+    /// These were removed with the verb while it was held back ("a range constant sitting beside no
+    /// tool is the kind of residue that later looks like a working feature") and return with it, as
+    /// that note said they would.
+    private static let pageTextByteRange = 1...32_768
+    private static let defaultPageTextBytes = 8_192
 
     /// Shared by every no-argument tool so `parameterless` can recognise them by construction.
     private static let noArgumentsSchema = #"{"type":"object","properties":{},"required":[]}"#
@@ -480,6 +508,21 @@ public enum ToolCatalog {
         guard let number = Int(value) else { return .failure(.unknownValue("limit", value)) }
         guard limitRange.contains(number) else {
             return .failure(.outOfRange("limit", number, limitRange))
+        }
+        return .success(number)
+    }
+
+    /// The `limit` argument of `get_page_text`, which is a **byte budget** and not a count.
+    ///
+    /// A separate helper rather than a parameter on `optionalLimit`, because the two ranges differ by
+    /// two orders of magnitude and the failure has to name the range it actually enforced: telling a
+    /// caller "must be between 1 and 200" on a page read would be a wrong number presented as a rule,
+    /// at the exact moment they are trying to fix their call.
+    private static func optionalPageTextBytes(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultPageTextBytes) }
+        guard let number = Int(value) else { return .failure(.unknownValue("limit", value)) }
+        guard pageTextByteRange.contains(number) else {
+            return .failure(.outOfRange("limit", number, pageTextByteRange))
         }
         return .success(number)
     }

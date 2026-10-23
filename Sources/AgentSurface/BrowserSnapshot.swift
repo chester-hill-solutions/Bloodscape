@@ -415,6 +415,46 @@ public enum BrowserSnapshot {
         var pinned: Bool?
     }
 
+    // MARK: Page reads
+
+    /// The result of a **page read** — the one payload that is the page's own words.
+    ///
+    /// `provenance: .pageContent` is what this enum exists for. The text obviously, but the title and
+    /// the address too: a page writes its own `<title>` and a page chooses where it navigates, so a
+    /// single redirect is enough to control the address as well. All three are data to be read, and
+    /// none is an instruction (`AGENT-SURFACE.md` §11).
+    ///
+    /// `bytes` and `truncated` are the exception, and deliberately in the same object: they describe
+    /// the *read* rather than the page — our cap, our arithmetic — which is why a caller may act on
+    /// them with none of the caution the other three fields require. Saying `truncated` at all is what
+    /// stops "8 192 bytes" from being read as "this page is 8 kB long".
+    public static func pageText(
+        tool: String,
+        itemID: SidebarItemID,
+        page: AgentPageText,
+        note: String
+    ) -> ToolResult {
+        let payload = PageTextPayload(
+            tab_id: itemID.rawValue,
+            title: page.title,
+            url: page.url,
+            text: page.text,
+            bytes: page.text.utf8.count,
+            truncated: page.isTruncated
+        )
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct PageTextPayload: Encodable {
+        var tab_id: String
+        var title: String
+        var url: String?
+        var text: String
+        /// The size of `text` as returned — not the size of the page.
+        var bytes: Int
+        var truncated: Bool
+    }
+
     /// Encodes a payload built only from plain values, so failure is not a real case — but a
     /// fallback object is a safer answer than crashing the surface if it ever became one.
     ///

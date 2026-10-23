@@ -441,8 +441,9 @@ guidance now reads: read `agent-surface.json` (not `DevToolsActivePort`) and key
   a fixed list of read-only descriptors with hand-written JSON schemas and typed argument
   validation. That registry generation is still owed, and it is the thing that will keep a
   mutating command and its tool schema from drifting apart.
-- **No page content from any tool.** Deliberate — distilled DOM is step 6 — so this slice adds no
-  new injection surface. `get_page_text` and `get_accessibility_tree` do not exist yet.
+- **No page content from any tool.** Deliberate at M4 — distilled DOM is step 6 — so that slice added
+  no injection surface. `get_page_text` has since landed (M5b) with `provenance: pageContent`; the
+  accessibility tree still does not exist.
 - **No authentication, and no *per-session* grants.** Tier 1 needs no auth because its boundary is
   the process and the socket's `0600` permissions; tier 2 (which does need a token) is not built, so
   the grant is **fixed** at the least it can be — `read:sidebar` on the default profile — rather than
@@ -581,9 +582,11 @@ note at the end.**
   every session and revokes the token. `POST /mcp`, `GET /healthz`, `DELETE /mcp`; `GET /mcp` answers
   `405` because SSE is deferred to M5b.
 
-**Remaining (M5b):** the mutating verbs — `open_tab`, `navigate`, `close_tab`, `move_tab`, `pin_tab`
-— and the events/SSE channel they need. **Blocked by this milestone's own rule**, and deliberately
-not reordered.
+**Landed since (M5b):** the mutating verbs — `open_tab`, `navigate`, `close_tab`, `move_tab`,
+`pin_tab` — **and the read verb**, `get_page_text`, which is the sequencing decision
+[`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2 argued for. The one piece of this milestone still outstanding
+is the **events/SSE channel**: `GET /mcp` answers `405` until it exists, which is the honest answer
+rather than a half-open socket.
 
 **Exit criteria:** a security review signs off that the four non-negotiables hold; a hostile page
 cannot reach the listener (DNS-rebinding and CSRF tests both fail closed). The refusals themselves are
@@ -719,22 +722,19 @@ with the rule that every payload that ever works becomes a permanent test.
 
 ## Next three actions
 
-1. **The read verb: `get_page_text` over an async call handler.** Highest-value remaining item, and the
-   last piece of the product's main task — the field session had to reach for unauthenticated CDP to read
-   a page at all ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2). The mechanism is settled: **the JS bridge**,
-   because the `CCef` C-API route is blocked (`CefBrowser.raw` and `withMainFrame` are private; there is no
-   `cef_string_visitor_t` wrapper — see `<tmp>/m5b-pipeline-plan.md`). It needs `MCPServer.CallHandler` to
-   grow an async form. An advertised verb that can only fail is still forbidden, so it stays out of
-   `tools/list` until it can answer.
-2. **Signing — and the bundle identifier before it.** Decided: pick a real reverse-DNS id (the default is
+1. **Signing — and the bundle identifier before it.** Decided: pick a real reverse-DNS id (the default is
    still the plugin's `com.cefswift.crabapp`) and *then* start the Xcode step, because a lazy id change
    invalidates keychain groups and passkeys. It is on the agent surface's critical path too: the tier-2
    token is in-memory in these builds precisely because the Keychain is unusable unsigned.
-3. **Events/SSE**, the deferred half of M5b. `GET /mcp` returns 405 until then, which is the honest answer
-   rather than a half-open socket.
+2. **Events/SSE**, the last piece of M5b. `GET /mcp` returns 405 until then — the honest answer rather
+   than a half-open socket.
+3. **The independent security review** M5's own exit criteria call for. Every refusal in the boundary
+   has been verified against the running app with raw requests, but verification by the author is not a
+   review, and the criteria say so.
 
 (Completed since this list was written: M0 EngineBridge, M1 domain + persistence, M2 command registry,
-M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary, M5b the acting verbs.
+M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary, M5b the acting verbs
+**and the read verb** `get_page_text`.
 Also landed since, each verified live: **schema v3** — spaces own their panes, so switching a space swaps
 the content rather than only the sidebar; **per-pane width** (contain or 1024/1280/1440 px, with a real
 horizontal scrollbar); ⌘W closes the active tab; clicking a pane activates it; and the **fullscreen

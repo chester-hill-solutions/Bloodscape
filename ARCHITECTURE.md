@@ -125,6 +125,17 @@ Two things to decide early because they're hard to retrofit:
 
 ### Known integration issues
 
+**Custom-scheme handlers do not reach our tabs, so CefSwift's JS bridge is unusable for page reads.**
+CEF registers a custom scheme's handler factory per **request context**, and CefSwift's bridge uses the
+*global* function (`cef_register_scheme_handler_factory`, `CefRuntime.swift:222`) — which does not apply
+to the per-profile `cef_request_context_t` our tabs are created with (`CefProfile.swift:128`). Measured
+both ways in one run: the same `fetch('cefswift://bridge/<name>', …)` returns **200** from a page created
+in the global context and **`TypeError: Failed to fetch`** from a tab of ours. The consequence is worth
+generalising beyond this one bridge: **any future feature that relies on a custom scheme must be tested
+from a profile-scoped tab, not from `about:blank` opened over CDP**, or it will look like it works. Page
+reads therefore travel over the page's console (`didReceiveConsoleMessage`), which every context has; see
+`AGENT-SURFACE.md` §7 and `CefPageTextRelay`.
+
 **CefSwift calls `@MainActor` code off the main thread.** Running the app produces a continuous
 stream of:
 

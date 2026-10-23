@@ -10,6 +10,20 @@ import EngineBridge
 public final class CefEngineApplication: EngineApplication {
     private var profiles: [EngineProfileID: CefProfile] = [:]
 
+    /// Nothing to install, and that is now the honest description rather than an omission.
+    ///
+    /// This initialiser used to register CefSwift's JS bridge function, because the bridge injects its
+    /// shim into a page when that page finishes loading and only while at least one function is
+    /// registered — so registration had to precede the first browser or the shim would never appear.
+    /// The bridge turned out to be **unusable for our tabs**: it registers its scheme handler against
+    /// the global request context (`CefRuntime.swift:222`) while our tabs use a per-profile
+    /// `cef_request_context_t` (`CefProfile.swift:128`), and CEF does not lend a global factory to a
+    /// custom context. Measured both ways in one run — the same fetch returns 200 from a global-context
+    /// page and `TypeError: Failed to fetch` from a tab of ours; the full record is in
+    /// `CefPageTextRelay`.
+    ///
+    /// The replacement channel is the page's console, which needs no registration and has no ordering
+    /// requirement to get wrong. That is one of the reasons it is the better mechanism.
     public init() {}
 
     public func makeProfile(name: String, incognito: Bool) -> EngineProfileID {

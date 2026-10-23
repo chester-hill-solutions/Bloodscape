@@ -1337,3 +1337,48 @@ extension BrowserController: AgentActionPerforming {
         guard move(itemID: itemID, to: tier) else { throw AgentActionError.moveFailed }
     }
 }
+
+// MARK: - AgentPageReading
+
+/// The agent's page read is the controller's own engine tab.
+///
+/// Declared in this file for the same reason the action conformance is: it reaches `private` state
+/// (`tabsByItem`) and the private helpers around it, and widening an access level for the agent's
+/// convenience is the wrong direction of fit.
+extension BrowserController: AgentPageReading {
+
+    /// Reads a tab's rendered text.
+    ///
+    /// **Deliberately does not create a browser.** The acting verbs may, and do — `navigate` on a tab
+    /// nothing has displayed gives it one, because driving a tab you did not intend to exist is not a
+    /// thing anyone asks for. A *read* is different, and the difference is the capability it is
+    /// granted under: this verb's authority is `read:page`, so it must not be able to make the browser
+    /// fetch anything. Creating a browser for an unloaded tab would issue a network request — to a
+    /// server the person may not expect to hear from — as a side effect of something a user approved
+    /// as "may read a page". So a tab with no browser is refused with a message that names the fix,
+    /// and the caller can `navigate` it (which is `act:tabs`) if that is what it means to do.
+    public func agentPageText(
+        itemID: SidebarItemID,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageText {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        // An easel, a note or a document has no page and never will. Distinguished from "no browser"
+        // because it is a different fact with a different response: stop asking, versus give it one.
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+
+        guard let page = await tab.requestPageText(maxBytes: maxBytes, timeout: timeout) else {
+            throw AgentPageReadError.timedOut(itemID)
+        }
+
+        return AgentPageText(
+            text: page.text,
+            isTruncated: page.isTruncated,
+            // The *engine's* title, not `displayTitle` — that one prefers a person's rename, which is
+            // app state. A caller reading a page wants what the page calls itself.
+            title: live(itemID).title,
+            url: item.url?.absoluteString ?? live(itemID).url?.absoluteString
+        )
+    }
+}

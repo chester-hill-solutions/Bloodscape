@@ -201,7 +201,7 @@ not where it is *kept*:
 
 | Finding | Landed in |
 |---|---|
-| F2 — no authorized read-a-page verb | `ROADMAP.md` M4 gaps, with an implication for M5b's ordering |
+| F2 — no authorized read-a-page verb | **Closed.** `get_page_text` landed in M5b, and F2's sequencing argument is what put it first; the mechanism is recorded in `AGENT-SURFACE.md` §7 |
 | F3 — `--auto-connect` assumes Chrome | `AGENT-SURFACE.md` §7, "What a CDP client should read" |
 | F4 — `createTarget` lands in a foreground window | already in `ROADMAP.md` M4 gaps |
 | F5 — `newPage` fails with a target *present* | `ROADMAP.md` M4 gaps, kept separate from the zero-target case |

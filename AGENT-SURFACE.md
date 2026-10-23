@@ -232,10 +232,34 @@ plainly rather than leaving to be discovered:
   `file:///etc/hosts` **allowed**, which every unit test and review missed and a live call found.
   `PolicyEngineTests.testOpenTabToAFileURLIsAlsoDenied` is the regression test.
 
-**Still not addressable: reading a page.** `get_page_text` was written alongside these verbs and is
-**not advertised**, because its engine read is asynchronous while the tool call path is synchronous —
-so it would be a verb in `tools/list` that can only fail, which is the advertised-contract lie this
-codebase keeps finding. It lands when the call handler grows an async form.
+**Reading a page: `get_page_text`, and the mechanism it does *not* use.** The verb shipped, and how it
+reads is worth recording because the plan's answer turned out to be wrong for this build.
+
+It returns the page's own rendered text — `innerText`, so hidden elements and script bodies are not in it
+— capped at a **byte** budget (8 kB by default, 32 kB at most) with `bytes` and `truncated` reported
+beside it, because "this page is 8 kB" and "we stopped reading at 8 kB" are different things to conclude
+from. It is the one tool whose envelope is labelled `provenance: pageContent`: the text, the title and the
+address are all the page's, which is why `note` — the only field we author — never carries page text, and
+why the audit log records an argument *digest* rather than the arguments.
+
+The plan settled on CefSwift's JS bridge (`window.cefSwift.invoke` → `cefswift://bridge/<name>`).
+**It does not work for our tabs**, structurally rather than by bug: the bridge registers its scheme
+handler against the *global* request context (`CefRuntime.swift:222`) while our tabs are created with a
+per-profile `cef_request_context_t` (`CefProfile.swift:128`), and CEF does not lend a global factory to a
+custom context. Measured both ways in one run — the same `fetch('cefswift://bridge/crab_reportPage', …)`
+returns **200** from a page created in the global context and **`TypeError: Failed to fetch`** from a tab
+of ours. `cef_frame_t.get_text` is closed as well (`CefBrowser.raw` and `withMainFrame` are private), and
+CDP is off by default by design — a verb that answers only when an opt-in is on is a verb that fails for
+everyone who did not opt in.
+
+So the transport is a channel **every** request context has: the page's console. CEF delivers
+`console.log` to `didReceiveConsoleMessage` *for the browser that logged it*, which makes routing
+structural — a page cannot make its text answer another tab's read — and a per-read nonce then separates
+the read in flight from a stale report or an invented one. Both halves were verified live: a page forging
+a report under an unknown nonce is **inert**, and a read against a page that silences its own console is a
+clean five-second timeout rather than a hang. A tab with no live browser is **refused** rather than given
+one, because creating a browser would fetch a page under a `read:page` capability, and fetching is
+acting.
 
 **Non-negotiables**
 - **Off by default, and loopback by default.** stdio, or HTTP bound to `127.0.0.1`. A

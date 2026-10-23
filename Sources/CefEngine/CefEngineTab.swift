@@ -62,6 +62,63 @@ final class CefEngineTab: EngineTab {
     func toggleDevTools() { browser.toggleDevTools() }
     func evaluateJavaScript(_ script: String) { browser.executeJavaScript(script) }
 
+    /// The page's own rendered text, by asking the page to report it.
+    ///
+    /// The direction is inverted on purpose, and it is worth stating plainly: `executeJavaScript`
+    /// cannot return a value across this seam, so this evaluates a script that *pushes* the text back
+    /// through the JS bridge and then waits for it. Everything else about the read — the nonce that
+    /// identifies the answer, the cap, the timeout — belongs to ``CefPageTextRelay``.
+    func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+        // Checked *before* the relay is told to expect anything, so this early return cannot leave an
+        // entry behind that nothing will ever wait on.
+        guard maxBytes > 0 else { return EnginePageText(text: "", isTruncated: false) }
+
+        let nonce = UUID().uuidString
+        CefPageTextRelay.shared.expect(nonce, maxBytes: maxBytes)
+        // Fire-and-forget: the answer does not come back through this call. It arrives at the bridge.
+        evaluateJavaScript(Self.reportScript(nonce: nonce, maxBytes: maxBytes))
+        return await CefPageTextRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    /// The script that asks the page to report itself.
+    ///
+    /// `innerText` rather than `textContent`, and that is the whole point of the verb: it is the
+    /// rendered text a person would see. `textContent` would hand an agent the contents of
+    /// `display: none` elements, of `<script>` bodies and of collapsed whitespace — a navigation
+    /// menu would read as though every item were on screen and every hidden field were visible.
+    ///
+    /// It reports through **`console.log`**, on the channel described in ``CefPageTextRelay``, and it
+    /// carries three things: the sentinel that marks a report as ours, the nonce that ties it to this
+    /// read, and the page's own count of its whole text.
+    ///
+    /// The count is what lets a caller tell "this page is 8 kB" from "we stopped reading at 8 kB", and
+    /// it is also how a report the *transport* cut short is detectable — so the text is sliced to a
+    /// byte budget **plus one character**, since a character is never fewer than a byte, and anything
+    /// longer than the budget is proof there was more.
+    ///
+    /// Nothing a page wrote is ever spliced into this string: the interpolation is a minted UUID and
+    /// two integers. The only things crossing *into* the page are identifiers we made; the only thing
+    /// crossing back is page text, which the relay treats as untrusted and caps on its own side. No tab
+    /// id travels back either — it would be a field sent and never checked, which looks like a guard
+    /// while being decoration. The browser that logged the report *is* the tab.
+    private static func reportScript(nonce: String, maxBytes: Int) -> String {
+        """
+        (function () {
+          try {
+            var root = document.body || document.documentElement;
+            var text = String(root ? (root.innerText || '') : '');
+            var encoder = window.TextEncoder ? new TextEncoder() : null;
+            var total = encoder ? encoder.encode(text).length : text.length;
+            console.log('\(EnginePageTextReport.sentinel)' + '\(nonce)' + ':' + total + ':' + text.slice(0, \(maxBytes + 1)));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
     func close() {
         browser.delegate = nil
         // **Detach the view before closing the browser.** Closing the browser makes CEF tear down the
@@ -125,6 +182,29 @@ extension CefEngineTab: CefBrowserDelegate {
 
     func browserDidClose(_ b: CefBrowser) {
         delegate?.engineTabDidClose(self)
+    }
+
+    /// The page's console — which is where a page read comes back.
+    ///
+    /// This channel rather than the JS bridge, and the reason is recorded in full in
+    /// ``CefPageTextRelay``: the bridge's scheme handler is registered against the *global* request
+    /// context while our tabs use a per-profile one, and CEF does not lend a global factory to a
+    /// custom context. The property that makes this a good replacement looks incidental: CEF delivers
+    /// this callback to the browser that logged it, so a report is already attributed to **this tab**
+    /// before its nonce is read. Routing is structural rather than cryptographic, and the nonce then
+    /// only has to separate the read in flight from a stale or invented report.
+    ///
+    /// Anything that is not one of our reports is dropped by one prefix check. That matters: a page
+    /// logs constantly, and every message it writes arrives here.
+    func browser(
+        _ b: CefBrowser,
+        didReceiveConsoleMessage message: String,
+        level: CefLogSeverity,
+        source: String,
+        line: Int
+    ) {
+        guard let report = EnginePageTextReport.parse(message) else { return }
+        CefPageTextRelay.shared.deliver(report)
     }
 
     func browser(_ b: CefBrowser, didRequestNewTab url: URL?) -> Bool {

@@ -60,15 +60,16 @@ split came from. The evidence is in the repo.
 |---|---|
 | **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), **spaces as separate instances** — their own tabs *and* their own panes, so switching one swaps the content, not just the list — per-pane width (contain, or a fixed 1024/1280/1440 px viewport with a horizontal scrollbar), archive ("close ≠ quit"), session restore, history, downloads, settings |
 | **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
-| **Agent surface (MCP)** | Read-only tools over stdio, plus the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
+| **Agent surface (MCP)** | Read-only tools over stdio; the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) and the **read** verb (`get_page_text`, the page's own rendered text) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **576 tests, all gates pass**. Nothing ships without it |
+| **Delivery discipline** | `./scripts/check.sh` → **593 tests, all gates pass**. Nothing ships without it |
 
-**Not built yet, and deliberately recorded rather than implied:** an agent still cannot *read a page*
-(`get_page_text` needs an asynchronous tool-call path before it can be advertised at all, and a verb
-that can only fail is worse than an absent one), there is no find-in-page, no multi-window (so `⌘N`
-is disabled), no events/SSE stream, and no permission prompts.
+**Not built yet, and deliberately recorded rather than implied:** there is no find-in-page, no
+multi-window (so `⌘N` is disabled), no events/SSE stream (so a client cannot subscribe to changes), and
+no permission prompts. An agent *can* now read a page — `get_page_text` returns what the page renders,
+labelled `pageContent` — which was the last piece of the product's main task that needed an
+authorized path.
 
 ## Try it
 
