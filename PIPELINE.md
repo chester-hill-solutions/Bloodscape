@@ -40,14 +40,15 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 |---|---|---|
 | Commands in the catalogue | 68 | `Sources/BaseKit/CommandCatalog.swift` |
 | …implemented in the controller | 33 | the `perform(_:)` switch |
-| …**advertised and not built** | **35** | `CommandCatalog.unimplemented` |
-| …of those, **advertising a shortcut they cannot honour** | **6** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
+| …**advertised and not built** | **34** | `CommandCatalog.unimplemented` |
+| …of those, **advertising a shortcut they cannot honour** | **3** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | find-in-page · multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 6 (distilled DOM) · step 8 (tier 3, deferred by decision) | §10 |
 | Open review items | SR-4, SR-9 | `SECURITY-REVIEW.md` |
 
-The six dead shortcuts, by name, because a count is the least interesting thing about a set:
-`New Window ⌘N` · `Save Page As ⌘S` · `Print ⌘P` · `Find ⌘F` · `Find Next ⌘G` · `Find Previous ⇧⌘G`.
+The dead shortcuts, by name, because a count is the least interesting thing about a set:
+`Find ⌘F` · `Find Next ⌘G` · `Find Previous ⇧⌘G`. The other three — `New Window ⌘N`, `Save Page As ⌘S`,
+`Print ⌘P` — were released with S3, and the commands stayed, drawn disabled.
 
 ---
 
@@ -63,7 +64,7 @@ API is absent at build time — is how a queue turns into a list of apologies.
 | Synthetic input | `sendKeyEvent(_:)` — takes `cef_key_event_t`; mouse events likewise | `click` / `type_text` are buildable, **but the seam needs its own CEF-free event type** (`EngineKeyEvent`), or CEF leaks above `EngineBridge` and the seam check fails. |
 | Accessibility tree | `setAccessibilityEnabled(_:)` exists — **the handler that delivers the tree does not** | CEF's own AX tree is **unreachable**. §10 step 5's "accessibility tree" must be built **from the DOM** instead (an addressable element list, as the spike already did: 38 nodes, 18 clickable handles). |
 | Audio **mute** | `CefBrowser.isAudioMuted` (get/set) | Mute is buildable today. |
-| Audio **playing** | **Nothing.** `cef_audio_handler_t` exists in C but is not surfaced | **No audible indicator and no auto-mute.** The `is_audible` field cannot be populated — see S5. |
+| Audio **playing** | **Nothing.** `cef_audio_handler_t` exists in C but is not surfaced | **No audible indicator and no auto-mute.** The payload field was *removed* (S5) rather than reported as a permanent `false`. |
 | Print | Nothing | ⌘P cannot be honoured. Release it (S3). |
 | Screenshot | Nothing | Not a slice. `spike/tools/cdp-drive.mjs` stays the verification path. |
 
@@ -84,6 +85,12 @@ an agent's `open_tab` and a page's `target=_blank` also take, so either could mo
 mid-sentence. That second half is an `AGENT-SURFACE.md` §8 intrusion, not a polish item, and it is why the
 fix moved focus to the *command a person invoked* rather than leaving it where a tab appears.
 
+**S3, S5 and S7 landed together, because they are one shape: stop claiming what we cannot do.** The three
+keys the kit cannot honour — ⌘N, ⌘S, ⌘P — were released, the commands staying in place and drawn disabled.
+`is_audible` left the agent payload, because a field nothing can populate is a claim and not data (the
+model keeps the slot for the day a signal exists). And `cmd.copyURLAsQuote` was built as the sibling of the
+Markdown form that already existed. The dead-shortcut set is down to find's three keys, which S4 takes.
+
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
@@ -92,11 +99,8 @@ Each slice names the ledger row it deletes.
 | # | Slice | Ledger row deleted | Size |
 |---|---|---|---|
 | S2 | **Tab selection ⌘1–⌘9.** ⌘1 is the first tab, ⌘9 the last (the macOS convention: ⌘9 is *last*, not ninth). | new | S |
-| S3 | **Release the three keys the kit cannot honour.** Drop `shortcut:` from `newWindow`, `savePageAs`, `print`; keep the disabled items. | 3 dead shortcuts | T |
 | S4 | **Find in page.** `cmd.find` / `findNext` / `findPrevious` over `CefBrowser.find`, plus a find bar. **No match count** — the kit cannot report one, so the bar says "Next" and never "2 of 7". | 3 dead shortcuts + README "find-in-page" | M |
-| S5 | **`is_audible` is a field nothing can populate.** Remove it from the tool payload (`ItemPayload`) and say why in §5; keep the model field for the day a signal exists. A field that is always `false` is a claim, not data. | new (found while planning audio) | T |
 | S6 | **Tab audio: mute.** `EngineTab.isMuted`/`setMuted` with defaults, CEF wiring, a `cmd.muteTab` toggle, and a context-menu row. The mute *state* is honest; the *audible indicator* is not buildable (see the table). | new | S |
-| S7 | **`cmd.copyURLAsQuote`.** The sibling of the Markdown one that already exists. | 1 command | T |
 | S8 | **`cmd.clearUnpinnedTabs`.** A new undoable edit — "tidy" must be reversible, and undo already reaches this shape. | 1 command | S |
 | S9 | **`cmd.essentialKeyboardShortcuts`.** A cheat-sheet overlay built **from `CommandCatalog`**, so it cannot drift from the real bindings and cannot advertise a key that does nothing (which is the trap S1–S3 are clearing). This is M6's "shortcuts education". | 1 command | S |
 | S10 | **`cmd.revealCurrentTab`.** Scroll the sidebar to the active row. | 1 command | S |

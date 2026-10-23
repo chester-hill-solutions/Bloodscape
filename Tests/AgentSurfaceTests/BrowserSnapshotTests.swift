@@ -282,7 +282,11 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(byItem.data, byEngine.data)
         let tab = try XCTUnwrap(try object(from: byEngine)["tab"] as? [String: Any])
         XCTAssertEqual(tab["tab_id"] as? String, "tb_a")
-        XCTAssertEqual(tab["is_audible"] as? Bool, true)
+        // Deliberately absent. The model says this tab *is* audible (`isAudible: true` in the fixture
+        // above) and the payload still must not claim it, because nothing in the kit can tell whether
+        // a page is producing sound — see `TabContent.isAudible`. Asserted as a negative so that
+        // re-adding the field fails here rather than shipping a lie.
+        XCTAssertNil(tab["is_audible"], "a field nothing can populate must not be reported")
     }
 
     func testTabForANonTabEntryHasNoURLOrEngineID() throws {

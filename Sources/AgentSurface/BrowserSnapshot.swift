@@ -379,7 +379,6 @@ public enum BrowserSnapshot {
             windowID: window.id.rawValue,
             spaceID: space.id.rawValue,
             profileID: space.profileID.rawValue,
-            isAudible: isAudible(item),
             isArchived: item.isArchived
         )
     }
@@ -387,11 +386,6 @@ public enum BrowserSnapshot {
     /// An entry is addressed by either of the identities it was handed out with. See ``tab(_:itemID:)``.
     private static func matches(_ item: SidebarItem, _ itemID: SidebarItemID) -> Bool {
         item.id.rawValue == itemID.rawValue || item.engineTabID?.rawValue == itemID.rawValue
-    }
-
-    private static func isAudible(_ item: SidebarItem) -> Bool {
-        if case .tab(let content) = item.content { return content.isAudible }
-        return false
     }
 
     // MARK: Encoding
@@ -619,7 +613,6 @@ private struct ItemPayload: Encodable {
     var windowID: String
     var spaceID: String
     var profileID: String
-    var isAudible: Bool
     var isArchived: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -628,7 +621,6 @@ private struct ItemPayload: Encodable {
         case windowID = "window_id"
         case spaceID = "space_id"
         case profileID = "profile_id"
-        case isAudible = "is_audible"
         case isArchived = "is_archived"
     }
 }

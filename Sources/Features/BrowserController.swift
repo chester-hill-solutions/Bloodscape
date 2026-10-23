@@ -788,9 +788,11 @@ public final class BrowserController {
             isDownloadsPresented = true
 
         case "cmd.copyURL":
-            copyURL(for: target, asMarkdown: false)
+            copyURL(for: target, style: .plain)
         case "cmd.copyURLAsMarkdown":
-            copyURL(for: target, asMarkdown: true)
+            copyURL(for: target, style: .markdown)
+        case "cmd.copyURLAsQuote":
+            copyURL(for: target, style: .quote)
 
         default:
             // A drift detector as much as a message. `CommandCatalog.unimplemented` is hand-kept, so
@@ -805,22 +807,42 @@ public final class BrowserController {
         }
     }
 
-    /// Copies an item's address in one of two forms.
+    /// The three forms an address can be copied in.
+    ///
+    /// One enum rather than a `Bool` per form, because the third form made "a pair of booleans" the
+    /// shape that fails: `asMarkdown: true, asQuote: true` has no meaning and nothing would stop it
+    /// being written. The forms are exclusive by construction.
+    private enum CopyStyle { case plain, markdown, quote }
+
+    /// Copies an item's address in the requested form.
     ///
     /// Takes the item rather than assuming the active one, because the sidebar's context menu
     /// offers "Copy URL" on a tab the person may not have selected — and copying the wrong
     /// address is worse than copying nothing, so a missing item says so instead of guessing.
-    private func copyURL(for itemID: SidebarItemID?, asMarkdown: Bool) {
+    private func copyURL(for itemID: SidebarItemID?, style: CopyStyle) {
         guard let item = itemID.flatMap({ item($0) }), let url = item.url else {
             note("Nothing to copy")
             return
         }
-        let text = asMarkdown
-            ? "[\(displayTitle(for: item))](\(url.absoluteString))"
-            : url.absoluteString
+        let text: String
+        let confirmation: String
+        switch style {
+        case .plain:
+            text = url.absoluteString
+            confirmation = "Copied \(url.absoluteString)"
+        case .markdown:
+            text = "[\(displayTitle(for: item))](\(url.absoluteString))"
+            confirmation = "Copied as Markdown"
+        case .quote:
+            // A quotation that carries its own source: the title in typographic quotes, then the
+            // address on its own line. That is the shape a citation has to have to survive being
+            // pasted somewhere else — a bare URL loses what it was, and a bare title loses where.
+            text = "“\(displayTitle(for: item))”\n\(url.absoluteString)"
+            confirmation = "Copied as quote"
+        }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        note(asMarkdown ? "Copied as Markdown" : "Copied \(url.absoluteString)")
+        note(confirmation)
     }
 
     // MARK: Pane operations

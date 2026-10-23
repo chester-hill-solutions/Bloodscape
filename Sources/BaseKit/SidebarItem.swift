@@ -66,6 +66,13 @@ public struct TabContent: Sendable, Codable, Equatable {
     /// Optional because an item can exist before its browser does (restored-but-unloaded tabs),
     /// which is exactly the case Arc's "archive" models: closing a tab is not quitting it.
     public var engineTabID: EngineTabID?
+    /// Whether the page is currently producing sound.
+    ///
+    /// **Nothing sets this today, and the agent payload deliberately does not carry it.** The vendored
+    /// kit exposes *mute* (`isAudioMuted`) but no "is playing" signal — `cef_audio_handler_t` exists in
+    /// C and is not surfaced — so a value reported forever as `false` would be a claim rather than
+    /// data. The model keeps the slot for the day a signal exists; `BrowserSnapshot` stopped exposing
+    /// it (PIPELINE S5) because an absent field is honest and an always-`false` one is not.
     public var isAudible: Bool
 
     public init(url: URL? = nil, engineTabID: EngineTabID? = nil, isAudible: Bool = false) {

@@ -51,7 +51,7 @@ public enum CommandCatalog {
             CommandID("cmd.checkForUpdates"), CommandID("cmd.clearArchive"),
             CommandID("cmd.closeWindow"),
             CommandID("cmd.clearUnpinnedTabs"), CommandID("cmd.collapseAllFolders"),
-            CommandID("cmd.copyURLAsQuote"), CommandID("cmd.editSpaceTheme"),
+            CommandID("cmd.editSpaceTheme"),
             CommandID("cmd.essentialKeyboardShortcuts"), CommandID("cmd.expandAllFolders"),
             CommandID("cmd.expandSplitPane"), CommandID("cmd.find"),
             CommandID("cmd.findNext"), CommandID("cmd.findPrevious"),
@@ -141,8 +141,12 @@ public enum CommandCatalog {
             title: "New Window",
             category: .file,
             symbol: "plus.rectangle",
-            keywords: ["new", "window"],
-            shortcut: KeyChord("n", .command)
+            keywords: ["new", "window"]
+            // Deliberately no `shortcut:`. ⌘N was held while multi-window had no meaning, and a key
+            // that does nothing is worse than no key: it reads as an unresponsive app rather than a
+            // limited one. Releasing it is safe — `CommandGroup(replacing: .newItem)` in
+            // `CommandMenuBar` already deletes SwiftUI's own New Window, so nothing else claims the
+            // key. Multi-window (PIPELINE S25) gives it back.
         ),
         Command(
             id: CommandID("cmd.newIncognitoWindow"),
@@ -165,7 +169,8 @@ public enum CommandCatalog {
             category: .file,
             symbol: "square.and.arrow.down",
             keywords: ["save", "download", "file", "page"],
-            shortcut: KeyChord("s", .command),
+            // No `shortcut:` — the kit exposes no page-save API, so ⌘S could only ever be a key that
+            // does nothing. The command stays (disabled) so the roadmap remains visible.
             requirements: [.activeTab]
         ),
         Command(
@@ -174,7 +179,7 @@ public enum CommandCatalog {
             category: .file,
             symbol: "printer",
             keywords: ["print", "paper", "pdf"],
-            shortcut: KeyChord("p", .command),
+            // No `shortcut:` — there is no print API in the kit, so ⌘P could only ever do nothing.
             requirements: [.activeTab]
         ),
         Command(

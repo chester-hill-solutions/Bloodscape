@@ -132,7 +132,9 @@ final class CommandRegistryTests: XCTestCase {
     /// the least interesting thing about the set. If one of these is implemented, delete its row.
     func testShortcutBearingUnimplementedCommandsAreKnownByName() {
         let expected: Set<String> = [
-            "New Window (⌘N)", "Save Page As (⌘S)", "Print (⌘P)",
+            // ⌘N, ⌘S and ⌘P were released: multi-window has no meaning yet, and the kit has no
+            // page-save or print API, so all three could only ever be keys that do nothing. That
+            // leaves find's three — and find (PIPELINE S4) is next.
             "Find (⌘F)", "Find Next (⌘G)", "Find Previous (⇧⌘G)",
         ]
         let actual = Set(CommandCatalog.all.filter {
