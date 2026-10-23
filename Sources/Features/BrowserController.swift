@@ -924,7 +924,7 @@ public final class BrowserController {
         case "cmd.cyclePaneWidth": cyclePaneWidth()
 
         case "cmd.addSplitView":
-            openSplit()
+            duplicateActiveTab()
         case "cmd.toggleSplitOrientation":
             toggleSplitOrientation()
         case "cmd.closeSplitPane":
@@ -1085,7 +1085,13 @@ public final class BrowserController {
         note(next.label)
     }
 
-    private func openSplit() {
+    /// Duplicates the active tab: a new tab with the same address.
+    ///
+    /// In this model that also means a new **pane**, because `Workspace.openTab` creates the sidebar item and
+    /// the pane that shows it together. That is the whole reason the command this backs is now titled
+    /// "Duplicate Tab" rather than "Add Split View": a split is not a thing a command adds here, it is what
+    /// having more than one tab *is*.
+    private func duplicateActiveTab() {
         guard let itemID = activePane?.itemID,
               let url = item(itemID)?.url ?? live(itemID).url
         else {
@@ -1093,7 +1099,7 @@ public final class BrowserController {
             return
         }
         openTab(url: url)
-        note("Split view — \(panes.count) panes")
+        note("Duplicated — \(panes.count) panes")
     }
 
     /// Pin/unpin, through a reversible edit.

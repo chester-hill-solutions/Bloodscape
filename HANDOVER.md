@@ -299,11 +299,16 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   extension-less. Also missing: **Boosts** (per-site CSS/JS — no `Boost` type exists at all, so this starts
   at the model); a Developer settings pane; view-source; userscript management; an extensions/permissions
   manager.
-- **Needs:** **one switch experiment** — `--load-extension` on a real launch, then look at
-  `chrome://extensions` — because it is cheap, reversible, and decides the question. Until it runs,
-  extensions are **not promised**. And the engine decision does **not** reopen on this finding alone: CDP is
-  the reason that actually shipped, `WKWebView` cannot provide it, and the seam exists precisely to absorb an
-  uncertainty this cheap to resolve.
+- **Runnable, and its prerequisite is now known — but it cannot decide anything yet.** The app hands its whole
+  `argv` to `cef_initialize` unfiltered and never sets `command_line_args_disabled`, so
+  `open dist/CrabScape.app --args --load-extension=<dir>` needs **no code change**; and `strings` on the shipped
+  framework finds both `load-extension` and `ChromeExtensionSystem::InitForRegularProfile`, so the lever exists
+  in this exact binary even though the C headers do not. What it cannot do is *decide*: our tabs are
+  Alloy-embedded and CEF's own docs call Alloy extension-less, so a null result would not distinguish "the
+  switch was dropped" from "Alloy cannot host extensions". **Do not check `chrome://extensions`** — Alloy has no
+  `chrome://` internals, so that check reports a false negative on its own. Until there is a check that can tell
+  those apart, extensions are **not promised** — and the engine decision still does **not** reopen on this
+  finding alone: CDP is the reason that actually shipped, and `WKWebView` cannot provide it.
 
 ### J. Settings, chrome and polish
 

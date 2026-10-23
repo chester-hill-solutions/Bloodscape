@@ -559,13 +559,21 @@ public enum CommandCatalog {
             keywords: ["clear", "tidy", "clean", "unpinned", "reset"],
             summary: "Tidy the unpinned section of this space"
         ),
+        // **Duplicates the active tab — and it used to claim it "added a split view".** In this model every
+        // open tab is already its own pane (`Workspace.openTab` creates the item *and* the pane that shows
+        // it), so a split is not something a command creates. The old requirement made it worse: it asked for
+        // `supportsSplitView` — more than one pane — which greyed the command out in exactly the case it was
+        // for, a single tab, where duplicating one is *how* you get a second pane. The ID stays historical:
+        // renaming it would be a breaking change under `CommandID`'s own contract, and nothing reads it — no
+        // shortcut, no persistence, no agent surface. The title, the symbol and the gate are what a person
+        // actually meets, and those now say what the command does.
         Command(
             id: CommandID("cmd.addSplitView"),
-            title: "Add Split View",
+            title: "Duplicate Tab",
             category: .tab,
-            symbol: "square.split.2x1",
-            keywords: ["split", "side by side", "pane", "divide"],
-            requirements: [.activeTab, .supportsSplitView]
+            symbol: "plus.square.on.square",
+            keywords: ["duplicate", "copy", "clone", "tab", "pane"],
+            requirements: [.activeTab]
         ),
         // Flips the whole space between a row and a column. `supportsSplitView` (more than one pane)
         // is the honest gate: a single pane is both at once, so there is nothing a toggle could show
