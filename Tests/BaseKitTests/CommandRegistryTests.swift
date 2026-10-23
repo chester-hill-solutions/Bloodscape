@@ -147,6 +147,37 @@ final class CommandRegistryTests: XCTestCase {
             """)
     }
 
+    // MARK: The commands this build wired up
+
+    /// ⌘1–⌘9 select a tab, and the nine keys must exist *and* still be wired. Asserted by name
+    /// rather than by count: a dropped row would otherwise only show up as a key that does nothing,
+    /// which is the exact failure the dead-shortcut test above exists to catch. That ⌘9 is "last,
+    /// not ninth" is the controller's behaviour, and is proven in `TabSelectionTests`.
+    func testTabSelectionCommandsClaimCommandOneThroughNine() {
+        for ordinal in 1...9 {
+            let id = CommandID("cmd.selectTab\(ordinal)")
+            let command = CommandCatalog.all.first { $0.id == id }
+            XCTAssertNotNil(command, "cmd.selectTab\(ordinal) must exist")
+            XCTAssertEqual(command?.shortcut, KeyChord("\(ordinal)", .command),
+                           "⌘\(ordinal) must be the shortcut for tab \(ordinal)")
+            XCTAssertFalse(CommandCatalog.isUnimplemented(id),
+                           "a performed command must not still be declared unimplemented")
+        }
+    }
+
+    /// The ledger is hand-kept, and its only value is that it *shrinks* as work lands. These were
+    /// performed by the slices that deleted their rows; leaving any behind would draw a working
+    /// command greyed out — the failure the maintenance rule warns about.
+    func testPerformedCommandsHaveLeftTheUnimplementedLedger() {
+        for id in [
+            "cmd.selectTab1", "cmd.selectTab9", "cmd.clearUnpinnedTabs",
+            "cmd.revealCurrentTab", "cmd.toggleToolbar",
+        ] {
+            XCTAssertFalse(CommandCatalog.isUnimplemented(CommandID(id)),
+                           "\(id) is performed, so it must not be declared unimplemented")
+        }
+    }
+
     // MARK: Search
 
     func testEmptyQueryReturnsCommandsInRegistryOrder() {

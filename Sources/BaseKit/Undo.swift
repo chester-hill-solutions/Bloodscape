@@ -178,6 +178,95 @@ public final class ClosePaneEdit: WorkspaceEdit {
     }
 }
 
+/// Clears a space's unpinned tier, remembering exactly what it removed so undo can put it back.
+///
+/// "Tidy" is destructive — one gesture takes a whole section away — so it is reversible for the
+/// same reason a close is: the person asked for a tidier sidebar, not for those tabs to be gone
+/// for good. What it removes is archived like any close, and the archive entry is dropped again on
+/// revert, so ⌘Z leaves the archive exactly as it found it rather than accumulating orphans.
+///
+/// It records more than ``ClosePaneEdit`` because it removes **many** things: each item, its index
+/// in the tier, each pane showing one and that pane's index, and which pane was active. Restoring
+/// only the items would put them back in the wrong order, leave the space with no panes showing
+/// them, and forget which tab had the focus.
+@MainActor
+public final class ClearUnpinnedTabsEdit: WorkspaceEdit {
+    public let name = "Clear Unpinned Tabs"
+
+    private let spaceID: SpaceID
+    private var removedItems: [SidebarItem] = []
+    private var removedPanes: [(pane: ContentPane, index: Int)] = []
+    private var activePaneID: PaneID?
+
+    public init(spaceID: SpaceID) {
+        self.spaceID = spaceID
+    }
+
+    @discardableResult
+    public func apply(to workspace: inout Workspace) -> Bool {
+        // Nothing to clear is a *failed* edit, not a recorded no-op — otherwise ⌘Z would undo a
+        // tidy that never changed anything.
+        guard let space = workspace.space(spaceID), !space.unpinned.isEmpty else { return false }
+
+        removedItems = space.unpinned
+        let clearedIDs = Set(removedItems.map(\.id))
+        // Each pane with the index it *was* at, in content order, so re-inserting at those indices
+        // on revert rebuilds the original layout rather than only its length.
+        removedPanes = space.content.enumerated().compactMap { index, pane in
+            clearedIDs.contains(pane.itemID) ? (pane, index) : nil
+        }
+        activePaneID = space.activePaneID
+
+        workspace.updateSpace(spaceID) { space in
+            space.setItems([], in: .unpinned)
+            for (pane, _) in removedPanes { space.removePane(pane.id) }
+            // `removePane` repairs `activePaneID` only for the pane it removed; removing several
+            // can leave it naming a pane that is now gone, so it is settled once, here.
+            if !space.content.contains(where: { $0.id == space.activePaneID }) {
+                space.activePaneID = space.content.last?.id
+            }
+        }
+        for item in removedItems {
+            workspace.archive.append(ArchivedItem(item: item))
+        }
+        return true
+    }
+
+    @discardableResult
+    public func revert(on workspace: inout Workspace) -> Bool {
+        guard !removedItems.isEmpty else { return false }
+
+        // The browsers were closed with the items; a restored item must start from its address
+        // rather than address a browser that no longer exists — the rule `ClosePaneEdit` applies
+        // one pane at a time.
+        let restored = removedItems.map { item -> SidebarItem in
+            guard case .tab(var content) = item.content else { return item }
+            content.engineTabID = nil
+            var copy = item
+            copy.content = .tab(content)
+            return copy
+        }
+
+        workspace.updateSpace(spaceID) { space in
+            for (index, item) in restored.enumerated() {
+                space.insert(item, into: .unpinned, at: index)
+            }
+            for (pane, index) in removedPanes {
+                space.insertPane(pane, at: index, active: false)
+            }
+            // The active pane returns last, and only if it is one of the panes that came back.
+            if let activePaneID, space.content.contains(where: { $0.id == activePaneID }) {
+                space.activePaneID = activePaneID
+            }
+        }
+        // The clear archived them; the revert un-archives them.
+        for item in restored {
+            workspace.removeArchived(item.id)
+        }
+        return true
+    }
+}
+
 /// Undo/redo over workspace edits.///
 /// Arc treats undo as a core subsystem (`ArcUndoManager`, `WindowReducer+Undo`), and so should
 /// we — it is also what makes agent actions reversible (`AGENT-SURFACE.md` §8), so the agent

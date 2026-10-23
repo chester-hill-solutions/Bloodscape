@@ -320,6 +320,97 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNotNil(workspace.item(itemID), "the item itself must come back")
     }
 
+    /// "Tidy must be reversible." Clearing the unpinned section takes a whole group of tabs away in
+    /// one gesture, so it enters the same history as a close — and undo has to restore the *order*,
+    /// the panes showing them, and drop the archive entries the clear created.
+    @MainActor
+    func testClearUnpinnedTabsEditIsFullyReversible() throws {
+        let profileID = EngineProfileID(rawValue: "pf_clear")
+        var space = Space(id: SpaceID(rawValue: "sp_clear"), title: "S", profileID: profileID)
+        var clearedIDs: [SidebarItemID] = []
+        for index in 0..<3 {
+            let item = SidebarItem(content: .tab(TabContent(url: URL(string: "https://\(index).example"))))
+            clearedIDs.append(item.id)
+            space.append(item, to: .unpinned)
+        }
+        // A pinned tab must survive a clear — that is what pinning is for — and its pane is what
+        // keeps the space from being left with nothing to show.
+        let pinned = SidebarItem(content: .tab(TabContent(url: URL(string: "https://keep.example"))))
+        space.append(pinned, to: .pinned)
+        for id in clearedIDs { space.addPane(showing: id) }
+        space.addPane(showing: pinned.id)
+
+        var workspace = Workspace(
+            profiles: [Profile(id: profileID, name: "Default")],
+            windows: [Window(id: WindowID(rawValue: "ws_clear"), spaces: [space])]
+        )
+        let spaceID = space.id
+        let windowID = workspace.windows[0].id
+        let unpinnedBefore = try XCTUnwrap(workspace.space(spaceID)?.unpinned)
+        let panesBefore = try XCTUnwrap(workspace.window(windowID)?.panes.map(\.id))
+        let stack = UndoStack()
+
+        XCTAssertTrue(stack.perform(ClearUnpinnedTabsEdit(spaceID: spaceID), on: &workspace))
+        XCTAssertTrue(workspace.space(spaceID)!.unpinned.isEmpty, "the unpinned section is cleared")
+        XCTAssertEqual(workspace.space(spaceID)!.pinned.map(\.id), [pinned.id], "pinned tabs survive")
+        XCTAssertEqual(workspace.archive.count, unpinnedBefore.count,
+                       "cleared tabs are archived, like any close")
+
+        XCTAssertTrue(stack.undo(on: &workspace))
+        XCTAssertEqual(workspace.space(spaceID)!.unpinned.map(\.id), unpinnedBefore.map(\.id),
+                       "undo restores every tab, in the order it was in")
+        XCTAssertEqual(workspace.window(windowID)!.panes.map(\.id), panesBefore,
+                       "and the panes showing them, in their original order")
+        XCTAssertTrue(workspace.archive.isEmpty, "undo drops the archive entries the clear created")
+    }
+
+    /// A clear with nothing to clear is a *failure*, not a recorded no-op — otherwise ⌘Z would
+    /// offer to undo a tidy that changed nothing.
+    @MainActor
+    func testClearUnpinnedTabsEditFailsWhenThereIsNothingToClear() throws {
+        var (workspace, spaceID, _) = makeWorkspace()
+        workspace.updateSpace(spaceID) { $0.setItems([], in: .unpinned) }
+        let stack = UndoStack()
+
+        XCTAssertFalse(stack.perform(ClearUnpinnedTabsEdit(spaceID: spaceID), on: &workspace))
+        XCTAssertFalse(stack.canUndo, "a no-op must not enter the history")
+    }
+
+    /// The browsers were closed with the items, so a restored item must start from its address
+    /// rather than address a browser that no longer exists — the rule `ClosePaneEdit` applies one
+    /// pane at a time.
+    @MainActor
+    func testClearUnpinnedTabsEditRevertClearsTheEngineHandle() throws {
+        let profileID = EngineProfileID(rawValue: "pf_clear2")
+        var space = Space(id: SpaceID(rawValue: "sp_clear2"), title: "S", profileID: profileID)
+        let item = SidebarItem(content: .tab(TabContent(url: URL(string: "https://live.example"))))
+        space.append(item, to: .unpinned)
+        space.addPane(showing: item.id)
+        var workspace = Workspace(
+            profiles: [Profile(id: profileID, name: "Default")],
+            windows: [Window(id: WindowID(rawValue: "ws_clear2"), spaces: [space])]
+        )
+        let spaceID = space.id
+
+        workspace.updateSpace(spaceID) { space in
+            var items = space.items(in: .unpinned)
+            guard let index = items.firstIndex(where: { $0.id == item.id }),
+                  case .tab(var content) = items[index].content else { return }
+            content.engineTabID = EngineTabID(rawValue: "tb_live")
+            items[index].content = .tab(content)
+            space.setItems(items, in: .unpinned)
+        }
+        XCTAssertNotNil(workspace.item(item.id)?.engineTabID)
+
+        let stack = UndoStack()
+        XCTAssertTrue(stack.perform(ClearUnpinnedTabsEdit(spaceID: spaceID), on: &workspace))
+        XCTAssertTrue(stack.undo(on: &workspace))
+
+        XCTAssertNil(workspace.item(item.id)?.engineTabID,
+                     "the browser was closed with the item; a stale handle would address a dead one")
+        XCTAssertNotNil(workspace.item(item.id), "the item itself must come back")
+    }
+
     // MARK: Wire format
 
     /// Pins the on-disk shape of `SidebarItemContent`.

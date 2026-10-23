@@ -42,6 +42,16 @@ public final class BrowserController {
 
     public var isPalettePresented = false
     public var isSidebarVisible = true
+    /// Whether the omnibox bar is showing. Its own flag rather than a fold of the sidebar's,
+    /// because the two are independent surfaces and a person may want either without the other.
+    public var isToolbarVisible = true
+    /// Bumped when a command asks the sidebar to scroll to the active row.
+    ///
+    /// A counter rather than a stored item id, and for the same reason ``omniboxFocusRequest`` is
+    /// one: the active tab is *already* the active tab, so nothing about the state changes when you
+    /// ask to reveal it. Only a fresh request can move the sidebar, and only a counter can tell a
+    /// second reveal apart from the first.
+    public private(set) var revealRequestToken = 0
     public var isHistoryPresented = false
     public var isDownloadsPresented = false
     public var historyQuery = ""
@@ -53,6 +63,15 @@ public final class BrowserController {
     /// A counter rather than a `Bool`, because a `Bool` makes the second ⌘L a no-op: focus,
     /// click into the page, press ⌘L again, and the value never left `true`, so nothing changes.
     public private(set) var omniboxFocusRequest = 0
+
+    /// The request the view has actually honoured.
+    ///
+    /// Mirrored here, like ``isOmniboxEditing``, for one case the counter alone cannot cover: when
+    /// the toolbar is hidden the bar is not in the view tree, so the request that revealed it is
+    /// never observed by an `onChange` — the bar appears with the value already bumped. Recording
+    /// what was handled lets the bar's `onAppear` tell a fresh request from a stale one, so ⌘L on a
+    /// hidden toolbar focuses the bar it just revealed instead of silently doing nothing.
+    public var appliedOmniboxFocusRequest = 0
 
     /// Settings are a plain `var` because the settings view binds to them directly, and the
     /// `didSet` is the single place a change becomes its side effects: persist it, and recompile
@@ -514,9 +533,20 @@ public final class BrowserController {
     /// intrusion `AGENT-SURFACE.md` §8 exists to prevent. Focus belongs to the command that a *person*
     /// invoked.
     public func focusAddressBar() {
+        // Show the toolbar first, because a focus request against a bar that is not in the view
+        // tree is dropped: ⌘L on a hidden toolbar must never leave you looking at an unfocused bar,
+        // which is indistinguishable from the key doing nothing.
+        if !isToolbarVisible { isToolbarVisible = true }
         // Deliberately no `note`: focusing the address bar is not an event worth reporting, and writing
         // to the status bar here would overwrite whatever it last said.
         omniboxFocusRequest += 1
+    }
+
+    /// Asks the sidebar to scroll to the active row. A **request**: the view owns the scroll
+    /// position and works out which row to show from ``activePane``; this only says *when* to
+    /// scroll.
+    public func revealActiveTab() {
+        revealRequestToken += 1
     }
 
     /// Points a blank startup tab at the configured homepage.
@@ -744,8 +774,19 @@ public final class BrowserController {
             closePane(showing: target)
         case "cmd.reopenClosedTab":
             restoreLastArchived()
+        case "cmd.clearUnpinnedTabs":
+            clearUnpinnedTabs()
         case "cmd.nextTab": cycleTab(by: 1)
         case "cmd.previousTab": cycleTab(by: -1)
+        case "cmd.selectTab1": selectTab(at: 1)
+        case "cmd.selectTab2": selectTab(at: 2)
+        case "cmd.selectTab3": selectTab(at: 3)
+        case "cmd.selectTab4": selectTab(at: 4)
+        case "cmd.selectTab5": selectTab(at: 5)
+        case "cmd.selectTab6": selectTab(at: 6)
+        case "cmd.selectTab7": selectTab(at: 7)
+        case "cmd.selectTab8": selectTab(at: 8)
+        case "cmd.selectTab9": selectTab(at: 9)
 
         case "cmd.moveToFavourites":
             guard let target else { note("Nothing to promote"); break }
@@ -779,6 +820,13 @@ public final class BrowserController {
         case "cmd.toggleSidebar":
             isSidebarVisible.toggle()
             note(isSidebarVisible ? "Sidebar shown" : "Sidebar hidden")
+
+        case "cmd.toggleToolbar":
+            isToolbarVisible.toggle()
+            note(isToolbarVisible ? "Toolbar shown" : "Toolbar hidden")
+
+        case "cmd.revealCurrentTab":
+            revealActiveTab()
 
         case "cmd.viewHistory":
             historyQuery = ""
@@ -987,6 +1035,41 @@ public final class BrowserController {
         }
     }
 
+    /// Clears the active space's unpinned section as **one** reversible edit.
+    ///
+    /// Pinned and favourite tabs survive — that is what pinning is *for* — and everything removed
+    /// is archived, so a clear is recoverable twice over: ⌘Z puts it back on the sidebar, and
+    /// "Restore Last Closed Tab" finds it like any other close. One edit rather than a close per
+    /// tab, because a person who tidies and then presses ⌘Z means *all of it* back, not the last
+    /// one.
+    private func clearUnpinnedTabs() {
+        guard let spaceID = activeSpace?.id,
+              let space = workspace.space(spaceID),
+              !space.unpinned.isEmpty
+        else {
+            note("No unpinned tabs to clear")
+            return
+        }
+
+        let clearedCount = space.unpinned.count
+        // The browsers go with their items, resolved *before* the edit because afterwards the
+        // items are gone from the sidebar and there is no id left to close. Same shape as
+        // `closePane`, one level up: what leaves the model takes its browser with it.
+        for itemID in space.unpinned.map(\.id) {
+            guard let tab = tabsByItem[itemID] else { continue }
+            tab.close()
+            tabsByItem[itemID] = nil
+            itemByTab[tab.id] = nil
+        }
+
+        guard undoStack.perform(ClearUnpinnedTabsEdit(spaceID: spaceID), on: &workspace) else {
+            note("Could not clear unpinned tabs")
+            return
+        }
+        persist()
+        note("Cleared \(clearedCount) unpinned tab\(clearedCount == 1 ? "" : "s")")
+    }
+
     /// Creates a space and switches to it.
     ///
     /// It deliberately does **not** open a tab. Doing that is what made "New Space" read as "opens a
@@ -1043,6 +1126,12 @@ public final class BrowserController {
     /// tab" in every browser moves between the things on screen; a sidebar row with no pane has nowhere
     /// to move to, and activating a pane that is not there is not a switch. It also keeps this and
     /// ``cycleSpace(by:)`` symmetric — both move the thing the window is displaying, one level apart.
+    ///
+    /// **Deliberately a different list from ``selectTab(at:)``'s**, and the difference is recorded in
+    /// `HANDOVER.md` §7 rather than papered over: ⌃⇥ moves between what is *on screen* (panes), while
+    /// ⌘1…⌘9 name *sidebar rows*. With one pane and several tabs the two therefore disagree — ⌃⇥ says
+    /// "Only one tab" while ⌘3 shows the third — because whether a split pane is a tab or a viewport is
+    /// a product decision, not an implementation one.
     private func cycleTab(by delta: Int) {
         guard let space = activeSpace, space.content.count > 1 else {
             note("Only one tab")
@@ -1053,6 +1142,30 @@ public final class BrowserController {
         // Through `activate(pane:)`, for the same reason `cycleSpace` goes through `select(space:)`: the
         // omnibox refresh belongs in one place, not a second copy here that drifts from it.
         activate(pane: space.content[next].id)
+    }
+
+    /// Selects the tab at a position in the active space's **unpinned** tier — what ⌘1…⌘9 perform.
+    ///
+    /// The tier is the sidebar's Tabs section, in the order it is drawn, so the number names the row
+    /// a person can see; pinned and favourite rows are left to their own affordance (clicking them),
+    /// because counting them here would make the digit disagree with the list it appears to
+    /// describe.
+    ///
+    /// **⌘9 is the last tab, not the ninth** — the macOS convention, and deliberate rather than a
+    /// rounding error: it guarantees the ninth key always reaches something, however few tabs a
+    /// space holds. An ordinal past the end does **nothing at all** rather than clamping to the
+    /// nearest tab, because moving to a tab you did not ask for is a worse answer than staying put.
+    ///
+    /// Selection goes through ``select(item:)`` — the same path a sidebar click takes — so a tab
+    /// already shown in another pane is activated there rather than duplicated into the active one.
+    ///
+    /// Note that ``cycleTab(by:)`` (⌃⇥) walks a *different* list on purpose; see its comment and
+    /// `HANDOVER.md` §7.
+    private func selectTab(at ordinal: Int) {
+        guard let space = activeSpace, !space.unpinned.isEmpty else { return }
+        let index = ordinal == 9 ? space.unpinned.count - 1 : ordinal - 1
+        guard space.unpinned.indices.contains(index) else { return }
+        select(item: space.unpinned[index].id)
     }
 
     // MARK: Pane width

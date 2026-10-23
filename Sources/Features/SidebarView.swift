@@ -18,13 +18,22 @@ public struct SidebarView: View {
             spaceHeader
 
             if let space = controller.activeSpace {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        section("Favourites", space.topApps, .topApp)
-                        section("Pinned", space.pinned, .pinned)
-                        section("Tabs", space.unpinned, .unpinned)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            section("Favourites", space.topApps, .topApp)
+                            section("Pinned", space.pinned, .pinned)
+                            section("Tabs", space.unpinned, .unpinned)
+                        }
+                        .padding(.vertical, 6)
                     }
-                    .padding(.vertical, 6)
+                    // The scroll position lives here, so the controller only says *when* to bring
+                    // the active row into view (`revealRequestToken`). Nothing to scroll to when no
+                    // pane is showing a row.
+                    .onChange(of: controller.revealRequestToken) { _ in
+                        guard let itemID = controller.activePane?.itemID else { return }
+                        withAnimation { proxy.scrollTo(itemID, anchor: .center) }
+                    }
                 }
             } else {
                 Spacer()
@@ -147,6 +156,9 @@ public struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .help(tier.rawValue)
+        // The target `revealRequestToken` scrolls to: `ScrollViewReader` matches on this id, so the
+        // reveal command has a specific row to bring into view.
+        .id(item.id)
         .contextMenu {
             ItemContextMenu(
                 item: item,

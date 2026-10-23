@@ -59,17 +59,8 @@ public struct OmniboxBar: View {
                     .textFieldStyle(.plain)
                     .focused($isOmniboxFocused)
                     .onSubmit { controller.submitOmnibox() }
-                    .onChange(of: controller.omniboxFocusRequest) { _ in
-                        // Applied on the next runloop tick, not inline, and that is the fix for a real
-                        // defect: the request arrives *during* the same view update that opened the tab,
-                        // and a `FocusState` set inside a view update is dropped. The difference is
-                        // between "the cursor is in the address bar" and "the address bar had focus for
-                        // one frame".
-                        DispatchQueue.main.async {
-                            isOmniboxFocused = true
-                            selectAllWhenFocused()
-                        }
-                    }
+                    .onAppear { applyPendingFocusRequest() }
+                    .onChange(of: controller.omniboxFocusRequest) { _ in applyPendingFocusRequest() }
                     .onChange(of: controller.omniboxBlurRequest) { _ in isOmniboxFocused = false }
                     .onChange(of: isOmniboxFocused) { focused in
                         // The model needs to know, because Escape is decided before the key reaches
@@ -117,6 +108,27 @@ public struct OmniboxBar: View {
             guard event.keyCode == 53, controller.isOmniboxEditing else { return event }
             controller.endOmniboxEditing()
             return nil   // consumed: the menu's Stop Loading must not also run
+        }
+    }
+
+    /// Honours a focus request, whether it arrives while the bar is on screen or as the bar is
+    /// brought back by it.
+    ///
+    /// Both entry points exist for one reason: `onChange` alone misses the request that *reveals* a
+    /// hidden toolbar, because the bar was not in the view tree when the counter moved — it appears
+    /// with the value already bumped, so `onAppear` is the only hook that can see it. The model's
+    /// `appliedOmniboxFocusRequest` is what keeps that on-appear path from also firing for a stale
+    /// request, which would steal focus every time the toolbar was shown.
+    private func applyPendingFocusRequest() {
+        guard controller.omniboxFocusRequest != controller.appliedOmniboxFocusRequest else { return }
+        controller.appliedOmniboxFocusRequest = controller.omniboxFocusRequest
+        // Applied on the next runloop tick, not inline, and that is the fix for a real defect: the
+        // request arrives *during* the same view update that opened the tab, and a `FocusState` set
+        // inside a view update is dropped. The difference is between "the cursor is in the address
+        // bar" and "the address bar had focus for one frame".
+        DispatchQueue.main.async {
+            isOmniboxFocused = true
+            selectAllWhenFocused()
         }
     }
 

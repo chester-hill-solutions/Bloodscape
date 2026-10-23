@@ -50,7 +50,7 @@ public enum CommandCatalog {
             CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
             CommandID("cmd.checkForUpdates"), CommandID("cmd.clearArchive"),
             CommandID("cmd.closeWindow"),
-            CommandID("cmd.clearUnpinnedTabs"), CommandID("cmd.collapseAllFolders"),
+            CommandID("cmd.collapseAllFolders"),
             CommandID("cmd.editSpaceTheme"),
             CommandID("cmd.essentialKeyboardShortcuts"), CommandID("cmd.expandAllFolders"),
             CommandID("cmd.expandSplitPane"), CommandID("cmd.find"),
@@ -61,10 +61,10 @@ public enum CommandCatalog {
             CommandID("cmd.newLittleWindow"), CommandID("cmd.newNote"),
             CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
             CommandID("cmd.openLibrary"),
-            CommandID("cmd.print"), CommandID("cmd.renameSpace"), CommandID("cmd.revealCurrentTab"),
+            CommandID("cmd.print"), CommandID("cmd.renameSpace"),
             CommandID("cmd.savePageAs"), CommandID("cmd.separateFromSplit"),
             CommandID("cmd.toggleFullScreen"),
-            CommandID("cmd.toggleToolbar"), CommandID("cmd.viewArchive"),
+            CommandID("cmd.viewArchive"),
             CommandID("cmd.viewBoosts")
     ]
 
@@ -437,6 +437,91 @@ public enum CommandCatalog {
             symbol: "arrow.left.circle",
             keywords: ["previous tab", "switch tabs", "cycle"],
             shortcut: KeyChord("tab", [.control, .shift])
+        ),
+        // ⌘1–⌘9 select a tab by its position in the sidebar's **Tabs** section. The tier is the
+        // unpinned one, in the order the sidebar draws it, so the number names what the person can
+        // see; pinned and favourite rows are addressed by clicking them, and folding them into the
+        // count would make the digit disagree with the list it appears to describe.
+        //
+        // ⌘9 means *the last tab*, not the ninth — the macOS convention (Chrome, Safari and
+        // Terminal all do it). That is deliberate rather than a rounding error: it guarantees the
+        // ninth key always reaches something, however few tabs a space holds, which is exactly the
+        // digit a person reaches for without counting.
+        //
+        // Nine rows rather than one command that reads a digit, because the menu bar *is* the
+        // registry: each key has to be its own row to claim its own equivalent, and each carries
+        // the digit as its symbol so ⌘K is searched by sight as much as by name.
+        Command(
+            id: CommandID("cmd.selectTab1"),
+            title: "Select Tab 1",
+            category: .tab,
+            symbol: "1.square",
+            keywords: ["select tab", "switch tabs", "tab 1"],
+            shortcut: KeyChord("1", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab2"),
+            title: "Select Tab 2",
+            category: .tab,
+            symbol: "2.square",
+            keywords: ["select tab", "switch tabs", "tab 2"],
+            shortcut: KeyChord("2", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab3"),
+            title: "Select Tab 3",
+            category: .tab,
+            symbol: "3.square",
+            keywords: ["select tab", "switch tabs", "tab 3"],
+            shortcut: KeyChord("3", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab4"),
+            title: "Select Tab 4",
+            category: .tab,
+            symbol: "4.square",
+            keywords: ["select tab", "switch tabs", "tab 4"],
+            shortcut: KeyChord("4", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab5"),
+            title: "Select Tab 5",
+            category: .tab,
+            symbol: "5.square",
+            keywords: ["select tab", "switch tabs", "tab 5"],
+            shortcut: KeyChord("5", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab6"),
+            title: "Select Tab 6",
+            category: .tab,
+            symbol: "6.square",
+            keywords: ["select tab", "switch tabs", "tab 6"],
+            shortcut: KeyChord("6", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab7"),
+            title: "Select Tab 7",
+            category: .tab,
+            symbol: "7.square",
+            keywords: ["select tab", "switch tabs", "tab 7"],
+            shortcut: KeyChord("7", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab8"),
+            title: "Select Tab 8",
+            category: .tab,
+            symbol: "8.square",
+            keywords: ["select tab", "switch tabs", "tab 8"],
+            shortcut: KeyChord("8", .command)
+        ),
+        Command(
+            id: CommandID("cmd.selectTab9"),
+            title: "Select Tab 9",
+            category: .tab,
+            symbol: "9.square",
+            keywords: ["select tab", "switch tabs", "last tab"],
+            shortcut: KeyChord("9", .command)
         ),
         Command(
             id: CommandID("cmd.pinTab"),

@@ -27,8 +27,10 @@ public struct BrowserRootView: View {
                         Divider()
                     }
                     VStack(spacing: 0) {
-                        OmniboxBar(controller: controller)
-                        Divider()
+                        if controller.isToolbarVisible {
+                            OmniboxBar(controller: controller)
+                            Divider()
+                        }
                         paneRow
                     }
                 }
