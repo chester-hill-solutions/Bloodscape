@@ -63,7 +63,7 @@ split came from. The evidence is in the repo.
 | **Agent surface (MCP)** | Read-only tools over stdio; the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) and the **read** verb (`get_page_text`, the page's own rendered text) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **598 tests (534 XCTest + 64 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
+| **Delivery discipline** | `./scripts/check.sh` → **602 tests (534 XCTest + 68 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
 
 **Not built yet, and deliberately recorded rather than implied:** there is no find-in-page, no
 multi-window (so `⌘N` is disabled), no events/SSE stream (so a client cannot subscribe to changes), and
@@ -76,7 +76,7 @@ authorized path.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 598 tests
+./scripts/check.sh                      # engine seam + build + 602 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
@@ -143,6 +143,7 @@ There is one command to run before believing anything:
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | The engine decision and its rationale, the domain model, and an **as-built** note per milestone |
 | [`AGENT-SURFACE.md`](AGENT-SURFACE.md) | The agent contract: locked decisions, the tool catalogue, the transport tiers, and the safety model |
 | [`ROADMAP.md`](ROADMAP.md) | Milestones M0–M7, what is done, what is a known gap, and the blockers |
+| [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | A second pair of eyes on the agent boundary: what held, and the two High findings still open (SR-1, SR-2) |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |
 | [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
 | [`re/REPORT.md`](re/REPORT.md) | The Arc.app reverse-engineering report |

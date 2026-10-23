@@ -644,7 +644,22 @@ this half "the first useful act loop", because an agent that opens or navigates 
 cannot reach the listener (DNS-rebinding and CSRF tests both fail closed). The refusals themselves are
 **verified against the running app over a real socket**, not argued from the code — a foreign `Host`
 (421), a missing and a wrong token (401), a hostile `Origin` (403), a form content-type (415), and no
-`Access-Control-*` header on any response. The independent security *review* is still outstanding.
+`Access-Control-*` header on any response.
+
+**A review has now been done, and it is in [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md).** The transport
+held under it; the *boundary it carries* did not, and the review is the reason that is now a fact
+rather than a suspicion. Two High findings: **SR-1**, the broker binds the session grant to the
+**user's** profile (`AgentSurfaceHost.swift:437,447`), inverting L0's per-profile rule — the engine is
+correct, the wiring is not, and the engine's own tests could not see it because they build the grant
+themselves; and **SR-2**, `act:tabs(own)`'s `(own)` is not enforced (`BrowserController.swift`), which
+§6 had recorded in prose and which is now also
+`Tests/FeaturesTests/AgentScopeTests.swift` — three `withKnownIssue` cases that go red the moment the
+boundary lands. Doing SR-2's fix without SR-1 would leave the user's profile as the *only* one the
+policy permits, so the two are one change.
+
+This review was written by an **AI agent**, not the author — a genuinely different pair of eyes, and
+not the same as the human review the criterion means. **A human review is still owed**; this narrows
+what it has to look at, it does not replace it.
 
 **Depends on:** M4. **Never do this after the mutating tools exist** — upheld: the boundary landed
 before the first mutating tool exists, which is the whole reason the work was split 3a/3b.

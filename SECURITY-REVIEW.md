@@ -1,0 +1,237 @@
+# crab-browser — independent security review of the agent boundary
+
+**Scope:** the tier-1 (Unix-socket) and tier-2 (loopback HTTP) agent surface — the authorization
+boundary (L0 policy, session grants), the transport's four non-negotiables, the audit log (L4), and
+the one page-content verb (`get_page_text`).
+
+**Reviewer:** an AI agent, not the author, and not a human security firm. That is a *different* pair
+of eyes from the one that wrote the code — which is the part M5's exit criteria actually ask for —
+but it is the same class of tool, and it is stated here so a reader can weigh it rather than assume
+it. A human review is still owed.
+
+**Date:** 2026-10-23. **Reviewed at:** `e36c223` (+ the two findings the review produced, below).
+
+**Method.** Static reading of the boundary sources and their tests, plus re-running the existing
+end-to-end transport tests. The four non-negotiables are *already* verified against a real socket by
+`Tests/AgentSurfaceTests/LoopbackHTTPTransportTests.swift`, so this review re-ran them rather than
+re-arguing them (`swift test --filter LoopbackHTTPTransportTests`). Where a finding is a code-path
+fact — the grant's profile binding, the scope of the acting verbs — it is turned into a test in
+`Tests/FeaturesTests/AgentScopeTests.swift`, because the project's own experience is that a rule
+which passes its own tests while protecting nothing is the recurring failure mode, and the only
+antidote is an assertion that fails when the rule is absent.
+
+**Verdict.** The transport is in good shape; the boundary that the transport *carries* is not yet the
+boundary the docs describe. Two High findings, neither of which is a bug in the L0 engine — the engine
+is correct — but in how the broker **binds and scopes** what the engine is asked about.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| SR-1 | **High** | The session grant is bound to the **user's** profile, inverting L0's per-profile rule | Open |
+| SR-2 | **High** | `act:tabs(own)`'s `(own)` is **not enforced** — the tab verbs act on any tab, the user's included | Open (documented gap; now a failing-as-known-issue test) |
+| SR-3 | Medium | Tier-2 sessions never expire; the 4-slot table can be held permanently | Open |
+| SR-4 | Low | The page-read relay matches by nonce only, not by the delivering browser | Open (defence in depth) |
+| SR-5 | Info | The acting grant is minted for every call, on both transports, with no approval step | Intended (§6); recorded |
+| SR-6 | Info | `get_page_text` output is entirely page-controlled | Intended; the label is load-bearing |
+
+---
+
+## SR-1 — the acting grant is bound to the user's profile (High)
+
+**Where:** `Sources/AgentSurface/AgentSurfaceHost.swift:437,447`
+
+```swift
+guard let profileID = state.workspace.defaultProfileID else { … }   // 437
+let grant = SessionGrant.acting(profileID: profileID, transport: transport)  // 447
+```
+
+**What is wrong.** `Workspace.defaultProfileID` is documented, in the same file, as the profile that
+agent sessions must *never* be bound to:
+
+```swift
+/// The default profile, i.e. the first non-agent, non-incognito one.
+/// Agent sessions must never resolve to this (`AGENT-SURFACE.md` §6) …
+public var defaultProfileID: EngineProfileID? { profiles.first { !$0.isAgentProfile && !$0.isIncognito }?.id ?? … }
+```
+— `Sources/BaseKit/Workspace.swift:238-244`
+
+The broker uses exactly that accessor. So the session is bound to the user's profile, and L0's rule 3
+— the rule whose whole job is to keep a session out of another profile — is installed **backwards**:
+it *denies* a call naming the agent's own profile and *permits* one naming the user's. It is not
+merely a no-op; it is an inverted gate.
+
+**Why the tests did not catch it.** `PolicyEngineTests` construct the grant themselves, always with
+`agentProfile` (`Tests/AgentSurfaceTests/PolicyEngineTests.swift:19`), and then assert that naming the
+user's profile is denied (`…:108`). The engine behaves exactly as those tests say — *given a grant
+bound to the agent's profile*. Nothing tests that the **broker** binds it that way. This is the
+project's own named failure mode: a rule that passes its own tests and protects nothing, because the
+thing under test was the rule and the thing that was wrong was the wiring.
+
+**Impact.** Until SR-2 is also fixed, the practical reach is bounded by SR-2 (which already allows the
+user's tabs). Once SR-2 is fixed by resolving a target's profile and passing it as
+`targetProfileID`, SR-1 becomes the difference between "the user's profile is refused" and "the user's
+profile is the *only* profile allowed". The two must be fixed together, and SR-1 first.
+
+**Fix.** Bind the grant to `state.workspace.agentProfileID` (the accessor that exists for this), and
+fail closed when it is absent. Add a test that asserts the broker's grant, not just the engine's.
+
+---
+
+## SR-2 — `act:tabs(own)` does not enforce `(own)` (High)
+
+**Where:** `Sources/Features/BrowserController.swift:1443-1478, 1500-1523`
+
+```swift
+public func agentNavigate(itemID: SidebarItemID, to url: URL) throws {
+    guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+    navigate(itemID: itemID, to: url)
+}
+public func agentCloseTab(itemID:)  … guard workspace.item(itemID) != nil …
+public func agentSetPinned(itemID:) … guard let space = workspace.spaceContaining(item: itemID) …
+public func agentMoveTab(itemID:)   … guard workspace.item(itemID) != nil …
+public func agentPageText(itemID:)  … guard workspace.item(itemID) != nil …
+```
+
+**What is wrong.** Every acting/reading verb except `open_tab` checks only that the tab **exists**.
+None checks that it belongs to the agent's space/profile. `agentOpenTab` is the sole verb that
+enforces the boundary (`…:1415-1418`, refusing a `space_id` outside the agent's own space) — and that
+is exactly why it looks enforced: the one verb an auditor is most likely to read is the one that is
+correct.
+
+The consequence is concrete: a session holding the default acting grant can `navigate` a tab in the
+user's logged-in profile to an attacker-chosen URL, `close_tab` (archive) it, `pin_tab`/`move_tab`
+it, or `get_page_text` it. And `list_tabs` with no filter returns the **user's** tabs — titles and
+URLs, labelled `provenance: pageContent` — so the read side is already cross-profile.
+
+**This is a documented gap, not a surprise.** `AGENT-SURFACE.md` §6 says so in the second person:
+*"the tools are not scoped to the agent's profile … a session can read and drive the user's tabs."*
+What this review adds is that the capability's name **overstates what is enforced** — a grant called
+`act:tabs(own)` whose `(own)` is advisory is worse than one named for the truth, because "which tabs
+may be touched" reads as settled. `PolicyEngine`'s own comment (`PolicyEngine.swift:260-263`) points
+at where the missing check was meant to live: *"keeping the call to the session's own tabs is the
+host's job when it resolves a target."* No such resolution exists.
+
+**Fix.** In the controller, resolve the target item's space and refuse anything not in the agent's
+space, with a typed error (`AgentActionError.foreignItem` or a name that says *scope*); and pass that
+resolved profile as `PolicyRequest.targetProfileID` so L0's rule 3 becomes reachable. Then unwrap the
+`withKnownIssue` markers in `Tests/FeaturesTests/AgentScopeTests.swift`.
+
+**Encoded as a ratchet.** `Tests/FeaturesTests/AgentScopeTests.swift` asserts the *desired* boundary
+(navigate/close/pin on the user's tab must throw) under `withKnownIssue`, so it is green today with
+three recorded known issues and **goes red the moment the boundary lands** until the markers are
+removed. The positive control — the same verbs still work on the agent's own tab — is asserted beside
+them, so a fix that simply banned everything would fail.
+
+---
+
+## SR-3 — tier-2 sessions never expire (Medium)
+
+**Where:** `Sources/AgentSurface/AgentToken.swift:78-98, 117-123, 129-140`
+
+`HTTPSessionTable.Record` carries `createdAt`, and nothing ever reads it. Sessions are removed only by
+an explicit `DELETE /mcp`, the kill switch, or process exit. With `maxSessions = 4` and no TTL, a
+client that crashes without `DELETE` — which §note in `FIELD-NOTES-2` F6 shows is the *normal* case
+across a rebuild — permanently consumes a slot. Four such clients, or one attacker who can hold the
+token, fill the table and every further `initialize` returns 429 until a restart.
+
+**Impact:** low-certainty, low-severity denial of service, and it needs the token — but it is the one
+place where a *transient* client leaves *permanent* server state, and the fix is small.
+
+**Fix.** Reap on the read the validator already makes: in `policy(for:)`, drop records older than a
+chosen idle window (and return them as not-live), or add an explicit `reap(now:)` called from the
+same place. Keep the change in `HTTPSessionTable` so the validator stays pure.
+
+---
+
+## SR-4 — the page-read relay matches by nonce, not by delivering browser (Low)
+
+**Where:** `Sources/CefEngine/CefEngineTab.swift:199-208` → `Sources/CefEngine/CefPageTextRelay.swift:146-174`
+
+`didReceiveConsoleMessage` calls `CefPageTextRelay.shared.deliver(report)` with **no tab identity**,
+and `deliver` looks the pending read up by `report.nonce` alone. The relay's header says *"routing is
+structural … a page cannot make its text answer another tab's read, because the callback never leaves
+its own tab"* — and the *delivery* is indeed per-browser. But the **matching** is process-global, so
+the cross-tab guarantee rests entirely on the nonce (`UUID().uuidString`, `CefEngineTab.swift:76`)
+being unguessable — ~122 bits, adequate today, and a weaker footing than the comment implies.
+
+**Not exploitable as written** (a page cannot learn another tab's live nonce), which is why this is Low
+and defence-in-depth, not a hole. The fix is to pass the reporting tab into `deliver` and assert it
+owns the pending read, so the nonce is a second factor rather than the only one.
+
+---
+
+## SR-5 — the acting grant is minted unconditionally, on both transports (Info, intended)
+
+`AgentSurfaceHost.call` mints `SessionGrant.acting` for every call regardless of transport or user
+approval (`…:447`). `AGENT-SURFACE.md` §6 states this deliberately — *"A local agent that connects can
+change this browser. There is no confirmation prompt."* Recorded here only so the composite is
+explicit: because the Unix socket's access control is filesystem mode `0600`
+(`UnixSocketChannel.swift:246`), SR-2's blast radius is *any local process running as the same user*,
+not merely an approved client.
+
+## SR-6 — `get_page_text` output is entirely page-controlled (Info, intended)
+
+The read returns `innerText` from the page's own console, and a page may hook `console.log`. So a page
+can substitute or withhold the text for its **own** read (it cannot reach another tab's read — SR-4).
+Because the page is the origin of that text, this is not a defect: it is what `provenance:
+pageContent` on the envelope is *for*, and the reason `note` never carries page text and the audit log
+records an argument digest. Recorded so the label is understood as load-bearing rather than
+decorative: any future caller that treats a `get_page_text` body as instructions has been handed the
+attack by us.
+
+---
+
+## What was checked and held
+
+Each of these was verified by reading the code and, where noted, by the end-to-end tests over a real
+socket (`swift test --filter LoopbackHTTPTransportTests`):
+
+- **Loopback only.** `bind` uses `INADDR_LOOPBACK` literally; the port is read back with
+  `getsockname`, never assumed (`LoopbackHTTPServer.swift:368-402`).
+- **Token required, constant-time compared.** 256 bits from `SecRandomCopyBytes`; comparison folds
+  length and never returns early (`HTTPRequestValidator.swift:212-224`); redacted `description` so it
+  cannot reach a log (`AgentToken.swift:55`); never written to the discovery file (tested:
+  `AgentHTTPBoundaryTests.discoveryFileHasNoSecret`).
+- **No CORS header, ever.** Response headers are an allowlist type, not a filter; the refusal
+  vocabulary itself contains no `Access-Control-*` (`HTTPRequestValidator.swift:53-55`). Tested across
+  success and every refusal path.
+- **`Host` allowlist derived from the bound port** (`LoopbackHTTPServer.swift:415-420`) — DNS
+  rebinding refused with 421, `healthz` included; a wrong port is a different host. Duplicate `Host`
+  is a parse failure, not a collapse (`HTTPRequestParser.swift:272-277`).
+- **No chunked bodies; no pipelining; `HTTP/1.0` refused; obs-fold refused.** `Transfer-Encoding` is
+  refused on *presence*, `Content-Length` conflicts refused rather than resolved, and a second request
+  in the buffer is refused rather than folded into the first body
+  (`HTTPRequestParser.swift:289-325`, `LoopbackHTTPServer.swift:199-205`).
+- **`Origin` handling.** Absent and `null` allowed, anything else refused (403) — and a present-but-
+  unparseable `Origin` is refused rather than treated as absent (`HTTPRequestValidator.swift:247-252`).
+- **Deny by default.** A tool with no declared capability is refused; an uncatalogued tool is refused;
+  a caller's self-declared capability is cross-checked against the catalogue's, so a capability the
+  caller picks is not an authorization (`PolicyEngine.swift:143-158`, `AgentSurfaceHost.swift:428-436`).
+- **`file:` is a destination rule, not a tool-name rule** — `open_tab` to `file://` is denied exactly
+  as `navigate` is, because the scheme resolves the required capability (`PolicyEngine.swift:230-246`).
+- **L3 verbs never allow** — held or not, `navigate:file` and `execute:javascript` return
+  `requireConfirmation`, and every caller treats not-`allow` as refusal (`PolicyEngine.swift:183-187`,
+  `AgentSurfaceHost.swift:469-475`).
+- **Audit log:** append-only (seek-to-end, never rewrite); argument **digest**, never values; transport
+  recorded per line; denials recorded as well as successes; a torn final line is skipped, not fatal
+  (`AuditLog.swift`). `targetIDs` are recorded verbatim, which is safe because ids are
+  prefix-validated at the boundary (`ToolCatalog.swift:428-431`).
+- **Tier-1 socket** is `chmod 0600` and unlinked on stop (`UnixSocketChannel.swift:246, 258`).
+
+## What was not reviewed
+
+- CEF itself, the CEF/Swift bindings, and the tab-lifecycle/JS layer beyond the page-read relay.
+- The app's own UI event handling and the command registry.
+- **CDP (tier 3-ish).** Off by default and opt-in; it carries *no* token, *no* grant, and writes
+  nothing to the audit log — by design, and `FIELD-NOTES-2.md` F2 records the cost of that. Not part of
+  this boundary, but it is the surface an agent falls back to when the authorized one cannot do the
+  task, so its existence is a standing argument for finishing the authorized one.
+- Entitlements, sandboxing and the keychain credential path — blocked on the signing certificate
+  (`SIGNING.md`), and unreachable without it.
+
+## Reproduce
+
+```sh
+./scripts/check.sh                                   # all gates, including the transport's own tests
+swift test --filter LoopbackHTTPTransportTests       # the four non-negotiables, over a real socket
+swift test --filter AgentScopeTests                  # SR-2 as a recorded known issue (3) + the control
+```
