@@ -1,0 +1,488 @@
+# crab-browser — handover and engineering plan
+
+**What this is.** Everything needed to take this project over: how to run it, what the architecture
+actually guarantees, the state of every subsystem **measured rather than recalled**, and the complete
+inventory of what is left. It is written for someone who has never opened the repo and for the person who
+wrote it — the second reader is the important one, because the things that will bite are the things the
+author has stopped noticing.
+
+**How it relates to the other docs**, and which one to trust for what:
+
+| Doc | Authoritative for |
+|---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | *Why* the engine decision and the domain model are what they are |
+| [`AGENT-SURFACE.md`](AGENT-SURFACE.md) | The agent **contract**: tiers, tools, safety model, locked decisions |
+| [`ROADMAP.md`](ROADMAP.md) | The milestone **narrative** — what happened, in order |
+| [`PIPELINE.md`](PIPELINE.md) | The work in **build order** (ordered, gated slices) |
+| [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | The **register** of boundary findings, open and fixed |
+| [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
+| [`FIELD-NOTES.md`](FIELD-NOTES.md) / [`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) | What happened when an outside agent actually drove it over CDP |
+| `re/REPORT.md` | The Arc.app reverse-engineering the design came from |
+| **This file** | The **inventory by area**, the risks, and the operating rules |
+
+This file and `PIPELINE.md` describe the same work on two axes: *by area* (here — what a complete browser
+needs) and *in build order* (there — what to do next). When they disagree, the queue is the schedule and
+this is the inventory, and **both are updated in the same commit as the work**, because a doc that lags
+its code is the failure mode this repo has caught in itself more than once.
+
+---
+
+## 0. The shape of the thing, in five sentences
+
+It is a macOS browser built on embedded Chromium (CEF), and its **thesis is not the browser**: it is that
+a browser should be *drivable by a program you trust* without that program being able to reach the logins
+you are signed into. So the agent surface and its authorization boundary were designed into the structure
+before the first feature — a deterministic policy engine, per-session capability grants, an append-only
+audit log, and a **separate profile and space for the agent, verified isolated in both directions**. The
+engine is quarantined behind a seam that a script enforces (`nothing above EngineBridge may import CEF`),
+so the most expensive decision stays reversible. The human side is an Arc-style browser: a sidebar in three
+tiers, **spaces as separate instances** (their own tabs *and* their own panes *and* their own profile),
+split panes, archive-on-close, session restore. It runs, it is testable, an outside agent has driven it for
+an hour against a live authenticated app — and it is **not shippable**, for reasons in §5 and §7.
+
+**What "the best possible browser" means here** — the bar to build against, in priority order:
+
+1. **The agent surface is the reason it exists.** It has to be *useful* (an agent can read a page, click,
+   type, and wait) before it is impressive.
+2. **The human side must not be the reason you leave.** Ergonomic parity with Chrome on the things muscle
+   memory hits in the first five minutes — not feature parity with Chrome overall.
+3. **The boundary must be auditable by a stranger.** Every claim about safety should have a test, a
+   measurement, or a register entry.
+4. **Reversible decisions stay reversible.** The engine seam is the template.
+
+---
+
+## 1. Running it
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+
+./scripts/check.sh          # engine-seam check + build + tests. THE gate.
+./scripts/bundle.sh         # → dist/CrabScape.app (icons, name, re-sign)
+open dist/CrabScape.app
+```
+
+**What green looks like:** `ALL GATES PASSED`, with the test count printed and cross-checked against the
+README by `check.sh` itself (the count is derived by `scripts/test-count.sh`; hand-written counts went
+stale once and are now a failing gate). **What red means:** read the gate's own output — each script
+explains the class of regression it guards, because a gate whose failure mode is unclear gets bypassed.
+
+Persistence lives in `~/Library/Application Support/crab-browser/` — `workspace.json` (delete for a fresh
+start), `history.json`, `downloads.json`, `settings.json`, `audit.jsonl`, `chrome_debug.log`,
+`agent-surface.json`. CEF ignores `SIGTERM`: kill it with `pkill -9 -f CrabApp`.
+
+### Driving it as an agent
+
+```sh
+swift build --product crab-mcp
+# an MCP client spawns .build/debug/crab-mcp; it speaks MCP over stdio and finds the browser
+# through agent-surface.json (socket path + pid; key reconnection on the pid).
+```
+
+```sh
+CRAB_AGENT_HTTP=1 open dist/CrabScape.app   # tier 2: loopback port + a token shown ONCE in Settings
+CRAB_CDP=1 open dist/CrabScape.app          # DevTools protocol, off by default, UNAUTHENTICATED
+```
+
+### How to verify anything you do not believe
+
+The project's rule is that a claim names how it was checked. The tools for that:
+
+- **`./scripts/check.sh`** — the seam, the build, 663 tests.
+- **A text-protocol probe**: `.build/debug/crab-mcp` is a thin stdio↔socket proxy, so a few lines of Node
+  can send `initialize` / `tools/list` / `tools/call` and read real answers (`FIELD-NOTES-2.md` has a
+  working probe).
+- **`spike/tools/cdp-drive.mjs`** — dependency-free CDP driver: navigates, distils a page, reads the
+  accessibility tree, and **captures a screenshot as an image**. This is the answer to "I cannot see the
+  window": the *page* renders its own pixels, so the old "screencapture will not composite here" caveat is
+  gone for page content (browser chrome still needs the a11y tree or a screenshot of the window).
+- **The audit log** — `audit.jsonl`, one line per tool call, with the **transport**, an argument digest,
+  and the outcome. This is where "did the boundary hold when something asked it not to" is answered.
+- **The real-click helper** — when the thing under test is an *event handler*, a synthesised click is not a
+  click (see §6). `CGEventPost(kCGHIDEventTap, …)`, not `System Events`' `click at`.
+- **`osascript … count of windows`** — the cheap check for the window-loss class of bug.
+
+---
+
+## 2. The architecture, and the five invariants
+
+```
+EngineBridge   the seam: the domain's view of an engine. No CEF, no product logic.
+BaseKit        the domain: spaces, tabs, archive, history, downloads, commands, undo, settings.
+UI             design system + the AppKit bridges (menu bar, palette, escape handling).
+Features       product surfaces: controller, sidebar, root view, omnibox, settings, history, downloads.
+AgentSurface   MCP tools, policy, audit, transports. Only the executables depend on it — it is removable.
+CefEngine      the ONLY module that may import the CEF kit.
+CrabApp        composition root: the ONE place that picks an engine and wires the surface.
+```
+
+Five invariants, each of which is **enforced by something that runs**, not by convention:
+
+1. **The engine seam.** `scripts/check-engine-seam.sh` fails the build if anything above `EngineBridge`
+   imports CEF. This is why the whole agent surface landed without touching the engine, and it is the
+   reason a WKWebView backend remains a swap rather than a rewrite.
+2. **One registry, many surfaces.** Every mutation runs through the command registry, so the menu, the
+   palette, the context menu, the keyboard and the *agent* all perform the same operation — which is what
+   makes ⌘Z, persistence and the last-pane rule apply to an agent's call exactly as to a person's. Two
+   implementations of one action drift; the drift is invisible until someone uses the wrong one.
+3. **`AgentSurface` is a leaf.** Nothing depends on it, and it depends on `EngineBridge`+`BaseKit` only.
+   The seams that let it act (`AgentActionPerforming`), read a page (`AgentPageReading`), wait
+   (`AgentNavigationObserving`) and announce changes (`AgentEventReporting`) are all declared in `BaseKit`
+   and *conformed to* by the composition root. This is what makes the surface removable and the agent
+   code testable without a browser.
+4. **No content reaches `PolicyRequest`.** The decision input type has no field that can hold page text, so
+   a decision cannot be influenced by what the agent just read, and a test reflects over the type to keep
+   it that way.
+5. **Provenance on every tool result.** `appState` vs `pageContent`, computed from the worst field present.
+   Page-authored values are labelled at the envelope, because that is the last place the distinction
+   survives to a model.
+
+---
+
+## 3. State, measured
+
+Repo: 26 commits, 67 source files (~16.4k lines), 41 test files, **663 tests green** (`check.sh`), **16
+MCP tools**, **6 event types**. Measured today; the count gate makes the test figure self-correcting.
+
+| Subsystem | State | How it is known |
+|---|---|---|
+| Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view, **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
+| Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
+| Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
+| Agent surface | **16 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation** | `PolicyEngineTests`, `AgentScope*Tests`; SR-1/2/7 fixed |
+| Events | `GET /mcp` SSE, 6 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
+| Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
+| DevTools | CDP **off** by default, opt-in, ephemeral port read from CEF's own file | Playwright/Puppeteer connected; `CDPOptInTests` |
+| Bundle | `dist/CrabScape.app`, own bundle id, icon, **ad-hoc signed only** | `./scripts/bundle.sh` |
+
+---
+
+## 4. The complete inventory, by area
+
+Read this as the specification of "best possible browser": `Now` is what exists, `Missing` is the gap, and
+`Needs` is what actually has to be built or decided. Items marked **[kit]** are limited by what the vendored
+`CefSwift 0.1.0` exposes — verified in `.build/checkouts`, not assumed.
+
+### A. Navigation and the omnibox
+
+- **Now:** URL-vs-search resolution with a search-engine setting; Enter navigates the active tab; ⌘L and a
+  click select the whole address; Escape and click-away restore the real address; back/forward/reload/
+  force-reload/stop; zoom in/out/actual; a lock/globe trust indicator; per-pane fixed viewports.
+- **Missing:** **any suggestions or autocomplete** (typing gives you nothing — no history, no "switch to
+  tab", no search suggestions); per-**host** zoom persistence (zoom is per-tab and dies with the tab);
+  a designed **error page** (a failed load currently shows whatever the engine leaves); HTTPS-upgrade and
+  mixed-content messaging; `mailto:`/`tel:` handoff to the OS; **default-browser registration**
+  (`CFBundleURLTypes` + `LSSetDefaultHandlerForURLScheme`); "open in…"; paste-and-go trimming; search
+  engine installation from the page.
+- **Needs:** an omnibox suggestion model in `BaseKit` (testable, feeds both the omnibox and the palette),
+  a zoom store keyed by host, an error surface, and a decision about the default-browser role.
+- **Bar:** a Chrome user should be able to type three characters of a site they visited yesterday and get
+  there.
+
+### B. Tabs, sidebar and spaces
+
+- **Now:** sidebar in three tiers (favourites/pinned/unpinned); spaces owning their own tabs *and* panes
+  *and* profile; per-pane width; archive ("close ≠ quit") with ⌘Z; space switcher; ⌘W; **⌃⇥/⌃⇧⇥**; new tab
+  focuses the address bar; pin/unpin; move to favourites.
+- **Missing:** **⌘1–⌘9**; drag to reorder **anywhere** (there is no `onDrag`/`onMove`/`NSDragging` in the
+  repo at all — so no tab reorder, no drag-to-split, no file drop); **folders** (the commands exist,
+  the concept does not); tab search (⌘⇧A); duplicate tab; "close others"/"close to the right"; tab
+  **mute** and an audible indicator; split-view extras (`expandSplitPane`, `separateFromSplit`);
+  space rename / reorder / manage / **theming** (`SpaceTheme` exists in the model and nothing uses it);
+  sidebar width/position; tab previews on hover; a visual "this tab is loading" beyond the button glyph.
+- **Needs:** model work for folders; undoable reorder edits; a theming surface; a tab-search overlay
+  (the palette's plumbing already searches tabs).
+- **Bar:** the sidebar should be *better than a tab strip* — which is Arc's whole bet — or it is just an
+  unfamiliar tab strip.
+
+### C. Windows
+
+- **Now:** **one window.** The model carries `windows: [Window]` and `BrowserController` is already
+  per-window; `cmd.newWindow` (⌘N) and `cmd.closeWindow` are advertised and **disabled**, and the window is
+  deliberately non-fullscreenable (see §6).
+- **Missing:** multi-window; incognito window; a "Little"/peek window; tab tear-off between windows;
+  per-window persistence and frame restore; a Window menu.
+- **Needs:** a composition root per window (mostly mechanical now), and a decision on whether
+  non-fullscreenable stays (it was a workaround for a destructive bug, not a preference).
+
+### D. Find, and interacting with the page
+
+- **Now:** **nothing** for find. Right-click uses CEF's **default** context menu (link actions included),
+  unmodified.
+- **Missing:** **find-in-page** with ⌘F / ⌘G / ⇧⌘G — **[kit]** `CefBrowser.find(_:forward:matchCase:)` exists
+  but **there is no result callback**, so "1 of 7" is not implementable; the honest UI is "Next" with no
+  count. A context-menu **policy** (our own menu: Open in new tab, Copy link, Search selection, Mute site,
+  Inspect); selection-driven actions; "Copy link"; view-source wiring (`view-source:` is in the known
+  scheme list — unverified end to end); print **[kit]** absent; Save Page As **[kit]** no page-save API
+  (would need a resource download path).
+- **Needs:** a find bar + a seam method; a context-menu decision; a decision to release ⌘F/⌘G/⇧⌘G and
+  ⌘P/⌘S or implement them (they are currently **dead shortcuts** — see §5).
+
+### E. Media
+
+- **Now:** **nothing.** No mute, no indicator, no fullscreen, no PiP, no autoplay policy.
+- **Missing:** tab mute (**[kit]** `isAudioMuted` get/set — buildable today); **site** mute; **audio
+  indicator** and **auto-mute** (**[kit]** no "is playing" signal and `cef_audio_handler_t` is not
+  surfaced — **not buildable**, so the `is_audible` field in the model and in the agent payload is a claim
+  nothing can populate and should be deleted or documented); video **fullscreen with two scopes** and
+  **Picture-in-Picture** (both planned in `ROADMAP.md` §M6 — and **[kit]** `browser(_:didChangeFullscreen:)`
+  exists, so *page* fullscreen is reachable **without** whole-window fullscreen); media keys / Now Playing
+  integration; camera and microphone **permission prompts** (the plumbing exists, the UI does not);
+  screen sharing.
+- **Needs:** permission UI first — it gates camera/mic/geolocation and is a trust surface an agent-facing
+  browser cannot skip.
+
+### F. Data
+
+- **Now:** history (store, search, view), downloads (store, view, destination policy, unique naming, real
+  1 MB download verified), session restore, archive (stored), workspace JSON (schema v3, hand-written
+  `Codable`, migrations).
+- **Missing:** **bookmarks** (there is no bookmark concept at all — "favourites" is a sidebar tier, not a
+  store); **archive view** and clear-archive (archive is stored and has no surface); history
+  delete/clear/per-entry; downloads pause/resume/cancel/reveal/open and a searchable list; "recently
+  closed"; **clear browsing data** (cache, cookies, storage); data export/import.
+- **Needs:** a Library surface (see §5 — the item kinds exist and nothing creates them); deletion flows
+  with undo where it matters.
+
+### G. Identity
+
+- **Now:** profiles in the model and in the engine; an **agent profile** (in-memory/incognito) and space
+  created at launch; a profile per space; profile identity re-pointed **by name** across launches; agent
+  isolation **measured both ways** (no shared `localStorage`, nothing on disk).
+- **Missing:** profile switcher / create / rename / delete UI; incognito windows; per-profile settings and
+  storage management; **passwords, autofill, passkeys** (all blocked on a real signing identity — the
+  Keychain is unusable unsigned, which is also why the tier-2 token is in-memory); **permission prompts**
+  and per-site permission memory.
+- **Needs:** signing (blocker #1) before anything keychain-shaped; a permission surface; a decision on
+  **whether history is per-profile** — see §5, it currently is not, in either direction.
+
+### H. Privacy and content blocking
+
+- **Now:** bundled host blocklist + user hosts + exceptions, with a settings editor; every block reported;
+  fail-closed on bad input; adversarial tests.
+- **Missing:** a per-tab blocking **counter/UI**; third-party cookie policy; storage/cookie clearing;
+  fingerprinting protection; HTTPS-only mode; secure-DNS (DoH) choice; per-site shields; a "this broke the
+  page" report path with an automatic exception; filter-list import/update; the *agent's* interactions with
+  all of the above (does an agent-driven navigation get blocked the same way? it does — and it is reported
+  as an event, which is the right shape).
+- **Bar:** blocking that reports what it did is already better than most; the gap is control and repair.
+
+### I. Extensions, userscripts and DevTools
+
+- **Now:** CDP opt-in (Playwright and Puppeteer connect), `toggleDevTools`, `remoteDebuggingEnabled` setting.
+- **Missing:** **extensions** (CEF supports them; **[kit]** needs checking — this is the one item that could
+  change the engine decision and should be investigated *before* promising it); **Boosts** (per-site CSS/JS
+  — no `Boost` type exists at all, so this starts at the model); a Developer settings pane; view-source;
+  userscript management; an extensions/permissions manager.
+- **Needs:** a spike answering "can CefSwift load an unpacked extension" before this is planned at all.
+
+### J. Settings, chrome and polish
+
+- **Now:** a settings overlay (general/search/privacy/downloads/agent/advanced/about), a ⌘K palette that
+  searches commands **and** tabs **and** history, a menu bar generated from the registry, status-bar
+  notes, and **unimplemented commands drawn disabled rather than hidden** (a deliberate honesty choice).
+- **Missing:** `essentialKeyboardShortcuts` (a cheat-sheet — and it should be **generated from the
+  catalogue** so it cannot advertise a dead key, which is the trap the dead shortcuts fell into);
+  `toggleToolbar`; settings search; per-setting help; appearance/theme; an About panel with versions;
+  reset-to-defaults; a first-run experience (there is none — the app opens with one blank tab).
+- **Bar:** the palette is the single best surface in the app; a first-run tour and a generated cheat-sheet
+  would make the shortcuts discoverable instead of folklore.
+
+### K. Accessibility and localization
+
+- **Now:** **nothing explicit.** Pages are Chromium's, so page accessibility is inherited; *our own
+  chrome* — sidebar, omnibox, palette, settings — has never been audited.
+- **Missing:** VoiceOver labels and reading order for our chrome; full keyboard-only operation of our
+  chrome; Dynamic Type / larger text; Reduce Motion and high-contrast respect; **localization** (there is
+  not a single `.strings` or `.xcstrings` file, and no RTL consideration).
+- **Needs:** an audit of our own UI with VoiceOver, and localization scaffolding *before* the string count
+  grows. An agent-driving browser also has a correctness reason to care: an agent that cannot address the
+  chrome cannot help a person who cannot see it.
+
+### L. Performance and stability
+
+- **Now:** **unmeasured, and unlogged.** There is no `os_log`/`OSLog`/`Logger` in the codebase, no metrics,
+  no crash reporting. The only diagnostics are `chrome_debug.log` and the status bar.
+- **Missing:** startup-time and memory **measurements** (the repo's own ethos: measure before claiming);
+  background-tab throttling; site-per-process isolation (`cef_settings`); a GPU/software-rendering choice;
+  renderer-crash handling (`browser(_:renderProcessDidTerminate:)` exists — is it wired? check); a
+  network-service-crash story (one was observed); a memory budget and a way to see it.
+- **Needs:** a measurement harness **first** — three numbers (cold start, idle memory, memory per tab) turn
+  every later performance argument into a fact.
+
+### M. Distribution
+
+- **Now:** `dist/CrabScape.app` with a real bundle id (`com.chesterhillsolutions.crabscape`), icon, and an
+  **ad-hoc signature**; App Sandbox decided **off** (like Arc); no hardened runtime; no notarization; no
+  updates; CEF vendored through SwiftPM.
+- **Missing:** the **certificate** (blocker #1 — `SIGNING.md` has the two-minute step and the long tail);
+  hardened runtime + notarization; DMG/PKG; Homebrew cask; **Sparkle**-style updates; crash reporting
+  (opt-in, and a policy for it); versioning and release notes; a **LICENSE** (there is none) and a
+  privacy statement (the agent surface makes this more than boilerplate); release/rollback process.
+- **Needs:** ordering — certificate, then entitlements, then notarization, then updates. Every downstream
+  item depends on the first.
+
+### N. The agent surface (the differentiator)
+
+- **Now:** 16 tools (10 read-only + 6 acting, including `get_page_text` and `wait_for_navigation`), the L0
+  policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
+  SSE event stream (6 events, profile-scoped), CDP opt-in, and profile isolation that has been **measured**.
+  A security review exists with its findings on record.
+- **Missing and required, in order of what makes it *useful*:**
+  - **`get_distilled_dom`** — token-efficient page structure (title, lang, headings, links). Reuses the
+    console-channel mechanism `get_page_text` already proved. (§10 step 6.)
+  - **Addressable element handles + `click` / `type_text`** — the thing that makes this competitive with
+    Playwright. **[kit]** `sendKeyEvent` and mouse events exist, so it is possible; the seam needs its own
+    CEF-free event type. The **hard** part is handle *stability across calls*. (§10 step 5.)
+  - `get_accessibility_tree` — **not** CEF's AX tree (**[kit]** the handler is not surfaced): build an
+    element list **from the DOM** instead, as the spike did.
+  - `wait_for_selector` / `wait_for_load_state`; the three deferred events (`title_changed`,
+    `download_started`, `agent_action_completed`); `agent_action_completed` + the **agent cursor** (§8)
+    with the acting family.
+  - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in
+    CI** with the rule that every payload that ever works becomes a permanent test — **and L3 confirmation
+    before anything irreversible** (`execute_javascript`, file downloads).
+  - The **grant approval UX**: today the grant is minted, never *asked for*. §6 says a user approves what a
+    session may do; no surface does that yet.
+  - **Multiple agents.** Tier 1 accepts **one client at a time** (a second is refused), and tier 2 caps at 4
+    sessions — but nothing names them, so the audit log can attribute a call to a *transport* and not to a
+    *client*. For "multi-party" to mean anything, sessions need identity and the UI needs an activity feed.
+  - **AppleScript parity** (§10 step 9) — cheap, because it is the same registry.
+- **Needs:** the read family first (it is the visible value), then acting, then the detection layers.
+
+---
+
+## 5. Findings from writing this plan
+
+Things that were **not** recorded anywhere before, found by enumerating rather than remembering:
+
+1. **History is not scoped by profile — in either direction.** `recordVisit` is called for every settled
+   load regardless of which profile the tab belongs to, and `search_history` takes the store with **no
+   profile filter**. So an agent can enumerate the user's browsing history, and an agent's own browsing
+   lands in the history the user reads. §6 forbids the agent *reaching the user's profile*, and SR-1/2/7
+   closed exactly this class of gap for tabs — history was missed. **This is a boundary gap, not a
+   feature gap**, and it belongs in the register (see `SECURITY-REVIEW.md`).
+2. **The four dead shortcuts that remain** advertise keys that do nothing: ⌘F/⌘G/⇧⌘G (find), ⌘N (new
+   window), ⌘S (save page), ⌘P (print). Two of those are **[kit]** absent.
+3. **Easels and documents have no creation path.** `SidebarItemContent` has the cases and the sidebar can
+   render them, but `cmd.newEasel`/`cmd.newNote` are unimplemented and nothing else constructs one — so the
+   Library is an empty room with furniture in it.
+4. **Nothing is logged and nothing is measured.** No `Logger`, no metrics, no crash reporting — so the
+   first performance or stability claim anyone makes will be a guess, and guesses are what this repo
+   normally refuses to write down.
+5. **`is_audible` is a field nothing can populate** (no audio-playing signal in the kit), and it is
+   reported to agents as fact.
+6. **There is no LICENSE file**, and no privacy statement — which matters more than usual for a browser
+   whose selling point is that a program can drive it.
+7. **One agent client at a time** on the tier-1 socket, with no client identity in the audit log.
+8. **No suggestion engine in the omnibox at all** — the single biggest ergonomic gap versus Chrome.
+9. **CEF's version has no drift signal.** Pinning it means owning security patches; there is no way today
+   to see how far behind we are or when to rebase.
+
+---
+
+## 6. The risks that will bite, and what they cost last time
+
+Every one of these was measured the hard way. They are here so they are not re-learned.
+
+- **A fixed CDP port is not safe, because IPv4 and IPv6 loopback are independently occupiable.** A real
+  Chrome held `127.0.0.1:9222` while CEF bound `[::1]:9222`; every client pointed at `127.0.0.1:9222`
+  would have driven **Chrome**, not us. Hence an ephemeral port plus CEF's own `DevToolsActivePort` file.
+  **And the file had to be verified, not just the port** — an early build published an address family
+  nothing was listening on, because the port had been checked and the file had not.
+- **CDP is unauthenticated and unaudited.** An outside agent's session fell back to CDP because the
+  authorized surface had nothing to *do* — which is the single strongest argument for finishing the agent
+  read family. A page can reach a CDP port; keep it off by default and treat enabling it as a decision.
+- **A synthesised click is not a click.** `System Events`' `click at` performs an *accessibility press*: it
+  hit-tests and invokes, and no mouse event is generated — so a working `NSEvent` monitor looked broken.
+  When the thing under test is an event handler, the harness must produce the event.
+- **Closing a tab once destroyed the window.** `tab.close()` tore down the `NSWindow` CEF was hosting its
+  view in. The fix detaches the view first. Symptom: ⌘W "closed the window".
+- **⌃⌘F made the window unrecoverable, and macOS persisted it** — every later launch came up windowless.
+  The window is now deliberately non-fullscreenable. This is why `toggleFullScreen` is "unimplemented"
+  rather than merely broken.
+- **Profile ids are re-minted every launch** while the workspace persists them, so from the second launch
+  every persisted id named nothing and **every tab silently ran in the global context** — isolation not in
+  force, nothing failing, nothing logging. Identity is re-pointed **by name** now, and the lesson is that a
+  silent fallback is the worst kind.
+- **A gate that fails for a reason other than the code teaches people to re-run it.** A flaky Unix-socket
+  test was a **real race**: a stopped listener `unlink`ed a newer listener's path. Chase flake.
+- **The menus were lying.** 37 of 68 commands were advertised and unbuilt, 26 of them drawn *enabled*.
+  A menu that offers what it cannot do teaches the person to distrust every item in it. They are drawn
+  disabled now, and the set is a ledger that should only shrink.
+- **A dead menu item was load-bearing**: `cmd.closeWindow` held ⌘W purely so SwiftUI's own Close could not
+  take it and strand an app with no New Window. Removing the exception required fixing ⌘W first.
+
+---
+
+## 7. Decisions: locked, and open
+
+**Locked — do not re-litigate without recording why** (`AGENT-SURFACE.md` §Locked decisions, plus):
+
+| # | Decision |
+|---|---|
+| 1 | **Local agents only**; a web page is never a principal. No WebMCP/`navigator.modelContext` tool is ever surfaced. |
+| 2 | **Windowed rendering first**; off-screen stays a later optional swap — keep the render path swappable. |
+| 3 | **Tier 3 (remote MCP) deferred indefinitely.** Tier 1 + tier 2 are v1. |
+| 4 | **The agent gets a dedicated profile by default**; reaching the user's identity is an explicit escalation. |
+| — | **CEF, quarantined behind the seam**; a script enforces it. |
+| — | **D1** ephemeral CDP port read from CEF's own file. **D2** in-house deterministic L0 in Swift (no OPA/Cedar). **D3** provenance on every result. |
+| — | **App Sandbox off** (like Arc). Bundle id `com.chesterhillsolutions.crabscape`. |
+| — | **No telemetry.** (Which is also why §5.4 — nothing is measured — is a problem to solve another way.) |
+
+**Open — needs the maintainer, not more code:**
+
+1. **Is history per-profile?** (See §5.1.) This is a boundary decision, not a preference.
+2. **Does the window stay non-fullscreenable?** It was a workaround for a destructive bug. Proper page
+   fullscreen (**[kit]** `didChangeFullscreen`) may make the workaround unnecessary for video.
+3. **Should extensions be promised?** It is the one feature that could force the engine decision. Spike
+   `CefSwift` first; do not plan it before that answer exists.
+4. **What is the "multi-party" shape?** N concurrent agents with identity and an activity feed, or one
+   trusted agent at a time? The transport and the audit log both need to know.
+5. **How do we learn about crashes** with no telemetry? Opt-in crash reports, a local log a person can
+   attach, or nothing.
+6. **What is the first-run experience?** Today: one blank tab and a menu of 35 disabled items.
+
+---
+
+## 8. The next ten things, in order
+
+Chosen so each one is small, verifiable, and either removes a lie or makes the product demonstrably better.
+The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
+
+1. **Find in page** (⌘F/⌘G/⇧⌘G) — the most-missed feature, and it clears three dead shortcuts. No match
+   count: the kit cannot report one, so the UI must not pretend.
+2. **⌘1–⌘9** tab selection — cheap, and muscle memory.
+3. **The history scoping decision** (§7.1), then whatever it implies — a boundary gap is worth more than a
+   feature.
+4. **Tab audio: mute** (+ delete or document `is_audible`, which currently lies).
+5. **`get_distilled_dom`** — the agent read family begins, and it reuses a proven mechanism.
+6. **The generated shortcuts cheat-sheet** — makes the shortcuts discoverable, and cannot advertise a dead
+   key by construction.
+7. **The page context menu** — our own menu instead of CEF's default.
+8. **Permission prompts** — the trust surface camera/mic/geolocation need, and a prerequisite for §E.
+9. **A measurement harness** — cold start, idle memory, memory per tab. Three numbers before any
+   performance claim.
+10. **The signing certificate** — the only item that unblocks a whole column (keychain, passwords,
+    sandboxing, notarization, distribution).
+
+---
+
+## 9. Keeping it honest — the house rules
+
+This project's quality is mostly in these, and they are cheap to keep and expensive to lose:
+
+1. **Measure, then claim.** Every substantive statement names how it was checked, and things that were *not*
+   checked say so. "Unverified" is a legitimate answer; a confident guess is not.
+2. **Prefer deleting a lie to adding a feature.** A dead shortcut, an advertised-but-unbuilt command, a
+   field nothing can populate — worse than a gap, because it teaches distrust.
+3. **One registry, many surfaces.** A second path for an action drifts; and the drift is invisible.
+4. **A gate must fail for the right reason.** A flaky gate is a bug. Fix it or delete it.
+5. **Docs land in the same commit as the code.** Several defects here were found by *reading the docs
+   against the code*.
+6. **Record the reasoning, not just the result** — especially the wrong turns, because they are what stops
+   the next person repeating them.
+7. **Fail closed at the boundary, and say so.** Refusing with a typed error beats succeeding quietly.
+8. **Delete the ledger row.** When work lands, the README's "not built yet", `CommandCatalog.unimplemented`,
+   `AGENT-SURFACE.md` §10 and `PIPELINE.md` all shrink. A queue that never shrinks is a wish list.

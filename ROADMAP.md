@@ -4,8 +4,9 @@ Companion to [`ARCHITECTURE.md`](ARCHITECTURE.md) (what to build) and
 [`AGENT-SURFACE.md`](AGENT-SURFACE.md) (the agent contract). This file is the *order*.
 
 For the **executable queue** — the remaining work as ordered, gated slices, each naming the ledger row it
-deletes — see [`PIPELINE.md`](PIPELINE.md). This file is the narrative; that one is the work list, and it
-is where the next action is decided.
+deletes — see [`PIPELINE.md`](PIPELINE.md). For the **handover** — state, invariants, the complete
+inventory by area, the risks and the open decisions — see [`HANDOVER.md`](HANDOVER.md). This file is the
+narrative; those two are the work.
 
 Field evidence gathered by an external agent driving a live build over CDP — including a measured
 CDP-exposure incident — is in [`FIELD-NOTES.md`](FIELD-NOTES.md). This file refers to it rather

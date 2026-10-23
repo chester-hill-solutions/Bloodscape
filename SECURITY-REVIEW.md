@@ -36,6 +36,7 @@ quietly rewrites itself after the fact is not a record of anything.
 | SR-6 | Info | `get_page_text` output is entirely page-controlled | Intended; the label is load-bearing |
 | SR-7 | Low | `list_windows`/`get_active_context` projected another profile's page-authored **title** | **Fixed** |
 | SR-8 | Low | A stopped tier-1 listener could `unlink` a **newer** listener's socket path (found via a flaky gate) | **Fixed** |
+| SR-9 | Medium | **History is not scoped by profile** — an agent can enumerate the user's browsing history, and the agent's browsing lands in the user's history | **Open** |
 
 **Resolution of the High findings.** Both were fixed together — as the review argued they had to
 be — in the change this document now sits beside. The grant is bound to the agent's profile (the
@@ -235,6 +236,46 @@ path's inode against the closed socket's (`fstat` before close, `lstat` after) a
 path is still ours; the test now flushes the cancel handler so the race is exercised deterministically
 instead of occasionally. This is the class of defect the project treats as worse than a missing gate: a
 test that fails for a reason other than the code being wrong teaches people to re-run.
+
+---
+
+## SR-9 — history is not scoped by profile (Medium, open)
+
+**Where:** `BrowserController.recordVisit` (called from `engineTab(_:didUpdate:)` on every settled load),
+and `BrowserSnapshot.history` reached from `AgentSurfaceHost`'s `search_history` dispatch.
+
+**What is wrong.** Visits are recorded into **one global** `HistoryStore` regardless of which profile the
+tab belonged to, and `search_history` reads that store with **no profile filter**. Two consequences, and
+they run in opposite directions:
+
+- an agent bound to its own profile can **enumerate the user's browsing history** with `search_history` —
+  the same class of reach SR-1/SR-2/SR-7 closed for tabs, titles and URLs; and
+- an agent's own browsing is written into the **user's** history, so the record the person reads is no
+  longer only their own.
+
+**Why this review missed it, which is the interesting part.** §6 *does* discuss `search_history` — under
+"never expose secrets", where it rules on the field's **contents** ("titles/URLs/timestamps, never
+payloads"). It considered *laundering* and not *scoping*. The profile-scoping findings were all about tabs,
+where a profile is a property of the space that owns the tab; a history entry has no profile field at all,
+so there was nothing to scope by and no question was asked.
+
+**Impact.** Medium-to-high, and it needs no missing capability: `read:sidebar` is held by every session,
+and it is the capability that reaches history. `get_page_text` was scoped because its capability is
+`read:page`; history had no equivalent boundary drawn around it.
+
+**Fix direction — and it is a decision, not just a patch.** Either
+
+- give a recorded visit the profile it happened in and filter `search_history` to the session's profile
+  (which also stops the agent's browsing polluting the person's history), or
+- decide deliberately that history is *shared*, and say so in §6 with the reason.
+
+The second is a legitimate answer; leaving it implicit is not, because the current behaviour contradicts
+the spirit of locked decision 4. Either way `read:sidebar` looks too broad for history, and a narrower
+capability may want to exist.
+
+**Not verified by a live call.** This is a reading of the two code paths, not a measurement. Whichever fix
+is chosen should get the treatment the profile isolation got: measured **both ways** against a running
+build.
 
 ---
 

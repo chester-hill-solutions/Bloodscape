@@ -11,6 +11,10 @@ order, or the review register — and **landing a slice deletes its row from the
 queue that grows without ever shrinking is a wish list; the sources of truth are auditable, so this one
 cannot quietly become one.
 
+**The same work, on the other axis:** this file is *build order*; [`HANDOVER.md`](HANDOVER.md) is the
+complete inventory **by area** (what a whole browser needs, subsystem by subsystem), plus the risks and the
+open decisions. Use this to decide what to do next; use that to see the whole shape.
+
 ---
 
 ## The rules of the pipeline
@@ -40,7 +44,7 @@ cannot quietly become one.
 | …of those, **advertising a shortcut they cannot honour** | **6** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | find-in-page · multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 6 (distilled DOM) · step 8 (tier 3, deferred by decision) | §10 |
-| Open review items | SR-4 | `SECURITY-REVIEW.md` |
+| Open review items | SR-4, SR-9 | `SECURITY-REVIEW.md` |
 
 The six dead shortcuts, by name, because a count is the least interesting thing about a set:
 `New Window ⌘N` · `Save Page As ⌘S` · `Print ⌘P` · `Find ⌘F` · `Find Next ⌘G` · `Find Previous ⇧⌘G`.
