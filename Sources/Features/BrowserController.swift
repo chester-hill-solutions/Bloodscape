@@ -2386,9 +2386,11 @@ extension BrowserController: AgentPageActing {
     ///
     /// Focus is taken by clicking the element's re-derived box before anything is typed, because a
     /// character event goes to whatever the page has focused and an unfocused page drops all of them. Each
-    /// character of `text` becomes one ``EngineKeyEvent/Kind/char`` event; the count actually sent is
-    /// carried back, and the limits of the character-carrying path are documented on ``AgentPageActing``
-    /// rather than enforced here.
+    /// character of `text` then becomes **CEF's documented text-input sequence** — a raw key-down, the
+    /// character event, and a key-up — rather than a lone character event: the lone character event was
+    /// what shipped before and the page observed nothing at all.
+    /// The count actually sent is carried back, and the limits of the character-carrying path are
+    /// documented on ``AgentPageActing`` rather than enforced here.
     public func agentTypeText(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
         let tab = try agentActableTab(itemID)
         let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
@@ -2398,12 +2400,27 @@ extension BrowserController: AgentPageActing {
         var sent = 0
         for character in text {
             // Non-ASCII is sent as characters too — the limit is documented, not enforced by dropping or
-            // folding what the caller asked to type, which would be the silent mangling to avoid.
-            tab.sendKey(EngineKeyEvent(kind: .char, character: String(character), keyCode: 0, modifiers: []))
+            // folding what the caller asked to type, which would be the silent mangling to avoid. The key
+            // code is derived from the character so the key-down that opens the sequence names a real key
+            // instead of 0; see `keyCode(for:)`.
+            let keyCode = Self.keyCode(for: character)
+            // Attempt three, and every step is a live measurement rather than a preference:
+            //   * sent as `KEYEVENT_RAWKEYDOWN` the page recorded nothing at all, so this uses `KEYEVENT_KEYDOWN`
+            //     — the phase the engine kit's own working key path sends.
+            //   * the key-down carries the character, because the seam's own doc says `character` is empty only
+            //     for a keyUp and for the key-down of a *control* key; and the kit sets it from `event.characters`
+            //     on its key-down. Sending it empty contradicted that contract.
+            // A real keystroke makes the page log `keydown → keypress → beforeinput → input → keyup`. Anything
+            // less means the renderer never received the event — which a synthetic mouse click in the same
+            // session does not suffer from, and that asymmetry is the whole of this bug.
+            tab.sendKey(EngineKeyEvent(kind: .keyDown, character: String(character), keyCode: keyCode, modifiers: []))
+            tab.sendKey(EngineKeyEvent(kind: .char, character: String(character), keyCode: keyCode, modifiers: []))
+            tab.sendKey(EngineKeyEvent(kind: .keyUp, character: "", keyCode: keyCode, modifiers: []))
             sent += 1
         }
         // Focus was taken by a real click at the element's centre, so this verb knows a point too — the same
-        // implicit cursor and ordered event `click` produces.
+        // implicit cursor and ordered event `click` produces. Emitted **once per call**, not per key event:
+        // the event answers "the action completed", and an agent that typed ten characters took one action.
         showAgentCursor(itemID: itemID, point: point, tool: "type_text")
         reportAgentAction(
             tool: "type_text",
@@ -2413,8 +2430,27 @@ extension BrowserController: AgentPageActing {
         return AgentPageTyping(handle: handle, role: element.role, characterCount: sent)
     }
 
+    /// The DOM / virtual key code (`windows_key_code`) for a character being typed, or `0` when none can be
+    /// derived from the character alone.
+    ///
+    /// Derived from the character's **uppercased ASCII** scalar, and that is not invented here: it is exactly
+    /// what the engine kit's own macOS key conversion does for a printable key (`CefSwiftUI`'s
+    /// `CefKeyCodes.windowsKeyCode` falls back to the uppercased code point below 128). VK_A…VK_Z are
+    /// 0x41…0x5A and VK_0…VK_9 are 0x30…0x39, so an ASCII letter, digit, space or punctuation character
+    /// names its own virtual key. A character with no such scalar — non-ASCII, or a control character whose
+    /// virtual key is not recoverable from the character — yields `0` rather than a value invented from
+    /// nothing; the key code is the *DOM* key, and CEF ignores it on the character event either way.
+    private static func keyCode(for character: Character) -> Int {
+        let uppercased = String(character).uppercased()
+        guard uppercased.unicodeScalars.count == 1, let scalar = uppercased.unicodeScalars.first else { return 0 }
+        // Printable ASCII only: below 0x20 are control characters, and 0x7F is DELETE — neither has a
+        // printable virtual key derivable from its code point.
+        guard scalar.value >= 0x20, scalar.value < 0x7F else { return 0 }
+        return Int(scalar.value)
+    }
+
     /// The preconditions every page action shares, in the order that gives the most useful answer first:
-    /// the item must exist, be the session's own, be a page, and have a live browser.
+    /// the item must exist, be the session's own, be a page, have a live browser, and be **displayed**.
     ///
     /// Extracted so the two verbs cannot drift apart in *which* tab they consider actable — the failure
     /// that would make typing reach somewhere clicking could not.
@@ -2425,6 +2461,24 @@ extension BrowserController: AgentPageActing {
         // A tab with no browser is refused, not given one — the same decision the reads make, and for the
         // same reason: this capability does not include making the browser fetch anything.
         guard let tab = tabsByItem[itemID] else { throw AgentPageActionError.noBrowser(itemID) }
+        // The display precondition, and it is **only** for acting. CEF delivers synthetic input only to a
+        // web view it is presenting, so input sent to a tab in another space — or to a *background* tab
+        // inside a displayed pane — is dropped by the renderer while the call reports success. That silent
+        // success is the bug this refuses. `isInAgentSpace` above resolved the item to a space, so the
+        // lookup below succeeds; it is reported rather than forced because a trap in a tool call is worse
+        // than a typed refusal.
+        guard let space = workspace.spaceContaining(item: itemID) else {
+            throw AgentPageActionError.foreignItem(itemID)
+        }
+        // The precise condition: the tab is the **selected tab of a pane** in the window's **active space**.
+        // A pane shows exactly one item, so "selected tab of a pane" is `pane.itemID`; both panes of a
+        // side-by-side split are in `content` and so both count as displayed. Reads deliberately skip this
+        // check — they work on non-displayed tabs, and refusing them there would remove capability for no
+        // reason (measured live, in the same session that found this bug).
+        let isDisplayed = window?.activeSpace?.content.contains(where: { $0.itemID == itemID }) ?? false
+        guard isDisplayed else {
+            throw AgentPageActionError.notDisplayed(itemID, spaceID: space.id, spaceTitle: space.title)
+        }
         return tab
     }
 

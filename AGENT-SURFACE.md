@@ -740,6 +740,23 @@ honest way to ship it behind a flag.
    through Chromium's own input pipeline rather than synthesising DOM events in a script: that is what makes a
    page see `isTrusted === true`, and it is why the cheaper script path was refused. `agent_cursor` (§8) is
    the piece of this step still ahead.
+
+   Two corrections the live gate walk forced, both now in the code. **Acting is foreground-only.** CEF
+   delivers synthetic input only to a web view it is presenting, so an acting verb accepts a tab only when it
+   is the **selected tab of a pane in the window's active space**; a tab in another space, or a background tab
+   behind a pane, is refused with `AgentPageActionError.notDisplayed` naming the space. Before this, the verb
+   reported a handle, a role and a point while the renderer received nothing — a success it could not
+   substantiate. The repair is the person's (this session deliberately has no focus-stealing verb), so the
+   act family cannot drive a tab in the background. **Reading is deliberately *not* gated this way**: it works
+   on a tab nothing is showing.
+
+   **`type_text` is declared and not served, and that is the second correction.** Its key events never reach the
+   renderer: the page observes no key event at all — not on the target field, not on the document, not even
+   untrusted — while a synthetic mouse `click` in the same session produces a trusted event. Four hypotheses
+   were eliminated against a running browser (the event type, the payload, DOM focus, and the window not being
+   key), so rather than reporting *"Typed N characters"* for an action the page never saw, the name is withheld
+   from `tools/list` (`ToolCatalog.unimplemented`) and answers *"Unknown tool"*. `click` is unaffected and is
+   measured end to end.
 6. **Distilled DOM + `get_page_text`.** Token-efficient content for agents. **Landed** as
    `get_distilled_dom`: title, lang, headings and links, on the console channel `get_page_text` proved —
    bounded by a **node** budget the *script* enforces rather than a byte cap in transit, because

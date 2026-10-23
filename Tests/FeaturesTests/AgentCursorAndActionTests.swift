@@ -42,8 +42,17 @@ struct AgentCursorAndActionTests {
         )
 
         let agentTab = SidebarItem(content: .tab(TabContent(url: nil)))
-        let space = Space(title: "Agent", profileID: agentProfile, unpinned: [agentTab])
+        // The agent's space is the window's active one and the tab is a pane's selected tab, so acting is
+        // permitted — the display precondition the acting verbs require. These tests are about the event and
+        // the cursor, not the precondition, which `AgentPageActionTests` owns.
+        let space = Space(
+            title: "Agent",
+            profileID: agentProfile,
+            unpinned: [agentTab],
+            content: [ContentPane(itemID: agentTab.id)]
+        )
         workspace.windows[0].spaces.append(space)
+        workspace.windows[0].activeSpaceID = space.id
 
         let engine = FakeEngine()
         let controller = BrowserController(

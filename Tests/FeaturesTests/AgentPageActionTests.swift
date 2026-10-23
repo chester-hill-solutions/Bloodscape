@@ -26,9 +26,26 @@ struct AgentPageActionTests {
         var agentTab: SidebarItemID
     }
 
+    /// Where the agent's tab sits relative to what the window is displaying. The acting verbs require the
+    /// tab to be the selected tab of a pane in the active space, so this is how each of the three states is
+    /// built — and the two refusals are exactly the states the bug was measured in.
+    private enum Placement: Equatable {
+        /// The agent's space is the active one, and the tab is a pane's selected tab — displayed.
+        case displayed
+        /// The person's own space is the active one, so the agent's tab is in a space nothing is showing.
+        case otherSpaceShowing
+        /// The agent's space is active, but its pane shows a *different* tab — a background tab.
+        case backgroundTabInActiveSpace
+    }
+
     /// A controller with an agent profile and space, and one tab of the agent's own — the same harness the
-    /// page-read tests use, so the two seams are exercised on identically-shaped state.
-    private func makeController(extraItems: [SidebarItem] = []) -> Harness {
+    /// page-read tests use, extended with a `placement` so a test can put the tab where the acting
+    /// precondition does or does not hold. The default is the displayed state, because that is the state an
+    /// action is *for*; the refusals are the states to prove.
+    private func makeController(
+        extraItems: [SidebarItem] = [],
+        placement: Placement = .displayed
+    ) -> Harness {
         let userProfile = EngineProfileID.mint()
         var workspace = Workspace.bootstrap(defaultProfileID: userProfile)
         let agentProfile = EngineProfileID.mint()
@@ -37,8 +54,30 @@ struct AgentPageActionTests {
         )
 
         let agentTab = SidebarItem(content: .tab(TabContent(url: nil)))
-        let space = Space(title: "Agent", profileID: agentProfile, unpinned: [agentTab] + extraItems)
+        // A second tab, so the background case can have a pane that is showing *something* in the agent's
+        // space without showing the tab under test.
+        let otherTab = SidebarItem(content: .tab(TabContent(url: nil)))
+        let content: [ContentPane]
+        switch placement {
+        case .displayed:
+            content = [ContentPane(itemID: agentTab.id)]
+        case .otherSpaceShowing:
+            content = []
+        case .backgroundTabInActiveSpace:
+            content = [ContentPane(itemID: otherTab.id)]
+        }
+        let space = Space(
+            title: "Agent",
+            profileID: agentProfile,
+            unpinned: [agentTab, otherTab] + extraItems,
+            content: content
+        )
         workspace.windows[0].spaces.append(space)
+        // Only the two displayed-ish placements make the agent's space the window's active one; the third
+        // is the person's space, which is what a background agent really faces.
+        if placement != .otherSpaceShowing {
+            workspace.windows[0].activeSpaceID = space.id
+        }
 
         let engine = FakeEngine()
         let controller = BrowserController(
@@ -70,9 +109,20 @@ struct AgentPageActionTests {
         }
     }
 
+    /// The characters a typing action sent, taken from the **character** events only — the raw key-downs
+    /// and key-ups that bracket them carry no character.
     private func typedCharacters(_ tab: FakeEngineTab) -> [String] {
         tab.calls.compactMap { call in
-            if case .sendKey(let event) = call { return event.character }
+            if case .sendKey(let event) = call, event.kind == .char { return event.character }
+            return nil
+        }
+    }
+
+    /// Every key event typing sent, in order, so a test can assert the *sequence* and not merely that a
+    /// character appeared somewhere in it.
+    private func keyEvents(_ tab: FakeEngineTab) -> [EngineKeyEvent] {
+        tab.calls.compactMap { call in
+            if case .sendKey(let event) = call { return event }
             return nil
         }
     }
@@ -208,8 +258,19 @@ struct AgentPageActionTests {
         #expect(typedCharacters(tab) == ["c", "a", "f", "é"], "each character survives verbatim into its own event")
     }
 
-    @Test("every key event typing sends is a character event, the path that inserts text")
-    func typingSendsOnlyCharacterEvents() async throws {
+    /// What `type_text` **sends**, at the seam — and deliberately not a claim that it works.
+    ///
+    /// A live gate walk found the page observing no key event at all, so the verb is withheld from
+    /// `tools/list` (`ToolCatalog.unimplemented`). Four hypotheses were eliminated before that decision (the
+    /// event type, the payload, DOM focus, and the window being off-key); this sequence is where the search
+    /// stopped — a key-down carrying the character, then the character, then a key-up. That is what the engine
+    /// kit's own working key path does, and what the seam's documentation implies: `character` is empty only
+    /// for a key-up and for the key-down of a *control* key.
+    ///
+    /// So this test pins **the shape we send**, which makes a later change to it visible. Whether it types is
+    /// unverified, and nothing in this suite can make it verified.
+    @Test("typing sends a key-down carrying the character, the character, then a key-up, per character")
+    func typingSendsTheKeySequence() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
         let tab = harness.engine.createdTabs[0]
@@ -219,11 +280,46 @@ struct AgentPageActionTests {
 
         _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "hi")
 
-        let kinds = tab.calls.compactMap { call -> EngineKeyEvent.Kind? in
-            if case .sendKey(let event) = call { return event.kind }
-            return nil
-        }
-        #expect(kinds == [.char, .char], "text input is the character event, not a key-down/up pair")
+        #expect(
+            keyEvents(tab).map(\.kind) == [.keyDown, .char, .keyUp, .keyDown, .char, .keyUp],
+            "each character is a key-down, a character and a key-up"
+        )
+        #expect(
+            keyEvents(tab).filter { $0.kind == .char }.map(\.character) == ["h", "i"],
+            "the character events carry the text"
+        )
+        #expect(
+            keyEvents(tab).filter { $0.kind == .keyDown }.map(\.character) == ["h", "i"],
+            "so does the key-down: the kit sets it from `event.characters`, and sending it empty contradicted the seam's own doc"
+        )
+        #expect(
+            keyEvents(tab).filter { $0.kind == .keyUp }.allSatisfy { $0.character.isEmpty },
+            "the key-up carries no character, because a key-up inserts nothing"
+        )
+        // VK_H = 0x48, VK_I = 0x49 — the uppercased ASCII code point, matching the engine kit's own mac
+        // conversion for a printable key.
+        #expect(
+            keyEvents(tab).map(\.keyCode) == [0x48, 0x48, 0x48, 0x49, 0x49, 0x49],
+            "the key-down (and the events around it) name the real DOM key rather than 0"
+        )
+    }
+
+    /// The character derivation, directly, for the shapes an agent types: a letter is its uppercased code
+    /// point, and a character with no printable ASCII key is 0 rather than an invented value.
+    @Test("the derived key code is the uppercased ASCII code point, and 0 when there is none")
+    func derivedKeyCodes() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "aZ7 é")
+
+        let codes = keyEvents(tab).filter { $0.kind == .keyDown }.map(\.keyCode)
+        // a→0x41, Z→0x5A, 7→0x37, space→0x20, é→0 (not printable ASCII, so no derivable DOM key).
+        #expect(codes == [0x41, 0x5A, 0x37, 0x20, 0])
     }
 
     // MARK: Scope and shape — the same rules the reads and the tab verbs enforce
@@ -231,13 +327,82 @@ struct AgentPageActionTests {
     @Test("a click on a foreign tab is refused, exactly as the reads are (SR-2)")
     func foreignTabIsRefused() async throws {
         let harness = makeController()
-        let userSpace = try #require(harness.controller.activeSpace?.id)
-        let userTab = try #require(harness.controller.workspace.space(userSpace)?.unpinned.first?.id)
+        // The user's own space, named explicitly: with the agent's tab displayed the *active* space is the
+        // agent's, so this must not be read through `activeSpace`.
+        let userSpace = try #require(harness.controller.workspace.windows.first?.spaces.first)
+        let userTab = try #require(userSpace.unpinned.first?.id)
 
         await #expect(throws: AgentPageActionError.foreignItem(userTab)) {
             _ = try await harness.controller.agentClick(itemID: userTab, handle: "eh_1", clickCount: 1)
         }
         #expect(harness.engine.createdTabs.isEmpty, "a foreign refusal must not have touched the engine")
+    }
+
+    // MARK: The display precondition — the bug D2 fixes
+
+    /// Acting in a space the window is not showing used to report success while the renderer received
+    /// nothing. It is now refused with a typed error that names the space, and **nothing is sent**.
+    @Test("both acting verbs refuse a tab whose space is not the active one, and send nothing")
+    func otherSpaceIsRefused() async throws {
+        let harness = makeController(placement: .otherSpaceShowing)
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "link", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        let expected = AgentPageActionError.notDisplayed(
+            harness.agentTab, spaceID: harness.agentSpace, spaceTitle: "Agent"
+        )
+        await #expect(throws: expected) {
+            _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        }
+        await #expect(throws: expected) {
+            _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_1", text: "x")
+        }
+        #expect(clickCalls(tab).isEmpty, "a tab in a background space must not receive a click")
+        #expect(typedCharacters(tab).isEmpty, "and must not receive typing")
+    }
+
+    /// The second half of the precise condition: a **background tab inside a displayed pane** is not
+    /// displayed either. The space is active, but no pane is showing this tab.
+    @Test("a background tab inside a displayed pane is refused too")
+    func backgroundTabIsRefused() async throws {
+        let harness = makeController(placement: .backgroundTabInActiveSpace)
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "link", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        await #expect(throws: AgentPageActionError.notDisplayed(
+            harness.agentTab, spaceID: harness.agentSpace, spaceTitle: "Agent"
+        )) {
+            _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        }
+        #expect(clickCalls(tab).isEmpty)
+    }
+
+    /// The other side of the precondition, stated so a fix that simply refused everything would fail:
+    /// when the tab *is* the selected tab of a pane in the active space, both verbs act.
+    @Test("both acting verbs act when the tab is the selected tab of a pane in the active space")
+    func displayedTabActs() async throws {
+        let harness = makeController(placement: .displayed)
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        let click = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        let typing = try await harness.controller.agentTypeText(
+            itemID: harness.agentTab, handle: "eh_1", text: "ok"
+        )
+
+        #expect(click.point == EnginePoint(x: 5, y: 5))
+        #expect(typing.characterCount == 2)
+        #expect(clickCalls(tab).count == 2, "the click itself, plus the click that focuses typing")
+        #expect(typedCharacters(tab) == ["o", "k"])
     }
 
     @Test("acting on a tab with no browser is refused, and does not give it one")

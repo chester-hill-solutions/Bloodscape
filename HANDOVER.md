@@ -152,7 +152,7 @@ self-correcting, so a number that goes stale here fails the build rather than mi
 | Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view, **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
-| Agent surface | **22 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Agent surface | **21 tools served** of 22 declared (`type_text` is declared and withheld — §4.N); tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
 | Events | `GET /mcp` SSE, 6 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
@@ -340,8 +340,8 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### N. The agent surface (the differentiator)
 
-- **Now:** 22 tools (11 read-only + 11 acting, including `get_distilled_dom`, `get_element_handles`,
-  `click`, `type_text` and `wait_for_navigation`), the L0
+- **Now:** 21 tools served of 22 declared (11 read-only + 11 acting; `type_text` is declared and **not served**,
+  §4.N), including `get_distilled_dom`, `get_element_handles`, `click` and `wait_for_navigation`, the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
   SSE event stream (6 events, profile-scoped), CDP opt-in, and profile isolation that has been **measured**.
   A security review exists with its findings on record.
@@ -352,9 +352,33 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   (which is why a page sees `isTrusted === true`, and why the script fallback was refused). A separate
   `get_accessibility_tree` is deliberately **not** built: CEF's AX tree is unreachable, so it would be a second
   DOM-derived element list under a different name.
-  **Unverified, plainly:** nothing has been run against a live page. The scripts' logic is verified under
-  `node` against a stub DOM — with the *real* script bytes extracted from the Swift source — but layout, CEF's
-  input delivery, `isTrusted`, and text insertion from a `.char` event are reasoning until item 1 of §8.
+- **Measured, live** — §8 item 1 is closed for this family. `click` on a handle makes the page's own handler
+  report **`isTrusted === true`**; a **stale** handle after a navigation is refused with a typed error and no
+  coordinate is guessed; `get_distilled_dom` returns the fixture's title, lang, headings and links; and a
+  `display:none` element is **absent** from the handle list (the positive-area rule).
+- **The acting verbs refuse a page that is not displayed** (`AgentPageActionError.notDisplayed`). CEF delivers
+  synthetic input only to a web view it is *presenting*, so input to a tab in another space — or to a
+  **background tab inside a displayed pane** — is dropped by the renderer. Before this check the call returned
+  **success anyway** (a handle, a role, a point) while nothing arrived, which is the silent-lie class this
+  project keeps deleting. The remedy named in the error is that *the person* brings the space forward, because
+  the session deliberately has no verb that takes their focus. **Reads are exempt on purpose** — they work on
+  non-displayed tabs, measured in the same session that found the bug.
+- **A restored tab has no live browser until its space is displayed.** After a relaunch `list_tabs` lists the
+  tab but every call against it fails with `noBrowser`; the browser is created when a tab is *shown*, not when
+  it is decoded from the workspace. So the two refusals are ordered and both honest: `noBrowser` (nothing has
+  ever displayed it) precedes `notDisplayed` (it has a browser and its pane is not showing). `noBrowser`'s
+  advice is true — navigating a browserless tab does create one.
+- **`type_text` does not type, and is therefore declared but not served.** Its key events never reach the
+  renderer: the page observes **no key event at all** — not on the target field, not on the document, not even
+  untrusted — while a synthetic mouse click in the same session produces a trusted one. Four hypotheses were
+  eliminated against a running browser: the event type (`RAWKEYDOWN` and `KEYDOWN` both fail), the payload (a
+  key-down carrying its character changes nothing), DOM focus (`activeElement` *was* the target field), and the
+  app being off-key (the window was confirmed frontmost). The sequence in the code is corrected to
+  `KEYDOWN → CHAR → KEYUP` with the character on the key-down, because that is closer to the kit's own working
+  path than what it replaced — but it is **unverified**, so the verb is withheld from `tools/list`
+  (`ToolCatalog.unimplemented`) rather than reporting *"Typed N characters"* for an action the page never saw.
+  Non-ASCII and IME composition remain documented limits regardless. Separately, `sendClick` now takes the
+  window's **first responder** — a real behavioural change inside the window that nobody has watched yet.
 - **Missing and required, in order of what makes it *useful*:**
   - the two remaining deferred events (`title_changed`, `download_started`).
   - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in

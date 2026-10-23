@@ -279,16 +279,40 @@ final class ToolCatalogTests: XCTestCase {
         )
     }
 
+    /// A tool can be **declared and not served**. `type_text` is: it reported success while the renderer
+    /// received nothing (see `ToolCatalog.unimplemented`). The descriptor stays so the roadmap remains
+    /// visible, and the name must not appear in `tools/list` — an agent cannot be misled by a verb it cannot
+    /// see. This test is what keeps those two facts from drifting apart.
+    func testADeclaredButUnservedToolIsKeptOutOfTheCatalogue() {
+        XCTAssertTrue(
+            ToolCatalog.acting.contains { $0.name == "type_text" },
+            "the descriptor stays declared, so the fix is a deletion from `unimplemented` rather than a rewrite"
+        )
+        XCTAssertFalse(
+            ToolCatalog.all.contains { $0.name == "type_text" },
+            "and it must not be served while it cannot do what its description says"
+        )
+        for name in ToolCatalog.unimplemented {
+            XCTAssertTrue(
+                (ToolCatalog.readOnly + ToolCatalog.acting).contains { $0.name == name },
+                "\(name) is in `unimplemented` but is not a declared tool — a typo would silently serve nothing"
+            )
+        }
+    }
+
     /// The split is the point of W4: `readOnly` must keep meaning "nothing here changes the browser"
     /// even though the same server now serves mutating verbs.
     func testAllIsReadOnlyThenActingAndReadOnlyStaysReadOnly() {
         XCTAssertEqual(
             ToolCatalog.all.map(\.name),
-            ToolCatalog.readOnly.map(\.name) + ToolCatalog.acting.map(\.name),
-            "all is the concatenation the server serves, in read-only-then-acting order"
+            (ToolCatalog.readOnly + ToolCatalog.acting)
+                .map(\.name)
+                .filter { !ToolCatalog.unimplemented.contains($0) },
+            "all is the concatenation the server serves, in read-only-then-acting order, minus what is declared but not served"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, ToolCatalog.readOnly.count + ToolCatalog.acting.count,
+            ToolCatalog.all.count,
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count - ToolCatalog.unimplemented.count,
             "a duplicated name would appear twice in tools/list"
         )
         XCTAssertEqual(

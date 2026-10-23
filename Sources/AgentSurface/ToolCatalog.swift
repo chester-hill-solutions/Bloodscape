@@ -254,8 +254,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "click",
             title: "Click an element",
-            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."}},"required":["tab_id","handle"]}"#,
+            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. Refused unless the tab is the selected tab of a pane in the window's active space: CEF delivers input only to a displayed page.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be the selected tab of a pane in the window's active space — a tab in another space, or a background tab behind a pane, is refused, because CEF delivers input only to a displayed page and the person has to bring it forward."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."}},"required":["tab_id","handle"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived at click time,
             // so a mis-click is diagnosable — and both are page-authored, which is why this is flagged.
             returnsPageContent: true
@@ -263,8 +263,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "type_text",
             title: "Type into an element",
-            summary: "Type text into an element a tab's page offers, one character per key event — non-ASCII and input-method composition are not reliable, and whether the element is editable is not checked.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"handle":{"type":"string","description":"The element to type into, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"text":{"type":"string","description":"The characters to send, one key event each. Non-ASCII is not reliable and IME composition is not simulated; typing into a non-editable element is a no-op the page performs."}},"required":["tab_id","handle","text"]}"#,
+            summary: "Type text into an element a tab's page offers, one key-press sequence per character — non-ASCII and input-method composition are not reliable, and whether the element is editable is not checked. Refused unless the tab is the selected tab of a pane in the window's active space: CEF delivers input only to a displayed page.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be the selected tab of a pane in the window's active space — a tab in another space, or a background tab behind a pane, is refused, because CEF delivers input only to a displayed page and the person has to bring it forward."},"handle":{"type":"string","description":"The element to type into, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"text":{"type":"string","description":"The characters to type, one raw key-down + character + key-up sequence each. Non-ASCII is not reliable and IME composition is not simulated; typing into a non-editable element is a no-op the page performs."}},"required":["tab_id","handle","text"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived before typing,
             // which are page-authored — the same warning the other page-acting verb carries.
             returnsPageContent: true
@@ -319,7 +319,35 @@ public enum ToolCatalog {
     /// The two arrays stay separate and this is only their concatenation, so `readOnly` keeps meaning
     /// what its name says while a server that wants the whole surface has one list to serve. Order is
     /// `readOnly` followed by `acting`, and is part of the contract `tools/list` returns.
-    public static let all: [ToolDescriptor] = readOnly + acting
+    /// Tools whose descriptor is kept but which are **not served**.
+    ///
+    /// The command side has carried a set like this since the menus were caught drawing 26 unimplemented
+    /// items *enabled* (`CommandCatalog.unimplemented`); this is the same idea on the tool side, and for the
+    /// same reason: a surface that offers something it cannot do teaches its caller to distrust the surface.
+    ///
+    /// `type_text` is here because it **reports success and delivers nothing**. It sends CEF key events, and a
+    /// live gate walk found the page observing none at all — not on the field, not on the document, not even
+    /// untrusted — while a synthetic mouse click in the same session produced a trusted event. Four hypotheses
+    /// were then tested against a running browser and eliminated: the event type (`KEYEVENT_RAWKEYDOWN` and
+    /// `KEYEVENT_KEYDOWN` both deliver nothing), the payload (a key-down carrying its character changes
+    /// nothing), DOM focus (`activeElement` was the target field), and the app being off-key (the window was
+    /// confirmed frontmost). What survives is that CEF's injected-key path does not reach the renderer in this
+    /// configuration.
+    ///
+    /// Until that is understood, the honest answer is *"Unknown tool"* rather than a handle, a role and a
+    /// character count describing an action that did not happen. Nothing else changes: the descriptor and the
+    /// engine code stay, so the fix is a one-line deletion from this set.
+    ///
+    /// **Maintenance rule, the same as the commands':** delete the name from this set when typing
+    /// demonstrably reaches a page; delete the descriptor from `acting` if the spike is abandoned instead.
+    public static let unimplemented: Set<String> = ["type_text"]
+
+    /// Everything the MCP server will serve, in the documented order.
+    ///
+    /// The filter is the whole enforcement: `MCPServer` refuses any name it was not handed, so a tool that is
+    /// absent here answers "Unknown tool" and cannot be called at all.
+    public static let all: [ToolDescriptor] =
+        (readOnly + acting).filter { !unimplemented.contains($0.name) }
 
     /// Tools that take no arguments, for tests and for the `capabilities` tool.
     ///

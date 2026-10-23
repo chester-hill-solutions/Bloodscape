@@ -43,13 +43,19 @@ public struct EngineKeyModifiers: OptionSet, Sendable {
 
 /// One keyboard event for a page, expressed in the seam's terms.
 ///
-/// A single type covers all three of CEF's key phases rather than three methods, because the phase is
+/// A single type covers all four of CEF's key phases rather than four methods, because the phase is
 /// the *least* interesting thing about a key and the fields are the same for each:
 ///
+///   * ``Kind/rawKeyDown`` — a physical key pressed, **without** producing a character. This is the
+///     phase that opens CEF's documented text-input sequence (`rawKeyDown → char → keyUp`); the seam
+///     could not express it before, so a text-input path could send a lone character event with no
+///     key-down before it. ``keyCode`` carries it.
 ///   * ``Kind/char`` — a character inserted. This is the event that types text; ``character`` carries
 ///     it and the key code is ignored.
-///   * ``Kind/keyDown`` / ``Kind/keyUp`` — a physical key pressed or released, which is what a page's
-///     `keydown`/`keyup` listeners see. ``keyCode`` carries it.
+///   * ``Kind/keyDown`` — a physical key pressed whose press is expected to produce a character; kept
+///     distinct from ``Kind/rawKeyDown`` because the two are different CEF event types and a backend
+///     must be able to say which one it means rather than have the seam guess.
+///   * ``Kind/keyUp`` — a physical key released, which is what a page's `keyup` listener sees.
 ///
 /// ``keyCode`` is the **DOM / virtual key code**, which is the value CEF's `windows_key_code` field
 /// carries and the one Chromium uses to decide which key a page saw. It is deliberately **not** a
@@ -58,11 +64,15 @@ public struct EngineKeyModifiers: OptionSet, Sendable {
 /// CEF field so the seam does not mention the backend at all — what it *means* is underneath.
 ///
 /// ``character`` is what the event inserts, and is empty for a key that inserts nothing (every `keyUp`,
-/// and a `keyDown` for a control key). It is a `String` rather than a `Character` so an empty value is
-/// as ordinary as a non-empty one, which is what "this key inserts nothing" has to be able to say.
+/// a `rawKeyDown`, and a `keyDown` for a control key). It is a `String` rather than a `Character` so an
+/// empty value is as ordinary as a non-empty one, which is what "this key inserts nothing" has to be
+/// able to say.
 public struct EngineKeyEvent: Sendable, Equatable {
     /// Which phase of a keystroke this is.
     public enum Kind: Sendable {
+        /// A key pressed without producing a character — the phase that opens a text-input sequence.
+        case rawKeyDown
+        /// A physical key pressed whose press is expected to produce a character.
         case keyDown
         case keyUp
         case char

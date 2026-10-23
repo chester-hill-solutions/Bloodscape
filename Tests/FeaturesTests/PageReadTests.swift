@@ -74,6 +74,28 @@ struct PageReadTests {
         )
     }
 
+    /// The **acting** verbs refuse a tab that is not displayed; a read must not, and this is the test that
+    /// keeps the two apart. The agent's space here is not the window's active one and no pane shows the tab,
+    /// so the read is working on exactly the state the acting verbs now refuse — and it still answers.
+    @Test("a read works on a tab that is not displayed, unlike the acting verbs")
+    func readsANonDisplayedTab() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].pageText = "still readable"
+
+        // Precondition of the contrast: nothing is displaying this tab.
+        #expect(
+            harness.controller.activeSpace?.content.contains { $0.itemID == harness.agentTab } != true,
+            "the harness must leave the agent's tab undisplayed for this contrast to mean anything"
+        )
+
+        let page = try await harness.controller.agentPageText(
+            itemID: harness.agentTab, maxBytes: 1024, timeout: .seconds(1)
+        )
+
+        #expect(page.text == "still readable", "a read is not gated on the tab being displayed")
+    }
+
     @Test("a page longer than the budget is a prefix, and says so")
     func reportsTruncation() async throws {
         let harness = makeController()

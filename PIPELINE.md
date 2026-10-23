@@ -149,6 +149,7 @@ knowing — is described in [`HANDOVER.md`](HANDOVER.md) §4.N rather than repea
 |---|---|---|---|
 | S16 | **`title_changed`** and **`download_started`.** §5 defers them to "the surface that gives them meaning"; ship each with that argument written down, or keep deferring it with the argument written down. | 2 deferred events | S |
 | S18 | **SR-4** — the page-read relay matches by nonce alone. Needs the matching moved somewhere testable, which is why it waits. | SR-4 | S |
+| S27 | **`type_text` does not type.** Its key events never reach the renderer (four hypotheses eliminated — `HANDOVER.md` §4.N), so the verb is withheld from `tools/list` rather than reporting success. Next instrument: **CDP as a reference** for whether *any* synthetic key reaches this renderer. | `ToolCatalog.unimplemented` | M |
 
 ### P3 — features (each is a milestone, not an increment)
 

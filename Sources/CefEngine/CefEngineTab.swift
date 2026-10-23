@@ -291,15 +291,18 @@ final class CefEngineTab: EngineTab {
     ///
     /// The mapping, field by field:
     ///
-    ///   * ``EngineKeyEvent/Kind`` selects CEF's event type — `.keyDown → KEYEVENT_KEYDOWN`,
-    ///     `.keyUp → KEYEVENT_KEYUP`, `.char → KEYEVENT_CHAR` (the one that inserts text).
+    ///   * ``EngineKeyEvent/Kind`` selects CEF's event type — `.rawKeyDown → KEYEVENT_RAWKEYDOWN`,
+    ///     `.keyDown → KEYEVENT_KEYDOWN`, `.keyUp → KEYEVENT_KEYUP`, `.char → KEYEVENT_CHAR` (the one
+    ///     that inserts text). The four are distinct CEF types (`cef_types.h`, `cef_key_event_type_t`),
+    ///     which is why the seam carries four phases rather than collapsing the two key-downs into one.
     ///   * ``EngineKeyEvent/character`` becomes CEF's `character` **and** `unmodified_character`, both
     ///     `char16_t`: one UTF-16 code unit. A character outside the Basic Multilingual Plane is a
     ///     surrogate pair and cannot fit one field, which is one of the documented reasons non-ASCII
     ///     input through this path is unreliable — it is a limit of the field, not a choice here.
-    ///   * ``EngineKeyEvent/keyCode`` becomes `windows_key_code`, the DOM key code Chromium acts on.
-    ///     `native_key_code` is deliberately left `0`: it is a *platform* code, and a synthetic one would
-    ///     be a guess with nothing behind it.
+    ///   * ``EngineKeyEvent/keyCode`` becomes `windows_key_code`, the DOM key code Chromium acts on
+    ///     (`cef_types.h`: *"The Windows key code for the key event. This value is used by the DOM
+    ///     specification."*). `native_key_code` is deliberately left `0`: it is a *platform* code, and a
+    ///     synthetic one would be a guess with nothing behind it.
     ///   * ``EngineKeyEvent/modifiers`` becomes the `cef_event_flags_t` bitmask.
     func sendKey(_ event: EngineKeyEvent) {
         var raw = cef_key_event_t()
@@ -318,8 +321,17 @@ final class CefEngineTab: EngineTab {
     /// matters. Focus is taken first, a move is sent before the press, and then the press and release —
     /// mirroring the host view's own `mouseDown`/`mouseUp` so a synthetic click produces the same sequence
     /// a real one does, rather than a press that arrives at a point the page never saw the pointer reach.
+    ///
+    /// Focus is taken in **both** the ways the kit's own host view takes it on a real mouse-down
+    /// (`CefSwiftUI`'s `CefMetalHostView.mouseDown`): the view is made the window's first responder *and*
+    /// CEF is told. `setFocus(true)` alone tells CEF the browser has focus, but on macOS the keyboard
+    /// events that follow a synthetic mouse-down can still be dropped while the view is not the
+    /// responder — the second of the two candidate mechanisms behind `type_text` delivering nothing. The
+    /// responder change is a fact of the click, the way a real click is: it does not activate the app or
+    /// raise the window, so it cannot pull focus to a person's screen from elsewhere.
     func sendClick(at point: EnginePoint, clickCount: Int) {
         let cgPoint = CGPoint(x: point.x, y: point.y)
+        view.window?.makeFirstResponder(view)
         browser.setFocus(true)
         browser.sendMouseMove(to: cgPoint, modifiers: 0)
         browser.sendMouseDown(at: cgPoint, button: .left, clickCount: clickCount, modifiers: 0)
@@ -329,6 +341,7 @@ final class CefEngineTab: EngineTab {
     /// The CEF event type for a seam key phase.
     private static func cefKeyType(_ kind: EngineKeyEvent.Kind) -> cef_key_event_type_t {
         switch kind {
+        case .rawKeyDown: KEYEVENT_RAWKEYDOWN
         case .keyDown: KEYEVENT_KEYDOWN
         case .keyUp: KEYEVENT_KEYUP
         case .char: KEYEVENT_CHAR
