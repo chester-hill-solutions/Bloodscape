@@ -652,6 +652,14 @@ Every one of these was measured the hard way. They are here so they are not re-l
   claimed here. It is upstream, a fix under `.build/checkouts` is re-resolved away, and a data race in the
   engine wrapper is exactly the kind of flakiness that would be blamed on this app. Watch it, and report it
   upstream rather than working around it.
+- **`set frontmost` is not a guarantee, and a synthesised key goes wherever the frontmost window actually is.**
+  AppleScript's `set frontmost of (first process whose unix id is …) to true` **races a person** and loses
+  silently. One run typed ⌘1/⌘2/⌘3/⌘F into a different application altogether, and a region capture then
+  photographed that application's window — `screencapture -R` takes a screen **region**, not a window, so it has
+  no idea whose pixels it is copying. The fix is to *prove* frontmost-ness rather than request it: read
+  `unix id of first process whose frontmost is true` immediately before **every** key and **every** capture, and
+  skip — loudly — when it is not ours. Compare the **unix id**, never the name: two CrabApp instances run side by
+  side and the name cannot tell them apart.
 
 ---
 
@@ -700,11 +708,22 @@ The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
 items 1 and 10 are the same thing seen twice — both need a window, which no agent can open. This list gets a
 full pass at the wave's integration step rather than a half-pass now.
 
-1. **Verify Wave 1 in a running window.** The one item no agent can do: launch the app and confirm the find
-   bar receives focus, ⌘1–⌘9, mute and the toolbar toggle do what they say, the cheat-sheet and the sidebar
-   reveal render, and `get_distilled_dom` returns real structure from a real page (`spike/tools/cdp-drive.mjs`
-   is the page-level check). Everything below is worth less than this, because until it is done a dozen
-   landed claims are reasoned rather than measured.
+1. **Verify Wave 1 in a running window — partly done, and its premise was wrong.** It said *"the one item no
+   agent can do: launch the app"*. An agent **can** open a window: a scratch instance made with `CRAB_SUPPORT_DIR`
+   coexists with the person's, because Chromium's singleton lock is per-directory. What an agent cannot do is
+   *drive* one reliably while somebody else is using the machine — synthesised keys race them for the frontmost
+   window and lose **silently**, which is how one run typed into the wrong application entirely (§6).
+   **Measured green:** `get_distilled_dom` returns real structure from a real page — title, `lang`, headings and
+   links — with no input involved, so nothing can skew it; and **⌘1 and ⌘2 move the model's selected tab to the
+   tab they name**, confirmed by the *change* rather than by a match (a match alone proves nothing: the third
+   chord's target was already selected, which is exactly how a self-check lies).
+   **Unresolved, and measured:** ⌘F produced **no visible find bar** while keys were demonstrably arriving in the
+   same run, and the bar renders top-**trailing** over the panes — inside the captured frame. That is either a
+   defect or a swallowed key, and it needs a quiet machine to separate them; it is precisely the kind of thing
+   this item exists to catch. **Still owed, for the same reason:** mute, the toolbar toggle, the cheat-sheet and
+   the sidebar reveal — all menu-only or shortcut commands needing the same synthetic input. The instrument now
+   refuses to send a key unless it can prove our own process is frontmost, so a future run reports *inconclusive*
+   instead of typing into somebody's session.
 2. **The L1/L2 injection-detection layer and its eval harness** (§12) — the safety work the acting surface
    makes urgent, because `click` and `type_text` are the first verbs whose *input* a page can influence. Every
    payload that works becomes a permanent test; that harness does not exist yet.
