@@ -67,9 +67,10 @@ README by `check.sh` itself (the count is derived by `scripts/test-count.sh`; ha
 stale once and are now a failing gate). **What red means:** read the gate's own output — each script
 explains the class of regression it guards, because a gate whose failure mode is unclear gets bypassed.
 
-Persistence lives in `~/Library/Application Support/crab-browser/` — `workspace.json` (delete for a fresh
-start), `history.json`, `downloads.json`, `settings.json`, `audit.jsonl`, `chrome_debug.log`,
-`agent-surface.json`. CEF ignores `SIGTERM`: kill it with `pkill -9 -f CrabApp`.
+Persistence lives in `~/Library/Application Support/crab-browser/` (or `CRAB_SUPPORT_DIR`, below) —
+`workspace.json` (delete for a fresh start), `history.json`, `downloads.json`, `settings.json`,
+`audit.jsonl`, `chrome_debug.log`, `agent-surface.json`. CEF ignores `SIGTERM`: kill it with
+`pkill -9 -f CrabApp`.
 
 ### Driving it as an agent
 
@@ -82,7 +83,30 @@ swift build --product crab-mcp
 ```sh
 CRAB_AGENT_HTTP=1 open dist/CrabScape.app   # tier 2: loopback port + a token shown ONCE in Settings
 CRAB_CDP=1 open dist/CrabScape.app          # DevTools protocol, off by default, UNAUTHENTICATED
+CRAB_SUPPORT_DIR=/tmp/crab-verify open dist/CrabScape.app   # run against a throwaway directory
 ```
+
+**`CRAB_SUPPORT_DIR` relocates everything this app persists** — workspace, history, downloads, settings, the
+engine's cache and cookies, the audit log, the socket and `agent-surface.json` — for one launch. It is
+deliberately **not a product feature**: nothing in the shipped app sets it. It exists so a *risky* check can
+run against a copy instead of the real workspace, which the risk table (§6) promises never to touch — the
+schema v3→v4 migration against a real v3 file, a corrupt-file launch, a fresh-state launch, the `.column`
+arrangement's rendering. The migration check, concretely:
+
+```sh
+mkdir -p /tmp/crab-verify
+cp ~/Library/Application\ Support/crab-browser/workspace.json /tmp/crab-verify/
+CRAB_SUPPORT_DIR=/tmp/crab-verify open dist/CrabScape.app
+```
+
+The value must be an **absolute** path and may not name the real directory. An empty, relative, or
+unusable value — one that cannot be created and written — is **refused with a line on stderr**, and the
+app falls back to the real directory. That loudness differs from `CRAB_CDP` and `CRAB_AGENT_HTTP` on
+purpose. Those are silent by design because their safe state is also their visible state (an off switch
+is off); here the safe state and the requested one look identical, so *silently* using the real workspace
+while somebody believes they pointed at a scratch copy is how a destructive check runs against the
+original. `crab-mcp` resolves the directory the same way (`SupportDirectory`), so a client launched in the
+same environment finds the scratch browser.
 
 ### How to verify anything you do not believe
 

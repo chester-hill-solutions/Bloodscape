@@ -1,3 +1,4 @@
+import BaseKit
 import EngineBridge
 import Foundation
 
@@ -99,11 +100,13 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
     }
 
     /// The default location, alongside `workspace.json`.
+    ///
+    /// Derived from `SupportDirectory` rather than recomputed, so `crab-mcp` and the app agree on
+    /// where the file is — including when `CRAB_SUPPORT_DIR` relocates the support directory for a
+    /// scratch launch. A client looking in the real directory while the browser wrote to a scratch
+    /// one would report "no browser running" against a browser that is running.
     public static func defaultURL() -> URL {
-        let support = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("crab-browser", isDirectory: true)
-        return support.appendingPathComponent(fileName)
+        SupportDirectory.resolved.appendingPathComponent(fileName)
     }
 
     public func save(to url: URL) throws {

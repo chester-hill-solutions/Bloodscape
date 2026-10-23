@@ -160,17 +160,17 @@ struct CrabMain: CefSwiftApp {
 }
 
 extension CrabMain {
-    /// Where everything this app persists lives: workspace, cache, settings, discovery files. One
-    /// definition, because the CEF configuration and the controller must agree about it and two
-    /// copies of a path literal is how they stop agreeing.
+    /// Where everything this app persists lives: workspace, cache, settings, discovery files.
+    ///
+    /// The definition lives in `BaseKit.SupportDirectory` — so that `crab-mcp`, which has no
+    /// composition root, resolves the *same* directory, and so the `CRAB_SUPPORT_DIR` override for a
+    /// risky verification launch relocates the app and its client together. This is a computed alias
+    /// rather than a second copy, because two copies of a path literal is how they stop agreeing (the
+    /// CEF configuration and the controller must agree about it).
     /// `nonisolated` because the CEF configuration is built before the app is running: it is read by
     /// `CrabMain.cefConfiguration` from a nonisolated context, and the path has nothing actor-bound
     /// about it.
-    nonisolated static var supportDirectory: URL {
-        FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("crab-browser", isDirectory: true)
-    }
+    nonisolated static var supportDirectory: URL { SupportDirectory.resolved }
 }
 
 extension EngineConfiguration {

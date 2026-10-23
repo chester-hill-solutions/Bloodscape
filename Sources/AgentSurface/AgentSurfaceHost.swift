@@ -1163,7 +1163,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             startedAt: startInstant
         )
         do {
-            try record.save(to: AgentSurfaceDiscovery.defaultURL())
+            // Written where the host was *told* to write, not to a global default. The socket, the
+            // audit log and the discovery file must all follow the same configured directory — with
+            // `CRAB_SUPPORT_DIR` set, a discovery file in the real directory would advertise a
+            // scratch socket and send a client to nothing.
+            try record.save(
+                to: configuration.supportDirectory.appendingPathComponent(AgentSurfaceDiscovery.fileName)
+            )
         } catch {
             log("could not publish the discovery file: \(error)")
             return
