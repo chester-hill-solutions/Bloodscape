@@ -108,34 +108,64 @@ struct BrowserControllerTests {
 
     /// ⌃⇥ and ⌃⇧⇥ — two of the eight shortcuts the catalogue advertised and nothing honoured.
     ///
-    /// Panes are the unit because a pane is what the space is *showing*: cycling into a sidebar row that
-    /// no pane displays would move the highlight to nothing.
-    @Test("next and previous tab cycle the active pane, and wrap at both ends")
+    /// The unit is the space's **unpinned tab**, which is the decision that settled the fork this file
+    /// used to carry: ⌘1…⌘9 address that list, so the cycle walks it too. The old reading — panes —
+    /// answered "Only one tab" for a space with one pane and several tabs, which is the ordinary shape
+    /// and the opposite of what ⌃⇥ means anywhere else.
+    @Test("next and previous tab cycle the sidebar's tabs, and wrap at both ends")
     func cyclingTabs() throws {
         let (controller, _) = makeController()
         controller.openTab(url: nil)
         controller.openTab(url: nil)
-        let panes = controller.panes.map(\.id)
-        #expect(panes.count == 3, "the bootstrapped tab plus two opened ones")
-        #expect(controller.activePane?.id == panes[2], "a newly opened tab becomes the active pane")
+        let tabs = try #require(controller.activeSpace?.unpinned.map(\.id))
+        #expect(tabs.count == 3, "the bootstrapped tab plus two opened ones")
+        #expect(controller.activePane?.itemID == tabs[2], "a newly opened tab becomes the active pane")
 
         controller.perform(CommandID("cmd.nextTab"))
-        #expect(controller.activePane?.id == panes[0], "next wraps past the last pane")
+        #expect(controller.activePane?.itemID == tabs[0], "next wraps past the last tab")
 
         controller.perform(CommandID("cmd.previousTab"))
-        #expect(controller.activePane?.id == panes[2], "previous wraps back past the first")
+        #expect(controller.activePane?.itemID == tabs[2], "previous wraps back past the first")
+    }
+
+    /// The case that settled the fork: **one pane, three tabs.** Under the old reading this answered
+    /// "Only one tab", which is the one thing ⌃⇥ must never say in a browser that has tabs.
+    ///
+    /// The workspace is built by hand rather than with `openTab`, because `openTab` gives each tab its
+    /// own pane — and this test exists precisely to show that the pane count is not what decides the
+    /// cycle.
+    @Test("next tab moves between tabs even when the space shows a single pane")
+    func cyclingTabsWithOnePane() throws {
+        var workspace = Workspace.bootstrap(defaultProfileID: .mint())
+        let windowID = try #require(workspace.windows.first?.id)
+        let spaceID = try #require(workspace.windows.first?.spaces.first?.id)
+        workspace.updateSpace(spaceID) { space in
+            for host in ["https://two.example", "https://three.example"] {
+                space.append(SidebarItem(content: .tab(TabContent(url: URL(string: host)!))), to: .unpinned)
+            }
+        }
+        let controller = BrowserController(engine: FakeEngine(), workspace: workspace, windowID: windowID)
+        let tabs = try #require(controller.activeSpace?.unpinned.map(\.id))
+        #expect(tabs.count == 3)
+        #expect(controller.panes.count == 1, "the premise: one pane, three tabs")
+        #expect(controller.activePane?.itemID == tabs[0])
+
+        controller.perform(CommandID("cmd.nextTab"))
+
+        #expect(controller.panes.count == 1, "cycling a tab must not invent a pane")
+        #expect(controller.activePane?.itemID == tabs[1], "⌃⇥ moves to the next tab, not to nothing")
     }
 
     /// The other end of the same rule: with nothing to cycle to, the command says so rather than
     /// appearing to do nothing — the same call `cycleSpace` makes for a single-space window.
-    @Test("next tab with one pane changes nothing and says so")
-    func cyclingTabsWithOnePane() throws {
+    @Test("next tab with one tab changes nothing and says so")
+    func cyclingTabsWithOneTab() throws {
         let (controller, _) = makeController()
-        let onlyPane = try #require(controller.activePane?.id)
+        let only = try #require(controller.activePane?.itemID)
 
         controller.perform(CommandID("cmd.nextTab"))
 
-        #expect(controller.activePane?.id == onlyPane)
+        #expect(controller.activePane?.itemID == only)
     }
 
     /// Escape while editing, and a click away from a half-typed address, both mean "never mind". Without

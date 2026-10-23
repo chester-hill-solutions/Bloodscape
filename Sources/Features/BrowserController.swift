@@ -1232,28 +1232,36 @@ public final class BrowserController {
         select(space: window.spaces[next].id)
     }
 
-    /// Cycles the active pane among the **active space's** panes: what ⌃⇥ and ⌃⇧⇥ perform.
+    /// Cycles the **active tab** within the active space's unpinned tier: what ⌃⇥ and ⌃⇧⇥ perform.
     ///
-    /// Panes rather than sidebar rows, deliberately. A pane is what the space is *showing*, and "next
-    /// tab" in every browser moves between the things on screen; a sidebar row with no pane has nowhere
-    /// to move to, and activating a pane that is not there is not a switch. It also keeps this and
-    /// ``cycleSpace(by:)`` symmetric — both move the thing the window is displaying, one level apart.
+    /// It walks the same list ``selectTab(at:)`` addresses, which is the decision that settled the fork
+    /// this file used to carry: ⌃⇥ and ⌘1…⌘9 both mean "the tabs you can see in the sidebar", so a
+    /// number and a cycle agree about what a tab *is*. The earlier reading — that a **pane** is the unit,
+    /// because a pane is what the space is showing — had ⌃⇥ answer "Only one tab" whenever a space held
+    /// one pane and several tabs, which is the ordinary case and the opposite of what ⌃⇥ means in every
+    /// other browser. The cost is stated rather than hidden: with a split open, ⌃⇥ moves the *tab* the
+    /// active pane shows instead of moving focus between panes. Pane focus has no key today (clicking a
+    /// pane focuses it) and wants its own binding when splits are worth one.
     ///
-    /// **Deliberately a different list from ``selectTab(at:)``'s**, and the difference is recorded in
-    /// `HANDOVER.md` §7 rather than papered over: ⌃⇥ moves between what is *on screen* (panes), while
-    /// ⌘1…⌘9 name *sidebar rows*. With one pane and several tabs the two therefore disagree — ⌃⇥ says
-    /// "Only one tab" while ⌘3 shows the third — because whether a split pane is a tab or a viewport is
-    /// a product decision, not an implementation one.
+    /// Selection goes through ``select(item:)`` — the sidebar-click path — for the same reason
+    /// `cycleSpace` goes through `select(space:)`: the omnibox refresh and the active-pane bookkeeping
+    /// live in one place instead of a second copy that drifts from it.
     private func cycleTab(by delta: Int) {
-        guard let space = activeSpace, space.content.count > 1 else {
+        guard let space = activeSpace, space.unpinned.count > 1 else {
             note("Only one tab")
             return
         }
-        let current = space.content.firstIndex { $0.id == space.activePaneID } ?? 0
-        let next = (current + delta + space.content.count) % space.content.count
-        // Through `activate(pane:)`, for the same reason `cycleSpace` goes through `select(space:)`: the
-        // omnibox refresh belongs in one place, not a second copy here that drifts from it.
-        activate(pane: space.content[next].id)
+        // Where we are: the active pane's item, if it is one of the unpinned tabs. A pane showing a
+        // pinned or favourite row is not on this list, so the cycle begins at the first tab for a
+        // forward step and at the last for a backward one — the direction the person asked for, rather
+        // than a fixed end.
+        let next: Int
+        if let current = space.unpinned.firstIndex(where: { $0.id == activePane?.itemID }) {
+            next = (current + delta + space.unpinned.count) % space.unpinned.count
+        } else {
+            next = delta > 0 ? 0 : space.unpinned.count - 1
+        }
+        select(item: space.unpinned[next].id)
     }
 
     /// Selects the tab at a position in the active space's **unpinned** tier — what ⌘1…⌘9 perform.
@@ -1271,8 +1279,8 @@ public final class BrowserController {
     /// Selection goes through ``select(item:)`` — the same path a sidebar click takes — so a tab
     /// already shown in another pane is activated there rather than duplicated into the active one.
     ///
-    /// Note that ``cycleTab(by:)`` (⌃⇥) walks a *different* list on purpose; see its comment and
-    /// `HANDOVER.md` §7.
+    /// ``cycleTab(by:)`` (⌃⇥) walks this **same** list, deliberately: a number and a cycle should agree
+    /// about what a tab is. Its comment carries the decision and its one stated cost.
     private func selectTab(at ordinal: Int) {
         guard let space = activeSpace, !space.unpinned.isEmpty else { return }
         let index = ordinal == 9 ? space.unpinned.count - 1 : ordinal - 1

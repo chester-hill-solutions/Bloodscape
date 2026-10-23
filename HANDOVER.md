@@ -449,6 +449,7 @@ Every one of these was measured the hard way. They are here so they are not re-l
 | — | **D1** ephemeral CDP port read from CEF's own file. **D2** in-house deterministic L0 in Swift (no OPA/Cedar). **D3** provenance on every result. |
 | — | **App Sandbox off** (like Arc). Bundle id `com.chesterhillsolutions.crabscape`. |
 | — | **No telemetry.** (Which is also why §5.4 — nothing is measured — is a problem to solve another way.) |
+| — | **⌃⇥/⌃⇧⇥ and ⌘1…⌘9 both address the sidebar's unpinned tabs.** The unit of "tab" is therefore what a person can *see*, and the cost is stated: with a split open, ⌃⇥ switches the tab the active pane shows rather than moving focus between panes. Pane **focus** has no key (clicking a pane focuses it) and wants its own binding when splits are worth one — which is a decision to make then, not a gap now. |
 
 **Open — needs the maintainer, not more code:**
 
@@ -464,13 +465,6 @@ Every one of these was measured the hard way. They are here so they are not re-l
 5. **How do we learn about crashes** with no telemetry? Opt-in crash reports, a local log a person can
    attach, or nothing.
 6. **What is the first-run experience?** Today: one blank tab and a menu of 27 disabled items.
-7. **Are ⌃⇥ and ⌘1…⌘9 the same list?** They are **not**, and this is the one product decision Wave 1
-   surfaced and left open. ⌃⇥ cycles **panes** (`cycleTab`) and deliberately says "Only one tab" when a
-   space has one; ⌘1…⌘9 name **sidebar rows** (`selectTab(at:)`, the unpinned tier). With one pane and five
-   tabs the two therefore disagree, and a Chrome user will press ⌃⇥ and be told there is only one tab. Both
-   behaviours are documented in the code and cross-referenced from each other. The choice is either that
-   **⌃⇥ cycles tabs** — and pane focus wants its own binding when splits mature — or that a numbered key
-   does not address the sidebar tier in this browser's model. Neither is wrong; leaving them disagreeing is.
 
 ---
 
@@ -484,7 +478,9 @@ The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
    reveal render, and `get_distilled_dom` returns real structure from a real page (`spike/tools/cdp-drive.mjs`
    is the page-level check). Everything below is worth less than this, because until it is done a dozen
    landed claims are reasoned rather than measured.
-2. **The ⌃⇥ / ⌘1…⌘9 fork** (§7.7) — decide it, then make the two keys agree.
+2. **The L1/L2 injection-detection layer and its eval harness** (§12) — the safety work the acting surface
+   makes urgent, because `click` and `type_text` are the first verbs whose *input* a page can influence. Every
+   payload that works becomes a permanent test; that harness does not exist yet.
 3. **Addressable element handles** (S13). The hard part is *stability across calls*, and that is the part to
    design before writing any of it.
 4. **`click` / `type_text`** (S14) over those handles, with the CEF-free input event type the seam needs.
