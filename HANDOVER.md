@@ -497,6 +497,18 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   the view is first responder (measured), while CEF's **programmatic `sendKeyEvent`** does not. Two paths, and
   the fault is in the second: read that call against CEF's own requirements (host focus via `SetFocus`, and the
   struct's `windows_key_code` / `native_key_code` / `unmodified_text` / `text`) before reaching for CDP.
+- **And the read found it: one field, left deliberately unset.** Comparing our event construction against the
+  kit's **own working key path** (`CefSwiftUI`'s `makeKeyEvent(_:)`, the one a real keystroke uses) field by
+  field, for a printable character the two agree on everything except one thing:
+  `e.native_key_code = Int32(event.keyCode)` — which the working path always sets, and which this seam does not
+  carry at all (`EngineKeyEvent` has `kind`, `character`, `keyCode`, `modifiers`; the doc comment argument for
+  leaving it `0` is that *"a synthetic one would be a guess with nothing behind it"*). `windows_key_code` was
+  **checked rather than assumed**: our hand-rolled map returns `uppercased.unicodeScalars.first.value`, and the
+  kit's returns exactly that for letters and digits, so the two are identical where it matters. The event
+  *sequence* is identical too (key-down then char, the same two phases the working path sends). So the next
+  slice is narrow and testable: carry a native key code in the seam and set it. A by-product worth fixing in the
+  same pass — our map returns `0` for Return, Tab and the arrows, where the kit has a table, so `type_text` could
+  never send those meaningfully either.
 - **Missing and required, in order of what makes it *useful*:**
   - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in
     CI** with the rule that every payload that ever works becomes a permanent test — **and L3 confirmation
