@@ -125,6 +125,23 @@ Two things to decide early because they're hard to retrofit:
 
 ### Known integration issues
 
+**CEF reports that it cannot create our profile, and the consequence is unmeasured.**
+`ERROR:cef/libcef/browser/chrome/chrome_browser_context.cc:116] Cannot create profile at path
+…/crab-browser/Profiles/Default` appears on **every** launch — including after moving the entire support
+directory aside, so it is not a stale lock, a leftover profile or my relaunch cycles. It was found while
+chasing the read verb (the bridge failure sent me looking at the log at all), and it is recorded here
+rather than in passing because of what it might mean.
+
+**What is unknown, and why it matters:** whether `CefProfile.persistent(name:)` then hands back a usable
+`cef_request_context_t` at all, and therefore whether locked decision 4's *"the agent gets a dedicated
+profile by default"* (`AGENT-SURFACE.md` §6) is actually in force — or whether our tabs are quietly
+sharing a context. Nothing observed so far distinguishes those: pages load, tabs persist, per-profile
+state reads consistently, and the read verb works. That is exactly what makes it worth stating rather than
+assuming: **profile isolation is a security property whose absence looks like nothing at all.**
+
+The next step is cheap and decisive — assert, at startup, which request context the browsers are created
+with, and log the answer next to this line.
+
 **Custom-scheme handlers do not reach our tabs, so CefSwift's JS bridge is unusable for page reads.**
 CEF registers a custom scheme's handler factory per **request context**, and CefSwift's bridge uses the
 *global* function (`cef_register_scheme_handler_factory`, `CefRuntime.swift:222`) — which does not apply
