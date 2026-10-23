@@ -20,18 +20,31 @@ fact — the grant's profile binding, the scope of the acting verbs — it is tu
 which passes its own tests while protecting nothing is the recurring failure mode, and the only
 antidote is an assertion that fails when the rule is absent.
 
-**Verdict.** The transport is in good shape; the boundary that the transport *carries* is not yet the
-boundary the docs describe. Two High findings, neither of which is a bug in the L0 engine — the engine
-is correct — but in how the broker **binds and scopes** what the engine is asked about.
+**Verdict.** The transport is in good shape; the boundary that the transport *carries* was not yet
+the boundary the docs described. Two High findings, neither a bug in the L0 engine — the engine is
+correct — but in how the broker **bound and scoped** what the engine was asked about. **Both have
+since been fixed** (see *Resolution* below); the findings are kept as written, because a review that
+quietly rewrites itself after the fact is not a record of anything.
 
 | # | Severity | Finding | Status |
 |---|---|---|---|
-| SR-1 | **High** | The session grant is bound to the **user's** profile, inverting L0's per-profile rule | Open |
-| SR-2 | **High** | `act:tabs(own)`'s `(own)` is **not enforced** — the tab verbs act on any tab, the user's included | Open (documented gap; now a failing-as-known-issue test) |
+| SR-1 | **High** | The session grant is bound to the **user's** profile, inverting L0's per-profile rule | **Fixed** |
+| SR-2 | **High** | `act:tabs(own)`'s `(own)` is **not enforced** — the tab verbs act on any tab, the user's included | **Fixed** |
 | SR-3 | Medium | Tier-2 sessions never expire; the 4-slot table can be held permanently | Open |
 | SR-4 | Low | The page-read relay matches by nonce only, not by the delivering browser | Open (defence in depth) |
 | SR-5 | Info | The acting grant is minted for every call, on both transports, with no approval step | Intended (§6); recorded |
 | SR-6 | Info | `get_page_text` output is entirely page-controlled | Intended; the label is load-bearing |
+
+**Resolution of the two High findings.** Both were fixed together — as the review argued they had to
+be — in the change this document now sits beside. The grant is bound to the agent's profile (the
+broker's grant is now `AgentSurfaceHost.sessionGrant(for:transport:)`, a function precisely so the
+wiring is testable); the target profile is resolved from the model for any call naming a `tab_id` or
+`space_id` (so L0's rule 3 actually runs); the acting verbs and the page read refuse a tab outside the
+agent's own space; and `list_tabs` defaults to the agent's profile. The regression tests are
+`Tests/FeaturesTests/AgentScopeTests.swift` and `Tests/AgentSurfaceTests/AgentScopeWiringTests.swift` —
+the latter asserting the broker's *inputs* to the engine, which is the thing the engine's own tests
+could not see. The residual, narrower gap (enumeration titles in `list_windows`/`get_active_context`)
+is recorded in `AGENT-SURFACE.md` §6.
 
 ---
 
@@ -115,11 +128,12 @@ space, with a typed error (`AgentActionError.foreignItem` or a name that says *s
 resolved profile as `PolicyRequest.targetProfileID` so L0's rule 3 becomes reachable. Then unwrap the
 `withKnownIssue` markers in `Tests/FeaturesTests/AgentScopeTests.swift`.
 
-**Encoded as a ratchet.** `Tests/FeaturesTests/AgentScopeTests.swift` asserts the *desired* boundary
-(navigate/close/pin on the user's tab must throw) under `withKnownIssue`, so it is green today with
-three recorded known issues and **goes red the moment the boundary lands** until the markers are
-removed. The positive control — the same verbs still work on the agent's own tab — is asserted beside
-them, so a fix that simply banned everything would fail.
+**Encoded as a ratchet, and the ratchet fired.** `Tests/FeaturesTests/AgentScopeTests.swift` asserts
+the boundary — navigate/close/pin/move/read on the user's tab must each throw `foreignItem`
+*specifically*, so a refusal for an unrelated reason cannot pass as a scope fix — plus the positive
+control that the same verbs still work on the agent's own tab. It was written under `withKnownIssue`
+while the gap was open; because swift-testing fails a known issue that does not fire, enforcing the
+boundary turned it red until the wrappers were removed, which is what happened in this change.
 
 ---
 

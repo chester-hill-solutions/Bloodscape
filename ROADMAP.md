@@ -648,14 +648,22 @@ cannot reach the listener (DNS-rebinding and CSRF tests both fail closed). The r
 
 **A review has now been done, and it is in [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md).** The transport
 held under it; the *boundary it carries* did not, and the review is the reason that is now a fact
-rather than a suspicion. Two High findings: **SR-1**, the broker binds the session grant to the
-**user's** profile (`AgentSurfaceHost.swift:437,447`), inverting L0's per-profile rule — the engine is
-correct, the wiring is not, and the engine's own tests could not see it because they build the grant
-themselves; and **SR-2**, `act:tabs(own)`'s `(own)` is not enforced (`BrowserController.swift`), which
-§6 had recorded in prose and which is now also
-`Tests/FeaturesTests/AgentScopeTests.swift` — three `withKnownIssue` cases that go red the moment the
-boundary lands. Doing SR-2's fix without SR-1 would leave the user's profile as the *only* one the
-policy permits, so the two are one change.
+rather than a suspicion. Two High findings: **SR-1**, the broker bound the session grant to the
+**user's** profile, inverting L0's per-profile rule — the engine is correct, the wiring is not, and the
+engine's own tests could not see it because they build the grant themselves; and **SR-2**,
+`act:tabs(own)`'s `(own)` was not enforced, which §6 had recorded in prose. Doing SR-2's fix without
+SR-1 would have left the user's profile as the *only* one the policy permits, so the two were one
+change.
+
+**Both are now fixed, in that one change.** The grant is bound to the agent's profile; the target
+profile is resolved from the model for any call naming a `tab_id`/`space_id` (so rule 3 actually runs);
+the acting verbs and the page read refuse a tab outside the agent's own space; and `list_tabs`
+defaults to the agent's profile. The regression tests are
+`Tests/FeaturesTests/AgentScopeTests.swift` (which began as three `withKnownIssue` cases and went red —
+as designed — the moment the boundary landed) and `Tests/AgentSurfaceTests/AgentScopeWiringTests.swift`
+(which asserts the broker's *inputs*, the thing the engine's own tests could not see). The residual,
+narrower gap — `list_windows`/`get_active_context` still carry the user's active tab *title* — is
+recorded in §6 rather than claimed closed.
 
 This review was written by an **AI agent**, not the author — a genuinely different pair of eyes, and
 not the same as the human review the criterion means. **A human review is still owed**; this narrows
@@ -795,9 +803,10 @@ with the rule that every payload that ever works becomes a permanent test.
    token is in-memory in these builds precisely because the Keychain is unusable unsigned.
 2. **Events/SSE**, the last piece of M5b. `GET /mcp` returns 405 until then — the honest answer rather
    than a half-open socket.
-3. **The independent security review** M5's own exit criteria call for. Every refusal in the boundary
-   has been verified against the running app with raw requests, but verification by the author is not a
-   review, and the criteria say so.
+3. **The security review — done, and it found two High issues; both are now fixed.** See
+   [SECURITY-REVIEW.md](SECURITY-REVIEW.md) and the M5 entry above. **A *human* review is still
+   owed** — the one performed was by a different agent, not a person — and it should start from the
+   documented residual gap (§6, enumeration titles) rather than from scratch.
 
 (Completed since this list was written: M0 EngineBridge, M1 domain + persistence, M2 command registry,
 M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary, M5b the acting verbs

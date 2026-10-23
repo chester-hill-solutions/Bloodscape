@@ -68,6 +68,14 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
     /// A `space_id` naming a space outside the agent's own profile. Refused rather than honoured — see
     /// `BrowserController.agentOpenTab`: a tab in the user's space would be a tab in the user's profile.
     case foreignSpace(SpaceID)
+    /// A tab (or other item) that lives in **someone else's** space — in practice, the user's.
+    ///
+    /// `act:tabs(own)`'s `(own)` is the safety property the grant is named for, and until this case
+    /// existed nothing enforced it: every verb but `open_tab` checked only that the item *existed*,
+    /// so a session could navigate, archive, pin, move or read a tab in the user's logged-in profile.
+    /// `open_tab` was the one verb that got this right, which is exactly why the hole survived — the
+    /// verb an auditor reads first was the correct one. See `SECURITY-REVIEW.md` SR-2.
+    case foreignItem(SidebarItemID)
     case openFailed
     case moveFailed
 
@@ -87,6 +95,8 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
             "This browser has no agent space, so the agent has nowhere of its own to open a tab. Prompt the user to restart it — the space is created at launch."
         case .foreignSpace(let id):
             "Space \(id) belongs to a profile this session is not bound to, so a tab cannot be opened there. Omit space_id to use the agent's own space."
+        case .foreignItem(let id):
+            "Tab \(id) is not in this session's own space, so it cannot be acted on. This session may only act on tabs it opened (its capability is 'act:tabs(own)'); call list_tabs to see them."
         case .openFailed:
             "The tab could not be opened."
         case .moveFailed:

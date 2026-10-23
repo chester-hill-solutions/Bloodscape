@@ -27,6 +27,12 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
     case noSuchWindow(String)
     case unknownTool(String)
     case stateUnavailable
+    /// The workspace has no agent profile, so the session cannot be bound to one.
+    ///
+    /// Fail closed rather than fall back to the user's profile: a session with no profile of its own
+    /// is a session that could reach the user's logged-in identity, which is the one thing locked
+    /// decision 4 exists to prevent. The profile is created at launch, so this means "restart".
+    case noAgentProfile
     /// A page read was attempted from the main thread, where it cannot complete: the read needs the
     /// main actor, and blocking the main actor while waiting for it is a deadlock by definition.
     /// Refused rather than attempted, because the alternative is a tool call that appears to hang.
@@ -39,6 +45,8 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
         case .unknownTool(let name):
             "No tool named \(name). Call tools/list to see what this session may do."
         case .stateUnavailable: "The browser has no state yet — it may still be starting."
+        case .noAgentProfile:
+            "This browser has no agent profile, so the session cannot be scoped to one. Restart it — the profile is created at launch."
         case .readOnMainThread:
             "Internal error: a page read cannot be performed on the main thread."
         }
@@ -434,9 +442,6 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 reason: "\(name) declares no capability, so it cannot be authorized"
             )
         }
-        guard let profileID = state.workspace.defaultProfileID else {
-            throw ToolCallError.stateUnavailable
-        }
         // **The posture change.** Until this milestone the grant was `readOnly`, which was true: every
         // tool only read. The acting verbs need `act:tabs(own)`, so the broker now mints an *acting*
         // grant, and that means a local agent that connects can change the browser. §12's L3 is for
@@ -444,11 +449,19 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // capability is the only gate, and it is recorded here rather than arriving quietly.
         // `navigate:file` is deliberately **not** in the grant: a `file:` URL still resolves to a
         // denial, because reaching the local disk is a different decision from reaching the web.
-        let grant = SessionGrant.acting(profileID: profileID, transport: transport)
+        //
+        // **Both of those fields were wrong, and the review found it.** The grant was built from
+        // `defaultProfileID` — the *user's* profile, whose own doc says agent sessions must never
+        // resolve to it (`Workspace.defaultProfileID`) — so L0's per-profile rule policed the wrong
+        // profile; and `targetProfileID` was taken from the caller's `profile_id` argument alone, so
+        // a call naming only a `tab_id` carried no profile at all and the rule never ran. The engine
+        // was correct the whole time; the *wiring* was inverted, and `PolicyEngineTests` could not
+        // see it because they build the grant themselves. See `SECURITY-REVIEW.md` SR-1.
+        let grant = try Self.sessionGrant(for: state, transport: transport)
         let request = PolicyRequest(
             tool: name,
             capability: capability,
-            targetProfileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) },
+            targetProfileID: Self.targetProfile(arguments: arguments, state: state),
             // This field is not decoration, and leaving it nil was a real hole: `navigate`'s
             // requirement is **destination-derived**, so a `file:` target resolves to `navigate:file`
             // and is denied however the caller described itself. Without it the rule is unreachable —
@@ -486,6 +499,50 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return String(data: try encoder.encode(result), encoding: .utf8) ?? "{}"
+    }
+
+    // MARK: Authorization inputs
+
+    /// The grant a session runs under, bound to the **agent's** profile.
+    ///
+    /// Extracted from `call` so the binding is a thing a test can assert, rather than a line inside a
+    /// method that only a running app reaches. That extraction is the fix for SR-1's *second* half:
+    /// the bug was not that the engine was wrong (it was not) but that nothing tested the wiring, and
+    /// a rule whose only witness is the code that gets it wrong is a rule that protects nothing.
+    ///
+    /// Fails closed with no agent profile rather than falling back to the user's: a session that could
+    /// reach the user's logged-in identity is the one outcome locked decision 4 forbids.
+    static func sessionGrant(
+        for state: AgentSurfaceState,
+        transport: SessionGrant.Transport
+    ) throws -> SessionGrant {
+        guard let agentProfileID = state.workspace.agentProfileID else {
+            throw ToolCallError.noAgentProfile
+        }
+        return SessionGrant.acting(profileID: agentProfileID, transport: transport)
+    }
+
+    /// The profile a call targets, resolved from the **model** by the id it names.
+    ///
+    /// Before this, `targetProfileID` came from the caller's `profile_id` argument alone, so a call
+    /// that named only a `tab_id` — which is every acting verb — carried no profile, L0's rule 3 was
+    /// skipped, and the boundary rested entirely on the controller. The profile of a tab is a fact
+    /// about the workspace, not something a caller asserts, so it is read from the workspace here:
+    /// the most specific id wins (`tab_id` → its space → the space's profile; then `space_id`; then a
+    /// literal `profile_id`). `nil` means "the session's own", which the engine evaluates.
+    static func targetProfile(arguments: [String: String], state: AgentSurfaceState) -> EngineProfileID? {
+        if let raw = arguments["tab_id"],
+           let space = state.workspace.spaceContaining(item: SidebarItemID(rawValue: raw)) {
+            return space.profileID
+        }
+        if let raw = arguments["space_id"],
+           let space = state.workspace.space(SpaceID(rawValue: raw)) {
+            return space.profileID
+        }
+        if let raw = arguments["profile_id"] {
+            return EngineProfileID(rawValue: raw)
+        }
+        return nil
     }
 
     // MARK: Audit
@@ -562,7 +619,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 state.workspace,
                 spaceID: arguments["space_id"].map { SpaceID(rawValue: $0) },
                 pinned: arguments["pinned"].flatMap { $0 == "true" ? true : ($0 == "false" ? false : nil) },
+                // **Scoped to the agent's own profile unless one is named.** Enumerating the whole
+                // browser would hand back the user's tab titles and URLs — page-authored, and the
+                // read half of SR-2 — so "bound to one profile" has to mean the *default* view is the
+                // agent's, not merely that a filter is available. Naming another profile is refused
+                // upstream by the target-profile resolution plus L0 rule 3, so this default cannot be
+                // widened from a call; a caller can only narrow it further.
                 profileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) }
+                    ?? state.workspace.agentProfileID
             )
         case "get_tab":
             guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }

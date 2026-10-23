@@ -288,13 +288,23 @@ acting.
   **nothing on disk** — its context is in-memory, which is both the only context configuration this
   build can create (`ARCHITECTURE.md` §1) and the honest reading of an agent profile.
 
-  **What is *not* yet enforced, and should be read as the gap it is: the tools are not scoped to the
-  agent's profile.** `list_tabs`, `get_page_text`, `navigate` and the rest will address a tab in the
-  user's profile when given its id, so this section's "an agent is bound to one profile" holds for
-  *where its tabs live* and not yet for *what it may address* — and `act:tabs(own)` is the capability
-  that says it should. Until that lands, a session can read and drive the user's tabs, and the profile
-  boundary protects its *own* tabs' isolation rather than the user's. Per-profile *persistence* is also
-  still impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
+  **What is enforced, and what is not — updated when SR-1/SR-2 were fixed.** The acting verbs and the
+  one page read are now **scoped to the agent's own space**: `agentNavigate`, `agentCloseTab`,
+  `agentSetPinned`, `agentMoveTab` and `agentPageText` all refuse a tab the agent did not open
+  (`AgentActionError.foreignItem` / `AgentPageReadError.foreignItem`), and `list_tabs` **defaults** to
+  the agent's own profile rather than enumerating the user's tabs. The grant is bound to the agent's
+  profile, so L0's per-profile rule now polices the right one, and a call naming a `tab_id` or
+  `space_id` has its target profile resolved from the model — so a call aimed at the user's profile is
+  refused by the *policy*, not only by the controller. `SECURITY-REVIEW.md` SR-1 and SR-2 are the
+  findings; `Tests/FeaturesTests/AgentScopeTests.swift` and `Tests/AgentSurfaceTests/AgentScopeWiringTests.swift`
+  are their regression tests.
+
+  **The residual gap is narrower and named rather than implied:** `list_windows`, `list_spaces` and
+  `get_active_context` still describe the *whole* browser, and `list_windows` and `get_active_context`
+  carry the active entry's title — which is page-authored. So an agent can still learn (but not act
+  on, and not read the body of) the user's active tab title. Scoping the enumeration surface is a
+  follow-up with its own review line, not something this fix silently claimed. Per-profile
+  *persistence* is also still impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
 - **Never expose secrets.** No tool returns cookies, the password store, keychain items,
   autofill data, or raw `CefRequestContext` internals. `search_history` returns
   titles/URLs/timestamps, never payloads.

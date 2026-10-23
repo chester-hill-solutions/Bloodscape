@@ -37,6 +37,10 @@ public struct AgentPageText: Sendable, Equatable {
 /// from "the page never answered" will retry the wrong thing forever.
 public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConvertible {
     case noSuchItem(SidebarItemID)
+    /// The item exists but is in **someone else's** space — in practice, the user's. The read
+    /// counterpart of `AgentActionError.foreignItem`: `read:page` is scoped to a profile, so reading
+    /// the user's tab is the same violation as navigating it. See `SECURITY-REVIEW.md` SR-2.
+    case foreignItem(SidebarItemID)
     /// The item exists but is not a page — an easel, a note, a document. Nothing to read, and no
     /// amount of retrying changes that.
     case notAPage(SidebarItemID)
@@ -54,6 +58,8 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
         switch self {
         case .noSuchItem(let id):
             "No tab with id \(id). Call list_tabs to see the ids that exist."
+        case .foreignItem(let id):
+            "Tab \(id) is not in this session's own space, so its page cannot be read. This session may only read tabs it opened."
         case .notAPage(let id):
             "Tab \(id) is not a web page, so it has no text to read."
         case .noBrowser(let id):

@@ -1441,12 +1441,12 @@ extension BrowserController: AgentActionPerforming {
     }
 
     public func agentNavigate(itemID: SidebarItemID, to url: URL) throws {
-        guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+        try requireAgentItem(itemID)
         navigate(itemID: itemID, to: url)
     }
 
     public func agentCloseTab(itemID: SidebarItemID) throws {
-        guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+        try requireAgentItem(itemID)
 
         // These two preconditions are deliberately repeated from `closePane(paneID:)`. That method
         // reports by *noting*, which is right for a person and useless to an agent that needs to know
@@ -1459,6 +1459,7 @@ extension BrowserController: AgentActionPerforming {
     }
 
     public func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {
+        try requireAgentItem(itemID)
         guard let space = workspace.spaceContaining(item: itemID),
               let tier = space.tier(of: itemID)
         else { throw AgentActionError.noSuchItem(itemID) }
@@ -1472,9 +1473,31 @@ extension BrowserController: AgentActionPerforming {
     }
 
     public func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws {
-        guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+        try requireAgentItem(itemID)
         guard workspace.spaceContaining(item: itemID)?.tier(of: itemID) != tier else { return }
         guard move(itemID: itemID, to: tier) else { throw AgentActionError.moveFailed }
+    }
+
+    /// Whether an item lives in the agent's **own** space — `act:tabs(own)`'s `(own)`, as a predicate.
+    ///
+    /// Every acting verb but `open_tab` used to check only that the item *existed*, so a session
+    /// holding the default acting grant could navigate, archive, pin or move a tab in the user's
+    /// logged-in profile. That is `SECURITY-REVIEW.md` SR-2, and this is its enforcement: the policy
+    /// layer (`PolicyEngine` rule 3, via `targetProfileID`) is the boundary, and this is the check
+    /// that the operation itself is scoped — belt and braces, because the two fail differently.
+    ///
+    /// Existence is deliberately *not* folded in here: an unknown id and someone else's tab are
+    /// different answers, and a caller has to be able to tell "not there" from "not yours". Callers
+    /// check existence with their own vocabulary first, then this.
+    private func isInAgentSpace(_ itemID: SidebarItemID) -> Bool {
+        guard let agentSpace = agentSpaceID else { return false }
+        return workspace.spaceContaining(item: itemID)?.id == agentSpace
+    }
+
+    /// The two-step every acting verb performs: the item must exist, and it must be the agent's.
+    private func requireAgentItem(_ itemID: SidebarItemID) throws {
+        guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
+        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
     }
 }
 
@@ -1503,6 +1526,10 @@ extension BrowserController: AgentPageReading {
         timeout: Duration
     ) async throws -> AgentPageText {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        // Same scope rule as the acting verbs: `read:page` is bound to a profile, so the user's tab
+        // is off limits to a read exactly as it is to a navigate. Checked before the item's *kind*,
+        // because "not yours" is the more useful answer for a foreign item whatever it is.
+        guard isInAgentSpace(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         // An easel, a note or a document has no page and never will. Distinguished from "no browser"
         // because it is a different fact with a different response: stop asking, versus give it one.
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
