@@ -439,9 +439,10 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   without a new tool. Additive, and all of it `appState`: a pane's id is a slot *we* made and its `share` is
   a proportion *we* divided, so neither raises any payload's label. A `share` of `nil` means "divide
   equally" and is encoded as an **absent key**, never `0.0`, which would report an untouched pane as dragged
-  to nothing. **Unverified:** that the added fields reach an agent over a **live socket** — the projection is
-  tested directly, the socket path is the same one every other payload takes, but no live read has confirmed
-  it.
+  to nothing. **Measured on a live socket** rather than only in the projection: all three payloads carry
+  `arrangement` and each pane's `share` over a running instance, and a pane that has never been dragged reports
+  **no `share` key at all** rather than `0.0` — the encoding this row promises, seen on the wire. (Read-only
+  reads; the payloads' page-authored fields were never read into the verification.)
 - **Landed in Wave 2:** `get_distilled_dom` (title, lang, headings, links); **`get_element_handles`** — the
   page's addressable elements with role + text + box, addressed by attributes the script writes **into the
   DOM**, so a stale handle is detected by *absence* rather than by bookkeeping on our side; and the **acting
@@ -582,6 +583,13 @@ Every one of these was measured the hard way. They are here so they are not re-l
   disabled now, and the set is a ledger that should only shrink.
 - **A dead menu item was load-bearing**: `cmd.closeWindow` held ⌘W purely so SwiftUI's own Close could not
   take it and strand an app with no New Window. Removing the exception required fixing ⌘W first.
+- **The vendored CEF wrapper has a data race, and it is not ours to patch.** A live run logged
+  `warning: data race detected: @MainActor function at CefKit/BrowserClient.swift:405 was not called on the
+  main thread` — a CEF C callback reaching a `@MainActor` method, inside `.build/checkouts/CefSwift`. That it
+  happened is measured; *what triggered it* (a navigation, a reload, something else) is **not**, and is not
+  claimed here. It is upstream, a fix under `.build/checkouts` is re-resolved away, and a data race in the
+  engine wrapper is exactly the kind of flakiness that would be blamed on this app. Watch it, and report it
+  upstream rather than working around it.
 
 ---
 
