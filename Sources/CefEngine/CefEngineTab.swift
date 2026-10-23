@@ -64,6 +64,13 @@ final class CefEngineTab: EngineTab {
 
     func close() {
         browser.delegate = nil
+        // **Detach the view before closing the browser.** Closing the browser makes CEF tear down the
+        // window that hosts its view — and that window is *ours*, not CEF's, so closing a tab was
+        // destroying the app's window. Measured, not theorised: with `tab.close()` bypassed entirely the
+        // window survives; with it, `count of windows` goes to 0 while the model stays correct
+        // (`panes` decrements, the tab lands in the archive, `modelWindows` stays 1). Removing the view
+        // from the hierarchy first means there is no window for CEF's teardown to reach.
+        browser.nativeView?.removeFromSuperview()
         browser.close(force: true)
     }
 
