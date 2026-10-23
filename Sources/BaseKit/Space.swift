@@ -32,6 +32,19 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
     public var pinned: [SidebarItem]
     public var unpinned: [SidebarItem]
 
+    /// The panes showing this space's items, in layout order, and which of them is active.
+    ///
+    /// These live on the **space**, not on the window. A space is a browsing context: its sidebar
+    /// items and the panes displaying them are one thing, so switching spaces has to swap both.
+    /// Until schema v3 they lived on `Window`, and the result was that switching a space changed
+    /// the sidebar while the content kept showing the *previous* space's tabs — a space that
+    /// behaved like a filter over one shared set of panes rather than a separate instance.
+    ///
+    /// A space has *n* panes; "split view" is simply the case where n > 1. There is no two-pane
+    /// assumption anywhere, and **zero is a legitimate state** — a space with nothing open.
+    public var content: [ContentPane]
+    public var activePaneID: PaneID?
+
     public init(
         id: SpaceID = .mint(),
         title: String,
@@ -39,7 +52,9 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         theme: SpaceTheme = .default,
         topApps: [SidebarItem] = [],
         pinned: [SidebarItem] = [],
-        unpinned: [SidebarItem] = []
+        unpinned: [SidebarItem] = [],
+        content: [ContentPane] = [],
+        activePaneID: PaneID? = nil
     ) {
         self.id = id
         self.title = title
@@ -48,9 +63,56 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         self.topApps = topApps
         self.pinned = pinned
         self.unpinned = unpinned
+        self.content = content
+        self.activePaneID = activePaneID ?? content.first?.id
     }
 
     public var isEmpty: Bool { topApps.isEmpty && pinned.isEmpty && unpinned.isEmpty }
+
+    // MARK: Panes
+
+    /// The pane that is showing, if any.
+    ///
+    /// Falls back to the first pane when the recorded id no longer names one, so a space whose
+    /// active pane went away reports *something* rather than nothing.
+    public var activePane: ContentPane? {
+        if let activePaneID, let pane = content.first(where: { $0.id == activePaneID }) { return pane }
+        return content.first
+    }
+
+    /// The item the active pane is showing.
+    public var activeItem: SidebarItem? {
+        guard let pane = activePane else { return nil }
+        return item(pane.itemID)
+    }
+
+    public mutating func addPane(showing itemID: SidebarItemID, active: Bool = true) {
+        let pane = ContentPane(itemID: itemID)
+        content.append(pane)
+        if active { activePaneID = pane.id }
+    }
+
+    /// Puts a pane back at a specific position. Used by undo, which must restore *where* a pane
+    /// was, not merely that it existed.
+    public mutating func insertPane(_ pane: ContentPane, at index: Int, active: Bool = true) {
+        content.insert(pane, at: min(max(index, 0), content.count))
+        if active { activePaneID = pane.id }
+    }
+
+    /// Removes a pane. Unconditional.
+    ///
+    /// An earlier version refused to leave the space with no panes. That is the right *product*
+    /// rule and the wrong *model* invariant: undoing the first tab has to be able to reach zero,
+    /// so enforcing it here made undo impossible. The rule now lives in
+    /// ``Workspace/canClosePane(_:)`` where a caller can apply it to a user's intent — and a
+    /// brand-new space genuinely starts with no panes.
+    @discardableResult
+    public mutating func removePane(_ paneID: PaneID) -> Bool {
+        guard content.contains(where: { $0.id == paneID }) else { return false }
+        content.removeAll { $0.id == paneID }
+        if activePaneID == paneID { activePaneID = content.last?.id }
+        return true
+    }
 
     public func items(in tier: SidebarTier) -> [SidebarItem] {
         switch tier {
@@ -127,5 +189,27 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         case .pinned: pinned = list
         case .unpinned: unpinned = list
         }
+    }
+
+    // MARK: Codable
+
+    /// Decoded by hand, for the same reason `Window` was: a space that carries no panes is valid.
+    ///
+    /// This is what lets a space be *created empty* — `addSpace` writes a space with no content,
+    /// and the next load must not treat that as damage. It also keeps a v3 file readable by a
+    /// build that has not yet learned a later additive field, which is the property the two
+    /// hand-written decoders in this module exist to provide.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(SpaceID.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        profileID = try container.decode(EngineProfileID.self, forKey: .profileID)
+        theme = try container.decodeIfPresent(SpaceTheme.self, forKey: .theme) ?? .default
+        topApps = try container.decodeIfPresent([SidebarItem].self, forKey: .topApps) ?? []
+        pinned = try container.decodeIfPresent([SidebarItem].self, forKey: .pinned) ?? []
+        unpinned = try container.decodeIfPresent([SidebarItem].self, forKey: .unpinned) ?? []
+        content = try container.decodeIfPresent([ContentPane].self, forKey: .content) ?? []
+        activePaneID = try container.decodeIfPresent(PaneID.self, forKey: .activePaneID)
+            ?? content.first?.id
     }
 }

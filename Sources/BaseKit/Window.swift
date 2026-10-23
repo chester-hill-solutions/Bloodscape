@@ -11,49 +11,113 @@ public enum WindowMode: String, Sendable, Codable, CaseIterable {
     case little
 }
 
-/// One slot in a window's content area, showing a sidebar item.
+/// How wide a pane renders its page.
+///
+/// `contain` behaves the way every browser does: the page's viewport *is* the pane, so there is no
+/// horizontal scrollbar and a narrow window gets a narrow page. A fixed preset renders the page at
+/// that many points whatever the window is doing and lets the **pane** scroll horizontally instead —
+/// which is the only way to look at a site's desktop layout beside a normal tab without resizing
+/// anything.
+public enum PaneWidthMode: String, Sendable, Codable, CaseIterable {
+    case contain
+    case wide1024 = "1024"
+    case wide1280 = "1280"
+    case wide1440 = "1440"
+
+    /// The viewport width in points, or `nil` when the pane is containing the page.
+    public var fixedWidth: Double? {
+        switch self {
+        case .contain: nil
+        case .wide1024: 1024
+        case .wide1280: 1280
+        case .wide1440: 1440
+        }
+    }
+
+    /// What a person sees in a menu, in the settings overlay, or in the status bar.
+    public var label: String {
+        switch self {
+        case .contain: "Contain"
+        case .wide1024: "1024 px"
+        case .wide1280: "1280 px"
+        case .wide1440: "1440 px"
+        }
+    }
+
+    /// The next mode the command walks: contain → 1024 → 1280 → 1440 → contain.
+    ///
+    /// A cycle rather than a two-way toggle, because there is more than one preset and a two-way
+    /// toggle would have to silently pick one of them. Narrowest-first, so the widths read as a
+    /// progression rather than as an arbitrary order in the menu and in ⌘K.
+    public var next: PaneWidthMode {
+        switch self {
+        case .contain: .wide1024
+        case .wide1024: .wide1280
+        case .wide1280: .wide1440
+        case .wide1440: .contain
+        }
+    }
+}
+
+/// One slot in a space's content area, showing a sidebar item.
 ///
 /// The pane points at a `SidebarItemID` rather than holding a URL or an `EngineTabID` itself:
 /// the item owns the address, the pane owns the *placement*. That is what lets the same item be
-/// shown, closed, or moved without the pane and the item disagreeing about what is displayed.
+/// shown, closed, or moved without the pane and the item disagreeing about what is displayed — and
+/// the width mode is the newest example of the same split, because *how wide* a page is rendered is
+/// a property of where it is being shown, not of what it is.
 public struct ContentPane: Identifiable, Sendable, Codable, Equatable {
     public let id: PaneID
     public var itemID: SidebarItemID
 
-    public init(id: PaneID = .mint(), itemID: SidebarItemID) {
+    /// How wide this pane renders its page. Per **pane** rather than per browser, because the whole
+    /// point is to put a fixed-width pane next to a contained one.
+    public var widthMode: PaneWidthMode
+
+    public init(id: PaneID = .mint(), itemID: SidebarItemID, widthMode: PaneWidthMode = .contain) {
         self.id = id
         self.itemID = itemID
+        self.widthMode = widthMode
+    }
+
+    /// Decoded by hand so a pane with no recorded width is still valid rather than corrupt.
+    ///
+    /// Exactly one writer produces such a pane: the v2 → v3 migration, whose input predates this
+    /// field by construction. `contain` is the right answer there — it is what every pane did before
+    /// the field existed — and making it non-optional instead would mean a *second* schema bump for
+    /// a value with an obviously correct default, which is the ceremony `WorkspaceSchema` reserves
+    /// its versions against.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(PaneID.self, forKey: .id)
+        itemID = try container.decode(SidebarItemID.self, forKey: .itemID)
+        widthMode = try container.decodeIfPresent(PaneWidthMode.self, forKey: .widthMode) ?? .contain
     }
 }
 
-/// A window owns spaces; spaces own sidebar items; the window's content area shows some of them.
+/// A window owns spaces; spaces own their sidebar items **and their panes**; the window shows the
+/// active space's panes.
+///
+/// The panes used to live here, which made a space a filter over one shared content area: switching
+/// spaces swapped the sidebar and left the pages alone. Since schema v3 the panes belong to the
+/// space, so `activeSpaceID` is the whole of "which instance am I looking at" — the sidebar and the
+/// content both follow it, because both are read *through* the space.
 public struct Window: Identifiable, Sendable, Codable, Equatable {
     public let id: WindowID
     public var mode: WindowMode
     public var spaces: [Space]
     public var activeSpaceID: SpaceID?
 
-    /// The panes in the content area, in layout order.
-    ///
-    /// A window has *n* panes; "split view" is simply the case where n > 1. There is no
-    /// two-pane assumption anywhere.
-    public var content: [ContentPane]
-    public var activePaneID: PaneID?
-
     public init(
         id: WindowID = .mint(),
         mode: WindowMode = .normal,
         spaces: [Space] = [],
-        activeSpaceID: SpaceID? = nil,
-        content: [ContentPane] = [],
-        activePaneID: PaneID? = nil
+        activeSpaceID: SpaceID? = nil
     ) {
         self.id = id
         self.mode = mode
         self.spaces = spaces
         self.activeSpaceID = activeSpaceID ?? spaces.first?.id
-        self.content = content
-        self.activePaneID = activePaneID ?? content.first?.id
     }
 
     // MARK: Spaces
@@ -82,54 +146,30 @@ public struct Window: Identifiable, Sendable, Codable, Equatable {
         allItems.first { $0.id == itemID }
     }
 
-    // MARK: Content
+    // MARK: Content — always the *active* space's
 
-    public var activePane: ContentPane? {
-        if let activePaneID, let pane = content.first(where: { $0.id == activePaneID }) { return pane }
-        return content.first
-    }
+    /// The panes on screen, in layout order.
+    ///
+    /// Read through the active space rather than stored, so that exactly one thing decides what the
+    /// window is showing — and it cannot disagree with which space is active. A space has *n* panes;
+    /// "split view" is the case where n > 1, and zero is legitimate (a space with nothing open).
+    public var panes: [ContentPane] { activeSpace?.content ?? [] }
+
+    public var activePane: ContentPane? { activeSpace?.activePane }
 
     /// The item the active pane is showing.
-    public var activeItem: SidebarItem? {
-        guard let pane = activePane else { return nil }
-        return item(pane.itemID)
-    }
-
-    public mutating func addPane(showing itemID: SidebarItemID, active: Bool = true) {
-        let pane = ContentPane(itemID: itemID)
-        content.append(pane)
-        if active { activePaneID = pane.id }
-    }
-
-    /// Puts a pane back at a specific position. Used by undo, which must restore *where* a pane
-    /// was, not merely that it existed.
-    public mutating func insertPane(_ pane: ContentPane, at index: Int, active: Bool = true) {
-        content.insert(pane, at: min(max(index, 0), content.count))
-        if active { activePaneID = pane.id }
-    }
-
-    /// Removes a pane. Unconditional.
-    ///
-    /// An earlier version refused to leave the window with no panes. That is the right *product*
-    /// rule and the wrong *model* invariant: undoing the first tab has to be able to reach zero,
-    /// so enforcing it here made undo impossible. The rule now lives in
-    /// ``Workspace/canClosePane(_:)`` where a caller can apply it to a user's intent.
-    @discardableResult
-    public mutating func removePane(_ paneID: PaneID) -> Bool {
-        guard content.contains(where: { $0.id == paneID }) else { return false }
-        content.removeAll { $0.id == paneID }
-        if activePaneID == paneID { activePaneID = content.last?.id }
-        return true
-    }
+    public var activeItem: SidebarItem? { activeSpace?.activeItem }
 
     // MARK: Codable
 
-    /// Decoded by hand so that **additive** fields do not need a schema bump.
+    /// Decoded by hand so `activeSpaceID` can default to the first space — a window with spaces and
+    /// no active one should show something rather than nothing.
     ///
-    /// `content` and `activePaneID` arrived after v2 was already on disk. Tolerating their
-    /// absence is both simpler and more honest than a migration that would only ever write
-    /// defaults — and it keeps schema versions meaningful for changes that genuinely need a
-    /// transformation (`WorkspaceSchema` v1 → v2 moved favourites between tiers, which did).
+    /// `content` and `activePaneID` are deliberately **not** read here any more. A v2 file still
+    /// carrying them is migrated by `WorkspaceMigration.migrateV2`, which moves the panes onto a
+    /// space. Tolerating the old location here *as well* would leave two mechanisms for one
+    /// transformation, and the schema version would stop meaning what it says — which is the whole
+    /// reason this model has versions.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(WindowID.self, forKey: .id)
@@ -137,8 +177,5 @@ public struct Window: Identifiable, Sendable, Codable, Equatable {
         spaces = try container.decode([Space].self, forKey: .spaces)
         activeSpaceID = try container.decodeIfPresent(SpaceID.self, forKey: .activeSpaceID)
             ?? spaces.first?.id
-        content = try container.decodeIfPresent([ContentPane].self, forKey: .content) ?? []
-        activePaneID = try container.decodeIfPresent(PaneID.self, forKey: .activePaneID)
-            ?? content.first?.id
     }
 }

@@ -54,7 +54,22 @@ public struct Workspace: Sendable, Codable, Equatable {
     }
 
     public func windowContaining(pane paneID: PaneID) -> Window? {
-        windows.first { $0.content.contains { $0.id == paneID } }
+        windows.first { $0.spaces.contains { $0.content.contains { $0.id == paneID } } }
+    }
+
+    /// Which space's content area holds a pane.
+    ///
+    /// Every pane edit is addressed by pane id — `closePane`, `canClosePane`, undo — and a pane
+    /// belongs to exactly one space, so this is the lookup that keeps "which space did I just
+    /// change" from being guessed. It searches **every** window, not just the active one: an agent
+    /// can address a pane whose window is behind another, and undo has to reach it as well.
+    public func spaceContaining(pane paneID: PaneID) -> Space? {
+        for window in windows {
+            for space in window.spaces where space.content.contains(where: { $0.id == paneID }) {
+                return space
+            }
+        }
+        return nil
     }
 
     public func item(_ itemID: SidebarItemID) -> SidebarItem? {
@@ -111,38 +126,48 @@ public struct Workspace: Sendable, Codable, Equatable {
 
         let item = SidebarItem(content: .tab(TabContent(url: url)))
         windows[windowIndex].updateSpace(spaceID) { $0.append(item, to: tier) }
-        windows[windowIndex].addPane(showing: item.id, active: activate)
+        // The pane goes onto the *space*, which is where the thing that will display it lives.
+        windows[windowIndex].updateSpace(spaceID) { $0.addPane(showing: item.id, active: activate) }
         return item.id
     }
 
-    /// Whether closing this pane would leave the window with nothing to show.
+    /// Whether closing this pane would leave **its space** with nothing to show.
     ///
     /// A product rule, exposed as a query so a caller can refuse a user's action without
-    /// duplicating the reasoning — and so it can be tested without a running browser.
+    /// duplicating the reasoning — and so it can be tested without a running browser. Scoped to the
+    /// space rather than the window, because the space is what would be left empty: a window with
+    /// three empty spaces has nothing to show either, and the rule has to be about the thing the
+    /// person is looking at.
     public func canClosePane(_ paneID: PaneID) -> Bool {
-        (windowContaining(pane: paneID)?.content.count ?? 0) > 1
+        (spaceContaining(pane: paneID)?.content.count ?? 0) > 1
     }
 
-    /// Closes the pane. If nothing else is showing that item, it leaves the sidebar.
+    /// Closes the pane. If nothing else in its space is showing that item, it leaves the sidebar.
     ///
     /// `archiving` distinguishes the two reasons to close a pane. A person closing a tab wants
     /// it recoverable, so it is archived. Undoing "new tab" wants the tab to leave no trace, so
     /// it is discarded — otherwise every undo would silently populate the archive.
     @discardableResult
     public mutating func closePane(_ paneID: PaneID, archiving: Bool = true) -> Bool {
-        guard let windowIndex = windows.firstIndex(where: { $0.content.contains { $0.id == paneID } }),
-              let pane = windows[windowIndex].content.first(where: { $0.id == paneID })
+        guard let windowIndex = windows.firstIndex(where: {
+                  $0.spaces.contains { $0.content.contains { $0.id == paneID } }
+              }),
+              let spaceIndex = windows[windowIndex].spaces.firstIndex(where: {
+                  $0.content.contains { $0.id == paneID }
+              }),
+              let pane = windows[windowIndex].spaces[spaceIndex].content.first(where: { $0.id == paneID })
         else { return false }
 
         // No "leave one pane" guard here: see `canClosePane`. The model must be able to reach
-        // zero panes so that undoing a new tab works.
-        guard windows[windowIndex].removePane(paneID) else { return false }
+        // zero panes so that undoing a new tab works — and a brand-new space starts there.
+        guard windows[windowIndex].spaces[spaceIndex].removePane(paneID) else { return false }
 
-        let stillShown = windows[windowIndex].content.contains { $0.itemID == pane.itemID }
-        if !stillShown, let item = windows[windowIndex].item(pane.itemID) {
-            for spaceIndex in windows[windowIndex].spaces.indices {
-                windows[windowIndex].spaces[spaceIndex].removeItem(pane.itemID)
-            }
+        // The item lives in the same space as the pane, so "is it still shown" is a question about
+        // that space's content — an item cannot be displayed from another space, which is what makes
+        // the narrower question the correct one rather than merely a conservative one.
+        let stillShown = windows[windowIndex].spaces[spaceIndex].content.contains { $0.itemID == pane.itemID }
+        if !stillShown, let item = windows[windowIndex].spaces[spaceIndex].item(pane.itemID) {
+            windows[windowIndex].spaces[spaceIndex].removeItem(pane.itemID)
             if archiving { archive.append(ArchivedItem(item: item)) }
         }
         return true
@@ -165,8 +190,10 @@ public struct Workspace: Sendable, Codable, Equatable {
             archive.insert(archived, at: index)   // put it back; the space is gone
             return false
         }
-        windows[windowIndex].updateSpace(spaceID) { $0.append(restored, to: .unpinned) }
-        windows[windowIndex].addPane(showing: restored.id)
+        windows[windowIndex].updateSpace(spaceID) {
+            $0.append(restored, to: .unpinned)
+            $0.addPane(showing: restored.id)
+        }
         return true
     }
 
@@ -226,10 +253,11 @@ public struct Workspace: Sendable, Codable, Equatable {
         var space = Space(title: spaceTitle, profileID: defaultProfileID)
         let item = SidebarItem(content: .tab(TabContent(url: nil)))
         space.append(item, to: .unpinned)
+        // The pane is created *with* the space rather than bolted on afterwards: the space owns it
+        // now, so a fresh workspace is born consistent rather than fixed up after construction.
+        space.addPane(showing: item.id)
 
-        var window = Window(spaces: [space])
-        window.addPane(showing: item.id)
-        return Workspace(profiles: [profile], windows: [window])
+        return Workspace(profiles: [profile], windows: [Window(spaces: [space])])
     }
 
     // MARK: Codable

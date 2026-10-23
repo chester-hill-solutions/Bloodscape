@@ -98,7 +98,8 @@ public final class OpenTabEdit: WorkspaceEdit {
     public func apply(to workspace: inout Workspace) -> Bool {
         guard let itemID = workspace.openTab(url: url, in: spaceID, tier: tier) else { return false }
         createdItemID = itemID
-        createdPaneID = workspace.windowContaining(space: spaceID)?.activePane?.id
+        // Read from the space, because the space is what owns the pane the open created.
+        createdPaneID = workspace.space(spaceID)?.activePane?.id
         return true
     }
 
@@ -111,9 +112,10 @@ public final class OpenTabEdit: WorkspaceEdit {
 
 /// Closes a tab, remembering exactly where it was so undo can put it back.
 ///
-/// "Exactly where" means four things: the item, its tier, its index within that tier, and the
-/// pane's index. Restoring only the tier is the classic half-undo that leaves a tab in the right
-/// section but the wrong place.
+/// "Exactly where" means five things: the item, its tier, its index within that tier, the pane's
+/// index, and the pane's width mode. Restoring only the tier is the classic half-undo that leaves a
+/// tab in the right section but the wrong place — and a pane that comes back at the wrong *width*
+/// is the same class of mistake one level down.
 @MainActor
 public final class ClosePaneEdit: WorkspaceEdit {
     public let name = "Close Tab"
@@ -124,6 +126,7 @@ public final class ClosePaneEdit: WorkspaceEdit {
     private var itemTier: SidebarTier?
     private var itemIndex = 0
     private var paneIndex = 0
+    private var paneWidth: PaneWidthMode = .contain
 
     public init(paneID: PaneID) {
         self.paneID = paneID
@@ -131,27 +134,27 @@ public final class ClosePaneEdit: WorkspaceEdit {
 
     @discardableResult
     public func apply(to workspace: inout Workspace) -> Bool {
-        guard let window = workspace.windowContaining(pane: paneID),
-              let pane = window.content.first(where: { $0.id == paneID }),
-              let item = window.item(pane.itemID)
+        guard let space = workspace.spaceContaining(pane: paneID),
+              let pane = space.content.first(where: { $0.id == paneID }),
+              let item = space.item(pane.itemID)
         else { return false }
 
-        paneIndex = window.content.firstIndex { $0.id == paneID } ?? 0
+        paneIndex = space.content.firstIndex { $0.id == paneID } ?? 0
+        paneWidth = pane.widthMode
         removedItem = item
-        if let space = workspace.spaceContaining(item: pane.itemID) {
-            itemSpaceID = space.id
-            itemTier = space.tier(of: pane.itemID)
-            if let tier = itemTier {
-                itemIndex = space.items(in: tier).firstIndex { $0.id == pane.itemID } ?? 0
-            }
+        // The pane and the item live in the same space, so one lookup answers both — and it is the
+        // *space* that gets recorded, because the revert has to put both of them back into it.
+        itemSpaceID = space.id
+        itemTier = space.tier(of: pane.itemID)
+        if let tier = itemTier {
+            itemIndex = space.items(in: tier).firstIndex { $0.id == pane.itemID } ?? 0
         }
         return workspace.closePane(paneID, archiving: true)
     }
 
     @discardableResult
     public func revert(on workspace: inout Workspace) -> Bool {
-        guard var item = removedItem, let spaceID = itemSpaceID, let tier = itemTier,
-              let window = workspace.windowContaining(space: spaceID)
+        guard var item = removedItem, let spaceID = itemSpaceID, let tier = itemTier
         else { return false }
 
         // The browser for this tab was closed when the pane was; clear the handle so the pane
@@ -161,9 +164,13 @@ public final class ClosePaneEdit: WorkspaceEdit {
             item.content = .tab(content)
         }
 
-        workspace.updateSpace(spaceID) { $0.insert(item, into: tier, at: itemIndex) }
-        workspace.updateWindow(window.id) {
-            $0.insertPane(ContentPane(id: paneID, itemID: item.id), at: paneIndex)
+        // Item *and* pane go back into the space, because the space is what owns both.
+        workspace.updateSpace(spaceID) {
+            $0.insert(item, into: tier, at: itemIndex)
+            $0.insertPane(
+                ContentPane(id: paneID, itemID: item.id, widthMode: paneWidth),
+                at: paneIndex
+            )
         }
         // The close archived it; the revert un-archives it.
         workspace.removeArchived(item.id)

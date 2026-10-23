@@ -224,7 +224,12 @@ public final class BrowserController {
 
     public var activeSpace: Space? { window?.activeSpace }
 
-    public var panes: [ContentPane] { window?.content ?? [] }
+    /// The panes on screen — the **active space's** panes.
+    ///
+    /// Read through the window, which reads through the space, so "which panes are showing" and
+    /// "which space is active" cannot disagree. This is the line that makes switching spaces swap
+    /// the content rather than only the sidebar.
+    public var panes: [ContentPane] { window?.panes ?? [] }
 
     public var activePane: ContentPane? { window?.activePane }
 
@@ -388,24 +393,27 @@ public final class BrowserController {
     /// If another pane already shows it, that pane is activated instead of duplicating the item
     /// into a second pane: two panes rendering the same tab is almost never what someone means.
     public func select(item itemID: SidebarItemID, inPane paneID: PaneID? = nil) {
-        guard let target = paneID ?? activePane?.id else { return }
+        guard let spaceID = activeSpace?.id, let target = paneID ?? activePane?.id else { return }
 
         if let existing = panes.first(where: { $0.itemID == itemID && $0.id != target }) {
-            workspace.updateWindow(windowID) { $0.activePaneID = existing.id }
+            workspace.updateSpace(spaceID) { $0.activePaneID = existing.id }
             omniboxText = Omnibox.displayString(for: item(itemID)?.url)
             return
         }
 
-        workspace.updateWindow(windowID) { window in
-            guard let index = window.content.firstIndex(where: { $0.id == target }) else { return }
-            window.content[index].itemID = itemID
-            window.activePaneID = target
+        // Written into the space, because the space owns the pane. Asking the window to do it would
+        // be asking a different object to edit one it no longer holds.
+        workspace.updateSpace(spaceID) { space in
+            guard let index = space.content.firstIndex(where: { $0.id == target }) else { return }
+            space.content[index].itemID = itemID
+            space.activePaneID = target
         }
         omniboxText = Omnibox.displayString(for: item(itemID)?.url)
     }
 
     public func activate(pane paneID: PaneID) {
-        workspace.updateWindow(windowID) { $0.activePaneID = paneID }
+        guard let spaceID = activeSpace?.id else { return }
+        workspace.updateSpace(spaceID) { $0.activePaneID = paneID }
         omniboxText = Omnibox.displayString(for: activeItem?.url)
     }
 
@@ -584,14 +592,20 @@ public final class BrowserController {
         case "cmd.quit":
             NSApp.terminate(nil)
 
-        // Both of these are shadowing a *working* SwiftUI item with an inert one: SwiftUI's Window
-        // menu already offers Minimize (⌘M) and full screen (⌃⌘F), and our File-menu declarations
-        // come first, so ours wins and the key does nothing. Implementing them is the fix that
-        // keeps the registry authoritative, and both are trivially reversible.
+        // Minimize was shadowing a *working* SwiftUI item with an inert one: SwiftUI's Window menu
+        // already offers it (⌘M), and our File-menu declaration comes first, so ours won the key and
+        // did nothing. Implementing it is the fix that keeps the registry authoritative, and it is
+        // trivially reversible.
         case "cmd.minimize":
             NSApp.keyWindow?.miniaturize(nil)
-        case "cmd.toggleFullScreen":
-            NSApp.keyWindow?.toggleFullScreen(nil)
+
+        // ⌃⌘F is deliberately absent — and this time *not* because it is trivially reversible. The
+        // measured effect of `toggleFullScreen(nil)` on this window is `1 → 2 → 0` windows: it never
+        // comes back, and macOS persists that state, so the breakage survives a relaunch and the app
+        // opens windowless from then on. So the command is declared unimplemented (the item is drawn
+        // disabled, which is honest) **and** the window is made non-fullscreenable by `FullScreenGuard`
+        // in `UI` — that second half is what stops SwiftUI's *own* View-menu item, which we cannot
+        // edit, from doing the same thing. See ROADMAP, "⌃⌘F".
 
         // `cmd.closeWindow` is deliberately *not* implemented here — see ROADMAP (M3 gaps). It
         // claims ⌘W, it comes before SwiftUI's own Close, and closing the window would strand the
@@ -621,6 +635,7 @@ public final class BrowserController {
         case "cmd.zoomIn": adjustZoom(by: 0.25)
         case "cmd.zoomOut": adjustZoom(by: -0.25)
         case "cmd.zoomActualSize": setZoom(0)
+        case "cmd.cyclePaneWidth": cyclePaneWidth()
 
         case "cmd.addSplitView":
             openSplit()
@@ -827,17 +842,39 @@ public final class BrowserController {
         }
     }
 
+    /// Creates a space and switches to it.
+    ///
+    /// It deliberately does **not** open a tab. Doing that is what made "New Space" read as "opens a
+    /// tab inline" rather than "switches to a new context": the new space gets its own (empty)
+    /// content area, and the person opens whatever they want in it.
     private func newSpace() {
         let count = window?.spaces.count ?? 0
-        if let spaceID = workspace.addSpace(
+        guard let spaceID = workspace.addSpace(
             title: "Space \(count + 1)",
             profileID: defaultProfileID,
             to: windowID
-        ) {
-            workspace.updateWindow(windowID) { $0.activeSpaceID = spaceID }
-            openTab(url: nil)
-            note("Created Space \(count + 1)")
-        }
+        ) else { return }
+        select(space: spaceID)
+        note("Created Space \(count + 1)")
+    }
+
+    /// Switches the active space — what the sidebar's space switcher performs.
+    ///
+    /// This is the whole of a space switch, and that is the point of schema v3: a space owns its
+    /// items **and** its panes, so moving `activeSpaceID` swaps the sidebar and the content together.
+    /// Before v3 the panes hung off the window, so this changed the list and left the pages showing
+    /// the previous space's tabs — a space that behaved like a filter rather than an instance.
+    public func select(space spaceID: SpaceID) {
+        guard let window, window.activeSpaceID != spaceID,
+              window.spaces.contains(where: { $0.id == spaceID })
+        else { return }
+
+        workspace.updateWindow(windowID) { $0.activeSpaceID = spaceID }
+        // The address bar has to follow, or it keeps showing the previous space's tab — which is
+        // exactly the tell that nothing switched.
+        omniboxText = Omnibox.displayString(for: activeItem?.url)
+        persist()
+        note("Space: \(workspace.space(spaceID)?.title ?? "—")")
     }
 
     private func cycleSpace(by delta: Int) {
@@ -847,10 +884,38 @@ public final class BrowserController {
         }
         let current = window.spaces.firstIndex { $0.id == window.activeSpaceID } ?? 0
         let next = (current + delta + window.spaces.count) % window.spaces.count
-        let spaceID = window.spaces[next].id
-        workspace.updateWindow(windowID) { $0.activeSpaceID = spaceID }
+        // Through `select(space:)` rather than writing the id here, so the omnibox refresh and the
+        // persistence live in exactly one place.
+        select(space: window.spaces[next].id)
+    }
+
+    // MARK: Pane width
+
+    /// Advances the active pane through the width presets: contain → 1024 → 1280 → 1440 → contain.
+    ///
+    /// Deliberately not an undo entry. It has no destructive effect, and a resize on the undo stack
+    /// would mean ⌘Z undid a *view* change before it undid the thing you actually did. The way back
+    /// is to keep cycling, which is always available.
+    public func cyclePaneWidth() {
+        guard let pane = activePane else {
+            note("No pane to resize")
+            return
+        }
+        setPaneWidth(pane.widthMode.next, for: pane.id)
+    }
+
+    /// Sets one pane's width mode.
+    ///
+    /// Takes the pane rather than acting on the active one, because the settings overlay offers the
+    /// choice for the pane you are looking at and a pane is addressable without being active.
+    public func setPaneWidth(_ mode: PaneWidthMode, for paneID: PaneID) {
+        guard let space = workspace.spaceContaining(pane: paneID) else { return }
+        workspace.updateSpace(space.id) { space in
+            guard let index = space.content.firstIndex(where: { $0.id == paneID }) else { return }
+            space.content[index].widthMode = mode
+        }
         persist()
-        note("Space: \(window.spaces[next].title)")
+        note("Pane width: \(mode.label)")
     }
 
     private func adjustZoom(by delta: Double) {

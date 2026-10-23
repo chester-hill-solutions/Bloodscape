@@ -15,6 +15,18 @@ final class WorkspaceOperationTests: XCTestCase {
         return (workspace, window.spaces[0].id, window.id)
     }
 
+    /// Writes a fixture document to a temporary file so `WorkspaceStore` can be pointed at it.
+    private func writeTemp(_ json: String, as name: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crab-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(name)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try Data(json.utf8).write(to: url)
+        return url
+    }
+
     // MARK: Opening
 
     func testBootstrapProducesOneWindowOneSpaceOneTab() {
@@ -22,19 +34,19 @@ final class WorkspaceOperationTests: XCTestCase {
         XCTAssertEqual(workspace.windows.count, 1)
         let window = workspace.windows[0]
         XCTAssertEqual(window.spaces.count, 1)
-        XCTAssertEqual(window.content.count, 1, "a fresh window shows one pane")
+        XCTAssertEqual(window.panes.count, 1, "a fresh window shows one pane")
         XCTAssertEqual(window.activeSpace?.unpinned.count, 1)
     }
 
     func testOpenTabAddsBothItemAndPane() {
         var (workspace, spaceID, windowID) = makeWorkspace()
-        let before = workspace.window(windowID)!.content.count
+        let before = workspace.window(windowID)!.panes.count
 
         let itemID = workspace.openTab(url: URL(string: "https://example.com"), in: spaceID)
 
         XCTAssertNotNil(itemID)
         let window = workspace.window(windowID)!
-        XCTAssertEqual(window.content.count, before + 1, "a tab must be shown, not merely listed")
+        XCTAssertEqual(window.panes.count, before + 1, "a tab must be shown, not merely listed")
         XCTAssertEqual(window.activePane?.itemID, itemID, "a new tab becomes active")
         XCTAssertEqual(window.space(spaceID)?.unpinned.last?.id, itemID)
         XCTAssertEqual(workspace.item(itemID!)?.url, URL(string: "https://example.com"))
@@ -42,9 +54,9 @@ final class WorkspaceOperationTests: XCTestCase {
 
     func testOpenTabInAMissingSpaceDoesNothing() {
         var (workspace, _, windowID) = makeWorkspace()
-        let before = workspace.window(windowID)!.content.count
+        let before = workspace.window(windowID)!.panes.count
         XCTAssertNil(workspace.openTab(url: nil, in: SpaceID(rawValue: "sp_nope")))
-        XCTAssertEqual(workspace.window(windowID)!.content.count, before)
+        XCTAssertEqual(workspace.window(windowID)!.panes.count, before)
     }
 
     func testOpenTabCanTargetATier() {
@@ -72,9 +84,9 @@ final class WorkspaceOperationTests: XCTestCase {
     /// the tab".
     func testClosePaneKeepsTheItemWhenAnotherPaneStillShowsIt() {
         var (workspace, spaceID, windowID) = makeWorkspace()
-        let itemID = workspace.window(windowID)!.content[0].itemID
-        workspace.updateWindow(windowID) { $0.addPane(showing: itemID) }
-        XCTAssertEqual(workspace.window(windowID)!.content.count, 2)
+        let itemID = workspace.window(windowID)!.panes[0].itemID
+        workspace.updateSpace(spaceID) { $0.addPane(showing: itemID) }
+        XCTAssertEqual(workspace.window(windowID)!.panes.count, 2)
 
         XCTAssertTrue(workspace.closePane(workspace.window(windowID)!.activePane!.id))
 
@@ -87,18 +99,18 @@ final class WorkspaceOperationTests: XCTestCase {
     /// caught.
     func testCanClosePaneRefusesTheLastPaneButTheModelStillAllowsIt() {
         var (workspace, _, windowID) = makeWorkspace()
-        let paneID = workspace.window(windowID)!.content[0].id
+        let paneID = workspace.window(windowID)!.panes[0].id
 
         XCTAssertFalse(workspace.canClosePane(paneID), "a user's close should be refused here")
         XCTAssertTrue(workspace.closePane(paneID), "but the model must allow it, or undo cannot reach zero")
-        XCTAssertTrue(workspace.window(windowID)!.content.isEmpty)
+        XCTAssertTrue(workspace.window(windowID)!.panes.isEmpty)
     }
 
     func testCanClosePaneAllowsWhenAnotherPaneRemains() {
-        var (workspace, _, windowID) = makeWorkspace()
-        let itemID = workspace.window(windowID)!.content[0].itemID
-        workspace.updateWindow(windowID) { $0.addPane(showing: itemID) }
-        XCTAssertTrue(workspace.canClosePane(workspace.window(windowID)!.content[0].id))
+        var (workspace, spaceID, windowID) = makeWorkspace()
+        let itemID = workspace.window(windowID)!.panes[0].itemID
+        workspace.updateSpace(spaceID) { $0.addPane(showing: itemID) }
+        XCTAssertTrue(workspace.canClosePane(workspace.window(windowID)!.panes[0].id))
     }
 
     // MARK: Restoring
@@ -138,7 +150,7 @@ final class WorkspaceOperationTests: XCTestCase {
 
     func testTogglePinCyclesPinnedAndUnpinned() {
         var (workspace, spaceID, windowID) = makeWorkspace()
-        let itemID = workspace.window(windowID)!.content[0].itemID
+        let itemID = workspace.window(windowID)!.panes[0].itemID
         XCTAssertEqual(workspace.space(spaceID)!.tier(of: itemID), .unpinned)
 
         XCTAssertTrue(workspace.togglePin(itemID))
@@ -160,12 +172,123 @@ final class WorkspaceOperationTests: XCTestCase {
         XCTAssertEqual(workspace.space(spaceID!)?.title, "Work")
     }
 
-    // MARK: Forward-compatible decoding
+    /// The property the whole spaces change turns on: **the panes follow the active space.**
+    ///
+    /// This is the regression test for the reported bug. Before schema v3 the panes lived on the
+    /// window, so moving `activeSpaceID` changed the sidebar and left the content showing the previous
+    /// space's tabs. Measured, not guessed: *Next Space* took the sidebar from "Space 2" to "Personal"
+    /// while the panes stayed on Facebook and `about:blank`.
+    func testSwitchingSpaceSwapsThePanes() {
+        var (workspace, personalID, windowID) = makeWorkspace()
+        let personalPanes = workspace.window(windowID)!.panes.map(\.itemID)
+        XCTAssertFalse(personalPanes.isEmpty, "the fixture must start with something showing")
 
-    /// A v2 file predates `Window.content` and `Workspace.archive`. Tolerating their absence is
-    /// deliberate: an additive field should not require a schema bump, or schema versions stop
-    /// meaning anything.
-    func testV2DocumentWithoutContentOrArchiveStillLoads() throws {
+        let workID = workspace.addSpace(
+            title: "Work", profileID: workspace.defaultProfileID!, to: windowID
+        )!
+        // `addSpace` is the model primitive and does *not* switch space; the controller decides that,
+        // and `SpaceSwitchingTests` drives that path. Here the switch is made explicit so the reads
+        // below are unambiguous — `panes` is always the active space's, by construction.
+        workspace.updateWindow(windowID) { $0.activeSpaceID = workID }
+        XCTAssertTrue(workspace.window(windowID)!.panes.isEmpty, "a new space starts with nothing open")
+
+        workspace.openTab(url: URL(string: "https://work.example"), in: workID)
+        let workPanes = workspace.window(windowID)!.panes.map(\.itemID)
+        XCTAssertNotEqual(workPanes, personalPanes)
+
+        workspace.updateWindow(windowID) { $0.activeSpaceID = personalID }
+        XCTAssertEqual(workspace.window(windowID)!.panes.map(\.itemID), personalPanes,
+                       "switching back must bring the first space's panes back, not an empty area")
+
+        workspace.updateWindow(windowID) { $0.activeSpaceID = workID }
+        XCTAssertEqual(workspace.window(windowID)!.panes.map(\.itemID), workPanes,
+                       "the content follows the space, or a space is only a sidebar filter")
+    }
+
+    /// A new space is created with nothing open. That is the model's answer to "New Space just opens a
+    /// tab inline": it switches to a context, and the window shows that context's empty state.
+    func testANewSpaceStartsWithNoPanes() {
+        var (workspace, _, windowID) = makeWorkspace()
+        let spaceID = workspace.addSpace(
+            title: "Work", profileID: workspace.defaultProfileID!, to: windowID
+        )!
+        workspace.updateWindow(windowID) { $0.activeSpaceID = spaceID }
+
+        XCTAssertTrue(workspace.window(windowID)!.panes.isEmpty)
+        XCTAssertTrue(workspace.window(windowID)!.activeSpace?.isEmpty ?? false)
+    }
+
+    // MARK: Migration
+
+    /// The v2 shape owned its panes on the **window**, and `content` could be absent entirely (it
+    /// arrived additively after v2 was on disk). v2 → v3 moves them onto the space that was active —
+    /// the one the person was looking at — and leaves every other space empty, which the model now
+    /// allows on purpose rather than treating as damage.
+    func testV2DocumentMovesItsPanesOntoTheActiveSpace() throws {
+        let v2 = """
+        {
+          "schemaVersion": 2,
+          "document": {
+            "profiles": [
+              { "id": { "rawValue": "pf_test" }, "name": "Default",
+                "isIncognito": false, "isAgentProfile": false }
+            ],
+            "windows": [
+              {
+                "id": { "rawValue": "ws_test" },
+                "mode": "normal",
+                "activeSpaceID": { "rawValue": "sp_active" },
+                "content": [
+                  { "id": { "rawValue": "pn_one" }, "itemID": { "rawValue": "si_one" } }
+                ],
+                "activePaneID": { "rawValue": "pn_one" },
+                "spaces": [
+                  {
+                    "id": { "rawValue": "sp_active" },
+                    "title": "Personal",
+                    "profileID": { "rawValue": "pf_test" },
+                    "theme": { "identifier": "default" },
+                    "topApps": [],
+                    "pinned": [],
+                    "unpinned": [
+                      { "id": { "rawValue": "si_one" },
+                        "content": { "kind": "tab", "value": { "url": "https://a.example", "isAudible": false } },
+                        "isArchived": false }
+                    ]
+                  },
+                  {
+                    "id": { "rawValue": "sp_other" },
+                    "title": "Work",
+                    "profileID": { "rawValue": "pf_test" },
+                    "theme": { "identifier": "default" },
+                    "topApps": [], "pinned": [], "unpinned": []
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """
+
+        let loaded = try WorkspaceStore(url: try writeTemp(v2, as: "v2.json")).load()
+        let window = try XCTUnwrap(loaded.windows.first)
+
+        XCTAssertEqual(window.activeSpace?.id.rawValue, "sp_active")
+        XCTAssertEqual(window.activeSpace?.content.map(\.id.rawValue), ["pn_one"],
+                       "the window's panes belong to the space that was active")
+        XCTAssertEqual(window.activePane?.itemID.rawValue, "si_one",
+                       "and the active pane id travels with them, or it would name nothing")
+        XCTAssertEqual(window.activeSpace?.content.first?.widthMode, .contain,
+                       "a migrated pane has no recorded width, and `contain` is what it was doing")
+        XCTAssertEqual(window.space(SpaceID(rawValue: "sp_other"))?.content.count, 0,
+                       "another space starts empty — a state the model allows, not damage")
+        XCTAssertEqual(window.activeSpace?.unpinned.count, 1, "the items themselves are untouched")
+    }
+
+    /// A v2 file written *before* panes existed carries no `content` key at all, and must still load.
+    /// That is the property the tolerant decoders exist for. Its space ends up with no panes — which
+    /// the UI renders as the empty-space state, not as a blank content area.
+    func testV2DocumentWithoutPanesOrArchiveStillLoads() throws {
         let v2 = """
         {
           "schemaVersion": 2,
@@ -200,17 +323,11 @@ final class WorkspaceOperationTests: XCTestCase {
         }
         """
 
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crab-v2-\(UUID().uuidString)", isDirectory: true)
-            .appendingPathComponent("workspace.json")
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(v2.utf8).write(to: url)
-
-        let loaded = try WorkspaceStore(url: url).load()
+        let loaded = try WorkspaceStore(url: try writeTemp(v2, as: "v2-nopanes.json")).load()
 
         XCTAssertEqual(loaded.windows.count, 1)
-        XCTAssertTrue(loaded.archive.isEmpty, "absent archive decodes as empty")
-        XCTAssertTrue(loaded.windows[0].content.isEmpty, "absent content decodes as no panes")
+        XCTAssertTrue(loaded.archive.isEmpty, "an absent archive decodes as empty")
+        XCTAssertTrue(loaded.windows[0].panes.isEmpty, "an absent content key means no panes at all")
         XCTAssertEqual(loaded.windows[0].space(SpaceID(rawValue: "sp_test"))?.unpinned.count, 1)
         XCTAssertEqual(loaded.item(SidebarItemID(rawValue: "si_one"))?.url, URL(string: "https://a.example"))
     }

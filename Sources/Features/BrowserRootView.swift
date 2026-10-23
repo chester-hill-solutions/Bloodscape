@@ -6,9 +6,10 @@ import UI
 /// The product surface: sidebar, omnibox, **n** panes, status bar, ⌘K palette.
 ///
 /// Contains no CEF (`scripts/check-engine-seam.sh` enforces that) and no command names — every
-/// command arrives through `BrowserController`, driven by the registry. Every piece of layout
-/// comes from the domain model: the sidebar is a `Space`'s three tiers, and the panes are
-/// `Window.content`.
+/// command arrives through `BrowserController`, driven by the registry. Every piece of layout comes
+/// from the domain model, and since schema v3 it comes from **one** part of it: the sidebar's tiers
+/// and the panes on screen both belong to the *active space*. That is what makes switching spaces
+/// swap the content rather than only the list.
 public struct BrowserRootView: View {
     private let controller: BrowserController
 
@@ -94,18 +95,72 @@ public struct BrowserRootView: View {
         .activatePaneOnClick { point, window in
             controller.activatePane(at: point, in: window)
         }
+        // Takes full screen off this window rather than guarding the keystroke: ⌃⌘F destroys the
+        // window and macOS remembers it, so the capability goes — which also covers SwiftUI's own
+        // View-menu item, which we cannot edit. See `FullScreenGuard`.
+        .background(FullScreenGuard())
     }
 
+    @ViewBuilder
     private var paneRow: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(controller.panes.enumerated()), id: \.element.id) { index, pane in
-                if index > 0 { Divider() }
-                paneView(pane)
+        if controller.panes.isEmpty {
+            emptySpace
+        } else {
+            HStack(spacing: 0) {
+                ForEach(Array(controller.panes.enumerated()), id: \.element.id) { index, pane in
+                    if index > 0 { Divider() }
+                    paneView(pane)
+                }
             }
         }
     }
 
+    /// What a space with nothing open looks like.
+    ///
+    /// This state is reachable *on purpose* now that spaces are instances: a new space starts with no
+    /// panes rather than being handed a tab, and a workspace migrated from v1 (which predates panes
+    /// entirely) lands here too. Leaving it blank would make both look broken — the same failure the
+    /// blank-tab hint prevents, one level up.
+    private var emptySpace: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "square.on.square.dashed")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.quaternary)
+            Text(controller.activeSpace.map { "“\($0.title)” has nothing open" } ?? "No space yet")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            // Through the controller's own action, not a command id: this file names no commands.
+            Button("New Tab") { controller.openTab(url: nil) }
+                .controlSize(.large)
+            Text("A space keeps its own tabs, so nothing here belongs to another one.")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// One pane, at the width its mode asks for.
+    ///
+    /// `contain` is the default and behaves the way every browser does: the page's viewport *is* the
+    /// pane. A fixed preset renders the page at that many points whatever the window is doing and
+    /// lets the **pane** scroll horizontally, so a 1280 px page can be examined beside a contained
+    /// one. Only *horizontal* scrolling moves out here — vertical scrolling stays inside CEF, because
+    /// an outer vertical scroll view would fight the page's own.
+    @ViewBuilder
     private func paneView(_ pane: ContentPane) -> some View {
+        if let width = pane.widthMode.fixedWidth {
+            ScrollView(.horizontal) {
+                paneContent(pane)
+                    .frame(width: width)
+                    .frame(maxHeight: .infinity)
+            }
+            .scrollIndicators(.visible)
+        } else {
+            paneContent(pane)
+        }
+    }
+
+    private func paneContent(_ pane: ContentPane) -> some View {
         let live = controller.live(pane.itemID)
 
         // Keyed by item, not just pane: pointing a pane at a different item must rebuild the
@@ -192,12 +247,25 @@ public struct BrowserRootView: View {
 
     private var statusBar: some View {
         HStack(spacing: 12) {
+            // With the sidebar hidden nothing else on screen names the space — and "which instance am
+            // I in?" is exactly the question a person has after hiding it.
+            if !controller.isSidebarVisible, let space = controller.activeSpace {
+                Text(space.title)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Divider().frame(height: 10)
+            }
+
             Circle()
                 .fill(controller.panes.contains { controller.live($0.itemID).isLoading } ? .orange : .green)
                 .frame(width: 8, height: 8)
 
-            Text("\(controller.panes.count) pane\(controller.panes.count == 1 ? "" : "s")")
-                .foregroundStyle(.secondary)
+            Text(
+                controller.panes.isEmpty
+                    ? "empty space"
+                    : "\(controller.panes.count) pane\(controller.panes.count == 1 ? "" : "s")"
+            )
+            .foregroundStyle(.secondary)
 
             Divider().frame(height: 10)
 
@@ -209,6 +277,12 @@ public struct BrowserRootView: View {
                     Text(controller.item(pane.itemID).map { controller.displayTitle(for: $0) } ?? "—")
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    // Only worth stating when it is *not* the default, and the status bar is the one
+                    // strip that is always visible — so a pane left at 1280 px says so.
+                    if pane.widthMode != .contain {
+                        Text(pane.widthMode.label)
+                            .foregroundStyle(.tertiary)
+                    }
                     if controller.live(pane.itemID).isLoading {
                         Text("\(Int(controller.live(pane.itemID).progress * 100))%")
                             .foregroundStyle(.secondary)

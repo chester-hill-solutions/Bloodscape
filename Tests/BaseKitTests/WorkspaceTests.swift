@@ -112,6 +112,11 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(space.pinned.map(\.id.rawValue), ["si_plain"],
                        "the non-favourite should have stayed pinned")
         XCTAssertTrue(space.unpinned.isEmpty)
+        // v1 predates the panes entirely, so the migration gives the space none — deliberately, not
+        // as a hole: the window renders the space's empty state, and the first thing a person does is
+        // open a tab. Inventing a pane would mean guessing which of their tabs should be on screen.
+        XCTAssertTrue(space.content.isEmpty, "a v1 space migrates with no panes")
+        XCTAssertTrue(loaded.windows[0].panes.isEmpty)
     }
 
     func testRefusesNewerSchemaRatherThanGuessing() throws {
@@ -221,16 +226,16 @@ final class WorkspaceTests: XCTestCase {
         let windowID = workspace.windows[0].id
         let stack = UndoStack()
         let itemsBefore = workspace.space(spaceID)!.unpinned.count
-        let panesBefore = workspace.window(windowID)!.content.count
+        let panesBefore = workspace.window(windowID)!.panes.count
 
         let edit = OpenTabEdit(spaceID: spaceID, url: URL(string: "https://new.example"))
         XCTAssertTrue(stack.perform(edit, on: &workspace))
         XCTAssertEqual(workspace.space(spaceID)!.unpinned.count, itemsBefore + 1)
-        XCTAssertEqual(workspace.window(windowID)!.content.count, panesBefore + 1)
+        XCTAssertEqual(workspace.window(windowID)!.panes.count, panesBefore + 1)
 
         XCTAssertTrue(stack.undo(on: &workspace))
         XCTAssertEqual(workspace.space(spaceID)!.unpinned.count, itemsBefore)
-        XCTAssertEqual(workspace.window(windowID)!.content.count, panesBefore)
+        XCTAssertEqual(workspace.window(windowID)!.panes.count, panesBefore)
         XCTAssertTrue(workspace.archive.isEmpty,
                       "undoing a new tab must leave no archive entry — otherwise every undo quietly fills it")
     }
@@ -256,9 +261,10 @@ final class WorkspaceTests: XCTestCase {
             itemIDs.append(item.id)
             space.append(item, to: .unpinned)
         }
-        var window = Window(id: WindowID(rawValue: "ws_t"), spaces: [space])
-        for id in itemIDs { window.addPane(showing: id) }
-        let paneIDs = window.content.map(\.id)
+        // Panes go onto the space *before* the window is built, because the space is what owns them.
+        for id in itemIDs { space.addPane(showing: id) }
+        let window = Window(id: WindowID(rawValue: "ws_t"), spaces: [space])
+        let paneIDs = window.panes.map(\.id)
 
         var workspace = Workspace(profiles: [Profile(id: profileID, name: "D")], windows: [window])
         let spaceID = space.id
@@ -267,13 +273,13 @@ final class WorkspaceTests: XCTestCase {
 
         XCTAssertTrue(stack.perform(ClosePaneEdit(paneID: paneIDs[1]), on: &workspace))
         XCTAssertEqual(workspace.space(spaceID)!.unpinned.map(\.id), [itemIDs[0], itemIDs[2]])
-        XCTAssertEqual(workspace.window(windowID)!.content.map(\.id), [paneIDs[0], paneIDs[2]])
+        XCTAssertEqual(workspace.window(windowID)!.panes.map(\.id), [paneIDs[0], paneIDs[2]])
         XCTAssertEqual(workspace.archive.count, 1, "a person closing a tab expects it recoverable")
 
         XCTAssertTrue(stack.undo(on: &workspace))
         XCTAssertEqual(workspace.space(spaceID)!.unpinned.map(\.id), itemIDs,
                        "the item must return to its original index, not merely its tier")
-        XCTAssertEqual(workspace.window(windowID)!.content.map(\.id), paneIDs,
+        XCTAssertEqual(workspace.window(windowID)!.panes.map(\.id), paneIDs,
                        "the pane must return to its original position")
         XCTAssertTrue(workspace.archive.isEmpty, "undo must drop the archive entry it created")
     }
@@ -290,7 +296,7 @@ final class WorkspaceTests: XCTestCase {
         // handles.
         let itemID = try XCTUnwrap(workspace.allItems.first { $0.url != nil }?.id)
         let tier = try XCTUnwrap(workspace.spaceContaining(item: itemID)?.tier(of: itemID))
-        workspace.updateWindow(windowID) { $0.addPane(showing: itemID) }
+        workspace.updateSpace(spaceID) { $0.addPane(showing: itemID) }
         let paneID = try XCTUnwrap(workspace.window(windowID)?.activePane?.id)
 
         // Attach a live engine handle, as a running browser would.

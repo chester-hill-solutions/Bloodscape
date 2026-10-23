@@ -37,6 +37,15 @@ public enum CommandCatalog {
     /// menu so it wins the key on menu order (equivalents resolve in order, and File precedes Tab) —
     /// so `cmd.closeWindow` is disabled like everything else that can only fail. That the exception was
     /// ever needed is the real finding: **a dead menu item was load-bearing.**
+    ///
+    /// `cmd.toggleFullScreen` is here for a *different* reason from the rest, and the distinction is
+    /// worth keeping: the others are not built yet, while this one is built and **measured to be
+    /// destructive** (`1 → 2 → 0` windows, and macOS persists that state, so the app opens windowless
+    /// from then on). A command that is unsafe to run belongs in the same set as a command that cannot
+    /// run, because the set means "the registry knows this is not available". The safety is enforced
+    /// twice over, since this window has two ways into full screen: the item is drawn disabled here,
+    /// and the window is made non-fullscreenable by `FullScreenGuard` in `UI`, so SwiftUI's own
+    /// View-menu item cannot reach the same result either.
     public static let unimplemented: Set<CommandID> = [
             CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
             CommandID("cmd.checkForUpdates"), CommandID("cmd.clearArchive"),
@@ -54,6 +63,7 @@ public enum CommandCatalog {
             CommandID("cmd.nextTab"), CommandID("cmd.openLibrary"),
             CommandID("cmd.previousTab"), CommandID("cmd.print"), CommandID("cmd.renameSpace"), CommandID("cmd.revealCurrentTab"),
             CommandID("cmd.savePageAs"), CommandID("cmd.separateFromSplit"),
+            CommandID("cmd.toggleFullScreen"),
             CommandID("cmd.toggleToolbar"), CommandID("cmd.viewArchive"),
             CommandID("cmd.viewBoosts")
     ]
@@ -206,8 +216,15 @@ public enum CommandCatalog {
             title: "Enter Full Screen",
             category: .file,
             symbol: "arrow.up.left.and.arrow.down.right",
-            keywords: ["fullscreen", "full screen", "maximize"],
-            shortcut: KeyChord("f", [.control, .command])
+            keywords: ["fullscreen", "full screen", "maximize"]
+            // **No shortcut**, deliberately, for the same reason `cmd.closeWindow` has none: this
+            // command cannot honour ⌃⌘F. `toggleFullScreen` on this window measured `1 → 2 → 0`
+            // windows and macOS persists that state, so the app would open windowless from then on.
+            // Leaving the key claimed would be a *dead* shortcut — the failure
+            // `testShortcutBearingUnimplementedCommandsAreKnownByName` exists to catch — and releasing
+            // it also lets AppKit disable SwiftUI's own View-menu item, because the window is made
+            // non-fullscreenable by `FullScreenGuard`. The item stays so the menu still tells the
+            // truth about what this build supports.
         ),
     ]
 
@@ -356,6 +373,26 @@ public enum CommandCatalog {
             keywords: ["zoom", "reset", "actual", "100", "default"],
             shortcut: KeyChord("0", .command),
             requirements: [.activeTab]
+        ),
+        // How the page is *displayed*, sat next to the zoom commands for the same reason: this is a
+        // view control, not a navigation one, and grouping them is what makes searching ⌘K for
+        // "width" and "zoom" land in the same place.
+        //
+        // It cycles rather than offering four separate commands, because a menu of four one-line
+        // variants is a menu nobody reads — and a cycle is always reversible, so nothing needs a way
+        // back. The command palette's own display of the title is what makes the current mode
+        // discoverable, and the settings overlay names it outright.
+        Command(
+            id: CommandID("cmd.cyclePaneWidth"),
+            title: "Cycle Pane Width",
+            category: .page,
+            symbol: "arrow.left.and.right.square",
+            keywords: [
+                "width", "pane", "viewport", "responsive", "contain", "narrow", "wide",
+                "1024", "1280", "1440",
+            ],
+            requirements: [.activeTab],
+            summary: "Contain, or a fixed 1024 / 1280 / 1440 px viewport"
         ),
     ]
 

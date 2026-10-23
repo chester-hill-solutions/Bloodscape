@@ -319,7 +319,7 @@ public enum BrowserSnapshot {
             activeSpaceID: window.activeSpace?.id.rawValue,
             activePaneID: window.activePane?.id.rawValue,
             spaceCount: window.spaces.count,
-            paneCount: window.content.count
+            paneCount: window.panes.count
         )
     }
 

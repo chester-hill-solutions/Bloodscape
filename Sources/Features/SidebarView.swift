@@ -41,21 +41,58 @@ public struct SidebarView: View {
         .background(.regularMaterial)
     }
 
+    /// The space switcher.
+    ///
+    /// This used to be a *label*: the active space's name plus a count of how many existed, with no
+    /// way to change space except a keyboard shortcut — and the only interactive space control in the
+    /// app created one (and opened a tab with it). So "spaces" read as a sidebar filter rather than
+    /// as separate instances. Now it is a menu, and because a space owns its panes it switches the
+    /// whole context rather than only the list.
     private var spaceHeader: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(Color.accentColor.opacity(0.7))
-                .frame(width: 8, height: 8)
-            Text(controller.activeSpace?.title ?? "—")
-                .font(.headline)
-                .lineLimit(1)
-            Spacer()
-            if let window = controller.window, window.spaces.count > 1 {
-                Text("\(window.spaces.count) spaces")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        Menu {
+            ForEach(controller.window?.spaces ?? []) { space in
+                Button {
+                    controller.select(space: space.id)
+                } label: {
+                    // A checkmark rather than an absence: the active space has to be *visible* in the
+                    // list, or the menu shows where you could go but not where you are.
+                    if space.id == controller.activeSpace?.id {
+                        Label(space.title, systemImage: "checkmark")
+                    } else {
+                        Text(space.title)
+                    }
+                }
             }
+            Divider()
+            Button("New Space…") { controller.perform(CommandID("cmd.newSpace")) }
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.7))
+                    .frame(width: 8, height: 8)
+                Text(controller.activeSpace?.title ?? "—")
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let window = controller.window, window.spaces.count > 1 {
+                    Text("\(window.spaces.count) spaces")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        // The label is custom content, so state what this control *is* for anyone not reading the
+        // pixels. Measured need: the AX title of this pop-up was the space name alone ("Space 3"),
+        // which says where you are but not that it is a control you can change that with.
+        .accessibilityLabel("Space: \(controller.activeSpace?.title ?? "—")")
+        .accessibilityHint("Switches to another space, or creates one")
         .padding(.horizontal, 12)
         .padding(.top, 10)
         .padding(.bottom, 8)
@@ -165,6 +202,7 @@ public struct SidebarView: View {
                 Image(systemName: "plus")
             }
             .buttonStyle(.plain)
+            .help("New tab in this space")
 
             Button {
                 controller.perform(CommandID("cmd.newSpace"))
@@ -172,6 +210,7 @@ public struct SidebarView: View {
                 Image(systemName: "plus.rectangle.portrait")
             }
             .buttonStyle(.plain)
+            .help("New space — its own tabs and its own panes")
 
             Spacer()
 

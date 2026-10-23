@@ -199,8 +199,23 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
      says `hidden=false, active=true, activationPolicy=regular`. A live app that cannot be seen, and
      unrecoverable by relaunching because ⌘N is unimplemented. Worse, macOS *saves* that state
      (`~/Library/Saved Application State/…savedState`, timestamped to the second of the test), so every
-     later launch restores a windowless app. Recovery: delete that directory. **Not fixed** — fullscreen
-     on this stack needs its own pass; until then the toggle is one keystroke away from losing the window.
+     later launch restores a windowless app. Recovery: delete that directory.
+
+     **Fixed — by removing the capability rather than guarding the keystroke.** There are two menu routes
+     into full screen on this window and we own only one of them: our `File > Enter Full Screen`, and
+     SwiftUI's own View-menu item, which we cannot edit. So the fix has two halves, and neither is enough
+     alone. Our command is `unimplemented` and — following the `cmd.closeWindow` precedent — **no longer
+     claims ⌃⌘F**, because a command that cannot honour its shortcut must not advertise one (the
+     shortcut-bearing-unimplemented set is asserted by name in `CommandRegistryTests`, and it caught the
+     first attempt at this, which had left a dead key behind). Then `FullScreenGuard` (`Sources/UI/`)
+     takes the *capability* off the window: `collectionBehavior` loses `.fullScreenPrimary` and gains
+     `.fullScreenNone`. AppKit validates full-screen menu items against exactly that property, so both
+     routes close at once — including the one we do not own, and including whatever anybody adds next.
+
+     Measured after the change, not inferred: our File item reads `(off)`; SwiftUI's View item is **gone
+     from the menu entirely**; six ⌃⌘F presses left `count of windows` at 1 with the geometry unchanged
+     (`0,44,1800,1125` throughout); and a clean relaunch restores exactly one window. The door is shut,
+     not merely watched.
   2. **Closing a tab destroyed the window — root-caused and fixed.** `CefEngineTab.close()` called
      `browser.close(force: true)` → CEF's `close_browser`, which tears down the window hosting its view —
      and that window is **ours**. Localised by instrumenting the dispatch: the model was right every time
@@ -238,13 +253,41 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   affordance is `cmd.newSpace` — whose `newSpace()` **also opens a blank tab**, which is the "opens a tab
   inline" being reported.
 
-  **Not fixed, deliberately, and this is a decision rather than a patch.** Making spaces real instances
-  moves `content`/`activePaneID` from `Window` to `Space` — a schema change plus a migration
-  (`WorkspaceStore` already versions, so the machinery exists) — and it *contradicts a sentence in the
-  documented domain model*, so it wants a decision of its own (`ARCHITECTURE.md` §3). Shipping the
-  switcher alone would be **worse than the label**: it would look like it worked while the content
-  refused to follow, which is the "advertised contract the implementation ignores" failure this project
-  keeps finding. Two halves, one change: `Space` gains the panes, and the header becomes a real menu.
+  **Fixed — both halves, as one change, and the second half was the non-obvious one.** The panes moved
+  from `Window` onto `Space` (**schema v3**): `WorkspaceMigration.migrateV2` takes a v2 file's window-level
+  `content`/`activePaneID` and puts them on the space that was active, which is the one the person was
+  looking at and the only answer that keeps what was on screen on screen. `Window.panes`/`activePane` are
+  now *derived* from the active space, so the content cannot drift from the sidebar. `newSpace()` no
+  longer opens a tab and selects the new space instead; `BrowserController.select(space:)` is the switch;
+  the sidebar header is a `Menu` listing every space with a checkmark plus *New Space…*; and because a
+  space with nothing open is now a legitimate state, the pane area renders an explicit empty state rather
+  than a blank rectangle (which also covers a workspace migrated from v1, where panes did not exist).
+  Shipping the switcher alone would have been **worse than the label**: it would look like it worked while
+  the content refused to follow.
+
+  Verified live, and the readings are the point: *New Space* → the status bar says `empty space` and the
+  pane area says "“Space 3” has nothing open" (**no tab opened inline** — the reported symptom); switching
+  back to `Personal` → `1 pane | about:blank`; and the switcher's own menu lists `Personal / Space 2 /
+  Space 3 / New Space…`, with picking `Personal` from it performing the switch. Four controller-level
+  tests drive the same path (`Tests/FeaturesTests/SpaceSwitchingTests.swift`), plus the model-level
+  property — *the panes follow the active space* — in `BaseKitTests`.
+- **A pane's width is per-pane and toggleable — contain (default) or a fixed 1024 / 1280 / 1440 px
+  viewport.** Asked for as "contain (default) or full 1280pxw with scrollbar". Three decisions came out of
+  it: the mode lives on the **pane** (`ContentPane.widthMode`), because *how wide a page is rendered is
+  placement, not content* — the same split that keeps the item owning the address; the fixed width is a
+  short preset list rather than one number; and it is reachable from two surfaces, the registry
+  (`cmd.cyclePaneWidth`, sat next to the zoom commands in the Page menu so ⌘K finds "width" and "zoom"
+  together) and the pane's own rendering. `BrowserRootView` puts the engine view inside a
+  **horizontal-only** scroll view at that width — an outer vertical scroll view would fight the page's
+  own, so only the axis the fixed width creates moves out.
+
+  Verified by measurement rather than by eye: the page's own `window.innerWidth` is exactly **1024 / 1280 /
+  1440**, and returns to the pane's natural width on `contain`. With the window squeezed to 900 px the
+  viewport *stays* 1280 — the screenshot shows the text clipped mid-word at the right edge and a
+  horizontal scrollbar underneath — which is the case that separates "scrolling" from "squeezing". The
+  mode is named in the status bar beside the pane's title, and it survives a relaunch (the v3 file carries
+  `"widthMode": "1280"`). It is deliberately **not** an undo entry: a resize on the undo stack would mean
+  ⌘Z undid a view change before it undid the thing you actually did.
 - **⌘W now closes the active tab. (Resolved — and how it got there is the interesting part.)** A
   `.file` command carrying `cmd.archiveTab`'s implementation holds ⌘W, titled "Close Tab": it archives
   (recoverable with ⌘Z) and refuses on the last pane via `Workspace.canClosePane`. `cmd.closeWindow` —
@@ -255,10 +298,10 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   equivalent, and "Close All" is ⌥⌘W); and ⌘W appeared to "close the window" for a while, which was not a
   key problem at all but the `tab.close()` fault recorded above. **A keystroke that did nothing, a
   plausible explanation that fit, and a real bug underneath — separated only by measurement.**
-  `cmd.newWindow` is still unimplemented, which is what makes the fullscreen fault unrecoverable; a
-  "New Window" command is now the more valuable of the two. ⌘M and ⌃⌘F *are* implemented (`miniaturize`,
-  `toggleFullScreen`) — but see the ⌃⌘F entry above: `toggleFullScreen` is one keystroke away from losing
-  the window until fullscreen is actually supported.
+  `cmd.newWindow` is still unimplemented, and it is now the more valuable of the two: it is what would
+  make a *lost* window recoverable from inside the app, which is the one thing `FullScreenGuard` cannot do.
+  ⌘M *is* implemented (`miniaturize`); ⌃⌘F deliberately is not — see the entry above for the measurement
+  and for why the fix could not be a one-liner about a menu item.
 - **Eight more shortcut-bound commands are unimplemented** — ⌘N, ⌘S, ⌘P, ⌘F, ⌘G, ⇧⌘G, ⌃Tab and
   ⌃⇧Tab (⌘W and ⌘Q are accounted for above). Clicking one says so honestly in the status bar;
   pressing the key silently does nothing. A command that cannot honour its shortcut should not
@@ -543,7 +586,8 @@ before the first mutating tool exists, which is the whole reason the work was sp
 
 ## M6 — Arc differentiators
 
-Split view · Spaces + `SpaceStyleEditor`/`WindowThemeUI` theming · Little Arc · Library
+Split view · **Space theming** (`SpaceStyleEditor`/`WindowThemeUI` — spaces themselves, with their own
+tabs and panes and a switcher, landed early with schema v3, above) · Little Arc · Library
 (Easels/Notes/Documents) · Import from another browser · accessibility-tree addressing +
 `click`/`type_text` · distilled DOM · Boosts · Command Bar ranking · shortcuts education.
 
@@ -554,8 +598,11 @@ Split view · Spaces + `SpaceStyleEditor`/`WindowThemeUI` theming · Little Arc 
 - **Fill screen:** expand the video to the entire screen, hiding browser chrome and other
   panes for immersive playback.
 - Make both choices discoverable from video/fullscreen controls, and allow switching between
-  them during playback. Video fullscreen is separate from the existing whole-window fullscreen
-  command (`⌃⌘F`).
+  them during playback. Note that video fullscreen is a *separate* thing from whole-window
+  fullscreen, and this build has no whole-window fullscreen at all: the window is deliberately
+  non-fullscreenable, because ⌃⌘F on it destroyed the window irrecoverably (see the M3 entry).
+  Video fullscreen is a web-content concern and does not need that capability, so the two do not
+  have to be unblocked together.
 - **Acceptance:** verify both scopes in a single tab and in split view; switching scopes and
   exiting with Escape or an exit control preserves playback position, the prior pane layout,
   and the window's previous fullscreen state.
@@ -660,21 +707,26 @@ with the rule that every payload that ever works becomes a permanent test.
 
 ## Next three actions
 
-1. **M5b: a read verb first, then the mutating verbs + events.** A coarse `get_page_text` **first** —
-   on its own it is the difference between an authorized surface that can do the product's main task
-   and one that cannot: the field session had to reach for unauthenticated CDP to read a page at all
-   ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2) — then `open_tab` / `navigate` / `close_tab` /
-   `move_tab` / `pin_tab` and the SSE channel they need. Unblocked, and unblocked in the right order:
-   M5a's boundary is already enforced on both transports ahead of them.
-2. **Clear blocker 1** (the signing identity). External lead time, so start it now — and it is now
-   on the critical path for the agent surface too, not only for distribution: the tier-2 token is
-   in-memory in these builds precisely because the Keychain is unusable unsigned.
-3. **Chase the window-vanishing defect** (M3's top recorded gap). It does not block the agent path —
-   CDP and MCP both keep driving every page through it — but it does block "use it for a day", which
-   is M3's own exit criterion.
+1. **The read verb: `get_page_text` over an async call handler.** Highest-value remaining item, and the
+   last piece of the product's main task — the field session had to reach for unauthenticated CDP to read
+   a page at all ([`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2). The mechanism is settled: **the JS bridge**,
+   because the `CCef` C-API route is blocked (`CefBrowser.raw` and `withMainFrame` are private; there is no
+   `cef_string_visitor_t` wrapper — see `<tmp>/m5b-pipeline-plan.md`). It needs `MCPServer.CallHandler` to
+   grow an async form. An advertised verb that can only fail is still forbidden, so it stays out of
+   `tools/list` until it can answer.
+2. **Signing — and the bundle identifier before it.** Decided: pick a real reverse-DNS id (the default is
+   still the plugin's `com.cefswift.crabapp`) and *then* start the Xcode step, because a lazy id change
+   invalidates keychain groups and passkeys. It is on the agent surface's critical path too: the tier-2
+   token is in-memory in these builds precisely because the Keychain is unusable unsigned.
+3. **Events/SSE**, the deferred half of M5b. `GET /mcp` returns 405 until then, which is the honest answer
+   rather than a half-open socket.
 
-(Completed since this list was written: M0 EngineBridge, M1 domain + persistence, M2 command
-registry, M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary.)
+(Completed since this list was written: M0 EngineBridge, M1 domain + persistence, M2 command registry,
+M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary, M5b the acting verbs.
+Also landed since, each verified live: **schema v3** — spaces own their panes, so switching a space swaps
+the content rather than only the sidebar; **per-pane width** (contain or 1024/1280/1440 px, with a real
+horizontal scrollbar); ⌘W closes the active tab; clicking a pane activates it; and the **fullscreen
+window-loss** bug is closed by removing the capability instead of guarding the key.)
 
 ## Explicitly not now
 

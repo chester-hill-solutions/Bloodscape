@@ -222,7 +222,10 @@ plainly rather than leaving to be discovered:
 - **Every mutation is the menu's mutation.** The verbs are dispatched to `BrowserController`'s own
   operations — the ones ⌘W and Pin/Unpin call — so undo, persistence and the last-pane rule apply to
   an agent exactly as to a person (§2, "one registry, many surfaces"). A second mutation path is how
-  the two drift, and the drift shows as an agent that can do something the UI cannot.
+  the two drift, and the drift shows as an agent that can do something the UI cannot. Two of those
+  rules moved with schema v3, and the agent inherits both without a line changing: "the last pane" now
+  means the last pane **of the space**, and a pane belongs to a space rather than to the window — so
+  `close_tab` on a tab in another space is refused exactly as the UI refuses it.
 - **`navigate:file` is deliberately not granted**, and the rule is about the **destination, not the
   tool name**: any call carrying a `file:` URL resolves to `navigate:file` and is denied. That
   generalisation is not theoretical — keying it on `navigate` left `open_tab` to

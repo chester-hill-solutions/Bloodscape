@@ -58,16 +58,17 @@ split came from. The evidence is in the repo.
 
 | Area | State |
 |---|---|
-| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), spaces, archive ("close ≠ quit"), session restore, history, downloads, settings |
+| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), **spaces as separate instances** — their own tabs *and* their own panes, so switching one swaps the content, not just the list — per-pane width (contain, or a fixed 1024/1280/1440 px viewport with a horizontal scrollbar), archive ("close ≠ quit"), session restore, history, downloads, settings |
 | **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
-| **Agent surface (MCP)** | 9 read-only tools over stdio. An MCP client completes a real handshake and lists the browser's actual tabs, with each result tagged by provenance |
-| **Authorization boundary** | Written and tested: a deterministic policy engine, per-session capability grants, and an append-only audit log. Being wired into the tool path now |
+| **Agent surface (MCP)** | Read-only tools over stdio, plus the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
+| **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **480 tests, all gates pass**. Nothing ships without it |
+| **Delivery discipline** | `./scripts/check.sh` → **576 tests, all gates pass**. Nothing ships without it |
 
-**Not built yet, and deliberately recorded rather than implied:** agents cannot yet *change*
-anything (the boundary lands first, by design), there is no find-in-page, no multi-window, and no
-permission prompts.
+**Not built yet, and deliberately recorded rather than implied:** an agent still cannot *read a page*
+(`get_page_text` needs an asynchronous tool-call path before it can be advertised at all, and a verb
+that can only fail is worse than an absent one), there is no find-in-page, no multi-window (so `⌘N`
+is disabled), no events/SSE stream, and no permission prompts.
 
 ## Try it
 
@@ -148,13 +149,19 @@ There is one command to run before believing anything:
 ## Open decisions and blockers
 
 1. **Signing.** This machine has **no valid codesigning identity**, so the app cannot be sandboxed,
-   cannot use the real keychain, and cannot be distributed. The team and the account role are
-   settled; it is a two-minute certificate step with a long tail. Everything downstream of it —
-   sandboxing, persistent keychain grants, shipping — is waiting.
-2. **A browser window can vanish while the app stays alive.** Reproduced several times: the window
-   disappears, the process keeps running, and the browser still answers on its agent interface. It
-   is the last thing standing between this and "use it for a day". The evidence, and two candidate
-   causes, are written up in `ROADMAP.md`.
+   cannot use the real keychain, and cannot be distributed. The team and the account role are settled;
+   it is a two-minute certificate step with a long tail. Decided, and deliberately ordered first:
+   settle a real **bundle identifier** (the build still carries the plugin default,
+   `com.cefswift.crabapp`) before the certificate work, because changing it later invalidates keychain
+   groups and passkeys. Everything downstream — sandboxing, persistent keychain grants, shipping — is
+   waiting on it.
+2. **The vanishing window is closed, with one loose end left honestly recorded.** Two mechanisms were
+   reproduced and each fixed by measurement: *closing a tab* tore down the window CEF was hosting
+   (`CefEngineTab.close` now detaches the view before closing it), and *⌃⌘F* destroyed the window
+   irrecoverably — and macOS persisted that state, so every later launch came up windowless. The
+   window is now deliberately non-fullscreenable, so neither our menu item nor SwiftUI's can reach it.
+   A **third** occurrence was seen once and is still unexplained: 35 s with no window, then it returned
+   on its own. All of it is written up in `ROADMAP.md`.
 3. **A decision that is genuinely open:** what an agent is allowed to do to a *page*, versus to the
    browser. The policy engine and grants are in; the confirmation step for irreversible actions is
    specified but not built, and it should stay that way until there is a verb that needs it.

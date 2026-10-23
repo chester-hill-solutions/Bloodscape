@@ -457,12 +457,23 @@ Key facts to design around up front:
 | `SidebarItemID` is separate from `EngineTabID` | an item can outlive its browser (restored-but-unloaded tabs), which is what makes "close ≠ quit" expressible |
 | `Profile.isAgentProfile` is a **model property** | locked decision 4 becomes inspectable and testable, so the agent surface can refuse by checking state rather than trusting a caller |
 | `EngineBridge` has **no** `EngineWindowID` | the engine has no concept of a window. Windows are a product concept; the ID belongs here, not behind the seam |
+| `Space` holds its **panes**, not `Window` (schema v3) | a space is a browsing context: its items and the panes showing them are one thing, so switching a space has to swap both. With the panes on `Window`, a space was a *filter* over one shared content area — switching changed the sidebar and left the pages showing the previous space's tabs. **This deviates from Arc's recovered model**, which puts `SplitView[]` on the window: their space selects *which single tab is visible*, so the window is the natural owner there. Ours shows *n* panes at once, and they are panes of a space's tabs, so the space is. Worth re-checking if a feature ever wants one split spanning two spaces |
+| A pane carries its own `widthMode` | *how wide* a page is rendered is placement, not content — the same split that keeps the item owning the address. Per pane, so a fixed-viewport pane can sit beside a contained one |
 
 Edits are objects, not closures: `MoveSidebarItemEdit` records *where an item came from* when it
 is applied, because a move changes two things (tier **and** index) and a naive undo that only
 restores the tier leaves the item in the wrong position. `UndoStack` refuses to record a failed
 edit, so it can never claim to undo something that never happened — and this is the same stack
 the agent surface will route its mutations through (`AGENT-SURFACE.md` §8).
+
+**Schema v3 moved the panes onto the space.** `content` and `activePaneID` now live on `Space`, and
+`Window.panes` / `Window.activePane` are *derived* from the active space — so "which panes are showing"
+cannot drift from "which space is active", because there is only one place that decides. A v2 file is
+migrated by `WorkspaceMigration.migrateV2`, which puts the window's panes on the space that **was
+active**: that is the space the person was looking at, and the only answer that keeps what was on screen
+on screen. Every other space starts empty, which is now a legitimate state the UI renders (the
+empty-space view) rather than a hole. This is the change that makes a space an instance rather than a
+filter; the measurement that forced it and the live verification are in `ROADMAP.md` (M3).
 
 ## 4. Storage & sync
 

@@ -43,13 +43,16 @@ final class BrowserSnapshotTests: XCTestCase {
             content: .tab(TabContent(url: URL(string: "https://b.example/")))
         )
 
-        let spaceA = Space(
+        // The pane belongs to the space now, so the asymmetry this fixture is built around ("one
+        // window has something showing, the other does not") is expressed on the space itself.
+        var spaceA = Space(
             id: SpaceID(rawValue: "sp_a"),
             title: "Personal",
             profileID: defaultProfileID,
             pinned: [pinnedTab],
             unpinned: [liveTab]
         )
+        spaceA.addPane(showing: liveTab.id)
         let spaceB = Space(
             id: SpaceID(rawValue: "sp_b"),
             title: "Work",
@@ -57,8 +60,7 @@ final class BrowserSnapshotTests: XCTestCase {
             unpinned: [workTab]
         )
 
-        var windowA = Window(id: WindowID(rawValue: "ws_a"), spaces: [spaceA])
-        windowA.addPane(showing: liveTab.id)
+        let windowA = Window(id: WindowID(rawValue: "ws_a"), spaces: [spaceA])
         let windowB = Window(id: WindowID(rawValue: "ws_b"), spaces: [spaceB])
         return Workspace(profiles: [personal, work], windows: [windowA, windowB])
     }

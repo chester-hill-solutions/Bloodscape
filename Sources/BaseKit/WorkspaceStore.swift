@@ -25,11 +25,16 @@ private struct VersionProbe: Codable {
 
 public enum WorkspaceSchema {
     /// v1 — spaces had `pinned` + `unpinned`, and "favourite" was a boolean *on the item*.
-    /// v2 — three explicit tiers (`topApps` / `pinned` / `unpinned`); the boolean is gone.
+    /// v2 — three explicit tiers (`topApps` / `pinned` / `unpinned`); the boolean is gone. The tiers
+    ///      mirror the real `Arc.sdef` `location` enum (`topApp | pinned | unpinned`).
+    /// v3 — the panes moved from `Window` onto `Space`. This is the version that makes a space a
+    ///      separate instance: before it, switching spaces swapped the sidebar and left the content
+    ///      showing the previous space's tabs, because the window owned the one set of panes.
     ///
-    /// This mirrors the real `Arc.sdef` `location` enum (`topApp | pinned | unpinned`), and it
-    /// exists so the migration path is exercised by a test rather than assumed.
-    public static let current = 2
+    /// Versions exist so a transformation is **exercised by a test rather than assumed** — which is
+    /// why the two that genuinely transform data (v1 → v2, v2 → v3) have migrations, and the
+    /// additive fields do not.
+    public static let current = 3
 }
 
 /// Loads and saves the workspace, migrating older schemas forward.
@@ -62,6 +67,8 @@ public struct WorkspaceStore: Sendable {
             } catch {
                 throw StoreError.corrupt("v\(version) decode failed: \(error)")
             }
+        case 2:
+            return try WorkspaceMigration.migrateV2(data: data)
         case 1:
             return try WorkspaceMigration.migrateV1(data: data)
         default:
@@ -124,9 +131,48 @@ private enum WorkspaceV1 {
     }
 }
 
+// MARK: - v2 → v3
+
+/// The v2 shape, kept only so it can be read and migrated.
+private enum WorkspaceV2 {
+    struct Space: Codable {
+        var id: SpaceID
+        var title: String
+        var profileID: EngineProfileID
+        var theme: SpaceTheme?
+        var topApps: [SidebarItem]
+        var pinned: [SidebarItem]
+        var unpinned: [SidebarItem]
+    }
+
+    /// The window **did** own the panes at this version — that is the whole reason for the
+    /// migration. `content` is optional because it arrived *additively* after v2 was already on
+    /// disk, so a v2 file may predate it entirely.
+    struct Window: Codable {
+        var id: WindowID
+        var mode: WindowMode
+        var spaces: [Space]
+        var activeSpaceID: SpaceID?
+        var content: [ContentPane]?
+        var activePaneID: PaneID?
+    }
+
+    struct Document: Codable {
+        var profiles: [Profile]
+        var windows: [Window]
+        /// Also absent in the oldest v2 files: `archive` arrived additively too.
+        var archive: [ArchivedItem]?
+    }
+}
+
 public enum WorkspaceMigration {
-    /// v1 → v2: lift items flagged `isFavorite` out of `pinned` into the new `topApps` tier,
-    /// preserving their relative order, and leave everything else where it was.
+    /// v1 → v3, via the v2 tier change: lift items flagged `isFavorite` out of `pinned` into the
+    /// new `topApps` tier, preserving their relative order, and leave everything else where it was.
+    ///
+    /// v1 predates the panes entirely (they arrived *after* v2 was on disk), so every space it
+    /// produces has **no content**. That is a legitimate state now rather than a hole: the window
+    /// shows the space's empty state and the first thing a person does is open a tab. Inventing a
+    /// pane here would mean guessing which of their tabs they wanted on screen.
     static func migrateV1(data: Data) throws -> Workspace {
         let v1: WorkspaceV1.Document
         do {
@@ -169,5 +215,50 @@ public enum WorkspaceMigration {
         }
 
         return Workspace(profiles: v1.profiles, windows: windows)
+    }
+
+    // MARK: v2 → v3
+
+    /// v2 → v3: the panes move off the window and onto a space.
+    ///
+    /// The window's `content` belongs to whichever space was active, because that is the space the
+    /// person was looking at — and it is the only answer that keeps what was on screen on screen.
+    /// Every other space starts empty. The active pane id travels with the panes: a pane id naming a
+    /// pane that stayed behind would be meaningless. Note that the *space* id needs no migration —
+    /// the window already carried `activeSpaceID`, which is what makes this transformation small.
+    static func migrateV2(data: Data) throws -> Workspace {
+        let v2: WorkspaceV2.Document
+        do {
+            v2 = try JSONDecoder().decode(StoreEnvelope<WorkspaceV2.Document>.self, from: data).document
+        } catch {
+            throw StoreError.corrupt("v2 decode failed: \(error)")
+        }
+        return liftPanes(from: v2)
+    }
+
+    private static func liftPanes(from v2: WorkspaceV2.Document) -> Workspace {
+        let windows = v2.windows.map { window -> Window in
+            let legacyPanes = window.content ?? []
+            let activeID = window.activeSpaceID ?? window.spaces.first?.id
+
+            let spaces = window.spaces.map { space -> Space in
+                var migrated = Space(
+                    id: space.id,
+                    title: space.title,
+                    profileID: space.profileID,
+                    theme: space.theme ?? .default,
+                    topApps: space.topApps,
+                    pinned: space.pinned,
+                    unpinned: space.unpinned
+                )
+                if space.id == activeID, !legacyPanes.isEmpty {
+                    migrated.content = legacyPanes
+                    migrated.activePaneID = window.activePaneID ?? legacyPanes.first?.id
+                }
+                return migrated
+            }
+            return Window(id: window.id, mode: window.mode, spaces: spaces, activeSpaceID: activeID)
+        }
+        return Workspace(profiles: v2.profiles, windows: windows, archive: v2.archive ?? [])
     }
 }
