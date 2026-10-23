@@ -129,8 +129,12 @@ public struct BrowserRootView: View {
             Text(controller.activeSpace.map { "“\($0.title)” has nothing open" } ?? "No space yet")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            // Through the controller's own action, not a command id: this file names no commands.
-            Button("New Tab") { controller.openTab(url: nil) }
+            // Through the command, deliberately — and the reason is the bug this file would otherwise
+            // re-introduce: "New Tab" is not only a tab. The command also puts the cursor in the address
+            // bar, and a second implementation of the same action is how the two drift. This file used to
+            // call `openTab` directly, which made its New Tab button the one that did *not* focus — the
+            // §2 lesson ("one registry, many surfaces") arriving as a real defect rather than a rule.
+            Button("New Tab") { controller.perform(CommandID("cmd.newTab")) }
                 .controlSize(.large)
             Text("A space keeps its own tabs, so nothing here belongs to another one.")
                 .font(.caption)

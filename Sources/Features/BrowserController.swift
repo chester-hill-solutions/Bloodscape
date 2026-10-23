@@ -497,14 +497,26 @@ public final class BrowserController {
             )))
         }
         guard let target else {
-            // A new tab with no address is a blank white pane. Putting the cursor in the address bar
-            // is the whole difference between "ready" and "is it broken?" — every browser does it and
-            // its absence is felt immediately.
-            omniboxFocusRequest += 1
             note("New tab")
             return
         }
         note("Opened \(target.host() ?? target.absoluteString)")
+    }
+
+    /// Puts the cursor in the address bar, with the address selected. A **request**: the view owns focus,
+    /// and this only tells it to look.
+    ///
+    /// Called by the New Tab command and by Focus Address Bar — and deliberately **not** by `openTab`,
+    /// which is the bug this fixes twice over. `openTab` is the single path for every new tab, so putting
+    /// the focus request inside it meant the cursor only landed in the address bar when the new tab had
+    /// no address at all (set a new-tab URL and ⌘T stopped focusing, which is not what Chrome does), **and**
+    /// it meant an agent's `open_tab` and a page's `target=_blank` stole the person's focus — the exact
+    /// intrusion `AGENT-SURFACE.md` §8 exists to prevent. Focus belongs to the command that a *person*
+    /// invoked.
+    public func focusAddressBar() {
+        // Deliberately no `note`: focusing the address bar is not an event worth reporting, and writing
+        // to the status bar here would overwrite whatever it last said.
+        omniboxFocusRequest += 1
     }
 
     /// Points a blank startup tab at the configured homepage.
@@ -662,10 +674,12 @@ public final class BrowserController {
             isPalettePresented = true
         case "cmd.newTab":
             openTab(url: nil)
+            // The cursor in the address bar is the whole difference between "ready" and "is it broken?"
+            // — every browser does it and its absence is felt immediately. It is asked for *here*, by
+            // the command a person invoked, rather than inside `openTab` (see `focusAddressBar`).
+            focusAddressBar()
         case "cmd.focusAddressBar":
-            // Deliberately no `note`: focusing the address bar is not an event worth reporting,
-            // and writing to the status bar here would overwrite whatever it last said.
-            omniboxFocusRequest += 1
+            focusAddressBar()
 
         case "cmd.preferences":
             isSettingsPresented = true

@@ -68,9 +68,17 @@ API is absent at build time — is how a queue turns into a list of apologies.
 ## The queue
 
 **Landed since this list was written:** `nextTab`/`previousTab` (⌃⇥ and ⌃⇧⇥), which cleared two of the
-eight dead shortcuts; and one slice that was *not* on the list — **omnibox ergonomics**, found by asking
-what muscle memory a Chrome user arrives with rather than by reading the catalogue. That is the point of
-the ledger being measured: the queue is where the work is decided, not where it is discovered.
+eight dead shortcuts; and two slices that were *not* on the list — **omnibox ergonomics** (⌘L and click
+select the address, Escape leaves the field without stopping the load, clicking away restores the real
+address, a trust indicator) and **new-tab focus**, both found by asking what muscle memory a Chrome user
+arrives with rather than by reading the catalogue. That is the point of the ledger being measured: the
+queue is where the work is decided, not where it is discovered.
+
+**New-tab focus was two bugs, not one.** ⌘T only focused the address bar when the new tab had *no address*
+(so a configured new-tab URL silently stopped focusing), and the focus lived inside `openTab` — the path
+an agent's `open_tab` and a page's `target=_blank` also take, so either could move the person's cursor
+mid-sentence. That second half is an `AGENT-SURFACE.md` §8 intrusion, not a polish item, and it is why the
+fix moved focus to the *command a person invoked* rather than leaving it where a tab appears.
 
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.

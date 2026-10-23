@@ -60,8 +60,15 @@ public struct OmniboxBar: View {
                     .focused($isOmniboxFocused)
                     .onSubmit { controller.submitOmnibox() }
                     .onChange(of: controller.omniboxFocusRequest) { _ in
-                        isOmniboxFocused = true
-                        selectAllWhenFocused()
+                        // Applied on the next runloop tick, not inline, and that is the fix for a real
+                        // defect: the request arrives *during* the same view update that opened the tab,
+                        // and a `FocusState` set inside a view update is dropped. The difference is
+                        // between "the cursor is in the address bar" and "the address bar had focus for
+                        // one frame".
+                        DispatchQueue.main.async {
+                            isOmniboxFocused = true
+                            selectAllWhenFocused()
+                        }
                     }
                     .onChange(of: controller.omniboxBlurRequest) { _ in isOmniboxFocused = false }
                     .onChange(of: isOmniboxFocused) { focused in
