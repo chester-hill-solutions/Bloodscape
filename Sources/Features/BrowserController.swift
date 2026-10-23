@@ -599,6 +599,30 @@ public final class BrowserController {
         omniboxText = Omnibox.displayString(for: activeItem?.url)
     }
 
+    /// Whether the address bar has focus, mirrored here by the view.
+    ///
+    /// Focus is a view concern — a `FocusState` cannot live in an observable model — but Escape has to be
+    /// decided *before* the key reaches either the menu or the page, and only the model is reachable from
+    /// an event monitor. So the view mirrors its focus here and the monitor reads it.
+    public var isOmniboxEditing = false
+
+    /// Bumped when something *outside* the view wants the address bar to give up focus — the same
+    /// ask-don't-own idiom as ``omniboxFocusRequest``, and for the same reason.
+    public private(set) var omniboxBlurRequest = 0
+
+    /// Ends address-bar editing: gives up focus, and puts the real address back.
+    ///
+    /// Escape means this while you are editing, and **it deliberately does not mean "stop loading"**
+    /// then. That is why it is decided here rather than left to the menu's Escape key equivalent — a key
+    /// equivalent is consumed before the responder chain, so `.onExitCommand` alone would stop the load
+    /// and leave your abandoned typing in the field.
+    public func endOmniboxEditing() {
+        guard isOmniboxEditing else { return }
+        isOmniboxEditing = false
+        revertOmnibox()
+        omniboxBlurRequest += 1
+    }
+
     private func setURL(_ url: URL, for itemID: SidebarItemID) {
         // No-op when unchanged. `didUpdate` fires on every progress tick, so without this guard
         // every page load would rewrite the workspace file dozens of times.

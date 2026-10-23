@@ -23,6 +23,10 @@ public struct OmniboxBar: View {
     /// this view decides how to honour it.
     @FocusState private var isOmniboxFocused: Bool
 
+    /// The Escape monitor's token. `@State` so it is removed when the row goes away — a leaked monitor
+    /// would keep handling keys for a view that no longer exists. The same shape as `EscapeToDismiss`.
+    @State private var escapeMonitor: Any?
+
     public init(controller: BrowserController) {
         self.controller = controller
     }
@@ -59,15 +63,14 @@ public struct OmniboxBar: View {
                         isOmniboxFocused = true
                         selectAllWhenFocused()
                     }
+                    .onChange(of: controller.omniboxBlurRequest) { _ in isOmniboxFocused = false }
                     .onChange(of: isOmniboxFocused) { focused in
+                        // The model needs to know, because Escape is decided before the key reaches
+                        // either the menu or the page — see `installEscapeMonitor`.
+                        controller.isOmniboxEditing = focused
                         // `true` as well as the ⌘L path above, because a *click* into the field must
                         // behave the same way — that is the whole point of matching muscle memory.
                         if focused { selectAllWhenFocused() } else { controller.revertOmnibox() }
-                    }
-                    .onExitCommand {
-                        // Escape while editing means "never mind", not "stop loading".
-                        isOmniboxFocused = false
-                        controller.revertOmnibox()
                     }
             }
             .padding(.horizontal, 8)
@@ -84,6 +87,30 @@ public struct OmniboxBar: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .onAppear { installEscapeMonitor() }
+        .onDisappear {
+            if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+            escapeMonitor = nil
+        }
+    }
+
+    /// Escape must mean "never mind" **while you are editing**, and a local monitor is the only thing
+    /// that can guarantee it.
+    ///
+    /// Stop Loading binds Escape as a *menu key equivalent*, and key equivalents are consumed before the
+    /// responder chain — so `.onExitCommand` alone would leave Escape meaning "stop the load" whenever a
+    /// page was loading, with your abandoned typing still in the field. `EscapeToDismiss` solved exactly
+    /// this problem the same way, and for the same reason. The monitor consumes the key **only while the
+    /// field has focus**, so Escape otherwise still reaches the page, which every modern site needs.
+    private func installEscapeMonitor() {
+        guard escapeMonitor == nil else { return }
+        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Escape is matched by key *code*, not by character: the character depends on the keyboard
+            // layout, and Escape must not.
+            guard event.keyCode == 53, controller.isOmniboxEditing else { return event }
+            controller.endOmniboxEditing()
+            return nil   // consumed: the menu's Stop Loading must not also run
+        }
     }
 
     /// ⌘L, a click, and a tab switch all have to let you **replace** the address rather than edit around

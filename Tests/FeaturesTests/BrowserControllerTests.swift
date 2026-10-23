@@ -153,4 +153,37 @@ struct BrowserControllerTests {
 
         #expect(controller.omniboxText == "example.com/a", "and reverting puts the real one back")
     }
+
+    /// Escape while editing. Decided on the model rather than in the view because Stop Loading binds
+    /// Escape as a **menu key equivalent**, and key equivalents are consumed before the responder chain —
+    /// so the view's own `.onExitCommand` would never see it while a page was loading.
+    @Test("ending address-bar editing puts the real address back and asks the view to drop focus")
+    func endingOmniboxEditing() throws {
+        let (controller, _) = makeController()
+        let itemID = try #require(controller.activePane?.itemID)
+        controller.navigate(itemID: itemID, to: URL(string: "https://example.com/a")!)
+        controller.isOmniboxEditing = true
+        controller.omniboxText = "half-typed nonsense"
+        let blursBefore = controller.omniboxBlurRequest
+
+        controller.endOmniboxEditing()
+
+        #expect(controller.omniboxText == "example.com/a")
+        #expect(controller.omniboxBlurRequest == blursBefore + 1, "the view is asked to drop focus")
+        #expect(controller.isOmniboxEditing == false)
+    }
+
+    /// The other half, and the half that keeps the page working: Escape pressed *outside* the field is
+    /// not ours. Every modern site uses Escape to close a menu, a lightbox or a dialog, and a browser
+    /// that eats it is a browser you cannot use on the web.
+    @Test("ending editing is inert when the field was not being edited, so Escape still reaches the page")
+    func endingOmniboxEditingWhenNotEditing() throws {
+        let (controller, _) = makeController()
+        controller.isOmniboxEditing = false
+        let blursBefore = controller.omniboxBlurRequest
+
+        controller.endOmniboxEditing()
+
+        #expect(controller.omniboxBlurRequest == blursBefore, "nothing was editing, so nothing is asked to blur")
+    }
 }
