@@ -227,6 +227,24 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   with real HID clicks: activates the clicked pane, no-ops on the pane already active, and ignores
   clicks that land in no pane. Four tests in `FeaturesTests` cover the hit test; the monitor itself is
   only verifiable live, which is why the live check above matters.
+- **Spaces are a sidebar filter, not an instance — and there is no switcher.** Reported as "spaces are
+  not treated as separate instances, it just opens a tab inline", and confirmed by measurement rather
+  than by reading: with the window showing two panes (Facebook, `about:blank`), invoking *Next Space*
+  changed the sidebar's space name (`Space 2` → `Personal`) while the **panes did not change** — so the
+  content stays pointed at the previous space's tabs. The cause is the model as documented: *"a window
+  owns spaces; **the window's content area** shows some of them"* — panes live on `Window`, not on
+  `Space`, so nothing swaps them when the active space moves. Compounding it, the sidebar's space header
+  is a **label** (`activeSpace.title` plus "N spaces"), not a control, and the only interactive space
+  affordance is `cmd.newSpace` — whose `newSpace()` **also opens a blank tab**, which is the "opens a tab
+  inline" being reported.
+
+  **Not fixed, deliberately, and this is a decision rather than a patch.** Making spaces real instances
+  moves `content`/`activePaneID` from `Window` to `Space` — a schema change plus a migration
+  (`WorkspaceStore` already versions, so the machinery exists) — and it *contradicts a sentence in the
+  documented domain model*, so it wants a decision of its own (`ARCHITECTURE.md` §3). Shipping the
+  switcher alone would be **worse than the label**: it would look like it worked while the content
+  refused to follow, which is the "advertised contract the implementation ignores" failure this project
+  keeps finding. Two halves, one change: `Space` gains the panes, and the header becomes a real menu.
 - **⌘W now closes the active tab. (Resolved — and how it got there is the interesting part.)** A
   `.file` command carrying `cmd.archiveTab`'s implementation holds ⌘W, titled "Close Tab": it archives
   (recoverable with ⌘Z) and refuses on the last pane via `Workspace.canClosePane`. `cmd.closeWindow` —
