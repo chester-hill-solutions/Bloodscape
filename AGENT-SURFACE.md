@@ -274,8 +274,18 @@ plainly rather than leaving to be discovered:
   an agent exactly as to a person (§2, "one registry, many surfaces"). A second mutation path is how
   the two drift, and the drift shows as an agent that can do something the UI cannot. Two of those
   rules moved with schema v3, and the agent inherits both without a line changing: "the last pane" now
-  means the last pane **of the space**, and a pane belongs to a space rather than to the window — so
-  `close_tab` on a tab in another space is refused exactly as the UI refuses it.
+  means the last pane **of the space**, and a pane belongs to a space rather than to the window.
+
+  **One of those inherited rules was subtly wrong for an agent, and a fix found it.** Keying the close
+  path on the *active* space's panes — which is what the UI does, correctly, since it only ever shows
+  one space — made `close_tab` fail for exactly the tabs an agent can own: an agent's tabs live in the
+  agent's space, and nothing displays it. The workaround (switch the window to the agent's space first)
+  is the intrusion §8 exists to prevent. So the close path now resolves a pane through the **workspace**
+  and looks a tab's pane up in the **tab's own space**; and because "the last pane" is a *display* rule,
+  it now binds only the space the window is showing — an agent may empty its own space, which the model
+  has always allowed. The rule is narrowed, not abolished: emptying the space on screen is still
+  refused. `Tests/FeaturesTests/AgentCloseTabTests.swift` is the regression suite, and it includes the
+  case that would catch a fix that had simply widened everything.
 - **`navigate:file` is deliberately not granted**, and the rule is about the **destination, not the
   tool name**: any call carrying a `file:` URL resolves to `navigate:file` and is denied. That
   generalisation is not theoretical — keying it on `navigate` left `open_tab` to

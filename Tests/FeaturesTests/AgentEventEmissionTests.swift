@@ -96,27 +96,22 @@ struct AgentEventEmissionTests {
         #expect(event.url == "https://example.com/")
     }
 
-    @Test("closing a tab announces tab_closed")
+    @Test("closing a tab announces tab_closed — without dragging the window to the agent's space")
     func closingATab() throws {
         let (controller, recorder) = makeController()
-        let agentSpace = try #require(controller.agentSpaceID)
-        let first = try controller.agentOpenTab(url: URL(string: "https://agent.example/one"), spaceID: nil)
-        // A second tab, so the *last-pane* rule is not what refuses this — the assertion must hold for
-        // the close path, not for an unrelated precondition that happens to bite first.
-        _ = try controller.agentOpenTab(url: URL(string: "https://agent.example/two"), spaceID: nil)
-        // Closing acts on the panes of the **active** space, and the agent's tab lives in the agent's
-        // own space — so the session switches there first, exactly as §6 says a cross-space close is
-        // refused the way the UI refuses it. Then the opens' own events are cleared away.
-        controller.select(space: agentSpace)
-        recorder.events.removeAll()
+        let created = try controller.agentOpenTab(url: URL(string: "https://agent.example/"), spaceID: nil)
+        recorder.events.removeAll()   // the open's own tab_created is not what this test is about
 
-        try controller.agentCloseTab(itemID: first)
+        // No `select(space:)` first. The agent's tab is in a space nothing displays, and closing it must
+        // work there — keying the lookup on the active space's panes made `close_tab` unusable for the
+        // only tabs an agent can own, and switching the window was the intrusion §8 exists to prevent.
+        try controller.agentCloseTab(itemID: created)
 
         let event = try #require(
             recorder.first(extracting: extractTabClosed),
             "no tab_closed; got \(recorder.names)"
         )
-        #expect(event.tabID == first)
+        #expect(event.tabID == created)
     }
 
     @Test("navigating announces navigation_started with the address we asked for")

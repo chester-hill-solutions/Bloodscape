@@ -859,21 +859,34 @@ public final class BrowserController {
         closePane(paneID: pane.id)
     }
 
-    private func closePane(paneID: PaneID) {
-        // The product rule, applied to a user's intent: a window must keep something to show.
-        // The model deliberately does not enforce this, because undo needs to reach zero.
-        guard workspace.canClosePane(paneID) else {
-            note("Cannot close the last tab")
-            return
+    /// Closes a pane — **wherever it lives**, not only in the space the window happens to show.
+    ///
+    /// `enforcingLastPaneRule` exists because that rule is a *display* rule ("a window must keep
+    /// something to show"), so it means something only for the space that is actually on screen. The
+    /// agent's own space is normally shown by nothing, and the model explicitly allows a space with
+    /// zero panes, so an agent may empty its own space without leaving the user looking at nothing.
+    private func closePane(paneID: PaneID, enforcingLastPaneRule: Bool = true) {
+        if enforcingLastPaneRule {
+            // The product rule, applied to a user's intent: a window must keep something to show.
+            // The model deliberately does not enforce this, because undo needs to reach zero.
+            guard workspace.canClosePane(paneID) else {
+                note("Cannot close the last tab")
+                return
+            }
         }
+
+        // The pane is resolved through the **workspace**, not through `panes`. `panes` is the *active*
+        // space's list, and a pane can belong to a space nothing is showing — the agent's space, most
+        // importantly. Looking it up in `panes` left that pane's engine browser alive: nothing visible
+        // broke, which is exactly why a leaked browser is worth this much comment.
+        let hosting = workspace.spaceContaining(pane: paneID)
+        // Resolved *before* the archive, because afterwards the item is gone from the sidebar and there
+        // is no longer a space to name in the event.
+        let closing = hosting?.content.first(where: { $0.id == paneID })?.itemID
+        let closingHost = closing.flatMap(profileHosting)
 
         // The browser goes with the pane. Undo re-creates it from the stored address rather than
         // resurrecting a torn-down one, which is why `ClosePaneEdit.revert` clears the handle.
-        // Look the item up through *this* pane: the active pane is not necessarily the one going.
-        // The hosting space is resolved *before* the archive, because after it the item is gone from
-        // the sidebar and there is no longer a space to name in the event.
-        let closing = panes.first(where: { $0.id == paneID })?.itemID
-        let closingHost = closing.flatMap(profileHosting)
         if let itemID = closing, let tab = tabsByItem[itemID] {
             tab.close()
             tabsByItem[itemID] = nil
@@ -888,7 +901,10 @@ public final class BrowserController {
         if let closing, let host = closingHost {
             report(.tabClosed(TabClosedEvent(tabID: closing, spaceID: host.space, profileID: host.profile)))
         }
-        note("Archived — \(panes.count) pane\(panes.count == 1 ? "" : "s") left")
+        // The **hosting** space's count, so a close in a background space does not report the active
+        // space's pane count as though that were what changed.
+        let remaining = hosting.flatMap { workspace.space($0.id)?.content.count } ?? panes.count
+        note("Archived — \(remaining) pane\(remaining == 1 ? "" : "s") left")
     }
 
     private func restoreLastArchived() {
@@ -1486,7 +1502,7 @@ extension BrowserController {
 
 /// The agent's mutations are the **menu's** mutations.
 ///
-/// Declared in this file rather than in its own, for one concrete reason: `closePane(showing:)` is
+/// Declared in this file rather than in its own, for one concrete reason: `closePane(paneID:)` is
 /// `private`, and `private` is file-scoped, so an extension elsewhere could not call it without
 /// widening the access — and widening an access level for the agent's convenience is the wrong
 /// direction of fit. The seam adapts to the controller, not the other way round.
@@ -1535,14 +1551,21 @@ extension BrowserController: AgentActionPerforming {
     public func agentCloseTab(itemID: SidebarItemID) throws {
         try requireAgentItem(itemID)
 
-        // These two preconditions are deliberately repeated from `closePane(paneID:)`. That method
-        // reports by *noting*, which is right for a person and useless to an agent that needs to know
-        // whether its call did anything — so they are checked here, where the failure can be typed.
-        guard let pane = panes.first(where: { $0.itemID == itemID }) else {
-            throw AgentActionError.notOpenInPane(itemID)
-        }
-        guard workspace.canClosePane(pane.id) else { throw AgentActionError.lastTab }
-        closePane(showing: itemID)
+        // The pane is looked up in the tab's **own space**, not the active one, and that is a fix
+        // rather than a preference. An agent's tabs live in the agent's space, which nothing displays:
+        // keying this on `panes` (the *active* space's panes) made `close_tab` unusable for exactly the
+        // tabs an agent can own — and the only workaround, switching the window to the agent's space
+        // first, is the intrusion `AGENT-SURFACE.md` §8 exists to prevent.
+        guard let space = workspace.spaceContaining(item: itemID),
+              let pane = space.content.first(where: { $0.itemID == itemID })
+        else { throw AgentActionError.notOpenInPane(itemID) }
+
+        // The last-pane rule is a *display* rule, so it binds only the space on screen. Enforcing it
+        // on the agent's own space would mean an agent could never close the only tab it opened, which
+        // is the common case; the model allows a space with zero panes for exactly this reason.
+        let enforcement = space.id == activeSpace?.id
+        guard !enforcement || workspace.canClosePane(pane.id) else { throw AgentActionError.lastTab }
+        closePane(paneID: pane.id, enforcingLastPaneRule: enforcement)
     }
 
     public func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {

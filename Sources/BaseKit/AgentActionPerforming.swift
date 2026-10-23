@@ -55,9 +55,12 @@ public protocol AgentActionPerforming: AnyObject {
 /// vocabulary of the *model* — the surface maps it to whatever it tells a caller.
 public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertible {
     case noSuchItem(SidebarItemID)
-    /// A tab exists in the model but is not open in a pane, so there is nothing to close. Archiving a
-    /// background tab is a real want that this pass does not implement; saying so is better than a
-    /// silent no-op that looks like success.
+    /// A tab exists in the model but is open in no pane of its own space, so there is nothing to close.
+    ///
+    /// This is now a genuinely odd state rather than the common one: the close path resolves a tab's
+    /// pane in the **tab's own space**, so an agent's tabs (which live in a space nothing displays) are
+    /// closable. It remains as the honest answer for an item the model holds without a pane — saying so
+    /// beats a silent no-op that looks like success.
     case notOpenInPane(SidebarItemID)
     /// The product rule from `Workspace.canClosePane`: a window keeps something to show.
     case lastTab
@@ -84,9 +87,9 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
         case .noSuchItem(let id):
             "No tab with id \(id). Call list_tabs to see the ids that exist."
         case .notOpenInPane(let id):
-            "Tab \(id) is not open in a pane, so there is nothing to close. This surface can only close tabs that are open."
+            "Tab \(id) is open in no pane of its own space, so there is nothing to close."
         case .lastTab:
-            "The last tab in a window cannot be closed — the window would have nothing to show."
+            "The last tab in the space on screen cannot be closed — the window would have nothing to show. A space the window is not showing may be emptied."
         case .noActiveSpace:
             "There is no active space to open a tab in."
         case .noSuchSpace(let id):
