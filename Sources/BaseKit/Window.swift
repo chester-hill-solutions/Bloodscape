@@ -83,10 +83,11 @@ public struct ContentPane: Identifiable, Sendable, Codable, Equatable {
     ///
     /// A **weight**, not a number of points, normalised when the space is laid out — so removing a
     /// pane cannot leave the space half-empty, and resizing the window cannot lose the split. `nil`
-    /// is "an equal share", which is what every pane is until something sets one. Nothing sets one
-    /// yet (the draggable divider is a later slice), and that is deliberate: the schema bump is the
-    /// expensive part of changing a persisted model, so the field lands now and its editor lands
-    /// with the gesture, rather than paying for a second version later.
+    /// is "an equal share", which is what every pane starts as: a space where nothing has been
+    /// dragged divides equally, and that is the *same* rule as a set weight rather than a second
+    /// one. The **draggable divider** between two panes is the one thing that writes this, on drag
+    /// end — a whole gesture is one edit, and it persists to disk, so a drag must not write on every
+    /// mouse-move. The rule that turns weights into lengths is ``PaneSizing``.
     ///
     /// Setting a share is **not undoable**, matching `setPaneWidth`, which mutates the space
     /// directly: a resize is view state and putting it on the undo stack would make ⌘Z undo a drag

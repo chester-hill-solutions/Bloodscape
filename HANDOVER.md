@@ -187,11 +187,14 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 - **Now:** sidebar in three tiers (favourites/pinned/unpinned); spaces owning their own tabs *and* panes
   *and* profile; per-pane width; a split that runs **side by side or stacked** (the space's `arrangement`,
-  toggled by `cmd.toggleSplitOrientation` and persisted); archive ("close ≠ quit") with ⌘Z; space switcher;
+  toggled by `cmd.toggleSplitOrientation` and persisted) with a **draggable boundary** — the divider
+  between two panes resizes just those two, clamped to a 160 pt minimum, and writes their `share` on drag
+  end (not undoable, matching per-pane width); archive ("close ≠ quit") with ⌘Z; space switcher;
   ⌘W; **⌃⇥/⌃⇧⇥**; new tab
   focuses the address bar; pin/unpin; move to favourites.
-- **Missing:** drag to reorder **anywhere** (there is no `onDrag`/`onMove`/`NSDragging` in the repo at
-  all — so no tab reorder, no drag-to-split, no file drop); **folders** (the commands exist, the concept
+- **Missing:** drag to reorder **anywhere** (the split divider's resize is the only drag gesture in the
+  repo — there is no `onDrag`/`onMove`/`NSDragging` at all — so no tab reorder, no drag-to-split, no file
+  drop); **folders** (the commands exist, the concept
   does not); tab search (⌘⇧A); duplicate tab; "close others"/"close to the right"; an **audible
   indicator** (**[kit]** there is no "is playing" signal, so it is not buildable — mute is, and landed);
   split-view extras (`expandSplitPane`, `separateFromSplit`); space rename / reorder / manage /

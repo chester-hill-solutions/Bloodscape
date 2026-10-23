@@ -1,3 +1,4 @@
+import AppKit
 import BaseKit
 import EngineBridge
 import SwiftUI
@@ -129,28 +130,150 @@ public struct BrowserRootView: View {
     private var paneRow: some View {
         if controller.panes.isEmpty {
             emptySpace
-        } else if controller.paneArrangement == .column {
-            // Stacked. The chrome around the panes is deliberately identical to the row case below
-            // — same zero spacing, same `Divider()`, same per-pane view — so switching arrangement
-            // moves the boundary and nothing else. The divider is still plain: the draggable one is
-            // a later slice (SP2) that owns the gesture, the cursor and the minimum, and folding a
-            // first draft of it in here would be two implementations of one boundary.
-            VStack(spacing: 0) { paneSequence }
         } else {
-            HStack(spacing: 0) { paneSequence }
+            // The split rule needs the length the content area actually has, and only a
+            // `GeometryReader` knows it. The dividers' own thickness is taken out **first**, so the
+            // panes' lengths plus the dividers come to exactly this rectangle and the row can never
+            // be wider than the window.
+            GeometryReader { proxy in
+                let isColumn = controller.paneArrangement == .column
+                let base = PaneSizing.lengths(
+                    for: controller.panes.map(\.share),
+                    available: availableLength(of: proxy.size, isColumn: isColumn)
+                )
+                let lengths = draggedLengths(base: base)
+
+                // One `paneSequence`, two stacks. The chrome around the panes is deliberately
+                // identical in both — same zero spacing, same divider, same per-pane view — so
+                // switching arrangement moves the boundary and nothing else, and the divider, the
+                // ordering and the pane identity cannot drift between a row and a column.
+                Group {
+                    if isColumn {
+                        VStack(spacing: 0) {
+                            paneSequence(lengths: lengths, base: base, isColumn: true)
+                        }
+                    } else {
+                        HStack(spacing: 0) {
+                            paneSequence(lengths: lengths, base: base, isColumn: false)
+                        }
+                    }
+                }
+                // `paneSequence` sums to `proxy.size` except in the degenerate case below, where
+                // the minimums together overflow it. Pinning to the top-leading corner and clipping
+                // keeps that overflow from being centred — which would spill a *column* over the
+                // omnibox and the status bar, both of which must stay reachable.
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+                .clipped()
+            }
         }
     }
 
-    /// The panes in layout order, with a divider between each pair.
+    /// The panes in layout order, with a draggable divider between each pair.
     ///
     /// Extracted so the row and the column share **one** sequence: an arrangement that laid its
-    /// panes out through a second `ForEach` would be a second place for the divider, the ordering
-    /// and the pane identity to drift, which is the whole failure a second code path invites.
-    private var paneSequence: some View {
+    /// panes out through a second `ForEach` would be a second place for the divider, the ordering and
+    /// the pane identity to drift, which is the whole failure a second code path invites.
+    ///
+    /// `lengths` is each pane's length *along the split axis*, and `base` is the same array **before**
+    /// the dragged divider moved. The divider needs both: the write on drag end is computed from
+    /// where the boundary started, and by then `lengths` no longer holds that value.
+    @ViewBuilder
+    private func paneSequence(lengths: [Double], base: [Double], isColumn: Bool) -> some View {
         ForEach(Array(controller.panes.enumerated()), id: \.element.id) { index, pane in
-            if index > 0 { Divider() }
+            if index > 0 {
+                PaneDivider(
+                    isColumn: isColumn,
+                    onChanged: { translation in
+                        dividerDrag = DividerDrag(dividerIndex: index, translation: translation)
+                    },
+                    onEnded: { translation in
+                        dividerDrag = nil
+                        commitDividerDrag(dividerIndex: index, translation: translation, base: base)
+                    }
+                )
+            }
+            // Explicit length along the axis, so a drag can put the boundary where the pointer left
+            // it. The cross axis is left alone: the pane fills it, as it always has.
             paneView(pane)
+                .frame(
+                    width: isColumn ? nil : lengths[index],
+                    height: isColumn ? lengths[index] : nil
+                )
         }
+    }
+
+    /// A divider mid-drag: which one, and how far the pointer has moved along the split axis.
+    ///
+    /// Held in the **view**, not the model, and that is the drag's whole design. A share is written
+    /// once, on drag end, because a drag is one edit and it persists to disk; mutating the model on
+    /// every mouse-move would write the workspace file dozens of times per gesture. So what reflows
+    /// live is a translation applied to the two panes beside this divider, and the model is touched
+    /// only when the gesture finishes.
+    private struct DividerDrag {
+        /// The index of the pane **after** the divider — it sits between `dividerIndex - 1` and it.
+        var dividerIndex: Int
+        var translation: Double
+    }
+
+    @State private var dividerDrag: DividerDrag?
+
+    /// The length the panes divide: the content area minus the dividers between them.
+    private func availableLength(of size: CGSize, isColumn: Bool) -> Double {
+        let total = isColumn ? size.height : size.width
+        let dividers = Double(max(0, controller.panes.count - 1)) * PaneDivider.thickness
+        return max(0, total - dividers)
+    }
+
+    /// `base` with the two panes beside the dragged divider resized, clamped to the minimum.
+    ///
+    /// The pair keeps its **combined** length — only the boundary between them moves — so the panes
+    /// on the far side of the divider do not flicker while the near two resize.
+    private func draggedLengths(base: [Double]) -> [Double] {
+        guard let drag = dividerDrag,
+              base.indices.contains(drag.dividerIndex - 1),
+              base.indices.contains(drag.dividerIndex)
+        else { return base }
+
+        let leading = drag.dividerIndex - 1
+        let combined = base[leading] + base[drag.dividerIndex]
+        // `nil` means the pair is already too small to hold two minimums, so nothing legal moves.
+        guard let boundary = PaneSizing.boundary(
+            combined: combined,
+            requested: base[leading] + drag.translation
+        ) else { return base }
+
+        var lengths = base
+        lengths[leading] = boundary
+        lengths[drag.dividerIndex] = combined - boundary
+        return lengths
+    }
+
+    /// Turns where a drag left the boundary into the two weights the model stores, and writes them.
+    ///
+    /// Weights, not lengths, are what persist: a share is a proportion, so the split survives the
+    /// window being resized afterwards. `setPaneShares` ignores a write that changes nothing, so a
+    /// drag released where it began leaves the workspace file untouched.
+    private func commitDividerDrag(dividerIndex: Int, translation: Double, base: [Double]) {
+        guard base.indices.contains(dividerIndex - 1), base.indices.contains(dividerIndex) else { return }
+        let leading = dividerIndex - 1
+        let combined = base[leading] + base[dividerIndex]
+        guard let boundary = PaneSizing.boundary(
+            combined: combined,
+            requested: base[leading] + translation
+        ) else { return }
+
+        let panes = controller.panes
+        guard panes.indices.contains(leading), panes.indices.contains(dividerIndex) else { return }
+        let weights = PaneSizing.weights(
+            splittingLeading: boundary,
+            trailing: combined - boundary,
+            forLeading: panes[leading].share,
+            trailing: panes[dividerIndex].share
+        )
+        controller.setPaneShares([
+            panes[leading].id: weights.leading,
+            panes[dividerIndex].id: weights.trailing,
+        ])
     }
 
     /// What a space with nothing open looks like.
@@ -297,6 +420,80 @@ public struct BrowserRootView: View {
             return "Stopped or blocked before it loaded"
         }
         return failure.message.isEmpty ? "This page could not be loaded" : failure.message
+    }
+
+    /// The boundary between two panes, draggable.
+    ///
+    /// It spends `thickness` points of *space* and draws a 1 pt line inside, because a hairline is not
+    /// grabbable and the two ways to fix that are not equal. An invisible wide overlay on a 1 pt
+    /// divider would sit **on top of the neighbouring panes** and swallow page clicks within a few
+    /// points of the edge — the same interception ``AgentCursorRing`` refuses with
+    /// `allowsHitTesting(false)`. Giving the hit target its own layout instead keeps the visible line
+    /// hairline-thin and keeps the panes clear of anything the pointer can catch.
+    ///
+    /// The drag only reports a **translation**; deciding what it means is the parent's job, because the
+    /// parent is the only view that knows the other panes' lengths and the space's arrangement.
+    private struct PaneDivider: View {
+        /// The grabbable and laid-out size along the split axis. At least 6 pt is the requirement;
+        /// this is exactly that rather than more, so the boundary eats as little of the page as it can
+        /// while staying a target a person can actually hit.
+        static let thickness: Double = 6
+        /// The line a person sees — unchanged from the plain `Divider()` this replaced.
+        static let visibleThickness: Double = 1
+
+        let isColumn: Bool
+        let onChanged: (Double) -> Void
+        let onEnded: (Double) -> Void
+
+        var body: some View {
+            Rectangle()
+                .fill(.separator)
+                // The line: 1 pt across the axis, the full length of the other. Then the hit target:
+                // `thickness` across, which centres that line rather than resizing it.
+                .frame(
+                    width: isColumn ? nil : Self.visibleThickness,
+                    height: isColumn ? Self.visibleThickness : nil
+                )
+                .frame(
+                    width: isColumn ? nil : Self.thickness,
+                    height: isColumn ? Self.thickness : nil
+                )
+                .contentShape(Rectangle())
+                // The pointer reads as a resize, and the direction follows the arrangement: a column's
+                // boundary moves up and down. Push/pop is the AppKit cursor idiom; `pop` on the way out
+                // is what keeps a divider from leaving the resize cursor stuck over the page.
+                .onHover { inside in
+                    if inside {
+                        (isColumn ? NSCursor.resizeUpDown : NSCursor.resizeLeftRight).push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+                .gesture(
+                    // A click without a drag is not a resize, so the gesture waits for movement — and
+                    // the write on end is a no-op when the boundary did not actually move.
+                    // **`.global`, not the default `.local`, and this is a bug fix rather than a preference.**
+                    // The live reflow moves *this view*: the leading pane's frame grows by the translation, so
+                    // the divider — and with it `.local`'s origin — travels alongside the pointer. The reported
+                    // translation is then the pointer's travel *minus the view's own movement*, which converges
+                    // to a fixed point at exactly **half** (t = travel - t). Measured against a running window:
+                    // a 180 pt pointer drag reported 90, and a 400 pt one reported 200 — while a drag the clamp
+                    // refused to move, leaving the view still, reported the full 180. A coordinate space that
+                    // does not move removes the feedback instead of halving it.
+                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { onChanged(translation(of: $0)) }
+                        .onEnded { onEnded(translation(of: $0)) }
+                )
+        }
+
+        /// The movement along the split axis.
+        ///
+        /// Both axes grow in the direction the panes are laid out (right, then down) and the divider's
+        /// leading pane is always the one before it, so one sign serves both arrangements — no
+        /// axis-specific flip to get backwards.
+        private func translation(of value: DragGesture.Value) -> Double {
+            isColumn ? value.translation.height : value.translation.width
+        }
     }
 
     /// The ring §8 asks for: where the agent just acted, so its actions are *visible*.

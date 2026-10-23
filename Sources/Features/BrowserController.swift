@@ -1421,6 +1421,39 @@ public final class BrowserController {
         note("Pane width: \(mode.label)")
     }
 
+    /// Sets the `share` weights the draggable divider computed for the two panes beside it.
+    ///
+    /// One call for both panes, because a divider drag is **one edit**: the two weights are only
+    /// meaningful together (they preserve their combined weight so every other pane stays put), and
+    /// writing them separately would persist twice for a single gesture.
+    ///
+    /// **Deliberately not an undo entry**, matching ``setPaneWidth`` (and the macOS convention for
+    /// window geometry): the drag mutates the space directly rather than going through the undo
+    /// stack. Recording a resize would make ⌘Z undo a drag before it undid the thing you actually
+    /// did, and the way back is simply to drag again — so the absence is a decision, not an
+    /// oversight. Unlike ``setPaneWidth`` it writes **no** status note: the boundary moving is its
+    /// own feedback, and a line of text on every drag would be noise.
+    ///
+    /// A pane's share is compared as its *weight*, so re-writing an equal split as `1.0` over the
+    /// `nil` it already has is not an edit and does not touch the file.
+    public func setPaneShares(_ shares: [PaneID: Double]) {
+        guard let anyPane = shares.keys.first,
+              let space = workspace.spaceContaining(pane: anyPane)
+        else { return }
+
+        var changed = false
+        workspace.updateSpace(space.id) { space in
+            for (paneID, share) in shares {
+                guard let index = space.content.firstIndex(where: { $0.id == paneID }) else { continue }
+                guard abs(PaneSizing.weight(space.content[index].share) - share) > 1e-9 else { continue }
+                space.content[index].share = share
+                changed = true
+            }
+        }
+        guard changed else { return }
+        persist()
+    }
+
     private func adjustZoom(by delta: Double) {
         guard let itemID = activePane?.itemID else { return }
         setZoom(live(itemID).zoom + delta)
