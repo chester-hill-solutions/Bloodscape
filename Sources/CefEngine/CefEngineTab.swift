@@ -134,6 +134,95 @@ final class CefEngineTab: EngineTab {
         """
     }
 
+    /// The page's own structure, by asking the page to report it.
+    ///
+    /// The same inverted direction as ``requestPageText(maxBytes:timeout:)`` and for the same reason —
+    /// `executeJavaScript` cannot return a value across this seam, so the page *pushes* its report back
+    /// through the console channel and this waits for it. Everything about the exchange that is not the
+    /// script — the nonce, the timeout, the entry that a late report must not find — belongs to
+    /// ``CefDistilledDOMRelay``.
+    func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        // Checked *before* the relay is told to expect anything, so this early return cannot leave an
+        // entry behind that nothing will ever wait on. A zero bound is a caller that asked for nothing,
+        // and it gets exactly that.
+        guard maxNodes > 0 else {
+            return EngineDistilledDOM(
+                title: "", lang: nil, url: nil, headings: [], links: [], nodeCount: 0, isTruncated: false
+            )
+        }
+
+        let nonce = UUID().uuidString
+        CefDistilledDOMRelay.shared.expect(nonce)
+        // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
+        evaluateJavaScript(Self.distilledDOMScript(nonce: nonce, maxNodes: maxNodes))
+        return await CefDistilledDOMRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    /// The script that asks the page to report its own structure.
+    ///
+    /// Kept small and readable on purpose — it runs in whatever page is open, and a script that is hard
+    /// to read is one nobody will notice is wrong. It takes the title, the document language, the
+    /// current address, every `h1`–`h6` and every `a[href]`, and it **bounds itself by node count**: it
+    /// walks up to `maxNodes` structural nodes and reports `node_count` and `is_truncated` honestly.
+    ///
+    /// The bound lives here rather than in the relay, and that is the decision this verb turns on. The
+    /// page-text read caps *bytes* on arrival because a prefix of a string is still a string; a JSON body
+    /// cut in transit is not JSON at all, so the only safe place to stop is where the DOM is walked — and
+    /// `is_truncated` then means "there was more structure", which a caller can act on, rather than "the
+    /// transport lost the end", which it cannot.
+    ///
+    /// It reports through **`console.log`** on the channel described in ``CefDistilledDOMRelay``, carrying
+    /// the sentinel that marks a report as ours and the nonce that ties it to this read. Nothing a page
+    /// wrote is ever spliced into the *frame*: the interpolation is a minted UUID and one integer, and the
+    /// page-authored strings travel inside the JSON body, which the relay treats as untrusted.
+    private static func distilledDOMScript(nonce: String, maxNodes: Int) -> String {
+        """
+        (function () {
+          try {
+            var doc = document;
+            var considered = 0;
+            var truncated = false;
+            function take() {
+              if (considered >= \(maxNodes)) { truncated = true; return false; }
+              considered++;
+              return true;
+            }
+            function textOf(el) {
+              var raw = el.innerText || el.textContent || '';
+              return String(raw).replace(/\\s+/g, ' ').trim();
+            }
+            var headings = [];
+            var hs = doc.querySelectorAll('h1,h2,h3,h4,h5,h6');
+            for (var i = 0; i < hs.length; i++) {
+              if (!take()) break;
+              var ht = textOf(hs[i]);
+              if (ht) headings.push({ level: parseInt(hs[i].tagName.substring(1), 10), text: ht });
+            }
+            var links = [];
+            var as = doc.querySelectorAll('a[href]');
+            for (var j = 0; j < as.length; j++) {
+              if (!take()) break;
+              links.push({ text: textOf(as[j]), href: String(as[j].href) });
+            }
+            var report = {
+              title: String(doc.title || ''),
+              lang: doc.documentElement && doc.documentElement.lang ? String(doc.documentElement.lang) : null,
+              url: String(location.href),
+              headings: headings,
+              links: links,
+              node_count: considered,
+              is_truncated: truncated
+            };
+            console.log('\(EngineDistilledDOMReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
     func close() {
         browser.delegate = nil
         // **Detach the view before closing the browser.** Closing the browser makes CEF tear down the
@@ -209,8 +298,10 @@ extension CefEngineTab: CefBrowserDelegate {
     /// before its nonce is read. Routing is structural rather than cryptographic, and the nonce then
     /// only has to separate the read in flight from a stale or invented report.
     ///
-    /// Anything that is not one of our reports is dropped by one prefix check. That matters: a page
-    /// logs constantly, and every message it writes arrives here.
+    /// Two reads now share the channel — page text and the distilled DOM — so the message is offered to
+    /// each report type in turn. The sentinels are distinct and neither is a prefix of the other, so the
+    /// order is not load-bearing; what keeps it safe is that a non-matching message is dropped by one
+    /// prefix check. That matters: a page logs constantly, and every message it writes arrives here.
     func browser(
         _ b: CefBrowser,
         didReceiveConsoleMessage message: String,
@@ -218,8 +309,13 @@ extension CefEngineTab: CefBrowserDelegate {
         source: String,
         line: Int
     ) {
-        guard let report = EnginePageTextReport.parse(message) else { return }
-        CefPageTextRelay.shared.deliver(report)
+        if let report = EnginePageTextReport.parse(message) {
+            CefPageTextRelay.shared.deliver(report)
+            return
+        }
+        if let report = EngineDistilledDOMReport.parse(message) {
+            CefDistilledDOMRelay.shared.deliver(report)
+        }
     }
 
     func browser(_ b: CefBrowser, didRequestNewTab url: URL?) -> Bool {

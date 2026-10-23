@@ -149,7 +149,7 @@ MCP tools**, **6 event types**. Measured today; the count gate makes the test fi
 | Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view, **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
-| Agent surface | **16 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Agent surface | **17 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
 | Events | `GET /mcp` SSE, 6 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
@@ -326,13 +326,18 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### N. The agent surface (the differentiator)
 
-- **Now:** 16 tools (10 read-only + 6 acting, including `get_page_text` and `wait_for_navigation`), the L0
+- **Now:** 17 tools (10 read-only + 7 acting, including `get_page_text`, `get_distilled_dom` and
+  `wait_for_navigation`), the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
   SSE event stream (6 events, profile-scoped), CDP opt-in, and profile isolation that has been **measured**.
   A security review exists with its findings on record.
+- **Landed this wave:** **`get_distilled_dom`** — title, lang, headings and links, on the console channel
+  `get_page_text` proved, bounded by a **node** budget the *script* enforces rather than a byte cap in
+  transit (truncating JSON yields invalid JSON), so `truncated` means "there was more structure" rather
+  than "the transport lost the end". The script's logic was verified in isolation under `node` against a
+  stub DOM; its behaviour **against a live page is not verified** — `spike/tools/cdp-drive.mjs` is what
+  would.
 - **Missing and required, in order of what makes it *useful*:**
-  - **`get_distilled_dom`** — token-efficient page structure (title, lang, headings, links). Reuses the
-    console-channel mechanism `get_page_text` already proved. (§10 step 6.)
   - **Addressable element handles + `click` / `type_text`** — the thing that makes this competitive with
     Playwright. **[kit]** `sendKeyEvent` and mouse events exist, so it is possible; the seam needs its own
     CEF-free event type. The **hard** part is handle *stability across calls*. (§10 step 5.)

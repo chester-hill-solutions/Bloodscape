@@ -43,7 +43,7 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
-| `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 6 (distilled DOM) · step 8 (tier 3, deferred by decision) | §10 |
+| `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 8 (tier 3, deferred by decision) | §10 |
 | Open review items | SR-4 | `SECURITY-REVIEW.md` |
 
 **There are no dead shortcuts left.** Six advertised keys did nothing; all six are now released or
@@ -97,6 +97,10 @@ the kit has no result callback), tab mute, an undoable "tidy the sidebar", a che
 catalogue, a sidebar reveal, and a toolbar toggle. The dead-shortcut set is now **empty**, which is the
 first time that has been true.
 
+**Then S12 landed** — `get_distilled_dom`, the first tool of the **read family**: a page's title, language,
+headings and links, on the console channel `get_page_text` proved but bounded by a **node** budget the
+*script* enforces rather than a byte cap in transit, because truncating JSON yields invalid JSON.
+
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
@@ -115,7 +119,6 @@ rather than a new row here.
 
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
-| S12 | **`get_distilled_dom`** (§10 step 6). Second script on the console channel `get_page_text` already proved: title, lang, headings, links, bounded node count. | §10 step 6 | M |
 | S13 | **Addressable element handles** (§10 step 5, adapted). A DOM-derived element list with *stable* handles across calls — the hard part is stability, and it is the part to design first. | §10 step 5 | L |
 | S14 | **`click` / `type_text`** over those handles. Needs the CEF-free input event type the table calls for. | §10 step 5 | L |
 | S15 | **`wait_for_selector` / `wait_for_load_state`.** Falls out of S13 for free; the load-state vocabulary does not. | README "not built yet" | S |

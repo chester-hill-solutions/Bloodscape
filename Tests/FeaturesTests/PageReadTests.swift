@@ -142,4 +142,66 @@ struct PageReadTests {
         }
         #expect(harness.engine.createdTabs.isEmpty)
     }
+
+    // MARK: The distilled read — the same seam, a different bound
+
+    @Test("the page's structure comes back, and the node budget reached the engine")
+    func readsTheDistilledDOM() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].distilledDOM = EngineDistilledDOM(
+            title: "Crab",
+            lang: "en-GB",
+            url: "https://example.com/",
+            headings: [.init(level: 1, text: "Welcome"), .init(level: 2, text: "Details")],
+            links: [.init(text: "Docs", href: "https://example.com/docs")],
+            nodeCount: 3,
+            isTruncated: false
+        )
+
+        let page = try await harness.controller.agentDistilledPage(
+            itemID: harness.agentTab, maxNodes: 400, timeout: .seconds(1)
+        )
+
+        #expect(page.title == "Crab")
+        #expect(page.lang == "en-GB")
+        #expect(page.url == "https://example.com/")
+        #expect(page.headings == [.init(level: 1, text: "Welcome"), .init(level: 2, text: "Details")])
+        #expect(page.links == [.init(text: "Docs", href: "https://example.com/docs")])
+        #expect(page.nodeCount == 3)
+        #expect(page.isTruncated == false)
+        #expect(
+            harness.engine.createdTabs[0].requestedNodeBudgets == [400],
+            "the bound has to reach the engine; applying it further up would hide a mis-sized budget"
+        )
+    }
+
+    @Test("a distilled read of a foreign tab is refused, exactly as a text read is (SR-2)")
+    func refusesAForeignTabForADistilledRead() async throws {
+        let harness = makeController()
+        // The bootstrapped user space is the active one; its tab belongs to the user, not the agent.
+        let userSpace = try #require(harness.controller.activeSpace?.id)
+        let userTab = try #require(harness.controller.workspace.space(userSpace)?.unpinned.first?.id)
+
+        await #expect(throws: AgentPageReadError.foreignItem(userTab)) {
+            try await harness.controller.agentDistilledPage(
+                itemID: userTab, maxNodes: 100, timeout: .milliseconds(10)
+            )
+        }
+        #expect(harness.engine.createdTabs.isEmpty, "a foreign refusal must not have touched the engine")
+    }
+
+    /// The same capability argument as the text read: a distilled read is granted as `read:page`, so it
+    /// must not be able to make the browser fetch anything. A tab with no browser is refused, not given one.
+    @Test("a distilled read of a tab with no browser is refused, and does not give it one")
+    func refusesATabWithNoBrowserForADistilledRead() async throws {
+        let harness = makeController()
+
+        await #expect(throws: AgentPageReadError.noBrowser(harness.agentTab)) {
+            try await harness.controller.agentDistilledPage(
+                itemID: harness.agentTab, maxNodes: 100, timeout: .milliseconds(10)
+            )
+        }
+        #expect(harness.engine.createdTabs.isEmpty, "a read must not bring a browser into existence")
+    }
 }

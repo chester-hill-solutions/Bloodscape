@@ -205,6 +205,16 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "get_distilled_dom",
+            title: "Read page structure",
+            summary: "The structure a tab's page offers: title, language, headings and links, bounded by a node count.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_nodes":{"type":"integer","minimum":1,"maximum":2000,"default":400,"description":"How many structural nodes (headings and links) to read before stopping. The result says when it stopped early."}},"required":["tab_id"]}"#,
+            // The whole payload is the page's own structure: a title and language it wrote, headings it
+            // declared, and links it offers — every one of them page-authored, and every one of them a
+            // candidate for an instruction a caller must read rather than follow (`AGENT-SURFACE.md` §11).
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "open_tab",
             title: "Open tab",
             summary: "Open a new tab, optionally at a URL and in a chosen space.",
@@ -322,6 +332,18 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "get_distilled_dom":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // The node budget is normalised in even when the caller omitted it, so nothing
+                    // downstream has to know what "absent" means — the same rule as every other tool
+                    // with a defaulted argument. It is a *count*, not the byte budget `get_page_text`
+                    // takes, which is why it has its own range and its own helper.
+                    optionalNodeBudget(arguments["max_nodes"]).map { nodes in
+                        ["tab_id": id, "max_nodes": String(nodes)]
+                    }
+                }
+
         case "wait_for_navigation":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
                 .flatMap { id in
@@ -402,6 +424,18 @@ public enum ToolCatalog {
     /// that note said they would.
     private static let pageTextByteRange = 1...32_768
     private static let defaultPageTextBytes = 8_192
+
+    /// The node budget for a distilled read: 400 nodes by default, 2 000 at most.
+    ///
+    /// A **count**, not a byte budget, because the bound has to be applied where the DOM is walked: a
+    /// JSON body cut in transit is not JSON, so `get_distilled_dom` cannot inherit `get_page_text`'s
+    /// byte cap. 400 is enough structure for an agent to understand a page — a landing page rarely has
+    /// more than a few dozen headings and links — and 2 000 is the ceiling past which the answer stops
+    /// being the cheap read it exists to be. The schema advertises the same range and default, and
+    /// `ToolCatalogTests` asserts the two agree: a silent disagreement would make `tools/list` a lie
+    /// about the contract it publishes.
+    private static let distilledDOMNodeRange = 1...2_000
+    private static let defaultDistilledDOMNodes = 400
 
     /// The budget for a blocking wait. Two minutes is a ceiling, not a target: a caller who waits that
     /// long on a local load has a page that is not coming, and the result says so (`timed_out`) rather
@@ -552,6 +586,21 @@ public enum ToolCatalog {
         guard let number = Int(value) else { return .failure(.unknownValue("limit", value)) }
         guard pageTextByteRange.contains(number) else {
             return .failure(.outOfRange("limit", number, pageTextByteRange))
+        }
+        return .success(number)
+    }
+
+    /// The `max_nodes` argument of `get_distilled_dom`, which is a **node count** and not a byte budget.
+    ///
+    /// A separate helper rather than a parameter on `optionalLimit` for the same reason
+    /// `optionalPageTextBytes` is one: the ranges differ by an order of magnitude, and the failure has to
+    /// name the range it *actually* enforced. Telling a caller "must be between 1 and 200" on a distilled
+    /// read would be a wrong number presented as a rule, at the moment they are trying to fix their call.
+    private static func optionalNodeBudget(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultDistilledDOMNodes) }
+        guard let number = Int(value) else { return .failure(.unknownValue("max_nodes", value)) }
+        guard distilledDOMNodeRange.contains(number) else {
+            return .failure(.outOfRange("max_nodes", number, distilledDOMNodeRange))
         }
         return .success(number)
     }

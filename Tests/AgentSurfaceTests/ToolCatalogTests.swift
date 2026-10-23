@@ -37,20 +37,22 @@ final class ToolCatalogTests: XCTestCase {
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Six, and the sixth is a read.** `get_page_text` was written alongside the acting verbs and
-    /// held back while it could only fail — its engine read is asynchronous and the call path is not.
-    /// It leads the list now, for two reasons: reading before acting is the order a caller should
-    /// work in, and its capability is `read:page` rather than `act:*`. That second reason is why
-    /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than
-    /// in terms of which array a tool happens to sit in.
+    /// **Seven, and the seventh is also a read.** `get_page_text` was written alongside the acting verbs
+    /// and held back while it could only fail — its engine read is asynchronous and the call path is not.
+    /// It leads the list now, for two reasons: reading before acting is the order a caller should work
+    /// in, and its capability is `read:page` rather than `act:*`. `get_distilled_dom` follows it as the
+    /// second read: the page's structure rather than its prose, on the same console channel and the same
+    /// `read:page` authority. That second reason is why `testNoToolThatActsReturnsPageContent` states its
+    /// rule in terms of **capability** rather than in terms of which array a tool happens to sit in.
     private let actingNames = [
-        "get_page_text", "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+        "get_page_text", "get_distilled_dom", "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
     ]
 
     /// The arguments each acting verb is documented to accept. Used to prove the happy path validates
     /// and to cross-check that the validator only normalises keys the schema declares.
     private let actingHappyPath: [String: [String: String]] = [
         "get_page_text": ["tab_id": "si_1", "limit": "1024"],
+        "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
         "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
         "navigate": ["tab_id": "si_1", "url": "https://example.com"],
         "close_tab": ["tab_id": "si_1"],
@@ -241,10 +243,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: The acting verbs (M5b)
 
-    func testTheCatalogueBeyondReadOnlyIsExactlyTheseSixInContractOrder() {
+    func testTheCatalogueBeyondReadOnlyIsExactlyTheseSevenInContractOrder() {
         XCTAssertEqual(
             Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
-            "an extra or renamed verb changes what an agent may do; this pass ships exactly these six"
+            "an extra or renamed verb changes what an agent may do; this pass ships exactly these seven"
         )
         XCTAssertEqual(
             ToolCatalog.acting.map(\.name), actingNames,
@@ -321,6 +323,7 @@ final class ToolCatalogTests: XCTestCase {
             "pin_tab": ["tab_id", "pinned"],
             "move_tab": ["tab_id", "to"],
             "get_page_text": ["tab_id"],
+            "get_distilled_dom": ["tab_id"],
             ]
         XCTAssertEqual(Set(expected.keys), Set(actingNames))
         for (name, required) in expected {
@@ -439,6 +442,40 @@ final class ToolCatalogTests: XCTestCase {
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1"]),
             .success(["tab_id": "si_1", "limit": "8192"]),
             "an absent budget normalises to the advertised default, so nothing downstream sees an absent one"
+        )
+
+        // `get_distilled_dom`'s bound, which is a **node count** and not the byte budget above — the
+        // ranges differ by an order of magnitude, and a schema that advertised one while the validator
+        // enforced the other would be the lie this test exists to catch.
+        let distilled = try actingDescriptor("get_distilled_dom")
+        let nodes = try XCTUnwrap(schemaProperties(distilled)["max_nodes"] as? [String: Any])
+        XCTAssertEqual(nodes["type"] as? String, "integer")
+        XCTAssertEqual(nodes["minimum"] as? Int, 1)
+        XCTAssertEqual(nodes["maximum"] as? Int, 2_000, "the advertised ceiling must be the enforced one")
+        XCTAssertEqual(nodes["default"] as? Int, 400)
+
+        XCTAssertEqual(
+            ToolCatalog.validate("get_distilled_dom", arguments: ["tab_id": "si_1", "max_nodes": "1"]),
+            .success(["tab_id": "si_1", "max_nodes": "1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_distilled_dom", arguments: ["tab_id": "si_1", "max_nodes": "2000"]),
+            .success(["tab_id": "si_1", "max_nodes": "2000"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_distilled_dom", arguments: ["tab_id": "si_1", "max_nodes": "2001"]),
+            .failure(.outOfRange("max_nodes", 2_001, 1...2_000)),
+            "the bound must be a node count, not the 1...200 that counts use nor the byte range above"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_distilled_dom", arguments: ["tab_id": "si_1"]),
+            .success(["tab_id": "si_1", "max_nodes": "400"]),
+            "an absent node budget normalises to the advertised default"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_distilled_dom", arguments: ["tab_id": "si_1", "max_nodes": "many"]),
+            .failure(.unknownValue("max_nodes", "many")),
+            "a bound that is not a number is not a number, and the error must say so on the right field"
         )
     }
 

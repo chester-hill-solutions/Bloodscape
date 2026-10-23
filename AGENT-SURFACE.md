@@ -732,7 +732,11 @@ honest way to ship it behind a flag.
 5. **Accessibility tree + `click` / `type_text`.** Where it becomes competitive with
    Playwright, and where Arc's design choices are worth copying. `agent_cursor` (§8) lands with
    these, drawn implicitly by both, so visibility is present from the first acting tool.
-6. **Distilled DOM + `get_page_text`.** Token-efficient content for agents.
+6. **Distilled DOM + `get_page_text`.** Token-efficient content for agents. **Landed** as
+   `get_distilled_dom`: title, lang, headings and links, on the console channel `get_page_text` proved —
+   bounded by a **node** budget the *script* enforces rather than a byte cap in transit, because
+   truncating JSON yields invalid JSON. `truncated` therefore means "there was more structure", which a
+   caller can act on, rather than "the transport lost the end", which it cannot.
 7. **Policy, grants, audit, undo integration** — L0/L3/L4 of the §12 safety layer, landed
    before `execute_javascript`, downloads, or anything touching a non-agent profile.
 8. **Remote transport (tier 3)**, if ever. Last, behind TLS, off by default.

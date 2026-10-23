@@ -2039,4 +2039,41 @@ extension BrowserController: AgentPageReading {
             url: item.url?.absoluteString ?? live(itemID).url?.absoluteString
         )
     }
+
+    /// Reads a tab's structure.
+    ///
+    /// The same scope rule, the same kind check and the same "a read will not create a browser" decision
+    /// as ``agentPageText(itemID:maxBytes:timeout:)`` one method up — every one of them is about *which*
+    /// tab may be read and what a read is allowed to make happen, and none depends on whether the answer
+    /// is prose or structure. Only the bound differs: `maxNodes` caps the number of structural nodes the
+    /// page walks, because the answer is JSON and a byte cap would corrupt it.
+    ///
+    /// The title and address come from the **page's own report**, not from the model. A distilled read is
+    /// the page's account of itself at the moment it was asked, so `location.href` is more current than
+    /// the stored `item.url`, and using the model's copy would let a stale address sit beside a title the
+    /// page wrote just now.
+    public func agentDistilledPage(
+        itemID: SidebarItemID,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDistilledPage {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        guard isInAgentSpace(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+
+        guard let dom = await tab.requestDistilledDOM(maxNodes: maxNodes, timeout: timeout) else {
+            throw AgentPageReadError.timedOut(itemID)
+        }
+
+        return AgentDistilledPage(
+            title: dom.title,
+            lang: dom.lang,
+            url: dom.url,
+            headings: dom.headings,
+            links: dom.links,
+            nodeCount: dom.nodeCount,
+            isTruncated: dom.isTruncated
+        )
+    }
 }

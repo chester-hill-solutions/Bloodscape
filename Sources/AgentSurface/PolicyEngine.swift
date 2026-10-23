@@ -271,5 +271,9 @@ extension PolicyEngine {
         "pin_tab": .actTabsOwn,
         "move_tab": .actTabsOwn,
         "get_page_text": .readPage,
+        // The distilled DOM is page *structure*, read from the page and labelled `pageContent` — the same
+        // authority as `get_page_text`, because it is the same reach: a page's own titles, headings and
+        // (page-chosen) link targets. It is a read, so it needs `read:page` and not `act:tabs(own)`.
+        "get_distilled_dom": .readPage,
     ]
 }

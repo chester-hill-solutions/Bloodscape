@@ -110,6 +110,15 @@ final class FakeEngineTab: EngineTab {
     /// engine rather than being applied somewhere above it.
     private(set) var requestedPageTextBudgets: [Int] = []
 
+    /// What this page reports when its *structure* is read, or `nil` for a page that never answers.
+    ///
+    /// `nil` by default for the same reason ``pageText`` is: a fake that answered by default would make
+    /// "the distilled read worked" untestable against "the read was never attempted".
+    var distilledDOM: EngineDistilledDOM?
+    /// The node budgets the controller asked for, in order — the distilled read's counterpart of
+    /// ``requestedPageTextBudgets``, proving the bound reached the engine.
+    private(set) var requestedNodeBudgets: [Int] = []
+
     /// The fake's mute state, so a test can prove a toggle actually flipped it rather than only that
     /// the setter was called with *a* value. `false` by default, matching the seam's own default for a
     /// backend that cannot mute.
@@ -139,6 +148,22 @@ final class FakeEngineTab: EngineTab {
             text: String(decoding: pageText.utf8.prefix(maxBytes), as: UTF8.self),
             isTruncated: true
         )
+    }
+
+    /// Reads the fake page's structure, applying no cap of its own.
+    ///
+    /// Unlike ``requestPageText(maxBytes:timeout:)``, the fake does **not** reproduce a truncation here,
+    /// and that is deliberate: the real bound is applied by the page's script, which the fake cannot run,
+    /// so the truncation a distilled read reports is the page's own word (`isTruncated` on the value the
+    /// test set) rather than something the fake re-derives. Reproducing a cap here would test the fake
+    /// rather than the seam.
+    func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        requestedNodeBudgets.append(maxNodes)
+        if stallsReads {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        return distilledDOM
     }
 
     func load(_ url: URL) { calls.append(.load(url)) }

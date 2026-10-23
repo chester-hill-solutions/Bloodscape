@@ -29,6 +29,55 @@ public struct AgentPageText: Sendable, Equatable {
     }
 }
 
+/// What a distilled read of a page came back with.
+///
+/// The structural counterpart of ``AgentPageText``: where that carries the page's *prose*, this carries
+/// its *shape* — title, language, headings and links — which is the cheapest useful thing an agent can
+/// read first. Every field is page-authored. The title and language a page writes, the address a page
+/// navigates itself to, the headings it declares and the links it offers are all choices the page made,
+/// which is why the tool result built from this carries `provenance: pageContent` and none of it is an
+/// instruction (`AGENT-SURFACE.md` §11).
+///
+/// The two facts that are ours are `nodeCount` and `isTruncated`, and both are the **read's**: they
+/// describe where the script stopped walking the DOM, not anything the page asserted. Carrying
+/// `isTruncated` explicitly is the point of the value type — a caller that received a partial structure
+/// and was not told would read it as the whole page.
+public struct AgentDistilledPage: Sendable, Equatable {
+    /// The page's own title, empty while a page has none.
+    public var title: String
+    /// The document language the page declares (`<html lang>`), or `nil` when it declares none.
+    public var lang: String?
+    /// The address the page reported for itself, which is where it navigated to.
+    public var url: String?
+    /// Every heading the page offered, up to the node bound the caller asked for.
+    public var headings: [EngineDistilledDOM.Heading]
+    /// Every link the page offered, up to the node bound the caller asked for.
+    public var links: [EngineDistilledDOM.Link]
+    /// How many structural nodes the page considered before it stopped — at most the caller's bound.
+    public var nodeCount: Int
+    /// Whether the page had more structure than the bound allowed, so `headings` and `links` are a
+    /// **prefix**.
+    public var isTruncated: Bool
+
+    public init(
+        title: String,
+        lang: String?,
+        url: String?,
+        headings: [EngineDistilledDOM.Heading],
+        links: [EngineDistilledDOM.Link],
+        nodeCount: Int,
+        isTruncated: Bool
+    ) {
+        self.title = title
+        self.lang = lang
+        self.url = url
+        self.headings = headings
+        self.links = links
+        self.nodeCount = nodeCount
+        self.isTruncated = isTruncated
+    }
+}
+
 /// Why a page read could not be completed.
 ///
 /// Typed and separate from `ToolCallError`, exactly as ``AgentActionError`` is: this is the
@@ -91,4 +140,19 @@ public protocol AgentPageReading: AnyObject {
     /// rather than waiting forever: a read that never returns is indistinguishable, from the caller's
     /// side, from a browser that has died.
     func agentPageText(itemID: SidebarItemID, maxBytes: Int, timeout: Duration) async throws -> AgentPageText
+
+    /// The structure of a tab's page, bounded to `maxNodes` structural nodes.
+    ///
+    /// The same contract as ``agentPageText(itemID:maxBytes:timeout:)`` in every respect that matters:
+    /// it throws the same typed errors, the same scope rule applies, and it must honour `timeout` itself
+    /// rather than waiting forever. What differs is the bound — a **node count**, not a byte budget — and
+    /// the reason is the framing: a page reports its structure as JSON, and a JSON body cut to a byte
+    /// budget is not JSON. So the bound is applied where the page walks its own DOM (`isTruncated` says
+    /// whether it stopped early), and the result is a prefix the caller is *told* about, never a body that
+    /// silently failed to parse.
+    func agentDistilledPage(
+        itemID: SidebarItemID,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDistilledPage
 }

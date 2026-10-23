@@ -483,6 +483,60 @@ public enum BrowserSnapshot {
         var truncated: Bool
     }
 
+    // MARK: Distilled DOM
+
+    /// The result of a **distilled read** — the page's structure, and nothing but the page's.
+    ///
+    /// `provenance: .pageContent` for the same reason ``pageText(tool:itemID:page:note:)`` is: every
+    /// field the page offered — its title, its declared language, its address, its headings and its
+    /// links — is a choice the page made, and a link's `href` is an address the page controls, so a
+    /// caller reads them and never follows them (`AGENT-SURFACE.md` §11).
+    ///
+    /// `node_count` and `truncated` are the exception, and deliberately in the same object: they describe
+    /// the *read* rather than the page — where the script stopped walking the DOM — which is why a caller
+    /// may act on them with none of the caution the other fields require. Saying `truncated` at all is
+    /// what stops a prefix of the structure from being read as the whole page.
+    public static func distilledDOM(
+        tool: String,
+        itemID: SidebarItemID,
+        page: AgentDistilledPage,
+        note: String
+    ) -> ToolResult {
+        let payload = DistilledDOMPayload(
+            tab_id: itemID.rawValue,
+            title: page.title,
+            lang: page.lang,
+            url: page.url,
+            headings: page.headings.map { DistilledHeadingPayload(level: $0.level, text: $0.text) },
+            links: page.links.map { DistilledLinkPayload(text: $0.text, href: $0.href) },
+            node_count: page.nodeCount,
+            truncated: page.isTruncated
+        )
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct DistilledDOMPayload: Encodable {
+        var tab_id: String
+        var title: String
+        var lang: String?
+        var url: String?
+        var headings: [DistilledHeadingPayload]
+        var links: [DistilledLinkPayload]
+        /// How many structural nodes were read — not how many the page has.
+        var node_count: Int
+        var truncated: Bool
+    }
+
+    private struct DistilledHeadingPayload: Encodable {
+        var level: Int
+        var text: String
+    }
+
+    private struct DistilledLinkPayload: Encodable {
+        var text: String
+        var href: String
+    }
+
     // MARK: Wait for navigation
 
     /// The **evidence** a blocking wait came back with (`AGENT-SURFACE.md` §5: "return *evidence* (the

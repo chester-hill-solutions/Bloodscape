@@ -82,6 +82,21 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// caller can say "this is a prefix" instead of implying it has the whole page.
     func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText?
 
+    /// The page's own structure — its title, language, headings and links — or `nil` if it could not be
+    /// read.
+    ///
+    /// The **second** engine read that returns a value, and the second use of the console channel
+    /// ``requestPageText(maxBytes:timeout:)`` proved: a script the engine evaluates makes the page
+    /// *report itself*, and the report comes back over a channel the engine owns. The reversal, the
+    /// nonce and the timeout all work the same way. What differs is the *framing*, and the difference is
+    /// the whole reason this verb is separate — see ``EngineDistilledDOMReport``.
+    ///
+    /// `maxNodes` bounds the **structure**, not bytes: the script walks the DOM and stops once it has
+    /// considered that many nodes, reporting honestly whether it stopped early. That is deliberately the
+    /// opposite of ``requestPageText(maxBytes:timeout:)``'s byte cap, because truncating JSON yields
+    /// invalid JSON, and a caller cannot tell a half-parsed report from a short page.
+    func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
+
     func close()
 }
 
@@ -115,6 +130,14 @@ extension EngineTab {
     /// every existing conformer — including the test double — keeps compiling while being honest
     /// about what it can do. The CEF backend overrides it; see `CefEngineTab`.
     public func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? { nil }
+
+    /// Default: **this backend cannot read a page's structure**, and says so by returning `nil`.
+    ///
+    /// A default rather than a requirement, for the same reason ``requestPageText(maxBytes:timeout:)``
+    /// has one: a backend with no way to answer should not have to write a method that lies, and every
+    /// existing conformer — including the test double — keeps compiling while being honest about what it
+    /// can do. The CEF backend overrides it; see `CefEngineTab`.
+    public func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? { nil }
 
     /// Default: **this backend cannot search a page**, so this does nothing.
     ///
@@ -235,6 +258,144 @@ public struct EnginePageTextReport: Sendable, Equatable {
             end -= 1
         }
         return ""
+    }
+}
+
+/// What a page said about its own structure, via ``EngineTab/requestDistilledDOM(maxNodes:timeout:)``.
+///
+/// Every field here is page-authored — the title and language a page writes, the headings it declares
+/// and the links it offers — which is why a tool result built from this carries `provenance: pageContent`.
+/// `nodeCount` and `isTruncated` are the only two facts that are ours, and they are the *read's*, not the
+/// page's: see ``EngineDistilledDOMReport``. A value type rather than bare JSON for the same reason
+/// ``EnginePageText`` is one — "we stopped at the bound" has to be *sayable*, or a caller that received a
+/// partial structure will read it as a complete page.
+///
+/// `Decodable` and deliberately **not** `Encodable`: the direction is the point — the page reports this to
+/// us, we never send it back — and the coding keys are the agreement between the injected script and
+/// ``EngineDistilledDOMReport``, which is the part most likely to break silently.
+public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
+    /// One heading, `level` being 1–6 and `text` the rendered text a person would read.
+    public struct Heading: Sendable, Equatable, Decodable {
+        public var level: Int
+        public var text: String
+
+        public init(level: Int, text: String) {
+            self.level = level
+            self.text = text
+        }
+    }
+
+    /// One link: the text a person would click and the **absolute** address it points at.
+    public struct Link: Sendable, Equatable, Decodable {
+        public var text: String
+        public var href: String
+
+        public init(text: String, href: String) {
+            self.text = text
+            self.href = href
+        }
+    }
+
+    public var title: String
+    public var lang: String?
+    public var url: String?
+    public var headings: [Heading]
+    public var links: [Link]
+    /// How many structural nodes the page considered before it stopped — at most the requested bound.
+    public var nodeCount: Int
+    /// Whether the page had more structure than the bound allowed, so `headings` and `links` are a
+    /// prefix.
+    ///
+    /// Reported by the *page's own script*, which is the only place that can know: the bound is applied
+    /// where the DOM is walked, and nothing above the script ever sees the nodes it declined to read.
+    public var isTruncated: Bool
+
+    public init(
+        title: String,
+        lang: String?,
+        url: String?,
+        headings: [Heading],
+        links: [Link],
+        nodeCount: Int,
+        isTruncated: Bool
+    ) {
+        self.title = title
+        self.lang = lang
+        self.url = url
+        self.headings = headings
+        self.links = links
+        self.nodeCount = nodeCount
+        self.isTruncated = isTruncated
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case title, lang, url, headings, links
+        case nodeCount = "node_count"
+        case isTruncated = "is_truncated"
+    }
+}
+
+/// A page's report of its own structure, as the page sends it.
+///
+/// The transport is one string, and this is the type that knows how to read and judge it. It lives in the
+/// seam rather than in a backend for the same reason ``EnginePageTextReport`` does: the *agreement*
+/// between the script that writes the string and the code that parses it is the part most likely to break
+/// silently, and every symptom of a mismatch points at the page.
+///
+/// The shape is:
+///
+///     <sentinel><nonce>:<json>
+///
+/// Only the **first** colon is a separator: everything after the nonce is the page's JSON, which is
+/// free-form and may contain colons, braces and the sentinel itself, so the split is bounded rather than
+/// greedy.
+///
+/// There is no count in the frame, and that is the decision that separates this report from
+/// ``EnginePageTextReport``. The page-text frame carries a byte total because a byte cap has to be applied
+/// to the text *there*; here the **script** enforces the bound and reports `nodeCount`/`isTruncated`
+/// *inside* the JSON, so the body is complete or it is nothing. A JSON body is never byte-truncated,
+/// because truncating JSON yields invalid JSON — and a frame that does not parse is a **failure** (`nil`
+/// at the engine seam, the typed error above it), never a partial answer that reads as a short page.
+public struct EngineDistilledDOMReport: Sendable, Equatable {
+    /// The marker the injected script prefixes its reports with.
+    ///
+    /// Distinct from ``EnginePageTextReport/sentinel`` — neither is a prefix of the other — so the two
+    /// reads can share one console channel without either mistaking the other's traffic for its own. Like
+    /// that sentinel, it exists to pick *our* reports out of the page's ordinary console traffic, so its
+    /// absence is what makes everything else ignorable rather than suspicious.
+    public static let sentinel = "__crab_distilled_dom__"
+
+    /// The nonce the read minted, so a report can be matched to the read that asked for it. A stale
+    /// report, or one a page invented, carries the wrong nonce and is dropped.
+    public var nonce: String
+    /// The structure the page reported, which parsed in full or not at all.
+    public var dom: EngineDistilledDOM
+
+    public init(nonce: String, dom: EngineDistilledDOM) {
+        self.nonce = nonce
+        self.dom = dom
+    }
+
+    /// Parses one report, or `nil` for anything that is not one of ours.
+    ///
+    /// Strict about the **frame** and about the **body**, unlike ``EnginePageTextReport/parse(_:)``,
+    /// which is forgiving about the text: a frame with no nonce, or a body that is not the JSON we
+    /// expect, is dropped rather than half-read. That strictness is the decision — a report nobody can
+    /// parse already looks exactly like a page that never answered, and returning a partial structure
+    /// would be worse, because a caller has no way to tell it from a short page.
+    public static func parse(_ message: String) -> EngineDistilledDOMReport? {
+        guard message.hasPrefix(sentinel) else { return nil }
+        let body = message.dropFirst(sentinel.count)
+
+        guard let colon = body.firstIndex(of: ":") else { return nil }
+        let nonce = String(body[body.startIndex..<colon])
+        guard !nonce.isEmpty else { return nil }
+
+        let json = String(body[body.index(after: colon)...])
+        guard let data = json.data(using: .utf8),
+              let dom = try? JSONDecoder().decode(EngineDistilledDOM.self, from: data)
+        else { return nil }
+        return EngineDistilledDOMReport(nonce: nonce, dom: dom)
     }
 }
 

@@ -712,6 +712,25 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     : "Read the whole page."
             )
 
+        case "get_distilled_dom":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            // Same shape as `get_page_text` one case above: the catalogue validated the id's *shape* and
+            // normalised the node budget, and whether such a tab exists is the reader's question to
+            // answer (`noSuchItem`), not this function's.
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let maxNodes = arguments["max_nodes"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("max_nodes", arguments["max_nodes"] ?? "(missing)")
+            }
+            let page = try readDistilledDOM(itemID: itemID, maxNodes: maxNodes)
+            result = BrowserSnapshot.distilledDOM(
+                tool: "get_distilled_dom",
+                itemID: itemID,
+                page: page,
+                note: page.isTruncated
+                    ? "Read the first \(maxNodes) structural nodes of this page; it had more."
+                    : "Read the whole page structure."
+            )
+
         case "wait_for_navigation":
             guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
             // The catalogue validated the id's shape and normalised the timeout; whether the tab exists
@@ -808,6 +827,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             try await pageReader.agentPageText(
                 itemID: itemID,
                 maxBytes: maxBytes,
+                timeout: Self.pageReadTimeout
+            )
+        }
+    }
+
+    /// Reads a page's structure, blocking this connection's thread until the page answers or the timeout
+    /// fires. The same shape and the same reasoning as ``readPageText(itemID:maxBytes:)``; the only
+    /// difference is the bound, which is a node count rather than a byte budget.
+    private func readDistilledDOM(itemID: SidebarItemID, maxNodes: Int) throws -> AgentDistilledPage {
+        guard let pageReader else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await pageReader.agentDistilledPage(
+                itemID: itemID,
+                maxNodes: maxNodes,
                 timeout: Self.pageReadTimeout
             )
         }
