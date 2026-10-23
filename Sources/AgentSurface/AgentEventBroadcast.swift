@@ -118,6 +118,17 @@ extension AgentEvent {
             data["blocked"] = event.blocked
             if let code = event.code { data["code"] = code }
             if let message = event.message { data["message"] = message }
+        case .titleChanged(let event):
+            data["tab_id"] = event.tabID.rawValue
+            data["profile_id"] = event.profileID.rawValue
+            // Always present, empty included: "the page has no title now" is a fact, and a client that
+            // renders titles needs the absence as much as the value.
+            data["title"] = event.title
+        case .downloadStarted(let event):
+            data["tab_id"] = event.tabID.rawValue
+            data["profile_id"] = event.profileID.rawValue
+            if let url = event.url { data["url"] = url }
+            data["file_name"] = event.fileName
         case .spaceChanged(let event):
             data["window_id"] = event.windowID.rawValue
             data["space_id"] = event.spaceID.rawValue

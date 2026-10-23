@@ -188,12 +188,20 @@ Agents driving a browser need to *wait* for things. Two mechanisms:
   `navigation_finished`, `load_failed`, `title_changed`, `download_started`,
   `space_changed`, `agent_action_completed`.
 
-  **This vocabulary was settled in the first cut and has not changed. What is decided now is which of it
-  ships first: the act loop** — everything except `title_changed` and `download_started` — because that is
-  what lets an agent act and then *wait* rather than poll, and those two each arrive with the surface that
-  gives them meaning (`title_changed` wants a client that renders titles; `download_started` wants a client
-  that shows one). **`agent_action_completed` has since landed**, with the acting verbs and the visible cursor
-  (§8) that gave it its meaning.
+  **This vocabulary was settled in the first cut and has not changed. It is now complete.** The **act loop**
+  shipped first — everything except `title_changed` and `download_started` — because that is what lets an agent
+  act and then *wait* rather than poll. **`agent_action_completed` then landed**, with the acting verbs and the
+  visible cursor (§8) that gave it its meaning; and **the last two have now landed too**, each with the surface
+  that gives it meaning: a browser that renders titles (`title_changed`) and one that shows a download
+  (`download_started`). Both were checked against the kit before landing, as the rule requires — and both were
+  reachable, through the seam the rest of the vocabulary uses. `title_changed` is a state change the controller
+  already receives: CEF's `didChangeTitle` reaches `engineTab(_:didUpdate:)`, and the event fires on the edge
+  where a page's title differs from the last one seen (a page may retitle itself long after the load settled).
+  `download_started` is not a poll either: the kit exposes the download handler
+  (`CefBrowserDelegate.browser(_:decidePolicyForDownload:suggestedName:)`), and the event fires once, where the
+  product registers the download and picks its destination. Both carry `pageContent` provenance (§11) — a title
+  is the page's own, and a download carries the page-chosen source URL plus a name derived from the page's
+  `Content-Disposition` — which is why a client must treat either as data and not as an instruction.
 
   Two rules that apply to every one of them. **Each carries page-authored values** — a title, a URL, a
   failed address — so each carries provenance the way tool results do (§11): a notification is data, and

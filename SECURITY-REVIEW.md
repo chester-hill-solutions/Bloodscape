@@ -31,7 +31,7 @@ quietly rewrites itself after the fact is not a record of anything.
 | SR-1 | **High** | The session grant is bound to the **user's** profile, inverting L0's per-profile rule | **Fixed** |
 | SR-2 | **High** | `act:tabs(own)`'s `(own)` is **not enforced** — the tab verbs act on any tab, the user's included | **Fixed** |
 | SR-3 | Medium | Tier-2 sessions never expire; the 4-slot table can be held permanently | **Fixed** |
-| SR-4 | Low | The page-read relay matches by nonce only, not by the delivering browser | Open (defence in depth) |
+| SR-4 | Low | The page-read relay matches by nonce only, not by the delivering browser | **Fixed** |
 | SR-5 | Info | The acting grant is minted for every call, on both transports, with no approval step | Intended (§6); recorded |
 | SR-6 | Info | `get_page_text` output is entirely page-controlled | Intended; the label is load-bearing |
 | SR-7 | Low | `list_windows`/`get_active_context` projected another profile's page-authored **title** | **Fixed** |
@@ -51,11 +51,15 @@ could not see.
 **And the three that remained.** A follow-up pass closed **SR-3** (an idle-session TTL, so a crashed
 client's slot comes back), **SR-7** (page-authored titles are no longer projected from a window or
 space outside the session's profile), and **SR-8** (a tier-1 socket-path race, found when a flaky gate
-was chased rather than re-run). **SR-4 is the one left open**, deliberately and with a reason: its fix
-is a defence-in-depth check inside `CefEngine`, which has no test target — adding one would drag CEF
-into a suite the package keeps CEF-free on purpose — and the issue is not exploitable as written
-(another tab cannot learn a live nonce). It should be fixed when the CEF-facing code next grows a test
-surface, not before, and it is recorded here so it is not lost.
+was chased rather than re-run). **SR-4 was left open then, and is now fixed too** — and the reason it
+waited turned out to be worth recording, because it was half wrong. The original reason was that its
+fix is a defence-in-depth check inside `CefEngine`, which has no test target, and that adding one would
+drag CEF into a suite the package keeps CEF-free on purpose. The first half was true and the second was
+not: the *matching* is CEF-free, so it could move **above** the CEF boundary, into `EngineBridge`, where a
+test target already reaches it (`ConsoleReportRelayTests`). The check was not deferred forever; it was
+deferred until it was worth moving, and the move is what the pipeline row asked for. It was never
+exploitable as written — another tab cannot learn a live nonce — so this remains defence in depth, not a
+hole that was open.
 
 ---
 
@@ -184,6 +188,25 @@ being unguessable — ~122 bits, adequate today, and a weaker footing than the c
 **Not exploitable as written** (a page cannot learn another tab's live nonce), which is why this is Low
 and defence-in-depth, not a hole. The fix is to pass the reporting tab into `deliver` and assert it
 owns the pending read, so the nonce is a second factor rather than the only one.
+
+**Fixed.** The matching now takes **both** factors, and it moved above the CEF boundary so a test can hold
+it. The relay table is `EngineBridge/ConsoleReportRelay.swift` — `expect(_:from:transform:)` records the tab a
+read was issued for, and `deliver(nonce:from:value:)` accepts a report only when its nonce matches **and** it
+arrived from that tab; a mismatch drops the report without touching the pending read, so the real answer still
+lands. Every console read goes through it: the page-text relay supplies its byte cap as the per-entry
+`transform`, and the distilled/element/box/selector relays pass the identity. `CefEngineTab` now passes its own
+`id` at both ends (`expect(…, from: id)` / `deliver(…, from: id)`).
+
+Two details are worth stating rather than leaving to be inferred from the diff. First, the fix covers **every**
+console-channel read, not only the page-text one this finding scoped: the same nonce-only matching was in the
+generic relay all four JSON reads share, so fixing one and leaving the others would have been the
+"one verb looks enforced" mistake SR-2 named. Second, the review's own note — *"its fix is a defence-in-depth
+check inside `CefEngine`, which has no test target"* — was accurate about the code and wrong about the
+conclusion: the matching never needed CEF, so the honest move was to move it, not to defer it until `CefEngine`
+grew a test surface that would drag CEF in. `Tests/BaseKitTests/ConsoleReportRelayTests.swift` is the
+regression, and it asserts the case that matters — a report with the right nonce from the wrong tab is dropped
+**and** the read survives for its real answer — so an implementation that dropped the *read* on a mismatched
+delivery, rather than just the report, would fail it.
 
 ---
 

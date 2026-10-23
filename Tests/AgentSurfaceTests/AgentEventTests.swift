@@ -94,6 +94,67 @@ struct AgentEventTests {
             summary: "clicked the button at (5, 5)"
         ))
         #expect(action.provenance == .pageContent, "the summary names the page's element, so it is page content")
+
+        let title = AgentEvent.titleChanged(TitleChangedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            title: "(3) Inbox"
+        ))
+        #expect(title.provenance == .pageContent, "a title is whatever the page wrote into <title>")
+
+        let download = AgentEvent.downloadStarted(DownloadStartedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            url: "https://files.example/report.pdf",
+            fileName: "report.pdf"
+        ))
+        #expect(download.provenance == .pageContent,
+                "a download carries a page-chosen URL and a name derived from the page's suggestion")
+    }
+
+    @Test("title_changed frames as a notification carrying the tab, profile and the page's title")
+    func titleChangedFraming() throws {
+        let json = AgentEvent.titleChanged(TitleChangedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            title: "(3) Inbox"
+        )).notificationJSON()
+
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        #expect(object["method"] as? String == "notifications/crab/title_changed")
+        #expect(object["id"] == nil, "a notification owes no reply")
+
+        let params = try #require(object["params"] as? [String: Any])
+        #expect(params["provenance"] as? String == "pageContent", "the title is the page's words")
+
+        let data = try #require(params["data"] as? [String: Any])
+        #expect(data["tab_id"] as? String == "si_a")
+        #expect(data["profile_id"] as? String == "pf_a")
+        #expect(data["title"] as? String == "(3) Inbox")
+    }
+
+    @Test("download_started frames as a notification carrying the source and the file name")
+    func downloadStartedFraming() throws {
+        let json = AgentEvent.downloadStarted(DownloadStartedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            url: "https://files.example/report.pdf",
+            fileName: "report.pdf"
+        )).notificationJSON()
+
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        #expect(object["method"] as? String == "notifications/crab/download_started")
+        #expect(object["id"] == nil, "a notification owes no reply")
+
+        let params = try #require(object["params"] as? [String: Any])
+        #expect(params["provenance"] as? String == "pageContent",
+                "the address and the file name are page-influenced, so the whole event is page content")
+
+        let data = try #require(params["data"] as? [String: Any])
+        #expect(data["tab_id"] as? String == "si_a")
+        #expect(data["profile_id"] as? String == "pf_a")
+        #expect(data["url"] as? String == "https://files.example/report.pdf")
+        #expect(data["file_name"] as? String == "report.pdf")
     }
 
     @Test("an action-completed event frames as a notification carrying the tool, tab, profile and summary")
@@ -271,5 +332,33 @@ struct AgentEventTests {
         #expect(AgentSurfaceHost.shouldPublish(action(in: agent), state: state))
         #expect(!AgentSurfaceHost.shouldPublish(action(in: user), state: state),
                 "an agent must not be told about an action it could not have taken")
+    }
+
+    /// The two events that landed with their surfaces carry page-authored values, so they are subject to
+    /// the same routing rule as everything else: a title or a download in the user's profile is dropped.
+    @Test("title_changed and download_started are scoped to the agent's profile like every other event")
+    func newEventsAreScopedToTheAgentProfile() throws {
+        let state = makeState()
+        let agent = try #require(state.workspace.agentProfileID)
+        let user = try #require(state.workspace.defaultProfileID)
+
+        func title(in profile: EngineProfileID) -> AgentEvent {
+            .titleChanged(TitleChangedEvent(
+                tabID: SidebarItemID(rawValue: "si_a"), profileID: profile, title: "T"
+            ))
+        }
+        func download(in profile: EngineProfileID) -> AgentEvent {
+            .downloadStarted(DownloadStartedEvent(
+                tabID: SidebarItemID(rawValue: "si_a"), profileID: profile,
+                url: "https://files.example/x", fileName: "x"
+            ))
+        }
+
+        #expect(AgentSurfaceHost.shouldPublish(title(in: agent), state: state))
+        #expect(!AgentSurfaceHost.shouldPublish(title(in: user), state: state),
+                "an agent must not be told when the user's page retitles itself")
+        #expect(AgentSurfaceHost.shouldPublish(download(in: agent), state: state))
+        #expect(!AgentSurfaceHost.shouldPublish(download(in: user), state: state),
+                "an agent must not be told about the user's downloads")
     }
 }

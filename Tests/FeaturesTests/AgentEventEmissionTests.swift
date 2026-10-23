@@ -77,6 +77,14 @@ struct AgentEventEmissionTests {
         if case .spaceChanged(let payload) = event { return payload }
         return nil
     }
+    private func extractTitleChanged(_ event: AgentEvent) -> TitleChangedEvent? {
+        if case .titleChanged(let payload) = event { return payload }
+        return nil
+    }
+    private func extractDownloadStarted(_ event: AgentEvent) -> DownloadStartedEvent? {
+        if case .downloadStarted(let payload) = event { return payload }
+        return nil
+    }
 
     // MARK: The events
 
@@ -197,6 +205,55 @@ struct AgentEventEmissionTests {
 
         let event = try #require(recorder.first(extracting: extractLoadFailed), "a block produced no event")
         #expect(event.blocked == true, "a refusal must be reported as one, not left to be inferred")
+    }
+
+    /// A page can retitle itself after it settles — an SPA route, a live unread count — which is the fact
+    /// `navigation_finished` cannot carry. Emitted on the **edge**: a repeated title is not a change.
+    @Test("a page that changes its title announces title_changed once per real change")
+    func titleChange() throws {
+        let (controller, recorder) = makeController()
+        let itemID = try #require(controller.activePane?.itemID)
+        let tab = try #require(controller.makeTab(for: itemID, in: NSView(), bounds: .zero))
+        let url = URL(string: "https://titles.example/")
+
+        tab.delegate?.engineTab(tab, didUpdate: EngineNavigationState(url: url, title: "First", isLoading: true))
+        // A settled tick that repeats the same title is not a change, so it must not emit a second time.
+        tab.delegate?.engineTab(tab, didUpdate: EngineNavigationState(url: url, title: "First", isLoading: false))
+        tab.delegate?.engineTab(tab, didUpdate: EngineNavigationState(url: url, title: "(1) First", isLoading: false))
+
+        let changes = recorder.all(extracting: extractTitleChanged)
+        #expect(changes.map(\.title) == ["First", "(1) First"], "one event per real change, not per tick")
+        #expect(changes.allSatisfy { $0.tabID == itemID })
+    }
+
+    /// A download is announced where the product registers it and chooses its destination — the policy
+    /// hook, which fires once — rather than from a progress tick, which fires repeatedly.
+    @Test("a download announces download_started with the page's address and the chosen file name")
+    func downloadStart() throws {
+        let (controller, recorder) = makeController()
+        let itemID = try #require(controller.activePane?.itemID)
+        let tab = try #require(controller.makeTab(for: itemID, in: NSView(), bounds: .zero))
+
+        let decision = controller.engineTab(
+            tab,
+            decideDownload: EngineDownload(
+                id: 7,
+                url: URL(string: "https://files.example/report.pdf"),
+                suggestedName: "report.pdf"
+            )
+        )
+        guard case .allow(let destination) = decision else {
+            Issue.record("the download policy should allow, choosing a destination")
+            return
+        }
+
+        let event = try #require(
+            recorder.first(extracting: extractDownloadStarted),
+            "no download_started; got \(recorder.names)"
+        )
+        #expect(event.tabID == itemID)
+        #expect(event.url == "https://files.example/report.pdf")
+        #expect(event.fileName == destination?.lastPathComponent)
     }
 
     @Test("with no reporter attached, nothing is announced and nothing traps")

@@ -19,19 +19,20 @@ import Foundation
 ///     absent. This relay therefore accepts the report **whole** — it has no cap to apply, because
 ///     there is no safe place to apply one.
 ///
-/// The waiting is not written here; it is ``CefConsoleReportRelay``, shared with every other JSON-bodied
-/// read so the timeout-versus-report race exists once. This type only says *what* a distilled report is.
+/// The waiting is not written here; it is ``ConsoleReportRelay``, shared with every other console read so
+/// the timeout-versus-report race — and the owner check that makes a report belong to *this* tab
+/// (`SECURITY-REVIEW.md` SR-4) — exist once. This type only says *what* a distilled report is.
 final class CefDistilledDOMRelay: @unchecked Sendable {
     /// The one relay, for the same reason the page-text relay is one: the channel is per browser and the
     /// reads are per process, so a tab finds its own report by nonce and there is nothing to partition by.
     static let shared = CefDistilledDOMRelay()
 
-    private let relay = CefConsoleReportRelay<EngineDistilledDOM>()
+    private let relay = ConsoleReportRelay<EngineDistilledDOM, EngineDistilledDOM>()
 
     /// Declares a nonce as ours, **before** the page is asked to speak. See
-    /// ``CefConsoleReportRelay/expect(_:)``.
-    func expect(_ nonce: String) {
-        relay.expect(nonce)
+    /// ``ConsoleReportRelay/expect(_:from:transform:)``.
+    func expect(_ nonce: String, from owner: EngineTabID) {
+        relay.expect(nonce, from: owner) { $0 }
     }
 
     /// Waits for the report, or until `timeout` elapses.
@@ -39,10 +40,10 @@ final class CefDistilledDOMRelay: @unchecked Sendable {
         await relay.wait(for: nonce, timeout: timeout)
     }
 
-    /// Accepts a page's report. Returns whether its nonce was one we minted.
+    /// Accepts a page's report, if it came from the tab this read was issued for.
     @discardableResult
-    func deliver(_ report: EngineDistilledDOMReport) -> Bool {
-        relay.deliver(nonce: report.nonce, value: report.dom)
+    func deliver(_ report: EngineDistilledDOMReport, from owner: EngineTabID) -> Bool {
+        relay.deliver(nonce: report.nonce, from: owner, value: report.dom)
     }
 
     /// Drops a read, releasing anything parked on it. Idempotent.

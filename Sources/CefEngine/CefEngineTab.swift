@@ -90,7 +90,7 @@ final class CefEngineTab: EngineTab {
         guard maxBytes > 0 else { return EnginePageText(text: "", isTruncated: false) }
 
         let nonce = UUID().uuidString
-        CefPageTextRelay.shared.expect(nonce, maxBytes: maxBytes)
+        CefPageTextRelay.shared.expect(nonce, maxBytes: maxBytes, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the bridge.
         evaluateJavaScript(Self.reportScript(nonce: nonce, maxBytes: maxBytes))
         return await CefPageTextRelay.shared.wait(for: nonce, timeout: timeout)
@@ -153,7 +153,7 @@ final class CefEngineTab: EngineTab {
         }
 
         let nonce = UUID().uuidString
-        CefDistilledDOMRelay.shared.expect(nonce)
+        CefDistilledDOMRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
         evaluateJavaScript(Self.distilledDOMScript(nonce: nonce, maxNodes: maxNodes))
         return await CefDistilledDOMRelay.shared.wait(for: nonce, timeout: timeout)
@@ -240,7 +240,7 @@ final class CefEngineTab: EngineTab {
         }
 
         let nonce = UUID().uuidString
-        CefElementHandlesRelay.shared.expect(nonce)
+        CefElementHandlesRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
         evaluateJavaScript(Self.elementHandlesScript(nonce: nonce, maxHandles: maxHandles))
         return await CefElementHandlesRelay.shared.wait(for: nonce, timeout: timeout)
@@ -255,7 +255,7 @@ final class CefEngineTab: EngineTab {
     /// `found == false` slot means the page answered, and the answer was "no such element".
     func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? {
         let nonce = UUID().uuidString
-        CefElementBoxRelay.shared.expect(nonce)
+        CefElementBoxRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
         evaluateJavaScript(Self.elementBoxScript(nonce: nonce, handle: handle))
         guard let slot = await CefElementBoxRelay.shared.wait(for: nonce, timeout: timeout) else { return nil }
@@ -275,7 +275,7 @@ final class CefEngineTab: EngineTab {
     /// repairs.
     func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
         let nonce = UUID().uuidString
-        CefSelectorMatchRelay.shared.expect(nonce)
+        CefSelectorMatchRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
         evaluateJavaScript(Self.selectorMatchScript(nonce: nonce, selector: selector))
         return await CefSelectorMatchRelay.shared.wait(for: nonce, timeout: timeout)
@@ -715,7 +715,7 @@ extension CefEngineTab: CefBrowserDelegate {
         // Page text has its own frame — `<sentinel><nonce>:<totalBytes>:<text>` — so it is not one of the
         // JSON-bodied frames and is asked for first.
         if let report = EnginePageTextReport.parse(message) {
-            CefPageTextRelay.shared.deliver(report)
+            CefPageTextRelay.shared.deliver(report, from: id)
             return
         }
         guard let frame = EngineConsoleReport.parse(
@@ -731,19 +731,19 @@ extension CefEngineTab: CefBrowserDelegate {
         switch frame.sentinel {
         case EngineDistilledDOMReport.sentinel:
             if let report = EngineDistilledDOMReport.decode(frame) {
-                CefDistilledDOMRelay.shared.deliver(report)
+                CefDistilledDOMRelay.shared.deliver(report, from: id)
             }
         case EngineElementHandlesReport.sentinel:
             if let report = EngineElementHandlesReport.decode(frame) {
-                CefElementHandlesRelay.shared.deliver(report)
+                CefElementHandlesRelay.shared.deliver(report, from: id)
             }
         case EngineElementBoxReport.sentinel:
             if let report = EngineElementBoxReport.decode(frame) {
-                CefElementBoxRelay.shared.deliver(report)
+                CefElementBoxRelay.shared.deliver(report, from: id)
             }
         case EngineSelectorMatchReport.sentinel:
             if let report = EngineSelectorMatchReport.decode(frame) {
-                CefSelectorMatchRelay.shared.deliver(report)
+                CefSelectorMatchRelay.shared.deliver(report, from: id)
             }
         default:
             break

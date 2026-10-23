@@ -13,19 +13,19 @@ import Foundation
 /// "this probe was not answered", which the wait reports as "the page never answered", never as "the
 /// selector matched nothing".
 ///
-/// The waiting is ``CefConsoleReportRelay``, shared with every console read; this type only says *what* a
+/// The waiting is ``ConsoleReportRelay``, shared with every console read; this type only says *what* a
 /// selector report is.
 final class CefSelectorMatchRelay: @unchecked Sendable {
     /// The one relay, for the same reason the other four are one: the channel is per browser and the reads
     /// are per process, so a tab finds its own report by nonce and there is nothing to partition by.
     static let shared = CefSelectorMatchRelay()
 
-    private let relay = CefConsoleReportRelay<EngineSelectorMatch>()
+    private let relay = ConsoleReportRelay<EngineSelectorMatch, EngineSelectorMatch>()
 
     /// Declares a nonce as ours, **before** the page is asked to speak. See
-    /// ``CefConsoleReportRelay/expect(_:)``.
-    func expect(_ nonce: String) {
-        relay.expect(nonce)
+    /// ``ConsoleReportRelay/expect(_:from:transform:)``.
+    func expect(_ nonce: String, from owner: EngineTabID) {
+        relay.expect(nonce, from: owner) { $0 }
     }
 
     /// Waits for the report, or until `timeout` elapses. `nil` means the page did not answer this probe.
@@ -34,10 +34,10 @@ final class CefSelectorMatchRelay: @unchecked Sendable {
         return EngineSelectorMatchReport(nonce: nonce, match: match)
     }
 
-    /// Accepts a page's report. Returns whether its nonce was one we minted.
+    /// Accepts a page's report, if it came from the tab this probe was issued for.
     @discardableResult
-    func deliver(_ report: EngineSelectorMatchReport) -> Bool {
-        relay.deliver(nonce: report.nonce, value: report.match)
+    func deliver(_ report: EngineSelectorMatchReport, from owner: EngineTabID) -> Bool {
+        relay.deliver(nonce: report.nonce, from: owner, value: report.match)
     }
 
     /// Drops a probe, releasing anything parked on it. Idempotent.

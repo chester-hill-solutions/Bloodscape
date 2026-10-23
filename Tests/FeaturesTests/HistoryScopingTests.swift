@@ -30,8 +30,12 @@ struct HistoryScopingTests {
         )
     }
 
-    /// Drives a settled load, which is the only thing that records — a load in progress must not, or a
-    /// redirect chain would leave every hop in history.
+    /// Drives a settled load, which is the only thing that records — a load in progress must not.
+    ///
+    /// (This comment used to add *"or a redirect chain would leave every hop in history"*, which was never
+    /// what the code did: recording fires on every settled **tick**, deduped per tab by URL, so a hop that
+    /// reports its own settled state with a *distinct* URL does leave a row. See `HANDOVER.md` §4.F and
+    /// `recordVisit`'s own comment.)
     private func settle(_ controller: BrowserController, itemID: SidebarItemID, url: String, title: String) throws {
         let tab = try #require(controller.makeTab(for: itemID, in: NSView(), bounds: .zero))
         tab.delegate?.engineTab(
@@ -85,5 +89,73 @@ struct HistoryScopingTests {
         #expect(controller.history.recent(limit: 50).map(\.title) == ["User page"])
         #expect(controller.history.recent(limit: 50, inProfile: agentProfile).isEmpty)
         #expect(controller.history.recent(limit: 50, inProfile: userProfile).map(\.title) == ["User page"])
+    }
+
+    // MARK: D1 — the redirect double-row, and the dedupe that was one size for all tabs
+
+    /// The guard inside `recordVisit` is per **tab**, and the distinction is the fix rather than a nicety. A
+    /// settled tab reports further state changes while it sits on one address — title, favicon, progress — and
+    /// none of those is a visit. But the same address reached in a *different* tab is a real second visit, and
+    /// one app-wide "last URL" silently swallowed it: the worse error, because it loses data rather than
+    /// inflating a number.
+    @Test("a settled tab reporting the same address again is one visit, not one per tick")
+    func repeatedSettlesOnOneAddressAreOneVisit() throws {
+        let controller = makeController()
+        let itemID = try #require(controller.activePane?.itemID)
+        let tab = try #require(controller.makeTab(for: itemID, in: NSView(), bounds: .zero))
+        let state = EngineNavigationState(
+            url: URL(string: "https://once.example/"), title: "Once", isLoading: false
+        )
+
+        tab.delegate?.engineTab(tab, didUpdate: state)
+        tab.delegate?.engineTab(tab, didUpdate: state)
+
+        let entry = try #require(controller.history.entries.first)
+        #expect(
+            entry.visitCount == 1,
+            "two ticks on one address is one visit: the store dedupes per (url, profile) by *counting*, so an unguarded tick inflates the count rather than adding a row"
+        )
+    }
+
+    @Test("the same address reached in a second tab is a second visit")
+    func theSameAddressInAnotherTabIsAVisit() throws {
+        let controller = makeController()
+        let userSpace = try #require(controller.workspace.windows.first?.spaces.first)
+        let first = try #require(controller.activePane?.itemID)
+
+        try settle(controller, itemID: first, url: "https://same.example/", title: "Same")
+
+        controller.openTab(url: URL(string: "https://same.example/"), spaceID: userSpace.id)
+        let second = try #require(controller.activePane?.itemID)
+        #expect(second != first, "the new tab must be a distinct item, or this test proves nothing")
+        try settle(controller, itemID: second, url: "https://same.example/", title: "Same")
+
+        let entry = try #require(controller.history.entries.first)
+        #expect(
+            entry.visitCount == 2,
+            "two tabs reaching one address is two visits — exactly the case a single app-wide last-URL guard swallowed"
+        )
+        #expect(
+            controller.history.entries.count == 1,
+            "and the store still keeps one row per (url, profile), which is what makes the count the right evidence"
+        )
+    }
+
+    /// The behaviour D1 **documents** rather than fixes: a redirect whose intermediate hop reports its own
+    /// settled state with a distinct URL leaves two rows. Pinned so the accepted behaviour is a decision on
+    /// the record, instead of the over-claim the comment used to carry.
+    @Test("a redirect hop that reports its own settled state earns its own row")
+    func aRedirectHopWithItsOwnSettledStateIsItsOwnRow() throws {
+        let controller = makeController()
+        let itemID = try #require(controller.activePane?.itemID)
+
+        try settle(controller, itemID: itemID, url: "https://redirect.example/?hop", title: "Hop")
+        try settle(controller, itemID: itemID, url: "https://redirect.example/", title: "Landed")
+
+        #expect(
+            controller.history.entries.map(\.url.absoluteString).sorted()
+                == ["https://redirect.example/", "https://redirect.example/?hop"],
+            "two distinct addresses are two rows; the engine does not report that a redirect is in progress, so this is recorded rather than hidden"
+        )
     }
 }

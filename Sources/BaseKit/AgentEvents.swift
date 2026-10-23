@@ -3,11 +3,14 @@ import Foundation
 
 /// A browser-level change an agent may want to **wait** for, rather than poll (`AGENT-SURFACE.md` §5).
 ///
-/// The vocabulary is §5's, with the two that want their own surface dropped: `title_changed` wants a
-/// client that renders titles, and `download_started` wants a downloads surface. What ships is the **act
-/// loop** — the agent navigates, then waits for the navigation to finish instead of polling for it — plus
-/// `agent_action_completed`, which §8 pairs with the cursor: it says, in order, *what* the agent just did,
-/// so a client that is not watching the pane can still show a running list of actions.
+/// This is §5's whole vocabulary, and it is now complete. The **act loop** shipped first — the agent acts,
+/// then waits instead of polling — and `agent_action_completed` arrived with the acting verbs and the
+/// cursor (§8) that gave it meaning. The last two arrived the same way, with the surfaces that give them
+/// meaning: a browser that renders titles (`title_changed`, whose value rides `didChangeTitle`) and one
+/// that shows a download (`download_started`, which the kit reports through its own download handler).
+/// They were deferred together in the first cut and land together here; the deferral's rule — *ship each
+/// with its surface* — is what let them land, and leaving a stale "not yet" in its place would be the lie
+/// the rule exists to prevent.
 ///
 /// Two properties every case keeps, and both are load-bearing:
 ///
@@ -28,6 +31,10 @@ public enum AgentEvent: Sendable, Equatable {
     case navigationStarted(NavigationEvent)
     case navigationFinished(NavigationEvent)
     case loadFailed(LoadFailedEvent)
+    /// A page's own title changed. See ``TitleChangedEvent``.
+    case titleChanged(TitleChangedEvent)
+    /// A download began. See ``DownloadStartedEvent``.
+    case downloadStarted(DownloadStartedEvent)
     case spaceChanged(SpaceChangedEvent)
     /// An acting verb an agent called returned successfully (§8). See ``AgentActionCompletedEvent``.
     case agentActionCompleted(AgentActionCompletedEvent)
@@ -40,6 +47,8 @@ public enum AgentEvent: Sendable, Equatable {
         case .navigationStarted: "navigation_started"
         case .navigationFinished: "navigation_finished"
         case .loadFailed: "load_failed"
+        case .titleChanged: "title_changed"
+        case .downloadStarted: "download_started"
         case .spaceChanged: "space_changed"
         case .agentActionCompleted: "agent_action_completed"
         }
@@ -53,6 +62,8 @@ public enum AgentEvent: Sendable, Equatable {
         case .navigationStarted(let event): event.profileID
         case .navigationFinished(let event): event.profileID
         case .loadFailed(let event): event.profileID
+        case .titleChanged(let event): event.profileID
+        case .downloadStarted(let event): event.profileID
         case .spaceChanged(let event): event.profileID
         case .agentActionCompleted(let event): event.profileID
         }
@@ -64,10 +75,17 @@ public enum AgentEvent: Sendable, Equatable {
     /// `agent_action_completed` is `.pageContent` because its summary does: it names the element's role,
     /// or the address a navigation reached, and those are the page's words. The tool name and the ids are
     /// ours; the summary is not, and a notification is only as trustworthy as its worst field.
+    ///
+    /// `title_changed` and `download_started` are `.pageContent` for the same reason, and each was chosen
+    /// deliberately rather than defaulted. A title is whatever the page wrote into `<title>`. A download
+    /// carries the page-chosen source URL **and** a name the page (or its `Content-Disposition` header)
+    /// proposed — the very value `DownloadDestination` exists to sanitise because it is attacker-controlled.
+    /// Neither has an ids-only shape to fall back to, so neither can be anything but `.pageContent`.
     public var provenance: AgentEventProvenance {
         switch self {
         case .tabClosed, .spaceChanged: .appState
-        case .tabCreated, .navigationStarted, .navigationFinished, .loadFailed, .agentActionCompleted:
+        case .tabCreated, .navigationStarted, .navigationFinished, .loadFailed, .titleChanged,
+             .downloadStarted, .agentActionCompleted:
             .pageContent
         }
     }
@@ -169,6 +187,65 @@ public struct SpaceChangedEvent: Sendable, Equatable {
         self.windowID = windowID
         self.spaceID = spaceID
         self.profileID = profileID
+    }
+}
+
+/// A page's own title changed — including after a load has settled.
+///
+/// This is the one fact `navigation_finished` cannot carry on its own. A settled load reports the title
+/// it happened to have at that moment, but a page may change it *later*: an SPA route, a live unread
+/// count (`(3) Inbox`), a player updating what it is playing. A client that renders titles wants to know
+/// then, not only when the load first settled, and the kit reports it — CEF hands `didChangeTitle` to
+/// `CefEngineTab`, and the controller announces the change on the edge where the value differs.
+///
+/// `title` is **page-authored** — it is whatever the page wrote into `<title>` — which is why the event's
+/// ``AgentEvent/provenance`` is `pageContent` (`AGENT-SURFACE.md` §11): a notification is data, and a
+/// client must not read it as an instruction because it arrived out of band.
+public struct TitleChangedEvent: Sendable, Equatable {
+    /// The tab whose title changed.
+    public var tabID: SidebarItemID
+    /// The profile the change happened in, which is what routes the delivery (§6).
+    public var profileID: EngineProfileID
+    /// The page's new title. May be empty: a page is free to have none, and "there is no title now" is a
+    /// change a client should be told rather than have inferred from silence.
+    public var title: String
+
+    public init(tabID: SidebarItemID, profileID: EngineProfileID, title: String) {
+        self.tabID = tabID
+        self.profileID = profileID
+        self.title = title
+    }
+}
+
+/// A download began for a tab.
+///
+/// The kit reports this before anything reaches disk — `CefEngineTab`'s download handler asks its
+/// delegate to decide and gets the destination — so the event is a *start*, the earliest moment the
+/// download exists, rather than a poll for "did one happen". It is announced only once the product has
+/// allowed the download and chosen its destination, so the `file_name` here is the sanitised name
+/// `DownloadDestination` produced, not the raw `Content-Disposition` value.
+///
+/// Both fields are **page-influenced** and the event says so: `url` is the page-chosen source, and
+/// `file_name` is the destination's name — derived from a name the page proposed, which is exactly the
+/// attacker-controlled value `DownloadDestination.unique(in:preferredName:)` is built around. So
+/// ``AgentEvent/provenance`` is `pageContent`, the same label `list_downloads` carries for the same reason
+/// (`AGENT-SURFACE.md` §10, step 2): storage does not launder provenance.
+public struct DownloadStartedEvent: Sendable, Equatable {
+    /// The tab the download was started from.
+    public var tabID: SidebarItemID
+    /// The profile the download happened in, which is what routes the delivery (§6).
+    public var profileID: EngineProfileID
+    /// The page-chosen source address, when the engine reported one.
+    public var url: String?
+    /// The name the file is being written as — sanitised from the page's suggestion, but still the page's
+    /// words underneath, which is why it is not trusted.
+    public var fileName: String
+
+    public init(tabID: SidebarItemID, profileID: EngineProfileID, url: String?, fileName: String) {
+        self.tabID = tabID
+        self.profileID = profileID
+        self.url = url
+        self.fileName = fileName
     }
 }
 

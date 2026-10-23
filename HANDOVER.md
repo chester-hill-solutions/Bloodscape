@@ -143,9 +143,9 @@ Five invariants, each of which is **enforced by something that runs**, not by co
 
 ## 3. State, measured
 
-Repo: 33 commits, 71 source files (~17.7k lines), 52 test files, **728 tests green** (`check.sh`), **17 MCP
-tools**, **6 event types**. Measured at the end of Wave 1 (§8). The count gate makes the test figure
-self-correcting, so a number that goes stale here fails the build rather than misleading a reader.
+Repo: 40 commits, 78 source files (~20.6k lines), 63 test files, **843 tests green** (`check.sh`), **21 MCP
+tools served of 22 declared**, **8 event types**. Measured at the end of Wave 2 (§8). The test figure is kept
+honest by `check.sh`, which compares README's stated count against the count derived from the sources.
 
 | Subsystem | State | How it is known |
 |---|---|---|
@@ -154,7 +154,7 @@ self-correcting, so a number that goes stale here fails the build rather than mi
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
 | Agent surface | **21 tools served** of 22 declared (`type_text` is declared and withheld — §4.N); tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
-| Events | `GET /mcp` SSE, 6 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
+| Events | `GET /mcp` SSE, 8 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
 | DevTools | CDP **off** by default, opt-in, ephemeral port read from CEF's own file | Playwright/Puppeteer connected; `CDPOptInTests` |
 | Bundle | `dist/CrabScape.app`, own bundle id, icon, **ad-hoc signed only** | `./scripts/bundle.sh` |
@@ -244,6 +244,14 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 - **Now:** history (store, search, view), downloads (store, view, destination policy, unique naming, real
   1 MB download verified), session restore, archive (stored), workspace JSON (schema v3, hand-written
   `Codable`, migrations).
+- **History's recording rule — stated, because it was documented wrongly.** A visit is recorded on every
+  **settled tick** of a tab, deduped **per tab** by URL. That is deliberate: a settled tab reports further
+  state changes (title, favicon, progress) and none of those is a visit, while the same address reached in a
+  *different* tab is a real second visit. The consequence worth knowing: a redirect whose intermediate hop
+  reports its own settled state with a **distinct URL** leaves **its own row**, so one navigation can appear
+  twice. The engine never reports that a redirect is in progress, so this is recorded rather than hidden. The
+  comment in `recordVisit` used to claim the opposite — *"records where it landed rather than every hop"* —
+  which the code never did; both the rule and this consequence are pinned by `HistoryScopingTests`.
 - **Missing:** **bookmarks** (there is no bookmark concept at all — "favourites" is a sidebar tier, not a
   store); **archive view** and clear-archive (archive is stored and has no surface); history
   delete/clear/per-entry; downloads pause/resume/cancel/reveal/open and a searchable list; "recently
@@ -343,8 +351,8 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 - **Now:** 21 tools served of 22 declared (11 read-only + 11 acting; `type_text` is declared and **not served**,
   §4.N), including `get_distilled_dom`, `get_element_handles`, `click` and `wait_for_navigation`, the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
-  SSE event stream (6 events, profile-scoped), CDP opt-in, and profile isolation that has been **measured**.
-  A security review exists with its findings on record.
+  SSE event stream (**8 events** — §5's vocabulary is now complete — profile-scoped), CDP opt-in, and profile
+  isolation that has been **measured**. A security review exists with its findings on record.
 - **Landed in Wave 2:** `get_distilled_dom` (title, lang, headings, links); **`get_element_handles`** — the
   page's addressable elements with role + text + box, addressed by attributes the script writes **into the
   DOM**, so a stale handle is detected by *absence* rather than by bookkeeping on our side; and the **acting
@@ -352,6 +360,16 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   (which is why a page sees `isTrusted === true`, and why the script fallback was refused). A separate
   `get_accessibility_tree` is deliberately **not** built: CEF's AX tree is unreachable, so it would be a second
   DOM-derived element list under a different name.
+- **The event vocabulary is complete (W9).** `title_changed` and `download_started` — the last two §5 deferred —
+  landed with the surfaces that give them meaning: a browser that renders titles, and one that shows a download.
+  Both are reachable through the same seam the rest of the vocabulary uses. `title_changed` is a state change
+  the controller already receives: CEF's `didChangeTitle` reaches `engineTab(_:didUpdate:)`, and the event fires
+  on the edge where the title differs from the last one seen (so a repeated progress tick is not a "change").
+  `download_started` fires once from the kit's own download handler — `engineTab(_:decideDownload:)`, which the
+  product already implements to choose a destination — rather than from a progress callback that fires
+  repeatedly, so "started" is the edge. Both carry `pageContent` provenance, chosen deliberately: a title is
+  whatever the page wrote into `<title>`, and a download carries the page-chosen source URL plus a file name
+  derived from its `Content-Disposition` — the attacker-controlled value `DownloadDestination` exists to sanitise.
 - **Measured, live** — §8 item 1 is closed for this family. `click` on a handle makes the page's own handler
   report **`isTrusted === true`**; a **stale** handle after a navigation is refused with a typed error and no
   coordinate is guessed; `get_distilled_dom` returns the fixture's title, lang, headings and links; and a
@@ -380,7 +398,6 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   Non-ASCII and IME composition remain documented limits regardless. Separately, `sendClick` now takes the
   window's **first responder** — a real behavioural change inside the window that nobody has watched yet.
 - **Missing and required, in order of what makes it *useful*:**
-  - the two remaining deferred events (`title_changed`, `download_started`).
   - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in
     CI** with the rule that every payload that ever works becomes a permanent test — **and L3 confirmation
     before anything irreversible** (`execute_javascript`, file downloads).

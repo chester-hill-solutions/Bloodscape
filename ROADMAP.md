@@ -651,6 +651,9 @@ The three pieces, and what each turned out to be:
    published to an agent that may not read them, because an event stream would otherwise be the hole in
    exactly the boundary SR-1/SR-2/SR-7 closed.
 
+   *(All three have since landed: `agent_action_completed` with the acting verbs, and `title_changed` and
+   `download_started` with the surfaces that give them meaning — so §5's vocabulary is now complete.)*
+
 **Deliberately not in this slice:** `navigation_started` is emitted from *our* navigation intent
 (`navigate`), so a navigation a **page** starts reports its `navigation_finished` but not its start —
 the honest boundary of what that hook knows. And the blocking helpers (`wait_for_navigation`, …) are a
@@ -684,8 +687,10 @@ idle-session TTL (**SR-3**) so a crashed client's slot comes back; page-authored
 projected from a window or space outside the session's profile (**SR-7**, `list_windows` and
 `get_active_context`); and a tier-1 socket-path race (**SR-8**) where a stopped listener could `unlink`
 a *newer* listener's socket — found by chasing a flaky gate instead of re-running it. **SR-4** (the
-page-read relay matching by nonce alone) is the one left open, with its reason: its fix is inside
-`CefEngine`, which has no test target, and it is not exploitable as written.
+page-read relay matching by nonce alone) was the one left open then, with its reason: its fix looked like
+it belonged inside `CefEngine`, which has no test target, and it is not exploitable as written. It has
+since been fixed — the matching moved above the CEF boundary into `EngineBridge`, where a test target
+reaches it, and it now takes the delivering tab as a second factor.
 
 This review was written by an **AI agent**, not the author — a genuinely different pair of eyes, and
 not the same as the human review the criterion means. **A human review is still owed**; this narrows
@@ -829,10 +834,14 @@ with the rule that every payload that ever works becomes a permanent test.
    remains on the observation side is `wait_for_selector` / `wait_for_load_state` — which need the
    accessibility tree and a load-state vocabulary §10 step 5 has not built — and the three events that
    need their own surfaces (`title_changed`, `download_started`, `agent_action_completed`).
+
+   *(Since this was written: `wait_for_selector` and `wait_for_load_state` landed with only the two states
+   the engine reports, and all three events landed — so the observation side is complete except where it is
+   blocked by the kit.)*
 3. **The security review — done, and it found two High issues; both are now fixed**, along with the
    Medium and both Lows. See [SECURITY-REVIEW.md](SECURITY-REVIEW.md) and the M5 entry above. **A
    *human* review is still owed** — the one performed was by a different agent, not a person — and it
-   should start from the open item (SR-4) and the new event channel rather than from scratch.
+   should start from the register (now with no open findings) and the event channel rather than from scratch.
 
 (Completed since this list was written: M0 EngineBridge, M1 domain + persistence, M2 command registry,
 M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary, M5b the acting verbs

@@ -42,9 +42,9 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | …implemented in the controller | 51 | the `perform(_:)` switch |
 | …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
-| README "not built yet" | multi-window · permission prompts · 2 deferred events | `README.md` |
+| README "not built yet" | multi-window · permission prompts | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 7's L3 confirmation for irreversible verbs · step 8 (tier 3, deferred by decision) | §10 |
-| Open review items | SR-4 | `SECURITY-REVIEW.md` |
+| Open review items | none | `SECURITY-REVIEW.md` |
 
 **There are no dead shortcuts left.** Six advertised keys did nothing; all six are now released or
 implemented — `⌘N` / `⌘S` / `⌘P` released with S3 (the commands stay, drawn disabled, because the kit has no
@@ -147,9 +147,16 @@ knowing — is described in [`HANDOVER.md`](HANDOVER.md) §4.N rather than repea
 
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
-| S16 | **`title_changed`** and **`download_started`.** §5 defers them to "the surface that gives them meaning"; ship each with that argument written down, or keep deferring it with the argument written down. | 2 deferred events | S |
-| S18 | **SR-4** — the page-read relay matches by nonce alone. Needs the matching moved somewhere testable, which is why it waits. | SR-4 | S |
 | S27 | **`type_text` does not type.** Its key events never reach the renderer (four hypotheses eliminated — `HANDOVER.md` §4.N), so the verb is withheld from `tools/list` rather than reporting success. Next instrument: **CDP as a reference** for whether *any* synthetic key reaches this renderer. | `ToolCatalog.unimplemented` | M |
+
+**S16 and S18 landed together** (Wave 2's tail), and both deleted a ledger row rather than adding one:
+**S16** shipped `title_changed` and `download_started`, the last two events §5 deferred — each reachable through
+the seam the rest of the vocabulary uses (CEF's `didChangeTitle`; the kit's download handler), so the deferral's
+own rule (*ship each with its surface*) let them land instead of standing as a `not yet` that had gone stale.
+**S18** closed **SR-4**, the register's last open finding: the console-report matching now requires the
+**delivering tab** as well as the nonce, and it moved above the CEF boundary (`EngineBridge/ConsoleReportRelay.swift`)
+so a test target without CEF can hold it — which was the whole reason the row waited. The register's "no test
+target" note was accurate about the code and wrong about the conclusion; saying so was part of the fix.
 
 ### P3 — features (each is a milestone, not an increment)
 

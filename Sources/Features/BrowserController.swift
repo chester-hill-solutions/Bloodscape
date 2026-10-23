@@ -198,7 +198,7 @@ public final class BrowserController {
     public var eventReporter: (any AgentEventReporting)?
 
     /// Guards against recording the same page repeatedly while a load settles.
-    private var lastRecordedURL: URL?
+    private var lastRecordedURLByItem: [SidebarItemID: URL] = [:]
 
     /// Announces a change, if anything is listening. One funnel, so an event is never built for a
     /// reporter that does not exist and a new event site cannot forget the nil check.
@@ -1531,10 +1531,17 @@ public final class BrowserController {
     /// keeps the agent's browsing out of the person's history file *and* keeps "an agent's browsing
     /// leaves nothing behind" true — persisting an ephemeral profile's visits would be the opposite of
     /// what the profile is for. See `SECURITY-REVIEW.md` SR-9.
-    private func recordVisit(_ url: URL, title: String, profileID: EngineProfileID) {
+    private func recordVisit(
+        _ url: URL, title: String, profileID: EngineProfileID, itemID: SidebarItemID
+    ) {
         guard workspace.profile(profileID)?.isIncognito != true else { return }
-        guard url != lastRecordedURL else { return }
-        lastRecordedURL = url
+        // Per **tab**, and the distinction is a fix rather than a nicety (`HANDOVER.md` §4.F): a tab that
+        // reports further state changes while it sits on the same address is not a new visit, but the same
+        // address reached in *another* tab is — and one shared "last URL" silently swallowed that second,
+        // real visit. The store dedupes per `(url, profile)` by bumping a count, so what this guard prevents
+        // is a settled tab inflating its own count on every tick.
+        guard url != lastRecordedURLByItem[itemID] else { return }
+        lastRecordedURLByItem[itemID] = url
         guard history.record(url, title: title, profileID: profileID) else { return }
         do {
             try history.save()
@@ -1563,8 +1570,10 @@ extension BrowserController: EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, didUpdate state: EngineNavigationState) {
         guard let itemID = itemByTab[tab.id] else { return }
         var live = liveState[itemID] ?? LiveTabState()
-        // Read before it is overwritten: the settle event fires on the true→false edge of `isLoading`.
+        // Read before they are overwritten: the settle event fires on the true→false edge of `isLoading`,
+        // and `title_changed` fires on the edge where the title differs from the last one we saw.
         let wasLoading = live.isLoading
+        let previousTitle = live.title
         live.title = state.title
         live.url = state.url
         live.isLoading = state.isLoading
@@ -1580,12 +1589,18 @@ extension BrowserController: EngineTabDelegate {
             setURL(url, for: itemID)
         }
 
-        // Record only once a load has settled, so a redirect chain records where it *landed*
-        // rather than every hop along the way. The profile comes from the tab's own space, because
-        // history is attributed per profile now (SR-9) and "which profile visited this" cannot be
-        // recovered later from the URL alone.
+        // Recorded on every **settled tick**, not on the settle edge — the edge below drives
+        // `navigation_finished`. What keeps that from being a visit per tick is the per-tab guard inside
+        // `recordVisit`, and what it cannot prevent is a redirect hop that reports its own settled state with
+        // a **distinct URL**: that is a different address, so it earns its own row, which is why a search that
+        // redirects can appear twice. The comment here used to claim a redirect chain recorded "where it
+        // landed rather than every hop"; the code never did that (`HANDOVER.md` §4.F), and detecting a hop in
+        // progress is something the engine does not tell us.
+        //
+        // The profile comes from the tab's own space, because history is attributed per profile now (SR-9)
+        // and "which profile visited this" cannot be recovered later from the URL alone.
         if !state.isLoading, let url = state.url, let host = profileHosting(itemID) {
-            recordVisit(url, title: state.title, profileID: host.profile)
+            recordVisit(url, title: state.title, profileID: host.profile, itemID: itemID)
         }
 
         // The settle transition: a load that was in progress has stopped. Emitted on the *edge*, so a
@@ -1593,6 +1608,17 @@ extension BrowserController: EngineTabDelegate {
         if wasLoading, !state.isLoading, let host = profileHosting(itemID) {
             report(.navigationFinished(NavigationEvent(
                 tabID: itemID, profileID: host.profile, url: state.url?.absoluteString, title: state.title
+            )))
+        }
+
+        // The title edge. A page may retitle itself long after it settled — an SPA route, a live unread
+        // count — which is the fact `navigation_finished` cannot carry; the kit reports it as
+        // `didChangeTitle`, and it arrives here as a state change like any other. Emitted only when the
+        // value differs, so a progress tick that repeats the same title is not a "change", and the
+        // profile is resolved the same way every other event resolves it (fail closed when absent).
+        if state.title != previousTitle, let host = profileHosting(itemID) {
+            report(.titleChanged(TitleChangedEvent(
+                tabID: itemID, profileID: host.profile, title: state.title
             )))
         }
 
@@ -1715,6 +1741,19 @@ extension BrowserController: EngineTabDelegate {
         )
         saveDownloads()
         note("Downloading \(destination.lastPathComponent)")
+        // Announced here — where the download is registered and its destination chosen — rather than from
+        // a progress tick, because "started" is the edge and a progress callback fires repeatedly. Scoped
+        // by the tab's profile like every other event, so a download in the user's profile is not told to
+        // the agent (`AGENT-SURFACE.md` §6, and §5's rule that the stream is not a way to watch the
+        // person). The name carried is the sanitised destination, not the page's raw suggestion.
+        if let itemID = itemByTab[tab.id], let host = profileHosting(itemID) {
+            report(.downloadStarted(DownloadStartedEvent(
+                tabID: itemID,
+                profileID: host.profile,
+                url: download.url?.absoluteString,
+                fileName: destination.lastPathComponent
+            )))
+        }
         return .allow(destination: destination)
     }
 
