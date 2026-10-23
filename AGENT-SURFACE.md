@@ -242,7 +242,17 @@ Four decisions inside that shape are worth stating rather than leaving to be inf
 
 Two limits, recorded so they are not mistaken for bugs: `navigation_started` is emitted from **our**
 navigation intent (`navigate`), so a navigation a *page* starts reports its finish but not its start; and
-the blocking helpers below are a convenience **over** the stream, not a replacement for it.
+the events describe the **agent's own profile only** (§6) — the channel is not a way to watch the person.
+
+**`wait_for_navigation` — the blocking helper, and why it still exists next to a stream.** A client on
+the loopback port can be *told* that a navigation finished; a **stdio** client cannot be told anything at
+all, because tier 1 has no event channel. So the one blocking helper lands as a **tool**, sharing the new
+`AgentNavigationObserving` seam, and it returns §5's evidence — `url`, `title`, `is_loading`,
+`timed_out`, and a timestamp — where `timed_out` is a field of its own rather than something a caller
+deduces from `is_loading`. A budget running out is an observation, never an error: a caller that had to
+catch an exception to learn "still loading" would treat a slow page as a broken tool. It is scoped like
+every other read (SR-2 — a session does not wait on the user's tabs), and it is `read:sidebar`, because
+blocking is not acting.
 
 ## 6. Safety — the part that decides whether this is a feature or a breach
 

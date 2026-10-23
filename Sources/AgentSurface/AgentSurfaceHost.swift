@@ -162,6 +162,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// from `stateProvider` for the same reason: the state provider hands back a value that is
     /// already computed, while this one has to *ask the page* and wait.
     private let pageReader: (any AgentPageReading)?
+    /// Waits for a navigation to settle, on the main actor. The third seam, and the one that makes an
+    /// act loop possible for a client with **no event stream** (`AGENT-SURFACE.md` §5): the loopback
+    /// port can be told a navigation finished, and stdio cannot be told anything.
+    private let navigationObserver: (any AgentNavigationObserving)?
     private let identity: MCPServer.Identity
     private let queue = DispatchQueue(label: "crab.agent-surface")
     private var listener: UnixSocketListener?
@@ -236,13 +240,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         identity: MCPServer.Identity = .init(name: "crab-browser", version: "0.1", tools: true),
         stateProvider: @escaping @MainActor () -> AgentSurfaceState?,
         actionPerformer: (any AgentActionPerforming)? = nil,
-        pageReader: (any AgentPageReading)? = nil
+        pageReader: (any AgentPageReading)? = nil,
+        navigationObserver: (any AgentNavigationObserving)? = nil
     ) {
         self.configuration = configuration
         self.identity = identity
         self.stateProvider = stateProvider
         self.actionPerformer = actionPerformer
         self.pageReader = pageReader
+        self.navigationObserver = navigationObserver
         self.auditLog = AuditLog(
             fileURL: configuration.supportDirectory.appendingPathComponent("audit.jsonl")
         )
@@ -703,6 +709,17 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     : "Read the whole page."
             )
 
+        case "wait_for_navigation":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            // The catalogue validated the id's shape and normalised the timeout; whether the tab exists
+            // is a fact about the world, and the observer is where that question belongs.
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let timeoutMs = arguments["timeout_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("timeout_ms", arguments["timeout_ms"] ?? "(missing)")
+            }
+            let observation = try waitForNavigation(itemID: itemID, timeout: .milliseconds(timeoutMs))
+            result = BrowserSnapshot.navigationWait(itemID: itemID, observation: observation)
+
         case "open_tab":
             // A URL that will not parse is `validate`'s job to refuse; if one arrives it is treated as
             // a tab with no address rather than as an error, matching `cmd.newTab`.
@@ -793,6 +810,16 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
     }
 
+    /// Waits for a navigation, blocking this connection's thread until the tab settles or the budget
+    /// fires. The client chose the budget (`timeout_ms`), and a budget reached is an *observation*
+    /// (`timed_out` on the result), never an error — §5 again: return evidence, not a boolean.
+    private func waitForNavigation(itemID: SidebarItemID, timeout: Duration) throws -> NavigationObservation {
+        guard let navigationObserver else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await navigationObserver.agentWaitForNavigation(itemID: itemID, timeout: timeout)
+        }
+    }
+
     /// Runs a main-actor read to completion for a synchronous caller.
     ///
     /// **The one place this file blocks a thread on purpose**, and the reasoning is worth stating
@@ -800,10 +827,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// `MCPServer`'s own doc says "one channel, one thread, in order", and MCP clients match responses
     /// *positionally*, so a reordered response desynchronises a session permanently. Making the
     /// handler async would mean either two call paths that can drift or a reordering hazard inside the
-    /// leaf, in exchange for one verb out of fifteen. A page read is genuinely asynchronous, so
-    /// *something* has to wait; the only question is where. Waiting here preserves every ordering
-    /// guarantee by construction, and it waits in the place that was already waiting — this file
-    /// already blocks this same thread to reach the main actor in `currentState` and `performAction`.
+    /// leaf, in exchange for the two verbs that genuinely wait. A page read and a navigation wait are
+    /// both asynchronous by nature, so *something* has to wait; the only question is where. Waiting here
+    /// preserves every ordering guarantee by construction, and it waits in the place that was already
+    /// waiting — this file already blocks this same thread to reach the main actor in `currentState` and
+    /// `performAction`.
     ///
     /// It cannot run on the main thread, and **refuses rather than deadlocking**: the work needs the
     /// main actor, and blocking the main actor while waiting for it is a deadlock by definition. In

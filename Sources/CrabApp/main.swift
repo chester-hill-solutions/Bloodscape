@@ -113,8 +113,11 @@ struct CrabMain: CefSwiftApp {
             // path that would drift from it.
             actionPerformer: built,
             // And its *page* reader, which is a separate seam because it is a separate kind of act:
-            // it asks the page rather than the model, and it is the only read that has to wait.
-            pageReader: built
+            // it asks the page rather than the model, rather than reading the model's projection.
+            pageReader: built,
+            // And the navigation observer, the third seam — the one that gives a **stdio** client the
+            // act loop, since the loopback port can be told an event and stdio cannot be told anything.
+            navigationObserver: built
         )
         agentSurface = host
 

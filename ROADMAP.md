@@ -818,10 +818,12 @@ with the rule that every payload that ever works becomes a permanent test.
    still the plugin's `com.cefswift.crabapp`) and *then* start the Xcode step, because a lazy id change
    invalidates keychain groups and passkeys. It is on the agent surface's critical path too: the tier-2
    token is in-memory in these builds precisely because the Keychain is unusable unsigned.
-2. **Events/SSE — landed.** `GET /mcp` now opens the event stream and M5b is complete (see the M5 entry
-   above and §5 of the agent contract). What genuinely remains on the observation side is the
-   **blocking helpers** (`wait_for_navigation`, `wait_for_selector`, `wait_for_load_state`) and the three
-   events that need their own surfaces (`title_changed`, `download_started`, `agent_action_completed`).
+2. **Events/SSE — landed, and the first blocking helper with it.** `GET /mcp` now opens the event stream
+   and M5b is complete (see the M5 entry above and §5 of the agent contract); `wait_for_navigation` gives
+   a **stdio** client the same act loop, since tier 1 has no event channel at all. What
+   remains on the observation side is `wait_for_selector` / `wait_for_load_state` — which need the
+   accessibility tree and a load-state vocabulary §10 step 5 has not built — and the three events that
+   need their own surfaces (`title_changed`, `download_started`, `agent_action_completed`).
 3. **The security review — done, and it found two High issues; both are now fixed**, along with the
    Medium and both Lows. See [SECURITY-REVIEW.md](SECURITY-REVIEW.md) and the M5 entry above. **A
    *human* review is still owed** — the one performed was by a different agent, not a person — and it

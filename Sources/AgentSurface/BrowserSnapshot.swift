@@ -479,6 +479,44 @@ public enum BrowserSnapshot {
         var truncated: Bool
     }
 
+    // MARK: Wait for navigation
+
+    /// The **evidence** a blocking wait came back with (`AGENT-SURFACE.md` §5: "return *evidence* (the
+    /// observed state + timestamp), not a bare boolean").
+    ///
+    /// `timed_out` is carried beside `is_loading` rather than left to be inferred from it, for the same
+    /// reason `truncated` is carried beside `bytes` in a page text: "it finished" and "we gave up while
+    /// it was still going" are conclusions a caller acts on differently, and a payload that makes them
+    /// deduce it from a flag's value is a payload that will be misread.
+    public static func navigationWait(itemID: SidebarItemID, observation: NavigationObservation) -> ToolResult {
+        let payload = NavigationWaitPayload(
+            tab_id: itemID.rawValue,
+            url: observation.url,
+            title: observation.title,
+            is_loading: observation.isLoading,
+            timed_out: observation.timedOut,
+            observed_at: iso8601(observation.observedAt)
+        )
+        return ToolResult(
+            tool: "wait_for_navigation",
+            // The observed title and URL are page-authored, exactly as `get_tab`'s are.
+            provenance: .pageContent,
+            data: encode(payload),
+            note: observation.timedOut
+                ? "The tab was still loading when the budget ran out; the fields below are the state at that moment."
+                : "The tab is not loading. The wait returned as soon as it settled, or immediately if it already had."
+        )
+    }
+
+    private struct NavigationWaitPayload: Encodable {
+        var tab_id: String
+        var url: String?
+        var title: String
+        var is_loading: Bool
+        var timed_out: Bool
+        var observed_at: String
+    }
+
     /// Encodes a payload built only from plain values, so failure is not a real case — but a
     /// fallback object is a safer answer than crashing the surface if it ever became one.
     ///

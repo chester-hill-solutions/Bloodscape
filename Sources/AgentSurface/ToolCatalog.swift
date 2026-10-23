@@ -161,6 +161,16 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "wait_for_navigation",
+            title: "Wait for navigation",
+            summary: "Wait until a tab has finished loading, or a budget elapses, and report what was observed.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to wait for: its durable `si_*` id (preferred) or a live `tb_*` handle."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":30000,"description":"How long to wait before reporting the state anyway. The result says when the budget ran out."}},"required":["tab_id"]}"#,
+            // The observed title and URL are page-authored, exactly as `get_tab`'s are — and this is
+            // the one read that *blocks*, which is what gives a stdio client the act loop: the loopback
+            // port can be *told* an event over `GET /mcp`, but stdio has no event channel at all.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "capabilities",
             title: "Capabilities",
             summary: "What this session is allowed to do, and which tools it may call.",
@@ -309,6 +319,16 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "wait_for_navigation":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // Same rule as the byte budget above: the timeout is normalised in with its default,
+                    // so the host never has to reason about "absent".
+                    optionalTimeoutMs(arguments["timeout_ms"]).map { ms in
+                        ["tab_id": id, "timeout_ms": String(ms)]
+                    }
+                }
+
         case "open_tab":
             return validateOpenTab(arguments)
 
@@ -379,6 +399,12 @@ public enum ToolCatalog {
     /// that note said they would.
     private static let pageTextByteRange = 1...32_768
     private static let defaultPageTextBytes = 8_192
+
+    /// The budget for a blocking wait. Two minutes is a ceiling, not a target: a caller who waits that
+    /// long on a local load has a page that is not coming, and the result says so (`timed_out`) rather
+    /// than throwing — a timeout is an observation, not an error.
+    private static let navigationTimeoutRange = 1...120_000
+    private static let defaultNavigationTimeoutMs = 30_000
 
     /// Shared by every no-argument tool so `parameterless` can recognise them by construction.
     private static let noArgumentsSchema = #"{"type":"object","properties":{},"required":[]}"#
@@ -523,6 +549,15 @@ public enum ToolCatalog {
         guard let number = Int(value) else { return .failure(.unknownValue("limit", value)) }
         guard pageTextByteRange.contains(number) else {
             return .failure(.outOfRange("limit", number, pageTextByteRange))
+        }
+        return .success(number)
+    }
+
+    private static func optionalTimeoutMs(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultNavigationTimeoutMs) }
+        guard let number = Int(value) else { return .failure(.unknownValue("timeout_ms", value)) }
+        guard navigationTimeoutRange.contains(number) else {
+            return .failure(.outOfRange("timeout_ms", number, navigationTimeoutRange))
         }
         return .success(number)
     }

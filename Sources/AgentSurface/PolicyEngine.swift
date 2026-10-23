@@ -255,6 +255,10 @@ extension PolicyEngine {
         "search_history": .readSidebar,
         "list_downloads": .readSidebar,
         "capabilities": .readSidebar,
+        // A blocking read of a tab's navigation state. `read:sidebar`, the same capability as the other
+        // navigation-state reads (`get_tab`, `list_tabs`): it reports what a tab is doing, and a
+        // read-only session may do that. It blocks, but blocking is not acting.
+        "wait_for_navigation": .readSidebar,
         // The acting verbs — the first that change the browser. Open, navigate, close, pin and move a
         // tab this session opened all need `act:tabs(own)`. The `(own)` scope names which tabs may be
         // touched, and the request does not carry a tab's provenance, so the engine's part is that the

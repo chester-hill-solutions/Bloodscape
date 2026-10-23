@@ -15,7 +15,7 @@ final class ToolCatalogTests: XCTestCase {
     /// silently widening what an agent may call.
     private let expectedNames = [
         "list_windows", "list_spaces", "list_tabs", "get_tab", "get_active_context",
-        "list_profiles", "search_history", "list_downloads", "capabilities",
+        "list_profiles", "search_history", "list_downloads", "wait_for_navigation", "capabilities",
     ]
 
     /// The arguments each tool is documented to accept, used to prove the happy path validates and
@@ -29,6 +29,7 @@ final class ToolCatalogTests: XCTestCase {
         "list_profiles": [:],
         "search_history": ["query": "swift", "limit": "10"],
         "list_downloads": ["limit": "10"],
+        "wait_for_navigation": ["tab_id": "tb_1", "timeout_ms": "5000"],
         "capabilities": [:],
     ]
 
@@ -78,10 +79,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: Catalogue shape
 
-    func testCatalogueIsExactlyTheNineReadOnlyTools() {
+    func testCatalogueIsExactlyTheReadOnlyTools() {
         XCTAssertEqual(
             Set(ToolCatalog.readOnly.map(\.name)), Set(expectedNames),
-            "an extra or renamed tool changes what an agent may call; this pass is read-only and fixed at nine"
+            "an extra or renamed tool changes what an agent may call; the read-only set is fixed, so every addition is a deliberate contract change"
         )
         XCTAssertEqual(
             ToolCatalog.readOnly.count, expectedNames.count,
@@ -147,7 +148,7 @@ final class ToolCatalogTests: XCTestCase {
         let required = try XCTUnwrap(schemaObject(descriptor)["required"] as? [String])
         XCTAssertEqual(
             required, ["tab_id"],
-            "get_tab is the one tool with a required argument; dropping it from the schema invites a call that can only fail"
+            "get_tab is one of the tools with a required argument; dropping it from the schema invites a call that can only fail"
         )
     }
 
@@ -205,7 +206,7 @@ final class ToolCatalogTests: XCTestCase {
         let flagged = Set(ToolCatalog.readOnly.filter(\.returnsPageContent).map(\.name))
         XCTAssertEqual(
             flagged,
-            Set(["list_windows", "list_tabs", "get_tab", "get_active_context", "search_history", "list_downloads"]),
+            Set(["list_windows", "list_tabs", "get_tab", "get_active_context", "search_history", "list_downloads", "wait_for_navigation"]),
             "page-content tools are exactly those whose payloads can contain a page-written title or URL"
         )
         // `search_history` and `list_downloads` are included deliberately: storage does not launder

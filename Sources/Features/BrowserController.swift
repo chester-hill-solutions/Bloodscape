@@ -1588,6 +1588,54 @@ extension BrowserController: AgentActionPerforming {
     }
 }
 
+// MARK: - AgentNavigationObserving
+
+/// The agent's **blocking wait** — how a stdio client, which has no event stream, still gets the act
+/// loop (`navigate` then *wait*, rather than poll).
+///
+/// It waits on a **poll of the live state, not a parked continuation**, and that is a deliberate
+/// engineering choice rather than a shortcut. The edge-triggered version has a register-versus-settle
+/// race: a load can settle between the "is it loading?" check and the moment a waiter parks, which
+/// turns a *fast* load into a spurious timeout — the worst kind of failure, because it looks like a
+/// slow one. Closing that race costs a registry that can leak a parked continuation. What this pays
+/// instead is one main-actor read every 25 ms **while a tool call is already blocking**, which costs
+/// nothing that matters and cannot leak anything.
+extension BrowserController: AgentNavigationObserving {
+
+    public func agentWaitForNavigation(
+        itemID: SidebarItemID,
+        timeout: Duration
+    ) async throws -> NavigationObservation {
+        guard let item = workspace.item(itemID) else { throw AgentNavigationWaitError.noSuchItem(itemID) }
+        // The same scope rule as the acting verbs and the page read (SR-2): a wait is a read of a tab,
+        // and a session may not read a tab it may not touch.
+        guard isInAgentSpace(itemID) else { throw AgentNavigationWaitError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentNavigationWaitError.notATab(itemID) }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while live(itemID).isLoading, clock.now < deadline {
+            // Yields the main actor, so the engine's callbacks can run and actually settle the load.
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        let state = live(itemID)
+        return NavigationObservation(
+            tabID: itemID,
+            // The live address, or the stored one for a tab nothing has displayed — the stored value is
+            // what a later browser would load, and reporting "no address" for a tab that has one would
+            // be the kind of unhelpful truth a caller cannot act on.
+            url: state.url?.absoluteString ?? item.url?.absoluteString,
+            // The page's own title, falling back to the sidebar label: `displayTitle` prefers a
+            // person's rename, which is app state and not what a caller waiting on a *page* wants.
+            title: state.title.isEmpty ? item.title : state.title,
+            isLoading: state.isLoading,
+            observedAt: Date(),
+            timedOut: state.isLoading
+        )
+    }
+}
+
 // MARK: - AgentPageReading
 
 /// The agent's page read is the controller's own engine tab.

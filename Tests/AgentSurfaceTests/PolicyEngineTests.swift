@@ -396,6 +396,7 @@ final class PolicyEngineTests: XCTestCase {
         "list_profiles": .readSidebar,
         "search_history": .readSidebar,
         "list_downloads": .readSidebar,
+        "wait_for_navigation": .readSidebar,
         "capabilities": .readSidebar,
     ]
 
