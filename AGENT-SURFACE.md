@@ -279,15 +279,22 @@ acting.
   non-loopback bind is a separate, explicit, loudly-confirmed decision — see §7.
 - **Authenticated + opt-in.** A per-client token, minted on explicit user approval, revocable
   from Settings. Show which clients are connected and what each has done.
-- **Per-profile scoping — the intent, with the measurement that qualifies it.** An agent is *meant* to
-  be bound to one profile, unable to see another's tabs, history, cookies or storage, with a **dedicated
-  profile by default** (locked decision 4) so it never touches the user's logged-in identity unless they
-  escalate deliberately. **As built, this is not in force and the app does not create an agent profile
-  at all**: exactly one profile exists, per-profile storage does not work, and an agent's tabs therefore
-  share the global context with the user's. The mechanism, the measurements and the one wrong turn are
-  in `ARCHITECTURE.md` §1. Until that changes, an agent's isolation comes from the capability and policy
-  layers (§12) and **not** from a profile boundary — read this bullet as a design goal, and any code or
-  doc that relies on it as though it held should be corrected.
+- **Per-profile scoping — in force, and measured both ways.** The app creates an **Agent** profile and
+  an **Agent** space at launch; the agent's `open_tab` places its tabs there and refuses a `space_id`
+  belonging to any other profile; and a tab's browser is created from its **space's** profile (the model
+  had carried one per space all along, which nothing consulted until this pass). The boundary is real
+  rather than decorative, and it was measured the only way it can be: the same origin loaded in both
+  profiles, with neither page able to read the other's `localStorage`, and the agent's storage leaving
+  **nothing on disk** — its context is in-memory, which is both the only context configuration this
+  build can create (`ARCHITECTURE.md` §1) and the honest reading of an agent profile.
+
+  **What is *not* yet enforced, and should be read as the gap it is: the tools are not scoped to the
+  agent's profile.** `list_tabs`, `get_page_text`, `navigate` and the rest will address a tab in the
+  user's profile when given its id, so this section's "an agent is bound to one profile" holds for
+  *where its tabs live* and not yet for *what it may address* — and `act:tabs(own)` is the capability
+  that says it should. Until that lands, a session can read and drive the user's tabs, and the profile
+  boundary protects its *own* tabs' isolation rather than the user's. Per-profile *persistence* is also
+  still impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
 - **Never expose secrets.** No tool returns cookies, the password store, keychain items,
   autofill data, or raw `CefRequestContext` internals. `search_history` returns
   titles/URLs/timestamps, never payloads.
@@ -607,6 +614,13 @@ The model, and what each part reuses rather than invents:
 - **Reclaim on session end.** Agent tabs are **session-scoped** and reclaimed when the transport
   closes (§7), so "an agent used my browser" leaves a visible *and reversible* trace rather than a
   stray tab.
+
+**What is built, as of this pass, and what is not.** Built: an agent tab is created in the agent's own
+space, whose profile is the in-memory Agent profile, and it is **born in the offscreen host** — so an
+agent can read and drive what it just opened without a person displaying it, which is what makes the act
+loop possible at all. Not built: the sidebar's provenance grouping, the activity list over the audit log,
+and per-session reclaim — so an agent's tabs currently outlive its session like any other tab. Each is a
+view or a lifecycle step rather than a new mechanism, and the model they need is already there.
 
 **Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
 request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw

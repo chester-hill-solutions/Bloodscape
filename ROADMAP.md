@@ -271,7 +271,18 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   Space 3 / New Space…`, with picking `Personal` from it performing the switch. Four controller-level
   tests drive the same path (`Tests/FeaturesTests/SpaceSwitchingTests.swift`), plus the model-level
   property — *the panes follow the active space* — in `BaseKitTests`.
-- **Per-profile isolation is not in force, and finding that out was the point of asking.** Reported as a
+- **Per-profile isolation: fixed, and verified with the only test that can verify it.** The question
+  ("is profile isolation actually in force?") had the answer **no**, and the fix is in: an **Agent**
+  profile and space are created at launch, tabs get their **space's** profile (which nothing consulted
+  before — a silent gap of its own), the agent's `open_tab` refuses a space belonging to another profile,
+  and an agent tab is born in the offscreen host so it can be read and driven. Verified live with the
+  same origin in both profiles: neither page could read the other's `localStorage` in either direction,
+  the agent's storage left **nothing on disk** (its context is in-memory), the user's profile is
+  unchanged, and the `Cannot create profile` line is gone because the impossible persistent path is no
+  longer attempted. **Still open, and named in `AGENT-SURFACE.md` §6:** the *tools* are not scoped to the
+  agent's profile, so a session given a tab id can still address the user's tabs. That is the next
+  boundary slice, and the lookup it needs already exists.
+- **The original finding, as measured, for the record.** Reported as a
   question rather than a bug ("is profile isolation actually in force?"), and the answer is **no** —
   measured four ways (CEF's `Cannot create profile` line, an instrumented `makeTab … known=true` showing
   the context *is* attached, a page's storage not surviving a relaunch, and an in-memory context creating

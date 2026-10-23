@@ -63,6 +63,11 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
     case lastTab
     case noActiveSpace
     case noSuchSpace(SpaceID)
+    /// The workspace has no agent space, so there is nowhere of the agent's own to open a tab.
+    case noAgentSpace
+    /// A `space_id` naming a space outside the agent's own profile. Refused rather than honoured — see
+    /// `BrowserController.agentOpenTab`: a tab in the user's space would be a tab in the user's profile.
+    case foreignSpace(SpaceID)
     case openFailed
     case moveFailed
 
@@ -78,6 +83,10 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
             "There is no active space to open a tab in."
         case .noSuchSpace(let id):
             "No space with id \(id). Call list_spaces to see the ids that exist."
+        case .noAgentSpace:
+            "This browser has no agent space, so the agent has nowhere of its own to open a tab. Prompt the user to restart it — the space is created at launch."
+        case .foreignSpace(let id):
+            "Space \(id) belongs to a profile this session is not bound to, so a tab cannot be opened there. Omit space_id to use the agent's own space."
         case .openFailed:
             "The tab could not be opened."
         case .moveFailed:

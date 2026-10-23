@@ -317,8 +317,12 @@ public final class BrowserController {
         guard case .tab(let content)? = workspace.item(itemID)?.content else { return nil }
         let url = content.url ?? URL(string: "about:blank")!
 
+        // The **space's** profile, not the controller's default. The model has carried a profile per
+        // space all along and nothing consulted it, so every tab — the agent's included — was created in
+        // one context and per-profile isolation could not have worked however the profiles were made.
+        let spaceProfile = workspace.spaceContaining(item: itemID)?.profileID ?? defaultProfileID
         let tab = engine.makeTab(
-            in: container, bounds: bounds, profile: defaultProfileID, initialURL: url
+            in: container, bounds: bounds, profile: spaceProfile, initialURL: url
         )
         tab.delegate = self
         tabsByItem[itemID] = tab
@@ -1254,6 +1258,10 @@ extension BrowserController {
         // request context — no failure, no log, and per-profile isolation quietly absent. See
         // `alignProfiles`.
         Self.alignProfiles(&workspace, with: engine)
+        // And the agent's own surface, which nothing used to create: a profile and a space for the
+        // agent's tabs to live in. Order matters — after alignment, so the profile it creates is one
+        // this launch's engine actually has.
+        Self.ensureAgentSurface(&workspace, with: engine)
 
         func controller(with workspace: Workspace, windowID: WindowID, isFreshStart: Bool) -> BrowserController {
             let controller = BrowserController(
@@ -1281,6 +1289,64 @@ extension BrowserController {
         }
 
         return controller(with: workspace, windowID: window.id, isFreshStart: isFreshStart)
+    }
+
+    /// Ensures the workspace has the agent's own profile and a space for its tabs.
+    ///
+    /// Locked decision 4 says the agent gets a **dedicated profile**, and `AGENT-SURFACE.md` §6 says an
+    /// agent "is bound to one profile". Neither was true: nothing created an agent profile at all, so an
+    /// agent's tabs were the user's tabs, sharing one context with their logged-in identity. The
+    /// capability layer was the only thing standing between the two, which is not the boundary the docs
+    /// promised.
+    ///
+    /// The profile is **in-memory** (`isIncognito`), and that is a forced choice rather than a
+    /// preference: a persistent per-profile context cannot be created in this configuration
+    /// (`ARCHITECTURE.md` §1), while an in-memory one is genuinely isolated — and "an agent's browsing
+    /// leaves nothing behind" is the right reading of an agent profile anyway.
+    ///
+    /// The space is what actually routes tabs: a browser is created for the **space's** profile
+    /// (`createTab`), so an agent tab only gets the agent's context because it opens into this space.
+    /// It is visible in the space switcher on purpose — §8 makes the agent's surface something the
+    /// person can see and reclaim, not something hidden.
+    private static func ensureAgentSurface(
+        _ workspace: inout Workspace,
+        with engine: any EngineApplication
+    ) {
+        var agentProfileID = workspace.agentProfileID
+        if agentProfileID == nil {
+            let fresh = engine.makeProfile(name: Self.agentProfileName, incognito: true)
+            workspace.profiles.append(
+                Profile(id: fresh, name: Self.agentProfileName, isIncognito: true, isAgentProfile: true)
+            )
+            agentProfileID = fresh
+        }
+        guard let agentProfileID else { return }
+
+        // One agent space per window. A window with no agent space would leave the agent's `open_tab`
+        // with nowhere of its own to go, which is how the boundary would quietly stop applying.
+        for windowIndex in workspace.windows.indices {
+            let hasAgentSpace = workspace.windows[windowIndex].spaces.contains { $0.profileID == agentProfileID }
+            if !hasAgentSpace {
+                workspace.windows[windowIndex].spaces.append(
+                    Space(title: Self.agentSpaceTitle, profileID: agentProfileID)
+                )
+            }
+        }
+    }
+
+    /// The agent's profile and space names. Two constants because two call sites must agree, and a
+    /// disagreement would create a *second* agent profile on the next launch rather than being noticed.
+    static let agentProfileName = "Agent"
+    static let agentSpaceTitle = "Agent"
+
+    /// The space the agent's tabs belong in, if the workspace has one.
+    ///
+    /// Public because it answers a question two other layers legitimately ask: which space is the
+    /// agent's (§8 wants its surface *visible*, not inferred), and whether the agent is bound where the
+    /// docs say it is.
+    public var agentSpaceID: SpaceID? {
+        guard let agentProfileID = workspace.agentProfileID else { return nil }
+        return window?.spaces.first { $0.profileID == agentProfileID }?.id
     }
 
     /// Re-points a loaded workspace's profile identities at the profiles this launch's engine minted,
@@ -1341,7 +1407,16 @@ extension BrowserController: AgentActionPerforming {
 
     @discardableResult
     public func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID {
-        guard let spaceID = spaceID ?? activeSpace?.id else { throw AgentActionError.noActiveSpace }
+        // The agent opens tabs in **its own space**, and a `space_id` naming any other is refused rather
+        // than honoured. That is the boundary decision 4 describes, made structural: a tab placed in the
+        // user's space would be a tab in the user's *profile*, sharing their logged-in identity — which
+        // is exactly what the dedicated profile exists to prevent. Honouring the argument would make the
+        // profile boundary advisory, and a boundary that can be argued around is not one.
+        guard let agentSpace = agentSpaceID else { throw AgentActionError.noAgentSpace }
+        if let requested = spaceID, requested != agentSpace {
+            throw AgentActionError.foreignSpace(requested)
+        }
+        let spaceID = agentSpace
         // Checked before opening, not after: `prev` diffing against a space that does not exist would
         // find the wrong item rather than fail, which is the kind of success worth refusing.
         guard let space = workspace.space(spaceID) else { throw AgentActionError.noSuchSpace(spaceID) }
@@ -1355,6 +1430,13 @@ extension BrowserController: AgentActionPerforming {
         guard let created = workspace.space(spaceID)?.allItems.map(\.id).first(where: { !before.contains($0) }) else {
             throw AgentActionError.openFailed
         }
+
+        // A browser now, in the offscreen host — which is what `AGENT-SURFACE.md` §8 means by agent tabs
+        // being "born in the offscreen host": they live in the agent's space, which nothing displays, so
+        // without this the tab would have no browser until a person looked at it, and the agent could
+        // not read or drive what it just opened. The host is invisible, takes no focus and cannot flash
+        // on screen, and a pane that later shows the tab retires this browser for its own.
+        ensureTab(for: created)
         return created
     }
 

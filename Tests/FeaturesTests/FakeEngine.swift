@@ -25,6 +25,15 @@ final class FakeEngine: EngineApplication {
     /// having to catch the return value of every `makeTab` call site.
     private(set) var createdTabs: [FakeEngineTab] = []
 
+    /// What each `makeTab` was asked for. The profile is the field that matters: whether a tab ends up
+    /// in its *space's* profile or the default one is invisible everywhere else.
+    struct TabRequest: Equatable {
+        var profileID: EngineProfileID
+        var initialURL: URL?
+    }
+
+    private(set) var tabRequests: [TabRequest] = []
+
     private(set) var didShutdown = false
 
     /// Constructible in one line, under `@MainActor` — which is the whole reason this exists.
@@ -41,6 +50,7 @@ final class FakeEngine: EngineApplication {
         profile: EngineProfileID,
         initialURL: URL?
     ) -> any EngineTab {
+        tabRequests.append(TabRequest(profileID: profile, initialURL: initialURL))
         let tab = FakeEngineTab(profileID: profile, initialURL: initialURL)
         createdTabs.append(tab)
         return tab

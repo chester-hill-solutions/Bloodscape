@@ -28,23 +28,25 @@ public final class CefEngineApplication: EngineApplication {
 
     public func makeProfile(name: String, incognito: Bool) -> EngineProfileID {
         let id = EngineProfileID.mint()
-        // CEF profiles are request contexts: `persistent` gives isolated on-disk storage,
-        // `incognito` is ephemeral. That isolation is what makes an agent's dedicated profile
-        // (locked decision 4) a real boundary rather than a label.
+        // Two contexts, and the choice between them is forced by measurement rather than taste
+        // (`ARCHITECTURE.md` §1 has the record):
         //
-        // The on-disk **directory** name is prefixed so our profiles cannot collide with Chromium's own
-        // names inside a user-data directory (`Default`, `Profile 1`, …), and path separators are
-        // replaced for the reason CefSwift sanitises them too — a name must not escape `Profiles/`.
+        //   * **`incognito` → an in-memory context** (`CefProfile.incognito()`, an empty `cache_path`).
+        //     This is the configuration that *works*: it is a genuine `cef_request_context_t`, created
+        //     cleanly, isolated from every other context, and leaving no trace on disk. It is what an
+        //     agent profile is made of — isolation is decision 4's whole point, and "leaves nothing
+        //     behind" is the right reading of an agent's browsing as well as the only one that works.
+        //   * **otherwise → the global context** (`CefProfile.default`), deliberately. A *persistent*
+        //     per-profile context cannot be created in this configuration — CEF logs `Cannot create
+        //     profile at path …/Profiles/<name>` and the browser silently falls back here anyway — so
+        //     asking for one would be asking for a failure we have already measured. The global context
+        //     is also what the user's tabs have always effectively used, so their cookies and sessions
+        //     persist exactly as before.
         //
-        // That prefix is a guard for a case that does not currently work, and it is **not** the cause of
-        // the failure: measured the other way round first, and wrongly — renaming away from `Default`
-        // *looked* like it removed CEF's `Cannot create profile at path …` line, but that reading was
-        // taken before any page had loaded, so nothing had tried to create the context yet. The line
-        // names this prefixed path too. See `ARCHITECTURE.md` §1 for what is actually in force.
-        let directory = "crab-" + name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        profiles[id] = incognito ? CefProfile.incognito() : CefProfile.persistent(name: directory)
+        // What this means for a profile named `Default` or anything else: the name is not consulted for
+        // the on-disk path any more, because no on-disk path is used. Per-profile *persistence* is a
+        // capability this build does not have; per-profile *isolation* is one it now does.
+        profiles[id] = incognito ? CefProfile.incognito() : CefProfile.default
         return id
     }
 

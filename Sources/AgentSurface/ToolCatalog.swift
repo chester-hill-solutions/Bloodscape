@@ -195,7 +195,7 @@ public enum ToolCatalog {
             name: "open_tab",
             title: "Open tab",
             summary: "Open a new tab, optionally at a URL and in a chosen space.",
-            inputSchema: #"{"type":"object","properties":{"url":{"type":"string","description":"Address to load in the new tab, as an absolute URL."},"space_id":{"type":"string","description":"Open the tab in this space (sp_*). Defaults to the active space."}},"required":[]}"#,
+            inputSchema: #"{"type":"object","properties":{"url":{"type":"string","description":"Address to load in the new tab, as an absolute URL."},"space_id":{"type":"string","description":"Rarely needed: the agent opens tabs in its own space, and a space belonging to another profile is refused. Naming its own space (sp_*) is allowed."}},"required":[]}"#,
             // Opening a tab is a verb; it reports that the tab exists, not what its page says.
             returnsPageContent: false
         ),

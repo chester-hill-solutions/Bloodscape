@@ -147,18 +147,23 @@ like it fixed the error line, and did not — the count was read *before* any pa
 had tried to create the context yet. The error names the renamed path too. (The rename survived as a
 guard against a collision that would bite if creation worked; it is not a fix.)
 
-Two consequences, and the second is the one that matters:
+**Both halves are now resolved, one by fixing and one by choosing.** The profile boundary is *real*: the
+app creates an **Agent** profile and space, the agent's tabs live there, a tab's browser is created from
+its space's profile, and isolation was verified the only way it can be — the same origin in both
+profiles, with neither page able to read the other's `localStorage` and the agent's storage leaving
+nothing on disk. The user's tabs keep the global context deliberately, so their cookies and sessions
+persist exactly as before.
 
-1. **Per-profile persistence is broken.** A persistent profile's storage is not where it claims to be.
-2. **The dedicated agent profile does not exist in the running app.** Exactly one profile is created and
-   nothing creates an agent profile, so an agent's tabs share the **global** context with the user's. The
-   isolation an agent has rests **entirely on the capability and policy layer** (§12), not on a profile
-   boundary — and any statement to the contrary should be read as a design goal.
+And per-profile **persistence** is not broken any more, it is *absent by choice*: `CefProfile.default`
+for the user (the global context, which is what their tabs always used) and `CefProfile.incognito()` for
+the agent. The impossible middle — a persistent per-profile context — is no longer attempted, which also
+removes the error line this section was originally about.
 
-**Next step, and it is a feature rather than a fix:** give the agent an **in-memory** context — the one
-configuration measured to work — and verify isolation the only way it can be: with **two** profiles and a
-page that tries to read the other's storage. Until a test like that exists, "isolated" is a claim nobody
-has tested.
+One gap remains and is the honest one to name: **the tools are not scoped to the agent's profile.**
+`list_tabs`, `get_page_text`, `navigate` and the rest address a tab by id and do not check which profile
+owns it, so §6's "an agent is bound to one profile" holds for where its tabs live and not yet for what it
+may address. That is a slice of its own — the check is the same lookup this pass added — and until it
+lands the profile boundary protects the agent's tabs' isolation rather than the user's.
 
 **Custom-scheme handlers do not reach our tabs, so CefSwift's JS bridge is unusable for page reads.**
 CEF registers a custom scheme's handler factory per **request context**, and CefSwift's bridge uses the

@@ -1,3 +1,4 @@
+import AppKit
 import BaseKit
 import EngineBridge
 import Features
@@ -51,8 +52,8 @@ struct ProfileAlignmentTests {
         let live = try #require(controller.workspace.profiles.first?.id)
         #expect(live != staleProfile, "the stale id must not survive the load")
         #expect(
-            engine.profileRequests.map(\.name) == ["Default"],
-            "the engine profile is created from the workspace's *name* — the durable key, because it is what names the profile's directory on disk"
+            engine.profileRequests.map(\.name) == ["Default", "Agent"],
+            "the workspace's own profile by *name* — the durable key — and then the agent's, which nothing used to create"
         )
         #expect(
             controller.workspace.windows.first?.spaces.first?.profileID == live,
@@ -77,18 +78,56 @@ struct ProfileAlignmentTests {
             "a space naming a profile the workspace does not describe is left dangling — inventing an identity for it would be worse than leaving it"
         )
         #expect(
-            engine.profileRequests.map(\.name) == ["Default"],
-            "and exactly the workspace's own profile is created, not one per space"
+            engine.profileRequests.map(\.name) == ["Default", "Agent"],
+            "the workspace's own profile plus the agent's — and not one per space"
         )
     }
 
-    @Test("a fresh workspace needs no alignment, and gets exactly one engine profile")
-    func freshWorkspaceCreatesOneProfile() throws {
+    @Test("a fresh workspace gets the user's profile and the agent's, and they are different")
+    func freshWorkspaceCreatesBothProfiles() throws {
         let engine = FakeEngine()
         let controller = makeController(engine: engine, store: nil)
 
-        #expect(engine.profileRequests.count == 1)
-        #expect(controller.workspace.profiles.first?.id == controller.workspace.windows.first?.spaces.first?.profileID,
-                "a fresh workspace's space and profile must be born agreeing")
+        #expect(engine.profileRequests.map(\.name) == ["Default", "Agent"])
+        let user = try #require(controller.workspace.windows.first?.spaces.first?.profileID)
+        #expect(user == controller.workspace.profiles.first?.id,
+                "the user's space points at the user's profile")
+        let agent = try #require(controller.workspace.agentProfileID)
+        #expect(agent != user, "the agent's profile is its own — that difference is the whole feature")
+        #expect(controller.workspace.profiles.first { $0.isAgentProfile }?.isIncognito == true,
+                "and it is in-memory, which is the only context configuration measured to work")
+    }
+
+    @Test("a tab's browser is created with its own space's profile, not the controller's default")
+    func aTabUsesItsSpacesProfile() throws {
+        let engine = FakeEngine()
+        let controller = makeController(engine: engine, store: nil)
+        let agentSpace = try #require(controller.agentSpaceID)
+        let agentProfile = try #require(controller.workspace.agentProfileID)
+
+        controller.openTab(url: URL(string: "https://agent.example/"), spaceID: agentSpace)
+        let itemID = try #require(controller.workspace.space(agentSpace)?.unpinned.last?.id)
+        _ = controller.makeTab(for: itemID, in: NSView(), bounds: .zero)
+
+        let request = try #require(engine.tabRequests.last)
+        #expect(request.profileID == agentProfile,
+                "the model has carried a profile per space all along and nothing consulted it, so every tab — the agent's included — was created in one context")
+    }
+
+    @Test("the agent opens tabs in its own space, and a space belonging to another profile is refused")
+    func agentTabsStayInTheAgentSpace() throws {
+        let engine = FakeEngine()
+        let controller = makeController(engine: engine, store: nil)
+        let agentSpace = try #require(controller.agentSpaceID)
+        let userSpace = try #require(controller.activeSpace?.id)
+        #expect(userSpace != agentSpace)
+
+        let created = try controller.agentOpenTab(url: URL(string: "https://example.com/"), spaceID: nil)
+        #expect(controller.workspace.spaceContaining(item: created)?.id == agentSpace,
+                "a tab placed in the user's space would be a tab in the user's profile")
+
+        #expect(throws: AgentActionError.foreignSpace(userSpace)) {
+            try controller.agentOpenTab(url: nil, spaceID: userSpace)
+        }
     }
 }
