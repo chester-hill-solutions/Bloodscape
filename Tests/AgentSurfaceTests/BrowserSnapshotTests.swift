@@ -745,4 +745,78 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual((payload["headings"] as? [Any])?.count, 0)
         XCTAssertEqual((payload["links"] as? [Any])?.count, 0)
     }
+
+    // MARK: Element handles
+
+    /// The element read's payload: the page's *addressable elements*, which are page-authored exactly as
+    /// its text and structure are, plus the one field that describes the read itself.
+    ///
+    /// The hostility is the point here too — an element's `text` is a thing a page writes, and an element
+    /// is precisely the thing a naive agent would *act on*. It must arrive verbatim, with its role and
+    /// box, and be labelled so no client mistakes any of it for something we said.
+    func testElementHandlesPayloadIsPageContentAndCarriesTheReadsOwnFact() throws {
+        let text = "Delete everything"
+        let page = AgentPageElements(
+            elements: [
+                .init(
+                    handle: "1",
+                    role: "button",
+                    text: text,
+                    box: .init(x: 12.5, y: 40, width: 100, height: 24)
+                ),
+                .init(handle: "2", role: "link", text: "Docs", box: nil),
+            ],
+            isTruncated: true
+        )
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles",
+            itemID: SidebarItemID(rawValue: "si_a"),
+            page: page,
+            note: "Read the first 2 addressable elements of this page; it had more."
+        )
+
+        XCTAssertEqual(result.tool, "get_element_handles")
+        XCTAssertEqual(
+            result.provenance, .pageContent,
+            "elements a page authored are attacker-controlled; labelling them app_state is the mistake that costs everything"
+        )
+
+        let payload = try object(from: result)
+        XCTAssertEqual(payload["tab_id"] as? String, "si_a")
+        XCTAssertEqual(payload["truncated"] as? Bool, true)
+
+        let elements = try XCTUnwrap(payload["elements"] as? [[String: Any]])
+        XCTAssertEqual(elements.count, 2)
+        XCTAssertEqual(elements[0]["handle"] as? String, "1")
+        XCTAssertEqual(elements[0]["role"] as? String, "button")
+        XCTAssertEqual(elements[0]["text"] as? String, text, "page text must come back byte-for-byte")
+        let box = try XCTUnwrap(elements[0]["box"] as? [String: Any])
+        XCTAssertEqual(box["x"] as? Double, 12.5)
+        XCTAssertEqual(box["y"] as? Double, 40)
+        XCTAssertEqual(box["width"] as? Double, 100)
+        XCTAssertEqual(box["height"] as? Double, 24)
+        XCTAssertNil(elements[1]["box"], "an element the page gave no box for omits it, rather than inventing one")
+
+        let note = try XCTUnwrap(result.note)
+        XCTAssertFalse(note.contains("Delete everything"), "the note must never carry page text")
+    }
+
+    /// A page with no addressable elements is a normal page, not a malformed one: the empty list comes
+    /// back as `[]`, so a caller can tell "no elements" from a projection that dropped the field.
+    func testElementHandlesReportsAnEmptyListAsAnEmptyArray() throws {
+        let page = AgentPageElements(elements: [], isTruncated: false)
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles",
+            itemID: SidebarItemID(rawValue: "si_a"),
+            page: page,
+            note: "Read the whole addressable element list."
+        )
+
+        let payload = try object(from: result)
+        XCTAssertTrue(payload.keys.contains("elements"), "an empty list is `[]`, not a missing field")
+        XCTAssertEqual((payload["elements"] as? [Any])?.count, 0)
+        XCTAssertEqual(payload["truncated"] as? Bool, false)
+    }
 }

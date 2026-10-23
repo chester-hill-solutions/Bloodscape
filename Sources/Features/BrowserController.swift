@@ -2084,4 +2084,32 @@ extension BrowserController: AgentPageReading {
             isTruncated: dom.isTruncated
         )
     }
+
+    /// Reads the elements of a tab's page an agent can act on.
+    ///
+    /// The same scope rule, the same kind check and the same "a read will not create a browser" decision
+    /// as ``agentDistilledPage(itemID:maxNodes:timeout:)`` one method up — every one of them is about
+    /// *which* tab may be read and what a read is allowed to make happen, and none depends on whether the
+    /// answer is prose, structure or a list of things to act on. Only the bound differs: `maxHandles` caps
+    /// the number of elements the page walks, because the answer is JSON and a byte cap would corrupt it.
+    ///
+    /// Nothing here re-derives a handle's position: the handles are the page's own, and a handle that no
+    /// longer addresses an element is simply absent from what comes back — the absence *is* the staleness
+    /// signal, which is why this read keeps no registry of its own.
+    public func agentPageElements(
+        itemID: SidebarItemID,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        guard isInAgentSpace(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+
+        guard let handles = await tab.requestElementHandles(maxHandles: maxHandles, timeout: timeout) else {
+            throw AgentPageReadError.timedOut(itemID)
+        }
+
+        return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated)
+    }
 }

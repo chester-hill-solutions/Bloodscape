@@ -97,6 +97,28 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// invalid JSON, and a caller cannot tell a half-parsed report from a short page.
     func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
 
+    /// The page's own list of the elements an agent can act on, or `nil` if it could not be read.
+    ///
+    /// The **third** read that returns a value, and the first whose purpose is *acting* rather than
+    /// reading: each element comes back with a handle the page assigned to it, a role, its text and its
+    /// viewport box, which is everything `click` and `type_text` need and nothing more. The direction is
+    /// the same reversal ``requestDistilledDOM(maxNodes:timeout:)`` uses — a script makes the page
+    /// report itself, and the report returns over a channel the engine owns — and the framing is the
+    /// same ``EngineConsoleReport``.
+    ///
+    /// A handle is addressed **by the page** (a `data-crab-h` attribute the script writes), so
+    /// staleness is detected by *absence*: a handle from before a navigation, or from a node a re-render
+    /// replaced, finds no element, and a caller gets a typed error rather than a click at a guessed
+    /// position. There is deliberately no generation counter and no handle registry in our model — the
+    /// DOM is the table. The consequence is worth stating plainly, because it is a limit and not a
+    /// hidden one: **handles are stable only while the DOM is**; a re-render invalidates some of them,
+    /// and the honest response is to re-read.
+    ///
+    /// `maxHandles` bounds the number of elements the script walks, reporting `isTruncated` honestly —
+    /// a **count**, exactly as ``requestDistilledDOM(maxNodes:timeout:)``'s bound is, because the answer
+    /// is JSON and truncating JSON in transit yields invalid JSON.
+    func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles?
+
     func close()
 }
 
@@ -138,6 +160,14 @@ extension EngineTab {
     /// existing conformer — including the test double — keeps compiling while being honest about what it
     /// can do. The CEF backend overrides it; see `CefEngineTab`.
     public func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? { nil }
+
+    /// Default: **this backend cannot list a page's elements**, and says so by returning `nil`.
+    ///
+    /// A default rather than a requirement, for the same reason the two reads above have one: a backend
+    /// with no way to answer should not have to write a method that lies, and every existing conformer —
+    /// including the test double — keeps compiling while being honest about what it can do. The CEF
+    /// backend overrides it; see `CefEngineTab`.
+    public func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? { nil }
 
     /// Default: **this backend cannot search a page**, so this does nothing.
     ///
@@ -383,19 +413,152 @@ public struct EngineDistilledDOMReport: Sendable, Equatable {
     /// expect, is dropped rather than half-read. That strictness is the decision — a report nobody can
     /// parse already looks exactly like a page that never answered, and returning a partial structure
     /// would be worse, because a caller has no way to tell it from a short page.
+    ///
+    /// The frame itself (sentinel, nonce, bounded body split) is ``EngineConsoleReport``, shared with
+    /// every other JSON-bodied read; this is the frame plus the decode below.
     public static func parse(_ message: String) -> EngineDistilledDOMReport? {
-        guard message.hasPrefix(sentinel) else { return nil }
-        let body = message.dropFirst(sentinel.count)
+        guard let frame = EngineConsoleReport.parse(message, sentinel: sentinel) else { return nil }
+        return decode(frame)
+    }
 
-        guard let colon = body.firstIndex(of: ":") else { return nil }
-        let nonce = String(body[body.startIndex..<colon])
-        guard !nonce.isEmpty else { return nil }
-
-        let json = String(body[body.index(after: colon)...])
-        guard let data = json.data(using: .utf8),
+    /// Decodes the body of a frame that already matched ``sentinel``.
+    ///
+    /// Split out so a dispatch that has *routed by sentinel* — rather than re-checking every prefix —
+    /// can hand the frame to the right report without re-parsing the frame a second time.
+    public static func decode(_ frame: EngineConsoleReport) -> EngineDistilledDOMReport? {
+        guard let data = frame.body.data(using: .utf8),
               let dom = try? JSONDecoder().decode(EngineDistilledDOM.self, from: data)
         else { return nil }
-        return EngineDistilledDOMReport(nonce: nonce, dom: dom)
+        return EngineDistilledDOMReport(nonce: frame.nonce, dom: dom)
+    }
+}
+
+/// What a page said about the elements an agent can act on, via
+/// ``EngineTab/requestElementHandles(maxHandles:timeout:)``.
+///
+/// The counterpart of ``EngineDistilledDOM`` for *acting* rather than reading: where that carries the
+/// page's shape, this carries the elements a caller could click or type into, each with the handle the
+/// page assigned it. A handle is the page's own address for an element — the script writes
+/// `data-crab-h="<n>"` onto it and reports the same token — which is what makes staleness *detectable*:
+/// a handle whose node a re-render replaced finds no element, and a later `click` gets a typed error
+/// rather than acting at a guessed position. There is deliberately no generation counter and no handle
+/// registry here: the DOM is the table, so there is nothing to keep in sync and nothing to go stale on
+/// our side.
+///
+/// Handles are **stable only while the DOM is.** A re-render invalidates some of them, and the honest
+/// response is to re-read — so a caller that caches handles across a mutation is relying on something
+/// this read does not promise.
+///
+/// `Decodable` and deliberately **not** `Encodable`, exactly as ``EngineDistilledDOM`` is: the page
+/// reports this to us, we never send it back, and the coding keys are the agreement between the
+/// injected script and ``EngineElementHandlesReport`` — the part most likely to break silently.
+public struct EngineElementHandles: Sendable, Equatable, Decodable {
+    /// One addressable element.
+    public struct Element: Sendable, Equatable, Decodable {
+        /// The page's own address for this element (`data-crab-h`), which a later `click`/`type_text`
+        /// resolves back to an element. An opaque token, not a count — hence a `String`.
+        public var handle: String
+        /// The element's role, derived from tag/`type`/`role` by a small documented mapping.
+        public var role: String
+        /// The element's rendered text, whitespace-collapsed and capped by the script.
+        public var text: String
+        /// The element's viewport rectangle, or `nil` when the page reported none.
+        ///
+        /// Optional, and that is a decision: a single element without a box is not worth discarding the
+        /// whole report over, so a missing box decodes as *absent* rather than failing the body — the
+        /// same reason a page that has no language reports `null` for `lang`.
+        public var box: Box?
+
+        public init(handle: String, role: String, text: String, box: Box?) {
+            self.handle = handle
+            self.role = role
+            self.text = text
+            self.box = box
+        }
+    }
+
+    /// A viewport rectangle, from `getBoundingClientRect()`: what a later click needs to aim a real
+    /// mouse event.
+    public struct Box: Sendable, Equatable, Decodable {
+        public var x: Double
+        public var y: Double
+        public var width: Double
+        public var height: Double
+
+        public init(x: Double, y: Double, width: Double, height: Double) {
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+        }
+    }
+
+    /// The addressable elements the page offered, in DOM order, up to the bound the caller asked for.
+    public var elements: [Element]
+    /// Whether the page had more addressable elements than the bound allowed, so `elements` is a
+    /// **prefix**.
+    ///
+    /// Reported by the *page's own script*, which is the only place that can know: the bound is applied
+    /// where the DOM is walked, and nothing above the script ever sees the elements it declined to read.
+    public var isTruncated: Bool
+
+    public init(elements: [Element], isTruncated: Bool) {
+        self.elements = elements
+        self.isTruncated = isTruncated
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case elements
+        case isTruncated = "is_truncated"
+    }
+}
+
+/// A page's report of its own addressable elements, as the page sends it.
+///
+/// The transport is one string and the frame is ``EngineConsoleReport``, shared with
+/// ``EngineDistilledDOMReport``: a sentinel that marks the report as ours, a nonce that ties it to the
+/// read, and then the JSON body. What differs is only the body's type, which is why the two reports
+/// share one framing implementation and each adds only its decode.
+///
+/// There is no count in the frame and no byte cap, for the reason recorded on
+/// ``EngineDistilledDOMReport``: the **script** enforces the bound (`maxHandles`) and reports
+/// `is_truncated` *inside* the JSON, so the body is complete or it is nothing. A JSON body is never
+/// byte-truncated, because truncating JSON yields invalid JSON — and a frame that does not parse is a
+/// **failure** (`nil` at the engine seam, the typed error above it), never a partial answer that reads
+/// as a short page.
+public struct EngineElementHandlesReport: Sendable, Equatable {
+    /// The marker the injected script prefixes its reports with.
+    ///
+    /// Distinct from ``EnginePageTextReport/sentinel`` and from ``EngineDistilledDOMReport/sentinel`` —
+    /// none is a prefix of another — so the three reads share one console channel without any mistaking
+    /// another's traffic for its own.
+    public static let sentinel = "__crab_element_handles__"
+
+    /// The nonce the read minted, so a report can be matched to the read that asked for it. A stale
+    /// report, or one a page invented, carries the wrong nonce and is dropped.
+    public var nonce: String
+    /// The elements the page reported, which parsed in full or not at all.
+    public var handles: EngineElementHandles
+
+    public init(nonce: String, handles: EngineElementHandles) {
+        self.nonce = nonce
+        self.handles = handles
+    }
+
+    /// Parses one report, or `nil` for anything that is not one of ours. Strict about the frame and the
+    /// body, exactly as ``EngineDistilledDOMReport/parse(_:)`` is, and for the same reason.
+    public static func parse(_ message: String) -> EngineElementHandlesReport? {
+        guard let frame = EngineConsoleReport.parse(message, sentinel: sentinel) else { return nil }
+        return decode(frame)
+    }
+
+    /// Decodes the body of a frame that already matched ``sentinel``; see
+    /// ``EngineDistilledDOMReport/decode(_:)`` for why this is separate from ``parse(_:)``.
+    public static func decode(_ frame: EngineConsoleReport) -> EngineElementHandlesReport? {
+        guard let data = frame.body.data(using: .utf8),
+              let handles = try? JSONDecoder().decode(EngineElementHandles.self, from: data)
+        else { return nil }
+        return EngineElementHandlesReport(nonce: frame.nonce, handles: handles)
     }
 }
 

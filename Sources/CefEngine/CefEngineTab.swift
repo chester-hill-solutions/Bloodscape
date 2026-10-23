@@ -223,6 +223,146 @@ final class CefEngineTab: EngineTab {
         """
     }
 
+    /// The page's own addressable elements, by asking the page to report them.
+    ///
+    /// The same inverted direction as ``requestDistilledDOM(maxNodes:timeout:)`` and for the same reason —
+    /// `executeJavaScript` cannot return a value across this seam, so the page *pushes* its report back
+    /// through the console channel and this waits for it. Everything about the exchange that is not the
+    /// script — the nonce, the timeout, the entry a late report must not find — belongs to
+    /// ``CefElementHandlesRelay``.
+    func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
+        // Checked *before* the relay is told to expect anything, so this early return cannot leave an
+        // entry behind that nothing will ever wait on. A zero bound is a caller that asked for nothing,
+        // and it gets exactly that.
+        guard maxHandles > 0 else {
+            return EngineElementHandles(elements: [], isTruncated: false)
+        }
+
+        let nonce = UUID().uuidString
+        CefElementHandlesRelay.shared.expect(nonce)
+        // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
+        evaluateJavaScript(Self.elementHandlesScript(nonce: nonce, maxHandles: maxHandles))
+        return await CefElementHandlesRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    /// The script that asks the page to report the elements an agent can act on.
+    ///
+    /// ### What is addressable, in one readable list
+    ///
+    /// `a[href]`, `button`, `input` (**excluding `type=hidden`**), `select`, `textarea`, and any element
+    /// carrying an interactive `role` — `button`, `link`, `textbox`, `checkbox`, `radio`, `menuitem`,
+    /// `tab`, `combobox`, `switch`, `option`. **Only elements with a non-empty box are addressable**: a
+    /// click needs a point, so an invisible element has nothing to offer, and including it would hand the
+    /// caller a handle that cannot be used.
+    ///
+    /// ### The DOM is the handle table
+    ///
+    /// The script lazily writes `data-crab-h="<n>"` onto each addressable element and reports the same
+    /// token. A handle already present is **kept**, so an element that survives a re-render keeps its
+    /// address while a replacement gets a fresh number — and that is what makes a stale handle find
+    /// *nothing* rather than a different element. There is no generation counter and no registry here;
+    /// the page is the address space, and staleness is detected by absence.
+    ///
+    /// The consequence is documented rather than hidden: **handles are stable only while the DOM is.** A
+    /// re-render invalidates some of them, and the honest response is to re-read.
+    ///
+    /// ### The bound lives here
+    ///
+    /// As in ``distilledDOMScript(nonce:maxNodes:)``, `maxHandles` bounds the *structure* the script
+    /// walks and `is_truncated` is reported inside the JSON, because a JSON body cut in transit is not
+    /// JSON. The last check is honest at an exact fit: the (max + 1)th addressable element trips it, so a
+    /// page with exactly `maxHandles` of them is not truncated.
+    ///
+    /// Nothing a page wrote is spliced into the *frame* — the interpolations are a minted UUID and one
+    /// integer — and the page-authored strings travel inside the JSON body, which the relay treats as
+    /// untrusted.
+    private static func elementHandlesScript(nonce: String, maxHandles: Int) -> String {
+        """
+        (function () {
+          try {
+            var doc = document;
+            var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
+            var roleSelector = roles.map(function (r) { return '[role=' + r + ']'; }).join(',');
+            var selector = 'a[href],button,input:not([type=hidden]),select,textarea,' + roleSelector;
+
+            function textOf(el) {
+              var raw = el.innerText || el.textContent || '';
+              var text = String(raw).replace(/\\s+/g, ' ').trim();
+              // 200 characters is enough to name an element a person would recognise; anything longer is
+              // prose, not a label, and would make the report cost more than the page is worth reading.
+              return text.length > 200 ? text.slice(0, 200) : text;
+            }
+            function roleOf(el) {
+              var attr = el.getAttribute ? el.getAttribute('role') : null;
+              if (attr) {
+                var named = String(attr).trim().toLowerCase();
+                if (roles.indexOf(named) !== -1) return named;
+              }
+              var tag = el.tagName ? el.tagName.toLowerCase() : '';
+              if (tag === 'a') return 'link';
+              if (tag === 'button') return 'button';
+              if (tag === 'select') return 'combobox';
+              if (tag === 'textarea') return 'textbox';
+              if (tag === 'input') {
+                var type = String((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+                if (type === 'checkbox') return 'checkbox';
+                if (type === 'radio') return 'radio';
+                if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') return 'button';
+                return 'textbox';
+              }
+              return 'button';
+            }
+            function boxOf(el) {
+              var rect = el.getBoundingClientRect();
+              // A click needs a point, so a zero-area element has nothing to offer: a hidden element, a
+              // collapsed one and one with no layout all report a box we must not turn into a handle.
+              if (!rect || !(rect.width > 0 && rect.height > 0)) return null;
+              return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+            }
+
+            // New handles continue above anything already assigned, so a number is never reused for a
+            // second element while the first is still on the page.
+            var next = 1;
+            var existing = doc.querySelectorAll('[data-crab-h]');
+            for (var e = 0; e < existing.length; e++) {
+              var seen = parseInt(existing[e].getAttribute('data-crab-h'), 10);
+              if (!isNaN(seen) && seen >= next) next = seen + 1;
+            }
+            function handleFor(el) {
+              var current = el.getAttribute ? el.getAttribute('data-crab-h') : null;
+              if (current != null && String(current) !== '') return String(current);
+              var minted = String(next);
+              next += 1;
+              if (el.setAttribute) el.setAttribute('data-crab-h', minted);
+              return minted;
+            }
+
+            var elements = [];
+            var truncated = false;
+            var nodes = doc.querySelectorAll(selector);
+            for (var i = 0; i < nodes.length; i++) {
+              var el = nodes[i];
+              if (el.tagName && el.tagName.toLowerCase() === 'input') {
+                var kind = String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+                if (kind === 'hidden') continue;
+              }
+              var box = boxOf(el);
+              if (!box) continue;
+              if (elements.length >= \(maxHandles)) { truncated = true; break; }
+              elements.push({ handle: handleFor(el), role: roleOf(el), text: textOf(el), box: box });
+            }
+
+            var report = { elements: elements, is_truncated: truncated };
+            console.log('\(EngineElementHandlesReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
     func close() {
         browser.delegate = nil
         // **Detach the view before closing the browser.** Closing the browser makes CEF tear down the
@@ -234,7 +374,6 @@ final class CefEngineTab: EngineTab {
         browser.nativeView?.removeFromSuperview()
         browser.close(force: true)
     }
-
     /// Applies a change and notifies only when something actually changed — SwiftUI and the
     /// agent event stream both care about real transitions, not CEF's chatter.
     private func mutate(_ body: (inout EngineNavigationState) -> Void) {
@@ -298,10 +437,12 @@ extension CefEngineTab: CefBrowserDelegate {
     /// before its nonce is read. Routing is structural rather than cryptographic, and the nonce then
     /// only has to separate the read in flight from a stale or invented report.
     ///
-    /// Two reads now share the channel — page text and the distilled DOM — so the message is offered to
-    /// each report type in turn. The sentinels are distinct and neither is a prefix of the other, so the
-    /// order is not load-bearing; what keeps it safe is that a non-matching message is dropped by one
-    /// prefix check. That matters: a page logs constantly, and every message it writes arrives here.
+    /// Three reads share the channel — page text, the distilled DOM and the element list — so the message
+    /// is split into its **frame** once (``EngineConsoleReport``) and routed **by sentinel** rather than by
+    /// asking each report type in turn. That matters as the family grows: a fourth read is a decode-and-deliver
+    /// case, not a fourth prose-shaped prefix check. The sentinels are distinct and none is a prefix of
+    /// another, so matching one is enough to know the rest cannot match — which is what makes a page's own
+    /// console noise cheap to drop.
     func browser(
         _ b: CefBrowser,
         didReceiveConsoleMessage message: String,
@@ -309,12 +450,28 @@ extension CefEngineTab: CefBrowserDelegate {
         source: String,
         line: Int
     ) {
+        // Page text has its own frame — `<sentinel><nonce>:<totalBytes>:<text>` — so it is not one of the
+        // JSON-bodied frames and is asked for first.
         if let report = EnginePageTextReport.parse(message) {
             CefPageTextRelay.shared.deliver(report)
             return
         }
-        if let report = EngineDistilledDOMReport.parse(message) {
-            CefDistilledDOMRelay.shared.deliver(report)
+        guard let frame = EngineConsoleReport.parse(
+            message,
+            sentinels: [EngineDistilledDOMReport.sentinel, EngineElementHandlesReport.sentinel]
+        ) else { return }
+
+        switch frame.sentinel {
+        case EngineDistilledDOMReport.sentinel:
+            if let report = EngineDistilledDOMReport.decode(frame) {
+                CefDistilledDOMRelay.shared.deliver(report)
+            }
+        case EngineElementHandlesReport.sentinel:
+            if let report = EngineElementHandlesReport.decode(frame) {
+                CefElementHandlesRelay.shared.deliver(report)
+            }
+        default:
+            break
         }
     }
 

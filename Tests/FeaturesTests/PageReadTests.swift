@@ -204,4 +204,96 @@ struct PageReadTests {
         }
         #expect(harness.engine.createdTabs.isEmpty, "a read must not bring a browser into existence")
     }
+
+    // MARK: The element read — the same seam, a bound on elements
+
+    @Test("the page's addressable elements come back, and the handle budget reached the engine")
+    func readsTheElementHandles() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].elementHandles = EngineElementHandles(
+            elements: [
+                .init(handle: "1", role: "link", text: "Docs", box: .init(x: 1, y: 2, width: 3, height: 4)),
+                .init(handle: "2", role: "button", text: "Go", box: nil),
+            ],
+            isTruncated: false
+        )
+
+        let page = try await harness.controller.agentPageElements(
+            itemID: harness.agentTab, maxHandles: 200, timeout: .seconds(1)
+        )
+
+        #expect(page.elements.count == 2)
+        #expect(page.elements[0].handle == "1")
+        #expect(page.elements[0].role == "link")
+        #expect(page.elements[0].text == "Docs")
+        #expect(page.elements[0].box == EngineElementHandles.Box(x: 1, y: 2, width: 3, height: 4))
+        #expect(page.elements[1].handle == "2")
+        #expect(page.elements[1].box == nil)
+        #expect(page.isTruncated == false)
+        #expect(
+            harness.engine.createdTabs[0].requestedHandleBudgets == [200],
+            "the bound has to reach the engine; applying it further up would hide a mis-sized budget"
+        )
+    }
+
+    /// The page's truncation is its own word, carried through unchanged: the fake cannot run the script,
+    /// so the controller must not invent a bound of its own and must not reinterpret what the page said.
+    @Test("a page that hit the handle bound says so, and the controller passes that through")
+    func reportsElementTruncationFromThePage() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].elementHandles = EngineElementHandles(
+            elements: [.init(handle: "1", role: "button", text: "Go", box: nil)],
+            isTruncated: true
+        )
+
+        let page = try await harness.controller.agentPageElements(
+            itemID: harness.agentTab, maxHandles: 1, timeout: .seconds(1)
+        )
+
+        #expect(page.elements.count == 1)
+        #expect(page.isTruncated, "the page stopped early, and only the page can know that")
+    }
+
+    @Test("an element read of a foreign tab is refused, exactly as the other reads are (SR-2)")
+    func refusesAForeignTabForAnElementRead() async throws {
+        let harness = makeController()
+        let userSpace = try #require(harness.controller.activeSpace?.id)
+        let userTab = try #require(harness.controller.workspace.space(userSpace)?.unpinned.first?.id)
+
+        await #expect(throws: AgentPageReadError.foreignItem(userTab)) {
+            try await harness.controller.agentPageElements(
+                itemID: userTab, maxHandles: 100, timeout: .milliseconds(10)
+            )
+        }
+        #expect(harness.engine.createdTabs.isEmpty, "a foreign refusal must not have touched the engine")
+    }
+
+    /// The same capability argument as the other two reads: an element read is granted as `read:page`, so
+    /// it must not be able to make the browser fetch anything. A tab with no browser is refused, not given one.
+    @Test("an element read of a tab with no browser is refused, and does not give it one")
+    func refusesATabWithNoBrowserForAnElementRead() async throws {
+        let harness = makeController()
+
+        await #expect(throws: AgentPageReadError.noBrowser(harness.agentTab)) {
+            try await harness.controller.agentPageElements(
+                itemID: harness.agentTab, maxHandles: 100, timeout: .milliseconds(10)
+            )
+        }
+        #expect(harness.engine.createdTabs.isEmpty, "a read must not bring a browser into existence")
+    }
+
+    @Test("a page that never answers an element read is a timeout, not a hang and not an empty list")
+    func reportsATimeoutForAnElementRead() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].stallsReads = true
+
+        await #expect(throws: AgentPageReadError.timedOut(harness.agentTab)) {
+            try await harness.controller.agentPageElements(
+                itemID: harness.agentTab, maxHandles: 100, timeout: .milliseconds(10)
+            )
+        }
+    }
 }

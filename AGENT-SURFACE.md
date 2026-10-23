@@ -732,6 +732,11 @@ honest way to ship it behind a flag.
 5. **Accessibility tree + `click` / `type_text`.** Where it becomes competitive with
    Playwright, and where Arc's design choices are worth copying. `agent_cursor` (§8) lands with
    these, drawn implicitly by both, so visibility is present from the first acting tool.
+   **Partly landed, and the first half is settled differently from how it was written:** CEF's
+   accessibility tree is unreachable through the kit, so the addressable element list is derived **from the
+   DOM** instead — landed as `get_element_handles` (role, text, and a box, addressed by `data-crab-h` that
+   the script writes into the page, so a handle is stale exactly when the DOM says it is). What remains of
+   this step is the **acting** half: `click` and `type_text`.
 6. **Distilled DOM + `get_page_text`.** Token-efficient content for agents. **Landed** as
    `get_distilled_dom`: title, lang, headings and links, on the console channel `get_page_text` proved —
    bounded by a **node** budget the *script* enforces rather than a byte cap in transit, because

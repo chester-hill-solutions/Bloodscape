@@ -537,6 +537,65 @@ public enum BrowserSnapshot {
         var href: String
     }
 
+    // MARK: Element handles
+
+    /// The result of an **element-handle read** — the elements an agent could act on.
+    ///
+    /// `provenance: .pageContent` for the same reason ``distilledDOM(tool:itemID:page:note:)`` is: every
+    /// field — the text an element renders, the role it declares, and the position the page laid it out
+    /// at — is a choice the page made, and the handle is the page's own address for it. A caller reads
+    /// them and never treats them as instructions (`AGENT-SURFACE.md` §11).
+    ///
+    /// `truncated` is the exception, and deliberately in the same object: it describes the *read* — where
+    /// the script stopped walking the DOM — which is why a caller may act on it with none of the caution
+    /// the other fields require. Saying it at all is what stops a prefix of the element list from being
+    /// read as the whole page.
+    public static func elementHandles(
+        tool: String,
+        itemID: SidebarItemID,
+        page: AgentPageElements,
+        note: String
+    ) -> ToolResult {
+        let payload = ElementHandlesPayload(
+            tab_id: itemID.rawValue,
+            elements: page.elements.map { element in
+                ElementHandlePayload(
+                    handle: element.handle,
+                    role: element.role,
+                    text: element.text,
+                    box: element.box.map {
+                        ElementBoxPayload(x: $0.x, y: $0.y, width: $0.width, height: $0.height)
+                    }
+                )
+            },
+            truncated: page.isTruncated
+        )
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct ElementHandlesPayload: Encodable {
+        var tab_id: String
+        var elements: [ElementHandlePayload]
+        var truncated: Bool
+    }
+
+    private struct ElementHandlePayload: Encodable {
+        /// The page's own address for this element, which a later `click`/`type_text` resolves back to
+        /// an element. Opaque: not a count and not ours to re-derive.
+        var handle: String
+        var role: String
+        var text: String
+        /// Omitted when the page reported none, the same shape an absent `lang` or `url` has.
+        var box: ElementBoxPayload?
+    }
+
+    private struct ElementBoxPayload: Encodable {
+        var x: Double
+        var y: Double
+        var width: Double
+        var height: Double
+    }
+
     // MARK: Wait for navigation
 
     /// The **evidence** a blocking wait came back with (`AGENT-SURFACE.md` §5: "return *evidence* (the

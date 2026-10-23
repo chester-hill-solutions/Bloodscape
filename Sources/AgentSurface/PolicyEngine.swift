@@ -275,5 +275,10 @@ extension PolicyEngine {
         // authority as `get_page_text`, because it is the same reach: a page's own titles, headings and
         // (page-chosen) link targets. It is a read, so it needs `read:page` and not `act:tabs(own)`.
         "get_distilled_dom": .readPage,
+        // The addressable element list is read *from* the page — its own element text, roles and
+        // layout — so it is the same reach as the other two page reads and needs `read:page`. It is the
+        // raw material `click`/`type_text` will use, but this verb only *lists*; the acting comes later
+        // and will carry an act capability of its own rather than borrowing this one.
+        "get_element_handles": .readPage,
     ]
 }

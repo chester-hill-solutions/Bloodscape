@@ -33,12 +33,13 @@ Three bets, each of which is checkable rather than aspirational:
    structure — windows, spaces, tabs, pages — as a stable, addressable interface is the one agents
    work reliably against. Our whole domain model exists to make that addressable.
 
-2. **The engine decision must stay reversible.** The browser is built on CEF (embedded Chromium)
-   because it has to support extensions and the DevTools protocol eventually. But that choice is
-   quarantined behind a seam, and **a script fails the build if any code above the seam so much as
-   imports CEF** (`scripts/check-engine-seam.sh`). Swapping engines later is a backend change, not a
-   rewrite. That constraint has already paid for itself: the entire agent surface landed without
-   touching the engine.
+2. **The engine decision must stay reversible.** The browser is built on CEF (embedded Chromium) for
+   **CDP and web-compat parity** — and deliberately *not* for extensions: the Wave 2 spike found CEF's
+   extension API **absent from the pinned distribution entirely**, which is a correction `ARCHITECTURE.md`
+   §1 carries rather than hides. That choice is quarantined behind a seam, and **a script fails the build if
+   any code above the seam so much as imports CEF** (`scripts/check-engine-seam.sh`). Swapping engines later
+   is a backend change, not a rewrite. That constraint has already paid for itself: the entire agent surface
+   landed without touching the engine.
 
 3. **Safety is not a hardening pass.** An agent attached to a browser is a key to every session the
    user is logged into. So the authorization boundary is being built *before* the first action an
@@ -65,7 +66,7 @@ split came from. The evidence is in the repo.
 | **Blocking waits** | `wait_for_navigation` — waits for a tab to settle and returns **evidence** (url, title, `is_loading`, `timed_out`, a timestamp), not a bare boolean. This is what gives a **stdio** client the act loop: the loopback port can be *told* an event, stdio cannot, so for that client a blocking call is the only way to "navigate and wait" |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **729 tests (583 XCTest + 146 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
+| **Delivery discipline** | `./scripts/check.sh` → **748 tests (597 XCTest + 151 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
 
 **Not built yet, and deliberately recorded rather than implied:** there is no multi-window (so `⌘N` is
 disabled) and no permission prompts. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
@@ -77,16 +78,17 @@ stream. What is still ahead on the observation channel is `wait_for_selector` / 
 (they need an accessibility tree and a load-state vocabulary this build does not have yet) and the three
 events that arrive with their own surfaces (`title_changed`, `download_started`,
 `agent_action_completed`). The agent's **read family** has begun: `get_distilled_dom` returns a page's
-title, language, headings and links, on the console channel `get_page_text` proved. What remains is the part
-that makes this competitive with Playwright — an addressable element list, and `click` / `type_text`
-(§10 step 5).
+title, language, headings and links, on the console channel `get_page_text` proved — and
+`get_element_handles` returns the page's addressable elements (role, text and a box) as handles that are
+stable only while the DOM is, so an agent can **find** what to act on. What remains is the acting half that
+makes this competitive with Playwright: `click` and `type_text` (§10 step 5).
 
 ## Try it
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 729 tests
+./scripts/check.sh                      # engine seam + build + 748 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

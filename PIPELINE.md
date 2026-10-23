@@ -43,7 +43,7 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
-| `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 8 (tier 3, deferred by decision) | §10 |
+| `AGENT-SURFACE.md` §10, still open | step 5's acting half (`click`/`type_text`) · step 8 (tier 3, deferred by decision) | §10 |
 | Open review items | SR-4 | `SECURITY-REVIEW.md` |
 
 **There are no dead shortcuts left.** Six advertised keys did nothing; all six are now released or
@@ -63,7 +63,7 @@ API is absent at build time — is how a queue turns into a list of apologies.
 |---|---|---|
 | Find in page | `CefBrowser.find(_:forward:matchCase:)` — **no result callback, no `StopFinding`** | **Landed (S4)** as search + jump. The bar never shows a count. Dismissal is a best-effort empty search, because the kit exposes no stop and nothing at the seam can observe whether the highlight cleared. |
 | Synthetic input | `sendKeyEvent(_:)` — takes `cef_key_event_t`; mouse events likewise | `click` / `type_text` are buildable, **but the seam needs its own CEF-free event type** (`EngineKeyEvent`), or CEF leaks above `EngineBridge` and the seam check fails. |
-| Accessibility tree | `setAccessibilityEnabled(_:)` exists — **the handler that delivers the tree does not** | CEF's own AX tree is **unreachable**. §10 step 5's "accessibility tree" must be built **from the DOM** instead (an addressable element list, as the spike already did: 38 nodes, 18 clickable handles). |
+| Accessibility tree | `setAccessibilityEnabled(_:)` exists — **the handler that delivers the tree does not** | CEF's own AX tree is **unreachable**. So the element list is derived **from the DOM** instead: **landed as `get_element_handles`** (role, text, box), addressed by attributes the script writes into the page. |
 | Audio **mute** | `CefBrowser.isAudioMuted` (get/set) | **Landed (S6)** as `cmd.muteTab` plus a context-menu row. Engine state only — never mirrored into the model, because the model cannot keep that promise. |
 | Audio **playing** | **Nothing.** `cef_audio_handler_t` exists in C but is not surfaced | **No audible indicator and no auto-mute.** The payload field was *removed* (S5) rather than reported as a permanent `false`. |
 | Print | Nothing | **⌘P was released (S3)**; the command stays, drawn disabled, because there is no print API to honour it. |
@@ -101,6 +101,12 @@ first time that has been true.
 headings and links, on the console channel `get_page_text` proved but bounded by a **node** budget the
 *script* enforces rather than a byte cap in transit, because truncating JSON yields invalid JSON.
 
+**Then S13 landed** — `get_element_handles`, so an agent can *find* what to act on: the page's addressable
+elements with a role, text and a box. The handle table lives **in the DOM** (`data-crab-h` the script writes),
+which is why staleness is detected by absence rather than by bookkeeping on our side — the hard part of this
+slice is handled by *not* solving it in the model. Its script's real bytes were extracted from the Swift
+source and run under `node` against a stub DOM, which is the only automated evidence available for a script.
+
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
@@ -119,7 +125,6 @@ rather than a new row here.
 
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
-| S13 | **Addressable element handles** (§10 step 5, adapted). A DOM-derived element list with *stable* handles across calls — the hard part is stability, and it is the part to design first. | §10 step 5 | L |
 | S14 | **`click` / `type_text`** over those handles. Needs the CEF-free input event type the table calls for. | §10 step 5 | L |
 | S15 | **`wait_for_selector` / `wait_for_load_state`.** Falls out of S13 for free; the load-state vocabulary does not. | README "not built yet" | S |
 

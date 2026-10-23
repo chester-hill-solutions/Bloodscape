@@ -215,6 +215,16 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "get_element_handles",
+            title: "Read interactive elements",
+            summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."}},"required":["tab_id"]}"#,
+            // Every field is page-authored: an element's text is the page's, its role is what the page
+            // declared (or what its tag implies), and its box is where the page laid it out — so none of
+            // it may be mistaken for something we said (`AGENT-SURFACE.md` §11).
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "open_tab",
             title: "Open tab",
             summary: "Open a new tab, optionally at a URL and in a chosen space.",
@@ -344,6 +354,17 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "get_element_handles":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // Another count, another range: the handle budget bounds how many *elements* the page
+                    // walks, which is neither the byte budget `get_page_text` takes nor the node budget
+                    // `get_distilled_dom` takes, so it normalises with its own helper and its own failure.
+                    optionalHandleBudget(arguments["max_handles"]).map { handles in
+                        ["tab_id": id, "max_handles": String(handles)]
+                    }
+                }
+
         case "wait_for_navigation":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
                 .flatMap { id in
@@ -436,6 +457,17 @@ public enum ToolCatalog {
     /// about the contract it publishes.
     private static let distilledDOMNodeRange = 1...2_000
     private static let defaultDistilledDOMNodes = 400
+
+    /// The budget for an element-handle read: 200 elements by default, 1 000 at most.
+    ///
+    /// A **count**, exactly as the distilled read's bound is, because the bound has to be applied where
+    /// the DOM is walked: the answer is JSON, and a JSON body cut in transit is not JSON. 200 is already
+    /// more interactive elements than most pages offer a caller a use for, and 1 000 is the ceiling past
+    /// which the answer stops being the cheap read it exists to be — a caller that wants more wants
+    /// `get_distilled_dom`, which is the cheaper way to see a very large page. The schema advertises the
+    /// same range and default, and `ToolCatalogTests` asserts the two agree.
+    private static let elementHandleRange = 1...1_000
+    private static let defaultElementHandles = 200
 
     /// The budget for a blocking wait. Two minutes is a ceiling, not a target: a caller who waits that
     /// long on a local load has a page that is not coming, and the result says so (`timed_out`) rather
@@ -601,6 +633,19 @@ public enum ToolCatalog {
         guard let number = Int(value) else { return .failure(.unknownValue("max_nodes", value)) }
         guard distilledDOMNodeRange.contains(number) else {
             return .failure(.outOfRange("max_nodes", number, distilledDOMNodeRange))
+        }
+        return .success(number)
+    }
+
+    /// The `max_handles` argument of `get_element_handles`, which is another **count** and not a byte
+    /// budget — and a different count from `max_nodes`, so it is enforced, named and reported on its own
+    /// field. Telling a caller "must be between 1 and 2 000" on an element read would be a wrong number
+    /// presented as a rule, at the moment they are trying to fix their call.
+    private static func optionalHandleBudget(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultElementHandles) }
+        guard let number = Int(value) else { return .failure(.unknownValue("max_handles", value)) }
+        guard elementHandleRange.contains(number) else {
+            return .failure(.outOfRange("max_handles", number, elementHandleRange))
         }
         return .success(number)
     }

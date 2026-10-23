@@ -1,0 +1,187 @@
+import EngineBridge
+import XCTest
+
+/// The element-handle wire format: one line of console text whose body is JSON, and the agreement
+/// between the script that writes it and the code that reads it.
+///
+/// In `BaseKitTests` for the same reason as ``EngineDistilledDOMReportTests``: it is a pure value type
+/// in the seam — no CEF, no window, no engine — and a mismatch here has no symptom of its own. A report
+/// nobody can parse looks exactly like a page that never answered, and every symptom points at the page.
+///
+/// The framing is **shared** with the distilled read (``EngineConsoleReport``), so these tests also pin
+/// the frame itself: the split is bounded at the first colon, a frame with no nonce is not a frame, and
+/// routing by sentinel picks the read the message belongs to. The body is JSON, so it is read whole or
+/// not at all — a malformed body must be rejected rather than half-returned, because a partial element
+/// list reads to a caller as a short page.
+final class EngineElementHandlesReportTests: XCTestCase {
+
+    private let sentinel = EngineElementHandlesReport.sentinel
+
+    /// A report's body, built from a literal so the test controls the exact JSON the script would write.
+    private func frame(_ nonce: String, json: String) -> String {
+        "\(sentinel)\(nonce):\(json)"
+    }
+
+    // MARK: Parsing
+
+    func testParsesAWellFormedReportAndEveryFieldRoundTrips() throws {
+        let json = #"{"elements":[{"handle":"1","role":"button","text":"Go","box":{"x":1.5,"y":2,"width":3,"height":4}},{"handle":"2","role":"link","text":"Docs","box":{"x":0,"y":0,"width":10,"height":10}}],"is_truncated":false}"#
+        let report = try XCTUnwrap(EngineElementHandlesReport.parse(frame("abc-123", json: json)))
+
+        XCTAssertEqual(report.nonce, "abc-123")
+        XCTAssertFalse(report.handles.isTruncated)
+        XCTAssertEqual(report.handles.elements.count, 2)
+
+        let first = report.handles.elements[0]
+        XCTAssertEqual(first.handle, "1")
+        XCTAssertEqual(first.role, "button")
+        XCTAssertEqual(first.text, "Go")
+        XCTAssertEqual(first.box, EngineElementHandles.Box(x: 1.5, y: 2, width: 3, height: 4))
+
+        let second = report.handles.elements[1]
+        XCTAssertEqual(second.handle, "2")
+        XCTAssertEqual(second.role, "link")
+        XCTAssertEqual(second.text, "Docs")
+        XCTAssertEqual(second.box, EngineElementHandles.Box(x: 0, y: 0, width: 10, height: 10))
+    }
+
+    /// `box` is optional, and the two spellings of "no box" — the key absent, and the key present but
+    /// `null` — both decode as **absent**. The two are different facts from a box of zero size, and a
+    /// page that reports neither must not fail the whole body over one element without a rectangle.
+    func testAMissingBoxDecodesAsAbsent() throws {
+        let absent = #"{"elements":[{"handle":"1","role":"button","text":"Go"}],"is_truncated":false}"#
+        let nulled = #"{"elements":[{"handle":"1","role":"button","text":"Go","box":null}],"is_truncated":false}"#
+
+        let withoutKey = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: absent)))
+        XCTAssertNil(withoutKey.handles.elements.first?.box, "an omitted box is absent, not a failure")
+        XCTAssertEqual(withoutKey.handles.elements.first?.handle, "1", "the rest of the element still decodes")
+
+        let withNull = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: nulled)))
+        XCTAssertNil(withNull.handles.elements.first?.box, "a null box is absent too")
+    }
+
+    /// An empty element list is a normal page, not a malformed one — and `is_truncated` says whether the
+    /// script stopped early, so "no elements" and "we hit the bound on the first element" are distinct.
+    func testAnEmptyListIsAValidReport() throws {
+        let report = try XCTUnwrap(
+            EngineElementHandlesReport.parse(frame("n", json: #"{"elements":[],"is_truncated":true}"#))
+        )
+        XCTAssertEqual(report.handles.elements, [])
+        XCTAssertTrue(report.handles.isTruncated, "an empty page that hit the bound is still truncated")
+    }
+
+    /// The body is free-form: a page's own text may contain a colon, braces and the sentinel itself. Only
+    /// the **first** colon separates the nonce from the body, so all of it survives verbatim — which is
+    /// why the split is bounded rather than greedy — and the JSON escapes are the decoder's business.
+    func testKeepsTheBodyVerbatimIncludingColonsBracesAndTheSentinelItself() throws {
+        let text = "a:b {c} \(sentinel) d"
+        let json = "{\"elements\":[{\"handle\":\"1\",\"role\":\"link\",\"text\":\"\(text)\",\"box\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4}}],\"is_truncated\":false}"
+        let report = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n1", json: json)))
+
+        XCTAssertEqual(report.nonce, "n1")
+        XCTAssertEqual(
+            report.handles.elements.first?.text, text,
+            "everything after the first colon belongs to the page, and the sentinel inside the body must not spoil the frame"
+        )
+    }
+
+    // MARK: Rejecting what is not ours
+
+    /// The whole reason the body is validated rather than sliced: a body that is not the JSON we expect
+    /// must be a *failure*, never a partial list. A caller cannot tell "the page reported this much" from
+    /// "we stopped reading", so half an answer is worse than none.
+    func testRejectsAMalformedBodyRatherThanHalfReturningIt() {
+        let rejected = [
+            // Not JSON at all.
+            "not json",
+            "{",
+            // Valid JSON, but not the object we expect.
+            "[]",
+            "42",
+            #"{"elements":"only a list"}"#,
+            #"{"elements":[]}"#,
+            // The right shape, but a field has the wrong type — `handle` is a string, not a number.
+            #"{"elements":[{"handle":1,"role":"button","text":"Go"}],"is_truncated":false}"#,
+            // An element with no role at all.
+            #"{"elements":[{"handle":"1","text":"Go"}],"is_truncated":false}"#,
+        ]
+        for json in rejected {
+            XCTAssertNil(
+                EngineElementHandlesReport.parse(frame("n", json: json)),
+                "must not accept a body of \(json.debugDescription)"
+            )
+        }
+    }
+
+    /// Anything that is not a framed report of ours is ignored — including a page echoing the sentinel,
+    /// the page-text sentinel, the distilled-DOM sentinel, and a frame with no nonce.
+    func testRejectsAnythingThatIsNotOneOfOurReports() {
+        let rejected = [
+            "",
+            "just a console.log the page wrote",
+            "\(sentinel)",
+            "\(sentinel)nonce-with-no-colon",
+            "\(sentinel):{\"elements\":[]}",
+            // The other two reads must not be mistaken for this one — none of the sentinels is a prefix
+            // of another, so each parser takes only its own traffic.
+            "\(EnginePageTextReport.sentinel)abc:42:hello",
+            "\(EngineDistilledDOMReport.sentinel)n:{\"elements\":[]}",
+            // A page echoing the sentinel into its own traffic, without a frame.
+            "the page printed \(sentinel) here",
+        ]
+        for message in rejected {
+            XCTAssertNil(
+                EngineElementHandlesReport.parse(message),
+                "must not accept \(message.debugDescription)"
+            )
+        }
+    }
+
+    /// And the converse: the distilled parser must not swallow an element-handles report, exactly as the
+    /// page-text parser must not swallow a distilled one. Each sentinel parses only its own read.
+    func testTheDistilledParserDoesNotAcceptAnElementReport() {
+        let json = #"{"elements":[],"is_truncated":false}"#
+        XCTAssertNil(EngineDistilledDOMReport.parse(frame("n", json: json)))
+    }
+
+    // MARK: The shared frame
+
+    /// The frame is ``EngineConsoleReport`` and its split is bounded at the **first** colon: the nonce is
+    /// everything before it and the body everything after, so a body full of colons is untouched.
+    func testTheFrameSplitsOnlyAtTheFirstColon() throws {
+        let message = "\(sentinel)nonce:a:b:c"
+        let frame = try XCTUnwrap(EngineConsoleReport.parse(message, sentinel: sentinel))
+
+        XCTAssertEqual(frame.sentinel, sentinel)
+        XCTAssertEqual(frame.nonce, "nonce")
+        XCTAssertEqual(frame.body, "a:b:c", "only the first colon separates the nonce from the body")
+    }
+
+    /// A frame with no nonce is not a frame: an empty nonce cannot be matched to a read, so it is dropped
+    /// rather than delivered to whichever waiter happens to be last.
+    func testAFrameWithNoNonceIsNotAFrame() {
+        XCTAssertNil(EngineConsoleReport.parse("\(sentinel):body", sentinel: sentinel))
+        XCTAssertNil(EngineConsoleReport.parse("\(sentinel)", sentinel: sentinel))
+        XCTAssertNil(EngineConsoleReport.parse("\(sentinel)no-colon", sentinel: sentinel))
+        XCTAssertNil(EngineConsoleReport.parse("a different sentinel:body", sentinel: sentinel))
+    }
+
+    /// Routing by sentinel: offered a set, the frame carries whichever sentinel matched, so a dispatch
+    /// can hand it to the right report without re-checking every prefix itself. An unmatched message is
+    /// `nil` — the page's own console noise is dropped by one lookup.
+    func testTheFrameCarriesTheSentinelThatMatched() throws {
+        let sentinels = [EngineDistilledDOMReport.sentinel, EngineElementHandlesReport.sentinel]
+
+        let distilled = try XCTUnwrap(
+            EngineConsoleReport.parse("\(EngineDistilledDOMReport.sentinel)n:{}", sentinels: sentinels)
+        )
+        XCTAssertEqual(distilled.sentinel, EngineDistilledDOMReport.sentinel)
+
+        let elements = try XCTUnwrap(
+            EngineConsoleReport.parse("\(sentinel)n:{}", sentinels: sentinels)
+        )
+        XCTAssertEqual(elements.sentinel, sentinel)
+
+        XCTAssertNil(EngineConsoleReport.parse("not ours at all", sentinels: sentinels))
+    }
+}

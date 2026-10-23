@@ -37,15 +37,17 @@ final class ToolCatalogTests: XCTestCase {
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Seven, and the seventh is also a read.** `get_page_text` was written alongside the acting verbs
+    /// **Eight, and two of them are reads.** `get_page_text` was written alongside the acting verbs
     /// and held back while it could only fail — its engine read is asynchronous and the call path is not.
     /// It leads the list now, for two reasons: reading before acting is the order a caller should work
     /// in, and its capability is `read:page` rather than `act:*`. `get_distilled_dom` follows it as the
-    /// second read: the page's structure rather than its prose, on the same console channel and the same
-    /// `read:page` authority. That second reason is why `testNoToolThatActsReturnsPageContent` states its
-    /// rule in terms of **capability** rather than in terms of which array a tool happens to sit in.
+    /// second read (the page's structure) and `get_element_handles` as the third (the page's addressable
+    /// elements), all on the same console channel and the same `read:page` authority. That is why
+    /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
+    /// terms of which array a tool happens to sit in.
     private let actingNames = [
-        "get_page_text", "get_distilled_dom", "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+        "get_page_text", "get_distilled_dom", "get_element_handles",
+        "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
     ]
 
     /// The arguments each acting verb is documented to accept. Used to prove the happy path validates
@@ -53,6 +55,7 @@ final class ToolCatalogTests: XCTestCase {
     private let actingHappyPath: [String: [String: String]] = [
         "get_page_text": ["tab_id": "si_1", "limit": "1024"],
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
+        "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
         "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
         "navigate": ["tab_id": "si_1", "url": "https://example.com"],
         "close_tab": ["tab_id": "si_1"],
@@ -225,6 +228,17 @@ final class ToolCatalogTests: XCTestCase {
         )
     }
 
+    /// The element read is page content and says so on its own descriptor: the field a caller reads
+    /// *before* it ever parses a payload. It is the same warning the other two page reads carry, and a
+    /// caller that saw `false` here would treat page-authored element text as ours.
+    func testGetElementHandlesReturnsPageContent() throws {
+        let descriptor = try actingDescriptor("get_element_handles")
+        XCTAssertTrue(
+            descriptor.returnsPageContent,
+            "an element's text, role and position are the page's, so the descriptor must warn before the payload is parsed"
+        )
+    }
+
     // MARK: Parameterless tools
 
     func testParameterlessToolsAreTheFourThatDeclareNoArguments() throws {
@@ -243,10 +257,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: The acting verbs (M5b)
 
-    func testTheCatalogueBeyondReadOnlyIsExactlyTheseSevenInContractOrder() {
+    func testTheCatalogueBeyondReadOnlyIsExactlyTheseEightInContractOrder() {
         XCTAssertEqual(
             Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
-            "an extra or renamed verb changes what an agent may do; this pass ships exactly these seven"
+            "an extra or renamed verb changes what an agent may do; this pass ships exactly these eight"
         )
         XCTAssertEqual(
             ToolCatalog.acting.map(\.name), actingNames,
@@ -324,6 +338,7 @@ final class ToolCatalogTests: XCTestCase {
             "move_tab": ["tab_id", "to"],
             "get_page_text": ["tab_id"],
             "get_distilled_dom": ["tab_id"],
+            "get_element_handles": ["tab_id"],
             ]
         XCTAssertEqual(Set(expected.keys), Set(actingNames))
         for (name, required) in expected {
@@ -476,6 +491,40 @@ final class ToolCatalogTests: XCTestCase {
             ToolCatalog.validate("get_distilled_dom", arguments: ["tab_id": "si_1", "max_nodes": "many"]),
             .failure(.unknownValue("max_nodes", "many")),
             "a bound that is not a number is not a number, and the error must say so on the right field"
+        )
+
+        // `get_element_handles`'s bound, another **count** with another range: the schema advertises
+        // 1…1000 defaulting to 200, and the validator enforces exactly that — a mismatch would make
+        // `tools/list` a lie. The failure names `max_handles` and its own range, never `max_nodes`'.
+        let handles = try actingDescriptor("get_element_handles")
+        let maxHandles = try XCTUnwrap(schemaProperties(handles)["max_handles"] as? [String: Any])
+        XCTAssertEqual(maxHandles["type"] as? String, "integer")
+        XCTAssertEqual(maxHandles["minimum"] as? Int, 1)
+        XCTAssertEqual(maxHandles["maximum"] as? Int, 1_000, "the advertised ceiling must be the enforced one")
+        XCTAssertEqual(maxHandles["default"] as? Int, 200)
+
+        XCTAssertEqual(
+            ToolCatalog.validate("get_element_handles", arguments: ["tab_id": "si_1", "max_handles": "1"]),
+            .success(["tab_id": "si_1", "max_handles": "1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_element_handles", arguments: ["tab_id": "si_1", "max_handles": "1000"]),
+            .success(["tab_id": "si_1", "max_handles": "1000"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_element_handles", arguments: ["tab_id": "si_1", "max_handles": "1001"]),
+            .failure(.outOfRange("max_handles", 1_001, 1...1_000)),
+            "the bound must be the element count's own range, not the node count's"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_element_handles", arguments: ["tab_id": "si_1"]),
+            .success(["tab_id": "si_1", "max_handles": "200"]),
+            "an absent handle budget normalises to the advertised default"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_element_handles", arguments: ["tab_id": "si_1", "max_handles": "many"]),
+            .failure(.unknownValue("max_handles", "many")),
+            "a bound that is not a number must name max_handles, not max_nodes"
         )
     }
 

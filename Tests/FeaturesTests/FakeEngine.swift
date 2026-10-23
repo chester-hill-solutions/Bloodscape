@@ -166,6 +166,27 @@ final class FakeEngineTab: EngineTab {
         return distilledDOM
     }
 
+    /// What this page reports when its *addressable elements* are read, or `nil` for a page that never
+    /// answers. `nil` by default for the same reason the two above are.
+    var elementHandles: EngineElementHandles?
+    /// The handle budgets the controller asked for, in order — the element read's counterpart of
+    /// ``requestedNodeBudgets``, proving the bound reached the engine.
+    private(set) var requestedHandleBudgets: [Int] = []
+
+    /// Reads the fake page's addressable elements, reproducing no bound of its own.
+    ///
+    /// The real bound is applied by the page's script, which the fake cannot run, so the truncation a
+    /// report carries is the page's own word (whatever the test set on ``elementHandles``) rather than
+    /// something the fake re-derives — the same decision ``requestDistilledDOM(maxNodes:timeout:)`` made.
+    func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
+        requestedHandleBudgets.append(maxHandles)
+        if stallsReads {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        return elementHandles
+    }
+
     func load(_ url: URL) { calls.append(.load(url)) }
     func reload(ignoringCache: Bool) { calls.append(.reload(ignoringCache: ignoringCache)) }
     func stopLoading() { calls.append(.stopLoading) }

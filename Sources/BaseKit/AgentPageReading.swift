@@ -78,6 +78,34 @@ public struct AgentDistilledPage: Sendable, Equatable {
     }
 }
 
+/// What a read of a page's addressable elements came back with.
+///
+/// The acting counterpart of ``AgentDistilledPage``: where that carries the page's *shape*, this carries
+/// the elements an agent could click or type into, each with the page's own handle for it, a role, its
+/// text and its viewport box — everything `click`/`type_text` need and nothing more. Every field is
+/// page-authored (an element's text is the page's, and its position is where the page laid it out), so
+/// the tool result built from this carries `provenance: pageContent`.
+///
+/// `isTruncated` is the one fact that is ours, and it is the **read's**: it says the script stopped at
+/// the bound rather than that the page has only this many elements. Carrying it explicitly is the point
+/// of the value type — a caller handed a prefix and not told would read it as the whole list.
+///
+/// A handle is the page's own address for an element, so **handles are stable only while the DOM is**;
+/// a re-render invalidates some of them and the honest response is to re-read. That limit is documented
+/// on the tool as well, so a caller meets it before it writes the caching bug.
+public struct AgentPageElements: Sendable, Equatable {
+    /// Every addressable element the page offered, in DOM order, up to the bound the caller asked for.
+    public var elements: [EngineElementHandles.Element]
+    /// Whether the page had more addressable elements than the bound allowed, so `elements` is a
+    /// **prefix**.
+    public var isTruncated: Bool
+
+    public init(elements: [EngineElementHandles.Element], isTruncated: Bool) {
+        self.elements = elements
+        self.isTruncated = isTruncated
+    }
+}
+
 /// Why a page read could not be completed.
 ///
 /// Typed and separate from `ToolCallError`, exactly as ``AgentActionError`` is: this is the
@@ -155,4 +183,23 @@ public protocol AgentPageReading: AnyObject {
         maxNodes: Int,
         timeout: Duration
     ) async throws -> AgentDistilledPage
+
+    /// The elements of a tab's page an agent can act on, bounded to `maxHandles` elements.
+    ///
+    /// The same contract as ``agentDistilledPage(itemID:maxNodes:timeout:)`` in every respect that
+    /// matters: it throws the same typed errors (`noSuchItem`, `foreignItem`, `notAPage`, `noBrowser`,
+    /// `timedOut`), the same scope rule applies, and it must honour `timeout` itself rather than waiting
+    /// forever. What differs is *what* is read and what it is for: each element comes back with the
+    /// page's own handle for it, a role, its text and its viewport box — the raw material `click` and
+    /// `type_text` build on, not a description for a person. Like the distilled read it is bounded by a
+    /// **count** the page's script enforces, never a byte cap in transit.
+    ///
+    /// Handles are stable only while the DOM is; a re-render invalidates some of them, and the honest
+    /// response is to re-read. That limit is documented on the tool as well, so a caller meets it before
+    /// it writes the caching bug.
+    func agentPageElements(
+        itemID: SidebarItemID,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements
 }

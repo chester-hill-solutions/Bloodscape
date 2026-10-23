@@ -731,6 +731,29 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     : "Read the whole page structure."
             )
 
+        case "get_element_handles":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            // The same shape as the two reads above: the catalogue validated the id's *shape* and
+            // normalised the handle budget, and whether such a tab exists is the reader's question to
+            // answer (`noSuchItem`), not this function's.
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let maxHandles = arguments["max_handles"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("max_handles", arguments["max_handles"] ?? "(missing)")
+            }
+            let page = try readElementHandles(itemID: itemID, maxHandles: maxHandles)
+            // The stability limit is said here, in the note, and in the descriptor's summary — because it
+            // is the one thing about this payload a caller can get wrong by assuming, and the failure (a
+            // click at a stale handle) is worse than a missing field.
+            let stability = "Handles are stable only while the page's DOM is unchanged — re-read after it re-renders."
+            result = BrowserSnapshot.elementHandles(
+                tool: "get_element_handles",
+                itemID: itemID,
+                page: page,
+                note: page.isTruncated
+                    ? "Read the first \(maxHandles) addressable elements of this page; it had more. \(stability)"
+                    : "Read the whole addressable element list. \(stability)"
+            )
+
         case "wait_for_navigation":
             guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
             // The catalogue validated the id's shape and normalised the timeout; whether the tab exists
@@ -841,6 +864,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             try await pageReader.agentDistilledPage(
                 itemID: itemID,
                 maxNodes: maxNodes,
+                timeout: Self.pageReadTimeout
+            )
+        }
+    }
+
+    /// Reads a page's addressable elements, blocking this connection's thread until the page answers or
+    /// the timeout fires. The same shape and the same reasoning as ``readDistilledDOM(itemID:maxNodes:)``;
+    /// the only difference is the bound, which counts elements rather than structural nodes.
+    private func readElementHandles(itemID: SidebarItemID, maxHandles: Int) throws -> AgentPageElements {
+        guard let pageReader else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await pageReader.agentPageElements(
+                itemID: itemID,
+                maxHandles: maxHandles,
                 timeout: Self.pageReadTimeout
             )
         }
