@@ -88,7 +88,9 @@ CRAB_CDP=1 open dist/CrabScape.app          # DevTools protocol, off by default,
 
 The project's rule is that a claim names how it was checked. The tools for that:
 
-- **`./scripts/check.sh`** — the seam, the build, 663 tests.
+- **`./scripts/check.sh`** — the seam, the build, and the whole suite. §3 carries the count and the gate
+  keeps it honest; it is not repeated here, because a number written in two places is a number that
+  drifts, and this repo has already shipped a stale count once.
 - **A text-protocol probe**: `.build/debug/crab-mcp` is a thin stdio↔socket proxy, so a few lines of Node
   can send `initialize` / `tools/list` / `tools/call` and read real answers (`FIELD-NOTES-2.md` has a
   working probe).
@@ -141,8 +143,9 @@ Five invariants, each of which is **enforced by something that runs**, not by co
 
 ## 3. State, measured
 
-Repo: 26 commits, 67 source files (~16.4k lines), 41 test files, **663 tests green** (`check.sh`), **16
-MCP tools**, **6 event types**. Measured today; the count gate makes the test figure self-correcting.
+Repo: 33 commits, 71 source files (~17.7k lines), 52 test files, **728 tests green** (`check.sh`), **17 MCP
+tools**, **6 event types**. Measured at the end of Wave 1 (§8). The count gate makes the test figure
+self-correcting, so a number that goes stale here fails the build rather than misleading a reader.
 
 | Subsystem | State | How it is known |
 |---|---|---|
@@ -185,12 +188,13 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 - **Now:** sidebar in three tiers (favourites/pinned/unpinned); spaces owning their own tabs *and* panes
   *and* profile; per-pane width; archive ("close ≠ quit") with ⌘Z; space switcher; ⌘W; **⌃⇥/⌃⇧⇥**; new tab
   focuses the address bar; pin/unpin; move to favourites.
-- **Missing:** **⌘1–⌘9**; drag to reorder **anywhere** (there is no `onDrag`/`onMove`/`NSDragging` in the
-  repo at all — so no tab reorder, no drag-to-split, no file drop); **folders** (the commands exist,
-  the concept does not); tab search (⌘⇧A); duplicate tab; "close others"/"close to the right"; tab
-  **mute** and an audible indicator; split-view extras (`expandSplitPane`, `separateFromSplit`);
-  space rename / reorder / manage / **theming** (`SpaceTheme` exists in the model and nothing uses it);
-  sidebar width/position; tab previews on hover; a visual "this tab is loading" beyond the button glyph.
+- **Missing:** drag to reorder **anywhere** (there is no `onDrag`/`onMove`/`NSDragging` in the repo at
+  all — so no tab reorder, no drag-to-split, no file drop); **folders** (the commands exist, the concept
+  does not); tab search (⌘⇧A); duplicate tab; "close others"/"close to the right"; an **audible
+  indicator** (**[kit]** there is no "is playing" signal, so it is not buildable — mute is, and landed);
+  split-view extras (`expandSplitPane`, `separateFromSplit`); space rename / reorder / manage /
+  **theming** (`SpaceTheme` exists in the model and nothing uses it); sidebar width/position; tab previews
+  on hover; a visual "this tab is loading" beyond the button glyph.
 - **Needs:** model work for folders; undoable reorder edits; a theming surface; a tab-search overlay
   (the palette's plumbing already searches tabs).
 - **Bar:** the sidebar should be *better than a tab strip* — which is Arc's whole bet — or it is just an
@@ -208,28 +212,30 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### D. Find, and interacting with the page
 
-- **Now:** **nothing** for find. Right-click uses CEF's **default** context menu (link actions included),
+- **Now:** find in page — ⌘F / ⌘G / ⇧⌘G over `EngineTab.find`, with **no match count**, because the kit
+  exposes no result callback and a fabricated "2 of 7" would be worse than none. Dismissal is a
+  best-effort empty search: the kit exposes no `StopFinding`, so whether the highlight clears is not
+  observable at the seam. Right-click still uses CEF's **default** context menu (link actions included),
   unmodified.
-- **Missing:** **find-in-page** with ⌘F / ⌘G / ⇧⌘G — **[kit]** `CefBrowser.find(_:forward:matchCase:)` exists
-  but **there is no result callback**, so "1 of 7" is not implementable; the honest UI is "Next" with no
-  count. A context-menu **policy** (our own menu: Open in new tab, Copy link, Search selection, Mute site,
-  Inspect); selection-driven actions; "Copy link"; view-source wiring (`view-source:` is in the known
+- **Missing:** a context-menu **policy** (our own menu: Open in new tab, Copy link, Search selection, Mute
+  tab, Inspect); selection-driven actions; "Copy link"; view-source wiring (`view-source:` is in the known
   scheme list — unverified end to end); print **[kit]** absent; Save Page As **[kit]** no page-save API
   (would need a resource download path).
-- **Needs:** a find bar + a seam method; a context-menu decision; a decision to release ⌘F/⌘G/⇧⌘G and
-  ⌘P/⌘S or implement them (they are currently **dead shortcuts** — see §5).
+- **Needs:** a context-menu decision — and a live check of the find bar. Its focus path and the
+  highlight-clearing on dismissal are compile-verified and model-tested but **no window was launched to
+  confirm them**, which is the first item in §8 for exactly that reason.
 
 ### E. Media
 
-- **Now:** **nothing.** No mute, no indicator, no fullscreen, no PiP, no autoplay policy.
-- **Missing:** tab mute (**[kit]** `isAudioMuted` get/set — buildable today); **site** mute; **audio
-  indicator** and **auto-mute** (**[kit]** no "is playing" signal and `cef_audio_handler_t` is not
-  surfaced — **not buildable**, so the `is_audible` field in the model and in the agent payload is a claim
-  nothing can populate and should be deleted or documented); video **fullscreen with two scopes** and
-  **Picture-in-Picture** (both planned in `ROADMAP.md` §M6 — and **[kit]** `browser(_:didChangeFullscreen:)`
-  exists, so *page* fullscreen is reachable **without** whole-window fullscreen); media keys / Now Playing
-  integration; camera and microphone **permission prompts** (the plumbing exists, the UI does not);
-  screen sharing.
+- **Now:** tab **mute** — `cmd.muteTab` over `EngineTab.isMuted`/`setMuted`, with a context-menu row.
+  Engine state only, never mirrored into the model, because the model cannot keep that promise.
+- **Missing:** **site** mute; an **audio indicator** and **auto-mute** (**[kit]** no "is playing" signal
+  and `cef_audio_handler_t` is not surfaced — **not buildable**; the `is_audible` payload field was
+  therefore *removed* rather than reported as a permanent `false`); video **fullscreen with two scopes**
+  and **Picture-in-Picture** (both planned in `ROADMAP.md` §M6 — and **[kit]**
+  `browser(_:didChangeFullscreen:)` exists, so *page* fullscreen is reachable **without** whole-window
+  fullscreen); media keys / Now Playing integration; camera and microphone **permission prompts** (the
+  plumbing exists, the UI does not); screen sharing.
 - **Needs:** permission UI first — it gates camera/mic/geolocation and is a trust surface an agent-facing
   browser cannot skip.
 
@@ -283,12 +289,12 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 - **Now:** a settings overlay (general/search/privacy/downloads/agent/advanced/about), a ⌘K palette that
   searches commands **and** tabs **and** history, a menu bar generated from the registry, status-bar
   notes, and **unimplemented commands drawn disabled rather than hidden** (a deliberate honesty choice).
-- **Missing:** `essentialKeyboardShortcuts` (a cheat-sheet — and it should be **generated from the
-  catalogue** so it cannot advertise a dead key, which is the trap the dead shortcuts fell into);
-  `toggleToolbar`; settings search; per-setting help; appearance/theme; an About panel with versions;
+- **Now (added this wave):** `essentialKeyboardShortcuts` — a cheat-sheet **generated from the catalogue**,
+  so it cannot advertise a key that does nothing — and `toggleToolbar`.
+- **Missing:** settings search; per-setting help; appearance/theme; an About panel with versions;
   reset-to-defaults; a first-run experience (there is none — the app opens with one blank tab).
-- **Bar:** the palette is the single best surface in the app; a first-run tour and a generated cheat-sheet
-  would make the shortcuts discoverable instead of folklore.
+- **Bar:** the palette is the single best surface in the app; the generated cheat-sheet now covers what the
+  menu bar does, and a first-run tour is the gap that remains.
 
 ### K. Accessibility and localization
 
@@ -382,8 +388,10 @@ Things that were **not** recorded anywhere before, found by enumerating rather t
 4. **Nothing is logged and nothing is measured.** No `Logger`, no metrics, no crash reporting — so the
    first performance or stability claim anyone makes will be a guess, and guesses are what this repo
    normally refuses to write down.
-5. **`is_audible` is a field nothing can populate** (no audio-playing signal in the kit), and it is
-   reported to agents as fact.
+5. **`is_audible` was reported to agents as fact while nothing could populate it** (the kit exposes mute
+   but no "is playing" signal). **Removed from the payload**, with the model slot kept and the reasoning
+   written at `TabContent.isAudible`. The test now asserts the field's *absence*, so re-adding it fails
+   rather than shipping — and mute, which the kit *does* expose, landed in its place.
 6. **There is no LICENSE file**, and no privacy statement — which matters more than usual for a browser
    whose selling point is that a program can drive it.
 7. **One agent client at a time** on the tier-1 socket, with no client identity in the audit log.
@@ -455,7 +463,14 @@ Every one of these was measured the hard way. They are here so they are not re-l
    trusted agent at a time? The transport and the audit log both need to know.
 5. **How do we learn about crashes** with no telemetry? Opt-in crash reports, a local log a person can
    attach, or nothing.
-6. **What is the first-run experience?** Today: one blank tab and a menu of 35 disabled items.
+6. **What is the first-run experience?** Today: one blank tab and a menu of 27 disabled items.
+7. **Are ⌃⇥ and ⌘1…⌘9 the same list?** They are **not**, and this is the one product decision Wave 1
+   surfaced and left open. ⌃⇥ cycles **panes** (`cycleTab`) and deliberately says "Only one tab" when a
+   space has one; ⌘1…⌘9 name **sidebar rows** (`selectTab(at:)`, the unpinned tier). With one pane and five
+   tabs the two therefore disagree, and a Chrome user will press ⌃⇥ and be told there is only one tab. Both
+   behaviours are documented in the code and cross-referenced from each other. The choice is either that
+   **⌃⇥ cycles tabs** — and pane focus wants its own binding when splits mature — or that a numbered key
+   does not address the sidebar tier in this browser's model. Neither is wrong; leaving them disagreeing is.
 
 ---
 
@@ -464,21 +479,27 @@ Every one of these was measured the hard way. They are here so they are not re-l
 Chosen so each one is small, verifiable, and either removes a lie or makes the product demonstrably better.
 The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
 
-1. **Find in page** (⌘F/⌘G/⇧⌘G) — the most-missed feature, and it clears three dead shortcuts. No match
-   count: the kit cannot report one, so the UI must not pretend.
-2. **⌘1–⌘9** tab selection — cheap, and muscle memory.
-3. **The history scoping decision** (§7.1), then whatever it implies — a boundary gap is worth more than a
-   feature.
-4. **Tab audio: mute** (+ delete or document `is_audible`, which currently lies).
-5. **`get_distilled_dom`** — the agent read family begins, and it reuses a proven mechanism.
-6. **The generated shortcuts cheat-sheet** — makes the shortcuts discoverable, and cannot advertise a dead
-   key by construction.
-7. **The page context menu** — our own menu instead of CEF's default.
-8. **Permission prompts** — the trust surface camera/mic/geolocation need, and a prerequisite for §E.
-9. **A measurement harness** — cold start, idle memory, memory per tab. Three numbers before any
-   performance claim.
-10. **The signing certificate** — the only item that unblocks a whole column (keychain, passwords,
-    sandboxing, notarization, distribution).
+1. **Verify Wave 1 in a running window.** The one item no agent can do: launch the app and confirm the find
+   bar receives focus, ⌘1–⌘9, mute and the toolbar toggle do what they say, the cheat-sheet and the sidebar
+   reveal render, and `get_distilled_dom` returns real structure from a real page (`spike/tools/cdp-drive.mjs`
+   is the page-level check). Everything below is worth less than this, because until it is done a dozen
+   landed claims are reasoned rather than measured.
+2. **The ⌃⇥ / ⌘1…⌘9 fork** (§7.7) — decide it, then make the two keys agree.
+3. **Addressable element handles** (S13). The hard part is *stability across calls*, and that is the part to
+   design before writing any of it.
+4. **`click` / `type_text`** (S14) over those handles, with the CEF-free input event type the seam needs.
+   This is where the browser becomes competitive with Playwright.
+5. **The page context menu** — our own, instead of CEF's default.
+6. **Permission prompts** — the trust surface camera, microphone and geolocation need, and a prerequisite
+   for §E.
+7. **A measurement harness** — cold start, idle memory, memory per tab. Three numbers before any performance
+   claim, because §5.4 says nothing is measured today.
+8. **The signing certificate** — the only item that unblocks a whole column (keychain, passwords,
+   sandboxing, notarization, distribution).
+9. **`wait_for_selector` / `wait_for_load_state`** (S15) — falls out of S13 for free; the load-state
+   vocabulary does not.
+10. **The extensions spike** — the one answer that could change the engine decision, and therefore must not
+    be promised before it exists.
 
 ---
 
