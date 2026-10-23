@@ -1,0 +1,221 @@
+import BaseKit
+import EngineBridge
+import Foundation
+import Testing
+
+#if canImport(Darwin)
+import Darwin
+#endif
+
+@testable import AgentSurface
+
+/// The events channel: how an event is framed, how it fans out, and **which events may be published at
+/// all**.
+///
+/// The last of those is the one that matters most. The channel is subject to §6's boundary like every
+/// other part of the surface: an agent that cannot read the user's page title must not be *told* it
+/// when the title changes either, so the routing rule is asserted here rather than assumed.
+@Suite("Agent events — framing, fan-out and routing")
+struct AgentEventTests {
+
+    // MARK: Framing
+
+    @Test("an event frames as one JSON-RPC notification, with ids as strings and its provenance")
+    func framing() throws {
+        let json = AgentEvent.tabCreated(TabCreatedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            spaceID: SpaceID(rawValue: "sp_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            url: "https://a.example/",
+            title: "A"
+        )).notificationJSON()
+
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        #expect(object["jsonrpc"] as? String == "2.0")
+        #expect(object["method"] as? String == "notifications/crab/tab_created")
+        #expect(object["id"] == nil, "a notification owes no reply, so it carries no id")
+
+        let params = try #require(object["params"] as? [String: Any])
+        #expect(params["provenance"] as? String == "pageContent")
+
+        let data = try #require(params["data"] as? [String: Any])
+        // The whole reason the shape is written out by hand: the id types' synthesised `Codable` emits
+        // `{"rawValue": …}`, which is a persistence detail and a poor thing to hand a client.
+        #expect(data["tab_id"] as? String == "si_a", "ids must be strings on the wire, not {rawValue} objects")
+        #expect(data["space_id"] as? String == "sp_a")
+        #expect(data["profile_id"] as? String == "pf_a")
+        #expect(data["url"] as? String == "https://a.example/")
+    }
+
+    @Test("load_failed always says whether it was a refusal or a failure")
+    func blockedIsAlwaysExplicit() {
+        let blocked = AgentEvent.loadFailed(LoadFailedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            url: "https://ads.example/",
+            blocked: true
+        )).notificationJSON()
+        #expect(blocked.contains("\"blocked\":true"))
+        #expect(blocked.contains("notifications/crab/load_failed"))
+
+        let failed = AgentEvent.loadFailed(LoadFailedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            url: "https://x.example/",
+            code: -2,
+            message: "net down",
+            blocked: false
+        )).notificationJSON()
+        #expect(failed.contains("\"blocked\":false"), "a failure must not be inferable only from a missing code")
+        #expect(failed.contains("\"code\":-2"))
+    }
+
+    @Test("an ids-only event reports appState; one carrying page values reports pageContent")
+    func provenanceReflectsContents() {
+        let closed = AgentEvent.tabClosed(TabClosedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            spaceID: SpaceID(rawValue: "sp_a"),
+            profileID: EngineProfileID(rawValue: "pf_a")
+        ))
+        #expect(closed.provenance == .appState)
+
+        let started = AgentEvent.navigationStarted(NavigationEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            url: "https://x.example/",
+            title: ""
+        ))
+        #expect(started.provenance == .pageContent, "a URL is page-authored, so the event is page content")
+    }
+
+    @Test("the SSE frame wraps the notification in a data line and ends with a blank line")
+    func sseFraming() {
+        let frame = AgentEvent.spaceChanged(SpaceChangedEvent(
+            windowID: WindowID(rawValue: "ws_a"),
+            spaceID: SpaceID(rawValue: "sp_a"),
+            profileID: EngineProfileID(rawValue: "pf_a")
+        )).sseFrame()
+        #expect(frame.hasPrefix("event: message\ndata: "))
+        #expect(frame.hasSuffix("\n\n"))
+    }
+
+    // MARK: Fan-out
+
+    private func streamPair() -> (stream: HTTPEventStream, peer: Int32) {
+        var descriptors: [Int32] = [-1, -1]
+        _ = Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors)
+        let stream = HTTPEventStream(
+            queue: DispatchQueue(label: "crab.test.event-stream"),
+            heartbeat: 60,
+            maxLifetime: 60
+        )
+        stream.attach(fd: descriptors[0])
+        return (stream, descriptors[1])
+    }
+
+    private static func readSome(_ fd: Int32, seconds: TimeInterval = 1) -> String {
+        var timeout = timeval(tv_sec: Int(seconds), tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = Darwin.read(fd, &chunk, chunk.count)
+            if count > 0 { out.append(contentsOf: chunk[0..<count]); continue }
+            break
+        }
+        return String(data: out, encoding: .utf8) ?? ""
+    }
+
+    @Test("publish reaches every open stream")
+    func publishFansOut() {
+        let broadcaster = AgentEventBroadcaster()
+        let a = streamPair(); defer { Darwin.close(a.peer) }
+        let b = streamPair(); defer { Darwin.close(b.peer) }
+        broadcaster.subscribe(sessionID: "ms_1", stream: a.stream)
+        broadcaster.subscribe(sessionID: "ms_2", stream: b.stream)
+        #expect(broadcaster.openStreamCount == 2)
+
+        broadcaster.publish("event: message\ndata: {\"x\":1}\n\n")
+        #expect(Self.readSome(a.peer).contains("\"x\":1"))
+        #expect(Self.readSome(b.peer).contains("\"x\":1"))
+    }
+
+    @Test("unsubscribe closes the stream and forgets it")
+    func unsubscribeCloses() {
+        let broadcaster = AgentEventBroadcaster()
+        let a = streamPair()
+        broadcaster.subscribe(sessionID: "ms_1", stream: a.stream)
+        broadcaster.unsubscribe(sessionID: "ms_1")
+
+        #expect(broadcaster.openStreamCount == 0)
+        #expect(Self.readSome(a.peer) == "", "the client should see EOF, not a live socket")
+        Darwin.close(a.peer)
+    }
+
+    /// A session that reopens its stream replaces the old one — and the old stream's own close must not
+    /// evict the stream that replaced it. Getting this wrong drops a live subscriber silently, which is
+    /// exactly the kind of "worked until it didn't" this codebase keeps finding.
+    @Test("replacing a session's stream is identity-checked, so the old close cannot evict the new one")
+    func replacementIsIdentityChecked() {
+        let broadcaster = AgentEventBroadcaster()
+        let old = streamPair(); defer { Darwin.close(old.peer) }
+        let fresh = streamPair(); defer { Darwin.close(fresh.peer) }
+
+        broadcaster.subscribe(sessionID: "ms_1", stream: old.stream)
+        broadcaster.subscribe(sessionID: "ms_1", stream: fresh.stream)   // closes `old`
+
+        #expect(broadcaster.openStreamCount == 1, "the replaced stream must not have taken the new one with it")
+        broadcaster.publish("event: message\ndata: {\"y\":2}\n\n")
+        #expect(Self.readSome(fresh.peer).contains("\"y\":2"), "the live stream must still receive")
+    }
+
+    // MARK: Routing (the boundary on the event channel)
+
+    private func makeState(agentTabCount: Int = 0) -> AgentSurfaceState {
+        let userProfile = EngineProfileID.mint()
+        var workspace = Workspace.bootstrap(defaultProfileID: userProfile)
+        let agentProfile = EngineProfileID.mint()
+        workspace.profiles.append(
+            Profile(id: agentProfile, name: "Agent", isIncognito: true, isAgentProfile: true)
+        )
+        workspace.windows[0].spaces.append(Space(title: "Agent", profileID: agentProfile))
+        return AgentSurfaceState(
+            workspace: workspace,
+            history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            activeWindowID: workspace.windows[0].id
+        )
+    }
+
+    @Test("a change in the agent's own profile is published; one in the user's is not")
+    func routingIsScopedToTheAgentProfile() throws {
+        let state = makeState()
+        let agent = try #require(state.workspace.agentProfileID)
+        let user = try #require(state.workspace.defaultProfileID)
+        #expect(agent != user, "the test assumes the two profiles differ")
+
+        let inAgent = AgentEvent.tabClosed(TabClosedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"), spaceID: SpaceID(rawValue: "sp_a"), profileID: agent
+        ))
+        let inUser = AgentEvent.tabClosed(TabClosedEvent(
+            tabID: SidebarItemID(rawValue: "si_b"), spaceID: SpaceID(rawValue: "sp_u"), profileID: user
+        ))
+
+        #expect(AgentSurfaceHost.shouldPublish(inAgent, state: state))
+        #expect(!AgentSurfaceHost.shouldPublish(inUser, state: state),
+                "the user's changes must not reach the agent — an event channel would be a hole in §6")
+    }
+
+    @Test("with no agent profile nothing is published — fail closed, like the tools")
+    func routingFailsClosedWithoutAnAgentProfile() {
+        var state = makeState()
+        state.workspace.profiles.removeAll { $0.isAgentProfile }
+
+        let anyEvent = AgentEvent.tabClosed(TabClosedEvent(
+            tabID: SidebarItemID(rawValue: "si_a"),
+            spaceID: SpaceID(rawValue: "sp_a"),
+            profileID: EngineProfileID(rawValue: "pf_whatever")
+        ))
+        #expect(!AgentSurfaceHost.shouldPublish(anyEvent, state: state))
+    }
+}

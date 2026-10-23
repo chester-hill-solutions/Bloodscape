@@ -1,3 +1,5 @@
+import BaseKit
+import EngineBridge
 import Foundation
 import Testing
 
@@ -107,10 +109,14 @@ struct LoopbackHTTPTransportTests {
     }
 
     /// A listener on an ephemeral port with a recording call handler.
+    ///
+    /// `events` is a parameter rather than constructed internally so a test can *publish* through the
+    /// same broadcaster the listener fans out from — which is the only way to exercise the stream.
     static func makeServer(
         maxSessions: Int = HTTPSessionTable.defaultMaxSessions,
         requestsPerMinute: Int = HTTPSessionTable.defaultRequestsPerMinute,
         idleTimeout: TimeInterval = 5,
+        events: AgentEventBroadcaster = AgentEventBroadcaster(),
         calls: @escaping @Sendable (String) -> Void = { _ in }
     ) throws -> LoopbackHTTPServer {
         let server = try LoopbackHTTPServer(
@@ -120,6 +126,7 @@ struct LoopbackHTTPTransportTests {
                 requestsPerMinute: requestsPerMinute,
                 idleTimeout: idleTimeout
             ),
+            events: events,
             tools: ToolCatalog.readOnly,
             call: { name, arguments in
                 calls(name)
@@ -460,20 +467,144 @@ struct LoopbackHTTPTransportTests {
         #expect(response.status == 404)
     }
 
-    @Test("GET /mcp with a live session is refused with Allow, because SSE is deferred")
-    func getMCPIs405() throws {
+    // MARK: The server-to-client stream (AGENT-SURFACE §5)
+
+    /// Opens the `GET /mcp` stream by hand and returns the socket once the response **head** is read,
+    /// so the test can then read frames as they are published.
+    ///
+    /// Deliberately not `send()`: that helper reads to EOF, and a stream's whole point is that it has
+    /// no EOF until it is closed — a test using `send()` here would hang until the socket timeout and
+    /// then assert on a head it had already thrown away.
+    static func openStream(port: Int, sessionID: String) throws -> (fd: Int32, head: String) {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Failure.socket }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(port).bigEndian
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                Darwin.connect(fd, generic, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else {
+            Darwin.close(fd)
+            throw Failure.connect(errno)
+        }
+
+        let request = """
+        GET /mcp HTTP/1.1\r
+        Host: 127.0.0.1:\(port)\r
+        Authorization: Bearer \(token)\r
+        Mcp-Session-Id: \(sessionID)\r
+        Connection: close\r
+        \r
+
+        """
+        _ = [UInt8](request.utf8).withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+
+        var head = Data()
+        var byte = [UInt8](repeating: 0, count: 1)
+        while head.range(of: Data("\r\n\r\n".utf8)) == nil {
+            let count = Darwin.read(fd, &byte, 1)
+            guard count > 0 else { break }
+            head.append(byte[0])
+        }
+        return (fd, String(data: head, encoding: .utf8) ?? "")
+    }
+
+    /// Reads whatever arrives within a short budget — the frame a publish produced, or "" at EOF.
+    static func readSome(fd: Int32, seconds: TimeInterval = 1.0) -> String {
+        var timeout = timeval(tv_sec: Int(seconds), tv_usec: suseconds_t((seconds - Double(Int(seconds))) * 1_000_000))
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = Darwin.read(fd, &chunk, chunk.count)
+            if count > 0 {
+                out.append(contentsOf: chunk[0..<count])
+                continue
+            }
+            break
+        }
+        return String(data: out, encoding: .utf8) ?? ""
+    }
+
+    @Test("GET /mcp opens a stream — 200, text/event-stream, and no CORS header either")
+    func getMCPOpensAStream() throws {
         let server = try Self.makeServer()
         defer { server.stop() }
+        let sessionID = try #require(try Self.send(port: server.port, Self.request(port: server.port)).headers["mcp-session-id"])
 
-        let initialize = try Self.send(port: server.port, Self.request(port: server.port))
-        let sessionID = try #require(initialize.headers["mcp-session-id"])
+        let stream = try Self.openStream(port: server.port, sessionID: sessionID)
+        defer { Darwin.close(stream.fd) }
 
-        let response = try Self.send(
+        #expect(stream.head.contains("200 OK"), "head: \(stream.head)")
+        #expect(stream.head.lowercased().contains("text/event-stream"))
+        // The fifth non-negotiable does not get a day off because the response is long-lived.
+        #expect(!stream.head.lowercased().contains("access-control"), "a CORS header leaked onto the stream")
+    }
+
+    @Test("a published event arrives on the open stream, framed as a JSON-RPC notification")
+    func publishedEventArrives() throws {
+        let events = AgentEventBroadcaster()
+        let server = try Self.makeServer(events: events)
+        defer { server.stop() }
+        let sessionID = try #require(try Self.send(port: server.port, Self.request(port: server.port)).headers["mcp-session-id"])
+
+        let stream = try Self.openStream(port: server.port, sessionID: sessionID)
+        defer { Darwin.close(stream.fd) }
+
+        let frame = AgentEvent.spaceChanged(SpaceChangedEvent(
+            windowID: WindowID(rawValue: "ws_a"),
+            spaceID: SpaceID(rawValue: "sp_a"),
+            profileID: EngineProfileID(rawValue: "pf_a")
+        )).sseFrame()
+        events.publish(frame)
+
+        let received = Self.readSome(fd: stream.fd)
+        #expect(received.contains("data:"), "not an SSE frame: \(received)")
+        #expect(received.contains("notifications/crab/space_changed"), "wrong method: \(received)")
+        #expect(received.contains("\"provenance\":\"appState\""), "provenance missing: \(received)")
+        #expect(received.contains("\"space_id\":\"sp_a\""), "payload missing: \(received)")
+    }
+
+    @Test("DELETE ends the session's stream as well as its id")
+    func deleteEndsTheStream() throws {
+        let events = AgentEventBroadcaster()
+        let server = try Self.makeServer(events: events)
+        defer { server.stop() }
+        let sessionID = try #require(try Self.send(port: server.port, Self.request(port: server.port)).headers["mcp-session-id"])
+        let stream = try Self.openStream(port: server.port, sessionID: sessionID)
+        defer { Darwin.close(stream.fd) }
+        #expect(events.openStreamCount == 1)
+
+        let ended = try Self.send(
             port: server.port,
-            Self.request(port: server.port, method: "GET", path: "/mcp", extraHeaders: ["Mcp-Session-Id": sessionID], body: "")
+            Self.request(port: server.port, method: "DELETE", extraHeaders: ["Mcp-Session-Id": sessionID], body: "")
         )
-        #expect(response.status == 405)
-        #expect(response.headers["allow"]?.contains("POST") == true)
+        #expect(ended.status == 204)
+        #expect(events.openStreamCount == 0, "a revoked session left its stream open — revocation in name only")
+        #expect(Self.readSome(fd: stream.fd, seconds: 1) == "", "the client should see EOF")
+    }
+
+    @Test("the kill switch ends an open stream too")
+    func killSwitchEndsTheStream() throws {
+        let events = AgentEventBroadcaster()
+        let server = try Self.makeServer(events: events)
+        defer { server.stop() }
+        let sessionID = try #require(try Self.send(port: server.port, Self.request(port: server.port)).headers["mcp-session-id"])
+        let stream = try Self.openStream(port: server.port, sessionID: sessionID)
+        defer { Darwin.close(stream.fd) }
+        #expect(events.openStreamCount == 1)
+
+        server.disconnectAllClients()
+        #expect(events.openStreamCount == 0)
+        #expect(Self.readSome(fd: stream.fd, seconds: 1) == "", "the client should see EOF")
     }
 
     @Test("DELETE ends a session, and the same id is refused afterwards")

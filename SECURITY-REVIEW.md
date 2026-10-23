@@ -274,6 +274,15 @@ socket (`swift test --filter LoopbackHTTPTransportTests`):
   (`AuditLog.swift`). `targetIDs` are recorded verbatim, which is safe because ids are
   prefix-validated at the boundary (`ToolCatalog.swift:428-431`).
 - **Tier-1 socket** is `chmod 0600` and unlinked on stop (`UnixSocketChannel.swift:246, 258`).
+- **The event stream (`GET /mcp`) is held to the same four non-negotiables** — added when M5b's events
+  landed, and checked on the *stream*, not only on short responses: it is loopback-only, it requires the
+  token and a live session, it carries **no `Access-Control-*` header** (asserted directly on the stream
+  head), and it refuses chunked *requests* exactly as the rest of the server does. It is bounded three
+  ways against being the resource an attacker wants: a heartbeat, a maximum lifetime, and an immediate
+  close on the kill switch or the session's `DELETE`. The one structural risk the roadmap flagged — a
+  response outliving its request, against a transport whose shape is "one request per connection" — is
+  reconciled by handing over a `dup` of the descriptor, so the connection still serves exactly one
+  request; nothing about the accept loop, the framing or the no-pipelining rule changed.
 
 ## What was not reviewed
 
@@ -291,5 +300,6 @@ socket (`swift test --filter LoopbackHTTPTransportTests`):
 ```sh
 ./scripts/check.sh                                   # all gates, including the transport's own tests
 swift test --filter LoopbackHTTPTransportTests       # the four non-negotiables, over a real socket
-swift test --filter AgentScopeTests                  # SR-2 as a recorded known issue (3) + the control
+swift test --filter AgentEvent                        # framing, fan-out, routing, and the stream itself
+swift test --filter AgentScope                        # SR-1/SR-2 wiring and the acting-verb scope
 ```

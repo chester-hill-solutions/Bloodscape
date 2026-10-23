@@ -144,8 +144,31 @@ public final class BrowserController {
 
     public private(set) var history: HistoryStore
     public private(set) var downloads: DownloadStore
+
+    /// Where browser-level changes are announced (`AGENT-SURFACE.md` §5).
+    ///
+    /// A settable seam rather than an `init` parameter, because the composition root builds the
+    /// controller *before* the surface that consumes events (the surface needs the controller for its
+    /// tools). Nil is the normal state of a build with no agent surface, and every report is a no-op
+    /// then — the surface is removable (§9), so this must not be a required dependency.
+    public var eventReporter: (any AgentEventReporting)?
+
     /// Guards against recording the same page repeatedly while a load settles.
     private var lastRecordedURL: URL?
+
+    /// Announces a change, if anything is listening. One funnel, so an event is never built for a
+    /// reporter that does not exist and a new event site cannot forget the nil check.
+    private func report(_ event: AgentEvent) {
+        eventReporter?.agentEvent(event)
+    }
+
+    /// The profile a change happened in, which is what routes the notification (§6). `nil` where the
+    /// space cannot be resolved means the event is dropped rather than sent to the wrong profile —
+    /// fail closed, the same rule the tools follow.
+    private func profileHosting(_ itemID: SidebarItemID) -> (profile: EngineProfileID, space: SpaceID)? {
+        guard let space = workspace.spaceContaining(item: itemID) else { return nil }
+        return (space.profileID, space.id)
+    }
 
     /// History matches for the current query, most relevant first.
     public var historyResults: [HistoryEntry] {
@@ -455,11 +478,24 @@ public final class BrowserController {
         // *with* one is honoured as given — including the URL a page asked for on `target=_blank`.
         let target = url ?? settings.newTabURL
 
+        // Captured before the edit so the created item can be identified after it — `openTab` returns
+        // nothing because the UI does not need the id, while the event does.
+        let existing = Set(workspace.space(spaceID)?.allItems.map(\.id) ?? [])
+
         guard undoStack.perform(OpenTabEdit(spaceID: spaceID, url: target, tier: tier), on: &workspace) else {
             note("Could not open a tab")
             return
         }
         persist()
+        if let created = workspace.space(spaceID)?.allItems.first(where: { !existing.contains($0.id) }) {
+            report(.tabCreated(TabCreatedEvent(
+                tabID: created.id,
+                spaceID: spaceID,
+                profileID: workspace.space(spaceID)?.profileID ?? defaultProfileID,
+                url: created.url?.absoluteString,
+                title: created.title
+            )))
+        }
         guard let target else {
             // A new tab with no address is a blank white pane. Putting the cursor in the address bar
             // is the whole difference between "ready" and "is it broken?" — every browser does it and
@@ -509,6 +545,16 @@ public final class BrowserController {
 
         if itemID == activePane?.itemID {
             omniboxText = Omnibox.displayString(for: url)
+        }
+
+        // The act loop's "I asked for this, now I wait" half. Emitted from *our* navigation intent
+        // rather than from the engine's loading transition, so it means "this program asked for it";
+        // a navigation the *page* started reports its finish but not its start, which is the honest
+        // boundary of what this hook knows.
+        if let host = profileHosting(itemID) {
+            report(.navigationStarted(NavigationEvent(
+                tabID: itemID, profileID: host.profile, url: url.absoluteString, title: ""
+            )))
         }
     }
 
@@ -824,7 +870,11 @@ public final class BrowserController {
         // The browser goes with the pane. Undo re-creates it from the stored address rather than
         // resurrecting a torn-down one, which is why `ClosePaneEdit.revert` clears the handle.
         // Look the item up through *this* pane: the active pane is not necessarily the one going.
-        if let itemID = panes.first(where: { $0.id == paneID })?.itemID, let tab = tabsByItem[itemID] {
+        // The hosting space is resolved *before* the archive, because after it the item is gone from
+        // the sidebar and there is no longer a space to name in the event.
+        let closing = panes.first(where: { $0.id == paneID })?.itemID
+        let closingHost = closing.flatMap(profileHosting)
+        if let itemID = closing, let tab = tabsByItem[itemID] {
             tab.close()
             tabsByItem[itemID] = nil
             itemByTab[tab.id] = nil
@@ -835,6 +885,9 @@ public final class BrowserController {
             return
         }
         persist()
+        if let closing, let host = closingHost {
+            report(.tabClosed(TabClosedEvent(tabID: closing, spaceID: host.space, profileID: host.profile)))
+        }
         note("Archived — \(panes.count) pane\(panes.count == 1 ? "" : "s") left")
     }
 
@@ -878,6 +931,9 @@ public final class BrowserController {
         // exactly the tell that nothing switched.
         omniboxText = Omnibox.displayString(for: activeItem?.url)
         persist()
+        if let profile = workspace.space(spaceID)?.profileID {
+            report(.spaceChanged(SpaceChangedEvent(windowID: windowID, spaceID: spaceID, profileID: profile)))
+        }
         note("Space: \(workspace.space(spaceID)?.title ?? "—")")
     }
 
@@ -1079,6 +1135,8 @@ extension BrowserController: EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, didUpdate state: EngineNavigationState) {
         guard let itemID = itemByTab[tab.id] else { return }
         var live = liveState[itemID] ?? LiveTabState()
+        // Read before it is overwritten: the settle event fires on the true→false edge of `isLoading`.
+        let wasLoading = live.isLoading
         live.title = state.title
         live.url = state.url
         live.isLoading = state.isLoading
@@ -1100,6 +1158,14 @@ extension BrowserController: EngineTabDelegate {
             recordVisit(url, title: state.title)
         }
 
+        // The settle transition: a load that was in progress has stopped. Emitted on the *edge*, so a
+        // page that reports many settled states produces one `navigation_finished`, not one per tick.
+        if wasLoading, !state.isLoading, let host = profileHosting(itemID) {
+            report(.navigationFinished(NavigationEvent(
+                tabID: itemID, profileID: host.profile, url: state.url?.absoluteString, title: state.title
+            )))
+        }
+
         if itemID == activePane?.itemID {
             omniboxText = Omnibox.displayString(for: state.url)
         }
@@ -1108,6 +1174,16 @@ extension BrowserController: EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, didFail failure: EngineLoadFailure) {
         guard let itemID = itemByTab[tab.id] else { return }
         liveState[itemID, default: LiveTabState()].failure = failure
+        if let host = profileHosting(itemID) {
+            report(.loadFailed(LoadFailedEvent(
+                tabID: itemID,
+                profileID: host.profile,
+                url: failure.url,
+                code: failure.code,
+                message: failure.message,
+                blocked: false
+            )))
+        }
     }
 
     public func engineTabDidClose(_ tab: any EngineTab) {
@@ -1163,6 +1239,17 @@ extension BrowserController: EngineTabDelegate {
         // indistinguishable from one that is broken — and once an agent can drive navigation,
         // "this was blocked" is precisely the event that must not be swallowed.
         note("Blocked \(request.url.host() ?? request.url.absoluteString)")
+        // The other half of §5's "blocked must not look like failed": this is a *refusal*, and it is
+        // reported as one (`blocked: true`) rather than left to be inferred from a navigation that
+        // simply never finished.
+        if let itemID = itemByTab[tab.id], let host = profileHosting(itemID) {
+            report(.loadFailed(LoadFailedEvent(
+                tabID: itemID,
+                profileID: host.profile,
+                url: request.url.absoluteString,
+                blocked: true
+            )))
+        }
         return .cancel
     }
 

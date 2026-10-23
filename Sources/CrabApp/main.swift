@@ -118,6 +118,11 @@ struct CrabMain: CefSwiftApp {
         )
         agentSurface = host
 
+        // The controller announces browser-level changes to the surface (`AGENT-SURFACE.md` §5) — the
+        // other direction of the same seam, so an agent can *wait* for a navigation rather than poll.
+        // Set here, after the host exists, because the host needs the controller for its tools.
+        built.eventReporter = host
+
         // The chrome reaches the listener through `BaseKit`'s protocol rather than through this
         // type: `AgentSurface` is a leaf (§9), so the window must not be able to name it.
         built.attachAgentSurface(host)

@@ -16,6 +16,11 @@ struct HTTPResponse: Sendable {
     var headers: [String: String] = [:]
     var body: Data = Data()
 
+    /// Set when this response **does not end**: the head is written and the socket is handed to the
+    /// stream (`HTTPEventStream`). `body` must then be empty, because a stream has no `Content-Length`
+    /// by definition — that is what it means for it not to end.
+    var stream: HTTPEventStream?
+
     /// No `Server` header, deliberately: it would announce a version, and `healthz` is specified to
     /// answer with no information (§7). `Content-Length` is authoritative for **every** response,
     /// including empty ones, so no client ever has to guess where a response ended.
@@ -31,6 +36,20 @@ struct HTTPResponse: Sendable {
         }
         out.append(Data("Connection: close\r\n\r\n".utf8))
         out.append(body)
+        return out
+    }
+
+    /// The head for a **streaming** response: the same allowlist, minus `Content-Length` (a stream has
+    /// no end to declare) and plus `Connection: close` — which for a stream is not a hint but the
+    /// framing: the stream's end *is* the connection's end, and that is how the client learns it.
+    func serializedStreamHead() -> Data {
+        var out = Data()
+        out.append(Data("HTTP/1.1 \(status) \(HTTPResponse.reason(for: status))\r\n".utf8))
+        for (name, value) in headers.sorted(by: { $0.key < $1.key }) {
+            let safe = value.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            out.append(Data("\(name): \(safe)\r\n".utf8))
+        }
+        out.append(Data("Connection: close\r\n\r\n".utf8))
         return out
     }
 
@@ -160,8 +179,7 @@ final class HTTPConnection: @unchecked Sendable {
             if count > 0 {
                 buffer.append(contentsOf: chunk[0..<count])
                 if let response = parseAndHandle() {
-                    write(response)
-                    close()
+                    finish(response)
                     return
                 }
                 continue
@@ -209,8 +227,34 @@ final class HTTPConnection: @unchecked Sendable {
         }
     }
 
-    private func write(_ response: HTTPResponse) {
-        let bytes = Array(response.serialized())
+    /// Answers a request, and lets it become a stream if the handler said so.
+    ///
+    /// This is the whole of the stream handoff, kept in one place so the "one request per connection"
+    /// rule is visibly untouched: the head goes out, the descriptor is duplicated, **this** connection
+    /// closes its own end, and the duplicate is handed to a stream that no request handler owns. The
+    /// connection still served exactly one request and then went away.
+    private func finish(_ response: HTTPResponse) {
+        guard let stream = response.stream else {
+            write(Array(response.serialized()))
+            close()
+            return
+        }
+        write(Array(response.serializedStreamHead()))
+        let handedOver = Darwin.dup(fd)
+        close()   // cancels the read source, which closes *our* end; the duplicate lives on
+        if handedOver >= 0 {
+            stream.attach(fd: handedOver)
+        } else {
+            // Could not duplicate (a descriptor limit): the client has a head and then a close, which
+            // is a stream that ended immediately. Reported through the stream's own close path so the
+            // broadcaster forgets it rather than keeping a dead subscriber.
+            stream.close()
+        }
+    }
+
+    /// Writes raw bytes with bounded back-pressure. Used for both a whole response and the head of a
+    /// stream; the loop is shared because a stalled peer is the same problem either way.
+    private func write(_ bytes: [UInt8]) {
         var offset = 0
         var stalls = 0
         while offset < bytes.count {
@@ -332,6 +376,10 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     private let identity: MCPServer.Identity
     private let tools: [ToolDescriptor]
     private let call: MCPServer.CallHandler
+    /// Where the open `GET /mcp` streams live. Required rather than optional: with the events channel
+    /// implemented, a server with no broadcaster would have to answer `GET /mcp` with a refusal, which
+    /// is the "half-open socket" the roadmap rejected — so there is no such state to represent.
+    private let events: AgentEventBroadcaster
 
     private let queue = DispatchQueue(label: "crab.agent-surface.http")
     private let connectionQueue = DispatchQueue(label: "crab.agent-surface.http.connections", attributes: .concurrent)
@@ -345,11 +393,13 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     public init(
         configuration: Configuration,
         identity: MCPServer.Identity = .init(name: "crab-browser", version: "0.1", tools: true),
+        events: AgentEventBroadcaster,
         tools: [ToolDescriptor],
         call: @escaping MCPServer.CallHandler
     ) throws {
         self.configuration = configuration
         self.identity = identity
+        self.events = events
         self.tools = tools
         self.call = call
         self.sessions = HTTPSessionTable(
@@ -441,6 +491,9 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         listenSource?.cancel()
         listenSource = nil
         sessions.endAll()
+        // And the streams, or the kill switch would leave open sockets that a client is still reading
+        // — "ended every session" has to include the channel each session was carried on.
+        events.unsubscribeAll()
         onSessionsChanged?()
     }
 
@@ -451,6 +504,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     @discardableResult
     public func disconnectAllClients() -> Int {
         let ended = sessions.endAll()
+        events.unsubscribeAll()
         if ended > 0 { onSessionsChanged?() }
         return ended
     }
@@ -526,18 +580,29 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         case ("DELETE", "/mcp"):
             guard let sessionID else { return refusal(.noSuchSession) }
             let ended = sessions.end(sessionID)
+            // Ending the session must end its stream too: a `DELETE` that left a live stream attached
+            // would be revocation in name only, and this is the one place the two are known together.
+            events.unsubscribe(sessionID: sessionID)
             if ended { onSessionsChanged?() }
             return ended
                 ? HTTPResponse(status: 204)
                 : refusal(.noSuchSession)
 
         case ("GET", "/mcp"):
-            // SSE is deferred (§4 S5). Saying so with a status is better than an endpoint that
-            // accepts a connection and then never says anything on it.
+            // The server-to-client stream (`AGENT-SURFACE.md` §5). A `GET` that continues or ends a
+            // session must name a live one, which the perimeter already enforced — so reaching here
+            // means a live, authenticated session is opening its stream.
+            guard let sessionID else { return refusal(.noSuchSession) }
+            let stream = HTTPEventStream(queue: connectionQueue)
+            events.subscribe(sessionID: sessionID, stream: stream)
             return HTTPResponse(
-                status: 405,
-                headers: ["Allow": "POST, DELETE", "Content-Type": "text/plain; charset=utf-8"],
-                body: Data("GET /mcp opens a server-to-client stream, which is not implemented yet.\n".utf8)
+                status: 200,
+                headers: [
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    // Nothing here is cacheable, and a cached stream would be a stream of stale events.
+                    "Cache-Control": "no-store",
+                ],
+                stream: stream
             )
 
         default:

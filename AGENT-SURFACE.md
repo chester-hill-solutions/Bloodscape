@@ -217,6 +217,33 @@ outcome to surface back, a failure is a retry or a fallback. The read-only tools
 shape they must carry, so a block arrives as its own observable fact rather than being inferred
 from an absence.
 
+**As built (M5b).** The act-loop slice ships. `GET /mcp` opens a server-to-client stream
+(`text/event-stream`) on the same token-and-session boundary as everything else, and each event is one
+JSON-RPC **notification**:
+
+```
+event: message
+data: {"jsonrpc":"2.0","method":"notifications/crab/navigation_finished",
+       "params":{"provenance":"pageContent","data":{"tab_id":"…","profile_id":"…","url":"…","title":"…"}}}
+```
+
+Four decisions inside that shape are worth stating rather than leaving to be inferred from a reader:
+
+- **`provenance` rides in `params`**, beside `data`, for the §11 reason: the payload carries a page's
+  title and URL, and a client must be told so out of band as well as in a tool result.
+- **Ids are strings.** The payload's id types carry a synthesised `Codable` for *workspace persistence*
+  (`{"rawValue": …}`); the wire shape is written out by hand in `AgentSurface` so a client reads
+  `"space_id": "sp_a"` and not an encoder's accident (§9).
+- **`load_failed` always carries `blocked`**, true for a refusal and false for a failure, so the
+  distinction above is a field and not an inference.
+- **The channel is scoped to the session's profile.** A change in the user's tabs is not published,
+  because an agent that may not *read* the user's page title must not be *told* when it changes — an
+  event stream would otherwise be the hole in exactly the boundary §6 describes.
+
+Two limits, recorded so they are not mistaken for bugs: `navigation_started` is emitted from **our**
+navigation intent (`navigate`), so a navigation a *page* starts reports its finish but not its start; and
+the blocking helpers below are a convenience **over** the stream, not a replacement for it.
+
 ## 6. Safety — the part that decides whether this is a feature or a breach
 
 An MCP server attached to a browser is **a key to every logged-in session the user has**.
@@ -739,8 +766,9 @@ influenced by whatever the agent just read (§11.2, L1). A type with nowhere to 
 more than a rule saying not to pass it.
 
 **3b — the port.** `POST /mcp` (JSON-RPC), `GET /healthz` (200, empty, no information), `DELETE /mcp`
-(end session). `GET /mcp` is refused with `Allow: POST, DELETE` because SSE is deferred (§4 S5) —
-better an honest status than an endpoint that accepts a connection and then never speaks on it. Bound
+(end session). `GET /mcp` opens the server-to-client **event stream** (§5; the transport is §7). Before
+that landed it was refused with `Allow: POST, DELETE`, because an honest status beats an endpoint that
+accepts a connection and then never speaks on it. Bound
 to `127.0.0.1` only, on an **ephemeral** port read back from the kernel with `getsockname`, never
 assumed, for the same reason the CDP port is read from CEF's own file. A 256-bit token from the system
 CSPRNG, compared in constant time, **never written to disk**: revocation is forgetting it. Sessions

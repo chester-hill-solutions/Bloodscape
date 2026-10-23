@@ -61,22 +61,25 @@ split came from. The evidence is in the repo.
 | **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), **spaces as separate instances** — their own tabs *and* their own panes, so switching one swaps the content, not just the list — per-pane width (contain, or a fixed 1024/1280/1440 px viewport with a horizontal scrollbar), archive ("close ≠ quit"), session restore, history, downloads, settings |
 | **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
 | **Agent surface (MCP)** | Read-only tools over stdio; the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) and the **read** verb (`get_page_text`, the page's own rendered text) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
+| **Events** | `GET /mcp` opens a server-to-client **stream** (`text/event-stream`), so an agent acts and then *waits* instead of polling: `tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`, `load_failed` (which says whether it was a *refusal* or a *failure*), `space_changed`. Scoped to the agent's profile and carried on the same authorization boundary as the tools |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **616 tests (537 XCTest + 79 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
+| **Delivery discipline** | `./scripts/check.sh` → **636 tests (537 XCTest + 99 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` fails if this line and the sources disagree |
 
 **Not built yet, and deliberately recorded rather than implied:** there is no find-in-page, no
-multi-window (so `⌘N` is disabled), no events/SSE stream (so a client cannot subscribe to changes), and
-no permission prompts. An agent *can* now read a page — `get_page_text` returns what the page renders,
-labelled `pageContent` — which was the last piece of the product's main task that needed an
-authorized path.
+multi-window (so `⌘N` is disabled), and no permission prompts. An agent can read a page —
+`get_page_text` returns what the page renders, labelled `pageContent` — and can now **wait** for a
+navigation instead of polling, because `GET /mcp` opens an event stream. What is still ahead on that
+channel is the three events that arrive with their own surfaces (`title_changed`, `download_started`,
+`agent_action_completed`) and the blocking helpers (`wait_for_navigation`), which are a convenience over
+the stream rather than a substitute for it.
 
 ## Try it
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 616 tests
+./scripts/check.sh                      # engine seam + build + 636 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

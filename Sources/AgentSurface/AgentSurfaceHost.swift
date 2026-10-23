@@ -135,6 +135,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// that lives in the client is bypassed by any other client.
     private let policy = PolicyEngine()
 
+    /// The open `GET /mcp` streams (`AGENT-SURFACE.md` §5). Held here rather than inside the HTTP
+    /// server because the **routing** decision — which session may hear about which change — is a
+    /// boundary decision and belongs with the boundary, not with the transport that carries it.
+    private let events = AgentEventBroadcaster()
+
     /// §12's L4. Append-only, and digests rather than argument values, because argument values carry
     /// page-derived text back from an agent and an audit log is the wrong place to accumulate it.
     private var auditLog: AuditLog
@@ -294,6 +299,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             let server = try LoopbackHTTPServer(
                 configuration: .init(token: token.hex, port: configuration.agentHTTPPort),
                 identity: identity,
+                // The events channel's fan-out. The host owns it so the *routing* rule (which profile
+                // may hear what) stays here, with the rest of the boundary, and the transport only
+                // carries frames (§6, §12.1).
+                events: events,
                 tools: ToolCatalog.all,
                 call: { [weak self] name, arguments in
                     // The *same* `call` the socket uses, including the same policy engine and the
@@ -543,6 +552,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             return EngineProfileID(rawValue: raw)
         }
         return nil
+    }
+
+    /// Whether a change may be published to the agent's session at all — **the routing rule**, at
+    /// §6's boundary rather than in the fan-out.
+    ///
+    /// Extracted so it is a thing a test can assert, the same move `sessionGrant` and `targetProfile`
+    /// needed: the boundary's *wiring* is where this codebase has twice now found protection that
+    /// passed its own tests by never being reached. An event in the agent's own profile is published;
+    /// anything else — the user's tabs, their spaces, their navigations — is dropped, because an agent
+    /// that may not read the user's page title must not be told when it changes either. Fail closed:
+    /// no agent profile means nothing to be scoped to, so nothing is published.
+    static func shouldPublish(_ event: AgentEvent, state: AgentSurfaceState) -> Bool {
+        guard let agentProfileID = state.workspace.agentProfileID else { return false }
+        return event.profileID == agentProfileID
     }
 
     // MARK: Audit
@@ -938,6 +961,26 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 /// describe a relationship that is already exactly one write followed by one read.
 private final class OneShotResult<T: Sendable>: @unchecked Sendable {
     var value: Result<T, Error>?
+}
+
+// MARK: - AgentEventReporting
+
+/// The controller announces browser-level changes here; this decides which of them reach a client.
+///
+/// **The routing rule, and it is the whole of §6's boundary applied to events.** A change in the
+/// agent's own profile is published; a change anywhere else — the user's tabs, their spaces, their
+/// navigations — is dropped. The agent surface is scoped to one profile for what it can *do* and what
+/// it can *read* (SR-1, SR-2, SR-7), and the event channel would be a hole in exactly that boundary if
+/// it were not scoped the same way: an agent that cannot read the user's tab title must not be told it
+/// when the title changes either.
+extension AgentSurfaceHost: AgentEventReporting {
+    public func agentEvent(_ event: AgentEvent) {
+        // `@MainActor` by the protocol, so this runs where the model is and `currentState()` is a
+        // direct read rather than a hop. Fail closed: with no state there is no agent profile, and an
+        // event with nowhere to go is dropped rather than broadcast on a guess.
+        guard let state = currentState(), Self.shouldPublish(event, state: state) else { return }
+        events.publish(event.sseFrame())
+    }
 }
 
 // MARK: - AgentSurfaceControlling

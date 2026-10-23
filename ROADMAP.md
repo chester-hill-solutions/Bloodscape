@@ -609,36 +609,47 @@ note at the end.**
   enforcement, no CORS ever — the four non-negotiables of `AGENT-SURFACE.md` §7.
 - **Sessions and controls**: `Mcp-Session-Id`, max 4 concurrent sessions, a per-session rate limit, a
   listening indicator in the status bar carrying the live client count, and a kill switch that ends
-  every session and revokes the token. `POST /mcp`, `GET /healthz`, `DELETE /mcp`; `GET /mcp` answers
-  `405` because SSE is deferred to M5b.
+  every session and revokes the token. `POST /mcp`, `GET /healthz`, `DELETE /mcp`; `GET /mcp` answered
+  `405` in this slice, because SSE was deferred to M5b — **it now opens the event stream** (see the M5b
+  entry below).
 
 **Landed since (M5b):** the mutating verbs — `open_tab`, `navigate`, `close_tab`, `move_tab`,
 `pin_tab` — **and the read verb**, `get_page_text`, which is the sequencing decision
 [`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2 argued for.
 
-**Remaining: the events/SSE channel — scoped, not started, and it needs one decision.** `GET /mcp`
-answers `405` today, which is honest but means a client cannot subscribe to anything; §10 step 4 calls
-this half "the first useful act loop", because an agent that opens or navigates a tab otherwise has to
-*poll* to find out whether the page arrived. Three pieces, and only the third is a decision:
+**Landed: the events/SSE channel — the last piece of M5b, and the act loop is now closed.** `GET /mcp`
+opens a server-to-client `text/event-stream` instead of answering `405`, so an agent that opens or
+navigates a tab no longer has to *poll* to find out whether the page arrived. §10 step 4 calls this half
+"the first useful act loop", and it is the one that makes `navigate` + wait a single instruction.
 
-1. **The transport.** `LoopbackHTTPServer` is deliberately "one request per connection" — the strongest
-   form of "no pipelining" — which is also exactly what a stream cannot be. A `GET /mcp` response has to
-   be handed to a writer that outlives its request handler, with a heartbeat and a bounded lifetime, and
-   the other four non-negotiables (loopback only, token required, no CORS header, no chunked *requests*)
-   have to survive that unchanged. **This is the part with real risk**, and it is why this is a milestone
-   slice rather than an increment: it changes a component whose current shape *is* a security property.
-2. **The framing.** MCP 2024-11-05's HTTP+SSE shape: `GET /mcp` opens the stream, events carry JSON-RPC
-   notifications, and the stream is tied to the `POST` session it belongs to — so a client with no
-   session is refused exactly as `DELETE` is today.
-3. **Which notifications — already specified, and the first slice is now named.** This was written here
-   as a decision still to make, and **that was wrong**: `AGENT-SURFACE.md` §5's first cut has carried the
-   vocabulary since M4 (`tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`,
-   `load_failed`, `title_changed`, `download_started`, `space_changed`, `agent_action_completed`).
-   Writing "needs deciding" without re-reading the section that answered it is the same failure mode this
-   project keeps finding in itself, one more turn of the screw: a claim about the spec, made without the
-   spec open. The vocabulary stands; what is decided is that **the act loop ships first** (everything
-   except `title_changed`, `download_started` and `agent_action_completed`, which need their own actors),
-   and that every event carries provenance because every one of them carries page-authored values.
+The three pieces, and what each turned out to be:
+
+1. **The transport — the risk, and it was reconciled rather than removed.** `LoopbackHTTPServer` is
+   deliberately "one request per connection" (the strongest form of "no pipelining"), which a stream
+   cannot be. The reconciliation keeps that property intact: the connection writes the response head,
+   `dup`s its descriptor, closes its own end, and hands the **duplicate** to `HTTPEventStream`. The
+   connection still served exactly one request and then went away — the socket simply lives on in a
+   second owner that no request handler is responsible for. The stream is bounded three ways (a
+   heartbeat, a hard maximum lifetime, and an immediate close on the kill switch or the session's
+   `DELETE`), and the other four non-negotiables survive unchanged: loopback only, token required, **no
+   CORS header** (asserted *on the stream*, not just on short responses), and no chunked *requests*.
+2. **The framing.** One JSON-RPC **notification** per `data:` line —
+   `{"jsonrpc":"2.0","method":"notifications/crab/<event>","params":{"provenance":…,"data":{…}}}` — tied
+   to the `POST` session it belongs to, so a client with no session is refused exactly as `DELETE` is.
+   Ids go out as **strings**, written out by hand in `AgentSurface` rather than encoded from the payload
+   types, whose synthesised `Codable` exists for *workspace persistence* and emits `{"rawValue": …}`.
+3. **Which notifications — the act loop.** `tab_created`, `tab_closed`, `navigation_started`,
+   `navigation_finished`, `load_failed` and `space_changed` ship; `title_changed`, `download_started` and
+   `agent_action_completed` still wait for the surfaces that give them meaning. `load_failed` carries
+   `blocked` explicitly, for §5's reason: a navigation the *product* refused must not look like a load
+   that broke. And **the channel is scoped to the agent's profile** — a change in the user's tabs is not
+   published to an agent that may not read them, because an event stream would otherwise be the hole in
+   exactly the boundary SR-1/SR-2/SR-7 closed.
+
+**Deliberately not in this slice:** `navigation_started` is emitted from *our* navigation intent
+(`navigate`), so a navigation a **page** starts reports its `navigation_finished` but not its start —
+the honest boundary of what that hook knows. And the blocking helpers (`wait_for_navigation`, …) are a
+convenience *over* the stream, not a substitute for it, so they wait for a caller who wants them.
 
 **Exit criteria:** a security review signs off that the four non-negotiables hold; a hostile page
 cannot reach the listener (DNS-rebinding and CSRF tests both fail closed). The refusals themselves are
@@ -807,12 +818,14 @@ with the rule that every payload that ever works becomes a permanent test.
    still the plugin's `com.cefswift.crabapp`) and *then* start the Xcode step, because a lazy id change
    invalidates keychain groups and passkeys. It is on the agent surface's critical path too: the tier-2
    token is in-memory in these builds precisely because the Keychain is unusable unsigned.
-2. **Events/SSE**, the last piece of M5b. `GET /mcp` returns 405 until then — the honest answer rather
-   than a half-open socket.
-3. **The security review — done, and it found two High issues; both are now fixed.** See
-   [SECURITY-REVIEW.md](SECURITY-REVIEW.md) and the M5 entry above. **A *human* review is still
-   owed** — the one performed was by a different agent, not a person — and it should start from the
-   documented residual gap (§6, enumeration titles) rather than from scratch.
+2. **Events/SSE — landed.** `GET /mcp` now opens the event stream and M5b is complete (see the M5 entry
+   above and §5 of the agent contract). What genuinely remains on the observation side is the
+   **blocking helpers** (`wait_for_navigation`, `wait_for_selector`, `wait_for_load_state`) and the three
+   events that need their own surfaces (`title_changed`, `download_started`, `agent_action_completed`).
+3. **The security review — done, and it found two High issues; both are now fixed**, along with the
+   Medium and both Lows. See [SECURITY-REVIEW.md](SECURITY-REVIEW.md) and the M5 entry above. **A
+   *human* review is still owed** — the one performed was by a different agent, not a person — and it
+   should start from the open item (SR-4) and the new event channel rather than from scratch.
 
 (Completed since this list was written: M0 EngineBridge, M1 domain + persistence, M2 command registry,
 M3 P0 browser, M4 tier-1 agent surface, M5a tier-2 transport + the L0/L4 boundary, M5b the acting verbs
