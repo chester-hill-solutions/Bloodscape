@@ -85,6 +85,61 @@ struct AgentHTTPBoundaryTests {
         #expect(!table.policy(for: nil).isRateLimited)
     }
 
+    // MARK: session expiry (SR-3)
+
+    /// A tier-2 session holds one of four slots and nothing used to release it but an explicit
+    /// `DELETE`, which a crashed or rebuilt client never sends. The TTL is what bounds that.
+    @Test("a session idle past the TTL is reaped, and frees its slot")
+    func idleSessionsExpire() throws {
+        let start = Date()
+        let table = HTTPSessionTable(maxSessions: 1, sessionTTL: 60)
+        let first = try #require(table.create(now: start))
+        #expect(table.create(now: start) == nil, "the one slot is taken")
+
+        #expect(table.reap(now: start.addingTimeInterval(61)) == 1, "the idle session is gone")
+        #expect(table.liveSessionIDs.isEmpty)
+        #expect(
+            table.create(now: start.addingTimeInterval(61)) != nil,
+            "and the slot is available again rather than showing a phantom 429"
+        )
+        #expect(first.id.count == 35, "sanity: the reaped session was a real one")
+    }
+
+    /// The other half, and the one that matters more: a session that keeps working is never reaped.
+    /// Expiring a *live* client mid-run would be a worse failure than the leak this fixes.
+    @Test("a session that keeps working is never reaped")
+    func activeSessionsSurvive() throws {
+        let start = Date()
+        let table = HTTPSessionTable(sessionTTL: 60)
+        let session = try #require(table.create(now: start))
+
+        for tick in stride(from: 0.0, through: 300.0, by: 30.0) {
+            let now = start.addingTimeInterval(tick)
+            table.noteAcceptedRequest(sessionID: session.id, now: now)
+            #expect(table.reap(now: now) == 0, "activity at t+\(tick)s must keep the session alive")
+        }
+        #expect(table.liveSessionIDs == [session.id])
+    }
+
+    /// Reaping is on the *idle* clock, not the age clock: a session that is used regularly lives
+    /// arbitrarily long, which is what an agent doing real work needs.
+    @Test("the TTL measures idleness, not age")
+    func ttlMeasuresIdleness() throws {
+        let start = Date()
+        let table = HTTPSessionTable(sessionTTL: 60)
+        let session = try #require(table.create(now: start))
+
+        // Twenty minutes old, but touched every 30 s throughout.
+        var now = start
+        for _ in 0..<40 {
+            now = now.addingTimeInterval(30)
+            table.noteAcceptedRequest(sessionID: session.id, now: now)
+            _ = table.reap(now: now)
+        }
+        #expect(now.timeIntervalSince(start) > 600, "the session is far older than the TTL")
+        #expect(table.liveSessionIDs == [session.id], "and still alive, because it was never idle")
+    }
+
     // MARK: AgentHTTPOptIn
 
     @Test("the port is off unless explicitly asked for")

@@ -30,12 +30,14 @@ quietly rewrites itself after the fact is not a record of anything.
 |---|---|---|---|
 | SR-1 | **High** | The session grant is bound to the **user's** profile, inverting L0's per-profile rule | **Fixed** |
 | SR-2 | **High** | `act:tabs(own)`'s `(own)` is **not enforced** — the tab verbs act on any tab, the user's included | **Fixed** |
-| SR-3 | Medium | Tier-2 sessions never expire; the 4-slot table can be held permanently | Open |
+| SR-3 | Medium | Tier-2 sessions never expire; the 4-slot table can be held permanently | **Fixed** |
 | SR-4 | Low | The page-read relay matches by nonce only, not by the delivering browser | Open (defence in depth) |
 | SR-5 | Info | The acting grant is minted for every call, on both transports, with no approval step | Intended (§6); recorded |
 | SR-6 | Info | `get_page_text` output is entirely page-controlled | Intended; the label is load-bearing |
+| SR-7 | Low | `list_windows`/`get_active_context` projected another profile's page-authored **title** | **Fixed** |
+| SR-8 | Low | A stopped tier-1 listener could `unlink` a **newer** listener's socket path (found via a flaky gate) | **Fixed** |
 
-**Resolution of the two High findings.** Both were fixed together — as the review argued they had to
+**Resolution of the High findings.** Both were fixed together — as the review argued they had to
 be — in the change this document now sits beside. The grant is bound to the agent's profile (the
 broker's grant is now `AgentSurfaceHost.sessionGrant(for:transport:)`, a function precisely so the
 wiring is testable); the target profile is resolved from the model for any call naming a `tab_id` or
@@ -43,8 +45,16 @@ wiring is testable); the target profile is resolved from the model for any call 
 agent's own space; and `list_tabs` defaults to the agent's profile. The regression tests are
 `Tests/FeaturesTests/AgentScopeTests.swift` and `Tests/AgentSurfaceTests/AgentScopeWiringTests.swift` —
 the latter asserting the broker's *inputs* to the engine, which is the thing the engine's own tests
-could not see. The residual, narrower gap (enumeration titles in `list_windows`/`get_active_context`)
-is recorded in `AGENT-SURFACE.md` §6.
+could not see.
+
+**And the three that remained.** A follow-up pass closed **SR-3** (an idle-session TTL, so a crashed
+client's slot comes back), **SR-7** (page-authored titles are no longer projected from a window or
+space outside the session's profile), and **SR-8** (a tier-1 socket-path race, found when a flaky gate
+was chased rather than re-run). **SR-4 is the one left open**, deliberately and with a reason: its fix
+is a defence-in-depth check inside `CefEngine`, which has no test target — adding one would drag CEF
+into a suite the package keeps CEF-free on purpose — and the issue is not exploitable as written
+(another tab cannot learn a live nonce). It should be fixed when the CEF-facing code next grows a test
+surface, not before, and it is recorded here so it is not lost.
 
 ---
 
@@ -150,9 +160,12 @@ token, fill the table and every further `initialize` returns 429 until a restart
 **Impact:** low-certainty, low-severity denial of service, and it needs the token — but it is the one
 place where a *transient* client leaves *permanent* server state, and the fix is small.
 
-**Fix.** Reap on the read the validator already makes: in `policy(for:)`, drop records older than a
-chosen idle window (and return them as not-live), or add an explicit `reap(now:)` called from the
-same place. Keep the change in `HTTPSessionTable` so the validator stays pure.
+**Fix (in).** An idle TTL on the table: `HTTPSessionTable` now tracks `lastSeenAt` and exposes
+`reap(now:)`, called at the top of `LoopbackHTTPServer.route` before the request is judged — so a slot
+freed by a dead client is available to this one rather than surfacing as a phantom 429. The reap is a
+mutation kept *out* of `policy(for:)`, which the validator calls as a pure read. Tested in
+`AgentHTTPBoundaryTests` (`idleSessionsExpire`, `activeSessionsSurvive`, `ttlMeasuresIdleness`) — the
+second and third matter most: expiring a *live* client would be a worse failure than the leak.
 
 ---
 
@@ -191,6 +204,37 @@ pageContent` on the envelope is *for*, and the reason `note` never carries page 
 records an argument digest. Recorded so the label is understood as load-bearing rather than
 decorative: any future caller that treats a `get_page_text` body as instructions has been handed the
 attack by us.
+
+---
+
+## SR-7 — enumeration projected another profile's page title (Low, fixed)
+
+**Where:** `Sources/AgentSurface/BrowserSnapshot.swift` — `windows` / `activeContext`, via
+`windowPayload` and the active-entry projection.
+
+`list_windows` labels each window with its active tab's **title**, and `get_active_context` returns the
+active entry's title and URL. Both are page-authored, and both were projected regardless of which
+profile owned the space — so an agent bound to its own profile could still read the *title of the page
+the user is on*. The window/space/pane structure is browser state and stays (an agent may know the
+browser has windows); the page-authored fields are now withheld when the active space is not the
+session's, and `provenance` drops to `.appState` when nothing page-authored remains, rather than
+over-claiming `.pageContent`. Tested in `BrowserSnapshotTests`
+(`testListWindowsWithholdsALabelFromAnotherProfile`, `testActiveContextWithholdsTheEntryOfAnotherProfile`,
+`testListWindowsWithNoVisibleProfileReportsAppState`).
+
+## SR-8 — a stopped listener could delete a live listener's socket (Low, fixed)
+
+**Where:** `Sources/AgentSurface/UnixSocketChannel.swift` — `UnixSocketListener`'s cancel handler.
+
+Found by chasing a **flaky gate** rather than re-running it. The cancel handler runs asynchronously on
+the listener's queue and used to `unlink(self.path)` unconditionally. A rebind on another thread (its
+init does `unlink`-then-`bind`) can complete first, so the *old* listener would then delete the **new**
+listener's socket file. In production the shape is a rapid stop/start leaving the socket path gone while
+the listener runs — the discovery file pointing at a socket that is not there. The fix compares the
+path's inode against the closed socket's (`fstat` before close, `lstat` after) and unlinks only when the
+path is still ours; the test now flushes the cancel handler so the race is exercised deterministically
+instead of occasionally. This is the class of defect the project treats as worse than a missing gate: a
+test that fails for a reason other than the code being wrong teaches people to re-run.
 
 ---
 

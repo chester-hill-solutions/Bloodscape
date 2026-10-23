@@ -36,16 +36,23 @@ public enum BrowserSnapshot {
     /// Reported as `.pageContent` because a window's label is its active tab's title, and a title is
     /// page-authored. The window's own identity, mode and counts are trusted, but a payload that
     /// mixes trusted and untrusted fields is only as trustworthy as its worst field.
-    public static func windows(_ workspace: Workspace) -> ToolResult {
+    public static func windows(_ workspace: Workspace, as profile: EngineProfileID) -> ToolResult {
         let payload = WindowsPayload(
-            windows: workspace.windows.map(windowPayload),
+            windows: workspace.windows.map { windowPayload($0, as: profile) },
             count: workspace.windows.count
         )
+        // The label is page-authored, so the result is page content **when a label was projected at
+        // all** — checked against a *non-empty* title, so an empty one does not over-claim. When no
+        // window in this session's profile has a label, the payload is pure browser state and says so:
+        // provenance is a claim about the worst field actually present (`SECURITY-REVIEW.md` SR-7).
+        let projectedALabel = workspace.windows.contains {
+            $0.activeSpace?.profileID == profile && $0.activeItem?.title.isEmpty == false
+        }
         return ToolResult(
             tool: "list_windows",
-            provenance: .pageContent,
+            provenance: projectedALabel ? .pageContent : .appState,
             data: encode(payload),
-            note: "Window identity, mode and counts; `title` is the active entry's label, which can be page-authored."
+            note: "Window identity, mode and counts; `title` is the active entry's label when that entry is in this session's profile, and empty otherwise."
         )
     }
 
@@ -149,7 +156,11 @@ public enum BrowserSnapshot {
     /// Reported as `.pageContent` because a tab's title and URL ride along. `found` distinguishes a
     /// window that exists from an id that matches nothing, so a caller never has to read meaning
     /// into a payload full of nulls.
-    public static func activeContext(_ workspace: Workspace, windowID: WindowID) -> ToolResult {
+    public static func activeContext(
+        _ workspace: Workspace,
+        windowID: WindowID,
+        as profile: EngineProfileID
+    ) -> ToolResult {
         let window = workspace.window(windowID)
         var spaceID: String?
         var spaceTitle: String?
@@ -159,7 +170,11 @@ public enum BrowserSnapshot {
             spaceID = space.id.rawValue
             spaceTitle = space.title
             paneID = window.activePane?.id.rawValue
-            if let item = window.activeItem, let tier = space.tier(of: item.id) {
+            // The entry is page-authored and belongs to the active space's profile, so it is projected
+            // only when that profile is the session's own. The window/space/pane **structure** is
+            // browser state and stays: an agent may know the browser has windows, and may not read
+            // another profile's page title or URL (`SECURITY-REVIEW.md` SR-7).
+            if space.profileID == profile, let item = window.activeItem, let tier = space.tier(of: item.id) {
                 tab = itemPayload(item, tier: tier, window: window, space: space)
             }
         }
@@ -174,9 +189,11 @@ public enum BrowserSnapshot {
         )
         return ToolResult(
             tool: "get_active_context",
-            provenance: .pageContent,
+            provenance: tab == nil ? .appState : .pageContent,
             data: encode(payload),
-            note: "The active window, space and entry; the entry's title and URL are page-authored."
+            note: tab == nil
+                ? "The active window, space and pane — browser state. The active entry's page-authored title and URL are withheld because it is not in this session's profile."
+                : "The active window, space and entry; the entry's title and URL are page-authored."
         )
     }
 
@@ -311,11 +328,18 @@ public enum BrowserSnapshot {
 
     // MARK: Projection helpers
 
-    private static func windowPayload(_ window: Window) -> WindowPayload {
-        WindowPayload(
+    /// A window's label, **only when the active space is the session's own**.
+    ///
+    /// `title` is the active tab's title, which a page authored. An agent is bound to one profile, so
+    /// another profile's page title is not its to read — the field comes back empty rather than absent,
+    /// so a caller still gets a well-formed record and can see there was a label it may not have
+    /// (`SECURITY-REVIEW.md` SR-7).
+    private static func windowPayload(_ window: Window, as profile: EngineProfileID) -> WindowPayload {
+        let title = window.activeSpace?.profileID == profile ? (window.activeItem?.title ?? "") : ""
+        return WindowPayload(
             id: window.id.rawValue,
             mode: window.mode.rawValue,
-            title: window.activeItem?.title ?? "",
+            title: title,
             activeSpaceID: window.activeSpace?.id.rawValue,
             activePaneID: window.activePane?.id.rawValue,
             spaceCount: window.spaces.count,

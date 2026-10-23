@@ -76,25 +76,37 @@ public final class HTTPSessionTable: @unchecked Sendable {
     public static let defaultRequestsPerMinute = 120
 
     private struct Record {
-        var createdAt: Date
+        /// When this session was last used. A session quiet for longer than `sessionTTL` is reaped —
+        /// see ``reap(now:)``. This is the field that bounds a dead client's hold on a slot.
+        var lastSeenAt: Date
         var windowStart: Date
         var count: Int
     }
+
+    /// How long a session may sit unused before it is reaped.
+    ///
+    /// An hour: far longer than any real agent turn, short enough that a crashed client's slot comes
+    /// back within a working day. Generous on purpose — expiring a *live* session mid-run would be a
+    /// worse failure than the one this fixes.
+    public static let defaultSessionTTL: TimeInterval = 3600
 
     private let lock = NSLock()
     private var records: [String: Record] = [:]
     private let maxSessions: Int
     private let requestsPerMinute: Int
     private let window: TimeInterval
+    private let sessionTTL: TimeInterval
 
     public init(
         maxSessions: Int = HTTPSessionTable.defaultMaxSessions,
         requestsPerMinute: Int = HTTPSessionTable.defaultRequestsPerMinute,
-        window: TimeInterval = 60
+        window: TimeInterval = 60,
+        sessionTTL: TimeInterval = HTTPSessionTable.defaultSessionTTL
     ) {
         self.maxSessions = maxSessions
         self.requestsPerMinute = requestsPerMinute
         self.window = window
+        self.sessionTTL = sessionTTL
     }
 
     public var limit: Int { maxSessions }
@@ -118,7 +130,7 @@ public final class HTTPSessionTable: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard records.count < maxSessions else { return nil }
         let id = "ms_" + AgentToken.mint().hex.prefix(32)
-        records[String(id)] = Record(createdAt: now, windowStart: now, count: 0)
+        records[String(id)] = Record(lastSeenAt: now, windowStart: now, count: 0)
         return HTTPSession(id: String(id), createdAt: now)
     }
 
@@ -144,12 +156,29 @@ public final class HTTPSessionTable: @unchecked Sendable {
     public func noteAcceptedRequest(sessionID: String, now: Date = Date()) {
         lock.lock(); defer { lock.unlock() }
         guard var record = records[sessionID] else { return }
+        record.lastSeenAt = now
         if now.timeIntervalSince(record.windowStart) >= window {
             record.windowStart = now
             record.count = 0
         }
         record.count += 1
         records[sessionID] = record
+    }
+
+    /// Drops sessions that have gone quiet for longer than `sessionTTL`, returning how many ended.
+    ///
+    /// A session is a bearer credential holding a slot under a fixed cap (4), and nothing removed one
+    /// but an explicit `DELETE /mcp` — which a client that crashed, or was rebuilt underneath (see
+    /// `FIELD-NOTES-2.md` F6), never sends. So a handful of dead clients could hold the table until a
+    /// restart and refuse every new session with a phantom 429. This bounds that (`SECURITY-REVIEW.md`
+    /// SR-3), and it is a *mutation* deliberately kept out of `policy(for:)`, which the validator calls
+    /// as a pure read.
+    @discardableResult
+    public func reap(now: Date = Date()) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        let before = records.count
+        records = records.filter { now.timeIntervalSince($0.value.lastSeenAt) < sessionTTL }
+        return before - records.count
     }
 
     /// Ends a session. Returns whether one was live, so a caller can answer 404 honestly rather than

@@ -185,11 +185,11 @@ final class BrowserSnapshotTests: XCTestCase {
         )
 
         let cases: [(String, ToolResult, ToolProvenance)] = [
-            ("list_windows", BrowserSnapshot.windows(workspace), .pageContent),
+            ("list_windows", BrowserSnapshot.windows(workspace, as: defaultProfileID), .pageContent),
             ("list_spaces", BrowserSnapshot.spaces(workspace, windowID: nil), .appState),
             ("list_tabs", BrowserSnapshot.tabs(workspace, spaceID: nil, pinned: nil, profileID: nil), .pageContent),
             ("get_tab", existingTab, .pageContent),
-            ("get_active_context", BrowserSnapshot.activeContext(workspace, windowID: WindowID(rawValue: "ws_a")), .pageContent),
+            ("get_active_context", BrowserSnapshot.activeContext(workspace, windowID: WindowID(rawValue: "ws_a"), as: defaultProfileID), .pageContent),
             ("list_profiles", BrowserSnapshot.profiles(workspace), .appState),
             ("search_history", BrowserSnapshot.history(history, query: nil, limit: 10), .pageContent),
             ("list_downloads", BrowserSnapshot.downloads(downloads, limit: 10), .pageContent),
@@ -206,7 +206,7 @@ final class BrowserSnapshotTests: XCTestCase {
     /// A window's label is its active tab's title, so `list_windows` is page content even though
     /// the window's own identity is trusted.
     func testListWindowsIsPageContentBecauseOfTheActiveLabel() throws {
-        let result = BrowserSnapshot.windows(makeWorkspace())
+        let result = BrowserSnapshot.windows(makeWorkspace(), as: defaultProfileID)
         XCTAssertEqual(result.provenance, .pageContent)
         let object = try object(from: result)
         XCTAssertEqual(object["count"] as? Int, 2)
@@ -217,6 +217,37 @@ final class BrowserSnapshotTests: XCTestCase {
                        "the label is the active page's title, derived from its address")
         XCTAssertEqual(first["space_count"] as? Int, 1)
         XCTAssertEqual(first["pane_count"] as? Int, 1)
+    }
+
+    /// The scoping rule (`SECURITY-REVIEW.md` SR-7): a window whose active space is **another
+    /// profile's** reports no label. The label is a page-authored title, and a session bound to one
+    /// profile may not read another's — while the window's identity and counts are browser state and
+    /// stay, because "the browser has windows" is not a secret and "the user is reading *this page*" is.
+    func testListWindowsWithholdsALabelFromAnotherProfile() throws {
+        let result = BrowserSnapshot.windows(makeWorkspace(), as: workProfileID)
+        let windows = try XCTUnwrap(try object(from: result)["windows"] as? [[String: Any]])
+        let byID = Dictionary(
+            uniqueKeysWithValues: windows.compactMap { window in
+                (window["id"] as? String).map { ($0, window) }
+            }
+        )
+
+        let contested = try XCTUnwrap(byID["ws_a"])
+        XCTAssertEqual(contested["title"] as? String, "",
+                       "ws_a's active space is the Default profile; this Work-profile session gets no label")
+        XCTAssertEqual(contested["id"] as? String, "ws_a", "the window itself is still described")
+        XCTAssertEqual(contested["space_count"] as? Int, 1, "and its counts are browser state, not page content")
+        XCTAssertEqual(contested["pane_count"] as? Int, 1)
+    }
+
+    /// Provenance is a claim about the worst field *actually present*, not a constant. Presenting as a
+    /// profile that owns no space leaves nothing page-authored, so the result stops claiming
+    /// `.pageContent` — otherwise the label would say "do not trust this" about a payload with nothing
+    /// to distrust, which is its own small lie.
+    func testListWindowsWithNoVisibleProfileReportsAppState() throws {
+        let stranger = EngineProfileID(rawValue: "pf_stranger")
+        let result = BrowserSnapshot.windows(makeWorkspace(), as: stranger)
+        XCTAssertEqual(result.provenance, .appState)
     }
 
     // MARK: get_tab
@@ -360,7 +391,7 @@ final class BrowserSnapshotTests: XCTestCase {
     // MARK: get_active_context
 
     func testActiveContextDescribesTheActiveSpaceAndEntry() throws {
-        let result = BrowserSnapshot.activeContext(makeWorkspace(), windowID: WindowID(rawValue: "ws_a"))
+        let result = BrowserSnapshot.activeContext(makeWorkspace(), windowID: WindowID(rawValue: "ws_a"), as: defaultProfileID)
         let object = try object(from: result)
         XCTAssertEqual(object["found"] as? Bool, true)
         XCTAssertEqual(object["window_id"] as? String, "ws_a")
@@ -372,11 +403,27 @@ final class BrowserSnapshotTests: XCTestCase {
     }
 
     func testActiveContextForAnUnknownWindowIsFoundFalseNotNull() throws {
-        let result = BrowserSnapshot.activeContext(makeWorkspace(), windowID: WindowID(rawValue: "ws_missing"))
+        let result = BrowserSnapshot.activeContext(makeWorkspace(), windowID: WindowID(rawValue: "ws_missing"), as: defaultProfileID)
         let object = try object(from: result)
         XCTAssertEqual(object["found"] as? Bool, false)
         XCTAssertEqual(object["window_id"] as? String, "ws_missing")
         XCTAssertNil(object["tab"])
+    }
+
+    /// The active *entry* is page-authored, so a session pointed at the window while it is showing
+    /// another profile's space gets the structure and not the page — and the provenance drops to
+    /// `.appState` with it. Same rule as `list_windows` (`SECURITY-REVIEW.md` SR-7).
+    func testActiveContextWithholdsTheEntryOfAnotherProfile() throws {
+        let result = BrowserSnapshot.activeContext(
+            makeWorkspace(), windowID: WindowID(rawValue: "ws_a"), as: workProfileID
+        )
+        let object = try object(from: result)
+
+        XCTAssertEqual(object["found"] as? Bool, true)
+        XCTAssertEqual(object["space_id"] as? String, "sp_a", "the structure is still described")
+        XCTAssertEqual(object["space_title"] as? String, "Personal")
+        XCTAssertNil(object["tab"], "but the page-authored entry is not this session's to read")
+        XCTAssertEqual(result.provenance, .appState, "with the entry gone, nothing page-authored remains")
     }
 
     // MARK: list_profiles
@@ -520,7 +567,7 @@ final class BrowserSnapshotTests: XCTestCase {
     func testBootstrapWorkspaceProjectsOneWindowSpaceAndEntry() throws {
         let workspace = Workspace.bootstrap(defaultProfileID: defaultProfileID)
 
-        XCTAssertEqual(try object(from: BrowserSnapshot.windows(workspace))["count"] as? Int, 1)
+        XCTAssertEqual(try object(from: BrowserSnapshot.windows(workspace, as: defaultProfileID))["count"] as? Int, 1)
 
         let spaces = try XCTUnwrap(try object(from: BrowserSnapshot.spaces(workspace, windowID: nil))["spaces"] as? [[String: Any]])
         XCTAssertEqual(spaces.count, 1)

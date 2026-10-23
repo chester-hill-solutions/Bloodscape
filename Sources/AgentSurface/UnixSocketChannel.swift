@@ -252,12 +252,7 @@ public final class UnixSocketListener {
         guard listenFD >= 0, listenSource == nil else { return }
         let source = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: queue)
         source.setEventHandler { [weak self] in self?.acceptOne() }
-        source.setCancelHandler { [weak self] in
-            guard let self, self.listenFD >= 0 else { return }
-            Darwin.close(self.listenFD)
-            Darwin.unlink(self.path)
-            self.listenFD = -1
-        }
+        source.setCancelHandler { [weak self] in self?.tearDownListener() }
         listenSource = source
         source.resume()
     }
@@ -265,6 +260,45 @@ public final class UnixSocketListener {
     public func stop() {
         listenSource?.cancel()
         listenSource = nil
+    }
+
+    /// Closes the listening socket and removes its path — **but only if the path is still ours**.
+    ///
+    /// The cancel handler runs asynchronously on `queue`, so a rebind on another thread (a
+    /// `UnixSocketListener(path:)` does `unlink`-then-`bind`) can finish *before* this runs. Unlinking
+    /// unconditionally then deletes the **new** listener's socket file, and that is not a theoretical
+    /// race: it made `testBindingTheSamePathTwiceReplacesTheStaleSocketFile` fail intermittently — a
+    /// gate that lies, which this project treats as worse than no gate.
+    ///
+    /// Identity is the inode. An `AF_UNIX` socket file has a unique `st_dev`/`st_ino`, so `lstat` on the
+    /// path matching the `fstat` taken **before** the close proves the path still names the socket this
+    /// listener created; anything else at that path belongs to someone else and is left alone.
+    private func tearDownListener() {
+        guard listenFD >= 0 else { return }
+        let fd = listenFD
+        let ours = Self.socketIdentity(ofDescriptor: fd)
+        Darwin.close(fd)
+        listenFD = -1
+        if let ours, Self.socketIdentity(ofPath: path) == ours {
+            Darwin.unlink(path)
+        }
+    }
+
+    private struct SocketIdentity: Equatable {
+        var device: dev_t
+        var inode: ino_t
+    }
+
+    private static func socketIdentity(ofDescriptor fd: Int32) -> SocketIdentity? {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return nil }
+        return SocketIdentity(device: info.st_dev, inode: info.st_ino)
+    }
+
+    private static func socketIdentity(ofPath path: String) -> SocketIdentity? {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        return SocketIdentity(device: info.st_dev, inode: info.st_ino)
     }
 
     private func acceptOne() {

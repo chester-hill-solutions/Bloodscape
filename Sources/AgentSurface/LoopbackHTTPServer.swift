@@ -499,6 +499,12 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     private func route(_ request: HTTPRequest) -> HTTPResponse {
         let sessionID = request.headers["mcp-session-id"]
 
+        // Idle sessions are reaped **before** the request is judged, so a slot freed by a dead client
+        // is available to this one rather than surfacing as a phantom 429. `SECURITY-REVIEW.md` SR-3;
+        // the reap is a mutation, which is why the validator's `policy(for:)` read stays pure and this
+        // lives here.
+        if sessions.reap() > 0 { onSessionsChanged?() }
+
         // L0's transport half: the four non-negotiables, then the session rules. Every request walks
         // through here, including `healthz` — which needs no token but still needs an allowed `Host`,
         // so a page cannot even probe this listener by rebinding a hostname to 127.0.0.1.

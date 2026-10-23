@@ -489,7 +489,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
         let result: ToolResult
         do {
-            result = try dispatch(name, arguments: arguments, state: state)
+            result = try dispatch(name, arguments: arguments, state: state, as: grant.profileID)
         } catch {
             audit(name, arguments, outcome: .failed, transport: transport)
             throw error
@@ -599,7 +599,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func dispatch(
         _ name: String,
         arguments: [String: String],
-        state: AgentSurfaceState
+        state: AgentSurfaceState,
+        as profile: EngineProfileID
     ) throws -> ToolResult {
         func windowID() throws -> WindowID? {
             guard let raw = arguments["window_id"] else { return nil }
@@ -611,7 +612,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let result: ToolResult
         switch name {
         case "list_windows":
-            result = BrowserSnapshot.windows(state.workspace)
+            result = BrowserSnapshot.windows(state.workspace, as: profile)
         case "list_spaces":
             result = BrowserSnapshot.spaces(state.workspace, windowID: try windowID())
         case "list_tabs":
@@ -625,8 +626,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 // agent's, not merely that a filter is available. Naming another profile is refused
                 // upstream by the target-profile resolution plus L0 rule 3, so this default cannot be
                 // widened from a call; a caller can only narrow it further.
-                profileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) }
-                    ?? state.workspace.agentProfileID
+                profileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) } ?? profile
             )
         case "get_tab":
             guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
@@ -635,7 +635,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
             result = found
         case "get_active_context":
-            result = BrowserSnapshot.activeContext(state.workspace, windowID: state.activeWindowID)
+            result = BrowserSnapshot.activeContext(state.workspace, windowID: state.activeWindowID, as: profile)
         case "list_profiles":
             result = BrowserSnapshot.profiles(state.workspace)
         case "search_history":

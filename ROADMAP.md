@@ -661,9 +661,15 @@ the acting verbs and the page read refuse a tab outside the agent's own space; a
 defaults to the agent's profile. The regression tests are
 `Tests/FeaturesTests/AgentScopeTests.swift` (which began as three `withKnownIssue` cases and went red —
 as designed — the moment the boundary landed) and `Tests/AgentSurfaceTests/AgentScopeWiringTests.swift`
-(which asserts the broker's *inputs*, the thing the engine's own tests could not see). The residual,
-narrower gap — `list_windows`/`get_active_context` still carry the user's active tab *title* — is
-recorded in §6 rather than claimed closed.
+(which asserts the broker's *inputs*, the thing the engine's own tests could not see).
+
+**A follow-up pass closed the rest of the review's findings, and one it did not set out to find.** An
+idle-session TTL (**SR-3**) so a crashed client's slot comes back; page-authored titles no longer
+projected from a window or space outside the session's profile (**SR-7**, `list_windows` and
+`get_active_context`); and a tier-1 socket-path race (**SR-8**) where a stopped listener could `unlink`
+a *newer* listener's socket — found by chasing a flaky gate instead of re-running it. **SR-4** (the
+page-read relay matching by nonce alone) is the one left open, with its reason: its fix is inside
+`CefEngine`, which has no test target, and it is not exploitable as written.
 
 This review was written by an **AI agent**, not the author — a genuinely different pair of eyes, and
 not the same as the human review the criterion means. **A human review is still owed**; this narrows

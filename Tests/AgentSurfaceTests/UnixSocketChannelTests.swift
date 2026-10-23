@@ -256,6 +256,14 @@ final class UnixSocketChannelTests: XCTestCase {
         let second = try UnixSocketListener(path: path, queue: queue) { _ in }
         second.start()
         defer { second.stop() }
+
+        // Flush `first`'s cancel handler, which runs asynchronously on `queue` and closes the old
+        // socket. Without this the assertion is a coin flip that only failed under load: if the handler
+        // ran *after* the rebind it would `unlink` the **new** listener's path, because it used to
+        // unlink unconditionally. It now removes the path only when the path's inode is still the one
+        // it created — see `UnixSocketListener.tearDownListener` — and this makes that deterministic.
+        queue.sync {}
+
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
     }
 }

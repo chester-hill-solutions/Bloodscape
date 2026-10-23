@@ -299,12 +299,14 @@ acting.
   findings; `Tests/FeaturesTests/AgentScopeTests.swift` and `Tests/AgentSurfaceTests/AgentScopeWiringTests.swift`
   are their regression tests.
 
-  **The residual gap is narrower and named rather than implied:** `list_windows`, `list_spaces` and
-  `get_active_context` still describe the *whole* browser, and `list_windows` and `get_active_context`
-  carry the active entry's title — which is page-authored. So an agent can still learn (but not act
-  on, and not read the body of) the user's active tab title. Scoping the enumeration surface is a
-  follow-up with its own review line, not something this fix silently claimed. Per-profile
-  *persistence* is also still impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
+  **The enumeration surface is scoped too, as of the follow-up.** `list_windows` and
+  `get_active_context` still describe the *whole* browser — an agent may know the browser has windows
+  and spaces, which is browser state — but the page-authored fields are no longer projected from
+  another profile's space: a window whose active space is not the session's reports an empty `title`
+  rather than the user's active page title, and `get_active_context` returns the window/space/pane
+  structure with the entry **withheld**, its provenance dropping to `appState` rather than
+  over-claiming `pageContent` (`SECURITY-REVIEW.md` SR-7). Per-profile *persistence* is still
+  impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
 - **Never expose secrets.** No tool returns cookies, the password store, keychain items,
   autofill data, or raw `CefRequestContext` internals. `search_history` returns
   titles/URLs/timestamps, never payloads.
