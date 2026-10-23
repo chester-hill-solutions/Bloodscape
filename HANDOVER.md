@@ -481,12 +481,22 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   untrusted — while a synthetic mouse click in the same session produces a trusted one. Four hypotheses were
   eliminated against a running browser: the event type (`RAWKEYDOWN` and `KEYDOWN` both fail), the payload (a
   key-down carrying its character changes nothing), DOM focus (`activeElement` *was* the target field), and the
-  app being off-key (the window was confirmed frontmost). The sequence in the code is corrected to
+  app being off-key (the window was confirmed frontmost).
+  The sequence in the code is corrected to
   `KEYDOWN → CHAR → KEYUP` with the character on the key-down, because that is closer to the kit's own working
   path than what it replaced — but it is **unverified**, so the verb is withheld from `tools/list`
   (`ToolCatalog.unimplemented`) rather than reporting *"Typed N characters"* for an action the page never saw.
   Non-ASCII and IME composition remain documented limits regardless. Separately, `sendClick` now takes the
   window's **first responder** — a real behavioural change inside the window that nobody has watched yet.
+- **A fifth attempt at `type_text`, and the correction it produced.** Re-tested on a scratch instance with the
+  agent's own `click` focusing the fixture's text input: the page reported `activeElement=text-field` — its own
+  word that the element *was* focused — and `type_text` still delivered **nothing**. No `keydown` on the field,
+  none on the document, no value, while the verb answered *"Typed 5 characters."* So the hint this file and
+  `PIPELINE.md` carried — *it is a focus problem; try the agent's own click first* — was **wrong**, and was
+  written down before it was tested. What it conflated: an **OS-level keystroke** does reach this renderer once
+  the view is first responder (measured), while CEF's **programmatic `sendKeyEvent`** does not. Two paths, and
+  the fault is in the second: read that call against CEF's own requirements (host focus via `SetFocus`, and the
+  struct's `windows_key_code` / `native_key_code` / `unmodified_text` / `text`) before reaching for CDP.
 - **Missing and required, in order of what makes it *useful*:**
   - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in
     CI** with the rule that every payload that ever works becomes a permanent test — **and L3 confirmation
