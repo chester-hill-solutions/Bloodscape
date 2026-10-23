@@ -1,0 +1,609 @@
+import BaseKit
+import EngineBridge
+import Foundation
+
+/// The pure projection from the model to tool payloads.
+///
+/// It lives in `AgentSurface`, not `BaseKit`, because the model is the input and the tool payload is
+/// the output — an agent concern does not belong in the domain module. It takes a `Workspace`, a
+/// `HistoryStore` or a `DownloadStore` and returns JSON. There is no controller, no engine, no I/O
+/// and no AppKit here, and that purity is the whole reason a read tool can be trusted to report the
+/// **model** rather than a rendered approximation of it: nothing in this file can round a title
+/// through a view, drop a tab because it scrolled out of the sidebar, or invent a window the model
+/// does not have.
+///
+/// ## Provenance (`AGENT-SURFACE.md` §11.2, locked decision D3)
+///
+/// Every payload states the *most* untrusted provenance it contains, because a caller cannot be
+/// expected to re-derive which fields were page-derived from the JSON alone. Two facts drive the
+/// choices below:
+///
+///   * The model stores **one** title per item and no flag saying whether a page or a person wrote
+///     it. Rather than guess, a title is always treated as page-authored. Over-labelling is safe;
+///     under-labelling is not.
+///   * A URL, a favicon URL and a download's file name all originate outside the app, so they are
+///     page-authored even when they arrive via the model or the disk.
+///
+/// Concretely: `list_windows`, `list_tabs`, `get_tab`, `get_active_context`, `search_history` and
+/// `list_downloads` report `.pageContent`; `list_spaces`, `list_profiles` and `capabilities` report
+/// `.appState`. Each function's note repeats the reason where it is not obvious.
+public enum BrowserSnapshot {
+
+    // MARK: Windows
+
+    /// Every window, with the label of the entry it is currently showing.
+    ///
+    /// Reported as `.pageContent` because a window's label is its active tab's title, and a title is
+    /// page-authored. The window's own identity, mode and counts are trusted, but a payload that
+    /// mixes trusted and untrusted fields is only as trustworthy as its worst field.
+    public static func windows(_ workspace: Workspace) -> ToolResult {
+        let payload = WindowsPayload(
+            windows: workspace.windows.map(windowPayload),
+            count: workspace.windows.count
+        )
+        return ToolResult(
+            tool: "list_windows",
+            provenance: .pageContent,
+            data: encode(payload),
+            note: "Window identity, mode and counts; `title` is the active entry's label, which can be page-authored."
+        )
+    }
+
+    // MARK: Spaces
+
+    /// Spaces, optionally limited to one window.
+    ///
+    /// Reported as `.appState`: a space carries only identity, a user-chosen title, its profile, its
+    /// order and its tab counts. No URL or page title is projected here, so nothing a page can write
+    /// reaches the payload. A `windowID` that names no window yields an empty list rather than an
+    /// error — the caller already rejects an unknown window before calling.
+    public static func spaces(_ workspace: Workspace, windowID: WindowID?) -> ToolResult {
+        let windows = windowID.map { id in workspace.windows.filter { $0.id == id } } ?? workspace.windows
+        var spaces: [SpacePayload] = []
+        for window in windows {
+            for space in window.spaces {
+                spaces.append(spacePayload(space, in: window))
+            }
+        }
+        let payload = SpacesPayload(spaces: spaces, count: spaces.count)
+        return ToolResult(
+            tool: "list_spaces",
+            provenance: .appState,
+            data: encode(payload),
+            note: "Space identity, title, profile and tab counts — all browser state."
+        )
+    }
+
+    // MARK: Tabs
+
+    /// Sidebar entries, optionally filtered by space, tier and profile.
+    ///
+    /// The filters combine with AND, and every one of them is optional so a nil filter means "do not
+    /// narrow on this axis". `pinned == true` selects the `.pinned` tier only; `pinned == false`
+    /// selects the other two tiers (favourites and unpinned). A profile filter matches the space's
+    /// profile, because a profile belongs to a space, not to an item.
+    ///
+    /// Reported as `.pageContent`: entries carry titles, URLs and (when a page has offered one) a
+    /// link to its icon, all of which the page authored. Entries of every kind are returned — an
+    /// easel or a document has no URL, and silently omitting it would make the surface lie about the
+    /// user's sidebar — so each entry also carries its `kind`.
+    public static func tabs(
+        _ workspace: Workspace,
+        spaceID: SpaceID?,
+        pinned: Bool?,
+        profileID: EngineProfileID?
+    ) -> ToolResult {
+        var entries: [ItemPayload] = []
+        for window in workspace.windows {
+            for space in window.spaces {
+                if let spaceID, space.id != spaceID { continue }
+                if let profileID, space.profileID != profileID { continue }
+                for tier in SidebarTier.allCases {
+                    if let pinned, (tier == .pinned) != pinned { continue }
+                    for item in space.items(in: tier) {
+                        entries.append(itemPayload(item, tier: tier, window: window, space: space))
+                    }
+                }
+            }
+        }
+        let payload = TabsPayload(tabs: entries, count: entries.count)
+        return ToolResult(
+            tool: "list_tabs",
+            provenance: .pageContent,
+            data: encode(payload),
+            note: "Titles, URLs and icon links are page-authored; tier, order and ids are browser state."
+        )
+    }
+
+    /// One sidebar entry by id, or `nil` when no such entry exists.
+    ///
+    /// Accepts either identity an id may carry: the entry's own `SidebarItemID` (`si_`) or, for an
+    /// entry backed by a live page, its engine `EngineTabID` (`tb_`). Both are stable and both are
+    /// given out by ``tabs(_:spaceID:pinned:profileID:)``, so a caller that echoes an id back must
+    /// resolve whichever one it received. `nil` is the not-found signal; the caller turns it into a
+    /// typed tool error rather than a panic. Archived entries are not exposed by M4.
+    public static func tab(_ workspace: Workspace, itemID: SidebarItemID) -> ToolResult? {
+        for window in workspace.windows {
+            for space in window.spaces {
+                for tier in SidebarTier.allCases {
+                    for item in space.items(in: tier) where matches(item, itemID) {
+                        let payload = TabEnvelope(tab: itemPayload(item, tier: tier, window: window, space: space))
+                        return ToolResult(
+                            tool: "get_tab",
+                            provenance: .pageContent,
+                            data: encode(payload),
+                            note: "One sidebar entry by stable id; title and URL are page-authored."
+                        )
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: Active context
+
+    /// What one window is showing right now: its active space, its active pane, and the entry that
+    /// pane displays.
+    ///
+    /// Reported as `.pageContent` because a tab's title and URL ride along. `found` distinguishes a
+    /// window that exists from an id that matches nothing, so a caller never has to read meaning
+    /// into a payload full of nulls.
+    public static func activeContext(_ workspace: Workspace, windowID: WindowID) -> ToolResult {
+        let window = workspace.window(windowID)
+        var spaceID: String?
+        var spaceTitle: String?
+        var paneID: String?
+        var tab: ItemPayload?
+        if let window, let space = window.activeSpace {
+            spaceID = space.id.rawValue
+            spaceTitle = space.title
+            paneID = window.activePane?.id.rawValue
+            if let item = window.activeItem, let tier = space.tier(of: item.id) {
+                tab = itemPayload(item, tier: tier, window: window, space: space)
+            }
+        }
+        let payload = ActiveContextPayload(
+            windowID: windowID.rawValue,
+            found: window != nil,
+            windowMode: window?.mode.rawValue,
+            spaceID: spaceID,
+            spaceTitle: spaceTitle,
+            paneID: paneID,
+            tab: tab
+        )
+        return ToolResult(
+            tool: "get_active_context",
+            provenance: .pageContent,
+            data: encode(payload),
+            note: "The active window, space and entry; the entry's title and URL are page-authored."
+        )
+    }
+
+    // MARK: Profiles
+
+    /// The browser's profiles, and which of them is the default.
+    ///
+    /// Reported as `.appState`: a profile is an identity and a user-chosen label, and an agent-flag
+    /// bit. There is no field here a page can write. Exposed so a caller can see the shape of the
+    /// isolation it is running under (`AGENT-SURFACE.md` §6) before it is allowed to change anything.
+    public static func profiles(_ workspace: Workspace) -> ToolResult {
+        let defaultID = workspace.defaultProfileID
+        let profiles = workspace.profiles.map { profile in
+            ProfilePayload(
+                id: profile.id.rawValue,
+                name: profile.name,
+                isIncognito: profile.isIncognito,
+                isAgentProfile: profile.isAgentProfile,
+                isDefault: profile.id == defaultID
+            )
+        }
+        let payload = ProfilesPayload(profiles: profiles, count: profiles.count)
+        return ToolResult(
+            tool: "list_profiles",
+            provenance: .appState,
+            data: encode(payload),
+            note: "Profile identity, label and isolation flags — all browser state."
+        )
+    }
+
+    // MARK: History
+
+    /// Visited pages whose title or address matches `query`, newest first; or the most recent
+    /// `limit` visits when `query` is absent or blank.
+    ///
+    /// Reported as `.pageContent`. A history row is stored product state, but its *contents* are a
+    /// title the page wrote and a URL the page navigated to, and storage does not launder either.
+    /// `limit` is floored at zero so a nonsensical value yields an empty list rather than a crash.
+    public static func history(_ store: HistoryStore, query: String?, limit: Int) -> ToolResult {
+        let bounded = max(0, limit)
+        let needle = query?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entries: [HistoryEntry]
+        if let needle, !needle.isEmpty {
+            entries = store.search(needle, limit: bounded)
+        } else {
+            entries = store.recent(limit: bounded)
+        }
+        let payload = HistoryPayload(
+            entries: entries.map { entry in
+                HistoryEntryPayload(
+                    url: entry.url.absoluteString,
+                    title: entry.title,
+                    visitedAt: iso8601(entry.visitedAt),
+                    visitCount: entry.visitCount
+                )
+            },
+            count: entries.count,
+            query: query
+        )
+        return ToolResult(
+            tool: "search_history",
+            provenance: .pageContent,
+            data: encode(payload),
+            note: "History titles and addresses were authored by the pages they came from."
+        )
+    }
+
+    // MARK: Downloads
+
+    /// Recent downloads, newest first, capped at `limit`.
+    ///
+    /// Reported as `.pageContent`, deliberately. A download looks like product state — a byte count,
+    /// a state, a timestamp — but two of its fields are not ours: `source_url` is the address the
+    /// page (or its redirect chain) chose, and `file_name` can be the value the server suggested in
+    /// `Content-Disposition`, which is exactly the string `DownloadDestination.sanitise` exists to
+    /// tame because it is attacker-controlled. A payload carrying either is a payload a caller may
+    /// read but must not follow.
+    public static func downloads(_ store: DownloadStore, limit: Int) -> ToolResult {
+        let entries = store.recent(limit: max(0, limit))
+        let payload = DownloadsPayload(
+            downloads: entries.map { item in
+                DownloadPayload(
+                    id: item.id.uuidString,
+                    fileName: item.fileName,
+                    sourceURL: item.sourceURL?.absoluteString,
+                    destination: item.destination?.path,
+                    receivedBytes: item.receivedBytes,
+                    totalBytes: item.totalBytes,
+                    state: item.state.rawValue,
+                    startedAt: iso8601(item.startedAt),
+                    fractionCompleted: item.fractionCompleted,
+                    isActive: item.isActive
+                )
+            },
+            count: entries.count
+        )
+        return ToolResult(
+            tool: "list_downloads",
+            provenance: .pageContent,
+            data: encode(payload),
+            note: "Each download's source address and suggested file name came from outside the app."
+        )
+    }
+
+    // MARK: Capabilities
+
+    /// What this session may do.
+    ///
+    /// Reported as `.appState`: it describes the surface, not the browser's contents. The tool list
+    /// is read from ``ToolCatalog/readOnly`` rather than kept as a second hand-written list, so it
+    /// cannot drift from what `tools/list` advertises — and a test pins that every entry is a
+    /// read-only tool, so a mutating tool added to the catalogue carelessly fails loudly here rather
+    /// than quietly appearing as permitted.
+    public static func capabilities() -> ToolResult {
+        let tools = ToolCatalog.readOnly.map { descriptor in
+            CapabilityPayload(name: descriptor.name, returnsPageContent: descriptor.returnsPageContent)
+        }
+        let payload = CapabilitiesPayload(
+            server: "crab-browser",
+            milestone: "M4",
+            readOnly: true,
+            tools: tools,
+            toolCount: tools.count
+        )
+        return ToolResult(
+            tool: "capabilities",
+            provenance: .appState,
+            data: encode(payload),
+            note: "This surface is read-only; it exposes browser state and page-authored values, and nothing else."
+        )
+    }
+
+    // MARK: Projection helpers
+
+    private static func windowPayload(_ window: Window) -> WindowPayload {
+        WindowPayload(
+            id: window.id.rawValue,
+            mode: window.mode.rawValue,
+            title: window.activeItem?.title ?? "",
+            activeSpaceID: window.activeSpace?.id.rawValue,
+            activePaneID: window.activePane?.id.rawValue,
+            spaceCount: window.spaces.count,
+            paneCount: window.content.count
+        )
+    }
+
+    private static func spacePayload(_ space: Space, in window: Window) -> SpacePayload {
+        SpacePayload(
+            id: space.id.rawValue,
+            title: space.title,
+            profileID: space.profileID.rawValue,
+            windowID: window.id.rawValue,
+            isActive: window.activeSpace?.id == space.id,
+            counts: TierCounts(
+                topApps: space.topApps.count,
+                pinned: space.pinned.count,
+                unpinned: space.unpinned.count
+            ),
+            itemCount: space.allItems.count
+        )
+    }
+
+    private static func itemPayload(
+        _ item: SidebarItem,
+        tier: SidebarTier,
+        window: Window,
+        space: Space
+    ) -> ItemPayload {
+        ItemPayload(
+            id: item.id.rawValue,
+            tabID: item.engineTabID?.rawValue,
+            kind: item.kind.rawValue,
+            title: item.title,
+            url: item.url?.absoluteString,
+            tier: tier.rawValue,
+            windowID: window.id.rawValue,
+            spaceID: space.id.rawValue,
+            profileID: space.profileID.rawValue,
+            isAudible: isAudible(item),
+            isArchived: item.isArchived
+        )
+    }
+
+    /// An entry is addressed by either of the identities it was handed out with. See ``tab(_:itemID:)``.
+    private static func matches(_ item: SidebarItem, _ itemID: SidebarItemID) -> Bool {
+        item.id.rawValue == itemID.rawValue || item.engineTabID?.rawValue == itemID.rawValue
+    }
+
+    private static func isAudible(_ item: SidebarItem) -> Bool {
+        if case .tab(let content) = item.content { return content.isAudible }
+        return false
+    }
+
+    // MARK: Encoding
+
+    /// Timestamps leave as ISO-8601 text, never as a `Date`.
+    ///
+    /// A JSON encoder that serialised `Date` would emit a number whose epoch is an implementation
+    /// detail, and a caller reading two tools would have to agree with us about it. ISO-8601 is the
+    /// one spelling every JSON consumer already parses.
+    private static func iso8601(_ date: Date) -> String {
+        date.formatted(.iso8601)
+    }
+
+    /// Encodes a payload built only from plain values, so failure is not a real case — but a
+    /// fallback object is a safer answer than crashing the surface if it ever became one.
+    ///
+    /// `.withoutEscapingSlashes` is not cosmetic: an attacker-authored title can contain `//` or a
+    /// `file://` URL, and a caller reading the raw JSON must see those characters, not `\/`. The
+    /// value is still fully escaped for quotes and control characters, so the JSON remains valid.
+    private static func encode<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        do {
+            let data = try encoder.encode(value)
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            return "{}"
+        }
+    }
+}
+
+// MARK: - Wire payloads
+
+// These are private to the projection on purpose: the agent-facing contract is the JSON shape, and a
+// caller should not be able to depend on a Swift type that may gain or lose a field between
+// milestones. Keys are snake_case to match the MCP tool arguments.
+
+private struct WindowsPayload: Encodable {
+    var windows: [WindowPayload]
+    var count: Int
+}
+
+private struct WindowPayload: Encodable {
+    var id: String
+    var mode: String
+    var title: String
+    var activeSpaceID: String?
+    var activePaneID: String?
+    var spaceCount: Int
+    var paneCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, mode, title
+        case activeSpaceID = "active_space_id"
+        case activePaneID = "active_pane_id"
+        case spaceCount = "space_count"
+        case paneCount = "pane_count"
+    }
+}
+
+private struct SpacesPayload: Encodable {
+    var spaces: [SpacePayload]
+    var count: Int
+}
+
+private struct SpacePayload: Encodable {
+    var id: String
+    var title: String
+    var profileID: String
+    var windowID: String
+    var isActive: Bool
+    var counts: TierCounts
+    var itemCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, counts
+        case profileID = "profile_id"
+        case windowID = "window_id"
+        case isActive = "is_active"
+        case itemCount = "item_count"
+    }
+}
+
+private struct TierCounts: Encodable {
+    var topApps: Int
+    var pinned: Int
+    var unpinned: Int
+
+    enum CodingKeys: String, CodingKey {
+        case pinned, unpinned
+        case topApps = "top_apps"
+    }
+}
+
+private struct TabsPayload: Encodable {
+    var tabs: [ItemPayload]
+    var count: Int
+}
+
+private struct TabEnvelope: Encodable {
+    var tab: ItemPayload
+}
+
+/// One sidebar entry. `id` is the entry's own identity; `tab_id` is the live page handle when one
+/// exists. Both are stable and either addresses ``BrowserSnapshot/tab(_:itemID:)``.
+private struct ItemPayload: Encodable {
+    var id: String
+    var tabID: String?
+    var kind: String
+    var title: String
+    var url: String?
+    var tier: String
+    var windowID: String
+    var spaceID: String
+    var profileID: String
+    var isAudible: Bool
+    var isArchived: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, title, url, tier
+        case tabID = "tab_id"
+        case windowID = "window_id"
+        case spaceID = "space_id"
+        case profileID = "profile_id"
+        case isAudible = "is_audible"
+        case isArchived = "is_archived"
+    }
+}
+
+private struct ActiveContextPayload: Encodable {
+    var windowID: String
+    var found: Bool
+    var windowMode: String?
+    var spaceID: String?
+    var spaceTitle: String?
+    var paneID: String?
+    var tab: ItemPayload?
+
+    enum CodingKeys: String, CodingKey {
+        case found, tab
+        case windowID = "window_id"
+        case windowMode = "window_mode"
+        case spaceID = "space_id"
+        case spaceTitle = "space_title"
+        case paneID = "pane_id"
+    }
+}
+
+private struct ProfilesPayload: Encodable {
+    var profiles: [ProfilePayload]
+    var count: Int
+}
+
+private struct ProfilePayload: Encodable {
+    var id: String
+    var name: String
+    var isIncognito: Bool
+    var isAgentProfile: Bool
+    var isDefault: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case isIncognito = "is_incognito"
+        case isAgentProfile = "is_agent_profile"
+        case isDefault = "is_default"
+    }
+}
+
+private struct HistoryPayload: Encodable {
+    var entries: [HistoryEntryPayload]
+    var count: Int
+    var query: String?
+}
+
+private struct HistoryEntryPayload: Encodable {
+    var url: String
+    var title: String
+    var visitedAt: String
+    var visitCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case url, title
+        case visitedAt = "visited_at"
+        case visitCount = "visit_count"
+    }
+}
+
+private struct DownloadsPayload: Encodable {
+    var downloads: [DownloadPayload]
+    var count: Int
+}
+
+private struct DownloadPayload: Encodable {
+    var id: String
+    var fileName: String
+    var sourceURL: String?
+    var destination: String?
+    var receivedBytes: Int64
+    var totalBytes: Int64
+    var state: String
+    var startedAt: String
+    var fractionCompleted: Double?
+    var isActive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, destination, state
+        case fileName = "file_name"
+        case sourceURL = "source_url"
+        case receivedBytes = "received_bytes"
+        case totalBytes = "total_bytes"
+        case startedAt = "started_at"
+        case fractionCompleted = "fraction_completed"
+        case isActive = "is_active"
+    }
+}
+
+private struct CapabilitiesPayload: Encodable {
+    var server: String
+    var milestone: String
+    var readOnly: Bool
+    var tools: [CapabilityPayload]
+    var toolCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case server, milestone, tools
+        case readOnly = "read_only"
+        case toolCount = "tool_count"
+    }
+}
+
+private struct CapabilityPayload: Encodable {
+    var name: String
+    var returnsPageContent: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case returnsPageContent = "returns_page_content"
+    }
+}

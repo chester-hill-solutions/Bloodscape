@@ -1,0 +1,76 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+// The dependency graph *is* the architecture here (ARCHITECTURE.md §1):
+//
+//   EngineBridge   ← the seam. No CEF, no product logic.
+//   BaseKit        ← domain models, utilities
+//   UI             ← design system + AppKit bridges
+//   Features       ← product surfaces (AppShell, Sidebar, CommandBar, …)
+//   AgentSurface   ← MCP + policy. Only the two executables depend on it, never a library, so it
+//                    stays removable (AGENT-SURFACE.md §9).
+//   CefEngine      ← the ONLY module that may import CefSwift
+//   CrabApp        ← composition root; the ONE place that picks a backend
+//
+// `scripts/check-engine-seam.sh` enforces the "only CefEngine/CrabApp may import CEF" rule,
+// because a convention that isn't checked is a convention that erodes.
+let package = Package(
+    name: "crab-browser",
+    platforms: [.macOS(.v14)],
+    products: [
+        // Named explicitly rather than left to SwiftPM's implicit product generation, because the
+        // *binary* name is part of the agent contract: `AGENT-SURFACE.md` §7 says the agent spawns
+        // `crab-mcp`, and `scripts/*` and the docs name `CrabApp`.
+        .executable(name: "CrabApp", targets: ["CrabApp"]),
+        .executable(name: "crab-mcp", targets: ["CrabMCP"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/Rajaniraiyn/CefSwift.git", from: "0.1.0")
+    ],
+    targets: [
+        .target(name: "EngineBridge"),
+
+        .target(name: "BaseKit", dependencies: ["EngineBridge"]),
+
+        .target(name: "UI", dependencies: ["EngineBridge", "BaseKit"]),
+
+        .target(name: "Features", dependencies: ["EngineBridge", "BaseKit", "UI"]),
+
+        // Nothing depends on AgentSurface: it is removable, and that is the point
+        // (AGENT-SURFACE.md §9).
+        .target(name: "AgentSurface", dependencies: ["EngineBridge", "BaseKit"]),
+
+        .target(
+            name: "CefEngine",
+            dependencies: [
+                "EngineBridge",
+                .product(name: "CefKit", package: "CefSwift"),
+                .product(name: "CefSwiftUI", package: "CefSwift"),
+            ]
+        ),
+
+        .executableTarget(
+            name: "CrabApp",
+            dependencies: ["CefEngine", "Features", "UI", "BaseKit", "EngineBridge", "AgentSurface"]
+        ),
+
+        // The tier-1 stdio front (AGENT-SURFACE.md §7). Deliberately thin: it owns no state and no
+        // protocol, so the MCP implementation exists exactly once, in AgentSurface.
+        .executableTarget(
+            name: "CrabMCP",
+            dependencies: ["AgentSurface", "BaseKit", "EngineBridge"]
+        ),
+
+        .testTarget(
+            name: "BaseKitTests",
+            dependencies: ["BaseKit", "EngineBridge"]
+        ),
+
+        // A separate test target because `AgentSurface` is a leaf by design (AGENT-SURFACE.md §9):
+        // it must be testable without dragging in the app, the controller or CEF.
+        .testTarget(
+            name: "AgentSurfaceTests",
+            dependencies: ["AgentSurface", "BaseKit", "EngineBridge"]
+        ),
+    ]
+)

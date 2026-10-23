@@ -1,0 +1,149 @@
+# crab-browser
+
+A macOS browser built so that **agents can drive it safely** — not a browser with an automation
+bolt-on, but one where the agent surface and the safety boundary were designed into the structure
+before the first feature.
+
+Status: it runs, it is testable, and an external agent has driven it for an hour against a live
+authenticated web app. It is not shippable — see [Open decisions](#open-decisions-and-blockers).
+
+---
+
+## What this is
+
+A web browser for macOS. You use it like a browser. Separately, a program you already run on the
+same machine — Claude, Cursor, Codex, a script — can ask it to do things: list the open tabs, read a
+page, later navigate and click. That second half is what this project is actually about.
+
+The reason it is a new browser rather than a plugin for an existing one is that the interesting part
+isn't the features, it's the **boundary**: letting a program you trust drive a browser that holds
+every login you have.
+
+## Why
+
+Three bets, each of which is checkable rather than aspirational:
+
+1. **Browsers are about to be driven, and the winners will be legible.** Today an agent driving a
+   browser is a mass of brittle CSS selectors and screenshots. The browser that exposes its own
+   structure — windows, spaces, tabs, pages — as a stable, addressable interface is the one agents
+   work reliably against. Our whole domain model exists to make that addressable.
+
+2. **The engine decision must stay reversible.** The browser is built on CEF (embedded Chromium)
+   because it has to support extensions and the DevTools protocol eventually. But that choice is
+   quarantined behind a seam, and **a script fails the build if any code above the seam so much as
+   imports CEF** (`scripts/check-engine-seam.sh`). Swapping engines later is a backend change, not a
+   rewrite. That constraint has already paid for itself: the entire agent surface landed without
+   touching the engine.
+
+3. **Safety is not a hardening pass.** An agent attached to a browser is a key to every session the
+   user is logged into. So the authorization boundary is being built *before* the first action an
+   agent can take, not after. The reasoning, and the layering, are written down in
+   [`AGENT-SURFACE.md`](AGENT-SURFACE.md).
+
+## Where the design came from
+
+Not from taste — from taking apart Arc.app and reading what it actually does
+([`re/REPORT.md`](re/REPORT.md)). Arc turned out to contain 7,774 Swift types, 48 feature bundles,
+210 commands, and — decisively — machinery that exists for no human purpose: an accessibility-tree
+addressing scheme, a distilled-DOM provider, and a typed DevTools command/event protocol. That is
+where the addressing model, the tool catalogue and the "browser-level vs page-level, two surfaces"
+split came from. The evidence is in the repo.
+
+## Status today
+
+| Area | State |
+|---|---|
+| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), spaces, archive ("close ≠ quit"), session restore, history, downloads, settings |
+| **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
+| **Agent surface (MCP)** | 9 read-only tools over stdio. An MCP client completes a real handshake and lists the browser's actual tabs, with each result tagged by provenance |
+| **Authorization boundary** | Written and tested: a deterministic policy engine, per-session capability grants, and an append-only audit log. Being wired into the tool path now |
+| **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
+| **Delivery discipline** | `./scripts/check.sh` → **480 tests, all gates pass**. Nothing ships without it |
+
+**Not built yet, and deliberately recorded rather than implied:** agents cannot yet *change*
+anything (the boundary lands first, by design), there is no find-in-page, no multi-window, no
+permission prompts, and no visible indication that the agent surface is listening.
+
+## Try it
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+
+./scripts/check.sh                      # engine seam + build + 480 tests
+
+swift package --allow-writing-to-package-directory --allow-network-connections all \
+      cef bundle --product CrabApp
+open dist/CrabApp.app
+```
+
+Everything it persists lives in `~/Library/Application Support/crab-browser/` — deleting
+`workspace.json` gives you a fresh start.
+
+**To let an agent drive it:**
+
+```sh
+swift build --product crab-mcp
+# your agent runs .build/debug/crab-mcp and speaks MCP over stdio; it reads
+# ~/Library/Application Support/crab-browser/agent-surface.json to find the browser
+```
+
+**To let Playwright or Puppeteer drive it** (unauthenticated — see below):
+
+```sh
+CRAB_CDP=1 open dist/CrabApp.app
+# the port is published to ~/Library/Application Support/crab-browser/DevToolsActivePort
+```
+
+## How it is structured
+
+The dependency graph *is* the architecture, and it is enforced rather than documented:
+
+```
+EngineBridge   the seam. No CEF, no product logic. Keeps the engine swap a backend change.
+BaseKit        the domain: spaces, tabs, archive, history, downloads, commands, undo
+UI             design system + the AppKit bridges
+Features       the product surfaces
+AgentSurface   MCP tools, policy, audit. Only the executables depend on it, so it can be removed
+CefEngine      the ONLY module that may import CEF
+CrabApp        composition root — the one place that picks an engine
+```
+
+There is one command to run before believing anything:
+
+```sh
+./scripts/check.sh      # fails if anything above the seam imports CEF; then builds; then tests
+```
+
+## The docs
+
+| File | What it holds |
+|---|---|
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | The engine decision and its rationale, the domain model, and an **as-built** note per milestone |
+| [`AGENT-SURFACE.md`](AGENT-SURFACE.md) | The agent contract: locked decisions, the tool catalogue, the transport tiers, and the safety model |
+| [`ROADMAP.md`](ROADMAP.md) | Milestones M0–M7, what is done, what is a known gap, and the blockers |
+| [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |
+| [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
+| [`re/REPORT.md`](re/REPORT.md) | The Arc.app reverse-engineering report |
+
+## Open decisions and blockers
+
+1. **Signing.** This machine has **no valid codesigning identity**, so the app cannot be sandboxed,
+   cannot use the real keychain, and cannot be distributed. The team and the account role are
+   settled; it is a two-minute certificate step with a long tail. Everything downstream of it —
+   sandboxing, persistent keychain grants, shipping — is waiting.
+2. **A browser window can vanish while the app stays alive.** Reproduced several times: the window
+   disappears, the process keeps running, and the browser still answers on its agent interface. It
+   is the last thing standing between this and "use it for a day". The evidence, and two candidate
+   causes, are written up in `ROADMAP.md`.
+3. **A decision that is genuinely open:** what an agent is allowed to do to a *page*, versus to the
+   browser. The policy engine and grants are in; the confirmation step for irreversible actions is
+   specified but not built, and it should stay that way until there is a verb that needs it.
+
+## A note on how this is written
+
+The docs in here say "unverified" a lot, and that is deliberate. Every substantive claim is paired
+with how it was checked, and things that were *not* checked say so. Several genuine defects were
+found only by running the thing and looking — a duplicate Undo menu, a dead `⌘L`, three settings
+that persisted but nothing read, and a published address that nothing was listening on — and each
+one is recorded with the reasoning rather than quietly fixed. A browser that silently drives the
+wrong process, or lies about what it can do, is worse than one that admits the gap.

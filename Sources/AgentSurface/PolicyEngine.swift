@@ -1,0 +1,220 @@
+import EngineBridge
+import Foundation
+
+/// A call reduced to what a decision needs.
+///
+/// **There is deliberately nowhere to put page content.** A page writes its own titles and URLs, and
+/// a decision that could see them would be influenceable by whatever the agent just read — which is
+/// the whole attack (`AGENT-SURFACE.md` §11.2, L1). Every field below is an *input the caller chose*
+/// — a catalogue name, a verb, ids, the destination of a requested navigation — and none is a value
+/// the browser returned. A type with nowhere to put page text is a stronger guarantee than a rule
+/// saying not to pass it, because there is nothing to enforce and nothing for a later edit to forget;
+/// `PolicyEngineTests` reflects over this type and fails if a field appears that is not on that list.
+public struct PolicyRequest: Sendable, Equatable {
+    /// A name from ``ToolCatalog``. An identifier, never free text: the catalogue either knows it or
+    /// does not, and the engine cross-checks it against that catalogue before deciding.
+    public var tool: String
+    /// The capability the caller believes the call needs. The caller does not get to choose it
+    /// authoritatively — see ``PolicyEngine/evaluate(_:grant:)`` — it is checked, not trusted.
+    public var capability: SessionGrant.Capability
+    /// The profile the call names, or `nil` for "the session's own profile". `nil` is not "any
+    /// profile": a request that names none inherits the session's, which is what keeps an agent on the
+    /// profile it was bound to rather than free to roam.
+    public var targetProfileID: EngineProfileID?
+    /// The destination a navigation was asked to reach, carried because a file navigation cannot be
+    /// judged without it. It is the one field a page could have influenced, and it is deliberately
+    /// **not** branched on by the engine: a hostile destination still meets the same capability and
+    /// profile checks as any other, so influence over a URL never buys influence over the decision.
+    public var targetURL: URL?
+    /// Whether the call would open more than one tab. Recorded so a future bulk-action rule has
+    /// somewhere to look without a type change; no current rule reads it, and none should until a
+    /// bulk verb exists to justify one.
+    public var opensMultipleTabs: Bool
+
+    public init(tool: String, capability: SessionGrant.Capability,
+                targetProfileID: EngineProfileID? = nil, targetURL: URL? = nil,
+                opensMultipleTabs: Bool = false) {
+        self.tool = tool
+        self.capability = capability
+        self.targetProfileID = targetProfileID
+        self.targetURL = targetURL
+        self.opensMultipleTabs = opensMultipleTabs
+    }
+}
+
+/// The decision shape is serializable on purpose (`AGENT-SURFACE.md` §12, decision D2): if policy ever
+/// has to be authored by a third party or audited externally, the thing exported is this, and it has
+/// to survive the trip. The conformance is declared separately rather than on the type so the frozen
+/// declaration stays the contract the other lanes wrote against.
+extension PolicyRequest: Codable {}
+
+/// What the engine decided. Three outcomes, and the interesting ones carry a reason — a decision that
+/// cannot be explained cannot be acted on, and the operator will route around it.
+public enum PolicyDecision: Sendable, Equatable {
+    case allow
+    /// Denied, with the missing capability named so the caller can ask for it rather than guess.
+    case deny(missing: SessionGrant.Capability, reason: String)
+    /// L3's hook. Nothing consumes this yet — no irreversible verb exists in this pass — but the
+    /// engine models it now so the dangerous verbs do not have to be retrofitted with a third outcome
+    /// once they land. **It is not an allow.** A caller that treats everything which is not `.deny` as
+    /// permission would run the verb, so the discriminator between "yes", "no" and "ask the user" is
+    /// explicit rather than implied by the absence of a refusal.
+    case requireConfirmation(reason: String)
+}
+
+/// The wire shape of a decision is written out rather than synthesized, because it is the one part of
+/// this boundary meant to leave the program: an exported decision has to mean the same thing to a
+/// reader that never saw this Swift, and a synthesized shape could change under a compiler upgrade
+/// without anyone deciding that it should. Keys are stable: `decision`, plus `missing`/`reason` where
+/// the outcome carries them.
+extension PolicyDecision: Codable {
+    private enum CodingKeys: String, CodingKey { case decision, missing, reason }
+    private enum Outcome: String, Codable { case allow, deny, requireConfirmation }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .allow:
+            try container.encode(Outcome.allow, forKey: .decision)
+        case .deny(let missing, let reason):
+            try container.encode(Outcome.deny, forKey: .decision)
+            try container.encode(missing, forKey: .missing)
+            try container.encode(reason, forKey: .reason)
+        case .requireConfirmation(let reason):
+            try container.encode(Outcome.requireConfirmation, forKey: .decision)
+            try container.encode(reason, forKey: .reason)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        switch try container.decode(Outcome.self, forKey: .decision) {
+        case .allow:
+            self = .allow
+        case .deny:
+            self = .deny(
+                missing: try container.decode(SessionGrant.Capability.self, forKey: .missing),
+                reason: try container.decode(String.self, forKey: .reason)
+            )
+        case .requireConfirmation:
+            self = .requireConfirmation(reason: try container.decode(String.self, forKey: .reason))
+        }
+    }
+}
+
+/// The denial as an `Error`, so the broker can `throw` a decision without inventing a message per call
+/// site. The description repeats the missing capability in words an operator can act on; a denial they
+/// cannot act on is a denial they will work around by disabling the boundary.
+public enum PolicyDenial: Error, CustomStringConvertible, Equatable {
+    case denied(missing: SessionGrant.Capability, reason: String)
+    case confirmationRequired(reason: String)
+
+    public var description: String {
+        switch self {
+        case .denied(let missing, let reason):
+            "Denied: \(reason) This session does not hold '\(missing.rawValue)'. It has to be on the grant before the call is made (`AGENT-SURFACE.md` §6) — an approval granted after the fact is not an authorization."
+        case .confirmationRequired(let reason):
+            "Confirmation required: \(reason) This session holds the capability, but `AGENT-SURFACE.md` §12 puts this behind L3, and nothing in this pass performs it at all."
+        }
+    }
+}
+
+extension PolicyDenial: Codable {}
+
+/// The L0 authorization boundary (`AGENT-SURFACE.md` §12): deterministic policy evaluated on every
+/// call against the session grant. It is the boundary; nothing else is (§12.1). Detection layers raise
+/// cost, and the harness's own approvals are a client's courtesy, but this is where a call is actually
+/// allowed to happen or not.
+///
+/// Pure by construction and by intent: no I/O, no clock, no globals, no mutable state. A decision that
+/// depended on when it ran or on what ran before it could not be reasoned about by the person
+/// approving it, could not be replayed from an audit record, and could not be a test called a thousand
+/// times without setup. Everything it needs is in the two arguments.
+public struct PolicyEngine: Sendable {
+    public init() {}
+
+    /// The verbs `AGENT-SURFACE.md` §12 places behind L3 — the layer that asks the user — regardless
+    /// of what a grant holds. Kept as one list rather than an `if` inside the evaluator, so "which
+    /// verbs need a human" is a fact a test reads instead of a condition a later edit can invert.
+    static let verbsNeedingConfirmation: Set<SessionGrant.Capability> = [.navigateFile, .executeScript]
+
+    /// Rules, in the order they are applied. Deny is the default and every rule is a check that has to
+    /// be passed rather than an exception carved out of an allow.
+    public func evaluate(_ request: PolicyRequest, grant: SessionGrant) -> PolicyDecision {
+        // Rule 6, enforced rather than assumed: the catalogue's mapping is the authority for what a
+        // tool requires, so a request that pairs `list_downloads` with a `download` authority — or any
+        // other pairing the catalogue disagrees with — is refused instead of evaluated. A caller who
+        // could pick the capability would pick one it holds, and the boundary would be a suggestion.
+        // Only a tool the catalogue knows is cross-checked, so a verb that does not exist yet (a
+        // step-6 `get_page_text`, a step-4 `navigate`) is still decided on its capability.
+        if let required = Self.capability(forTool: request.tool), required != request.capability {
+            return .deny(
+                missing: required,
+                reason: "\(request.tool) requires '\(required.rawValue)', but the request declared '\(request.capability.rawValue)'. A capability the caller chooses is not an authorization."
+            )
+        }
+
+        // Rule 2. The grant is the only thing that confers authority (`AGENT-SURFACE.md` §11.2), and
+        // the denial names what is missing so the agent can ask for it instead of guessing (§6).
+        guard grant.permits(request.capability) else {
+            return .deny(
+                missing: request.capability,
+                reason: "\(request.tool) needs '\(request.capability.rawValue)', which this session's grant does not hold."
+            )
+        }
+
+        // Rule 3, the one that protects the user's identity. Checked *after* the capability check and
+        // still enforced when the capability is held: per-profile scoping is not something a
+        // capability unlocks (§6, locked decision 4), so holding `act:profile` does not let a session
+        // reach another profile's tabs — that needs a session bound to the profile.
+        if let target = request.targetProfileID, target != grant.profileID {
+            return .deny(
+                missing: .actProfile,
+                reason: "\(request.tool) targets profile \(target.rawValue), but this session is bound to \(grant.profileID.rawValue). A session sees one profile and no other (`AGENT-SURFACE.md` §6), and '\(SessionGrant.Capability.actProfile.rawValue)' is the capability that governs profile authority rather than a key to another profile."
+            )
+        }
+
+        // Rule 4. Reached only when the capability is held — otherwise rule 2 already denied. These
+        // two are never `.allow`, held or not: §12 puts them behind L3, so the best a grant can buy is
+        // "the user will be asked", and nothing in this pass performs the verb at all.
+        if Self.verbsNeedingConfirmation.contains(request.capability) {
+            return .requireConfirmation(
+                reason: "\(request.tool) uses '\(request.capability.rawValue)', which `AGENT-SURFACE.md` §12 keeps behind L3 no matter what the grant holds."
+            )
+        }
+
+        return .allow
+    }
+}
+
+extension PolicyEngine {
+    /// The one capability each catalogue tool requires. Every tool maps to exactly one, and none is
+    /// exempt — an exempt tool, `capabilities` say because it only reports the grant, would be a hole
+    /// in the boundary: the boundary has to be something every call passes through, not something a
+    /// harmless-looking call can walk around. `PolicyEngineTests` asserts this table covers every name
+    /// in ``ToolCatalog/readOnly``, so adding a tool without a mapping fails the tests rather than
+    /// quietly shipping an ungated verb.
+    ///
+    /// Read tools are mapped to read capabilities only. `list_downloads` needs the browser model, not
+    /// ``SessionGrant/Capability/download`` (the authority to *start* a download); `list_profiles`
+    /// needs the browser model, not ``SessionGrant/Capability/actProfile`` (the authority to *change*
+    /// profiles, which is how a session reaches the user's logged-in identity). Mapping either to the
+    /// act verb would force a read-only grant to hold a dangerous capability in order to read, which is
+    /// the opposite of least privilege — and the reason `SessionGrant.readOnly` can honestly be one
+    /// capability.
+    public static func capability(forTool tool: String) -> SessionGrant.Capability? {
+        toolCapabilities[tool]
+    }
+
+    private static let toolCapabilities: [String: SessionGrant.Capability] = [
+        "list_windows": .readSidebar,
+        "list_spaces": .readSidebar,
+        "list_tabs": .readSidebar,
+        "get_tab": .readSidebar,
+        "get_active_context": .readSidebar,
+        "list_profiles": .readSidebar,
+        "search_history": .readSidebar,
+        "list_downloads": .readSidebar,
+        "capabilities": .readSidebar,
+    ]
+}

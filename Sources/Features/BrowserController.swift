@@ -1,0 +1,1097 @@
+import AppKit
+import BaseKit
+import EngineBridge
+import Foundation
+
+/// Drives one window: owns the persisted `Workspace`, creates engine tabs for it, and executes
+/// commands.
+///
+/// Two things changed from the M2 model:
+///
+///   1. **The engine is injected**, not reached through the global `Engine`. That global made
+///      the previous model untestable — its `init` trapped without a backend — so the layout
+///      logic could only be verified by hand. It is now a constructor argument.
+///   2. **The domain model is the source of truth.** Tabs are `SidebarItem`s in a `Space`, and
+///      panes point at them. Previously the model kept its own pane list and `Workspace` was
+///      unused, which would have made M1 dead code.
+///
+/// Live engine state (title, loading, history) is kept separately, keyed by item, because it is
+/// *observed* rather than *owned* — it comes from the engine and must never be persisted.
+@MainActor
+@Observable
+public final class BrowserController {
+
+    /// Engine-reported state for one item. Never persisted: it describes a running browser.
+    public struct LiveTabState: Equatable, Sendable {
+        public var title = ""
+        public var url: URL?
+        public var isLoading = false
+        public var progress: Double = 0
+        public var canGoBack = false
+        public var canGoForward = false
+        public var zoom: Double = 0
+        public var faviconURL: URL?
+        public var failure: EngineLoadFailure?
+
+        public init() {}
+    }
+
+    public private(set) var workspace: Workspace
+    public let windowID: WindowID
+    public let registry: CommandRegistry = CommandCatalog.registry
+
+    public var isPalettePresented = false
+    public var isSidebarVisible = true
+    public var isHistoryPresented = false
+    public var isDownloadsPresented = false
+    public var historyQuery = ""
+    public var statusMessage: String?
+    public var omniboxText = ""
+
+    /// Bumped when something asks the address bar to take focus.
+    ///
+    /// A counter rather than a `Bool`, because a `Bool` makes the second ⌘L a no-op: focus,
+    /// click into the page, press ⌘L again, and the value never left `true`, so nothing changes.
+    public private(set) var omniboxFocusRequest = 0
+
+    /// Settings are a plain `var` because the settings view binds to them directly, and the
+    /// `didSet` is the single place a change becomes its side effects: persist it, and recompile
+    /// the blocklist. Routing that through one observer rather than through each call site means
+    /// a field added later cannot forget to take effect.
+    public var settings: BrowserSettings {
+        didSet { settingsDidChange(from: oldValue) }
+    }
+
+    public var isSettingsPresented = false
+
+    public private(set) var history: HistoryStore
+    public private(set) var downloads: DownloadStore
+    /// Guards against recording the same page repeatedly while a load settles.
+    private var lastRecordedURL: URL?
+
+    /// History matches for the current query, most relevant first.
+    public var historyResults: [HistoryEntry] {
+        history.search(historyQuery, limit: 60)
+    }
+
+    public func openHistoryEntry(_ entry: HistoryEntry) {
+        isHistoryPresented = false
+        navigateActive(to: entry.url)
+    }
+
+    public func clearHistory() {
+        history.removeAll()
+        do {
+            try history.save()
+            note("History cleared")
+        } catch {
+            note("Could not clear history: \(error)")
+        }
+    }
+
+    private let engine: any EngineApplication
+    private let store: WorkspaceStore?
+    /// A `var`, because `SettingsStore.update(_:)` is mutating.
+    private var settingsStore: SettingsStore?
+    private let defaultProfileID: EngineProfileID
+
+    private let undoStack = UndoStack()
+    /// The compiled blocklist: the bundled list plus the person's additions, minus their
+    /// exceptions, or nothing at all when blocking is switched off.
+    ///
+    /// Compiled once per settings change and then only *read*, because the read happens for every
+    /// iframe a page loads. Assembling the list on the navigation path would allocate on a hot
+    /// path for no reason.
+    private var filterList = FilterList()
+
+    /// Tabs whose browser lives in the background host rather than in a pane.
+    private var backgroundTabs: Set<SidebarItemID> = []
+    /// The offscreen window that hosts those browsers. See `ensureBackgroundHost()`.
+    private var backgroundHostWindow: NSWindow?
+    private var backgroundHost: NSView?
+    private var tabsByItem: [SidebarItemID: any EngineTab] = [:]
+    private var itemByTab: [EngineTabID: SidebarItemID] = [:]
+    private var liveState: [SidebarItemID: LiveTabState] = [:]
+
+    public init(
+        engine: any EngineApplication,
+        workspace: Workspace,
+        windowID: WindowID,
+        store: WorkspaceStore? = nil,
+        history: HistoryStore? = nil,
+        downloads: DownloadStore? = nil,
+        settings: SettingsStore? = nil
+    ) {
+        // Read before any `self` access so the blocklist can be compiled in the initialiser
+        // rather than lazily — the first navigation can arrive before the first run loop tick.
+        let loadedSettings = settings?.settings ?? .default
+
+        self.engine = engine
+        self.workspace = workspace
+        self.windowID = windowID
+        self.store = store
+        self.settingsStore = settings
+        self.settings = loadedSettings
+        self.history = history ?? HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        self.downloads = downloads ?? DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        self.defaultProfileID = workspace.defaultProfileID
+            ?? engine.makeProfile(name: "Default", incognito: false)
+        self.filterList = Self.compileFilter(settings: loadedSettings)
+        self.omniboxText = Omnibox.displayString(for: workspace.window(windowID)?.activeItem.flatMap(\.url))
+    }
+
+    // MARK: Derived state
+
+    public var window: Window? { workspace.window(windowID) }
+
+    public var activeSpace: Space? { window?.activeSpace }
+
+    public var panes: [ContentPane] { window?.content ?? [] }
+
+    public var activePane: ContentPane? { window?.activePane }
+
+    public func item(_ itemID: SidebarItemID) -> SidebarItem? { workspace.item(itemID) }
+
+    public func live(_ itemID: SidebarItemID) -> LiveTabState { liveState[itemID] ?? LiveTabState() }
+
+    public var activeItem: SidebarItem? { activePane.flatMap { item($0.itemID) } }
+
+    public var activeTab: (any EngineTab)? { activePane.flatMap { tabsByItem[$0.itemID] } }
+
+    /// The title to show: a person's rename wins, then the live page title, then the address.
+    public func displayTitle(for item: SidebarItem) -> String {
+        if let custom = item.customTitle, !custom.isEmpty { return custom }
+        let title = live(item.id).title
+        return title.isEmpty ? item.content.fallbackTitle : title
+    }
+
+    public var commandContext: CommandContext {
+        let state = activeItem.map { live($0.id) }
+        return CommandContext(
+            hasActiveTab: activeTab != nil,
+            hasSelection: false,
+            canGoBack: state?.canGoBack ?? false,
+            canGoForward: state?.canGoForward ?? false,
+            isLoading: state?.isLoading ?? false,
+            archiveCount: workspace.archive.count,
+            hasEditableTextFocus: false,
+            supportsSplitView: panes.count > 1,
+            canUndo: undoStack.canUndo,
+            canRedo: undoStack.canRedo
+        )
+    }
+
+    // MARK: Engine tab lifecycle
+
+    /// Creates (or adopts) the engine browser for an item.
+    ///
+    /// Called from the pane's host view once it is in a window — CEF cannot create a browser
+    /// before then. Returning an existing tab is deliberate: SwiftUI rebuilds the host view, and
+    /// the host adopts the tab's view rather than creating a second browser for the same item.
+    public func makeTab(for itemID: SidebarItemID, in container: NSView, bounds: CGRect) -> (any EngineTab)? {
+        // A tab that was given a background browser — so an agent could drive it while nothing was
+        // displaying it — gets a *fresh* browser here rather than having its view moved between
+        // windows. Reparenting a windowed CEF browser across NSWindows is not something the kit
+        // supports, and a controlled reload is the honest trade: the address is already in the
+        // model, and the alternative is a pane that may never paint.
+        retireBackgroundTab(itemID)
+
+        if let existing = tabsByItem[itemID] { return existing }
+        return createTab(for: itemID, in: container, bounds: bounds, background: false)
+    }
+
+    /// Gives an item a live browser whether or not anything is displaying it.
+    ///
+    /// This is the entry point the agent surface needs: it makes *drive tab X* work for a tab that
+    /// is not the active pane, and for one whose window is not even open. Such a tab gets its
+    /// browser in the background host, because windowed CEF requires a parent view that is already
+    /// in *a* window — and "no pane view" would otherwise mean "no browser", which means nothing to
+    /// drive.
+    ///
+    /// Any tab may be created here, displayed or not. If a pane is showing the item, its host view
+    /// will create *its* browser when the view lands in a window — and `makeTab` retires this one
+    /// first, so a tab never ends up with two browsers. Creating one anyway is what makes this the
+    /// recovery path for a tab whose browser is gone while its pane still exists: the agent has
+    /// something to drive again without needing the user's window to come back.
+    ///
+    /// Returns `nil` for an item that cannot have a browser at all — an easel, a document.
+    @discardableResult
+    public func ensureTab(for itemID: SidebarItemID) -> (any EngineTab)? {
+        if let existing = tabsByItem[itemID] { return existing }
+        let host = ensureBackgroundHost()
+        return createTab(for: itemID, in: host, bounds: host.bounds, background: true)
+    }
+
+    /// The engine tab for an item, if one exists. Does not create anything.
+    public func tab(for itemID: SidebarItemID) -> (any EngineTab)? { tabsByItem[itemID] }
+
+    private func createTab(
+        for itemID: SidebarItemID,
+        in container: NSView,
+        bounds: CGRect,
+        background: Bool
+    ) -> (any EngineTab)? {
+        guard case .tab(let content)? = workspace.item(itemID)?.content else { return nil }
+        let url = content.url ?? URL(string: "about:blank")!
+
+        let tab = engine.makeTab(
+            in: container, bounds: bounds, profile: defaultProfileID, initialURL: url
+        )
+        tab.delegate = self
+        tabsByItem[itemID] = tab
+        itemByTab[tab.id] = itemID
+        if background { backgroundTabs.insert(itemID) }
+        liveState[itemID] = LiveTabState()
+        setEngineTabID(tab.id, for: itemID)
+        return tab
+    }
+
+    /// Closes an item's background browser so a pane can create its own.
+    private func retireBackgroundTab(_ itemID: SidebarItemID) {
+        guard backgroundTabs.contains(itemID), let tab = tabsByItem[itemID] else { return }
+        backgroundTabs.remove(itemID)
+        tabsByItem[itemID] = nil
+        itemByTab[tab.id] = nil
+        tab.close()
+    }
+
+    /// The offscreen window that hosts browsers for tabs nothing is displaying.
+    ///
+    /// Created once, lazily, and deliberately never ordered front: CEF needs a parent view that is
+    /// *in a window*, not a *visible* window. It is transparent, ignores mouse events, is outside
+    /// the window cycle and cannot become key — so it can neither flash on screen nor take focus
+    /// from the person. That is the property that makes this safe: driving a background tab does
+    /// not involve the user's window at all, which is exactly why it works when that window has
+    /// been closed and CDP is the only thing still listening.
+    private func ensureBackgroundHost() -> NSView {
+        if let backgroundHost { return backgroundHost }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1024, height: 768),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.isExcludedFromWindowsMenu = true
+        window.hasShadow = false
+        window.collectionBehavior = [.auxiliary, .ignoresCycle]
+
+        let host = NSView(frame: window.contentLayoutRect)
+        host.autoresizingMask = [.width, .height]
+        window.contentView = host
+
+        backgroundHostWindow = window
+        backgroundHost = host
+        return host
+    }
+
+    private func setEngineTabID(_ tabID: EngineTabID?, for itemID: SidebarItemID) {
+        guard let space = workspace.spaceContaining(item: itemID) else { return }
+        workspace.updateSpace(space.id) { space in
+            for tier in SidebarTier.allCases {
+                var items = space.items(in: tier)
+                guard let index = items.firstIndex(where: { $0.id == itemID }) else { continue }
+                if case .tab(var content) = items[index].content {
+                    content.engineTabID = tabID
+                    items[index].content = .tab(content)
+                    space.setItems(items, in: tier)
+                }
+            }
+        }
+    }
+
+    // MARK: Navigation
+
+    /// Shows an item in the active pane — what clicking a sidebar entry does.
+    ///
+    /// If another pane already shows it, that pane is activated instead of duplicating the item
+    /// into a second pane: two panes rendering the same tab is almost never what someone means.
+    public func select(item itemID: SidebarItemID, inPane paneID: PaneID? = nil) {
+        guard let target = paneID ?? activePane?.id else { return }
+
+        if let existing = panes.first(where: { $0.itemID == itemID && $0.id != target }) {
+            workspace.updateWindow(windowID) { $0.activePaneID = existing.id }
+            omniboxText = Omnibox.displayString(for: item(itemID)?.url)
+            return
+        }
+
+        workspace.updateWindow(windowID) { window in
+            guard let index = window.content.firstIndex(where: { $0.id == target }) else { return }
+            window.content[index].itemID = itemID
+            window.activePaneID = target
+        }
+        omniboxText = Omnibox.displayString(for: item(itemID)?.url)
+    }
+
+    public func activate(pane paneID: PaneID) {
+        workspace.updateWindow(windowID) { $0.activePaneID = paneID }
+        omniboxText = Omnibox.displayString(for: activeItem?.url)
+    }
+
+    public func openTab(url: URL?, in tier: SidebarTier = .unpinned) {
+        guard let spaceID = activeSpace?.id else { return }
+
+        // A tab opened *without* an address lands on the configured new-tab page. A tab opened
+        // *with* one is honoured as given — including the URL a page asked for on `target=_blank`.
+        let target = url ?? settings.newTabURL
+
+        guard undoStack.perform(OpenTabEdit(spaceID: spaceID, url: target, tier: tier), on: &workspace) else {
+            note("Could not open a tab")
+            return
+        }
+        persist()
+        guard let target else {
+            // A new tab with no address is a blank white pane. Putting the cursor in the address bar
+            // is the whole difference between "ready" and "is it broken?" — every browser does it and
+            // its absence is felt immediately.
+            omniboxFocusRequest += 1
+            note("New tab")
+            return
+        }
+        note("Opened \(target.host() ?? target.absoluteString)")
+    }
+
+    /// Points a blank startup tab at the configured homepage.
+    ///
+    /// Only called on a *fresh* workspace, and only when the tab has no address of its own: a
+    /// restored session must not be navigated away from the page the person left open. Done
+    /// before the first pane's browser is created, so it starts on the homepage instead of
+    /// visibly bouncing off a blank page.
+    public func applyHomepageIfBlank() {
+        guard let homepage = settings.homepage,
+              let itemID = activePane?.itemID,
+              item(itemID)?.url == nil
+        else { return }
+        setURL(homepage, for: itemID)
+    }
+
+    /// Points an item at a URL without changing what the person is looking at.
+    ///
+    /// Addressing by item rather than by "the active pane" *is* the requirement: an agent must be
+    /// able to drive a tab that is not selected, in a window that is not frontmost, without pulling
+    /// attention to it. The omnibox is therefore only rewritten when the target *is* the active
+    /// pane — otherwise navigating a background tab would edit the address bar out from under
+    /// whoever was reading it.
+    ///
+    /// A tab with no browser gets one, in the background host. That is deliberate rather than a
+    /// side effect worth avoiding: "navigate tab X" is not an instruction anyone issues about a tab
+    /// they did not intend to exist.
+    public func navigate(itemID: SidebarItemID, to url: URL) {
+        // Record first, so the address is durable whichever happens next. The model is what a later
+        // browser creation reads, and that is why this works regardless of ordering.
+        setURL(url, for: itemID)
+
+        if let tab = tabsByItem[itemID] {
+            tab.load(url)
+        } else {
+            ensureTab(for: itemID)?.load(url)
+        }
+
+        if itemID == activePane?.itemID {
+            omniboxText = Omnibox.displayString(for: url)
+        }
+    }
+
+    public func navigateActive(to url: URL) {
+        guard let itemID = activePane?.itemID else { return }
+        navigate(itemID: itemID, to: url)
+    }
+
+    /// Reloads an item, giving it a browser if it has none — a reload is how an agent asks for a
+    /// tab to be made real and loaded.
+    public func reload(itemID: SidebarItemID, ignoringCache: Bool = false) {
+        if let tab = tabsByItem[itemID] {
+            tab.reload(ignoringCache: ignoringCache)
+        } else {
+            ensureTab(for: itemID)
+        }
+    }
+
+    /// Stops an item's load. Never creates a browser: there is nothing to stop in one that does not
+    /// exist, and creating one purely to stop it would be absurd.
+    public func stopLoading(itemID: SidebarItemID) {
+        tabsByItem[itemID]?.stopLoading()
+    }
+
+    public func submitOmnibox() {
+        // The engine choice is a pass-through, not a new heuristic: `Omnibox` already resolves
+        // search-vs-URL and takes a template with a `%s` placeholder.
+        guard let url = Omnibox.url(
+            for: omniboxText,
+            searchTemplate: settings.searchEngine.searchTemplate
+        ) else { return }
+        navigateActive(to: url)
+    }
+
+    private func setURL(_ url: URL, for itemID: SidebarItemID) {
+        // No-op when unchanged. `didUpdate` fires on every progress tick, so without this guard
+        // every page load would rewrite the workspace file dozens of times.
+        guard item(itemID)?.url != url else { return }
+        guard let space = workspace.spaceContaining(item: itemID) else { return }
+        workspace.updateSpace(space.id) { space in
+            for tier in SidebarTier.allCases {
+                var items = space.items(in: tier)
+                guard let index = items.firstIndex(where: { $0.id == itemID }) else { continue }
+                if case .tab(var content) = items[index].content {
+                    content.url = url
+                    items[index].content = .tab(content)
+                    space.setItems(items, in: tier)
+                }
+            }
+        }
+        persist()
+    }
+
+    // MARK: Commands
+
+    public func perform(_ id: CommandID) {
+        perform(id, target: activePane?.itemID)
+    }
+
+    /// Executes a command against a specific item.
+    ///
+    /// The `target` is what makes a context menu honest. Before this overload, `pin`, `archive`
+    /// and `copy` always meant *the active pane's item* — so right-clicking a background tab and
+    /// choosing Pin would have pinned a different tab, which reads as the app ignoring you.
+    /// Defaulting to the active item in the overload above keeps every existing call site correct.
+    public func perform(_ id: CommandID, target: SidebarItemID?) {
+        let title = registry.command(id)?.title ?? id.rawValue
+
+        switch id.rawValue {
+        case "cmd.showCommandPalette":
+            isPalettePresented = true
+        case "cmd.newTab":
+            openTab(url: nil)
+        case "cmd.focusAddressBar":
+            // Deliberately no `note`: focusing the address bar is not an event worth reporting,
+            // and writing to the status bar here would overwrite whatever it last said.
+            omniboxFocusRequest += 1
+
+        case "cmd.preferences":
+            isSettingsPresented = true
+
+        // We deliberately do not put Quit in our own app menu (see `CommandMenuBar`), because SwiftUI
+        // already provides it and ⌘Q works. But "we delegated it" is not "it does nothing": without a
+        // case here, ⌘K would list Quit and claim it was not built.
+        case "cmd.quit":
+            NSApp.terminate(nil)
+
+        // Both of these are shadowing a *working* SwiftUI item with an inert one: SwiftUI's Window
+        // menu already offers Minimize (⌘M) and full screen (⌃⌘F), and our File-menu declarations
+        // come first, so ours wins and the key does nothing. Implementing them is the fix that
+        // keeps the registry authoritative, and both are trivially reversible.
+        case "cmd.minimize":
+            NSApp.keyWindow?.miniaturize(nil)
+        case "cmd.toggleFullScreen":
+            NSApp.keyWindow?.toggleFullScreen(nil)
+
+        // `cmd.closeWindow` is deliberately *not* implemented here — see ROADMAP (M3 gaps). It
+        // claims ⌘W, it comes before SwiftUI's own Close, and closing the window would strand the
+        // app with no window (⌘N is unimplemented too). Dead ⌘W is bad; a ⌘W that appears to quit
+        // the browser is worse, and the real fix is a menu-group change, not a one-liner.
+
+        // Every one of these now acts on the *target* item rather than on whatever pane happens to
+        // be active. The overload above defaults the target to the active pane, so the menu bar and
+        // the palette behave exactly as before; a context menu or the agent surface can name a
+        // different tab, which is what makes driving a background tab possible at all.
+        case "cmd.reload":
+            guard let target else { break }
+            reload(itemID: target, ignoringCache: false); note("Reloading")
+        case "cmd.forceReload":
+            guard let target else { break }
+            reload(itemID: target, ignoringCache: true); note("Force reloading")
+        case "cmd.stopLoading":
+            guard let target else { break }
+            stopLoading(itemID: target); note("Stopped")
+        case "cmd.back":
+            guard let target, let tab = tabsByItem[target] else { break }
+            tab.goBack(); note("Back")
+        case "cmd.forward":
+            guard let target, let tab = tabsByItem[target] else { break }
+            tab.goForward(); note("Forward")
+
+        case "cmd.zoomIn": adjustZoom(by: 0.25)
+        case "cmd.zoomOut": adjustZoom(by: -0.25)
+        case "cmd.zoomActualSize": setZoom(0)
+
+        case "cmd.addSplitView":
+            openSplit()
+        case "cmd.closeSplitPane":
+            if let paneID = activePane?.id { closePane(paneID: paneID) }
+        case "cmd.archiveTab":
+            guard let target else { note("Nothing to archive"); break }
+            closePane(showing: target)
+        case "cmd.reopenClosedTab":
+            restoreLastArchived()
+
+        case "cmd.moveToFavourites":
+            guard let target else { note("Nothing to promote"); break }
+            moveToFavourites(itemID: target)
+
+        case "cmd.pinTab":
+            guard let target else { note("Nothing to pin"); break }
+            togglePin(itemID: target)
+
+        case "cmd.undo":
+            if undoStack.undo(on: &workspace) {
+                persist()
+                note("Undid \(undoStack.redoName ?? "change")")
+            } else {
+                note("Nothing to undo")
+            }
+
+        case "cmd.redo":
+            if undoStack.redo(on: &workspace) {
+                persist()
+                note("Redid \(undoStack.undoName ?? "change")")
+            } else {
+                note("Nothing to redo")
+            }
+
+        case "cmd.newSpace":
+            newSpace()
+        case "cmd.nextSpace": cycleSpace(by: 1)
+        case "cmd.previousSpace": cycleSpace(by: -1)
+
+        case "cmd.toggleSidebar":
+            isSidebarVisible.toggle()
+            note(isSidebarVisible ? "Sidebar shown" : "Sidebar hidden")
+
+        case "cmd.viewHistory":
+            historyQuery = ""
+            isHistoryPresented = true
+
+        case "cmd.viewDownloads":
+            isDownloadsPresented = true
+
+        case "cmd.copyURL":
+            copyURL(for: target, asMarkdown: false)
+        case "cmd.copyURLAsMarkdown":
+            copyURL(for: target, asMarkdown: true)
+
+        default:
+            // A drift detector as much as a message. `CommandCatalog.unimplemented` is hand-kept, so
+            // the two lists can fall out of step. The *visible* half of that risk — a working command
+            // drawn greyed out — needs no check because somebody notices at once; this catches the
+            // silent half, where a dead command is not declared and so still looks available.
+            if CommandCatalog.isUnimplemented(id) {
+                note("“\(title)” is not built yet")
+            } else {
+                note("“\(title)” does nothing and is not declared unimplemented — catalogue bug")
+            }
+        }
+    }
+
+    /// Copies an item's address in one of two forms.
+    ///
+    /// Takes the item rather than assuming the active one, because the sidebar's context menu
+    /// offers "Copy URL" on a tab the person may not have selected — and copying the wrong
+    /// address is worse than copying nothing, so a missing item says so instead of guessing.
+    private func copyURL(for itemID: SidebarItemID?, asMarkdown: Bool) {
+        guard let item = itemID.flatMap({ item($0) }), let url = item.url else {
+            note("Nothing to copy")
+            return
+        }
+        let text = asMarkdown
+            ? "[\(displayTitle(for: item))](\(url.absoluteString))"
+            : url.absoluteString
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        note(asMarkdown ? "Copied as Markdown" : "Copied \(url.absoluteString)")
+    }
+
+    // MARK: Pane operations
+
+    private func openSplit() {
+        guard let itemID = activePane?.itemID,
+              let url = item(itemID)?.url ?? live(itemID).url
+        else {
+            openTab(url: nil)
+            return
+        }
+        openTab(url: url)
+        note("Split view — \(panes.count) panes")
+    }
+
+    /// Pin/unpin, through a reversible edit.
+    ///
+    /// `MoveSidebarItemEdit` already captures the origin (tier *and* index) when it is applied,
+    /// which is precisely what makes this undoable — a naive toggle cannot be, because it
+    /// forgets where the item was.
+    ///
+    /// Takes the item rather than using the active one, so the sidebar's context menu pins the
+    /// tab it was opened on. Note the tier arithmetic: a `.topApp` favourite is *not* `.pinned`,
+    /// so choosing Pin on one moves it into the Pinned tier. That is the honest reading of the
+    /// model's three tiers, and preferable to a special case that silently did nothing.
+    private func togglePin(itemID: SidebarItemID) {
+        guard let space = workspace.spaceContaining(item: itemID),
+              let tier = space.tier(of: itemID)
+        else {
+            note("That tab is not in this space")
+            return
+        }
+
+        let destination: SidebarTier = tier == .pinned ? .unpinned : .pinned
+        let edit = MoveSidebarItemEdit(
+            spaceID: space.id,
+            itemID: itemID,
+            destination: SidebarPosition(tier: destination, index: 0)
+        )
+        guard undoStack.perform(edit, on: &workspace) else { return }
+        persist()
+        note(destination == .pinned ? "Pinned" : "Unpinned")
+    }
+
+    /// Promotes a tab into the Favourites tier.
+    ///
+    /// The tier already existed, rendered, persisted and was written into every fixture — and
+    /// nothing could put anything in it, so "Favourites" was a permanently empty section. A dead
+    /// surface is worse than a missing one, because it looks like a feature that is failing.
+    private func moveToFavourites(itemID: SidebarItemID) {
+        guard let space = workspace.spaceContaining(item: itemID),
+              let tier = space.tier(of: itemID)
+        else {
+            note("That tab is not in this space")
+            return
+        }
+        guard tier != .topApp else {
+            note("Already a favourite")
+            return
+        }
+        let edit = MoveSidebarItemEdit(
+            spaceID: space.id,
+            itemID: itemID,
+            destination: SidebarPosition(tier: .topApp, index: 0)
+        )
+        guard undoStack.perform(edit, on: &workspace) else { return }
+        persist()
+        note("Moved to Favourites")
+    }
+
+    /// Closes the pane showing `itemID`.
+    ///
+    /// Split out from the active-pane path so a context menu can archive a tab that is open in a
+    /// pane without first having to select it — selecting it as a side effect of archiving it is
+    /// exactly the kind of surprise that makes a menu feel unreliable.
+    private func closePane(showing itemID: SidebarItemID) {
+        guard let pane = panes.first(where: { $0.itemID == itemID }) else {
+            note("That tab is not open in a pane")
+            return
+        }
+        closePane(paneID: pane.id)
+    }
+
+    private func closePane(paneID: PaneID) {
+        // The product rule, applied to a user's intent: a window must keep something to show.
+        // The model deliberately does not enforce this, because undo needs to reach zero.
+        guard workspace.canClosePane(paneID) else {
+            note("Cannot close the last tab")
+            return
+        }
+
+        // The browser goes with the pane. Undo re-creates it from the stored address rather than
+        // resurrecting a torn-down one, which is why `ClosePaneEdit.revert` clears the handle.
+        // Look the item up through *this* pane: the active pane is not necessarily the one going.
+        if let itemID = panes.first(where: { $0.id == paneID })?.itemID, let tab = tabsByItem[itemID] {
+            tab.close()
+            tabsByItem[itemID] = nil
+            itemByTab[tab.id] = nil
+        }
+
+        guard undoStack.perform(ClosePaneEdit(paneID: paneID), on: &workspace) else {
+            note("Could not close that tab")
+            return
+        }
+        persist()
+        note("Archived — \(panes.count) pane\(panes.count == 1 ? "" : "s") left")
+    }
+
+    private func restoreLastArchived() {
+        guard let archived = workspace.archive.last, let spaceID = activeSpace?.id else { return }
+        if workspace.restoreArchived(archived.id, into: spaceID) {
+            persist()
+            note("Restored “\(archived.item.title)”")
+        }
+    }
+
+    private func newSpace() {
+        let count = window?.spaces.count ?? 0
+        if let spaceID = workspace.addSpace(
+            title: "Space \(count + 1)",
+            profileID: defaultProfileID,
+            to: windowID
+        ) {
+            workspace.updateWindow(windowID) { $0.activeSpaceID = spaceID }
+            openTab(url: nil)
+            note("Created Space \(count + 1)")
+        }
+    }
+
+    private func cycleSpace(by delta: Int) {
+        guard let window, window.spaces.count > 1 else {
+            note("Only one space")
+            return
+        }
+        let current = window.spaces.firstIndex { $0.id == window.activeSpaceID } ?? 0
+        let next = (current + delta + window.spaces.count) % window.spaces.count
+        let spaceID = window.spaces[next].id
+        workspace.updateWindow(windowID) { $0.activeSpaceID = spaceID }
+        persist()
+        note("Space: \(window.spaces[next].title)")
+    }
+
+    private func adjustZoom(by delta: Double) {
+        guard let itemID = activePane?.itemID else { return }
+        setZoom(live(itemID).zoom + delta)
+    }
+
+    private func setZoom(_ level: Double) {
+        guard let itemID = activePane?.itemID else { return }
+        let clamped = max(-2.0, min(2.0, level))
+        liveState[itemID, default: LiveTabState()].zoom = clamped
+        tabsByItem[itemID]?.setZoom(clamped)
+        note("Zoom \(Int((clamped + 1) * 100))%")
+    }
+
+    // MARK: Settings
+
+    public func dismissSettings() {
+        isSettingsPresented = false
+    }
+
+    /// How many rules the compiled blocklist is actually enforcing.
+    ///
+    /// Zero when blocking is switched off even with hosts listed, because the toggle is a master
+    /// switch. A caption that claimed otherwise would be a lie about a privacy control.
+    public var blockedRuleCount: Int { filterList.ruleCount }
+
+    public var engineIdentifier: String { Engine.backendIdentifier }
+
+    public var downloadDirectoryPath: String { downloadsDirectory().path }
+
+    @discardableResult
+    public func addBlockedHost(_ raw: String) -> Bool {
+        var next = settings
+        guard next.addBlockedHost(raw) else {
+            note("“\(raw)” is already blocked, or is not a host we could read")
+            return false
+        }
+        settings = next
+        note("Blocking \(next.additionalBlockedHosts.last ?? raw)")
+        return true
+    }
+
+    @discardableResult
+    public func addAllowedHost(_ raw: String) -> Bool {
+        var next = settings
+        guard next.addAllowedHost(raw) else {
+            note("“\(raw)” is already allowed, or is not a host we could read")
+            return false
+        }
+        settings = next
+        note("Allowing \(next.allowedHosts.last ?? raw)")
+        return true
+    }
+
+    @discardableResult
+    public func removeBlockedHost(_ host: String) -> Bool {
+        var next = settings
+        guard next.removeBlockedHost(host) else { return false }
+        settings = next
+        note("Unblocked \(host)")
+        return true
+    }
+
+    @discardableResult
+    public func removeAllowedHost(_ host: String) -> Bool {
+        var next = settings
+        guard next.removeAllowedHost(host) else { return false }
+        settings = next
+        note("No longer allowing \(host)")
+        return true
+    }
+
+    /// The single observer for a settings change.
+    ///
+    /// Two side effects, in this order: recompile the blocklist so the change is live, then
+    /// persist it. `didSet` fires even when the assigned value is *equal*, so the equality guard
+    /// stops a bound text field from rewriting the file on every keystroke that changes nothing.
+    private func settingsDidChange(from previous: BrowserSettings) {
+        filterList = Self.compileFilter(settings: settings)
+        guard settings != previous else { return }
+        saveSettings()
+    }
+
+    private func saveSettings() {
+        do {
+            // `update` mutates and persists in one step; there is no separate save to call.
+            try settingsStore?.update(settings)
+        } catch {
+            // Never silent — a preference that does not persist is worse than one that fails loudly.
+            note("Could not save settings: \(error)")
+        }
+    }
+
+    /// Assembles the blocklist from settings.
+    ///
+    /// The master switch short-circuits first: with blocking off the list is empty, so the
+    /// person's own host entries do not keep silently blocking after they turned the feature off.
+    /// Exceptions are carried as rules rather than as a second list the matcher consults, because
+    /// that is what lets them win *inside* the matcher — a separate check is something a later
+    /// code path can forget to make.
+    private static func compileFilter(settings: BrowserSettings) -> FilterList {
+        guard settings.blocksAdsAndTrackers else { return FilterList() }
+        var rules = FilterList.bundled().rules
+
+        // Every stored host is re-validated through the same function the settings field uses.
+        // The lists are ordinary JSON on disk, so a hand-edit could otherwise put `"com"` here and
+        // silently turn one line into "block the entire .com TLD" — the highest-consequence way
+        // this feature can be wrong, and the one a person is least likely to connect to the cause.
+        rules += settings.additionalBlockedHosts.compactMap(BrowserSettings.normaliseHost).map {
+            FilterRule(kind: .hostSuffix($0), isException: false)
+        }
+        rules += settings.allowedHosts.compactMap(BrowserSettings.normaliseHost).map {
+            FilterRule(kind: .hostSuffix($0), isException: true)
+        }
+        return FilterList(rules: rules)
+    }
+
+    /// Where downloads land: the person's choice if they made one, otherwise the system folder.
+    private func downloadsDirectory() -> URL {
+        settings.downloadsDirectory
+            ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads", isDirectory: true)
+    }
+
+    // MARK: Persistence
+
+    /// Records a visit, saving only when the log actually changed.
+    private func recordVisit(_ url: URL, title: String) {
+        guard url != lastRecordedURL else { return }
+        lastRecordedURL = url
+        guard history.record(url, title: title) else { return }
+        do {
+            try history.save()
+        } catch {
+            note("Could not save history: \(error)")
+        }
+    }
+
+    private func persist() {
+        guard let store else { return }
+        do {
+            try store.save(workspace)
+        } catch {
+            // Never silent: a browser that forgets your tabs without saying so is worse than
+            // one that tells you it failed.
+            note("Could not save: \(error)")
+        }
+    }
+
+    private func note(_ message: String) {
+        statusMessage = message
+    }
+}
+
+extension BrowserController: EngineTabDelegate {
+    public func engineTab(_ tab: any EngineTab, didUpdate state: EngineNavigationState) {
+        guard let itemID = itemByTab[tab.id] else { return }
+        var live = liveState[itemID] ?? LiveTabState()
+        live.title = state.title
+        live.url = state.url
+        live.isLoading = state.isLoading
+        live.progress = state.progress
+        live.canGoBack = state.canGoBack
+        live.canGoForward = state.canGoForward
+        live.faviconURL = state.faviconURL
+        liveState[itemID] = live
+
+        // Persist the address when it actually changes, so restoring a session brings back the
+        // page you were on rather than the page you started on. Guarded inside `setURL`.
+        if let url = state.url {
+            setURL(url, for: itemID)
+        }
+
+        // Record only once a load has settled, so a redirect chain records where it *landed*
+        // rather than every hop along the way.
+        if !state.isLoading, let url = state.url {
+            recordVisit(url, title: state.title)
+        }
+
+        if itemID == activePane?.itemID {
+            omniboxText = Omnibox.displayString(for: state.url)
+        }
+    }
+
+    public func engineTab(_ tab: any EngineTab, didFail failure: EngineLoadFailure) {
+        guard let itemID = itemByTab[tab.id] else { return }
+        liveState[itemID, default: LiveTabState()].failure = failure
+    }
+
+    public func engineTabDidClose(_ tab: any EngineTab) {
+        guard let itemID = itemByTab[tab.id] else { return }
+        itemByTab[tab.id] = nil
+        tabsByItem[itemID] = nil
+    }
+
+    public func engineTab(_ tab: any EngineTab, didRequestNewTab request: EngineNewTabRequest) -> Bool {
+        openTab(url: request.url)
+        return true
+    }
+
+    public func engineTab(
+        _ tab: any EngineTab,
+        decidePermission request: EnginePermissionRequest
+    ) -> EnginePermissionDecision {
+        // Nothing can answer a permission request yet, so the honest response is still `.prompt`
+        // (which the backend maps to "not decided" rather than a hard denial). But doing that in
+        // silence made a page that wants location or a microphone look simply broken. Saying so
+        // costs one line and turns a mystery into a fact.
+        note("\(request.requestingOrigin?.host() ?? "This site") asked for \(request.permission.rawValue) — crab cannot answer yet")
+        return .prompt
+    }
+
+    /// Dismisses whichever overlay is open. Returns whether it closed anything.
+    ///
+    /// Exists so a key monitor can close an overlay no matter where the keyboard focus is — the CEF
+    /// view holds first responder, so SwiftUI's own `.keyboardShortcut(.escape)` never fires, which
+    /// is why Escape did nothing even though the button advertised it.
+    @discardableResult
+    public func dismissTopmostOverlay() -> Bool {
+        if isPalettePresented { isPalettePresented = false; return true }
+        if isSettingsPresented { isSettingsPresented = false; return true }
+        if isHistoryPresented { isHistoryPresented = false; return true }
+        if isDownloadsPresented { isDownloadsPresented = false; return true }
+        return false
+    }
+
+    /// Policy: allow, unless the address is on the blocklist.
+    ///
+    /// CEF raises this for top-level *and* sub-frame navigations, so this refuses an ad iframe and
+    /// a tracking redirect as well as a whole-page hop. It is deliberately *not* called for
+    /// subresources inside a loaded document — see `EngineNavigationRequest`. That boundary is
+    /// the honest limit of what a browser can block at this seam today.
+    public func engineTab(
+        _ tab: any EngineTab,
+        decideNavigation request: EngineNavigationRequest
+    ) -> EngineNavigationDecision {
+        guard filterList.shouldBlock(request.url) else { return .allow }
+
+        // Never silent. A browser that refuses to load something without saying so is
+        // indistinguishable from one that is broken — and once an agent can drive navigation,
+        // "this was blocked" is precisely the event that must not be swallowed.
+        note("Blocked \(request.url.host() ?? request.url.absoluteString)")
+        return .cancel
+    }
+
+    // MARK: Downloads
+
+    /// Policy: allow, but choose the destination ourselves.
+    ///
+    /// Two reasons not to hand the engine's default (`.allow(destination: nil)`) straight
+    /// through. It would use the raw suggested name, which is attacker-controlled — see
+    /// `DownloadDestination`. And it would let a second download of `report.pdf` destroy the
+    /// first.
+    public func engineTab(_ tab: any EngineTab, decideDownload download: EngineDownload) -> EngineDownloadDecision {
+        let directory = downloadsDirectory()
+
+        let destination = DownloadDestination.unique(in: directory, preferredName: download.suggestedName) {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+
+        downloads.begin(
+            engineID: download.id,
+            fileName: destination.lastPathComponent,
+            sourceURL: download.url,
+            destination: destination
+        )
+        saveDownloads()
+        note("Downloading \(destination.lastPathComponent)")
+        return .allow(destination: destination)
+    }
+
+    public func engineTab(_ tab: any EngineTab, didUpdateDownload download: EngineDownload) {
+        guard downloads.applyProgress(
+            engineID: download.id,
+            receivedBytes: download.receivedBytes,
+            totalBytes: download.totalBytes,
+            isComplete: download.isComplete,
+            isCanceled: download.isCanceled,
+            destination: download.destination
+        ) else { return }
+
+        saveDownloads()
+        if download.isComplete { note("Downloaded \(download.suggestedName)") }
+    }
+
+    public func clearDownloads() {
+        downloads.removeAll()
+        saveDownloads()
+        note("Downloads cleared")
+    }
+
+    private func saveDownloads() {
+        do {
+            try downloads.save()
+        } catch {
+            note("Could not save downloads: \(error)")
+        }
+    }
+}
+
+extension BrowserController {
+    /// Builds a controller from persisted state, falling back to a fresh workspace.
+    public static func make(
+        engine: any EngineApplication,
+        store: WorkspaceStore?,
+        history: HistoryStore,
+        downloads: DownloadStore,
+        settings: SettingsStore?
+    ) -> BrowserController {
+        let profileID = engine.makeProfile(name: "Default", incognito: false)
+
+        var workspace = Workspace.bootstrap(defaultProfileID: profileID)
+        var loadError: String?
+        var isFreshStart = true
+
+        if settings?.settings.restoreSessionOnLaunch == false {
+            // Honour the setting rather than merely storing it. A switch that does nothing is
+            // worse than no switch at all: it claims a behaviour the product does not have.
+            loadError = "Started fresh — session restore is off in settings"
+        } else if let store, let loaded = try? store.load() {
+            if loaded.windows.isEmpty {
+                loadError = "Saved workspace had no windows; started fresh"
+            } else {
+                workspace = loaded
+                isFreshStart = false
+            }
+        }
+
+        func controller(with workspace: Workspace, windowID: WindowID, isFreshStart: Bool) -> BrowserController {
+            let controller = BrowserController(
+                engine: engine, workspace: workspace, windowID: windowID,
+                store: store, history: history, downloads: downloads, settings: settings
+            )
+            controller.statusMessage = loadError
+            // A fresh workspace starts blank, so the homepage applies there and nowhere else. A
+            // restored session keeps the page the person left open.
+            if isFreshStart { controller.applyHomepageIfBlank() }
+            // Record the starting state immediately. Otherwise a fresh launch is not persisted
+            // until the first mutation, so quitting without doing anything loses the workspace.
+            controller.persist()
+            return controller
+        }
+
+        guard let window = workspace.windows.first else {
+            // `bootstrap` always produces a window, so this is unreachable — but a crash here
+            // would be a bad way to find that out.
+            let fallback = Workspace.bootstrap(defaultProfileID: profileID)
+            return controller(with: fallback, windowID: fallback.windows[0].id, isFreshStart: true)
+        }
+
+        return controller(with: workspace, windowID: window.id, isFreshStart: isFreshStart)
+    }
+}

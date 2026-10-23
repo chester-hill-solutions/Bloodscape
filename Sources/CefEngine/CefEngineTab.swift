@@ -1,0 +1,227 @@
+import AppKit
+import CefKit
+import EngineBridge
+
+/// The CEF-backed `EngineTab`.
+///
+/// This type is the whole reason the seam exists: it is where `CefBrowser` meets the product,
+/// and it is the only thing that has to change if the engine is ever swapped for another
+/// (`ARCHITECTURE.md` §1). Everything it exposes is expressed in `EngineBridge` terms.
+@MainActor
+final class CefEngineTab: EngineTab {
+    let id: EngineTabID
+    let profileID: EngineProfileID
+    weak var delegate: (any EngineTabDelegate)?
+
+    private let browser: CefBrowser
+    /// The view the caller handed us to parent into. Used as a fallback while CEF has not yet
+    /// materialised its own view — better than handing back nil and crashing a layout pass.
+    private let container: NSView
+    private(set) var state: EngineNavigationState
+
+    /// CEF parents its view into `container` itself, so normally this is CEF's view. Callers
+    /// may size it, but must not assume its class or re-parent it.
+    var view: NSView { browser.nativeView ?? container }
+
+    init(
+        container: NSView,
+        bounds: CGRect,
+        profile: CefProfile?,
+        profileID: EngineProfileID,
+        initialURL: URL
+    ) {
+        self.id = .mint()
+        self.profileID = profileID
+        self.container = container
+        self.state = EngineNavigationState(url: initialURL, isLoading: true)
+
+        var options = CefBrowserOptions()
+        options.profile = profile
+
+        // CEF requires `container` to already be in a window. The caller guarantees that:
+        // EngineTabHostView only creates tabs from `viewDidMoveToWindow`.
+        let browser = CefBrowser.createBrowser(
+            parentView: container,
+            bounds: bounds,
+            url: initialURL,
+            options: options,
+            delegate: nil
+        )
+        self.browser = browser
+        browser.delegate = self
+    }
+
+    // MARK: EngineTab
+
+    func load(_ url: URL) { browser.load(url) }
+    func reload(ignoringCache: Bool) { browser.reload(ignoreCache: ignoringCache) }
+    func stopLoading() { browser.stopLoading() }
+    func goBack() { browser.goBack() }
+    func goForward() { browser.goForward() }
+    func setZoom(_ level: Double) { browser.zoomLevel = level }
+    func toggleDevTools() { browser.toggleDevTools() }
+    func evaluateJavaScript(_ script: String) { browser.executeJavaScript(script) }
+
+    func close() {
+        browser.delegate = nil
+        browser.close(force: true)
+    }
+
+    /// Applies a change and notifies only when something actually changed — SwiftUI and the
+    /// agent event stream both care about real transitions, not CEF's chatter.
+    private func mutate(_ body: (inout EngineNavigationState) -> Void) {
+        var next = state
+        body(&next)
+        guard next != state else { return }
+        state = next
+        delegate?.engineTab(self, didUpdate: next)
+    }
+}
+
+// MARK: - CefBrowserDelegate → EngineTabDelegate
+
+extension CefEngineTab: CefBrowserDelegate {
+    func browser(_ b: CefBrowser, didChangeTitle title: String) {
+        mutate { $0.title = title }
+    }
+
+    func browser(_ b: CefBrowser, didChangeURL url: URL?) {
+        mutate { $0.url = url }
+    }
+
+    func browser(_ b: CefBrowser, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
+        mutate {
+            $0.isLoading = isLoading
+            $0.canGoBack = canGoBack
+            $0.canGoForward = canGoForward
+            if !isLoading { $0.progress = 1 }
+        }
+    }
+
+    func browser(_ b: CefBrowser, didChangeProgress progress: Double) {
+        mutate { $0.progress = progress }
+    }
+
+    /// CEF reports a *list* of candidate icons, best first. We take the first and let the UI
+    /// decide whether it can render it — passing the list through would push a CEF-shaped
+    /// decision (ordering, fallbacks) across the seam.
+    func browser(_ b: CefBrowser, didChangeFavicon urls: [URL]) {
+        mutate { $0.faviconURL = urls.first }
+    }
+
+    func browser(_ b: CefBrowser, didFailLoad code: Int, errorText: String, failedURL: String) {
+        delegate?.engineTab(
+            self,
+            didFail: EngineLoadFailure(code: code, message: errorText, url: failedURL)
+        )
+    }
+
+    func browserDidClose(_ b: CefBrowser) {
+        delegate?.engineTabDidClose(self)
+    }
+
+    func browser(_ b: CefBrowser, didRequestNewTab url: URL?) -> Bool {
+        guard let delegate else { return false }
+        return delegate.engineTab(
+            self,
+            didRequestNewTab: EngineNewTabRequest(url: url, disposition: .foregroundTab)
+        )
+    }
+
+    func browser(_ b: CefBrowser, requestsPopupFor url: URL?) -> CefPopupDecision {
+        // CEF's default here is `.allow`, which would let a page open a window nothing tracks.
+        // Route it through the delegate so the window layer decides. `.block` (rather than
+        // `.openInSameBrowser`) keeps a refused popup from silently hijacking the current tab.
+        guard let delegate else { return .block }
+        let allowed = delegate.engineTab(
+            self,
+            didRequestNewTab: EngineNewTabRequest(url: url, disposition: .newWindow)
+        )
+        return allowed ? .allow : .block
+    }
+
+    func browser(_ b: CefBrowser, requestsPermission request: CefPermissionRequest) -> CefPermissionDecision {        let engineRequest = EnginePermissionRequest(
+            permission: Self.mapPermission(request.kinds),
+            requestingOrigin: URL(string: request.origin)
+        )
+        switch delegate?.engineTab(self, decidePermission: engineRequest) ?? .prompt {
+        case .grant: return .allow
+        case .deny: return .deny
+        case .prompt:
+            // No permission UI exists yet. `.dismiss` is the honest answer: we did not decide,
+            // and the page may ask again — rather than silently granting or hard-denying.
+            return .dismiss
+        }
+    }
+
+    // MARK: Navigation
+
+    /// Asked before a navigation starts.
+    ///
+    /// CEF raises this for top-level *and* sub-frame navigations, which is what makes
+    /// navigation-level filtering cover ad iframes rather than only whole-page redirects.
+    ///
+    /// A tab with no delegate allows, matching ``EngineTabDelegate``'s default — the backend must
+    /// not quietly become the policy, or the seam would be decorative.
+    func browser(
+        _ b: CefBrowser,
+        decidePolicyForNavigation url: URL?,
+        isRedirect: Bool,
+        userGesture: Bool
+    ) -> CefNavigationDecision {
+        guard let delegate, let url else { return .allow }
+        let request = EngineNavigationRequest(
+            url: url, isRedirect: isRedirect, userGesture: userGesture
+        )
+        switch delegate.engineTab(self, decideNavigation: request) {
+        case .allow: return .allow
+        case .cancel: return .cancel
+        }
+    }
+
+    // MARK: Downloads
+
+    /// Asked before anything reaches disk.
+    ///
+    /// The decision is routed through the delegate rather than answered here, because download
+    /// policy is a product concern — and because the seam's default is `.deny`, a tab with no
+    /// policy produces no file rather than a surprise in `~/Downloads`.
+    func browser(
+        _ b: CefBrowser,
+        decidePolicyForDownload download: CefDownload,
+        suggestedName: String
+    ) -> CefDownloadDecision {
+        guard let delegate else { return .deny }
+        let request = EngineDownload(id: download.id, url: download.url, suggestedName: suggestedName)
+        switch delegate.engineTab(self, decideDownload: request) {
+        case .allow(let destination): return .allow(destination: destination)
+        case .deny: return .deny
+        }
+    }
+
+    func browser(_ b: CefBrowser, downloadDidProgress download: CefDownload) {
+        delegate?.engineTab(
+            self,
+            didUpdateDownload: EngineDownload(
+                id: download.id,
+                url: download.url,
+                suggestedName: download.fullPath?.lastPathComponent ?? "",
+                receivedBytes: download.receivedBytes,
+                totalBytes: download.totalBytes,
+                isComplete: download.isComplete,
+                isCanceled: download.isCanceled,
+                destination: download.fullPath
+            )
+        )
+    }
+
+    /// CEF models permissions as an option set; the product-facing model is a closed enum.
+    /// Anything unmapped collapses to `.other`, which no policy should ever grant.
+    private static func mapPermission(_ kinds: CefPermissionKind) -> EnginePermission {        if kinds.contains(.camera) { return .camera }
+        if kinds.contains(.microphone) { return .microphone }
+        if kinds.contains(.geolocation) { return .geolocation }
+        if kinds.contains(.notifications) { return .notifications }
+        if kinds.contains(.clipboard) { return .clipboardRead }
+        return .other
+    }
+}

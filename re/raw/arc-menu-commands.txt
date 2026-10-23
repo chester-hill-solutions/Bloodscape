@@ -1,0 +1,210 @@
+Boost Gallery	NSImage	NSMenuCheckmark
+Show/Hide Sidebar	toggleSidebar	sidebar.left
+New ChatGPT Message	gptMessage	Go Forward
+Go Forward	goForward	arrow.right
+Cancel Trace	cancelTrace	exclamationmark.triangle
+Change Profile	changeProfile	person.fill
+Zoom Out	zoomOut	minus.magnifyingglass
+Visit Help Center	visitHelpCenter	heart.circle
+About Arc	aboutArc	book.closed
+Redo	redo	arrow.uturn.forward
+Collapse All Folders	collapseAllFolders	Rename Current Item
+Rename Current Item	rename	View Downloads
+View Downloads	openDownloads	arrow.down.circle
+Expand All Folders	expandAllFolders	Cycle Tab Backward
+Cycle Tab Backward	cycleTabBackward	Pin/Unpin Tab
+Pin/Unpin Tab	pinTab	save
+Add Split View	addSplitView	square.split.2x1
+Tab Switcher (backward)	cyclePreviousTab	Toggle Tabs; Switch tabs; Recent tabs
+Peek Email	peekEmail	Close this Split Pane
+Close this Split Pane	removeSplitView	xmark.square
+Open Command Bar	addressBar	Set as Default Browser
+Set as Default Browser	defaultBrowser	heart
+Capture	capturePage	camera
+Record Trace	recordTrace	flag
+Developer Tools	developerTools_Alternate	Show Spelling and Grammar
+Show Spelling and Grammar	showSpellingAndGrammar	textformat
+Dark	darkMode	moon.stars.fill
+Essential Keyboard Shortcuts	essentialKeyboardShortcuts	keyboard
+Reset all tabs in this Space	expandPinnedTabs	arrow.backward.to.line
+Show All	showAll	book
+Privacy Policy	privacyPolicy	Go Back
+Go Back	goBack_Alternate	Share Arc
+Share Arc	giftArcToAFriend	Refer; Refer a friend; Referral; Invite; Share Arc; Gift Arc
+Open Task Manager	openTaskManager	"Task; Manager; Task Manager; Cpu; Memory: RAM"
+New Profile	newProfile	Profile
+Copy URL as Markdown	copyCurrentURLAsMarkdown	doc.on.doc
+Edit Boost	editBoostMenuItem	editBoost
+Enter/Exit Full Screen	togglefullscreen	arrow.up.left.and.arrow.down.right
+Rename Space	renameSpace	character.cursor.ibeam
+View Library	openLibrary	archivebox
+New Little Arc Window	showLittleArc	newLittleBrowserWindow
+Hide Arc	hideArc	macwindow
+Find Previous	findPrevious	arrow.left
+Clear Unpinned Tabs	clearUnpinnedTabs	bubbles.and.sparkles
+Stop Loading	stopLoading	Network Inspector
+Network Inspector	networkInspector	wifi
+Select All	selectAll	square.grid.2x2.fill
+Jump to Selection	jumpToSelection	arrow.turn.right.down
+Manage Spaces	openSpaceManager	rectangle.portrait.on.rectangle.portrait
+Duplicate	duplicate	Close Window
+Close Window	closeWindow	xmark.circle
+Copy Arc Info	copyArcInfo	list.clipboard
+Reveal Arc Data	revealArcData	Share
+Share	share	square.and.arrow.up
+Expand Pinned Section	expandPinnedSection	Expand Pinned Tabs; Show Pinned Tabs; Pinned
+Expand Current Split	expandSplitViewPane	Expand; Expand Split View; Maximize
+Automatic	automaticMode	sparkles
+View Source	viewSource	curlybraces
+View Media	viewScreenshotsAndCaptures	photo.on.rectangle.angled
+New Window	newWindow	plus.rectangle
+New Note	newNoteMenuItem	newNote
+Refresh the Page	reloadPage	arrow.clockwise
+Restore Last Closed Tab	reopenClosedTab	arrow.uturn.backward
+Hide Other Windows	hideOthers	Hide Others
+Paste and Match Style	pasteAndMatchStyle	Paste Without Formatting
+Reveal Tab in Sidebar	revealTabInSidebar	arrow.left.circle
+Zoom to Actual Size	actualSize	magnifyingglass
+Reveal Current Tab	focusSidebar	Getting Started
+Getting Started	welcomeToArc	safari
+Find	find	Find in Page
+Next Space	nextSpace	arrow.right.to.line
+Find and Replace	findAndReplace	New Tab
+New Tab	newTabMenuItem	newTab
+Collapse Pinned Section	collapsePinnedSection	Collapse Pinned Tabs; Hide Pinned Tabs; Pinned
+Previous Tab	previousTab	selectPreviousTab
+View Boosts	viewBoosts	Boosts
+Cycle Tab Forward	cycleTabForward	New Boost
+New Boost	newBoostMenuItem	newBoost
+Copy URL	copyCurrentURL	Copy URL; Copy Link
+Print	printPage	printer
+Capture in Portrait Mode	capturePrettyScreenshot	camera.macro
+Use Selection to Find	useSelectionForFind	Find Selection; Find Selected
+View Archive	viewArchive	Archive
+back	arrow.backward	Go Back; Back; Navigate Back
+New Folder	newListMenuItem	newFolder
+Archive Tab	archiveTab	Exit Tab; Unload; Deselect; Close
+Manage Extensions	manageExtensions	puzzlepiece
+Quit Arc	quitArc	hand.wave
+Minimize Window	minimize	arrow.down.right.and.arrow.up.left
+Preferences	viewPreferences	Tab Switcher (forward)
+Tab Switcher (forward)	cycleNextTab	Toggle Tabs; Switch tabs; Recent tabs
+New Incognito Window	newIncognitoWindowMenuItemId	newIncognitoWindow
+Force Refresh the Page	forceReloadPage	Force Reload; Force Refresh
+Zoom In	zoomIn	plus.magnifyingglass
+Export Arc Notes	exportArcNotes	arrow.down.doc
+Paste	paste	Clear Cache and Refresh
+Clear Cache and Refresh	Clear Cache	i3i-d9-Qha.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Show/Hide Toolbar	toggleToolbar	Toggle Hide Show Toolbar;
+Previous Space	previousSpace	arrow.left.to.line
+Light	lightMode	sun.max
+Join Meeting	joinLiveMeeting	View History
+View History	history	Show History; History
+Send to Dia	sendCurrentTabToDia	sunrise
+Clear Archive	clearArchive	Clear Archive; Delete Archive
+New Legacy Boost (Advanced)	newLegacyBoostMenuItem	newLegacyBoost
+New Space	newSpace	plus.rectangle.portrait
+Save Page As	square.and.arrow.down	Save Page; Save File
+New Note (in Split)	newNoteInSplitView	Create Note in Split View; Note Split; Scratchpad Split
+Add Extension	addExtension	plus.circle
+Capture Full Page	captureFullPage	newspaper
+Find Next	findNext	Next
+New Easel	newEaselMenuItemId	newEasel
+Toggle Developer Mode	toggleDeveloperMode	hammer.fill
+Contact the Team	contactTheTeam	ellipsis.message
+Separate Page from Split View	separateTabFromSplitView	scissors
+JavaScript Console	javaScriptConsole	terminal
+Exit	exit	escape
+Check for Updates	checkForUpdates	Download; Update; Check for Updates
+Reset Tab to Original URL	resetTab	Reset Tab;
+Release Notes	resourcesReleaseNotes	clock
+Cast	cast	rectangle.portrait.and.arrow.right.fill
+Inspect Elements	inspectElements	scope
+Next Tab	v2d-yS-Pw6.title	Next Tab
+Next Tab	nextTab	selectNextTab
+Copy URL as Quote	copyCurrentURLAsQuote	quote.bubble
+Edit Theme	editSpaceTheme	paintbrush.pointed.fill
+Clear Cookies and Refresh	clearCookies	Clear Cookies
+goForward_Alternate	Import from Another Browser	wCZ-fr-kKa.title
+Import from Another Browser	importFromAnotherBrowser	Import Bookmarks; Import Settings; Import Logins; Import Passwords; Transfer Bookmarks; Transfer Settings; Transfer Logins; Transfer Passwords; Bookmarks
+Copy	copy	Developer Tools
+devTools	Developer Tools; Debug Tools; Devtools	yCC-3F-FiO.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Blank Window	newBlankWindow	blankWindow
+Open Little Arc or Peek in	openTabIn	Restore Data
+Restore Data	restoreData	opticaldiscdrive
+View Easels & Notes	viewEaselsAndNotes	Easels; Notes
+submenuAction:	Archive	2sd-If-J4Y.title
+archiveMenuItem	cancelTraceMenuItem	clearCacheAndRefresh
+Extensions	Extensions	vxD-kD-Pz4.title
+extensionsMenuItem	focusSidebarMenuItem	goBackMenuItem
+Help	Help	F2S-fz-NVQ.title
+Troubleshooting	jme-dc-hzS.title	Troubleshooting
+Troubleshooting	Troubleshooting	sfn-6M-ogW.title
+_NSHelpMenu	helpMenuItem	hideArcMenuItem
+Spaces	Spaces	TvB-bc-zhZ.title
+spacesMenuItem	Tabs	RHK-3O-vLW.title
+Tabs	Tabs	nUi-OD-xiL.title
+New Tab	6Zl-Ur-Nh7.title	Item 1
+Item 1	5mi-Vg-GmW.title	Item 1
+Item 1	Item 2	IPf-Wd-GpC.title
+Item 2	Item 3	Qfl-EG-JIl.title
+Item 3	tabsMenuItem	toggleFullScreenMenuItem
+Window	Window	Td7-aD-5lo.title
+Zoom	R4o-n2-Eq4.title	Zoom
+Zoom	Bring All to Front	LE2-aR-0XJ.title
+Bring All to Front	_NSWindowsMenu	windowMenuItem
+Sign Out	signOut:	visitHelpCenter:
+Correct Spelling Automatically	toggleAutomaticSpellingCorrection:	rename:
+Smart Copy/Paste	toggleSmartInsertDelete:	peekEmail:
+Underline	underline:	closeFocusedSplitViewPanel:
+Text Replacement	toggleAutomaticTextReplacement:	showGuessPanel:
+Bold	NSFontManager	addFontTrait:
+Stop Speaking	stopSpeaking:	clearExplore:
+Delete	Rst-U5-J5u.title	Delete
+Delete	delete:	selectAll:
+Capitalize	capitalizeWord:	setAutomaticAppearance:
+Start Speaking	startSpeaking:	collapsePinnedSection:
+Smart Links	toggleAutomaticLinkDetection:	Make Lower Case
+Make Lower Case	lowercaseWord:	newList:
+Undo	undo:	userQuitApp:
+Smart Quotes	toggleAutomaticQuoteSubstitution:	Check Document Now
+Check Document Now	checkSpelling:	clearCacheAndRefresh:
+Allow JavaScript from Apple Events	allowJavascriptFromAppleEvents:	Check Grammar With Spelling
+Check Grammar With Spelling	toggleGrammarChecking:	joinLiveMeeting:
+newEasel:	toggleDeveloperMode:	contactTheTeam:
+Check Spelling While Typing	rbD-Rh-wIN.title	Check Spelling While Typing
+Check Spelling While Typing	toggleContinuousSpellChecking:	Smart Dashes
+Smart Dashes	toggleAutomaticDashSubstitution:	javaScriptConsole:
+Data Detectors	toggleAutomaticDataDetection:	cast:
+Make Upper Case	uppercaseWord:	clearCookiesAndRefresh:
+Italic	blankWindow:	openInCurrentSpace:
+Show Substitutions	orderFrontSubstitutionsPanel:	viewEaselsAndNotes:
+Main Menu	1Xt-HY-uBw.title	uQy-DD-JDr.title
+uQy-DD-JDr.title	Services	NMo-om-nkz.title
+Services	NMo-om-nkz.title	Services
+Services	Services	hz9-B4-Xy5.title
+_NSServicesMenu	_NSAppleMenu	File
+File	File	bib-Uj-vzu.title
+Edit	5QF-Oa-p0T.title	Edit
+Edit	Edit	W48-6f-4Dl.title
+Find	4EN-yA-p0u.title	Find
+Find	Find	1b7-l0-nxx.title
+Spelling and Grammar	Dv1-io-Yv7.title	Spelling and Grammar
+Spelling and Grammar	Spelling	3IN-sU-3Bg.title
+Spelling	Substitutions	9ic-FL-obx.title
+Substitutions	Substitutions	FeM-D8-WVr.title
+Transformations	2oI-Rn-ZJC.title	Transformations
+Transformations	Transformations	c8a-y6-VQd.title
+Speech	xrE-MZ-jX0.title	Speech
+Speech	Speech	3rS-ZA-NoH.title
+Format	zHf-4D-rnC.title	Format
+Format	Format	kud-9n-dtp.title
+Font	r3p-VG-KSN.title	Font
+Font	Font	H6B-EW-Yml.title
+_NSFontMenu	View	H8h-7b-M4v.title
+View	View	HyV-fh-RgO.title
+Appearance	HIB-Da-X7r.title	Appearance
+Appearance	Websites, Easels, and Notes will use:	gGR-IL-d1f.title
+Websites, Easels, and Notes will use:	Developer	4UL-ki-HtY.title
+Developer	Developer	s3E-LW-REs.title
+_NSMainMenu	NSObject	NSIBObjectData

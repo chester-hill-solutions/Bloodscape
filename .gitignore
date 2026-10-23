@@ -1,0 +1,16 @@
+# Build products and the vendored engine: several hundred megabytes, all reproducible.
+.build/
+dist/
+.cef/
+spike/.cef/
+spike/dist/
+
+# A 75 MB binary slice of Arc.app. The part worth keeping is the report beside it
+# (`re/REPORT.md`), which records what was learned rather than the bytes it was learned from.
+re/thin/
+
+# macOS
+.DS_Store
+
+# A stray capture is easy to miss, and none of it is source.
+*.log

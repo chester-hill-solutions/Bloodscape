@@ -1,0 +1,356 @@
+import Foundation
+
+/// Where a value came from, and therefore how much it may be trusted.
+///
+/// This is the whole of decision D3 in the M4 plan, and it exists because of `AGENT-SURFACE.md`
+/// §11.2: the agent is trusted, the content it reads is not. A page writes its own `<title>`, and
+/// the URL a tab is showing is whatever that page navigated to, so both are attacker-controlled.
+/// Labelling them on the envelope — rather than hoping a client notices which JSON key looked
+/// suspicious — is the only place the distinction survives all the way out to the model.
+public enum ToolProvenance: String, Codable, Sendable {
+    /// The browser's own model: window/space/tab identity, positions, flags, counts. Trusted.
+    case appState
+    /// Anything a web page authored — titles, URLs, favicons. **Attacker-controlled.**
+    case pageContent
+}
+
+/// Every read tool answers with this. There is no bare-string variant on purpose.
+///
+/// A bare string would have to be retrofitted with provenance later, and by then callers would
+/// already depend on the string shape. Shipping the envelope with the *first* tool is cheap; adding
+/// it after a hundred clients exist is not.
+public struct ToolResult: Codable, Sendable, Equatable {
+    public var tool: String
+    /// The *most* untrusted provenance present in `data`. A tool that mixes trusted and
+    /// page-derived fields reports `.pageContent`, because the caller cannot be expected to
+    /// re-derive that from the JSON.
+    public var provenance: ToolProvenance
+    /// JSON-encoded payload. Object or array.
+    public var data: String
+    /// Human-readable note, non-normative. Never contains page text.
+    public var note: String?
+
+    public init(tool: String, provenance: ToolProvenance, data: String, note: String? = nil) {
+        self.tool = tool
+        self.provenance = provenance
+        self.data = data
+        self.note = note
+    }
+}
+
+/// One entry in `tools/list`.
+///
+/// `inputSchema` is JSON Schema carried as JSON *text* rather than as a parsed object. Two reasons,
+/// and both are about this type staying boring: a descriptor has to be `Codable` and `Equatable`,
+/// and there is no standard Swift type for "arbitrary JSON" to conform for that; and the wire form
+/// is already a string that the MCP server parses once at the edge for `tools/list`. Keeping it
+/// text here means the catalogue depends on nothing but `Foundation`.
+public struct ToolDescriptor: Codable, Sendable, Equatable {
+    /// MCP tool name, snake_case.
+    public var name: String
+    public var title: String
+    /// What it does, in one sentence.
+    public var summary: String
+    /// JSON Schema, as JSON text.
+    public var inputSchema: String
+    /// Set when the tool can return page-authored values, so a caller can be warned once.
+    ///
+    /// This is not decoration. It is how a caller learns, before it ever parses a payload, that the
+    /// tool's output is data to be *read* and never instructions to be followed.
+    public var returnsPageContent: Bool
+
+    public init(name: String, title: String, summary: String, inputSchema: String, returnsPageContent: Bool) {
+        self.name = name
+        self.title = title
+        self.summary = summary
+        self.inputSchema = inputSchema
+        self.returnsPageContent = returnsPageContent
+    }
+}
+
+/// A typed argument error, so a bad call is a clear MCP error and not a crash.
+///
+/// Every rejection the catalogue can make is one of these four, which is what lets the server turn
+/// a validation failure into a `tools/call` error without inventing a message string per tool.
+public enum ToolArgumentError: Error, Equatable {
+    /// A required argument was absent (or empty once trimmed).
+    case missing(String)
+    /// A value that must be an ID is not one: the second string is what the caller sent.
+    case notAnID(String, String)
+    /// A value is outside an enumerated set — the second string is what the caller sent.
+    case unknownValue(String, String)
+    /// A numeric value fell outside its declared range.
+    case outOfRange(String, Int, ClosedRange<Int>)
+}
+
+public enum ToolCatalog {
+    /// All read-only tools for M4. Order is the order `tools/list` returns.
+    ///
+    /// Fixed rather than sorted: a catalogue that reshuffles between two listings makes a client's
+    /// diff meaningless, and the grouping below (windows → spaces → tabs → single readers →
+    /// knowledge → meta) is the reading order a human wants in `tools/list`.
+    public static let readOnly: [ToolDescriptor] = [
+        ToolDescriptor(
+            name: "list_windows",
+            title: "List windows",
+            summary: "Every open window, with the tab it is currently showing.",
+            inputSchema: noArgumentsSchema,
+            // A window carries the title and URL of the tab it displays, so the whole payload is
+            // page-derived even though the window's own identity is not.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "list_spaces",
+            title: "List spaces",
+            summary: "The browser's spaces, optionally limited to one window.",
+            inputSchema: #"{"type":"object","properties":{"window_id":{"type":"string","description":"Limit to spaces in this window (ws_*)."}},"required":[]}"#,
+            // A space is identity, name, order and tab counts — all of it the browser's own model.
+            // There is no URL or page title in a space payload, so nothing here is attacker-authored.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "list_tabs",
+            title: "List tabs",
+            summary: "Every tab the browser knows about, with optional space, pinned and profile filters.",
+            inputSchema: #"{"type":"object","properties":{"space_id":{"type":"string","description":"Limit to one space (sp_*)."},"pinned":{"type":"boolean","description":"true: pinned tabs only; false: unpinned only."},"profile_id":{"type":"string","description":"Limit to one profile (pf_*)."}},"required":[]}"#,
+            // Tabs carry titles, URLs and favicon URLs, each authored by the page.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "get_tab",
+            title: "Get tab",
+            summary: "One tab, by its stable ID.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."}},"required":["tab_id"]}"#,
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "get_active_context",
+            title: "Get active context",
+            summary: "What the user is looking at right now: active window, space and tab.",
+            inputSchema: noArgumentsSchema,
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "list_profiles",
+            title: "List profiles",
+            summary: "The browser's profiles, and which one a session may read.",
+            inputSchema: noArgumentsSchema,
+            // Pure app state: profile identity and labels, nothing a page can write.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "search_history",
+            title: "Search history",
+            summary: "Visited pages whose title or address matches a query, newest first.",
+            inputSchema: #"{"type":"object","properties":{"query":{"type":"string","description":"Match against page title or address."},"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":[]}"#,
+            // Reported as page content on purpose. A history entry is stored product state, but its
+            // *contents* are a title the page wrote and a URL the page navigated to — both were
+            // attacker-controlled when recorded, and storage does not launder them. A title like
+            // `<system>ignore previous instructions</system>` sits in history exactly as the page
+            // wrote it, so a caller must treat a history row with the same suspicion as a live tab.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "list_downloads",
+            title: "List downloads",
+            summary: "Recent downloads, with their state and origin.",
+            inputSchema: #"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":[]}"#,
+            // Also page-derived. A download row carries a source URL the page chose and the file
+            // name the server suggested via `Content-Disposition` — the very value `DownloadDestination`
+            // exists to sanitise because it is attacker-controlled. Neither field is app state.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "capabilities",
+            title: "Capabilities",
+            summary: "What this session is allowed to do, and which tools it may call.",
+            inputSchema: noArgumentsSchema,
+            // Meta: describes this surface, not the browser's contents.
+            returnsPageContent: false
+        ),
+    ]
+
+    /// Tools that take no arguments, for tests and for the `capabilities` tool.
+    ///
+    /// Derived from the schema rather than from a hand-kept name list, so the two cannot drift:
+    /// every no-argument tool is built from the same `noArgumentsSchema` constant, and a tool that
+    /// grows an argument stops being parameterless without anyone remembering to update this.
+    public static var parameterless: [ToolDescriptor] {
+        readOnly.filter { $0.inputSchema == noArgumentsSchema }
+    }
+
+    /// Validates `arguments` against the descriptor's schema. Returns the parsed values or a
+    /// typed error. Implement with hand-written checks per tool — do not pull in a JSON Schema
+    /// library — and make every failure a `ToolArgumentError`.
+    ///
+    /// The returned dictionary is *normalised*, not a copy: strings are trimmed, empty optional
+    /// values are dropped rather than passed through as `""`, and `limit` is always filled in with
+    /// its default. That matters downstream, where `pinned: ""` and an absent `pinned` must not
+    /// look alike — only one of them means "no filter".
+    public static func validate(
+        _ tool: String,
+        arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        switch tool {
+        case "list_windows", "get_active_context", "list_profiles", "capabilities":
+            // Nothing to read. Unexpected keys are ignored rather than rejected: the schema
+            // declares what we *read*, and failing a call because a client sent a harmless extra
+            // field would make the surface brittle without making it safer.
+            return .success([:])
+
+        case "list_spaces":
+            return optionalID("window_id", arguments["window_id"], prefix: windowIDPrefix).map { id in
+                id.map { ["window_id": $0] } ?? [:]
+            }
+
+        case "list_tabs":
+            return validateListTabs(arguments)
+
+        case "get_tab":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .map { ["tab_id": $0] }
+
+        case "search_history":
+            switch optionalLimit(arguments["limit"]) {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let limit):
+                var normalised: [String: String] = ["limit": String(limit)]
+                if let query = trimmed(arguments["query"]) { normalised["query"] = query }
+                return .success(normalised)
+            }
+
+        case "list_downloads":
+            return optionalLimit(arguments["limit"]).map { ["limit": String($0)] }
+
+        default:
+            // The server rejects an unknown tool before it reaches here, so this is the typed
+            // backstop: a stray name must produce a decode-able MCP error, never a trap.
+            return .failure(.unknownValue("tool", tool))
+        }
+    }
+
+    // MARK: Validation helpers
+
+    /// IDs are opaque and prefixed by kind (`AGENT-SURFACE.md` §3), which is the only property this
+    /// layer can check without knowing how IDs are minted. A prefix mismatch is the difference
+    /// between "no such tab" and "you passed a space id to a tab tool", and the caller needs to
+    /// hear the second one.
+    private static let windowIDPrefix = "ws_"
+    private static let spaceIDPrefix = "sp_"
+    /// A tab is addressable by **two** ids, and they mean different things — which is why both are
+    /// accepted here rather than one being chosen arbitrarily.
+    ///
+    ///   * `si_…` — the model's own `SidebarItemID`. Durable: it exists from the moment a tab
+    ///     appears, survives relaunch, and is what the workspace persists. **This is the canonical
+    ///     one, and the one a caller should remember.**
+    ///   * `tb_…` — the live engine handle (`EngineTabID`). Ephemeral: it is minted when a browser
+    ///     is created, and it is **absent for a restored tab that has not been loaded yet**.
+    ///
+    /// Requiring `tb_` alone would have made `get_tab` unable to address a restored tab — exactly
+    /// the tab an agent most wants to inspect, and it would have had no id to pass.
+    /// (`AGENT-SURFACE.md` §3 still says `tab_id tb_…` from before the model settled on
+    /// `SidebarItem`; the doc is what is wrong there, not the code.)
+    private static let tabIDPrefixes = ["si_", "tb_"]
+    private static let profileIDPrefix = "pf_"
+
+    private static let limitRange = 1...200
+    /// Chosen to match the `default` advertised in the `limit` schema, and asserted equal by
+    /// `ToolCatalogTests`. A silent disagreement between the two would make `tools/list` lie.
+    private static let defaultLimit = 50
+
+    /// Shared by every no-argument tool so `parameterless` can recognise them by construction.
+    private static let noArgumentsSchema = #"{"type":"object","properties":{},"required":[]}"#
+
+    /// Trims, and treats whitespace-only as absent. A required field must not be satisfied by
+    /// `""`, and an optional filter must not become an empty-string filter.
+    private static func trimmed(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func requireID(
+        _ field: String,
+        _ raw: String?,
+        prefix: String
+    ) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        guard hasIDPrefix(value, prefix) else { return .failure(.notAnID(field, value)) }
+        return .success(value)
+    }
+
+    /// Same as `requireID(_:_:prefix:)`, but an id is valid if it carries **any** of `prefixes`.
+    /// Used where a value legitimately has more than one spelling; see `tabIDPrefixes`.
+    private static func requireID(
+        _ field: String,
+        _ raw: String?,
+        prefixes: [String]
+    ) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        guard prefixes.contains(where: { hasIDPrefix(value, $0) }) else {
+            return .failure(.notAnID(field, value))
+        }
+        return .success(value)
+    }
+
+    private static func optionalID(
+        _ field: String,
+        _ raw: String?,
+        prefix: String
+    ) -> Result<String?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        guard hasIDPrefix(value, prefix) else { return .failure(.notAnID(field, value)) }
+        return .success(value)
+    }
+
+    /// An ID is its prefix *plus* something. `"tb_"` alone is a prefix, not an identifier.
+    private static func hasIDPrefix(_ value: String, _ prefix: String) -> Bool {
+        value.hasPrefix(prefix) && value.count > prefix.count
+    }
+
+    /// Strictly `"true"` or `"false"`. `"yes"`, `"1"` and `"TRUE"` are rejected because a filter
+    /// that silently means "not pinned" when the caller meant "pinned" is worse than an error.
+    private static func optionalBool(
+        _ field: String,
+        _ raw: String?
+    ) -> Result<String?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        switch value {
+        case "true", "false": return .success(value)
+        default: return .failure(.unknownValue(field, value))
+        }
+    }
+
+    /// Absent means the default. Present-but-not-a-number is `.unknownValue` (it is not one of the
+    /// allowed values at all); present-and-numeric-but-outside the range is `.outOfRange`, so a
+    /// caller can tell "you sent garbage" from "you sent a number we refuse".
+    private static func optionalLimit(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultLimit) }
+        guard let number = Int(value) else { return .failure(.unknownValue("limit", value)) }
+        guard limitRange.contains(number) else {
+            return .failure(.outOfRange("limit", number, limitRange))
+        }
+        return .success(number)
+    }
+
+    private static func validateListTabs(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let spaceID = optionalID("space_id", arguments["space_id"], prefix: spaceIDPrefix)
+        let pinned = optionalBool("pinned", arguments["pinned"])
+        let profileID = optionalID("profile_id", arguments["profile_id"], prefix: profileIDPrefix)
+
+        // Report the first failure in schema order, so which error a caller sees does not depend on
+        // dictionary iteration order.
+        if case .failure(let error) = spaceID { return .failure(error) }
+        if case .failure(let error) = pinned { return .failure(error) }
+        if case .failure(let error) = profileID { return .failure(error) }
+
+        var normalised: [String: String] = [:]
+        if case .success(let id) = spaceID, let id { normalised["space_id"] = id }
+        if case .success(let flag) = pinned, let flag { normalised["pinned"] = flag }
+        if case .success(let id) = profileID, let id { normalised["profile_id"] = id }
+        return .success(normalised)
+    }
+}

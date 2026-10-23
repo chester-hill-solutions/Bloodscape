@@ -1,0 +1,645 @@
+import Foundation
+
+/// The seeded command catalogue.
+///
+/// Curated from the 210 commands recovered from Arc's `MainMenu.nib`
+/// (`re/raw/arc-menu-commands.txt`), keeping Arc's own **titles, SF Symbols and search
+/// keywords** where they are good — because that vocabulary is the product of real usage, and
+/// inventing our own synonyms would be strictly worse.
+///
+/// Deliberately not a bulk import: the recovered list also contains menu-structure rows and
+/// framework actions (`NSFontManager`, spelling substitutions) that are not browser commands.
+/// A curated set that is coherent beats a large set that is not.
+public enum CommandCatalog {
+
+    public static let all: [Command] = application + file + edit + view + tab + space + window + library + boosts + profile
+
+    public static var registry: CommandRegistry { CommandRegistry(all) }
+
+    /// Commands the catalogue advertises but nothing performs yet.
+    ///
+    /// This exists because the menus were *lying*. Of 66 commands, 37 had no implementation, and 26
+    /// of those were drawn **enabled** — so more than a third of the menu bar was active-looking
+    /// items that could only ever answer "not implemented yet". A menu that offers things it cannot
+    /// do is worse than a short menu: it teaches the person to distrust every item in it.
+    ///
+    /// Naming them here lets both surfaces say so honestly — a menu item is drawn disabled (the
+    /// macOS convention, and it keeps the roadmap visible without being a trap), and ⌘K explains
+    /// *why* with "Not built yet", distinct from the contextual "Unavailable".
+    ///
+    /// **Maintenance rule:** when a command lands, delete it from this set. The failure mode of
+    /// forgetting is a working command that is greyed out, which is immediately visible in the UI
+    /// rather than silent — and `testUnimplementedIsASubsetOfTheCatalogue` catches typos.
+    ///
+    /// `cmd.closeWindow` is deliberately **not** here, and it is the only exception. It claims ⌘W and
+    /// no longer being enabled risks handing that key to SwiftUI's own "Close", which would close the
+    /// window — and while the window-loss defect is live, that strands the app with no way back
+    /// because `cmd.newWindow` is unimplemented. The right fix is for ⌘W to archive the tab, which
+    /// needs the menu group SwiftUI's Close lives in to be claimed, and that deserves its own change
+    /// rather than a line in a polish pass. Recorded in `ROADMAP.md`.
+    public static let unimplemented: Set<CommandID> = [
+            CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
+            CommandID("cmd.checkForUpdates"), CommandID("cmd.clearArchive"),
+            CommandID("cmd.clearUnpinnedTabs"), CommandID("cmd.collapseAllFolders"),
+            CommandID("cmd.copyURLAsQuote"), CommandID("cmd.editSpaceTheme"),
+            CommandID("cmd.essentialKeyboardShortcuts"), CommandID("cmd.expandAllFolders"),
+            CommandID("cmd.expandSplitPane"), CommandID("cmd.find"),
+            CommandID("cmd.findNext"), CommandID("cmd.findPrevious"),
+            CommandID("cmd.importFromBrowser"), CommandID("cmd.manageSpaces"),
+            CommandID("cmd.newBoost"), CommandID("cmd.newEasel"),
+            CommandID("cmd.newFolder"), CommandID("cmd.newIncognitoWindow"),
+            CommandID("cmd.newLittleWindow"), CommandID("cmd.newNote"),
+            CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
+            CommandID("cmd.nextTab"), CommandID("cmd.openLibrary"),
+            CommandID("cmd.previousTab"), CommandID("cmd.print"), CommandID("cmd.renameSpace"), CommandID("cmd.revealCurrentTab"),
+            CommandID("cmd.savePageAs"), CommandID("cmd.separateFromSplit"),
+            CommandID("cmd.toggleToolbar"), CommandID("cmd.viewArchive"),
+            CommandID("cmd.viewBoosts")
+    ]
+
+    /// Whether a command is wired up at all.
+    public static func isUnimplemented(_ id: CommandID) -> Bool { unimplemented.contains(id) }
+
+
+    // MARK: Application
+
+    public static let application: [Command] = [
+        Command(
+            id: CommandID("cmd.showCommandPalette"),
+            title: "Open Command Bar",
+            category: .application,
+            symbol: "magnifyingglass",
+            keywords: ["command", "palette", "omnibox", "address", "url", "go", "search", "open"],
+            shortcut: KeyChord("k", .command),
+            summary: "Search commands, tabs and history"
+        ),
+        Command(
+            id: CommandID("cmd.focusAddressBar"),
+            title: "Focus Address Bar",
+            category: .application,
+            symbol: "text.cursor",
+            keywords: ["url", "location", "omnibox", "address"],
+            shortcut: KeyChord("l", .command),
+            summary: "Type a URL or search"
+        ),
+        Command(
+            id: CommandID("cmd.preferences"),
+            title: "Preferences",
+            category: .application,
+            symbol: "gearshape",
+            keywords: ["settings", "options", "preferences", "config"],
+            shortcut: KeyChord(",", .command)
+        ),
+        Command(
+            id: CommandID("cmd.essentialKeyboardShortcuts"),
+            title: "Essential Keyboard Shortcuts",
+            category: .application,
+            symbol: "keyboard",
+            keywords: ["shortcuts", "keys", "help", "cheatsheet"]
+        ),
+        Command(
+            id: CommandID("cmd.checkForUpdates"),
+            title: "Check for Updates",
+            category: .application,
+            symbol: "arrow.down.circle",
+            keywords: ["update", "upgrade", "version", "download"]
+        ),
+        Command(
+            id: CommandID("cmd.quit"),
+            title: "Quit",
+            category: .application,
+            symbol: "power",
+            keywords: ["quit", "exit", "close app"],
+            shortcut: KeyChord("q", .command)
+        ),
+    ]
+
+    // MARK: File
+
+    public static let file: [Command] = [
+        Command(
+            id: CommandID("cmd.newTab"),
+            title: "New Tab",
+            category: .file,
+            symbol: "plus",
+            keywords: ["new", "tab", "create"],
+            shortcut: KeyChord("t", .command)
+        ),
+        Command(
+            id: CommandID("cmd.newWindow"),
+            title: "New Window",
+            category: .file,
+            symbol: "plus.rectangle",
+            keywords: ["new", "window"],
+            shortcut: KeyChord("n", .command)
+        ),
+        Command(
+            id: CommandID("cmd.newIncognitoWindow"),
+            title: "New Incognito Window",
+            category: .file,
+            symbol: "eye.slash",
+            keywords: ["private", "incognito", "anonymous", "window"]
+        ),
+        Command(
+            id: CommandID("cmd.newLittleWindow"),
+            title: "New Little Window",
+            category: .file,
+            symbol: "macwindow",
+            keywords: ["little", "peek", "quick", "popup", "mini", "window"],
+            summary: "A lightweight throwaway window"
+        ),
+        Command(
+            id: CommandID("cmd.savePageAs"),
+            title: "Save Page As",
+            category: .file,
+            symbol: "square.and.arrow.down",
+            keywords: ["save", "download", "file", "page"],
+            shortcut: KeyChord("s", .command),
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.print"),
+            title: "Print",
+            category: .file,
+            symbol: "printer",
+            keywords: ["print", "paper", "pdf"],
+            shortcut: KeyChord("p", .command),
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.closeWindow"),
+            title: "Close Window",
+            category: .file,
+            symbol: "xmark.circle",
+            keywords: ["close", "window", "dismiss"],
+            shortcut: KeyChord("w", .command)
+        ),
+        Command(
+            id: CommandID("cmd.minimize"),
+            title: "Minimize Window",
+            category: .file,
+            symbol: "arrow.down.right.and.arrow.up.left",
+            keywords: ["minimize", "dock", "hide"],
+            shortcut: KeyChord("m", .command)
+        ),
+        Command(
+            id: CommandID("cmd.toggleFullScreen"),
+            title: "Enter Full Screen",
+            category: .file,
+            symbol: "arrow.up.left.and.arrow.down.right",
+            keywords: ["fullscreen", "full screen", "maximize"],
+            shortcut: KeyChord("f", [.control, .command])
+        ),
+    ]
+
+    // MARK: Edit
+
+    public static let edit: [Command] = [
+        Command(
+            id: CommandID("cmd.undo"),
+            title: "Undo",
+            category: .edit,
+            symbol: "arrow.uturn.backward",
+            keywords: ["undo", "revert", "back", "oops"],
+            shortcut: KeyChord("z", .command),
+            requirements: [.canUndo]
+        ),
+        Command(
+            id: CommandID("cmd.redo"),
+            title: "Redo",
+            category: .edit,
+            symbol: "arrow.uturn.forward",
+            keywords: ["redo", "repeat", "forward"],
+            shortcut: KeyChord("z", [.command, .shift]),
+            requirements: [.canRedo]
+        ),
+        Command(
+            id: CommandID("cmd.copyURL"),
+            title: "Copy URL",
+            category: .edit,
+            symbol: "link",
+            keywords: ["copy", "url", "link", "address"],
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.copyURLAsMarkdown"),
+            title: "Copy URL as Markdown",
+            category: .edit,
+            symbol: "doc.on.doc",
+            keywords: ["copy", "markdown", "link", "md"],
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.copyURLAsQuote"),
+            title: "Copy URL as Quote",
+            category: .edit,
+            symbol: "quote.bubble",
+            keywords: ["copy", "quote", "cite", "reference"],
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.find"),
+            title: "Find",
+            category: .edit,
+            symbol: "magnifyingglass",
+            keywords: ["find", "search", "page"],
+            shortcut: KeyChord("f", .command),
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.findNext"),
+            title: "Find Next",
+            category: .edit,
+            symbol: "arrow.right",
+            keywords: ["find", "next", "search"],
+            shortcut: KeyChord("g", .command),
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.findPrevious"),
+            title: "Find Previous",
+            category: .edit,
+            symbol: "arrow.left",
+            keywords: ["find", "previous", "search"],
+            shortcut: KeyChord("g", [.command, .shift]),
+            requirements: [.activeTab]
+        ),
+    ]
+
+    // MARK: View
+
+    public static let view: [Command] = [
+        Command(
+            id: CommandID("cmd.reload"),
+            title: "Refresh the Page",
+            category: .page,
+            symbol: "arrow.clockwise",
+            keywords: ["reload", "refresh", "reload page"],
+            shortcut: KeyChord("r", .command),
+            requirements: [.activeTab, .isNotLoading]
+        ),
+        Command(
+            id: CommandID("cmd.forceReload"),
+            title: "Force Refresh the Page",
+            category: .page,
+            symbol: "arrow.clockwise.circle",
+            keywords: ["force reload", "hard refresh", "cache", "bypass"],
+            shortcut: KeyChord("r", [.command, .shift]),
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.stopLoading"),
+            title: "Stop Loading",
+            category: .page,
+            symbol: "xmark",
+            keywords: ["stop", "cancel", "abort", "halt"],
+            shortcut: KeyChord("escape", []),
+            requirements: [.activeTab, .isLoading]
+        ),
+        Command(
+            id: CommandID("cmd.toggleSidebar"),
+            title: "Show/Hide Sidebar",
+            category: .sidebar,
+            symbol: "sidebar.left",
+            keywords: ["sidebar", "show", "hide", "toggle", "panel"],
+            summary: "Toggle the sidebar"
+        ),
+        Command(
+            id: CommandID("cmd.toggleToolbar"),
+            title: "Show/Hide Toolbar",
+            category: .sidebar,
+            symbol: "menubar.rectangle",
+            keywords: ["toolbar", "show", "hide", "toggle"]
+        ),
+        Command(
+            id: CommandID("cmd.zoomIn"),
+            title: "Zoom In",
+            category: .page,
+            symbol: "plus.magnifyingglass",
+            keywords: ["zoom", "bigger", "larger", "text size"],
+            shortcut: KeyChord("+", .command),
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.zoomOut"),
+            title: "Zoom Out",
+            category: .page,
+            symbol: "minus.magnifyingglass",
+            keywords: ["zoom", "smaller", "text size"],
+            shortcut: KeyChord("-", .command),
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.zoomActualSize"),
+            title: "Zoom to Actual Size",
+            category: .page,
+            symbol: "1.magnifyingglass",
+            keywords: ["zoom", "reset", "actual", "100", "default"],
+            shortcut: KeyChord("0", .command),
+            requirements: [.activeTab]
+        ),
+    ]
+
+    // MARK: Tab
+
+    public static let tab: [Command] = [
+        Command(
+            id: CommandID("cmd.back"),
+            title: "Go Back",
+            category: .tab,
+            symbol: "arrow.backward",
+            keywords: ["back", "previous", "history", "navigate"],
+            shortcut: KeyChord("[", .command),
+            requirements: [.activeTab, .canGoBack]
+        ),
+        Command(
+            id: CommandID("cmd.forward"),
+            title: "Go Forward",
+            category: .tab,
+            symbol: "arrow.right",
+            keywords: ["forward", "next", "history", "navigate"],
+            shortcut: KeyChord("]", .command),
+            requirements: [.activeTab, .canGoForward]
+        ),
+        Command(
+            id: CommandID("cmd.nextTab"),
+            title: "Next Tab",
+            category: .tab,
+            symbol: "arrow.right.circle",
+            keywords: ["next tab", "switch tabs", "cycle"],
+            shortcut: KeyChord("tab", .control)
+        ),
+        Command(
+            id: CommandID("cmd.previousTab"),
+            title: "Previous Tab",
+            category: .tab,
+            symbol: "arrow.left.circle",
+            keywords: ["previous tab", "switch tabs", "cycle"],
+            shortcut: KeyChord("tab", [.control, .shift])
+        ),
+        Command(
+            id: CommandID("cmd.pinTab"),
+            title: "Pin/Unpin Tab",
+            category: .tab,
+            symbol: "pin",
+            keywords: ["pin", "unpin", "stick", "keep"],
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.archiveTab"),
+            title: "Archive Tab",
+            category: .tab,
+            symbol: "archivebox",
+            keywords: ["archive", "close", "unload", "deselect", "park"],
+            requirements: [.activeTab],
+            summary: "Close the tab without losing it"
+        ),
+        Command(
+            id: CommandID("cmd.reopenClosedTab"),
+            title: "Restore Last Closed Tab",
+            category: .tab,
+            symbol: "arrow.uturn.backward",
+            keywords: ["reopen", "restore", "undo close", "recent"],
+            shortcut: KeyChord("t", [.command, .shift]),
+            requirements: [.archiveNotEmpty]
+        ),
+        Command(
+            id: CommandID("cmd.clearUnpinnedTabs"),
+            title: "Clear Unpinned Tabs",
+            category: .tab,
+            symbol: "bubbles.and.sparkles",
+            keywords: ["clear", "tidy", "clean", "unpinned", "reset"],
+            summary: "Tidy the unpinned section of this space"
+        ),
+        Command(
+            id: CommandID("cmd.addSplitView"),
+            title: "Add Split View",
+            category: .tab,
+            symbol: "square.split.2x1",
+            keywords: ["split", "side by side", "pane", "divide"],
+            requirements: [.activeTab, .supportsSplitView]
+        ),
+        Command(
+            id: CommandID("cmd.expandSplitPane"),
+            title: "Expand Current Split",
+            category: .tab,
+            symbol: "arrow.up.left.and.arrow.down.right",
+            keywords: ["expand", "maximize", "split", "pane"],
+            requirements: [.supportsSplitView]
+        ),
+        Command(
+            id: CommandID("cmd.closeSplitPane"),
+            title: "Close this Split Pane",
+            category: .tab,
+            symbol: "xmark.square",
+            keywords: ["close", "split", "pane", "remove"],
+            requirements: [.supportsSplitView]
+        ),
+        Command(
+            id: CommandID("cmd.separateFromSplit"),
+            title: "Separate Page from Split View",
+            category: .tab,
+            symbol: "scissors",
+            keywords: ["separate", "unsplit", "split", "detach"],
+            requirements: [.supportsSplitView]
+        ),
+    ]
+
+    // MARK: Space
+
+    public static let space: [Command] = [
+        Command(
+            id: CommandID("cmd.newSpace"),
+            title: "New Space",
+            category: .space,
+            symbol: "plus.rectangle.portrait",
+            keywords: ["new", "space", "create", "workspace"]
+        ),
+        Command(
+            id: CommandID("cmd.manageSpaces"),
+            title: "Manage Spaces",
+            category: .space,
+            symbol: "rectangle.portrait.on.rectangle.portrait",
+            keywords: ["manage", "spaces", "organize", "list"]
+        ),
+        Command(
+            id: CommandID("cmd.nextSpace"),
+            title: "Next Space",
+            category: .space,
+            symbol: "arrow.right.to.line",
+            keywords: ["next", "space", "switch"],
+            shortcut: KeyChord("right", [.command, .option])
+        ),
+        Command(
+            id: CommandID("cmd.previousSpace"),
+            title: "Previous Space",
+            category: .space,
+            symbol: "arrow.left.to.line",
+            keywords: ["previous", "space", "switch"],
+            shortcut: KeyChord("left", [.command, .option])
+        ),
+        Command(
+            id: CommandID("cmd.renameSpace"),
+            title: "Rename Space",
+            category: .space,
+            symbol: "character.cursor.ibeam",
+            keywords: ["rename", "space", "title", "name"]
+        ),
+        Command(
+            id: CommandID("cmd.editSpaceTheme"),
+            title: "Edit Theme",
+            category: .space,
+            symbol: "paintbrush.pointed.fill",
+            keywords: ["theme", "color", "colour", "appearance", "style", "gradient"]
+        ),
+    ]
+
+    // MARK: Window
+
+    public static let window: [Command] = [
+        Command(
+            id: CommandID("cmd.moveToFavourites"),
+            title: "Move to Favourites",
+            category: .sidebar,
+            symbol: "star",
+            keywords: ["favourite", "favorite", "star", "top", "promote", "sidebar"],
+            summary: "Promote a tab into the Favourites tier"
+        ),
+        Command(
+            id: CommandID("cmd.revealCurrentTab"),
+            title: "Reveal Current Tab",
+            category: .sidebar,
+            symbol: "arrow.left.circle",
+            keywords: ["reveal", "sidebar", "focus", "find tab"],
+            requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.newFolder"),
+            title: "New Folder",
+            category: .sidebar,
+            symbol: "folder",
+            keywords: ["folder", "new", "group", "list"]
+        ),
+        Command(
+            id: CommandID("cmd.collapseAllFolders"),
+            title: "Collapse All Folders",
+            category: .sidebar,
+            symbol: "arrow.up.right.and.arrow.down.left",
+            keywords: ["collapse", "folders", "hide"]
+        ),
+        Command(
+            id: CommandID("cmd.expandAllFolders"),
+            title: "Expand All Folders",
+            category: .sidebar,
+            symbol: "arrow.down.left.and.arrow.up.right",
+            keywords: ["expand", "folders", "show"]
+        ),
+    ]
+
+    // MARK: Library
+
+    public static let library: [Command] = [
+        Command(
+            id: CommandID("cmd.openLibrary"),
+            title: "View Library",
+            category: .library,
+            symbol: "books.vertical",
+            keywords: ["library", "easels", "notes", "documents", "saved"]
+        ),
+        Command(
+            id: CommandID("cmd.viewHistory"),
+            title: "View History",
+            category: .library,
+            symbol: "clock.arrow.circlepath",
+            keywords: ["history", "recent", "visited", "past"]
+        ),
+        Command(
+            id: CommandID("cmd.viewDownloads"),
+            title: "View Downloads",
+            category: .library,
+            symbol: "arrow.down.circle",
+            keywords: ["downloads", "files", "saved"]
+        ),
+        Command(
+            id: CommandID("cmd.viewArchive"),
+            title: "View Archive",
+            category: .library,
+            symbol: "archivebox",
+            keywords: ["archive", "closed", "parked", "saved"]
+        ),
+        Command(
+            id: CommandID("cmd.clearArchive"),
+            title: "Clear Archive",
+            category: .library,
+            symbol: "trash",
+            keywords: ["clear", "archive", "delete", "empty"],
+            requirements: [.archiveNotEmpty]
+        ),
+        Command(
+            id: CommandID("cmd.importFromBrowser"),
+            title: "Import from Another Browser",
+            category: .library,
+            symbol: "square.and.arrow.down.on.square",
+            keywords: ["import", "bookmarks", "passwords", "history", "transfer", "migrate"]
+        ),
+        Command(
+            id: CommandID("cmd.newNote"),
+            title: "New Note",
+            category: .library,
+            symbol: "note.text",
+            keywords: ["note", "new", "document", "scratch"]
+        ),
+        Command(
+            id: CommandID("cmd.newEasel"),
+            title: "New Easel",
+            category: .library,
+            symbol: "pencil.and.outline",
+            keywords: ["easel", "canvas", "whiteboard", "draw", "board"]
+        ),
+    ]
+
+    // MARK: Boosts
+
+    public static let boosts: [Command] = [
+        Command(
+            id: CommandID("cmd.viewBoosts"),
+            title: "View Boosts",
+            category: .boosts,
+            symbol: "paintbrush",
+            keywords: ["boosts", "customize", "style", "site"]
+        ),
+        Command(
+            id: CommandID("cmd.newBoost"),
+            title: "New Boost",
+            category: .boosts,
+            symbol: "wand.and.stars",
+            keywords: ["boost", "new", "customize", "css", "javascript", "inject"]
+        ),
+        Command(
+            id: CommandID("cmd.boostGallery"),
+            title: "Boost Gallery",
+            category: .boosts,
+            symbol: "square.grid.2x2",
+            keywords: ["boost", "gallery", "store", "browse", "community"]
+        ),
+    ]
+
+    // MARK: Profile
+
+    public static let profile: [Command] = [
+        Command(
+            id: CommandID("cmd.changeProfile"),
+            title: "Change Profile",
+            category: .profile,
+            symbol: "person.fill",
+            keywords: ["profile", "switch", "account", "identity"]
+        ),
+        Command(
+            id: CommandID("cmd.newProfile"),
+            title: "New Profile",
+            category: .profile,
+            symbol: "person.badge.plus",
+            keywords: ["profile", "new", "account", "separate"]
+        ),
+    ]
+}

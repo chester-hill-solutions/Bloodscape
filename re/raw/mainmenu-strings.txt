@@ -1,0 +1,1405 @@
+NIBArchive
+NSSubmenu
+NSSource
+NSKEAllowedWhenHidden
+IBModuleName
+NS.sizeval
+NSOriginalClassName
+NS.bytes
+NSMnemonicLoc
+NSInitializeWithInit
+NSLabel
+NSAccessibilityOidsKeys
+NSTag
+NSAction
+IBModuleProvider
+NSConnections
+NSObject
+NSMenuItemIdentifier
+NSDestination
+NSResourceName
+NSClassName
+NSIsSeparator
+NSObjectsValues
+NSOidsValues
+NSAccessibilityConnectors
+NSMenu
+NSHiddenInRepresentation
+IBClassReference
+NSTarget
+IB.systemFontUpdateVersion
+NSKeyEquiv
+NSAllowsKeyEquivalentMirroring
+NS.dblval
+NSOidsKeys
+NSTitle
+NSRoot
+NSOnImage
+NSIsAlternate
+NSIsDisabled
+NSMenuItems
+NSState
+NSChildControllerCreationSelectorName
+NS.intval
+NSInlinedValue
+IBNamespaceID
+UINibEncoderEmptyKey
+NSValues
+NSDev
+NSIsHidden
+IBDesignImageConfiguration
+NSVisibleWindows
+NSKeyEquivModMask
+IBClassName
+NSMixedImage
+NSKeyPaths
+NS.boolval
+NSAllowsKeyEquivalentLocalization
+NSObjectsKeys
+NSKey
+NSAccessibilityOidsValues
+NS.special
+IB.objectdata
+IBDesignSize
+NSName
+NSApplication
+Boost Gallery
+0JA-la-yN5.title
+Boost Gallery
+NSImage
+NSMenuCheckmark
+{18, 16}
+NSMenuMixedState
+{18, 4}
+openBoostGallery
+paintbrush
+Boost Gallery; Boosts Gallery; Boost Store; Boosts Store
+0JA-la-yN5.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Boost Gallery; Boosts Gallery; Boost Store; Boosts Store
+arcTypeTravelID
+arcTypeTravelIcon
+arcTypeTravelTriggers
+Show/Hide Sidebar
+0La-0v-rDJ.title
+Show/Hide Sidebar
+toggleSidebar
+sidebar.left
+showSidebar
+promptAfterConsumedByWebView
+Toggle Sidebar;
+0La-0v-rDJ.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Toggle Sidebar;
+arcTypeTravelCandidateBump
+arcKeyBindingID
+arcKeyBindingPriority
+New ChatGPT Message
+0e4-Tf-H7w.title
+New ChatGPT Message
+gptMessage
+Go Forward
+2PY-YC-zW6.title
+Go Forward
+goForward
+arrow.right
+Go Forward; Forward; Navigate Forward
+2PY-YC-zW6.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Go Forward; Forward; Navigate Forward
+overrideWebView
+Cancel Trace
+34x-52-RrT.title
+Cancel Trace
+cancelTrace
+exclamationmark.triangle
+Change Profile
+3W8-sy-dJ7.title
+Change Profile
+changeProfile
+person.fill
+Zoom Out
+45b-Kd-mEp.title
+Zoom Out
+zoomOut
+minus.magnifyingglass
+Visit Help Center
+5Ev-8c-msL.title
+Visit Help Center
+visitHelpCenter
+heart.circle
+Question; Inquiry; Help Center; Help; Resources
+5Ev-8c-msL.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Question; Inquiry; Help Center; Help; Resources
+About Arc
+5kV-Vb-QxS.title
+About Arc
+aboutArc
+book.closed
+Redo
+6dh-zS-Vam.title
+Redo
+redo
+arrow.uturn.forward
+Collapse All Folders
+6u0-kJ-RU3.title
+Collapse All Folders
+collapseAllFolders
+Rename Current Item
+7Ma-sv-IQ4.title
+Rename Current Item
+rename
+View Downloads
+7SD-5D-ajC.title
+View Downloads
+openDownloads
+arrow.down.circle
+Downloads
+viewDownloads
+arcTypeTravelDisregardCache
+Expand All Folders
+7z0-WA-gf9.title
+Expand All Folders
+expandAllFolders
+Cycle Tab Backward
+86q-Wt-eMb.title
+Cycle Tab Backward
+cycleTabBackward
+Pin/Unpin Tab
+9O4-3p-Udh.title
+Pin/Unpin Tab
+pinTab
+save
+9O4-3p-Udh.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+save
+Add Split View
+9WW-aZ-a0f.title
+Add Split View
+addSplitView
+square.split.2x1
+Add Split View; Split View; Create Split View Pane; New Split View; Split
+9WW-aZ-a0f.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Add Split View; Split View; Create Split View Pane; New Split View; Split
+Tab Switcher (backward)
+9fZ-DM-bqj.title
+Tab Switcher (backward)
+cyclePreviousTab
+Toggle Tabs; Switch tabs; Recent tabs
+9fZ-DM-bqj.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Toggle Tabs; Switch tabs; Recent tabs
+Peek Email
+APv-zk-16c.title
+Peek Email
+peekEmail
+Close this Split Pane
+Czw-qJ-ra6.title
+Close this Split Pane
+removeSplitView
+xmark.square
+Close Split View
+Czw-qJ-ra6.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Close Split View
+Open Command Bar
+DVo-aG-piG.title
+Open Command Bar
+addressBar
+Set as Default Browser
+ELh-mO-mzz.title
+Set as Default Browser
+defaultBrowser
+heart
+Default Browser;
+ELh-mO-mzz.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Default Browser;
+KeyEquivalent
+Capture
+FGw-oF-EjJ.title
+Capture
+capturePage
+camera
+Capture; Screenshot; Snapshot; Cut Out;
+FGw-oF-EjJ.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Capture; Screenshot; Snapshot; Cut Out;
+Record Trace
+GWe-XX-odl.title
+Record Trace
+recordTrace
+flag
+Developer Tools
+H1C-dJ-dBH.title
+Developer Tools
+developerTools_Alternate
+Show Spelling and Grammar
+HFo-cy-zxI.title
+Show Spelling and Grammar
+showSpellingAndGrammar
+textformat
+Show Spelling; Show Grammar; Spelling; Grammar
+Dark
+Irg-5L-GvR.title
+Dark
+darkMode
+moon.stars.fill
+Switch to Dark Mode; Switch Dark Mode; Dark Mode; Night Mode
+Irg-5L-GvR.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Switch to Dark Mode; Switch Dark Mode; Dark Mode; Night Mode
+Switch to Dark Mode
+Irg-5L-GvR.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[1]
+Switch to Dark Mode
+arcTypeTravelTitle
+Essential Keyboard Shortcuts
+Iu9-0t-daT.title
+Essential Keyboard Shortcuts
+essentialKeyboardShortcuts
+keyboard
+Essential Keyboard Shortcuts; keyboard; shortcuts
+Iu9-0t-daT.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Essential Keyboard Shortcuts; keyboard; shortcuts
+Reset all tabs in this Space
+KQo-ac-HKV.title
+Reset all tabs in this Space
+expandPinnedTabs
+arrow.backward.to.line
+resetSpace
+Show All
+Kd2-mp-pUS.title
+Show All
+showAll
+book
+Privacy Policy
+KoR-7t-uaf.title
+Privacy Policy
+privacyPolicy
+Go Back
+LJp-TH-3Gl.title
+Go Back
+goBack_Alternate
+Share Arc
+LRk-nO-aPu.title
+Share Arc
+giftArcToAFriend
+Refer; Refer a friend; Referral; Invite; Share Arc; Gift Arc
+LRk-nO-aPu.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Refer; Refer a friend; Referral; Invite; Share Arc; Gift Arc
+gift
+Open Task Manager
+Las-An-oMf.title
+Open Task Manager
+openTaskManager
+"Task; Manager; Task Manager; Cpu; Memory: RAM"
+Las-An-oMf.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+"Task; Manager; Task Manager; Cpu; Memory: RAM"
+New Profile
+MWD-T1-uSY.title
+New Profile
+newProfile
+Profile
+Copy URL as Markdown
+MXQ-36-F3i.title
+Copy URL as Markdown
+copyCurrentURLAsMarkdown
+doc.on.doc
+Copy Link as Markdown; Copy Markdown
+MXQ-36-F3i.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Copy Link as Markdown; Copy Markdown
+copyCurrentURLMarkdown
+Edit Boost
+MpU-2X-GXb.title
+Edit Boost
+editBoostMenuItem
+editBoost
+Boost; New Boost; Create boost; extension; Boost the Current Page; Edit Boost
+MpU-2X-GXb.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Boost; New Boost; Create boost; extension; Boost the Current Page; Edit Boost
+Enter/Exit Full Screen
+OL1-nR-KAX.title
+Enter/Exit Full Screen
+togglefullscreen
+arrow.up.left.and.arrow.down.right
+Enter Full Screen; Exit Full Screen; Full Screen; Toggle Full Screen
+OL1-nR-KAX.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Enter Full Screen; Exit Full Screen; Full Screen; Toggle Full Screen
+fullscreen
+Rename Space
+ONZ-zK-etd.title
+Rename Space
+renameSpace
+character.cursor.ibeam
+View Library
+OY7-WF-poV.title
+View Library
+openLibrary
+archivebox
+Library
+viewLibrary
+New Little Arc Window
+OdZ-87-k5O.title
+New Little Arc Window
+showLittleArc
+newLittleBrowserWindow
+macwindow.on.rectangle
+Quick Lookup, Mini Window, Floating Window
+OdZ-87-k5O.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Quick Lookup, Mini Window, Floating Window
+Hide Arc
+Olw-nP-bQN.title
+Hide Arc
+hideArc
+macwindow
+Find Previous
+OwM-mh-QMV.title
+Find Previous
+findPrevious
+arrow.left
+Previous
+Clear Unpinned Tabs
+Pdh-gY-QJf.title
+Clear Unpinned Tabs
+clearUnpinnedTabs
+bubbles.and.sparkles
+Close Unpinned Tabs; Clear Tabs; Clear Today
+Pdh-gY-QJf.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Close Unpinned Tabs; Clear Tabs; Clear Today
+clearExplore
+Stop Loading
+QCc-Zq-SvC.title
+Stop Loading
+stopLoading
+Network Inspector
+QHm-f2-avI.title
+Network Inspector
+networkInspector
+wifi
+Network Inspector;
+QHm-f2-avI.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Network Inspector;
+Select All
+Ruw-6m-B2m.title
+Select All
+selectAll
+square.grid.2x2.fill
+Jump to Selection
+S0p-oC-mLd.title
+Jump to Selection
+jumpToSelection
+arrow.turn.right.down
+Jump to Selected; Selection
+Manage Spaces
+SF7-jh-6qi.title
+Manage Spaces
+openSpaceManager
+rectangle.portrait.on.rectangle.portrait
+Space Management; Organize; Toggle Space Manager; View Spaces
+SF7-jh-6qi.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Space Management; Organize; Toggle Space Manager; View Spaces
+Duplicate
+ShT-GV-P1A.title
+Duplicate
+duplicate
+Close Window
+T5l-k7-TTc.title
+Close Window
+closeWindow
+xmark.circle
+Exit Window
+Copy Arc Info
+TPn-P4-hwd.title
+Copy Arc Info
+copyArcInfo
+list.clipboard
+Reveal Arc Data
+TPn-P4-opu.title
+Reveal Arc Data
+revealArcData
+Share
+Tbv-tg-vZG.title
+Share
+share
+square.and.arrow.up
+Share
+Tbv-tg-vZG.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Share
+Share URL
+Tbv-tg-vZG.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[1]
+Share URL
+Expand Pinned Section
+U9z-QA-tV0.title
+Expand Pinned Section
+expandPinnedSection
+Expand Pinned Tabs; Show Pinned Tabs; Pinned
+U9z-QA-tV0.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Expand Pinned Tabs; Show Pinned Tabs; Pinned
+chevron.down
+Expand Current Split
+UC6-kX-eSs.title
+Expand Current Split
+expandSplitViewPane
+Expand; Expand Split View; Maximize
+UC6-kX-eSs.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Expand; Expand Split View; Maximize
+Automatic
+UfY-Np-32U.title
+Automatic
+automaticMode
+sparkles
+Switch to Automatic Appearance; Switch Automatic Mode; Automatic Mode
+UfY-Np-32U.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Switch to Automatic Appearance; Switch Automatic Mode; Automatic Mode
+Switch to Automatic Appearance
+UfY-Np-32U.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[1]
+Switch to Automatic Appearance
+View Source
+UkL-Ow-SKN.title
+View Source
+viewSource
+curlybraces
+View Source;
+UkL-Ow-SKN.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+View Source;
+View Media
+Urf-tZ-CuP.title
+View Media
+viewScreenshotsAndCaptures
+photo.on.rectangle.angled
+Screenshots; Captures; Videos; Media
+New Window
+UwF-v4-vsv.title
+New Window
+newWindow
+plus.rectangle
+Create Window; Copy Window; Duplicate Window
+UwF-v4-vsv.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Create Window; Copy Window; Duplicate Window
+New Note
+V35-ZK-DO2.title
+New Note
+newNoteMenuItem
+newNote
+note.text
+Create Note; Note; Scratchpad
+V35-ZK-DO2.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Create Note; Note; Scratchpad
+Refresh the Page
+VR8-ui-vON.title
+Refresh the Page
+reloadPage
+arrow.clockwise
+Reload Page
+VR8-ui-vON.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Reload Page
+Restore Last Closed Tab
+VU5-2z-1XB.title
+Restore Last Closed Tab
+reopenClosedTab
+arrow.uturn.backward
+Reopen Closed Tab
+VU5-2z-1XB.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Reopen Closed Tab
+reopenLastClosedTab
+Hide Other Windows
+Vdr-fp-XzO.title
+Hide Other Windows
+hideOthers
+Hide Others
+Paste and Match Style
+WeT-3V-zwk.title
+Paste and Match Style
+pasteAndMatchStyle
+Paste Without Formatting
+WeT-3V-zwk.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Paste Without Formatting
+Reveal Tab in Sidebar
+Wms-ZC-s42.title
+Reveal Tab in Sidebar
+revealTabInSidebar
+arrow.left.circle
+Show Tab in Sidebar; Reveal in Sidebar; Go to Current Tab
+Wms-ZC-s42.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Show Tab in Sidebar; Reveal in Sidebar; Go to Current Tab
+Zoom to Actual Size
+WoV-BU-WRs.title
+Zoom to Actual Size
+actualSize
+magnifyingglass
+Reset Zoom
+WoV-BU-WRs.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Reset Zoom
+resetZoom
+Reveal Current Tab
+XKS-YA-8G0.title
+Reveal Current Tab
+focusSidebar
+Getting Started
+Xro-bl-x2g.title
+Getting Started
+welcomeToArc
+safari
+Welcome to Arc
+Xro-bl-x2g.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Welcome to Arc
+Find
+Xz5-n4-O0W.title
+Find
+find
+Find in Page
+Next Space
+YEc-fU-xg8.title
+Next Space
+nextSpace
+arrow.right.to.line
+Focus Next Space
+YEc-fU-xg8.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Focus Next Space
+focusNextSpace
+Find and Replace
+YEy-JH-Tfz.title
+Find and Replace
+findAndReplace
+New Tab
+YMU-mB-UT2.title
+New Tab
+newTabMenuItem
+newTab
+Collapse Pinned Section
+Yth-Sr-hhe.title
+Collapse Pinned Section
+collapsePinnedSection
+Collapse Pinned Tabs; Hide Pinned Tabs; Pinned
+Yth-Sr-hhe.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Collapse Pinned Tabs; Hide Pinned Tabs; Pinned
+chevron.right
+Previous Tab
+Z8w-b7-Hv2.title
+Previous Tab
+previousTab
+selectPreviousTab
+View Boosts
+Zao-CW-KlJ.title
+View Boosts
+viewBoosts
+Boosts
+Cycle Tab Forward
+Zwd-gH-zCY.title
+Cycle Tab Forward
+cycleTabForward
+New Boost
+a3f-MR-jB4.title
+New Boost
+newBoostMenuItem
+newBoost
+Boost; New Boost; Create boost; extension; Boost the Current Page; Edit Boost
+a3f-MR-jB4.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Copy URL
+aN5-Kf-d1w.title
+Copy URL
+copyCurrentURL
+Copy URL; Copy Link
+aN5-Kf-d1w.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Copy URL; Copy Link
+Print
+aTl-1u-JFS.title
+Print
+printPage
+printer
+Print Page
+aTl-1u-JFS.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Print Page
+Capture in Portrait Mode
+brG-lH-ny1.title
+Capture in Portrait Mode
+capturePrettyScreenshot
+camera.macro
+Screenshot in Portrait Mode; Capture Portrait; Portrait Mode; Screenshot
+brG-lH-ny1.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Screenshot in Portrait Mode; Capture Portrait; Portrait Mode; Screenshot
+Use Selection to Find
+buJ-ug-pKt.title
+Use Selection to Find
+useSelectionForFind
+Find Selection; Find Selected
+View Archive
+cP0-p5-Xz9.title
+View Archive
+viewArchive
+Archive
+cP0-p5-Xz9.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Archive
+Go Back
+ct3-9T-Itj.title
+back
+arrow.backward
+Go Back; Back; Navigate Back
+ct3-9T-Itj.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Go Back; Back; Navigate Back
+goBack
+New Folder
+dDV-Bv-JbQ.title
+New Folder
+newListMenuItem
+newFolder
+Archive Tab
+dFE-wG-PvC.title
+Archive Tab
+archiveTab
+Exit Tab; Unload; Deselect; Close
+Manage Extensions
+dNT-uT-fZM.title
+Manage Extensions
+manageExtensions
+puzzlepiece
+Manage Extensions; Extensions; Plugins; Chrome Extensions
+Quit Arc
+des-uj-DeL.title
+Quit Arc
+quitArc
+hand.wave
+Quit App
+Minimize Window
+dne-gq-e57.title
+Minimize Window
+minimize
+arrow.down.right.and.arrow.up.left
+Preferences
+dqt-CQ-xGC.title
+Preferences
+viewPreferences
+Tab Switcher (forward)
+e7e-gs-99j.title
+Tab Switcher (forward)
+cycleNextTab
+Toggle Tabs; Switch tabs; Recent tabs
+e7e-gs-99j.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+New Incognito Window
+eap-aP-CdQ.title
+New Incognito Window
+newIncognitoWindowMenuItemId
+newIncognitoWindow
+Create Incognito Window; New Private Window; Incognito
+Force Refresh the Page
+fVC-8c-df4.title
+Force Refresh the Page
+forceReloadPage
+Force Reload; Force Refresh
+fVC-8c-df4.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Force Reload; Force Refresh
+Zoom In
+fhb-Bs-eYK.title
+Zoom In
+zoomIn
+plus.magnifyingglass
+Export Arc Notes
+fid-Vo-O7q.title
+Export Arc Notes
+exportArcNotes
+arrow.down.doc
+Export Notes; Backup Notes; Download Notes
+fid-Vo-O7q.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Export Notes; Backup Notes; Download Notes
+Paste
+gVA-U4-sdL.title
+Paste
+paste
+Clear Cache and Refresh
+i3i-d9-Qha.title
+Clear Cache and Refresh
+Clear Cache
+i3i-d9-Qha.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Clear Cache
+clearCache
+trash
+Show/Hide Toolbar
+itH-rR-leH.title
+Show/Hide Toolbar
+toggleToolbar
+Toggle Hide Show Toolbar;
+itH-rR-leH.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Toggle Hide Show Toolbar;
+rectangle.topthird.inset.filled
+Previous Space
+j9r-bS-ILH.title
+Previous Space
+previousSpace
+arrow.left.to.line
+Focus Previous Space
+j9r-bS-ILH.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Focus Previous Space
+focusPreviousSpace
+Light
+kCL-R8-CMa.title
+Light
+lightMode
+sun.max
+Switch to Light Mode; Switch Light Mode; Light Mode
+kCL-R8-CMa.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Switch to Light Mode; Switch Light Mode; Light Mode
+Switch to Light Mode
+kCL-R8-CMa.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[1]
+Switch to Light Mode
+Join Meeting
+mP8-hq-SoD.title
+Join Meeting
+joinLiveMeeting
+View History
+n4b-nt-OCz.title
+View History
+history
+Show History; History
+n4b-nt-OCz.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Show History; History
+viewHistory
+Send to Dia
+oMx-hT-Wym.title
+Send to Dia
+sendCurrentTabToDia
+sunrise
+Send Tab to Dia
+oMx-hT-Wym.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Send Tab to Dia
+Send Tab to Dia
+oMx-hT-Wym.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[1]
+Clear Archive
+obe-yY-nph.title
+Clear Archive
+clearArchive
+Clear Archive; Delete Archive
+obe-yY-nph.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Clear Archive; Delete Archive
+New Legacy Boost (Advanced)
+ojg-4o-rbg.title
+New Legacy Boost (Advanced)
+newLegacyBoostMenuItem
+newLegacyBoost
+burst
+Create legacy boost; legacy boost
+ojg-4o-rbg.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Create legacy boost; legacy boost
+New Space
+oo0-KM-lxo.title
+New Space
+newSpace
+plus.rectangle.portrait
+Create New Space
+oo0-KM-lxo.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Create New Space
+Save Page As
+ox1-Ov-dN1.title
+Save Page As
+square.and.arrow.down
+Save Page; Save File
+ox1-Ov-dN1.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Save Page; Save File
+savePageAs
+New Note (in Split)
+pSN-Nt-MP0.title
+New Note (in Split)
+newNoteInSplitView
+Create Note in Split View; Note Split; Scratchpad Split
+pSN-Nt-MP0.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Create Note in Split View; Note Split; Scratchpad Split
+Add Extension
+pX7-dG-zm0.title
+Add Extension
+addExtension
+plus.circle
+Install Extensions; Extension Store; Plugins; Chrome Extensions; Chrome Store
+Capture Full Page
+pjB-1w-IlJ.title
+Capture Full Page
+captureFullPage
+newspaper
+Full Page Capture; Capture Entire Page; Screenshot Full Page; Capture Full Page; Screenshot
+pjB-1w-IlJ.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Full Page Capture; Capture Entire Page; Screenshot Full Page; Capture Full Page; Screenshot
+Find Next
+q09-fT-Sye.title
+Find Next
+findNext
+Next
+New Easel
+qbj-g2-fG3.title
+New Easel
+newEaselMenuItemId
+newEasel
+scribble.variable
+Mood Board
+qbj-g2-fG3.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Mood Board
+Toggle Developer Mode
+qy5-bF-ql9.title
+Toggle Developer Mode
+toggleDeveloperMode
+hammer.fill
+Developer Mode; Enable Developer Mode; Disable Developer Mode;
+qy5-bF-ql9.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Developer Mode; Enable Developer Mode; Disable Developer Mode;
+Contact the Team
+r7w-3C-ykF.title
+Contact the Team
+contactTheTeam
+ellipsis.message
+Idea; Feedback; Request; Feature Request; Send Feedback; Report Bug; Bug; Question
+r7w-3C-ykF.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Idea; Feedback; Request; Feature Request; Send Feedback; Report Bug; Bug; Question
+Separate Page from Split View
+rDM-Cw-cjt.title
+Separate Page from Split View
+separateTabFromSplitView
+scissors
+Separate from split view; separate tab
+rDM-Cw-cjt.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Separate from split view; separate tab
+JavaScript Console
+sdZ-a0-kTC.title
+JavaScript Console
+javaScriptConsole
+terminal
+Toggle console; Console; Javascript Console; JS console
+sdZ-a0-kTC.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Toggle console; Console; Javascript Console; JS console
+Exit
+sgd-qw-Tp6.title
+Exit
+exit
+escape
+Exit; Exit Modal; Exit Full Screen
+sgd-qw-Tp6.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Exit; Exit Modal; Exit Full Screen
+Check for Updates
+si6-nh-Kht.title
+Check for Updates
+checkForUpdates
+Download; Update; Check for Updates
+si6-nh-Kht.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Download; Update; Check for Updates
+Reset Tab to Original URL
+sjJ-fX-aua.title
+Reset Tab to Original URL
+resetTab
+Reset Tab;
+sjJ-fX-aua.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Reset Tab;
+Release Notes
+so0-eB-p7H.title
+Release Notes
+resourcesReleaseNotes
+clock
+Changelog;Whats new;What's new;arc updates
+so0-eB-p7H.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Changelog;Whats new;What's new;arc updates
+Cast
+tXj-aK-M8J.title
+Cast
+cast
+rectangle.portrait.and.arrow.right.fill
+Inspect Elements
+tcD-GC-nF6.title
+Inspect Elements
+inspectElements
+scope
+Inspect Element;
+tcD-GC-nF6.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Inspect Element;
+uRl-iY-unG.title
+Next Tab
+v2d-yS-Pw6.title
+Next Tab
+nextTab
+selectNextTab
+Copy URL as Quote
+vII-4V-4ZV.title
+Copy URL as Quote
+copyCurrentURLAsQuote
+quote.bubble
+Copy URL as Quote; Copy Quote; Copy Link to Highlight
+vII-4V-4ZV.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Copy URL as Quote; Copy Quote; Copy Link to Highlight
+Edit Theme
+vjM-Ab-Kg2.title
+Edit Theme
+editSpaceTheme
+paintbrush.pointed.fill
+Theme; Edit Theme; Edit Space Theme
+vjM-Ab-Kg2.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Theme; Edit Theme; Edit Space Theme
+Clear Cookies and Refresh
+w7u-1L-jTJ.title
+Clear Cookies and Refresh
+clearCookies
+Clear Cookies
+w7u-1L-jTJ.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Clear Cookies
+Go Forward
+wCI-vX-EtC.title
+goForward_Alternate
+Import from Another Browser
+wCZ-fr-kKa.title
+Import from Another Browser
+importFromAnotherBrowser
+Import Bookmarks; Import Settings; Import Logins; Import Passwords; Transfer Bookmarks; Transfer Settings; Transfer Logins; Transfer Passwords; Bookmarks
+wCZ-fr-kKa.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Import Bookmarks; Import Settings; Import Logins; Import Passwords; Transfer Bookmarks; Transfer Settings; Transfer Logins; Transfer Passwords; Bookmarks
+Copy
+x3v-GG-iWU.title
+Copy
+copy
+Developer Tools
+yCC-3F-FiO.title
+devTools
+Developer Tools; Debug Tools; Devtools
+yCC-3F-FiO.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Developer Tools; Debug Tools; Devtools
+developerTools
+Blank Window
+yRR-7U-hNz.title
+Blank Window
+newBlankWindow
+blankWindow
+Create Window
+Open Little Arc or Peek in
+ySQ-kx-IYw.title
+Open Little Arc or Peek in
+openTabIn
+Restore Data
+yWb-pd-mb4.title
+Restore Data
+restoreData
+opticaldiscdrive
+Restore; Backup
+yWb-pd-mb4.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Restore; Backup
+View Easels & Notes
+zcu-HZ-oEh.title
+View Easels & Notes
+viewEaselsAndNotes
+Easels; Notes
+zcu-HZ-oEh.ibExternalUserDefinedRuntimeAttributesLocalizableStrings[0]
+Easels; Notes
+_TtC3Arc11AppDelegate
+NSObject
+delegate
+_TtC3Arc15MainMenuOutlets
+mainMenuOutlets
+addSplitViewMenuItem
+Archive
+6rh-iM-YMr.title
+submenuAction:
+Archive
+2sd-If-J4Y.title
+archiveMenuItem
+cancelTraceMenuItem
+clearCacheAndRefresh
+clearCookiesAndRefresh
+closeCurrentTabMenuItem
+closeCurrentWindowMenuItem
+closeFocusedSplitViewPanel
+collapsePinnedSectionMenuItem
+copyCurrentURLAsHighlightMenuItem
+copyCurrentURLAsMarkdownMenuItem
+copyCurrentURLMenuItem
+developerToolsMenuItem
+exitMenuItem
+expandPinnedSectionMenuItem
+Extensions
+IVs-W2-GfR.title
+Extensions
+Extensions
+vxD-kD-Pz4.title
+extensionsMenuItem
+focusSidebarMenuItem
+goBackMenuItem
+goForwardMenuItem
+Help
+wpr-3q-Mcd.title
+Help
+Help
+F2S-fz-NVQ.title
+Troubleshooting
+jme-dc-hzS.title
+Troubleshooting
+Troubleshooting
+sfn-6M-ogW.title
+_NSHelpMenu
+helpMenuItem
+hideArcMenuItem
+importMenuItem
+incognitoMenuItem
+keyboardShortcutsEDUMenuItem
+littleBrowserMenuItem
+manageSpacesDivider
+manageSpacesItem
+newEaselMenuItem
+newIncognitoWindowMenuItem
+newSpaceMenuItem
+newWindowMenuItem
+nextRecentTabItem
+openLocationMenuItem
+openTaskManagerMenuItem
+pinTabMenuItem
+previousRecentTabItem
+printMenuItem
+recordTraceMenuItem
+referralCodeMenuItem
+reloadPageMenuItem
+reopenClosedTabMenuItem
+selectNextTabMenuItem
+selectPreviousTabMenuItem
+separateTabFromSplitViewMenuItem
+showArchiveItem
+showSidebarMenuItem
+showToolbarMenuItem
+Spaces
+6ql-r5-Rc5.title
+Spaces
+Spaces
+TvB-bc-zhZ.title
+spacesMenuItem
+Tabs
+RHK-3O-vLW.title
+Tabs
+Tabs
+nUi-OD-xiL.title
+New Tab
+6Zl-Ur-Nh7.title
+Item 1
+5mi-Vg-GmW.title
+Item 1
+Item 2
+IPf-Wd-GpC.title
+Item 2
+Item 3
+Qfl-EG-JIl.title
+Item 3
+tabsMenuItem
+toggleFullScreenMenuItem
+userQuitAppMenuItem
+Window
+aUF-d1-5bR.title
+Window
+Window
+Td7-aD-5lo.title
+Zoom
+R4o-n2-Eq4.title
+Zoom
+Bring All to Front
+LE2-aR-0XJ.title
+Bring All to Front
+_NSWindowsMenu
+windowMenuItem
+openBoostGallery:
+toggleArcSidebar:
+gptMessage:
+navigateTabForward:
+cancelTrace:
+changeProfileForCurrentSpace:
+zoomOut:
+Sign Out
+54b-to-8M9.title
+Sign Out
+signOut:
+visitHelpCenter:
+orderFrontStandardAboutPanel:
+newWindowForTab:
+redo:
+collapseAllFolders:
+Correct Spelling Automatically
+78Y-hA-62v.title
+Correct Spelling Automatically
+toggleAutomaticSpellingCorrection:
+rename:
+toggleDownloads:
+expandAllFolders:
+cycleTabBackward:
+toggleSelectedItemsPinned:
+addSplitPanel:
+cycleToPreviousRecentTab:
+Smart Copy/Paste
+9yt-4B-nSM.title
+Smart Copy/Paste
+toggleSmartInsertDelete:
+peekEmail:
+Underline
+AxG-I3-5gg.title
+Underline
+underline:
+closeFocusedSplitViewPanel:
+toggleOpenOmnibox:
+setAsDefaultBrowser:
+capturePage:
+recordTrace:
+toggleDevTools:
+Text Replacement
+HFQ-gK-NFA.title
+Text Replacement
+toggleAutomaticTextReplacement:
+showGuessPanel:
+setDarkAppearance:
+keyboardShortcutsEDU:
+resetVisiblePinnedTabs:
+unhideAllApplications:
+showPrivacyPolicy:
+arrangeInFront:
+navigateTabBackArrow:
+openTaskManager:
+Bold
+Lpf-xX-KdM.title
+Bold
+NSFontManager
+addFontTrait:
+newProfile:
+copyCurrentURLAsMarkdown:
+editBoost:
+toggleFullScreen:
+renameFocusedSpace:
+toggleLibrary:
+newLittleBrowserWindow:
+hide:
+arc_performFindPanelAction:
+Stop Speaking
+Oyz-dy-DGm.title
+Stop Speaking
+stopSpeaking:
+clearExplore:
+stopLoadingCurrentTab:
+networkInspector:
+performZoom:
+Zoom Out
+RrC-gC-FKu.title
+Delete
+Rst-U5-J5u.title
+Delete
+delete:
+selectAll:
+toggleSpaceManager:
+duplicate:
+closeWindow:
+copyArcInfo:
+revealArcData:
+share:
+expandPinnedSection:
+maximizeCurrentSplitViewPane:
+Capitalize
+UEZ-Bs-lqG.title
+Capitalize
+capitalizeWord:
+setAutomaticAppearance:
+viewSource:
+viewScreenshotsAndCaptures:
+newWindow:
+newNote:
+reloadPage:
+reopenLastTab:
+hideOtherApplications:
+pasteAsPlainText:
+revealCurrentTabInSidebar:
+resetZoom:
+focusSidebar:
+showWelcomeToArc:
+nextSpace:
+Start Speaking
+Ynk-f8-cLZ.title
+Start Speaking
+startSpeaking:
+collapsePinnedSection:
+previousTab:
+viewBoosts:
+cycleTabForward:
+newBoost:
+copyCurrentURL:
+printPage:
+capturePrettyScreenshot:
+showArchive:
+navigateTabBack:
+Smart Links
+cwL-P1-jid.title
+Smart Links
+toggleAutomaticLinkDetection:
+Make Lower Case
+d9M-CD-aMd.title
+Make Lower Case
+lowercaseWord:
+newList:
+closeCurrentItem:
+navigateToChromeExtensionsPage:
+Undo
+dRJ-4n-Yzg.title
+Undo
+undo:
+userQuitApp:
+performMiniaturize:
+showPreferences:
+cycleToNextRecentTab:
+newIncognitoWindow:
+forceReloadPage:
+zoomIn:
+exportArcNotes:
+paste:
+Smart Quotes
+hQb-2v-fYv.title
+Smart Quotes
+toggleAutomaticQuoteSubstitution:
+Check Document Now
+hz2-CU-CR7.title
+Check Document Now
+checkSpelling:
+clearCacheAndRefresh:
+toggleArcToolbar:
+previousSpace:
+setLightAppearance:
+Allow JavaScript from Apple Events
+lQW-XV-XlN.title
+Allow JavaScript from Apple Events
+allowJavascriptFromAppleEvents:
+Check Grammar With Spelling
+mK6-2p-4JG.title
+Check Grammar With Spelling
+toggleGrammarChecking:
+joinLiveMeeting:
+showAllHistory:
+sendCurrentTabToDia:
+clearArchive:
+newLegacyBoost:
+newSpace:
+save:
+newNoteInSplitView:
+navigateToChromeWebStore:
+captureFullPage:
+Zoom In
+q07-Ms-aIe.title
+newEasel:
+toggleDeveloperMode:
+contactTheTeam:
+separateTabFromSplitView:
+Zoom In
+rQN-Ua-9zL.title
+Check Spelling While Typing
+rbD-Rh-wIN.title
+Check Spelling While Typing
+toggleContinuousSpellChecking:
+Smart Dashes
+rgM-f4-ycn.title
+Smart Dashes
+toggleAutomaticDashSubstitution:
+javaScriptConsole:
+exit:
+checkForUpdates:
+resetTab:
+onSelectResource_releaseNotes:
+Data Detectors
+tRr-pd-1PS.title
+Data Detectors
+toggleAutomaticDataDetection:
+cast:
+inspectElements:
+cut:
+nextTab:
+copyCurrentURLAsQuote:
+editSpaceTheme:
+Make Upper Case
+vmV-6d-7jI.title
+Make Upper Case
+uppercaseWord:
+clearCookiesAndRefresh:
+navigateTabForwardArrow:
+copyAction:
+Italic
+xKM-ZS-Oh0.title
+Italic
+blankWindow:
+openInCurrentSpace:
+presentRestoreDataFlow:
+Show Substitutions
+z6F-FW-3nz.title
+Show Substitutions
+orderFrontSubstitutionsPanel:
+viewEaselsAndNotes:
+Main Menu
+AYu-sK-qS6.title
+Main Menu
+1Xt-HY-uBw.title
+uQy-DD-JDr.title
+Services
+NMo-om-nkz.title
+Services
+Services
+hz9-B4-Xy5.title
+_NSServicesMenu
+_NSAppleMenu
+File
+dMs-cI-mzQ.title
+File
+File
+bib-Uj-vzu.title
+Edit
+5QF-Oa-p0T.title
+Edit
+Edit
+W48-6f-4Dl.title
+Find
+4EN-yA-p0u.title
+Find
+Find
+1b7-l0-nxx.title
+Spelling and Grammar
+Dv1-io-Yv7.title
+Spelling and Grammar
+Spelling
+3IN-sU-3Bg.title
+Spelling
+Substitutions
+9ic-FL-obx.title
+Substitutions
+Substitutions
+FeM-D8-WVr.title
+Transformations
+2oI-Rn-ZJC.title
+Transformations
+Transformations
+c8a-y6-VQd.title
+Speech
+xrE-MZ-jX0.title
+Speech
+Speech
+3rS-ZA-NoH.title
+Format
+zHf-4D-rnC.title
+Format
+Format
+kud-9n-dtp.title
+Font
+r3p-VG-KSN.title
+Font
+Font
+H6B-EW-Yml.title
+_NSFontMenu
+View
+H8h-7b-M4v.title
+View
+View
+HyV-fh-RgO.title
+Appearance
+HIB-Da-X7r.title
+Appearance
+Websites, Easels, and Notes will use:
+gGR-IL-d1f.title
+Websites, Easels, and Notes will use:
+Developer
+4UL-ki-HtY.title
+Developer
+Developer
+s3E-LW-REs.title
+_NSMainMenu
+NSObject
+NSIBObjectData
+NSCustomObject
+IBClassReference
+NSString
+NSMutableSet
+NSMutableArray
+NSIBUserDefinedRuntimeAttributesConnector
+NSMenuItem
+NSLocalizableString
+NSCustomResource
+NSValue
+NSArray
+NSNumber
+NSNibOutletConnector
+NSClassSwapper
+NSMenu
+NSNibControlConnector
