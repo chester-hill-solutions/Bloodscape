@@ -6,19 +6,28 @@
 // stream rather than a thing a person can read and judge. `script` mode exists for the opposite need — the
 // same session, several calls, printed one after another.
 //
-//   probe.mjs --mcp <path> init
-//   probe.mjs --mcp <path> list
-//   probe.mjs --mcp <path> call open_tab '{"url":"http://127.0.0.1:8765/"}'
-//   probe.mjs --mcp <path> script steps.json
+//   probe.mjs init
+//   probe.mjs list
+//   probe.mjs call open_tab '{"url":"http://127.0.0.1:8765/"}'
+//   probe.mjs script steps.json
+//
+// `--mcp <path>` overrides the proxy; the default is `<this checkout>/.build/debug/crab-mcp`.
 //
 // `crab-mcp` is a thin stdio↔socket proxy: it frames JSON-RPC as one object per line and finds the browser
 // through agent-surface.json. This speaks that framing and nothing else.
 
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
+
+// Default to the build in *this* checkout rather than to the current directory. This file lives at
+// spike/tools/probe.mjs, so a caller gets the right proxy without spelling out --mcp from wherever it happens to
+// be standing — which matters, because the window battery invokes it from several working directories.
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const argv = process.argv.slice(2);
-let mcpPath = ".build/debug/crab-mcp";
+let mcpPath = join(REPO, ".build/debug/crab-mcp");
 const rest = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--mcp") mcpPath = argv[++i];
