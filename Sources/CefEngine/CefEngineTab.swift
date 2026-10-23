@@ -262,6 +262,25 @@ final class CefEngineTab: EngineTab {
         return EngineElementBoxReport(nonce: nonce, slot: slot)
     }
 
+    /// What `document.querySelector` matches right now, by asking the page to look.
+    ///
+    /// The same inverted direction as the reads above — the page *pushes* its report back through the
+    /// console channel and this waits for it — and the one read **built to be polled**: a caller waiting
+    /// for an element to appear calls this repeatedly, one nonce per probe, and `timeout` bounds a single
+    /// probe rather than the whole wait. The budget across probes belongs to the caller, which is why this
+    /// method has no opinion about it.
+    ///
+    /// `nil` here is "the page did not answer this probe", which a wait reports as `pageAnswered == false`
+    /// — never as "the selector matched nothing", because the two are different facts with different
+    /// repairs.
+    func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
+        let nonce = UUID().uuidString
+        CefSelectorMatchRelay.shared.expect(nonce)
+        // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
+        evaluateJavaScript(Self.selectorMatchScript(nonce: nonce, selector: selector))
+        return await CefSelectorMatchRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
     /// Sends a keyboard event through CEF's own input pipeline.
     ///
     /// **This is the reason the page will see `isTrusted === true`.** CEF hands the event to Chromium's
@@ -329,15 +348,17 @@ final class CefEngineTab: EngineTab {
         return flags
     }
 
-    /// The element-role vocabulary and the two helpers both element scripts share.
+    /// The element-role vocabulary, the box rule, and the **handle table** the element scripts share.
     ///
-    /// Extracted rather than written twice, because the list script and the box re-derivation must agree
-    /// about what an element *is*: a role computed one way in the read and another way at click time
-    /// would make the same element look like two different things, and the disagreement would show up
-    /// only as a puzzling `role` in a click result. `roleOf` classifies by declared `role` first and by
-    /// tag/`type` second; `boxOf` returns `nil` for a zero-area element, because a click needs a point
-    /// and an invisible element has nothing to offer — that rule lives once, in the one place that can
-    /// measure it.
+    /// Extracted rather than written twice, because the list script, the box re-derivation and the
+    /// selector probe must agree about what an element *is* and about what it is *called*: a role computed
+    /// one way in the read and another way at click time would make the same element look like two
+    /// different things, and a handle minted by one script and re-minted by another would make
+    /// `data-crab-h` mean two addresses. `roleOf` classifies by declared `role` first and by tag/`type`
+    /// second; `boxOf` returns `nil` for a zero-area element, because a click needs a point and an
+    /// invisible element has nothing to offer; `handleFor` lazily writes `data-crab-h="eh_<n>"` onto an
+    /// element and returns the same token on a later call, so a handle is stable for as long as the node
+    /// survives. Each rule lives once, in the one place that can enforce it.
     private static let elementHelpersJS = """
             var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
             function roleOf(el) {
@@ -364,6 +385,27 @@ final class CefEngineTab: EngineTab {
               var rect = el.getBoundingClientRect();
               if (!rect || !(rect.width > 0 && rect.height > 0)) return null;
               return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+            }
+            // New handles continue above anything already assigned, so a number is never reused for a
+            // second element while the first is still on the page. The `eh_` prefix is the addressing
+            // model's (`AGENT-SURFACE.md` §3): a handle is opaque and prefixed by kind, which is what lets
+            // the layer that validates ids tell a handle from a tab id or a space id at all — a bare
+            // integer cannot be validated by that layer, an `eh_`-prefixed one can.
+            var nextHandle = 1;
+            (function () {
+              var existing = document.querySelectorAll('[data-crab-h]');
+              for (var e = 0; e < existing.length; e++) {
+                var seen = parseInt(String(existing[e].getAttribute('data-crab-h')).replace(/^eh_/, ''), 10);
+                if (!isNaN(seen) && seen >= nextHandle) nextHandle = seen + 1;
+              }
+            })();
+            function handleFor(el) {
+              var current = el.getAttribute ? el.getAttribute('data-crab-h') : null;
+              if (current != null && String(current) !== '') return String(current);
+              var minted = 'eh_' + nextHandle;
+              nextHandle += 1;
+              if (el.setAttribute) el.setAttribute('data-crab-h', minted);
+              return minted;
             }
             """
 
@@ -475,25 +517,10 @@ final class CefEngineTab: EngineTab {
               return text.length > 200 ? text.slice(0, 200) : text;
             }
 
-            // New handles continue above anything already assigned, so a number is never reused for a
-            // second element while the first is still on the page. The `eh_` prefix is the addressing
-            // model's (`AGENT-SURFACE.md` §3): a handle is opaque and prefixed by kind, which is what
-            // lets the layer that validates ids tell a handle from a tab id or a space id at all — a bare
-            // integer cannot be validated by that layer, an `eh_`-prefixed one can.
-            var next = 1;
-            var existing = doc.querySelectorAll('[data-crab-h]');
-            for (var e = 0; e < existing.length; e++) {
-              var seen = parseInt(String(existing[e].getAttribute('data-crab-h')).replace(/^eh_/, ''), 10);
-              if (!isNaN(seen) && seen >= next) next = seen + 1;
-            }
-            function handleFor(el) {
-              var current = el.getAttribute ? el.getAttribute('data-crab-h') : null;
-              if (current != null && String(current) !== '') return String(current);
-              var minted = 'eh_' + next;
-              next += 1;
-              if (el.setAttribute) el.setAttribute('data-crab-h', minted);
-              return minted;
-            }
+            // The handle table (minting, and why a number is never reused) is in `elementHelpersJS`,
+            // above, because the selector probe must mint the *same* token for the *same* element:
+            // two implementations of "what is this element called" would let a handle from a wait
+            // resolve to a different node than a click.
 
             var elements = [];
             var truncated = false;
@@ -516,6 +543,70 @@ final class CefEngineTab: EngineTab {
             // Swallowed on purpose: a page that throws here simply never reports and the read times
             // out, which is the honest outcome — and letting it escape would tell the page that we
             // read it and how.
+          }
+        })();
+        """
+    }
+
+    /// The script that asks the page what a CSS selector currently matches.
+    ///
+    /// ### One question, three honest answers
+    ///
+    /// The report carries `invalid`, `matched` and `found` rather than a single boolean, because "is it
+    /// there yet" has more than two truthful answers. `document.querySelector` throwing means the
+    /// selector is not valid CSS (`invalid`); finding nothing means no match (`matched === false`);
+    /// finding an element with a zero-area box means it is present but **not addressable**
+    /// (`matched === true`, `found === false`). The last is the distinction §8's acting verbs care about:
+    /// a click needs a point, so a hidden element is not "there" for the purpose of waiting to act on it,
+    /// and a caller waiting on a spinner to vanish must be able to tell that from a selector that matches
+    /// nothing.
+    ///
+    /// ### It reuses the shared helpers on purpose
+    ///
+    /// `boxOf`, `roleOf` and `handleFor` come from ``elementHelpersJS``, so an element matched here gets
+    /// the **same role and the same handle** the element read would give it — a probe that minted its own
+    /// handle would hand a caller a token `click` could not resolve. `handleFor` writes `data-crab-h` into
+    /// the DOM exactly as the list script does, which is what keeps the wait and the act on the same
+    /// element.
+    ///
+    /// ### The selector is data, never code
+    ///
+    /// It is an agent-supplied string, and it reaches `querySelector` **as a string value**
+    /// (``jsStringLiteral``), so a crafted selector cannot close the literal and run. `querySelector`
+    /// itself will still throw on invalid CSS — caught here and reported as `invalid`, never escaped.
+    ///
+    /// Nothing a page wrote is spliced into the *frame*: the interpolations are a minted UUID and the
+    /// encoded selector, and the page-authored strings travel inside the JSON body, which the relay treats
+    /// as untrusted.
+    private static func selectorMatchScript(nonce: String, selector: String) -> String {
+        """
+        (function () {
+          try {
+        \(elementHelpersJS)
+            var wanted = \(jsStringLiteral(selector));
+            var el = null;
+            var invalid = false;
+            try {
+              el = document.querySelector(wanted);
+            } catch (e) {
+              invalid = true;
+            }
+            var slot = { invalid: invalid, matched: false, found: false };
+            if (el) {
+              slot.matched = true;
+              var box = boxOf(el);
+              if (box) {
+                slot.found = true;
+                slot.handle = handleFor(el);
+                slot.role = roleOf(el);
+                slot.box = box;
+              }
+            }
+            console.log('\(EngineSelectorMatchReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the probe times
+            // out, which the wait reports as "the page did not answer" — and letting it escape would
+            // tell the page that we looked at it and how.
           }
         })();
         """
@@ -620,6 +711,7 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineDistilledDOMReport.sentinel,
                 EngineElementHandlesReport.sentinel,
                 EngineElementBoxReport.sentinel,
+                EngineSelectorMatchReport.sentinel,
             ]
         ) else { return }
 
@@ -635,6 +727,10 @@ extension CefEngineTab: CefBrowserDelegate {
         case EngineElementBoxReport.sentinel:
             if let report = EngineElementBoxReport.decode(frame) {
                 CefElementBoxRelay.shared.deliver(report)
+            }
+        case EngineSelectorMatchReport.sentinel:
+            if let report = EngineSelectorMatchReport.decode(frame) {
+                CefSelectorMatchRelay.shared.deliver(report)
             }
         default:
             break

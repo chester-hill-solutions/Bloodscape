@@ -140,6 +140,24 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// element, so there is nothing to truncate.
     func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport?
 
+    /// What `document.querySelector(selector)` currently matches, or `nil` if the page did not answer.
+    ///
+    /// It is the one read built to be *polled*: where the other reads answer a question once, a caller
+    /// waiting for an element to appear asks this repeatedly until the page says it is there or a budget
+    /// elapses. Each answer is a fresh measurement in the page's own DOM, so there is no cache to go stale
+    /// between polls, and the report distinguishes the three honest answers — matched and addressable,
+    /// matched but invisible, and matched nothing — rather than collapsing them into a boolean. See
+    /// ``EngineSelectorMatch``.
+    ///
+    /// The same inversion as the other reads: a script makes the page report itself and the report
+    /// returns over the console channel the engine owns. `timeout` bounds *one* probe, not a whole
+    /// wait — the caller owns the wait's budget and decides when to give up.
+    ///
+    /// The selector is **not** validated here or above; the page's own `querySelector` is the only
+    /// thing that can judge CSS, and an invalid one comes back as ``EngineSelectorMatch/invalid`` so a
+    /// caller is told immediately rather than waiting out a syntax error.
+    func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
+
     /// Sends one keyboard event to the page.
     ///
     /// **This is a real input event, and that is the whole point.** A backend implements it by handing
@@ -226,6 +244,15 @@ extension EngineTab {
     /// (the read's `noBrowser`/`timedOut`), never as "the handle is gone" — absence of the *handle* is
     /// the distinct, successful answer described on the requirement.
     public func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? { nil }
+
+    /// Default: **this backend cannot match a selector**, and says so by returning `nil`.
+    ///
+    /// A default rather than a requirement, for the same reason every read above has one: a backend
+    /// with no way to answer should not have to write a method that lies, and every existing conformer —
+    /// including the test double — keeps compiling while being honest about what it can do. The CEF
+    /// backend overrides it; see `CefEngineTab`. A caller must treat `nil` as "the page did not answer",
+    /// which its wait reports as `pageAnswered == false` rather than as "the selector matched nothing".
+    public func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? { nil }
 
     /// Default: **this backend cannot send input**, so the event is dropped.
     ///
@@ -733,6 +760,102 @@ public struct EngineElementBoxReport: Sendable, Equatable {
               let slot = try? JSONDecoder().decode(EngineElementBoxSlot.self, from: data)
         else { return nil }
         return EngineElementBoxReport(nonce: frame.nonce, slot: slot)
+    }
+}
+
+/// What `document.querySelector` matched at one moment, via
+/// ``EngineTab/requestSelectorMatch(selector:timeout:)``.
+///
+/// Three facts, and carrying all three rather than one boolean is the whole point: the honest answers to
+/// "is it there yet" are not two. `matched` says the selector found an element at all; `found` says it
+/// found one the acting verbs could use — an element with a positive-area box, the same rule
+/// ``elementHelpersJS``'s `boxOf` applies when it decides what is addressable. A selector that matches a
+/// hidden element (`matched == true`, `found == false`) and one that matches nothing (`matched == false`)
+/// are therefore distinguishable, which is what an agent waiting for a spinner to go *and* one waiting
+/// for a button to come both need.
+///
+/// `invalid` is the third answer: a selector that is not valid CSS makes `querySelector` throw. Reporting
+/// that as "no match" would spend a whole budget on a syntax error the caller could have been told about
+/// at once.
+///
+/// Every value here is page-authored in the sense that matters — the element, its role and its box are
+/// the page's — so a tool result built from this carries `provenance: pageContent`.
+///
+/// `Decodable` and deliberately **not** `Encodable`, exactly as the other reports are: the page reports
+/// this to us, and the coding keys are the agreement between the injected script and
+/// ``EngineSelectorMatchReport``.
+public struct EngineSelectorMatch: Sendable, Equatable, Decodable {
+    /// Whether the selector is valid CSS. When `true`, the other fields are meaningless.
+    public var invalid: Bool
+    /// Whether the selector matched an element, visible or not.
+    public var matched: Bool
+    /// Whether the matched element has a positive-area box — an addressable element.
+    ///
+    /// Implies ``matched``; `found` is the acting verbs' notion of "there", not merely "present in the
+    /// DOM", and the two are reported separately on purpose.
+    public var found: Bool
+    /// The page's own address for the matched element, when it was found.
+    public var handle: String?
+    /// The element's role, when it was found.
+    public var role: String?
+    /// The element's viewport rectangle, when it was found.
+    public var box: EngineElementHandles.Box?
+
+    public init(
+        invalid: Bool = false,
+        matched: Bool = false,
+        found: Bool = false,
+        handle: String? = nil,
+        role: String? = nil,
+        box: EngineElementHandles.Box? = nil
+    ) {
+        self.invalid = invalid
+        self.matched = matched
+        self.found = found
+        self.handle = handle
+        self.role = role
+        self.box = box
+    }
+}
+
+/// A page's report of what a selector matched, as the page sends it.
+///
+/// The transport is one string and the frame is ``EngineConsoleReport``, shared with the other JSON-bodied
+/// reads: a sentinel that marks the report as ours, a nonce that ties it to the probe, and then the JSON
+/// body. What differs is only the body's type, which is why this shares the framing implementation and
+/// adds only its decode.
+public struct EngineSelectorMatchReport: Sendable, Equatable {
+    /// The marker the injected script prefixes its reports with.
+    ///
+    /// Distinct from the other four sentinels — none is a prefix of another — so all five reads share one
+    /// console channel without any mistaking another's traffic for its own.
+    public static let sentinel = "__crab_selector_match__"
+
+    /// The nonce the probe minted, so a report can be matched to the probe that asked for it. A stale
+    /// report, or one a page invented, carries the wrong nonce and is dropped.
+    public var nonce: String
+    /// What the selector matched, which is a complete answer or nothing.
+    public var match: EngineSelectorMatch
+
+    public init(nonce: String, match: EngineSelectorMatch) {
+        self.nonce = nonce
+        self.match = match
+    }
+
+    /// Parses one report, or `nil` for anything that is not one of ours. Strict about the frame and the
+    /// body, exactly as ``EngineElementBoxReport/parse(_:)`` is, and for the same reason.
+    public static func parse(_ message: String) -> EngineSelectorMatchReport? {
+        guard let frame = EngineConsoleReport.parse(message, sentinel: sentinel) else { return nil }
+        return decode(frame)
+    }
+
+    /// Decodes the body of a frame that already matched ``sentinel``; see
+    /// ``EngineDistilledDOMReport/decode(_:)`` for why this is separate from ``parse(_:)``.
+    public static func decode(_ frame: EngineConsoleReport) -> EngineSelectorMatchReport? {
+        guard let data = frame.body.data(using: .utf8),
+              let match = try? JSONDecoder().decode(EngineSelectorMatch.self, from: data)
+        else { return nil }
+        return EngineSelectorMatchReport(nonce: frame.nonce, match: match)
     }
 }
 

@@ -15,7 +15,8 @@ final class ToolCatalogTests: XCTestCase {
     /// silently widening what an agent may call.
     private let expectedNames = [
         "list_windows", "list_spaces", "list_tabs", "get_tab", "get_active_context",
-        "list_profiles", "search_history", "list_downloads", "wait_for_navigation", "capabilities",
+        "list_profiles", "search_history", "list_downloads", "wait_for_navigation",
+        "wait_for_load_state", "capabilities",
     ]
 
     /// The arguments each tool is documented to accept, used to prove the happy path validates and
@@ -30,6 +31,7 @@ final class ToolCatalogTests: XCTestCase {
         "search_history": ["query": "swift", "limit": "10"],
         "list_downloads": ["limit": "10"],
         "wait_for_navigation": ["tab_id": "tb_1", "timeout_ms": "5000"],
+        "wait_for_load_state": ["tab_id": "tb_1", "state": "settled", "timeout_ms": "5000"],
         "capabilities": [:],
     ]
 
@@ -37,18 +39,19 @@ final class ToolCatalogTests: XCTestCase {
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Ten, and four of them are page tools.** `get_page_text` was written alongside the acting verbs
+    /// **Eleven, and five of them are page tools.** `get_page_text` was written alongside the acting verbs
     /// and held back while it could only fail — its engine read is asynchronous and the call path is not.
     /// It leads the list now, for two reasons: reading before acting is the order a caller should work
     /// in, and its capability is `read:page` rather than `act:*`. `get_distilled_dom` follows it as the
     /// second read (the page's structure) and `get_element_handles` as the third (the page's addressable
-    /// elements), all on the same console channel and the same `read:page` authority. Then `click` and
+    /// elements), all on the same console channel and the same `read:page` authority. `wait_for_selector`
+    /// is the fourth: the same reach, asked repeatedly until the element appears. Then `click` and
     /// `type_text` put those handles to use under `act:page`. That is why
     /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
-        "get_page_text", "get_distilled_dom", "get_element_handles", "click", "type_text",
-        "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+        "get_page_text", "get_distilled_dom", "get_element_handles", "wait_for_selector",
+        "click", "type_text", "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
     ]
 
     /// The arguments each acting verb is documented to accept. Used to prove the happy path validates
@@ -57,6 +60,7 @@ final class ToolCatalogTests: XCTestCase {
         "get_page_text": ["tab_id": "si_1", "limit": "1024"],
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
         "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
+        "wait_for_selector": ["tab_id": "si_1", "selector": "#go", "timeout_ms": "5000"],
         "click": ["tab_id": "si_1", "handle": "eh_1", "click_count": "1"],
         "type_text": ["tab_id": "si_1", "handle": "eh_1", "text": "hello"],
         "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
@@ -214,7 +218,7 @@ final class ToolCatalogTests: XCTestCase {
         let flagged = Set(ToolCatalog.readOnly.filter(\.returnsPageContent).map(\.name))
         XCTAssertEqual(
             flagged,
-            Set(["list_windows", "list_tabs", "get_tab", "get_active_context", "search_history", "list_downloads", "wait_for_navigation"]),
+            Set(["list_windows", "list_tabs", "get_tab", "get_active_context", "search_history", "list_downloads", "wait_for_navigation", "wait_for_load_state"]),
             "page-content tools are exactly those whose payloads can contain a page-written title or URL"
         )
         // `search_history` and `list_downloads` are included deliberately: storage does not launder
@@ -260,10 +264,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: The acting verbs (M5b)
 
-    func testTheCatalogueBeyondReadOnlyIsExactlyTheseTenInContractOrder() {
+    func testTheCatalogueBeyondReadOnlyIsExactlyTheseElevenInContractOrder() {
         XCTAssertEqual(
             Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
-            "an extra or renamed verb changes what an agent may do; this pass ships exactly these ten"
+            "an extra or renamed verb changes what an agent may do; this pass ships exactly these eleven"
         )
         XCTAssertEqual(
             ToolCatalog.acting.map(\.name), actingNames,
@@ -342,6 +346,7 @@ final class ToolCatalogTests: XCTestCase {
             "get_page_text": ["tab_id"],
             "get_distilled_dom": ["tab_id"],
             "get_element_handles": ["tab_id"],
+            "wait_for_selector": ["tab_id", "selector"],
             "click": ["tab_id", "handle"],
             "type_text": ["tab_id", "handle", "text"],
             ]

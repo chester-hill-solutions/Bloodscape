@@ -215,6 +215,23 @@ final class FakeEngineTab: EngineTab {
         return EngineElementBoxReport(nonce: "fake-box", slot: slot)
     }
 
+    /// What this page reports for each selector probe, in order; the last one repeats.
+    ///
+    /// An empty list is "the page never answers a probe" — the `pageAnswered == false` path — modelled
+    /// without sleeping, the same choice ``requestElementBox(handle:timeout:)`` makes. A list lets a test
+    /// model an element that *appears*: two "not found" probes then a "found" one, in probe order.
+    var selectorMatches: [EngineSelectorMatch] = []
+    /// The selectors the controller probed, in order, so a test can prove the *caller's* selector reached
+    /// the engine rather than some normalised form of it.
+    private(set) var requestedSelectors: [String] = []
+
+    func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
+        requestedSelectors.append(selector)
+        guard !selectorMatches.isEmpty else { return nil }
+        let match = selectorMatches.count == 1 ? selectorMatches[0] : selectorMatches.removeFirst()
+        return EngineSelectorMatchReport(nonce: "fake-selector", match: match)
+    }
+
     func load(_ url: URL) { calls.append(.load(url)) }
     func reload(ignoringCache: Bool) { calls.append(.reload(ignoringCache: ignoringCache)) }
     func stopLoading() { calls.append(.stopLoading) }

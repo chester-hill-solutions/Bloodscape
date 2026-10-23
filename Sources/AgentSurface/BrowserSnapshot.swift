@@ -697,6 +697,109 @@ public enum BrowserSnapshot {
         var observed_at: String
     }
 
+    // MARK: Wait for a selector
+
+    /// The **evidence** a selector wait came back with (`AGENT-SURFACE.md` §5).
+    ///
+    /// `found`, `matched` and `page_answered` are carried separately because the honest answers are more
+    /// than two. `found` is "an addressable element is there"; `matched` is "an element is there, addressable
+    /// or not"; `page_answered` is "the page reported at all". A caller waiting on a selector that matched a
+    /// hidden element must be able to tell that from one that matched nothing, and neither from a page that
+    /// never answered — and a payload that collapsed them into one boolean would be a payload that gets
+    /// misread. `timed_out` says the budget elapsed, not that the selector failed.
+    ///
+    /// The handle, role and box are page-authored, exactly as `get_element_handles`' are.
+    public static func selectorWait(itemID: SidebarItemID, observation: SelectorObservation) -> ToolResult {
+        let payload = SelectorWaitPayload(
+            tab_id: itemID.rawValue,
+            selector: observation.selector,
+            page_answered: observation.pageAnswered,
+            matched: observation.matched,
+            found: observation.found,
+            handle: observation.handle,
+            role: observation.role,
+            box: observation.box.map {
+                ElementBoxPayload(x: $0.x, y: $0.y, width: $0.width, height: $0.height)
+            },
+            timed_out: observation.timedOut,
+            observed_at: iso8601(observation.observedAt)
+        )
+        return ToolResult(
+            tool: "wait_for_selector",
+            provenance: .pageContent,
+            data: encode(payload),
+            note: selectorWaitNote(observation)
+        )
+    }
+
+    /// The note for a selector wait, and the three distinctions it has to keep: found, matched-but-hidden,
+    /// and nothing observed.
+    private static func selectorWaitNote(_ observation: SelectorObservation) -> String {
+        if observation.found {
+            return "The selector matched an addressable element. The handle below can be clicked or typed into."
+        }
+        if !observation.pageAnswered {
+            return "The page did not answer before the budget ran out, so whether the selector matches could not be observed."
+        }
+        if observation.matched {
+            // The honest reason a visible match is not "there" for an acting verb: an invisible element has
+            // no point to act on.
+            return "The selector matched an element, but it has no positive-area box, so it is not addressable — an invisible element is not 'there' for an acting verb."
+        }
+        return "The selector matched nothing before the budget ran out."
+    }
+
+    private struct SelectorWaitPayload: Encodable {
+        var tab_id: String
+        var selector: String
+        /// Whether the page answered at all; when `false`, `matched`/`found` are not observations.
+        var page_answered: Bool
+        var matched: Bool
+        var found: Bool
+        var handle: String?
+        var role: String?
+        var box: ElementBoxPayload?
+        var timed_out: Bool
+        var observed_at: String
+    }
+
+    // MARK: Wait for a load state
+
+    /// The **evidence** a load-state wait came back with (`AGENT-SURFACE.md` §5).
+    ///
+    /// Both the requested and the observed state are carried, so a caller never has to compare a field to
+    /// its own argument to learn the answer, and `timed_out` states that comparison. `url` and `title` are
+    /// page-authored, exactly as `wait_for_navigation`'s are.
+    public static func loadStateWait(itemID: SidebarItemID, observation: LoadStateObservation) -> ToolResult {
+        let payload = LoadStateWaitPayload(
+            tab_id: itemID.rawValue,
+            requested_state: observation.requestedState.rawValue,
+            observed_state: observation.observedState.rawValue,
+            url: observation.url,
+            title: observation.title,
+            timed_out: observation.timedOut,
+            observed_at: iso8601(observation.observedAt)
+        )
+        return ToolResult(
+            tool: "wait_for_load_state",
+            provenance: .pageContent,
+            data: encode(payload),
+            note: observation.timedOut
+                ? "The tab was in '\(observation.observedState.rawValue)' when the budget ran out; the fields below are the state at that moment."
+                : "The tab is '\(observation.observedState.rawValue)'. The wait returned as soon as it changed, or immediately if it already was."
+        )
+    }
+
+    private struct LoadStateWaitPayload: Encodable {
+        var tab_id: String
+        var requested_state: String
+        var observed_state: String
+        var url: String?
+        var title: String
+        var timed_out: Bool
+        var observed_at: String
+    }
+
     /// Encodes a payload built only from plain values, so failure is not a real case — but a
     /// fallback object is a safer answer than crashing the surface if it ever became one.
     ///

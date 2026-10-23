@@ -189,10 +189,11 @@ Agents driving a browser need to *wait* for things. Two mechanisms:
   `space_changed`, `agent_action_completed`.
 
   **This vocabulary was settled in the first cut and has not changed. What is decided now is which of it
-  ships first: the act loop** — everything except `title_changed`, `download_started` and
-  `agent_action_completed` — because that is what lets an agent act and then *wait* rather than poll, and
-  those three each arrive with the surface that gives them meaning (`title_changed` wants a client that
-  renders titles; `agent_action_completed` belongs with the cursor work in §8).
+  ships first: the act loop** — everything except `title_changed` and `download_started` — because that is
+  what lets an agent act and then *wait* rather than poll, and those two each arrive with the surface that
+  gives them meaning (`title_changed` wants a client that renders titles; `download_started` wants a client
+  that shows one). **`agent_action_completed` has since landed**, with the acting verbs and the visible cursor
+  (§8) that gave it its meaning.
 
   Two rules that apply to every one of them. **Each carries page-authored values** — a title, a URL, a
   failed address — so each carries provenance the way tool results do (§11): a notification is data, and

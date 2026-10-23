@@ -218,6 +218,17 @@ public struct BrowserRootView: View {
         .overlay(alignment: .bottom) {
             if let failure = live.failure { failureBanner(failure, itemID: pane.itemID) }
         }
+        // The agent cursor (§8): where an acting verb just acted, drawn by us rather than the page. It is
+        // **implicit** — recorded by `click`/`type_text`, not requested through a tool — and it expires on
+        // its own, so it is a trace of the last action rather than a mark on the page. Non-interactive, so
+        // it can never intercept a click meant for the page.
+        .overlay {
+            if let point = controller.agentCursorPoint(for: pane.itemID) {
+                AgentCursorRing()
+                    .position(x: point.x, y: point.y)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         // This gesture does **not** catch clicks on the page, and saying so is better than
         // leaving it looking like the mechanism: the CEF view consumes those, so page clicks are
@@ -271,6 +282,30 @@ public struct BrowserRootView: View {
             return "Stopped or blocked before it loaded"
         }
         return failure.message.isEmpty ? "This page could not be loaded" : failure.message
+    }
+
+    /// The ring §8 asks for: where the agent just acted, so its actions are *visible*.
+    ///
+    /// Drawn **implicitly** by `click` and `type_text`, and that is this wave's decision rather than an
+    /// omission: an explicit `agent_cursor` tool whose only effect is a ring would be a verb with nothing
+    /// an agent could observe, and the implicit draw already satisfies §8's requirement that visibility be
+    /// present from the first acting tool. The ring fades on its own so it reads as a trace, not a mark.
+    private struct AgentCursorRing: View {
+        /// Kept in `@State` rather than driven from the controller so the fade cannot be re-triggered by an
+        /// unrelated redraw of the pane.
+        @State private var visible = true
+
+        var body: some View {
+            Circle()
+                .strokeBorder(Color.accentColor, lineWidth: 2)
+                .frame(width: 22, height: 22)
+                .opacity(visible ? 1 : 0)
+                .onAppear {
+                    // Appears solid, then fades — the controller removes the ring after the same interval,
+                    // so the two ends agree about how long it lasts.
+                    withAnimation(.easeOut(duration: 0.35).delay(0.7)) { visible = false }
+                }
+        }
     }
 
     private var statusBar: some View {

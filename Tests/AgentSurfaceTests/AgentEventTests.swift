@@ -86,6 +86,38 @@ struct AgentEventTests {
             title: ""
         ))
         #expect(started.provenance == .pageContent, "a URL is page-authored, so the event is page content")
+
+        let action = AgentEvent.agentActionCompleted(AgentActionCompletedEvent(
+            tool: "click",
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            summary: "clicked the button at (5, 5)"
+        ))
+        #expect(action.provenance == .pageContent, "the summary names the page's element, so it is page content")
+    }
+
+    @Test("an action-completed event frames as a notification carrying the tool, tab, profile and summary")
+    func actionCompletedFraming() throws {
+        let json = AgentEvent.agentActionCompleted(AgentActionCompletedEvent(
+            tool: "type_text",
+            tabID: SidebarItemID(rawValue: "si_a"),
+            profileID: EngineProfileID(rawValue: "pf_a"),
+            summary: "typed 3 characters into the textbox"
+        )).notificationJSON()
+
+        let object = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        #expect(object["method"] as? String == "notifications/crab/agent_action_completed")
+        #expect(object["id"] == nil, "a notification owes no reply")
+
+        let params = try #require(object["params"] as? [String: Any])
+        // The summary is the page's words, so the envelope warns about it the way a tool result does (§11).
+        #expect(params["provenance"] as? String == "pageContent")
+
+        let data = try #require(params["data"] as? [String: Any])
+        #expect(data["tool"] as? String == "type_text")
+        #expect(data["tab_id"] as? String == "si_a")
+        #expect(data["profile_id"] as? String == "pf_a")
+        #expect(data["summary"] as? String == "typed 3 characters into the textbox")
     }
 
     @Test("the SSE frame wraps the notification in a data line and ends with a blank line")
@@ -217,5 +249,27 @@ struct AgentEventTests {
             profileID: EngineProfileID(rawValue: "pf_whatever")
         ))
         #expect(!AgentSurfaceHost.shouldPublish(anyEvent, state: state))
+    }
+
+    /// An agent must not be told about an action it could not have taken: an `agent_action_completed` for
+    /// the user's profile is dropped exactly as a navigation in it would be (§6).
+    @Test("an action completed in the agent's profile is published; one in the user's is not")
+    func actionRoutingIsScopedToTheAgentProfile() throws {
+        let state = makeState()
+        let agent = try #require(state.workspace.agentProfileID)
+        let user = try #require(state.workspace.defaultProfileID)
+
+        func action(in profile: EngineProfileID) -> AgentEvent {
+            .agentActionCompleted(AgentActionCompletedEvent(
+                tool: "click",
+                tabID: SidebarItemID(rawValue: "si_a"),
+                profileID: profile,
+                summary: "clicked the button at (5, 5)"
+            ))
+        }
+
+        #expect(AgentSurfaceHost.shouldPublish(action(in: agent), state: state))
+        #expect(!AgentSurfaceHost.shouldPublish(action(in: user), state: state),
+                "an agent must not be told about an action it could not have taken")
     }
 }

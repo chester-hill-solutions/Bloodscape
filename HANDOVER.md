@@ -152,7 +152,7 @@ self-correcting, so a number that goes stale here fails the build rather than mi
 | Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view, **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
-| Agent surface | **20 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Agent surface | **22 tools**; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
 | Events | `GET /mcp` SSE, 6 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
@@ -340,7 +340,7 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### N. The agent surface (the differentiator)
 
-- **Now:** 20 tools (10 read-only + 10 acting, including `get_distilled_dom`, `get_element_handles`,
+- **Now:** 22 tools (11 read-only + 11 acting, including `get_distilled_dom`, `get_element_handles`,
   `click`, `type_text` and `wait_for_navigation`), the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
   SSE event stream (6 events, profile-scoped), CDP opt-in, and profile isolation that has been **measured**.
@@ -356,9 +356,7 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   `node` against a stub DOM — with the *real* script bytes extracted from the Swift source — but layout, CEF's
   input delivery, `isTrusted`, and text insertion from a `.char` event are reasoning until item 1 of §8.
 - **Missing and required, in order of what makes it *useful*:**
-  - `wait_for_selector` / `wait_for_load_state`; the three deferred events (`title_changed`,
-    `download_started`, `agent_action_completed`); `agent_action_completed` + the **agent cursor** (§8)
-    with the acting family.
+  - the two remaining deferred events (`title_changed`, `download_started`).
   - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in
     CI** with the rule that every payload that ever works becomes a permanent test — **and L3 confirmation
     before anything irreversible** (`execute_javascript`, file downloads).
@@ -511,8 +509,9 @@ full pass at the wave's integration step rather than a half-pass now.
    claim, because §5.4 says nothing is measured today.
 8. **The signing certificate** — the only item that unblocks a whole column (keychain, passwords,
    sandboxing, notarization, distribution).
-9. **`wait_for_selector` / `wait_for_load_state`** (S15) — falls out of S13 for free; the load-state
-   vocabulary does not.
+9. **The chat surface** (planned as Wave 3) — the front door: a pane in which an installed CLI drives this
+   browser through `crab-mcp`, so the authorized surface becomes the easy one. It also forces §7.4's
+   multi-client question into the open.
 10. **The `--load-extension` experiment** — the spike found CEF's extension API absent from the pinned
     distribution itself, so the only question left is whether the raw Chromium switch still works. One
     launch, and it decides whether extensions are ever promised.

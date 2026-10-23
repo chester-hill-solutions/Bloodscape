@@ -1,0 +1,168 @@
+import AppKit
+import BaseKit
+import EngineBridge
+import Features
+import Foundation
+import Testing
+
+/// §8's two mechanisms, at the seam: the ordered `agent_action_completed` event, and the **implicit**
+/// cursor the acting verbs record.
+///
+/// Both fire from the controller's own acting verbs, so an agent's call and a menu action that reach the
+/// same method cannot disagree about whether something happened — and the event carries the tab's profile,
+/// which is what lets the surface scope its delivery (`AGENT-SURFACE.md` §6).
+@MainActor
+@Suite("Agent actions — the completed event and the cursor")
+struct AgentCursorAndActionTests {
+
+    @MainActor
+    private final class Recorder: AgentEventReporting {
+        var events: [AgentEvent] = []
+        func agentEvent(_ event: AgentEvent) { events.append(event) }
+
+        var actions: [AgentActionCompletedEvent] {
+            events.compactMap { if case .agentActionCompleted(let e) = $0 { return e } else { return nil } }
+        }
+    }
+
+    private struct Harness {
+        var controller: BrowserController
+        var engine: FakeEngine
+        var recorder: Recorder
+        var agentTab: SidebarItemID
+        var agentProfile: EngineProfileID
+    }
+
+    private func makeController() -> Harness {
+        let userProfile = EngineProfileID.mint()
+        var workspace = Workspace.bootstrap(defaultProfileID: userProfile)
+        let agentProfile = EngineProfileID.mint()
+        workspace.profiles.append(
+            Profile(id: agentProfile, name: "Agent", isIncognito: true, isAgentProfile: true)
+        )
+
+        let agentTab = SidebarItem(content: .tab(TabContent(url: nil)))
+        let space = Space(title: "Agent", profileID: agentProfile, unpinned: [agentTab])
+        workspace.windows[0].spaces.append(space)
+
+        let engine = FakeEngine()
+        let controller = BrowserController(
+            engine: engine,
+            workspace: workspace,
+            windowID: workspace.windows[0].id
+        )
+        let recorder = Recorder()
+        controller.eventReporter = recorder
+        return Harness(
+            controller: controller,
+            engine: engine,
+            recorder: recorder,
+            agentTab: agentTab.id,
+            agentProfile: agentProfile
+        )
+    }
+
+    private func giveTheTabABrowser(_ harness: Harness) {
+        _ = harness.controller.makeTab(for: harness.agentTab, in: NSView(), bounds: .zero)
+    }
+
+    private func linkBox(_ tab: FakeEngineTab) {
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "link", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+    }
+
+    // MARK: agent_action_completed
+
+    @Test("a click announces agent_action_completed, with the tool, the tab, the profile and the point")
+    func clickAnnouncesCompletion() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+
+        let action = try #require(harness.recorder.actions.first, "a successful click must announce itself")
+        #expect(action.tool == "click")
+        #expect(action.tabID == harness.agentTab)
+        #expect(action.profileID == harness.agentProfile, "the tab's profile is what routes the delivery")
+        // The summary carries the point the click was sent to, so a client can say *where*.
+        #expect(action.summary.contains("(5, 5)"), "the summary names the clicked point; got \(action.summary)")
+    }
+
+    @Test("a typing action announces agent_action_completed too")
+    func typingAnnouncesCompletion() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_1", text: "abc")
+
+        let action = try #require(harness.recorder.actions.first)
+        #expect(action.tool == "type_text")
+        #expect(action.profileID == harness.agentProfile)
+        #expect(action.summary.contains("3 characters"))
+    }
+
+    /// A refused action reports nothing: "completed" must mean it did.
+    @Test("a refused click announces nothing")
+    func refusedClickIsSilent() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].elementBoxSlots = [EngineElementBoxSlot(found: false)]
+
+        await #expect(throws: AgentPageActionError.noSuchHandle("eh_9")) {
+            _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_9", clickCount: 1)
+        }
+        #expect(harness.recorder.actions.isEmpty, "a failed action must not appear as completed")
+    }
+
+    // MARK: The cursor
+
+    @Test("a click records the cursor at the point it clicked, and the ring expires")
+    func cursorIsSetAndExpires() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+
+        let cursor = try #require(harness.controller.agentCursor, "an acting verb with a point must draw a ring")
+        #expect(cursor.itemID == harness.agentTab)
+        #expect(cursor.point == EnginePoint(x: 5, y: 5), "the cursor sits where the click was sent")
+        #expect(cursor.tool == "click")
+
+        // The ring is visible now, and gone later — proven through the pure `now` parameter, so no test
+        // sleeps to observe an expiry.
+        #expect(harness.controller.agentCursorPoint(for: harness.agentTab) != nil)
+        #expect(
+            harness.controller.agentCursorPoint(for: harness.agentTab, now: Date().addingTimeInterval(60)) == nil,
+            "the ring expires; it is a trace, not a mark on the page"
+        )
+    }
+
+    @Test("a click on a different tab draws no ring for this pane")
+    func cursorIsScopedToTheTab() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+
+        #expect(harness.controller.agentCursorPoint(for: SidebarItemID(rawValue: "si_other")) == nil)
+    }
+
+    /// With no reporter attached, an action still records its cursor and announces nothing, and nothing
+    /// traps: the surface is removable (`AGENT-SURFACE.md` §9).
+    @Test("with no reporter the cursor still works and nothing traps")
+    func noReporterIsSilent() async throws {
+        let harness = makeController()
+        harness.controller.eventReporter = nil
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        #expect(harness.controller.agentCursor != nil)
+        #expect(harness.recorder.actions.isEmpty)
+    }
+}

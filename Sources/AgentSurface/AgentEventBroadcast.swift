@@ -122,6 +122,14 @@ extension AgentEvent {
             data["window_id"] = event.windowID.rawValue
             data["space_id"] = event.spaceID.rawValue
             data["profile_id"] = event.profileID.rawValue
+        case .agentActionCompleted(let event):
+            data["tool"] = event.tool
+            data["tab_id"] = event.tabID.rawValue
+            data["profile_id"] = event.profileID.rawValue
+            // The summary rides beside the provenance, exactly as a tool result's page-authored fields do:
+            // a client reading only `data` still sees it, and the `params.provenance` in the envelope tells
+            // it that the summary is the page's words (`AGENT-SURFACE.md` §11).
+            data["summary"] = event.summary
         }
 
         let envelope: [String: Any] = [

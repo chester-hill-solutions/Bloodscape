@@ -206,6 +206,88 @@ public final class BrowserController {
         eventReporter?.agentEvent(event)
     }
 
+    // MARK: The agent cursor (§8)
+
+    /// Where the agent last acted, for the pane overlay that makes its actions visible.
+    ///
+    /// **The cursor is implicit, and this is the decision.** §8 asks for an agent's actions to be visible
+    /// and says the cursor is "also drawn implicitly by `click` and `type_text`", so an acting verb that
+    /// knows the point it acted on records it here and the pane draws a ring; visibility is therefore
+    /// present from the first acting tool rather than something a harness has to remember to request. An
+    /// explicit `agent_cursor` **tool** is deliberately **not** built this wave: a verb whose only effect
+    /// is to draw a ring has nothing an agent could observe, so it would be a tool with no return — and
+    /// the implicit draw already delivers the one requirement §8 states. If the explicit tool is added
+    /// later it should be additive to this, not a replacement for it.
+    public struct AgentCursorState: Sendable, Equatable {
+        public var itemID: SidebarItemID
+        /// The point in the page's own coordinate space — the same space a click is aimed in.
+        public var point: EnginePoint
+        /// The tool that acted, so an overlay could word itself if it ever needed to.
+        public var tool: String
+        /// When the action happened, which is what makes the ring expire.
+        public var at: Date
+
+        public init(itemID: SidebarItemID, point: EnginePoint, tool: String, at: Date) {
+            self.itemID = itemID
+            self.point = point
+            self.tool = tool
+            self.at = at
+        }
+    }
+
+    /// The last agent action, or `nil` once its ring has expired.
+    public private(set) var agentCursor: AgentCursorState?
+
+    /// How long a ring stays before it fades away.
+    ///
+    /// Long enough to be seen after a fast action, short enough that it is not a permanent mark on the
+    /// page the person is trying to read.
+    private static let agentCursorLifetime: TimeInterval = 1.1
+
+    /// Guards the expiry, so a *new* action's ring is not cleared by the *previous* action's timer.
+    private var agentCursorToken = UUID()
+
+    /// The ring's position for a pane, or `nil` when there is nothing recent to draw.
+    ///
+    /// Expiry is decided from the timestamp rather than from a stored flag, so it is a *pure* question a
+    /// test can ask with any `now` — no clock, no sleeping, and no timer to leak. The view calls it with
+    /// the real clock; a test calls it with a future one to prove the ring expires.
+    public func agentCursorPoint(for itemID: SidebarItemID, now: Date = Date()) -> EnginePoint? {
+        guard let cursor = agentCursor, cursor.itemID == itemID else { return nil }
+        return now.timeIntervalSince(cursor.at) < Self.agentCursorLifetime ? cursor.point : nil
+    }
+
+    /// Records where an agent just acted, and schedules the ring's removal.
+    ///
+    /// Called only by verbs that know a point (`click`, `type_text`). `pin_tab` and `move_tab` do not call
+    /// it: they change the model, not a place on a page, so there is nothing to draw a ring on — the
+    /// sidebar's own treatment is what makes them visible.
+    private func showAgentCursor(itemID: SidebarItemID, point: EnginePoint, tool: String) {
+        let token = UUID()
+        agentCursorToken = token
+        agentCursor = AgentCursorState(itemID: itemID, point: point, tool: tool, at: Date())
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(Self.agentCursorLifetime))
+            // Only the newest action's task may clear the cursor: an earlier action's timer firing after a
+            // later action must not blank the later ring.
+            if agentCursorToken == token { agentCursor = nil }
+        }
+    }
+
+    /// Announces an acting verb that succeeded (§8), routed by the tab's profile like every other event.
+    ///
+    /// Fail closed: a tab whose profile cannot be resolved produces no event, rather than one aimed at a
+    /// guessed profile — the same rule the other reports follow.
+    private func reportAgentAction(tool: String, itemID: SidebarItemID, summary: String) {
+        guard let host = profileHosting(itemID) else { return }
+        report(.agentActionCompleted(AgentActionCompletedEvent(
+            tool: tool,
+            tabID: itemID,
+            profileID: host.profile,
+            summary: summary
+        )))
+    }
+
     /// The profile a change happened in, which is what routes the notification (§6). `nil` where the
     /// space cannot be resolved means the event is dropped rather than sent to the wrong profile —
     /// fail closed, the same rule the tools follow.
@@ -1918,15 +2000,22 @@ extension BrowserController: AgentActionPerforming {
         let destination: SidebarTier = pinned ? .pinned : .unpinned
         // Already in the asked-for state: a **success with no edit**, which is what makes this
         // idempotent. Reporting an error here would be wrong — the caller asked for a state that
-        // already holds, and an agent cannot see the current tier to know not to ask.
+        // already holds, and an agent cannot see the current tier to know not to ask. No event either:
+        // nothing happened, and "completed" must mean it did.
         guard tier != destination else { return }
         guard move(itemID: itemID, to: destination) else { throw AgentActionError.moveFailed }
+        // No cursor point: this changes the model, not a place on a page. The event is still the ordered
+        // half of §8's visibility, and pin/move have no other event to duplicate.
+        reportAgentAction(tool: "pin_tab", itemID: itemID, summary: pinned ? "pinned the tab" : "unpinned the tab")
     }
 
     public func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws {
         try requireAgentItem(itemID)
         guard workspace.spaceContaining(item: itemID)?.tier(of: itemID) != tier else { return }
         guard move(itemID: itemID, to: tier) else { throw AgentActionError.moveFailed }
+        // The summary deliberately does not name the tier: the model's spelling (`topApp`) is not the
+        // tool's (`favourites`), and the controller does not know which word the caller used.
+        reportAgentAction(tool: "move_tab", itemID: itemID, summary: "moved the tab")
     }
 
     /// Whether an item lives in the agent's **own** space — `act:tabs(own)`'s `(own)`, as a predicate.
@@ -1997,6 +2086,142 @@ extension BrowserController: AgentNavigationObserving {
             observedAt: Date(),
             timedOut: state.isLoading
         )
+    }
+
+    /// Waits until a CSS selector matches an **addressable** element, or the budget elapses.
+    ///
+    /// The wait is a **poll of the page**, not a parked continuation, for the same reason
+    /// ``agentWaitForNavigation(itemID:timeout:)`` polls the live state: the page does not notify us that
+    /// an element appeared, so "is it there yet" is only answerable by asking, and asking is a console
+    /// round trip rather than a settled flag. One probe is bounded by a short budget; the wait's own
+    /// budget bounds the loop, and the loop yields the main actor between probes so the page can actually
+    /// render.
+    ///
+    /// The budget running out is an **observation** — `timedOut` with the state at that moment — never a
+    /// throw, exactly as the navigation wait treats it. The only throws are the wait not being *attemptable*:
+    /// an unknown id, a foreign tab, a non-tab, a tab with no browser to ask, or a selector that is not
+    /// valid CSS (which is refused at once rather than spent a budget on).
+    public func agentWaitForSelector(
+        itemID: SidebarItemID,
+        selector: String,
+        timeout: Duration
+    ) async throws -> SelectorObservation {
+        guard let item = workspace.item(itemID) else { throw AgentWaitError.noSuchItem(itemID) }
+        // The same scope rule as the acting verbs and the page read (SR-2): a wait is an observation of a
+        // tab, and a session may not observe a tab it may not touch.
+        guard isInAgentSpace(itemID) else { throw AgentWaitError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentWaitError.notATab(itemID) }
+        // A tab with no browser is refused, not given one: the same decision the page reads make, because
+        // this capability does not include making the browser fetch anything. There is genuinely nothing to
+        // ask until a person or a `navigate` has displayed it.
+        guard let tab = tabsByItem[itemID] else { throw AgentWaitError.noBrowser(itemID) }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        // One probe's own bound. Kept short because a page that is loading answers late and one with no
+        // shim does not answer at all, and either way the *wait's* budget is the one that matters.
+        let probeBudget: Duration = .seconds(1)
+
+        var last: (match: EngineSelectorMatch, at: Date)?
+        while true {
+            let remaining = clock.now.duration(to: deadline)
+            if remaining <= .zero { break }
+            let budget = min(probeBudget, remaining)
+            if let report = await tab.requestSelectorMatch(selector: selector, timeout: budget) {
+                if report.match.invalid { throw AgentWaitError.invalidSelector(selector) }
+                let at = Date()
+                last = (report.match, at)
+                if report.match.found {
+                    return Self.selectorObservation(itemID: itemID, selector: selector, match: report.match,
+                                                    pageAnswered: true, at: at, timedOut: false)
+                }
+            }
+            if clock.now >= deadline { break }
+            // Yields the main actor, so the page can render the thing being waited for.
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        // One final probe, so the evidence describes the state at the deadline rather than the last state
+        // seen before it. Bounded by a fraction of a second, because the caller's budget has already run.
+        if let report = await tab.requestSelectorMatch(selector: selector, timeout: .milliseconds(250)) {
+            if report.match.invalid { throw AgentWaitError.invalidSelector(selector) }
+            last = (report.match, Date())
+        }
+        return Self.selectorObservation(
+            itemID: itemID,
+            selector: selector,
+            match: last?.match,
+            pageAnswered: last != nil,
+            at: last?.at ?? Date(),
+            timedOut: true
+        )
+    }
+
+    /// Builds the evidence from a probe's answer, or from the absence of one (`match == nil`).
+    private static func selectorObservation(
+        itemID: SidebarItemID,
+        selector: String,
+        match: EngineSelectorMatch?,
+        pageAnswered: Bool,
+        at: Date,
+        timedOut: Bool
+    ) -> SelectorObservation {
+        SelectorObservation(
+            tabID: itemID,
+            selector: selector,
+            pageAnswered: pageAnswered,
+            // With no answer, these stay false and mean "not measured"; `pageAnswered` is what says so.
+            matched: match?.matched ?? false,
+            found: match?.found ?? false,
+            handle: match?.handle,
+            role: match?.role,
+            box: match?.box,
+            observedAt: at,
+            timedOut: timedOut
+        )
+    }
+
+    /// Waits until the tab's load state is `state`, or the budget elapses.
+    ///
+    /// The **current-state** question, and the honest distinction from
+    /// ``agentWaitForNavigation(itemID:timeout:)``: that one is the act-loop primitive — asked after a
+    /// navigation has been caused, it reports where the tab ended up (URL and title) — while this one waits
+    /// for the tab to *be* in a state and reports the state it observed. They share the poll of
+    /// `live(itemID)` and differ only in the predicate, which is what makes one vocabulary enough for both.
+    ///
+    /// A budget running out is an observation (`timedOut` with the observed state), never a throw.
+    public func agentWaitForLoadState(
+        itemID: SidebarItemID,
+        state: AgentLoadState,
+        timeout: Duration
+    ) async throws -> LoadStateObservation {
+        guard let item = workspace.item(itemID) else { throw AgentWaitError.noSuchItem(itemID) }
+        guard isInAgentSpace(itemID) else { throw AgentWaitError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentWaitError.notATab(itemID) }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while Self.loadState(of: live(itemID)) != state, clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+
+        let observed = live(itemID)
+        let observedState = Self.loadState(of: observed)
+        return LoadStateObservation(
+            tabID: itemID,
+            requestedState: state,
+            observedState: observedState,
+            url: observed.url?.absoluteString ?? item.url?.absoluteString,
+            title: observed.title.isEmpty ? item.title : observed.title,
+            observedAt: Date(),
+            timedOut: observedState != state
+        )
+    }
+
+    /// The engine's single loading bit, named in the wait's vocabulary. The only mapping there is, and it
+    /// is deliberately total: nothing about a tab's load is observable beyond whether it is loading.
+    private static func loadState(of state: LiveTabState) -> AgentLoadState {
+        state.isLoading ? .loading : .settled
     }
 }
 
@@ -2146,6 +2371,14 @@ extension BrowserController: AgentPageActing {
         let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
         let point = Self.centre(of: element.box)
         tab.sendClick(at: point, clickCount: clickCount)
+        // The point is now known, so this is where §8's implicit cursor and its ordered event both fire:
+        // the ring for the person at the screen, and `agent_action_completed` for a client that is driving.
+        showAgentCursor(itemID: itemID, point: point, tool: "click")
+        reportAgentAction(
+            tool: "click",
+            itemID: itemID,
+            summary: "clicked the \(element.role) at (\(Int(point.x)), \(Int(point.y)))"
+        )
         return AgentPageClick(handle: handle, role: element.role, point: point, clickCount: clickCount)
     }
 
@@ -2159,7 +2392,8 @@ extension BrowserController: AgentPageActing {
     public func agentTypeText(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
         let tab = try agentActableTab(itemID)
         let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
-        tab.sendClick(at: Self.centre(of: element.box), clickCount: 1)
+        let point = Self.centre(of: element.box)
+        tab.sendClick(at: point, clickCount: 1)
 
         var sent = 0
         for character in text {
@@ -2168,6 +2402,14 @@ extension BrowserController: AgentPageActing {
             tab.sendKey(EngineKeyEvent(kind: .char, character: String(character), keyCode: 0, modifiers: []))
             sent += 1
         }
+        // Focus was taken by a real click at the element's centre, so this verb knows a point too — the same
+        // implicit cursor and ordered event `click` produces.
+        showAgentCursor(itemID: itemID, point: point, tool: "type_text")
+        reportAgentAction(
+            tool: "type_text",
+            itemID: itemID,
+            summary: "typed \(sent) character\(sent == 1 ? "" : "s") into the \(element.role)"
+        )
         return AgentPageTyping(handle: handle, role: element.role, characterCount: sent)
     }
 

@@ -42,7 +42,7 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 | …implemented in the controller | 51 | the `perform(_:)` switch |
 | …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
-| README "not built yet" | multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
+| README "not built yet" | multi-window · permission prompts · 2 deferred events | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 7's L3 confirmation for irreversible verbs · step 8 (tier 3, deferred by decision) | §10 |
 | Open review items | SR-4 | `SECURITY-REVIEW.md` |
 
@@ -116,6 +116,13 @@ vacuous. Page acting is its own seam (`AgentPageActing`) rather than a member of
 because the latter exists so a mutation takes the *menu's* path, which is what gives it undo — and a click has
 no undo entry.
 
+**Then S15 and S17 landed** — `wait_for_selector` / `wait_for_load_state`, and `agent_action_completed` with the
+implicit visible cursor. The waits return **evidence** and never hang; the load-state vocabulary is only the two
+states the engine actually reports, with richer ones **refused rather than faked**; and a selector matching a
+*hidden* element is distinguishable from one matching nothing. The cursor is drawn implicitly by the acting
+verbs — an explicit `agent_cursor` *tool* is still deliberately not built, because it would be a verb with
+nothing an agent can observe.
+
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
@@ -130,18 +137,17 @@ The outcome worth stating: **nothing in the catalogue advertises something it ca
 test asserts that as an *empty* set rather than a shrinking list — so a new dead key is a failing test
 rather than a new row here.
 
-### P1 — the read family (the product's point)
+### P1 — the read family (**complete**)
 
-| # | Slice | Ledger row | Size |
-|---|---|---|---|
-| S15 | **`wait_for_selector` / `wait_for_load_state`.** Falls out of S13 for free; the load-state vocabulary does not. | README "not built yet" | S |
+Every slice landed: **S12** `get_distilled_dom` · **S13** `get_element_handles` · **S14** `click` /
+`type_text` · **S15** `wait_for_selector` / `wait_for_load_state`. What each of them *is* — and the limits worth
+knowing — is described in [`HANDOVER.md`](HANDOVER.md) §4.N rather than repeated here.
 
 ### P2 — the agent surface's leftovers
 
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
 | S16 | **`title_changed`** and **`download_started`.** §5 defers them to "the surface that gives them meaning"; ship each with that argument written down, or keep deferring it with the argument written down. | 2 deferred events | S |
-| S17 | **`agent_action_completed`** and the `agent_cursor` (§8) — lands with S14, which is what gives it meaning. | 1 deferred event | M |
 | S18 | **SR-4** — the page-read relay matches by nonce alone. Needs the matching moved somewhere testable, which is why it waits. | SR-4 | S |
 
 ### P3 — features (each is a milestone, not an increment)

@@ -274,6 +274,7 @@ final class PolicyEngineTests: XCTestCase {
         "get_page_text": .readPage,
         "get_distilled_dom": .readPage,
         "get_element_handles": .readPage,
+        "wait_for_selector": .readPage,
         "click": .actPage,
         "type_text": .actPage,
     ]
@@ -472,6 +473,7 @@ final class PolicyEngineTests: XCTestCase {
         "search_history": .readSidebar,
         "list_downloads": .readSidebar,
         "wait_for_navigation": .readSidebar,
+        "wait_for_load_state": .readSidebar,
         "capabilities": .readSidebar,
     ]
 

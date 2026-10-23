@@ -260,6 +260,11 @@ extension PolicyEngine {
         // navigation-state reads (`get_tab`, `list_tabs`): it reports what a tab is doing, and a
         // read-only session may do that. It blocks, but blocking is not acting.
         "wait_for_navigation": .readSidebar,
+        // The same navigation-state read, generalised: it waits for the tab to be `settled` or `loading`,
+        // both of which are `EngineNavigationState.isLoading`. Still `read:sidebar`, still a read, and its
+        // vocabulary is the whole of what the engine reports — richer states are refused at the catalogue
+        // rather than mapped here.
+        "wait_for_load_state": .readSidebar,
         // The acting verbs — the first that change the browser. Open, navigate, close, pin and move a
         // tab this session opened all need `act:tabs(own)`. The `(own)` scope names which tabs may be
         // touched, and the request does not carry a tab's provenance, so the engine's part is that the
@@ -281,6 +286,10 @@ extension PolicyEngine {
         // raw material `click`/`type_text` will use, but this verb only *lists*; the acting comes later
         // and will carry an act capability of its own rather than borrowing this one.
         "get_element_handles": .readPage,
+        // The selector wait is the same reach as `get_element_handles`, asked repeatedly until the element
+        // appears: the handle, role and box it returns are the page's own, so it needs `read:page` and not
+        // an acting capability — it only observes what is there, it does not act on it.
+        "wait_for_selector": .readPage,
         // The page-acting verbs — click and type — reach the *page* rather than the browser's model, so
         // they need `act:page` and not `act:tabs(own)`. The two are separate authorities: a capability to
         // change which tab exists is not the same as a capability to drive the page in one. Like the tab

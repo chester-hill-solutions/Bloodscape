@@ -67,6 +67,8 @@ extension ToolArgumentError: CustomStringConvertible {
             "\(field) has an unsupported value: \(value)"
         case .outOfRange(let field, let value, let range):
             "\(field) must be between \(range.lowerBound) and \(range.upperBound), got \(value)"
+        case .unavailable(let field, let value):
+            "\(field) is set to \(value), which this engine cannot report. Only the states it actually observes are available."
         }
     }
 }
@@ -812,6 +814,34 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             let observation = try waitForNavigation(itemID: itemID, timeout: .milliseconds(timeoutMs))
             result = BrowserSnapshot.navigationWait(itemID: itemID, observation: observation)
 
+        case "wait_for_load_state":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            // The catalogue validated the id's shape and normalised the timeout; whether the tab exists is
+            // the observer's question. The state is validated to the two the engine reports, so a `nil`
+            // here would be the catalogue and this file disagreeing rather than a caller's mistake.
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let state = arguments["state"].flatMap(AgentLoadState.init(rawValue:)) else {
+                throw ToolArgumentError.unknownValue("state", arguments["state"] ?? "(missing)")
+            }
+            guard let timeoutMs = arguments["timeout_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("timeout_ms", arguments["timeout_ms"] ?? "(missing)")
+            }
+            let observation = try waitForLoadState(itemID: itemID, state: state, timeout: .milliseconds(timeoutMs))
+            result = BrowserSnapshot.loadStateWait(itemID: itemID, observation: observation)
+
+        case "wait_for_selector":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            // The same shape as `wait_for_navigation`: the catalogue validated the id's *shape*, the
+            // selector's non-emptiness and the timeout, and whether the tab exists — or has a page to ask —
+            // is the observer's question (`noBrowser`).
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let selector = arguments["selector"] else { throw ToolArgumentError.missing("selector") }
+            guard let timeoutMs = arguments["timeout_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("timeout_ms", arguments["timeout_ms"] ?? "(missing)")
+            }
+            let observation = try waitForSelector(itemID: itemID, selector: selector, timeout: .milliseconds(timeoutMs))
+            result = BrowserSnapshot.selectorWait(itemID: itemID, observation: observation)
+
         case "open_tab":
             // A URL that will not parse is `validate`'s job to refuse; if one arrives it is treated as
             // a tab with no address rather than as an error, matching `cmd.newTab`.
@@ -957,6 +987,35 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         guard let navigationObserver else { throw ToolCallError.stateUnavailable }
         return try blockingMainActorRead {
             try await navigationObserver.agentWaitForNavigation(itemID: itemID, timeout: timeout)
+        }
+    }
+
+    /// Waits for a load state, blocking this connection's thread until the tab is in the requested state or
+    /// the budget fires. The same shape and reasoning as ``waitForNavigation(itemID:timeout:)``: the client
+    /// chose the budget, and a budget reached is an *observation* (`timedOut`), never an error.
+    private func waitForLoadState(
+        itemID: SidebarItemID,
+        state: AgentLoadState,
+        timeout: Duration
+    ) throws -> LoadStateObservation {
+        guard let navigationObserver else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await navigationObserver.agentWaitForLoadState(itemID: itemID, state: state, timeout: timeout)
+        }
+    }
+
+    /// Waits for a selector to match an addressable element, blocking this connection's thread until it does
+    /// or the budget fires. The same shape and reasoning as ``waitForNavigation(itemID:timeout:)`` — the wait
+    /// itself lives in the controller, because polling the page is the controller's business and this file
+    /// only owns the blocking hop.
+    private func waitForSelector(
+        itemID: SidebarItemID,
+        selector: String,
+        timeout: Duration
+    ) throws -> SelectorObservation {
+        guard let navigationObserver else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await navigationObserver.agentWaitForSelector(itemID: itemID, selector: selector, timeout: timeout)
         }
     }
 

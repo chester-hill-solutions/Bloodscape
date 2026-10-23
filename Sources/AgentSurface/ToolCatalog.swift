@@ -1,3 +1,4 @@
+import BaseKit
 import Foundation
 
 /// Where a value came from, and therefore how much it may be trusted.
@@ -70,7 +71,7 @@ public struct ToolDescriptor: Codable, Sendable, Equatable {
 
 /// A typed argument error, so a bad call is a clear MCP error and not a crash.
 ///
-/// Every rejection the catalogue can make is one of these four, which is what lets the server turn
+/// Every rejection the catalogue can make is one of these, which is what lets the server turn
 /// a validation failure into a `tools/call` error without inventing a message string per tool.
 public enum ToolArgumentError: Error, Equatable {
     /// A required argument was absent (or empty once trimmed).
@@ -81,6 +82,13 @@ public enum ToolArgumentError: Error, Equatable {
     case unknownValue(String, String)
     /// A numeric value fell outside its declared range.
     case outOfRange(String, Int, ClosedRange<Int>)
+    /// A value that is well-formed but names something **this engine cannot report**.
+    ///
+    /// Deliberately distinct from ``unknownValue(_:_:)``, which is for a value outside an enumerated set
+    /// and sounds like a typo. A richer load state (`networkidle`) is a *real* state in other tools'
+    /// vocabularies — the caller did not mistype it — so the honest refusal is "we do not have that",
+    /// and the error carries the state it could not honour.
+    case unavailable(String, String)
 }
 
 public enum ToolCatalog {
@@ -174,6 +182,16 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "wait_for_load_state",
+            title: "Wait for load state",
+            summary: "Wait until a tab is in the requested load state — `settled` or `loading` — or a budget elapses, and report what was observed.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to wait on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"state":{"type":"string","enum":["settled","loading"],"description":"The state to wait for. The engine reports only these two; richer states (`domcontentloaded`, `networkidle`) exist in other tools' vocabularies and are refused rather than faked."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":30000,"description":"How long to wait before reporting the state anyway. The result says when the budget ran out."}},"required":["tab_id","state"]}"#,
+            // The observed title and URL are page-authored, exactly as `wait_for_navigation`'s are. The
+            // vocabulary is deliberately only the two states the engine reports — the rest are refused as
+            // unavailable, which is the point rather than a limitation to hide.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "capabilities",
             title: "Capabilities",
             summary: "What this session is allowed to do, and which tools it may call.",
@@ -222,6 +240,15 @@ public enum ToolCatalog {
             // Every field is page-authored: an element's text is the page's, its role is what the page
             // declared (or what its tag implies), and its box is where the page laid it out — so none of
             // it may be mistaken for something we said (`AGENT-SURFACE.md` §11).
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "wait_for_selector",
+            title: "Wait for a selector",
+            summary: "Wait until a CSS selector matches an addressable element, or a budget elapses, and report what was observed.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to wait on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"selector":{"type":"string","description":"A CSS selector, matched with the page's own `document.querySelector`. An element with no positive-area box is matched but not addressable, and the result says which."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":30000,"description":"How long to wait before reporting the state anyway. The result says when the budget ran out."}},"required":["tab_id","selector"]}"#,
+            // The matched element's handle, role and box are the page's, exactly as the element read's are
+            // — this is the same reach as `get_element_handles`, asked repeatedly until the element appears.
             returnsPageContent: true
         ),
         ToolDescriptor(
@@ -396,6 +423,26 @@ public enum ToolCatalog {
                     // so the host never has to reason about "absent".
                     optionalTimeoutMs(arguments["timeout_ms"]).map { ms in
                         ["tab_id": id, "timeout_ms": String(ms)]
+                    }
+                }
+
+        case "wait_for_load_state":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    requireLoadState(arguments["state"]).flatMap { state in
+                        optionalTimeoutMs(arguments["timeout_ms"]).map { ms in
+                            ["tab_id": id, "state": state, "timeout_ms": String(ms)]
+                        }
+                    }
+                }
+
+        case "wait_for_selector":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    requireSelector("selector", arguments["selector"]).flatMap { selector in
+                        optionalTimeoutMs(arguments["timeout_ms"]).map { ms in
+                            ["tab_id": id, "selector": selector, "timeout_ms": String(ms)]
+                        }
                     }
                 }
 
@@ -641,6 +688,31 @@ public enum ToolCatalog {
     ) -> Result<String, ToolArgumentError> {
         guard let value = trimmed(raw) else { return .failure(.missing(field)) }
         guard allowed.contains(value) else { return .failure(.unknownValue(field, value)) }
+        return .success(value)
+    }
+
+    /// A required CSS selector. This layer can only insist it is *something*: CSS is not ours to parse, so
+    /// validity is the page's own `querySelector` to answer, and the wait reports an invalid selector at
+    /// once rather than spending its budget on a syntax error.
+    private static func requireSelector(_ field: String, _ raw: String?) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        return .success(value)
+    }
+
+    /// The `state` argument of `wait_for_load_state`, restricted to the states the engine actually reports.
+    ///
+    /// The vocabulary is deliberately **not** the one other automation tools advertise.
+    /// `EngineNavigationState` has `isLoading` and nothing finer, so `settled` and `loading` are the only
+    /// two states a wait can observe honestly. `domcontentloaded` and `networkidle` are real states in
+    /// other vocabularies — hence ``ToolArgumentError/unavailable(_:_:)``, which names the state, and not
+    /// `.unknownValue`, which would sound like a typo — and refusing them rather than mapping them onto
+    /// `loading` is the whole point of the tool: a vocabulary we cannot honour is the same class of lie as
+    /// a dead shortcut.
+    private static func requireLoadState(_ raw: String?) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .failure(.missing("state")) }
+        guard AgentLoadState(rawValue: value) != nil else {
+            return .failure(.unavailable("state", value))
+        }
         return .success(value)
     }
 
