@@ -78,6 +78,16 @@ public enum Omnibox {
         return text
     }
 
+    /// Whether the address bar should show a trust signal, rather than the neutral one.
+    ///
+    /// Deliberately narrow: `https` is the only scheme that earns the lock. `file:`, `about:` and
+    /// `data:` are not "secure" in any sense a person should read as *safe*, and a scheme we do not
+    /// recognise gets the neutral mark rather than a guess — a browser that shows a reassuring icon it
+    /// has not earned teaches the person not to look at the icon at all.
+    public static func isSecure(_ url: URL?) -> Bool {
+        url?.scheme?.lowercased() == "https"
+    }
+
     // MARK: Heuristics
 
     private static func scheme(of input: String) -> String? {

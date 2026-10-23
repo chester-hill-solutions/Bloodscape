@@ -105,4 +105,52 @@ struct BrowserControllerTests {
         #expect(controller.panes.count == panesBefore)
         #expect(controller.workspace.archive.isEmpty, "undo must drop the archive entry it created")
     }
+
+    /// ⌃⇥ and ⌃⇧⇥ — two of the eight shortcuts the catalogue advertised and nothing honoured.
+    ///
+    /// Panes are the unit because a pane is what the space is *showing*: cycling into a sidebar row that
+    /// no pane displays would move the highlight to nothing.
+    @Test("next and previous tab cycle the active pane, and wrap at both ends")
+    func cyclingTabs() throws {
+        let (controller, _) = makeController()
+        controller.openTab(url: nil)
+        controller.openTab(url: nil)
+        let panes = controller.panes.map(\.id)
+        #expect(panes.count == 3, "the bootstrapped tab plus two opened ones")
+        #expect(controller.activePane?.id == panes[2], "a newly opened tab becomes the active pane")
+
+        controller.perform(CommandID("cmd.nextTab"))
+        #expect(controller.activePane?.id == panes[0], "next wraps past the last pane")
+
+        controller.perform(CommandID("cmd.previousTab"))
+        #expect(controller.activePane?.id == panes[2], "previous wraps back past the first")
+    }
+
+    /// The other end of the same rule: with nothing to cycle to, the command says so rather than
+    /// appearing to do nothing — the same call `cycleSpace` makes for a single-space window.
+    @Test("next tab with one pane changes nothing and says so")
+    func cyclingTabsWithOnePane() throws {
+        let (controller, _) = makeController()
+        let onlyPane = try #require(controller.activePane?.id)
+
+        controller.perform(CommandID("cmd.nextTab"))
+
+        #expect(controller.activePane?.id == onlyPane)
+    }
+
+    /// Escape while editing, and a click away from a half-typed address, both mean "never mind". Without
+    /// this the bar keeps the abandoned typing, so the next ⌘L reads as though the page changed — the one
+    /// thing an address bar must never imply.
+    @Test("reverting the omnibox restores the address the tab is actually showing")
+    func revertingTheOmnibox() throws {
+        let (controller, _) = makeController()
+        let itemID = try #require(controller.activePane?.itemID)
+        controller.navigate(itemID: itemID, to: URL(string: "https://example.com/a")!)
+        #expect(controller.omniboxText == "example.com/a", "the bar shows the live address")
+
+        controller.omniboxText = "half-typed nonsense"
+        controller.revertOmnibox()
+
+        #expect(controller.omniboxText == "example.com/a", "and reverting puts the real one back")
+    }
 }

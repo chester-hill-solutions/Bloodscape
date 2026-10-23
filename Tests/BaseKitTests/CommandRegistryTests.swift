@@ -124,7 +124,7 @@ final class CommandRegistryTests: XCTestCase {
         XCTAssertTrue(CommandCatalog.isUnimplemented(CommandID("cmd.toggleFullScreen")))
     }
 
-    /// Eight commands claim a keyboard shortcut they cannot honour. A command that cannot honour its
+    /// Six commands claim a keyboard shortcut they cannot honour. A command that cannot honour its
     /// shortcut should not advertise one — the key silently does nothing, which is worse than a lost
     /// key, because it makes the app look unresponsive rather than limited.
     ///
@@ -134,7 +134,6 @@ final class CommandRegistryTests: XCTestCase {
         let expected: Set<String> = [
             "New Window (⌘N)", "Save Page As (⌘S)", "Print (⌘P)",
             "Find (⌘F)", "Find Next (⌘G)", "Find Previous (⇧⌘G)",
-            "Next Tab (⌃⇥)", "Previous Tab (⌃⇧⇥)",
         ]
         let actual = Set(CommandCatalog.all.filter {
             CommandCatalog.isUnimplemented($0.id) && $0.shortcut != nil

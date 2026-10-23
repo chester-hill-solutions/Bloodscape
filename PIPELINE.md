@@ -35,16 +35,15 @@ cannot quietly become one.
 | Ledger | Count | Source |
 |---|---|---|
 | Commands in the catalogue | 68 | `Sources/BaseKit/CommandCatalog.swift` |
-| …implemented in the controller | 31 | the `perform(_:)` switch |
-| …**advertised and not built** | **37** | `CommandCatalog.unimplemented` |
-| …of those, **advertising a shortcut they cannot honour** | **8** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
+| …implemented in the controller | 33 | the `perform(_:)` switch |
+| …**advertised and not built** | **35** | `CommandCatalog.unimplemented` |
+| …of those, **advertising a shortcut they cannot honour** | **6** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | find-in-page · multi-window · permission prompts · `wait_for_selector`/`wait_for_load_state` · 3 deferred events | `README.md` |
 | `AGENT-SURFACE.md` §10, still open | step 5 (a11y tree + `click`/`type_text`) · step 6 (distilled DOM) · step 8 (tier 3, deferred by decision) | §10 |
 | Open review items | SR-4 | `SECURITY-REVIEW.md` |
 
-The eight dead shortcuts, by name, because a count is the least interesting thing about a set:
-`New Window ⌘N` · `Save Page As ⌘S` · `Print ⌘P` · `Find ⌘F` · `Find Next ⌘G` · `Find Previous ⇧⌘G` ·
-`Next Tab ⌃⇥` · `Previous Tab ⌃⇧⇥`.
+The six dead shortcuts, by name, because a count is the least interesting thing about a set:
+`New Window ⌘N` · `Save Page As ⌘S` · `Print ⌘P` · `Find ⌘F` · `Find Next ⌘G` · `Find Previous ⇧⌘G`.
 
 ---
 
@@ -68,6 +67,11 @@ API is absent at build time — is how a queue turns into a list of apologies.
 
 ## The queue
 
+**Landed since this list was written:** `nextTab`/`previousTab` (⌃⇥ and ⌃⇧⇥), which cleared two of the
+eight dead shortcuts; and one slice that was *not* on the list — **omnibox ergonomics**, found by asking
+what muscle memory a Chrome user arrives with rather than by reading the catalogue. That is the point of
+the ledger being measured: the queue is where the work is decided, not where it is discovered.
+
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
@@ -75,7 +79,6 @@ Each slice names the ledger row it deletes.
 
 | # | Slice | Ledger row deleted | Size |
 |---|---|---|---|
-| S1 | **`nextTab` / `previousTab`.** ⌃⇥ and ⌃⇧⇥ cycle the panes of the active space; wrap; skip nothing. | 2 dead shortcuts | S |
 | S2 | **Tab selection ⌘1–⌘9.** ⌘1 is the first tab, ⌘9 the last (the macOS convention: ⌘9 is *last*, not ninth). | new | S |
 | S3 | **Release the three keys the kit cannot honour.** Drop `shortcut:` from `newWindow`, `savePageAs`, `print`; keep the disabled items. | 3 dead shortcuts | T |
 | S4 | **Find in page.** `cmd.find` / `findNext` / `findPrevious` over `CefBrowser.find`, plus a find bar. **No match count** — the kit cannot report one, so the bar says "Next" and never "2 of 7". | 3 dead shortcuts + README "find-in-page" | M |
@@ -131,10 +134,9 @@ Each slice names the ledger row it deletes.
 ## How it is enforced
 
 `./scripts/check.sh` — one command: the engine-seam check, the build, and the tests. That is the gate for
-every slice above, and it is deliberately a command a person runs rather than a rule someone remembers.
+every slice above, run by whoever commits.
 
-**There is no CI today.** The gate is therefore only as good as whoever runs it before committing, which
-is a real hole in a project whose own `check.sh` says *"gates that live only in CI, or in someone's
-memory, are gates that get skipped."* A CI pipeline is one file (`.github/workflows/ci.yml`, a macOS
-runner, `./scripts/check.sh`); it is not in this queue only because this queue is the *product* work.
-Worth doing, and cheap, the moment the queue below is trusted.
+**Not now: CI.** This is still a proof of concept, so the gate is a command a person runs rather than a
+pipeline that runs itself. The tradeoff is real and understood — the gate is only as good as the person
+running it — and a CI job is one file whenever it starts being worth the ceremony. It is deliberately
+*not* a slice in the queue above, which is product work.

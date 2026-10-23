@@ -589,6 +589,16 @@ public final class BrowserController {
         navigateActive(to: url)
     }
 
+    /// Puts the address bar back to the address the active tab is *actually* showing.
+    ///
+    /// Chrome does this when you click away from a half-typed address, and it is not cosmetic: without
+    /// it the bar keeps your abandoned typing, so the next ⌘L reads as though the page changed — the
+    /// field is lying about where you are, which is the one thing an address bar must never do. It is
+    /// also what Escape means while the field has focus.
+    public func revertOmnibox() {
+        omniboxText = Omnibox.displayString(for: activeItem?.url)
+    }
+
     private func setURL(_ url: URL, for itemID: SidebarItemID) {
         // No-op when unchanged. `didUpdate` fires on every progress tick, so without this guard
         // every page load would rewrite the workspace file dozens of times.
@@ -696,6 +706,8 @@ public final class BrowserController {
             closePane(showing: target)
         case "cmd.reopenClosedTab":
             restoreLastArchived()
+        case "cmd.nextTab": cycleTab(by: 1)
+        case "cmd.previousTab": cycleTab(by: -1)
 
         case "cmd.moveToFavourites":
             guard let target else { note("Nothing to promote"); break }
@@ -963,6 +975,24 @@ public final class BrowserController {
         // Through `select(space:)` rather than writing the id here, so the omnibox refresh and the
         // persistence live in exactly one place.
         select(space: window.spaces[next].id)
+    }
+
+    /// Cycles the active pane among the **active space's** panes: what ⌃⇥ and ⌃⇧⇥ perform.
+    ///
+    /// Panes rather than sidebar rows, deliberately. A pane is what the space is *showing*, and "next
+    /// tab" in every browser moves between the things on screen; a sidebar row with no pane has nowhere
+    /// to move to, and activating a pane that is not there is not a switch. It also keeps this and
+    /// ``cycleSpace(by:)`` symmetric — both move the thing the window is displaying, one level apart.
+    private func cycleTab(by delta: Int) {
+        guard let space = activeSpace, space.content.count > 1 else {
+            note("Only one tab")
+            return
+        }
+        let current = space.content.firstIndex { $0.id == space.activePaneID } ?? 0
+        let next = (current + delta + space.content.count) % space.content.count
+        // Through `activate(pane:)`, for the same reason `cycleSpace` goes through `select(space:)`: the
+        // omnibox refresh belongs in one place, not a second copy here that drifts from it.
+        activate(pane: space.content[next].id)
     }
 
     // MARK: Pane width

@@ -121,4 +121,19 @@ final class OmniboxTests: XCTestCase {
         guard case .url(let again)? = resolved(shown) else { return XCTFail("expected a URL") }
         XCTAssertEqual(again, original)
     }
+
+    /// The address bar's trust signal. Only `https` earns the lock: `file:`, `about:` and `data:` are
+    /// not "secure" in any sense a person should read as safe, and an unknown scheme gets the neutral
+    /// mark rather than a guess — a browser that shows a reassuring icon it has not earned teaches the
+    /// person not to look at the icon at all.
+    func testOnlyHTTPSIsSecure() {
+        XCTAssertTrue(Omnibox.isSecure(URL(string: "https://example.com")))
+        XCTAssertTrue(Omnibox.isSecure(URL(string: "HTTPS://EXAMPLE.COM")))
+
+        XCTAssertFalse(Omnibox.isSecure(URL(string: "http://example.com")))
+        XCTAssertFalse(Omnibox.isSecure(URL(string: "file:///etc/hosts")))
+        XCTAssertFalse(Omnibox.isSecure(URL(string: "about:blank")))
+        XCTAssertFalse(Omnibox.isSecure(URL(string: "data:text/html,hi")))
+        XCTAssertFalse(Omnibox.isSecure(nil), "no address at all is not a secure one")
+    }
 }

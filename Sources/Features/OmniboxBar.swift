@@ -1,3 +1,4 @@
+import AppKit
 import BaseKit
 import SwiftUI
 
@@ -5,6 +6,15 @@ import SwiftUI
 ///
 /// The interesting logic — deciding whether what you typed is an address or a search — lives in
 /// `BaseKit.Omnibox`, where it has tests. This view only wires keystrokes to it.
+///
+/// Three things here exist for **muscle memory**, and each was a real friction before it:
+///
+///   * ⌘L and a click into the field **select the whole address**, so typing replaces it rather than
+///     appending to it. Chromium does this and nobody notices until a browser does not.
+///   * **Escape leaves the field** and restores the real address — it does not mean "stop loading"
+///     while you are editing, which is what it used to mean everywhere in the app.
+///   * **Clicking away restores the real address** too: a half-typed address left in the bar reads as
+///     though the page changed, which is the one thing an address bar must never imply.
 public struct OmniboxBar: View {
     @Bindable var controller: BrowserController
 
@@ -19,6 +29,8 @@ public struct OmniboxBar: View {
 
     private var context: CommandContext { controller.commandContext }
 
+    private var isSecure: Bool { Omnibox.isSecure(controller.activeItem?.url) }
+
     public var body: some View {
         HStack(spacing: 8) {
             navButton("chevron.backward", "cmd.back", enabled: context.canGoBack)
@@ -29,14 +41,38 @@ public struct OmniboxBar: View {
                 enabled: context.hasActiveTab
             )
 
-            TextField("Search or enter address", text: $controller.omniboxText)
-                .textFieldStyle(.plain)
-                .focused($isOmniboxFocused)
-                .onSubmit { controller.submitOmnibox() }
-                .onChange(of: controller.omniboxFocusRequest) { isOmniboxFocused = true }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+            HStack(spacing: 6) {
+                // Where you are, at a glance. This browser's whole premise is that a *program* may be
+                // driving it, so "which page am I actually on, and is it what it claims" is the one
+                // question the chrome should answer without being asked. Deliberately narrow: only
+                // `https` earns the lock (see `Omnibox.isSecure`).
+                Image(systemName: isSecure ? "lock.fill" : "globe")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isSecure ? .secondary : .tertiary)
+                    .help(isSecure ? "Secure connection" : "Not a secure connection")
+
+                TextField("Search or enter address", text: $controller.omniboxText)
+                    .textFieldStyle(.plain)
+                    .focused($isOmniboxFocused)
+                    .onSubmit { controller.submitOmnibox() }
+                    .onChange(of: controller.omniboxFocusRequest) { _ in
+                        isOmniboxFocused = true
+                        selectAllWhenFocused()
+                    }
+                    .onChange(of: isOmniboxFocused) { focused in
+                        // `true` as well as the ⌘L path above, because a *click* into the field must
+                        // behave the same way — that is the whole point of matching muscle memory.
+                        if focused { selectAllWhenFocused() } else { controller.revertOmnibox() }
+                    }
+                    .onExitCommand {
+                        // Escape while editing means "never mind", not "stop loading".
+                        isOmniboxFocused = false
+                        controller.revertOmnibox()
+                    }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
 
             Button {
                 controller.perform(CommandID("cmd.newTab"))
@@ -48,6 +84,18 @@ public struct OmniboxBar: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+    }
+
+    /// ⌘L, a click, and a tab switch all have to let you **replace** the address rather than edit around
+    /// it.
+    ///
+    /// SwiftUI's `TextField` has no select-all, so this goes to the field editor through the responder
+    /// chain — the one macOS idiom that reaches it. Deferred a tick, because the field editor is not
+    /// first responder until after the focus change has been applied.
+    private func selectAllWhenFocused() {
+        DispatchQueue.main.async {
+            NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+        }
     }
 
     private func navButton(_ symbol: String, _ command: String, enabled: Bool) -> some View {
