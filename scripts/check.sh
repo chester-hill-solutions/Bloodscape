@@ -41,6 +41,19 @@ if ! swift test; then
     failures=$((failures + 1))
 fi
 
+step "documented test count"
+# The count in README.md was hand-written and went stale (593 and 568 in two places, against the
+# 598 that ran). A number a reader trusts and a runner disagrees with is a gate that lies, so the
+# number is derived from the sources here and compared against the one README states.
+derived=$(./scripts/test-count.sh)
+documented=$(grep -oE 'engine seam \+ build \+ [0-9]+ tests' README.md | grep -oE '[0-9]+' | head -1)
+if [ "$derived" = "$documented" ]; then
+    printf 'README says %s, the sources say %s\n' "$documented" "$derived"
+else
+    printf 'README says %s, the sources say %s — update README.md\n' "${documented:-<none>}" "$derived" >&2
+    failures=$((failures + 1))
+fi
+
 printf '\n'
 if [ "$failures" -gt 0 ]; then
     printf '\033[31mFAILED\033[0m — %d gate(s) failed\n' "$failures" >&2
