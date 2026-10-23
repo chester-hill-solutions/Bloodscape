@@ -969,7 +969,7 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(payload["click_count"] as? Int, 2)
     }
 
-    /// The typing result reports how many character events were sent — a fact about the *action*, not a
+    /// The typing result reports how many characters were sent as key events — a fact about the *action*, not a
     /// promise about the page — beside the page-authored handle and role.
     func testTypeTextResultCarriesTheSentCountAndIsPageContent() throws {
         let typing = AgentPageTyping(handle: "eh_4", role: "textbox", characterCount: 5)

@@ -314,35 +314,36 @@ public enum ToolCatalog {
         // returns now that the read has a path — see `AgentSurfaceHost.readPageText`.
     ]
 
-    /// Everything this surface serves: the read-only tools, then the acting verbs.
-    ///
-    /// The two arrays stay separate and this is only their concatenation, so `readOnly` keeps meaning
-    /// what its name says while a server that wants the whole surface has one list to serve. Order is
-    /// `readOnly` followed by `acting`, and is part of the contract `tools/list` returns.
     /// Tools whose descriptor is kept but which are **not served**.
     ///
     /// The command side has carried a set like this since the menus were caught drawing 26 unimplemented
     /// items *enabled* (`CommandCatalog.unimplemented`); this is the same idea on the tool side, and for the
     /// same reason: a surface that offers something it cannot do teaches its caller to distrust the surface.
     ///
-    /// `type_text` is here because it **reports success and delivers nothing**. It sends CEF key events, and a
-    /// live gate walk found the page observing none at all — not on the field, not on the document, not even
-    /// untrusted — while a synthetic mouse click in the same session produced a trusted event. Four hypotheses
-    /// were then tested against a running browser and eliminated: the event type (`KEYEVENT_RAWKEYDOWN` and
-    /// `KEYEVENT_KEYDOWN` both deliver nothing), the payload (a key-down carrying its character changes
-    /// nothing), DOM focus (`activeElement` was the target field), and the app being off-key (the window was
-    /// confirmed frontmost). What survives is that CEF's injected-key path does not reach the renderer in this
-    /// configuration.
+    /// **It is empty, and `type_text` is why it ever existed.** The verb reported success while delivering
+    /// nothing: its key events went through CEF's `SendKeyEvent`, and a live gate walk found the page
+    /// observing none at all — not on the field, not on the document, not even untrusted — while a synthetic
+    /// mouse click in the same session produced a trusted event. Six hypotheses about the event's *contents*
+    /// were tested against a running browser and eliminated (the event type, the payload, DOM focus, the
+    /// window being off-key, and finally the platform key code — an event built field for field like the
+    /// engine kit's own working construction still delivered nothing); the fault was the **path**. The
+    /// mechanism is now the path a real keystroke takes — an `NSEvent` built from the seam values and handed
+    /// to the window — and on a scratch instance the fixture's own instrumentation reported `value=hello` with
+    /// the full trusted sequence a real keystroke produces (`keydown → keypress → beforeinput → input →
+    /// keyup`) landing on its `text-field`. That is the demonstration the maintenance rule below requires, so
+    /// `type_text` left this set and is served.
     ///
-    /// Until that is understood, the honest answer is *"Unknown tool"* rather than a handle, a role and a
-    /// character count describing an action that did not happen. Nothing else changes: the descriptor and the
-    /// engine code stay, so the fix is a one-line deletion from this set.
-    ///
-    /// **Maintenance rule, the same as the commands':** delete the name from this set when typing
-    /// demonstrably reaches a page; delete the descriptor from `acting` if the spike is abandoned instead.
-    public static let unimplemented: Set<String> = ["type_text"]
+    /// **Maintenance rule, the same as the commands':** add a name here when a served verb is found to report
+    /// an action that did not happen; delete it when the verb demonstrably reaches a page; delete the
+    /// descriptor from `acting` if the spike is abandoned instead. The set stays even empty, because it is
+    /// where such a verb goes — the alternative is a verb quietly left in `tools/list` while it lies.
+    public static let unimplemented: Set<String> = []
 
     /// Everything the MCP server will serve, in the documented order.
+    ///
+    /// The two arrays stay separate and this is only their concatenation, so `readOnly` keeps meaning what its
+    /// name says while a server that wants the whole surface has one list to serve. Order is `readOnly`
+    /// followed by `acting`, and is part of the contract `tools/list` returns.
     ///
     /// The filter is the whole enforcement: `MCPServer` refuses any name it was not handed, so a tool that is
     /// absent here answers "Unknown tool" and cannot be called at all.

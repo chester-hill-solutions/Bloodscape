@@ -2565,11 +2565,13 @@ extension BrowserController: AgentPageActing {
 
     /// Types `text` into the element a handle addresses, one character at a time.
     ///
-    /// Focus is taken by clicking the element's re-derived box before anything is typed, because a
-    /// character event goes to whatever the page has focused and an unfocused page drops all of them. Each
-    /// character of `text` then becomes **CEF's documented text-input sequence** — a raw key-down, the
-    /// character event, and a key-up — rather than a lone character event: the lone character event was
-    /// what shipped before and the page observed nothing at all.
+    /// Focus is taken by clicking the element's re-derived box before anything is typed, because a key is
+    /// delivered to whatever the window's first responder is and an unfocused page drops it. Each character
+    /// of `text` then becomes **one key-down, carrying that character, and one key-up** — which is a real
+    /// keystroke's shape, and the shape the backend can actually deliver: a key press and the text it
+    /// inserts are a single event in AppKit, so there is no separate character event to send (see
+    /// ``EngineKeyEvent``). Sending one, as this verb used to, was a call that asked a backend for a phase
+    /// the platform does not have.
     /// The count actually sent is carried back, and the limits of the character-carrying path are
     /// documented on ``AgentPageActing`` rather than enforced here.
     public func agentTypeText(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
@@ -2581,33 +2583,26 @@ extension BrowserController: AgentPageActing {
         var sent = 0
         for character in text {
             // Non-ASCII is sent as characters too — the limit is documented, not enforced by dropping or
-            // folding what the caller asked to type, which would be the silent mangling to avoid. The key
-            // codes are derived from the character so the key-down that opens the sequence names a real key
-            // instead of 0; see `keyCode(for:)` and `nativeKeyCode(for:)`.
-            let keyCode = Self.keyCode(for: character)
+            // folding what the caller asked to type, which would be the silent mangling to avoid. The
+            // **platform** key code is derived from the character so the key-down names a real key instead
+            // of 0; see `nativeKeyCode(for:)`. There is no DOM key code alongside it: the delivered
+            // `NSEvent` has no field for one, and Chromium derives the DOM key from the platform code (see
+            // ``EngineKeyEvent``).
             let nativeKeyCode = Self.nativeKeyCode(for: character)
-            // Attempt four, and every step is a live measurement rather than a preference:
-            //   * sent as `KEYEVENT_RAWKEYDOWN` the page recorded nothing at all, so this uses `KEYEVENT_KEYDOWN`
-            //     — the phase the engine kit's own working key path sends.
-            //   * the key-down carries the character, because the seam's own doc says `character` is empty only
-            //     for a keyUp and for the key-down of a *control* key; and the kit sets it from `event.characters`
-            //     on its key-down. Sending it empty contradicted that contract.
-            //   * the event carries the **platform** key code as well as the DOM one. Comparing this path field
-            //     by field against the kit's working `makeKeyEvent`, the platform code was the only field the two
-            //     did not agree on — the kit always sets it, and this path always sent 0. See `nativeKeyCode(for:)`.
-            // A real keystroke makes the page log `keydown → keypress → beforeinput → input → keyup`. Anything
-            // less means the renderer never received the event — which a synthetic mouse click in the same
-            // session does not suffer from, and that asymmetry is the whole of this bug.
+            // The sequence, and why it is this one: the backend builds an `NSEvent` and hands it to the
+            // window, so what it needs is what a real keystroke carries — the pressed key's **platform**
+            // code and the character it produced. `SendKeyEvent`, which took a DOM (`windows_key_code`)
+            // code and a separate character phase, is not the path this browser's renderer listens on: it
+            // was measured delivering nothing twice, once with an event built field-for-field like the
+            // engine kit's own working path. So the key-down carries the character, and the key-up carries
+            // none — a real keystroke makes the page log `keydown → keypress → beforeinput → input →
+            // keyup`, and AppKit derives the middle three from the key-down.
             tab.sendKey(EngineKeyEvent(
-                kind: .keyDown, character: String(character), keyCode: keyCode,
+                kind: .keyDown, character: String(character),
                 nativeKeyCode: nativeKeyCode, modifiers: []
             ))
             tab.sendKey(EngineKeyEvent(
-                kind: .char, character: String(character), keyCode: keyCode,
-                nativeKeyCode: nativeKeyCode, modifiers: []
-            ))
-            tab.sendKey(EngineKeyEvent(
-                kind: .keyUp, character: "", keyCode: keyCode,
+                kind: .keyUp, character: "",
                 nativeKeyCode: nativeKeyCode, modifiers: []
             ))
             sent += 1
@@ -2622,53 +2617,6 @@ extension BrowserController: AgentPageActing {
             summary: "typed \(sent) character\(sent == 1 ? "" : "s") into the \(element.role)"
         )
         return AgentPageTyping(handle: handle, role: element.role, characterCount: sent)
-    }
-
-    /// The DOM / virtual key code (`windows_key_code`) for a character being typed, or `0` when none can be
-    /// derived from the character alone.
-    ///
-    /// Derived from the character's **uppercased ASCII** scalar, and that is not invented here: it is exactly
-    /// what the engine kit's own macOS key conversion does for a printable key (`CefSwiftUI`'s
-    /// `CefKeyCodes.windowsKeyCode` falls back to the uppercased code point below 128). VK_A…VK_Z are
-    /// 0x41…0x5A and VK_0…VK_9 are 0x30…0x39, so an ASCII letter, digit, space or punctuation character
-    /// names its own virtual key.
-    ///
-    /// The control and function keys are the exception, and the character scalar cannot reach them: Return,
-    /// Tab and Escape are below 0x20 and the arrows are in the 0xF700 function-key range, so the scalar rule
-    /// would answer `0` — a value Chromium cannot identify. Their DOM codes are read from the engine kit's own
-    /// table of keys that *do not* map by character (`CefSwiftUI`'s `CefMetalHostView+Input.swift`, the
-    /// `CefKeyCodes.specialKeys` dictionary, mac key code → Windows VK code), quoted here rather than
-    /// re-derived.
-    ///
-    /// A character with no such scalar — non-ASCII, or a control character with no key — yields `0` rather
-    /// than a value invented from nothing; the key code is the *DOM* key, and CEF ignores it on the character
-    /// event either way.
-    private static func keyCode(for character: Character) -> Int {
-        // Control and function keys first, because they are below 0x20 or above 0x7E and the scalar rule
-        // below cannot name them. Each value mirrors the kit's `specialKeys` entry for the same key; the
-        // character in the pattern is what AppKit's `NSEvent.characters` carries for that key.
-        switch character {
-        case "\r", "\n": return 0x0D  // Return          → VK_RETURN
-        case "\t": return 0x09  // Tab             → VK_TAB
-        case "\u{1B}": return 0x1B  // Escape          → VK_ESCAPE
-        case "\u{7F}": return 0x08  // Delete (Backspace) → VK_BACK
-        case "\u{F728}": return 0x2E  // NSDeleteFunctionKey (ForwardDelete) → VK_DELETE
-        case "\u{F700}": return 0x26  // NSUpArrowFunctionKey    → VK_UP
-        case "\u{F701}": return 0x28  // NSDownArrowFunctionKey  → VK_DOWN
-        case "\u{F702}": return 0x25  // NSLeftArrowFunctionKey  → VK_LEFT
-        case "\u{F703}": return 0x27  // NSRightArrowFunctionKey → VK_RIGHT
-        case "\u{F729}": return 0x24  // NSHomeFunctionKey       → VK_HOME
-        case "\u{F72B}": return 0x23  // NSEndFunctionKey        → VK_END
-        case "\u{F72C}": return 0x21  // NSPageUpFunctionKey     → VK_PRIOR
-        case "\u{F72D}": return 0x22  // NSPageDownFunctionKey   → VK_NEXT
-        default: break
-        }
-        let uppercased = String(character).uppercased()
-        guard uppercased.unicodeScalars.count == 1, let scalar = uppercased.unicodeScalars.first else { return 0 }
-        // Printable ASCII only: below 0x20 are control characters, and 0x7F is DELETE — neither has a
-        // printable virtual key derivable from its code point.
-        guard scalar.value >= 0x20, scalar.value < 0x7F else { return 0 }
-        return Int(scalar.value)
     }
 
     /// The platform key code (`native_key_code`) for a character being typed, or `0` when the character

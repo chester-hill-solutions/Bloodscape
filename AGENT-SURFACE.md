@@ -779,13 +779,18 @@ honest way to ship it behind a flag.
    act family cannot drive a tab in the background. **Reading is deliberately *not* gated this way**: it works
    on a tab nothing is showing.
 
-   **`type_text` is declared and not served, and that is the second correction.** Its key events never reach the
-   renderer: the page observes no key event at all — not on the target field, not on the document, not even
-   untrusted — while a synthetic mouse `click` in the same session produces a trusted event. Four hypotheses
-   were eliminated against a running browser (the event type, the payload, DOM focus, and the window not being
-   key), so rather than reporting *"Typed N characters"* for an action the page never saw, the name is withheld
-   from `tools/list` (`ToolCatalog.unimplemented`) and answers *"Unknown tool"*. `click` is unaffected and is
-   measured end to end.
+   **`type_text` was withheld, and is served now — the second correction's tail.** Its key events first
+   delivered nothing: the page observed no key event at all — not on the target field, not on the document, not
+   even untrusted — while a synthetic mouse `click` in the same session produced a trusted event. Hypotheses
+   about the event's *contents* were eliminated against a running browser (the event type, the payload, DOM
+   focus, the window not being key, and finally the platform key code), so rather than reporting *"Typed N
+   characters"* for an action the page never saw, the name was withheld from `tools/list`
+   (`ToolCatalog.unimplemented`) and answered *"Unknown tool"*. **The cause was the route, not the event:** CEF's
+   `SendKeyEvent` does not reach this **windowed** renderer, while the same keystroke delivered as an `NSEvent`
+   through the window's own `sendEvent(_:)` types — measured on a scratch instance, with the fixture's own
+   instrumentation reporting `value=hello` and the full trusted `keydown → keypress → beforeinput → input →
+   keyup` sequence on its `text-field`. So the verb is served (22 of 22), `ToolCatalog.unimplemented` is empty,
+   and `click`'s measurement is unaffected.
 6. **Distilled DOM + `get_page_text`.** Token-efficient content for agents. **Landed** as
    `get_distilled_dom`: title, lang, headings and links, on the console channel `get_page_text` proved —
    bounded by a **node** budget the *script* enforces rather than a byte cap in transit, because

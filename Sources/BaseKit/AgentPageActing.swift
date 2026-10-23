@@ -43,7 +43,7 @@ public struct AgentPageClick: Sendable, Equatable {
 public struct AgentPageTyping: Sendable, Equatable {
     public var handle: String
     public var role: String
-    /// How many character events were sent — one per character of the requested text.
+    /// How many characters were sent as key events — one key-down per character of the requested text.
     public var characterCount: Int
 
     public init(handle: String, role: String, characterCount: Int) {
@@ -159,11 +159,10 @@ public protocol AgentPageActing: AnyObject {
 
     /// Types `text` into the element a handle addresses, one character at a time.
     ///
-    /// Focus is taken by clicking the element's re-derived box, and then, **per character**, CEF's
-    /// documented text-input sequence is sent: a raw key-down, the character event, and a key-up. A lone
-    /// character event was what shipped before, and the page observed no key event at all — the seam could
-    /// not express the key-down that opens the sequence, which is why
-    /// ``EngineKeyEvent/Kind/rawKeyDown`` exists.
+    /// Focus is taken by clicking the element's re-derived box, and then, **per character**, one key-down
+    /// carrying that character and one key-up are sent — the shape of a real keystroke. A key press and the
+    /// text it inserts are a single event on the platform this seam serves, so there is no separate
+    /// character event to send; the backend that delivers the press is what inserts the text.
     ///
     /// Throws ``AgentPageActionError`` exactly as ``agentClick(itemID:handle:clickCount:)`` does, including
     /// `notDisplayed`: input is only delivered to a pane's selected tab in the window's active space.

@@ -54,24 +54,26 @@ final class EngineTabDefaultsTests: XCTestCase {
         let tab = DefaultTab()
         // There is deliberately nothing to observe: a no-op that recorded or returned something would be the
         // claim this default exists to avoid.
-        tab.sendKey(EngineKeyEvent(kind: .char, character: "a", keyCode: 0, modifiers: []))
+        tab.sendKey(EngineKeyEvent(kind: .keyDown, character: "a", modifiers: []))
         tab.sendClick(at: EnginePoint(x: 10, y: 20), clickCount: 1)
     }
 
-    /// S27: the seam carries a **platform** key code alongside the DOM one, and its default is `0`. That
-    /// default is what keeps every existing call site compiling and lets a backend or caller with no platform
-    /// code say so honestly, so this pins both halves: the absence is `0` when nothing is given, and a value
-    /// that *is* given crosses the seam unaltered and takes part in the event's identity.
+    /// S27: the seam carries a **platform** key code, and its default is `0`. That default is what keeps a
+    /// caller with no platform code compiling while letting it say so honestly, so this pins both halves: the
+    /// absence is `0` when nothing is given, and a value that *is* given crosses the seam unaltered and takes
+    /// part in the event's identity.
+    ///
+    /// The DOM key code that used to sit beside it is gone: the delivered `NSEvent` has no field for one, so
+    /// nothing read it (see ``EngineKeyEvent``).
     func testAPlatformKeyCodeIsCarriedAndDefaultsToNone() {
-        let unnamed = EngineKeyEvent(kind: .keyDown, character: "h", keyCode: 0x48, modifiers: [])
+        let unnamed = EngineKeyEvent(kind: .keyDown, character: "h", modifiers: [])
         XCTAssertEqual(unnamed.nativeKeyCode, 0, "a caller that names no platform key says so with 0")
 
         let named = EngineKeyEvent(
-            kind: .keyDown, character: "h", keyCode: 0x48, nativeKeyCode: 0x04, modifiers: []
+            kind: .keyDown, character: "h", nativeKeyCode: 0x04, modifiers: []
         )
         XCTAssertEqual(named.nativeKeyCode, 0x04, "the platform key code crosses the seam unaltered")
-        XCTAssertEqual(named.keyCode, 0x48, "and the DOM key code is still carried beside it")
-        XCTAssertNotEqual(unnamed, named, "the two codes are part of the event, so the event compares on them")
+        XCTAssertNotEqual(unnamed, named, "the code is part of the event, so the event compares on it")
     }
 
     /// W5: the box re-derivation default is honest too. A backend that cannot measure an element reports

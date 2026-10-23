@@ -61,6 +61,15 @@ let package = Package(
             dependencies: ["AgentSurface", "BaseKit", "EngineBridge"]
         ),
 
+        // The CEF layer's own test target. It depends on `CefEngine` — and so on CefKit — but the tests
+        // here exercise only the **pure** event construction, which is AppKit and seam values, so no CEF
+        // code runs and no runtime is loaded. The *delivery* into CEF's renderer cannot be asserted from a
+        // process without a real browser; that half is verified live.
+        .testTarget(
+            name: "CefEngineTests",
+            dependencies: ["CefEngine", "EngineBridge"]
+        ),
+
         .testTarget(
             name: "BaseKitTests",
             dependencies: ["BaseKit", "EngineBridge"]

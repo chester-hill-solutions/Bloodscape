@@ -43,75 +43,71 @@ public struct EngineKeyModifiers: OptionSet, Sendable {
 
 /// One keyboard event for a page, expressed in the seam's terms.
 ///
-/// A single type covers all four of CEF's key phases rather than four methods, because the phase is
-/// the *least* interesting thing about a key and the fields are the same for each:
+/// A single type covers every key phase rather than one method per phase, because the phase is the
+/// *least* interesting thing about a key and the fields are the same for each:
 ///
-///   * ``Kind/rawKeyDown`` — a physical key pressed, **without** producing a character. This is the
-///     phase that opens CEF's documented text-input sequence (`rawKeyDown → char → keyUp`); the seam
-///     could not express it before, so a text-input path could send a lone character event with no
-///     key-down before it. ``keyCode`` carries it.
-///   * ``Kind/char`` — a character inserted. This is the event that types text; ``character`` carries
-///     it and the key code is ignored.
-///   * ``Kind/keyDown`` — a physical key pressed whose press is expected to produce a character; kept
-///     distinct from ``Kind/rawKeyDown`` because the two are different CEF event types and a backend
-///     must be able to say which one it means rather than have the seam guess.
+///   * ``Kind/rawKeyDown`` — a physical key pressed, **without** producing a character: ``character``
+///     is empty, so the page sees the press and nothing is inserted. ``nativeKeyCode`` names it.
+///   * ``Kind/keyDown`` — a physical key pressed **whose press produces a character**: ``character``
+///     carries what the press inserts. This is what types text.
 ///   * ``Kind/keyUp`` — a physical key released, which is what a page's `keyup` listener sees.
 ///
-/// Two key codes cross the seam, because a key's identity is two facts and CEF's key event carries
-/// both. The names say "key code" rather than naming a CEF field so the seam does not mention the
-/// backend at all — what each one *means* is underneath.
+/// There used to be a fourth phase, ``Kind/char`` — a character inserted as its own event. It is gone,
+/// and the reason is a fact about the platforms this seam serves rather than tidiness: a key press and
+/// the text it inserts are **one** event there (a key-down carries its characters, and the text is
+/// derived from that key-down). A separate character event therefore carried nothing the key-down did
+/// not, and a backend could only have implemented it by inventing a phase the platform does not have —
+/// a call that does nothing, which is a lie with a method signature. So the seam says what a keystroke
+/// *is* instead of naming a phase of one backend's internal pipeline.
 ///
-///   * ``keyCode`` is the **DOM / virtual key code** — the value CEF's `windows_key_code` field
-///     carries and the one Chromium uses to decide which key a page saw. It is derived from the
-///     character, so two physical keys that type the same character report the same value.
-///   * ``nativeKeyCode`` is the **platform** key code — on macOS the hardware virtual key code
-///     (`NSEvent.keyCode`), which names the physical key rather than the character it produces. It is
-///     the value CEF's `native_key_code` field carries, and it is **not** derivable from ``keyCode``,
-///     which is why it is carried separately rather than recovered underneath.
+/// One key code crosses the seam: ``nativeKeyCode``, the **platform** key code — on macOS the hardware
+/// virtual key code (`NSEvent.keyCode`), which names the physical key rather than the character it
+/// produces. It is what a real keystroke's own event holds, and a backend takes it from the caller
+/// rather than inventing it.
+///
+/// There used to be a second, **DOM / virtual** key code (CEF's `windows_key_code`), derived from the
+/// character. It is gone because the delivery a keystroke actually takes on this platform has no field
+/// for it: an `NSEvent` names the physical key, and Chromium derives the DOM key from that code —
+/// exactly as the engine kit's own working key path leaves the DOM code to its conversion table rather
+/// than taking it from the event. A value no backend reads is carried for the sake of a pipeline that
+/// does not exist, so the seam says one key code — the one a keystroke actually has — rather than two,
+/// one of which was always ignored.
 ///
 /// ``character`` is what the event inserts, and is empty for a key that inserts nothing (every `keyUp`,
-/// a `rawKeyDown`, and a `keyDown` for a control key). It is a `String` rather than a `Character` so an
-/// empty value is as ordinary as a non-empty one, which is what "this key inserts nothing" has to be
-/// able to say.
+/// every ``Kind/rawKeyDown``, and a ``Kind/keyDown`` for a control key). It is a `String` rather than a
+/// `Character` so an empty value is as ordinary as a non-empty one, which is what "this key inserts
+/// nothing" has to be able to say.
 public struct EngineKeyEvent: Sendable, Equatable {
     /// Which phase of a keystroke this is.
     public enum Kind: Sendable {
-        /// A key pressed without producing a character — the phase that opens a text-input sequence.
+        /// A key pressed without producing a character — a key-down whose ``character`` is empty.
         case rawKeyDown
-        /// A physical key pressed whose press is expected to produce a character.
+        /// A physical key pressed whose press produces a character; ``character`` carries it.
         case keyDown
         case keyUp
-        case char
     }
 
     public var kind: Kind
-    /// What this event inserts into the page — a single character for ``Kind/char``, empty for a key
-    /// that inserts nothing.
+    /// What this event inserts into the page — empty for a key that inserts nothing.
     public var character: String
-    /// The DOM / virtual key code (CEF's `windows_key_code`); ignored by ``Kind/char``.
-    public var keyCode: Int
-    /// The platform key code (CEF's `native_key_code`) — on macOS the hardware virtual key code from
-    /// `NSEvent.keyCode`; ignored by ``Kind/char``.
+    /// The platform key code — on macOS the hardware virtual key code from `NSEvent.keyCode`.
     ///
-    /// Separate from ``keyCode`` because the two answer different questions: this names the physical
-    /// key, where ``keyCode`` names the DOM key the character produces. `0` means "this event carries no
-    /// platform code" — the honest answer for a caller that cannot name a key, rather than a value
-    /// invented from nothing. It has a default only so an event that has no platform code need not
-    /// restate the absence; a caller that *can* name the key should, because the engine kit's own
-    /// working key path always sets this field from the event.
+    /// It names the physical key, which is what a keystroke's own event holds; `0` means "this event
+    /// carries no platform code" — the honest answer for a caller that cannot name a key, rather than a
+    /// value invented from nothing. It has a default only so an event that has no platform code need not
+    /// restate the absence; a caller that *can* name the key should, because it is what makes the
+    /// delivered event a real press rather than an unnamed one.
     public var nativeKeyCode: Int
     public var modifiers: EngineKeyModifiers
 
     public init(
         kind: Kind,
         character: String,
-        keyCode: Int,
         nativeKeyCode: Int = 0,
         modifiers: EngineKeyModifiers
     ) {
         self.kind = kind
         self.character = character
-        self.keyCode = keyCode
         self.nativeKeyCode = nativeKeyCode
         self.modifiers = modifiers
     }

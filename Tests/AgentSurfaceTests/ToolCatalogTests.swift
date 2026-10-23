@@ -279,18 +279,25 @@ final class ToolCatalogTests: XCTestCase {
         )
     }
 
-    /// A tool can be **declared and not served**. `type_text` is: it reported success while the renderer
-    /// received nothing (see `ToolCatalog.unimplemented`). The descriptor stays so the roadmap remains
-    /// visible, and the name must not appear in `tools/list` — an agent cannot be misled by a verb it cannot
-    /// see. This test is what keeps those two facts from drifting apart.
-    func testADeclaredButUnservedToolIsKeptOutOfTheCatalogue() {
+    /// `type_text` **is served now**, and this pins the two facts that must not drift: the descriptor stays
+    /// declared *and* the name is out of the withheld set. What moved it was a **measurement, named**: on a
+    /// scratch instance the fixture's own instrumentation reported `value=hello` with the full trusted
+    /// keystroke sequence (`keydown → keypress → beforeinput → input → keyup`) landing on its `text-field`,
+    /// through the window's own delivery of an `NSEvent` — the path a real keystroke takes. That is the
+    /// demonstration `ToolCatalog.unimplemented`'s maintenance rule requires, so the set is empty. The loop
+    /// below is the set's guard for the day a verb has to go back in.
+    func testTypeTextIsServedAndTheWithheldSetIsEmpty() {
         XCTAssertTrue(
             ToolCatalog.acting.contains { $0.name == "type_text" },
-            "the descriptor stays declared, so the fix is a deletion from `unimplemented` rather than a rewrite"
+            "the descriptor stays declared; the verb is a capability, not a spike to delete once it works"
         )
-        XCTAssertFalse(
+        XCTAssertTrue(
             ToolCatalog.all.contains { $0.name == "type_text" },
-            "and it must not be served while it cannot do what its description says"
+            "and it is served, because typing was measured reaching a page"
+        )
+        XCTAssertTrue(
+            ToolCatalog.unimplemented.isEmpty,
+            "nothing is withheld: a measured-working verb is not left in this set 'to be safe'"
         )
         for name in ToolCatalog.unimplemented {
             XCTAssertTrue(
@@ -326,19 +333,20 @@ final class ToolCatalogTests: XCTestCase {
     }
 
     /// The pane structure SP7 exposes rides in payloads that already exist; it adds **no tool**, and
-    /// this pins that. The served count is 21 of 22 declared because `type_text` is withheld — a
-    /// number a change to the surface must move deliberately rather than by accident.
+    /// this pins that. The served count is **22 of 22 declared** since `type_text` stopped being withheld
+    /// (that measurement is named on `testTypeTextIsServedAndTheWithheldSetIsEmpty`) — a number a change to
+    /// the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
             ToolCatalog.readOnly.count + ToolCatalog.acting.count, 22,
             "22 tools are declared (11 read-only + 11 acting)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 21,
-            "21 are served: SP7 reports the arrangement and shares inside existing payloads, so a change here is a new tool arriving unannounced"
+            ToolCatalog.all.count, 22,
+            "all 22 are served: SP7 reports the arrangement and shares inside existing payloads, and the last withheld verb types now, so a change here is a new tool arriving unannounced"
         )
-        XCTAssertEqual(ToolCatalog.unimplemented, ["type_text"], "the one withheld tool is still the only one")
-        XCTAssertFalse(ToolCatalog.all.contains { $0.name == "type_text" }, "and it must not be re-enabled")
+        XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
+        XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
     }
 
     func testEveryActingToolNameIsLowercaseSnakeCase() {

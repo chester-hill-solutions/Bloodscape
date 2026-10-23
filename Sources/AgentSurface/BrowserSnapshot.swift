@@ -681,7 +681,7 @@ public enum BrowserSnapshot {
         var tab_id: String
         var handle: String
         var role: String
-        /// How many character events were sent — not a promise about what the page received.
+        /// How many characters were sent as key events — not a promise about what the page received.
         var characters: Int
     }
 

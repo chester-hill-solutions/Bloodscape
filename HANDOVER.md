@@ -179,7 +179,7 @@ Five invariants, each of which is **enforced by something that runs**, not by co
 
 ## 3. State, measured
 
-Repo: 49 commits, 81 source files (~21.8k lines), 69 test files, **895 tests green** (`check.sh`), **21 MCP
+Repo: 54 commits, 81 source files (~22.0k lines), 70 test files, **904 tests green** (`check.sh`), **22 MCP
 tools served of 22 declared**, **8 event types**. Measured at HEAD; at the end of Wave 2 (§8) this read
 40 commits / 78 files / 63 test files / 843 tests. The test figure is kept honest by `check.sh`, which
 compares README's stated count against the count derived from the sources.
@@ -189,7 +189,7 @@ compares README's stated count against the count derived from the sources.
 | Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view (a row or a column, per space), pane focus (⌥⌘↑/↓), **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
-| Agent surface | **21 tools served** of 22 declared (`type_text` is declared and withheld — §4.N); tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Agent surface | **22 tools served** of 22 declared; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
 | Events | `GET /mcp` SSE, 8 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
@@ -428,8 +428,8 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### N. The agent surface (the differentiator)
 
-- **Now:** 21 tools served of 22 declared (11 read-only + 11 acting; `type_text` is declared and **not served**,
-  §4.N), including `get_distilled_dom`, `get_element_handles`, `click` and `wait_for_navigation`, the L0
+- **Now:** 22 tools served of 22 declared (11 read-only + 11 acting), including `get_distilled_dom`,
+  `get_element_handles`, `click`, `type_text` and `wait_for_navigation`, the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
   SSE event stream (**8 events** — §5's vocabulary is now complete — profile-scoped), CDP opt-in, and profile
   isolation that has been **measured**. A security review exists with its findings on record.
@@ -476,15 +476,16 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   it is decoded from the workspace. So the two refusals are ordered and both honest: `noBrowser` (nothing has
   ever displayed it) precedes `notDisplayed` (it has a browser and its pane is not showing). `noBrowser`'s
   advice is true — navigating a browserless tab does create one.
-- **`type_text` does not type, and is therefore declared but not served.** Its key events never reach the
+- **`type_text` did not type, so it was declared but not served.** (This is the state before the landing
+  below, kept because the landing was built on it.) Its key events never reach the
   renderer: the page observes **no key event at all** — not on the target field, not on the document, not even
   untrusted — while a synthetic mouse click in the same session produces a trusted one. Four hypotheses were
   eliminated against a running browser: the event type (`RAWKEYDOWN` and `KEYDOWN` both fail), the payload (a
   key-down carrying its character changes nothing), DOM focus (`activeElement` *was* the target field), and the
   app being off-key (the window was confirmed frontmost).
-  The sequence in the code is corrected to
+  The sequence in the code was corrected to
   `KEYDOWN → CHAR → KEYUP` with the character on the key-down, because that is closer to the kit's own working
-  path than what it replaced — but it is **unverified**, so the verb is withheld from `tools/list`
+  path than what it replaced — but it was **unverified**, so the verb was withheld from `tools/list`
   (`ToolCatalog.unimplemented`) rather than reporting *"Typed N characters"* for an action the page never saw.
   Non-ASCII and IME composition remain documented limits regardless. Separately, `sendClick` now takes the
   window's **first responder** — a real behavioural change inside the window that nobody has watched yet.
@@ -521,6 +522,33 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   not an established fact — checked, not assumed. The route worth testing follows from something already
   measured: an **OS-level keystroke does reach this renderer** once the view is first responder, so delivering a
   synthesised `NSEvent` to the host view is the next thing to try — in-process, not global synthetic input.
+- **The landing: it was the route, and the six hypotheses are now explained rather than merely exhausted.**
+  `sendKey` builds an `NSEvent` from the seam values and hands it to `window.sendEvent(_:)` — the window's own
+  delivery to its first responder, which *is* the path a real keystroke from the window server takes. CEF's
+  `SendKeyEvent` is gone from the tree, and the seam's separate `.char` phase is deleted because AppKit has no
+  character event: the key-down carries its text and AppKit derives the rest. **Measured on a scratch instance,
+  through the agent surface, with the app's own `click` and the app's own keys — the fixture page's own
+  instrumentation, verbatim:**
+  ```
+  type-result:  value=hello
+  keys-result:  keydown key=h trusted | keypress key=h trusted | beforeinput trusted | input trusted
+                | keyup key=Unidentified trusted | keydown key=e trusted | ... (all five characters)
+  doc-keys:     keydown key=h target=text-field | keypress key=h target=text-field | ...
+  ```
+  That is the full sequence a real keystroke produces, every event trusted, landing on the right element: the
+  `value=hello` is the outcome, the sequence is the evidence that it is real input rather than a script. **Why
+  the six contents hypotheses died together and the route is what mattered:** the event's *contents* were already
+  identical to the kit's own working construction, field for field, and `SendKeyEvent` still delivered nothing
+  to this **windowed** browser; delivering the same keystroke as an `NSEvent` types. The platform key code added
+  in attempt four is **required** by this path — an `NSEvent` has no DOM code — but carrying it alone changed
+  nothing, and that is exactly how the route was isolated: the field was present and the delivery was still
+  absent. The now-dead DOM key code (`EngineKeyEvent.keyCode`, the character-derived `windows_key_code`) was
+  then **deleted** — no backend read it, because the delivered event has no slot for it and Chromium derives the
+  DOM key from the platform code. `type_text` is served (`ToolCatalog.unimplemented` is empty), and `sendKey`'s
+  construction is pinned by unit tests in `CefEngineTests`; the delivery itself is the live measurement above.
+  One imperfection is recorded rather than hidden, as its own owed row in [`PIPELINE.md`](PIPELINE.md): the
+  fixture's `keyup key=Unidentified` — ours arrives with no character on the key-up because the seam sends an
+  empty `character` for `.keyUp`, where a real browser reports the character there.
 - **Missing and required, in order of what makes it *useful*:**
   - **L1/L2 detection** (plan/execute separation, local injection classifiers) and the **eval harness in
     CI** with the rule that every payload that ever works becomes a permanent test — **and L3 confirmation

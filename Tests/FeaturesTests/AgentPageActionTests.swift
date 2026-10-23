@@ -10,7 +10,7 @@ import Testing
 ///
 /// The engine here is the fake, so this covers the **seam**: which tab may be acted on, that the box is
 /// re-derived rather than taken from an earlier read, that a stale handle is refused rather than turned into
-/// a guessed position, and that typing sends one character event per character. The CEF half — turning these
+/// a guessed position, and that typing sends a key-down carrying each character. The CEF half — turning these
 /// two seam calls into real mouse and key events through Chromium's input pipeline — can only be exercised
 /// against a real browser, and is verified live instead.
 ///
@@ -110,11 +110,11 @@ struct AgentPageActionTests {
         }
     }
 
-    /// The characters a typing action sent, taken from the **character** events only — the raw key-downs
-    /// and key-ups that bracket them carry no character.
+    /// The characters a typing action sent, taken from the **key-down** events — the phase a real keystroke
+    /// carries its text on. The key-ups that follow carry none.
     private func typedCharacters(_ tab: FakeEngineTab) -> [String] {
         tab.calls.compactMap { call in
-            if case .sendKey(let event) = call, event.kind == .char { return event.character }
+            if case .sendKey(let event) = call, event.kind == .keyDown { return event.character }
             return nil
         }
     }
@@ -128,11 +128,11 @@ struct AgentPageActionTests {
         }
     }
 
-    /// The `(DOM code, platform code)` pair each key-down carried — the two halves of a key's identity, in the
-    /// order the seam declares them. Read from the key-down rather than the character event because that is
-    /// the phase that carries a key's identity.
-    private func keyDownCodePairs(_ tab: FakeEngineTab) -> [(keyCode: Int, nativeKeyCode: Int)] {
-        keyEvents(tab).filter { $0.kind == .keyDown }.map { ($0.keyCode, $0.nativeKeyCode) }
+    /// The platform key code each key-down carried, in the order the keys were sent. Read from the key-down
+    /// because that is the phase that carries a key's identity, and it is the only key code the seam carries:
+    /// the delivered `NSEvent` has no DOM-code field and Chromium derives the DOM key from this one.
+    private func keyDownNativeCodes(_ tab: FakeEngineTab) -> [Int] {
+        keyEvents(tab).filter { $0.kind == .keyDown }.map(\.nativeKeyCode)
     }
 
     // MARK: Clicking — the re-derivation is the point
@@ -223,7 +223,7 @@ struct AgentPageActionTests {
 
     // MARK: Typing — focus, then one character per character
 
-    @Test("typing clicks the element to focus it, then sends one character event per character")
+    @Test("typing clicks the element to focus it, then sends one key-down per character")
     func typingSendsOneCharacterPerCharacter() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
@@ -266,18 +266,16 @@ struct AgentPageActionTests {
         #expect(typedCharacters(tab) == ["c", "a", "f", "é"], "each character survives verbatim into its own event")
     }
 
-    /// What `type_text` **sends**, at the seam — and deliberately not a claim that it works.
+    /// What `type_text` **sends**, at the seam. The delivered half is now measured: on a scratch instance the
+    /// fixture reported `value=hello` and the full trusted sequence a real keystroke produces
+    /// (`keydown → keypress → beforeinput → input → keyup`) landing on its `text-field`, through the window's
+    /// own delivery of an `NSEvent`. So the verb is **served** — this test's job is only to pin the shape the
+    /// controller asks the backend for, so a later change to it is visible rather than silent.
     ///
-    /// A live gate walk found the page observing no key event at all, so the verb is withheld from
-    /// `tools/list` (`ToolCatalog.unimplemented`). Four hypotheses were eliminated before that decision (the
-    /// event type, the payload, DOM focus, and the window being off-key); this sequence is where the search
-    /// stopped — a key-down carrying the character, then the character, then a key-up. That is what the engine
-    /// kit's own working key path does, and what the seam's documentation implies: `character` is empty only
-    /// for a key-up and for the key-down of a *control* key.
-    ///
-    /// So this test pins **the shape we send**, which makes a later change to it visible. Whether it types is
-    /// unverified, and nothing in this suite can make it verified.
-    @Test("typing sends a key-down carrying the character, the character, then a key-up, per character")
+    /// The shape is a key-down carrying the character, then a key-up. There is no separate character event:
+    /// on AppKit the key-down inserts the text, so a character phase would be a call that does nothing (see
+    /// ``EngineKeyEvent``).
+    @Test("typing sends a key-down carrying the character, then a key-up, per character")
     func typingSendsTheKeySequence() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
@@ -289,56 +287,29 @@ struct AgentPageActionTests {
         _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "hi")
 
         #expect(
-            keyEvents(tab).map(\.kind) == [.keyDown, .char, .keyUp, .keyDown, .char, .keyUp],
-            "each character is a key-down, a character and a key-up"
-        )
-        #expect(
-            keyEvents(tab).filter { $0.kind == .char }.map(\.character) == ["h", "i"],
-            "the character events carry the text"
+            keyEvents(tab).map(\.kind) == [.keyDown, .keyUp, .keyDown, .keyUp],
+            "each character is a key-down and a key-up — no separate character phase"
         )
         #expect(
             keyEvents(tab).filter { $0.kind == .keyDown }.map(\.character) == ["h", "i"],
-            "so does the key-down: the kit sets it from `event.characters`, and sending it empty contradicted the seam's own doc"
+            "the key-down carries the text, which is how a real keystroke inserts it"
         )
         #expect(
             keyEvents(tab).filter { $0.kind == .keyUp }.allSatisfy { $0.character.isEmpty },
             "the key-up carries no character, because a key-up inserts nothing"
         )
-        // VK_H = 0x48, VK_I = 0x49 — the uppercased ASCII code point, matching the engine kit's own mac
-        // conversion for a printable key.
-        #expect(
-            keyEvents(tab).map(\.keyCode) == [0x48, 0x48, 0x48, 0x49, 0x49, 0x49],
-            "the key-down (and the events around it) name the real DOM key rather than 0"
-        )
     }
 
-    /// The character derivation, directly, for the shapes an agent types: a letter is its uppercased code
-    /// point, and a character with no printable ASCII key is 0 rather than an invented value.
-    @Test("the derived key code is the uppercased ASCII code point, and 0 when there is none")
-    func derivedKeyCodes() async throws {
-        let harness = makeController()
-        giveTheTabABrowser(harness)
-        let tab = harness.engine.createdTabs[0]
-        tab.elementBoxSlots = [
-            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
-        ]
+    // MARK: The platform key code — the one key code the seam carries
 
-        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "aZ7 é")
-
-        let codes = keyEvents(tab).filter { $0.kind == .keyDown }.map(\.keyCode)
-        // a→0x41, Z→0x5A, 7→0x37, space→0x20, é→0 (not printable ASCII, so no derivable DOM key).
-        #expect(codes == [0x41, 0x5A, 0x37, 0x20, 0])
-    }
-
-    // MARK: The platform key code — S27's missing field
-
-    /// Each key-down now carries a platform key code as well as the DOM one, taken from Apple's own ANSI/US
-    /// virtual key constants. The two are asserted together because the fix's whole claim is that *both* code
-    /// the same key: a path that sent the DOM code and left the platform code at 0 was the state before this.
+    /// Each key-down carries a platform key code, taken from Apple's own ANSI/US virtual key constants — the
+    /// code a real keystroke's `NSEvent` holds, and the one Chromium derives the DOM key from. There is no DOM
+    /// code on the seam to assert beside it; that field was deleted because the delivered event has no slot for
+    /// it and nothing read it (see ``EngineKeyEvent``).
     ///
     /// The constants used here are the same ones the controller uses (`Carbon.HIToolbox`'s `Events.h`), so the
     /// expected values are documented facts rather than the numbers the implementation happens to produce.
-    @Test("each key-down carries the ANSI/US platform key code for its character, beside the DOM code")
+    @Test("each key-down carries the ANSI/US platform key code for its character")
     func platformKeyCodesAreDerivedFromTheCharacter() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
@@ -352,20 +323,15 @@ struct AgentPageActionTests {
             itemID: harness.agentTab, handle: "eh_2", text: "h1 \r\u{F702}"
         )
 
-        let pairs = keyDownCodePairs(tab)
         #expect(
-            pairs.map(\.keyCode) == [0x48, 0x31, 0x20, 0x0D, 0x25],
-            "DOM codes: VK_H, VK_1, VK_SPACE, VK_RETURN, VK_LEFT (the kit's printable fallback, then its special table)"
-        )
-        #expect(
-            pairs.map(\.nativeKeyCode) == [kVK_ANSI_H, kVK_ANSI_1, kVK_Space, kVK_Return, kVK_LeftArrow],
+            keyDownNativeCodes(tab) == [kVK_ANSI_H, kVK_ANSI_1, kVK_Space, kVK_Return, kVK_LeftArrow],
             "platform codes: the ANSI/US positions for h, 1, space, Return and the left arrow"
         )
     }
 
     /// A character the mapping cannot place sends **no** platform code rather than a guessed one. `é` is not an
-    /// ANSI/US key at all; `!` has a DOM code (its code point, the kit's printable fallback) but no *unshifted*
-    /// key position, and naming Shift+1 without sending Shift would describe an event that never happened.
+    /// ANSI/US key at all; `!` is the shifted form of the 1 key, and naming Shift+1 without sending Shift would
+    /// describe an event that never happened.
     @Test("a character with no ANSI/US key sends no platform code rather than a guessed one")
     func unplaceableCharactersSendNoPlatformCode() async throws {
         let harness = makeController()
@@ -377,16 +343,14 @@ struct AgentPageActionTests {
 
         _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "é!")
 
-        let pairs = keyDownCodePairs(tab)
-        #expect(pairs.map(\.keyCode) == [0, 0x21], "é has no DOM key; ! still names its code point")
-        #expect(pairs.map(\.nativeKeyCode) == [0, 0], "neither places an unshifted ANSI/US key, so neither invents one")
+        #expect(keyDownNativeCodes(tab) == [0, 0], "neither places an unshifted ANSI/US key, so neither invents one")
     }
 
-    /// The derivation is a pure function of the character: the same character yields the same pair whether it
-    /// appears twice in one call or again in a later call. The pair is keyed on the character alone, so nothing
+    /// The derivation is a pure function of the character: the same character yields the same code whether it
+    /// appears twice in one call or again in a later call. The code is keyed on the character alone, so nothing
     /// here can drift with position or with the keys sent before it.
-    @Test("the same character produces the same pair of codes, in order and across calls")
-    func keyCodePairsAreNotOrderDependent() async throws {
+    @Test("the same character produces the same platform code, in order and across calls")
+    func nativeKeyCodesAreNotOrderDependent() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
         let tab = harness.engine.createdTabs[0]
@@ -398,10 +362,10 @@ struct AgentPageActionTests {
         _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "hehe")
         _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "he")
 
-        let pairs = keyDownCodePairs(tab)
-        #expect(pairs.count == 6, "four characters from the first call and two from the second")
-        #expect(pairs[0] == pairs[2] && pairs[0] == pairs[4], "h is the same pair both times in the first call, and again in the second")
-        #expect(pairs[1] == pairs[3] && pairs[1] == pairs[5], "e is the same pair both times in the first call, and again in the second")
+        let codes = keyDownNativeCodes(tab)
+        #expect(codes.count == 6, "four characters from the first call and two from the second")
+        #expect(codes[0] == codes[2] && codes[0] == codes[4], "h is the same code both times in the first call, and again in the second")
+        #expect(codes[1] == codes[3] && codes[1] == codes[5], "e is the same code both times in the first call, and again in the second")
     }
 
     // MARK: Scope and shape — the same rules the reads and the tab verbs enforce

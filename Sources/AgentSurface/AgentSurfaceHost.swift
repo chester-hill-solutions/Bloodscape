@@ -972,7 +972,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     /// Types into a page element, blocking this connection's thread while the element's box is re-derived
-    /// and the character events are sent. The same shape and reasoning as ``clickElement(itemID:handle:clickCount:)``.
+    /// and the key events are sent. The same shape and reasoning as ``clickElement(itemID:handle:clickCount:)``.
     private func typeIntoElement(itemID: SidebarItemID, handle: String, text: String) throws -> AgentPageTyping {
         guard let pageActor else { throw ToolCallError.stateUnavailable }
         return try blockingMainActorRead {
