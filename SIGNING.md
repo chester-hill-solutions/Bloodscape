@@ -129,10 +129,20 @@ Mirroring what Arc requests (see `re/REPORT.md` §1), but only as actually neede
 - later, if we do sidebar sync: iCloud/CloudKit — **one** provider only, per
   `ARCHITECTURE.md` §4
 
-### Open decision: the App Sandbox
-Arc ships **without** the App Sandbox — the RE found no `com.apple.security.app-sandbox` in its
-entitlements. Note this is separate from Chromium's own renderer sandbox, which CEF configures
-independently (`CefSwift` wires it; off by default for ad-hoc dev builds).
+### The App Sandbox: **off**, like Arc
+
+**Decided: no App Sandbox.** Arc ships without it — the RE found no `com.apple.security.app-sandbox` in
+its entitlements — and no Mac App Store goal has been stated, which is the only thing the sandbox is
+*required* for. Turning it on constrains filesystem and process access in ways that are awkward for a
+browser and would need real entitlement work for the things this app actually does (downloads, the
+agent's own Unix socket and loopback port, profile storage outside a container).
+
+Note this is separate from Chromium's own renderer sandbox, which CEF configures independently
+(`CefSwift` wires it; off by default for ad-hoc dev builds, and a different decision from this one —
+that one is about untrusted *page* code, this one about the app's own filesystem reach).
+
+Revisit only if the App Store becomes a goal; the entitlement set above is written for the sandboxed
+case so that the work is scoped if the answer changes.
 
 Turning the App Sandbox **on** constrains filesystem and process access in ways that are awkward
 for a browser, but is required for the Mac App Store. Leaving it **off** is what Arc does.
