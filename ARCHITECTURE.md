@@ -12,10 +12,21 @@ This document converts what we learned about Arc into decisions for crab-browser
 
 ## 1. The engine decision (make this first)
 
-> **Decision: CEF (Chromium Embedded Framework).** Rationale: real Chromium means extension
-> support, DevTools/CDP, and web-compat parity; the native chrome stays ours in Swift/AppKit —
-> the same shape as Arc, minus the maintenance of a fork. Accepted costs: ~150 MB framework,
-> ObjC++/C++ glue at the boundary, and per-release binary + codesigning work.
+> **Decision: CEF (Chromium Embedded Framework).** Rationale: real Chromium means DevTools/CDP and
+> web-compat parity; the native chrome stays ours in Swift/AppKit — the same shape as Arc, minus the
+> maintenance of a fork. Accepted costs: ~150 MB framework, ObjC++/C++ glue at the boundary, and
+> per-release binary + codesigning work.
+>
+> **Correction (2026-10-23, from the extension spike).** This read *"real Chromium means extension
+> support, DevTools/CDP…"*, and the extension half is **not** something this engine choice delivers
+> today. CEF's extension API is absent from the pinned distribution *itself* — `cef_extension.h` does not
+> exist in it, `cef_request_context_capi.h` has no `load_extension`, and `ccef_symbols.h` resolves no
+> extension symbol, so there is no Swift wrapper to add because there is no C API to wrap. The linked
+> Chromium still ships `ExtensionService`, and the raw `--load-extension` switch is a lever — untested,
+> and our tabs are Alloy-embedded, which CEF's own docs call extension-less. **The decision stands on the
+> half that is real and shipping: CDP**, which `WKWebView` cannot provide at all. So this correction
+> changes the *doc*, not the engine — and it is kept rather than quietly deleted, because "one of our two
+> stated reasons was wrong" is worth a reader's attention.
 >
 > CEF also gives us **CDP** for free, which is the foundation of making the browser
 > agent-drivable — see [`AGENT-SURFACE.md`](AGENT-SURFACE.md).
@@ -69,8 +80,11 @@ What argues against it: no Chrome extension support, no CDP (so the agent surfac
 [`AGENT-SURFACE.md`](AGENT-SURFACE.md) §1 loses its page-level half and Playwright/Puppeteer
 compatibility), and much less control over the network stack and process model.
 
-**Re-evaluate this decision if** extensions or CDP ever drop off the roadmap. Otherwise CEF
-holds, because both are on it.
+**Re-evaluate this decision if** CDP ever drops off the roadmap. Extensions can no longer be a reason
+*for* the choice — they are not reachable through this kit and this CEF (see the correction above) — so if
+extensions ever become a product requirement, *that* is the moment this decision reopens, and what decides
+it is whether the `--load-extension` switch works. Both halves used to matter; only one of them is still a
+capability we control.
 
 Arc's `ADK` module (`ADKApplication`, `ADKClient`, `ADKBrowserDelegate`, `WebContent`,
 `ADKFeatureFlagsBridge`) is exactly the **engine-abstraction boundary** you want: the app

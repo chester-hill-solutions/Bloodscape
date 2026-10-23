@@ -278,11 +278,19 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 ### I. Extensions, userscripts and DevTools
 
 - **Now:** CDP opt-in (Playwright and Puppeteer connect), `toggleDevTools`, `remoteDebuggingEnabled` setting.
-- **Missing:** **extensions** (CEF supports them; **[kit]** needs checking — this is the one item that could
-  change the engine decision and should be investigated *before* promising it); **Boosts** (per-site CSS/JS
-  — no `Boost` type exists at all, so this starts at the model); a Developer settings pane; view-source;
-  userscript management; an extensions/permissions manager.
-- **Needs:** a spike answering "can CefSwift load an unpacked extension" before this is planned at all.
+- **Missing:** **extensions** — and the spike has now answered the question this line used to ask. **CEF's
+  extension API is absent from the pinned distribution itself** (`cef_extension.h` does not exist;
+  `cef_request_context_capi.h` has no `load_extension`; `ccef_symbols.h` resolves no extension symbol), so
+  there is no wrapper to add because there is no C API to wrap. The only lever is the raw
+  `--load-extension` switch — **untested** — and our tabs are Alloy-embedded, which CEF's own docs call
+  extension-less. Also missing: **Boosts** (per-site CSS/JS — no `Boost` type exists at all, so this starts
+  at the model); a Developer settings pane; view-source; userscript management; an extensions/permissions
+  manager.
+- **Needs:** **one switch experiment** — `--load-extension` on a real launch, then look at
+  `chrome://extensions` — because it is cheap, reversible, and decides the question. Until it runs,
+  extensions are **not promised**. And the engine decision does **not** reopen on this finding alone: CDP is
+  the reason that actually shipped, `WKWebView` cannot provide it, and the seam exists precisely to absorb an
+  uncertainty this cheap to resolve.
 
 ### J. Settings, chrome and polish
 
@@ -398,6 +406,12 @@ Things that were **not** recorded anywhere before, found by enumerating rather t
 8. **No suggestion engine in the omnibox at all** — the single biggest ergonomic gap versus Chrome.
 9. **CEF's version has no drift signal.** Pinning it means owning security patches; there is no way today
    to see how far behind we are or when to rebase.
+10. **Extensions were an advertised reason for choosing CEF, and the pinned CEF cannot do them at all.**
+    Found by the Wave 2 spike. The API is not merely unwrapped — `cef_extension.h` is absent from the
+    distribution and `ccef_symbols.h` resolves no extension symbol, so there is nothing to wrap. This does
+    **not** reopen the engine decision (CDP is the reason that actually shipped, and `WKWebView` cannot
+    provide it), but it does mean the docs were wrong in three places, which is why `ARCHITECTURE.md` §1 now
+    carries a visible *correction* rather than a quietly edited sentence.
 
 ---
 
@@ -458,8 +472,9 @@ Every one of these was measured the hard way. They are here so they are not re-l
    one piece of data that is not a property of any tab want a capability of its own?
 2. **Does the window stay non-fullscreenable?** It was a workaround for a destructive bug. Proper page
    fullscreen (**[kit]** `didChangeFullscreen`) may make the workaround unnecessary for video.
-3. **Should extensions be promised?** It is the one feature that could force the engine decision. Spike
-   `CefSwift` first; do not plan it before that answer exists.
+3. **Should extensions be promised?** The spike answered the *access* half: not through this kit or this CEF
+   (§4.I). What is left is a product question with a cheap test — run `--load-extension` once and look. Until
+   it runs, extensions stay unpromised.
 4. **What is the "multi-party" shape?** N concurrent agents with identity and an activity feed, or one
    trusted agent at a time? The transport and the audit log both need to know.
 5. **How do we learn about crashes** with no telemetry? Opt-in crash reports, a local log a person can
@@ -494,8 +509,9 @@ The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
    sandboxing, notarization, distribution).
 9. **`wait_for_selector` / `wait_for_load_state`** (S15) — falls out of S13 for free; the load-state
    vocabulary does not.
-10. **The extensions spike** — the one answer that could change the engine decision, and therefore must not
-    be promised before it exists.
+10. **The `--load-extension` experiment** — the spike found CEF's extension API absent from the pinned
+    distribution itself, so the only question left is whether the raw Chromium switch still works. One
+    launch, and it decides whether extensions are ever promised.
 
 ---
 
