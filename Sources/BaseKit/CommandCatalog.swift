@@ -241,7 +241,14 @@ public enum CommandCatalog {
             symbol: "arrow.uturn.backward",
             keywords: ["undo", "revert", "back", "oops"],
             shortcut: KeyChord("z", .command),
-            requirements: [.canUndo]
+            // `noEditableTextFocus` is not decoration. ⌘Z is also a **text field's** undo, and AppKit gives a
+            // focused field editor the first crack at an editing chord — so without this the app's undo wins
+            // while somebody is typing in the address bar, which is wrong in every macOS app. It was measured,
+            // not reasoned: with the address bar focused and a non-empty stack, ⌘Z closed a tab.
+            //
+            // The alternative — a list of "editing chords" kept inside the shortcut monitor — was refused. It
+            // would be a second copy of a rule the catalogue already expresses, in a place that cannot see it.
+            requirements: [.canUndo, .noEditableTextFocus]
         ),
         Command(
             id: CommandID("cmd.redo"),
@@ -250,7 +257,8 @@ public enum CommandCatalog {
             symbol: "arrow.uturn.forward",
             keywords: ["redo", "repeat", "forward"],
             shortcut: KeyChord("z", [.command, .shift]),
-            requirements: [.canRedo]
+            // Same reason as ⌘Z above: ⇧⌘Z is a text field's *redo* too.
+            requirements: [.canRedo, .noEditableTextFocus]
         ),
         Command(
             id: CommandID("cmd.copyURL"),

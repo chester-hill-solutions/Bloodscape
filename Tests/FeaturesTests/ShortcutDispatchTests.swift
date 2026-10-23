@@ -80,12 +80,14 @@ struct ShortcutDispatchTests {
         let needs = command.requirements
         return CommandContext(
             hasActiveTab: needs.contains(.activeTab),
-            hasSelection: needs.contains(.selection),
             canGoBack: needs.contains(.canGoBack),
             canGoForward: needs.contains(.canGoForward),
             isLoading: needs.contains(.isLoading),
             archiveCount: needs.contains(.archiveNotEmpty) ? 1 : 0,
-            hasEditableTextFocus: needs.contains(.editableTextFocus),
+            // No requirement wants a *focused* text field, so a context that meets a command's requirements
+            // reports "not typing" — which is exactly what `noEditableTextFocus` asks for. (If a command ever
+            // requires focus, this helper must handle it explicitly rather than by accident.)
+            hasEditableTextFocus: false,
             supportsSplitView: needs.contains(.supportsSplitView),
             canUndo: needs.contains(.canUndo),
             canRedo: needs.contains(.canRedo)
@@ -155,10 +157,12 @@ struct ShortcutDispatchTests {
             KeyChord("a", .command), KeyChord("c", .command), KeyChord("v", .command),
         ]
         // A context in which *every* command is available, so declining cannot be an accident of
-        // availability: these are keys the catalogue simply does not name.
+        // availability: these are keys the catalogue simply does not name. `hasEditableTextFocus` is false
+        // because "not typing" is the state in which the app's own commands are all reachable — the editing
+        // chords (⌘Z/⇧⌘Z) are deliberately not tested here, they have their own test below.
         let everything = CommandContext(
-            hasActiveTab: true, hasSelection: true, canGoBack: true, canGoForward: true,
-            isLoading: false, archiveCount: 1, hasEditableTextFocus: true, supportsSplitView: true,
+            hasActiveTab: true, canGoBack: true, canGoForward: true,
+            isLoading: false, archiveCount: 1, hasEditableTextFocus: false, supportsSplitView: true,
             canUndo: true, canRedo: true
         )
         for chord in pageKeys {
@@ -207,6 +211,32 @@ struct ShortcutDispatchTests {
                 == nil, "a disabled Reload does not claim ⌘R")
         #expect(dispatcher.command(for: reload, in: CommandContext(hasActiveTab: true, isLoading: false))
                 == CommandID("cmd.reload"))
+    }
+
+    /// The one place the app must **stand aside**: ⌘Z and ⇧⌘Z are a text field's undo and redo as much as they
+    /// are the app's, and AppKit gives the focused field editor first crack at an editing chord. So while a
+    /// field is focused these two are unavailable and the press falls through to it — which needed no special
+    /// case in this monitor, because "the command is not available" is already the rule for declining.
+    ///
+    /// Measured before it was written: with the address bar focused and a non-empty undo stack, ⌘Z closed a tab
+    /// instead of undoing the typing.
+    @Test("an editing chord is left to a focused text field")
+    func anEditingChordIsLeftToTheField() throws {
+        let undo = try #require(event(KeyChord("z", .command)))
+        let redo = try #require(event(KeyChord("z", [.command, .shift])))
+
+        let typing = CommandContext(hasEditableTextFocus: true, canUndo: true, canRedo: true)
+        #expect(dispatcher.command(for: undo, in: typing) == nil, "⌘Z belongs to the focused field")
+        #expect(dispatcher.command(for: redo, in: typing) == nil, "⇧⌘Z belongs to the focused field")
+
+        // With the page focused — or nothing focused — the app's own undo is reachable again. That half matters
+        // as much as the first: this must not become a dead shortcut.
+        let page = CommandContext(hasEditableTextFocus: false, canUndo: true, canRedo: true)
+        #expect(dispatcher.command(for: undo, in: page) == CommandID("cmd.undo"))
+        #expect(dispatcher.command(for: redo, in: page) == CommandID("cmd.redo"))
+
+        // And with nothing to undo it is declined for the older reason: never swallowed to perform nothing.
+        #expect(dispatcher.command(for: undo, in: CommandContext(canUndo: false)) == nil)
     }
 
     // MARK: The event → chord mapping

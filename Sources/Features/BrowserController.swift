@@ -390,16 +390,34 @@ public final class BrowserController {
         return title.isEmpty ? item.content.fallbackTitle : title
     }
 
+    /// Whether a text field currently holds the keyboard focus — the omnibox, the find bar, the palette's
+    /// search field: anything SwiftUI backs with an `NSTextField`.
+    ///
+    /// This was hardcoded `false`, which is why `cmd.undo`/`cmd.redo` now require `noEditableTextFocus` and
+    /// yet quietly did the wrong thing until the value was real: the app's undo stole ⌘Z from a focused field.
+    /// Measured rather than supposed — with the address bar focused and a non-empty undo stack, ⌘Z closed a
+    /// tab instead of undoing the typing.
+    ///
+    /// A focused field editor *is* an `NSTextView`, which is exactly what a focused `NSTextField` installs. A
+    /// page's own text input lives inside CEF's view and is not one, so typing into a *page* still leaves ⌘Z
+    /// with the app — which is the intended split, not a loophole.
+    ///
+    /// `NSApp` is read rather than `NSApplication.shared` so that a test process which never created an
+    /// application reports "not editing" instead of instantiating one.
+    private var isEditingText: Bool {
+        guard let app = NSApp else { return false }
+        return app.keyWindow?.firstResponder is NSTextView
+    }
+
     public var commandContext: CommandContext {
         let state = activeItem.map { live($0.id) }
         return CommandContext(
             hasActiveTab: activeTab != nil,
-            hasSelection: false,
             canGoBack: state?.canGoBack ?? false,
             canGoForward: state?.canGoForward ?? false,
             isLoading: state?.isLoading ?? false,
             archiveCount: workspace.archive.count,
-            hasEditableTextFocus: false,
+            hasEditableTextFocus: isEditingText,
             supportsSplitView: panes.count > 1,
             canUndo: undoStack.canUndo,
             canRedo: undoStack.canRedo

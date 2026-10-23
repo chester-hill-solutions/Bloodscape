@@ -97,13 +97,20 @@ public struct CommandParameter: Sendable, Equatable, Codable {
 /// failing opaquely.
 public enum CommandRequirement: String, Sendable, Codable, CaseIterable {
     case activeTab
-    case selection
     case canGoBack
     case canGoForward
     case isLoading
     case isNotLoading
     case archiveNotEmpty
-    case editableTextFocus
+    /// While a text field holds the keyboard focus — the omnibox, the find bar, the palette's field.
+    ///
+    /// A *browser* command whose chord is also a field's editing key has to stand aside, because AppKit gives
+    /// the focused field editor the first crack at an editing chord. This is the requirement the catalogue
+    /// actually uses (⌘Z/⇧⌘Z). Its positive twin `editableTextFocus` was **deleted** rather than kept for
+    /// symmetry: no command wanted it, so its "Needs a text field" wording could never be shown — and the
+    /// registry test `testEveryRequirementIsExercisedByTheCatalogue` now enforces that nothing may exist
+    /// unused.
+    case noEditableTextFocus
     case supportsSplitView
     case canUndo
     case canRedo
@@ -115,7 +122,6 @@ public enum CommandRequirement: String, Sendable, Codable, CaseIterable {
 /// and tested — without a running browser or window.
 public struct CommandContext: Sendable, Equatable {
     public var hasActiveTab: Bool
-    public var hasSelection: Bool
     public var canGoBack: Bool
     public var canGoForward: Bool
     public var isLoading: Bool
@@ -128,7 +134,6 @@ public struct CommandContext: Sendable, Equatable {
 
     public init(
         hasActiveTab: Bool = false,
-        hasSelection: Bool = false,
         canGoBack: Bool = false,
         canGoForward: Bool = false,
         isLoading: Bool = false,
@@ -140,7 +145,6 @@ public struct CommandContext: Sendable, Equatable {
         canRedo: Bool = false
     ) {
         self.hasActiveTab = hasActiveTab
-        self.hasSelection = hasSelection
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
         self.isLoading = isLoading
@@ -157,13 +161,12 @@ public struct CommandContext: Sendable, Equatable {
     public func satisfies(_ requirement: CommandRequirement) -> Bool {
         switch requirement {
         case .activeTab: hasActiveTab
-        case .selection: hasSelection
         case .canGoBack: canGoBack
         case .canGoForward: canGoForward
         case .isLoading: isLoading
         case .isNotLoading: !isLoading
         case .archiveNotEmpty: archiveCount > 0
-        case .editableTextFocus: hasEditableTextFocus
+        case .noEditableTextFocus: !hasEditableTextFocus
         case .supportsSplitView: supportsSplitView
         case .canUndo: canUndo
         case .canRedo: canRedo

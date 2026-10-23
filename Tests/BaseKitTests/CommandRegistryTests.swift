@@ -273,22 +273,27 @@ final class CommandRegistryTests: XCTestCase {
     }
 
     func testEveryRequirementIsExercisedByTheCatalogue() {
-        // If a requirement exists but no command uses it, it is dead weight; if a command uses
-        // one that no context can ever satisfy, it can never be enabled.
-        //
+        // Two claims, and the first is the one this comment used to make *without checking it*: every
+        // declared requirement must be used by some command, and every used one must be satisfiable by some
+        // reachable state. A requirement nothing uses is a wording that can never be shown, which is exactly
+        // how `editableTextFocus` survived carrying a "Needs a text field" string nobody could ever see.
+        let used = Set(CommandCatalog.all.flatMap(\.requirements))
+        XCTAssertFalse(used.isEmpty)
+        XCTAssertEqual(
+            used, Set(CommandRequirement.allCases),
+            "declared but used by no command: \(Set(CommandRequirement.allCases).subtracting(used).map(\.rawValue))"
+        )
+
         // Note the shape here: a *single* all-true context cannot work, because `isLoading` and
         // `isNotLoading` are deliberately mutually exclusive. So satisfiability is checked
         // across representative states instead — which is also how the real app behaves.
-        let used = Set(CommandCatalog.all.flatMap(\.requirements))
-        XCTAssertFalse(used.isEmpty)
-
         let idle = CommandContext(
-            hasActiveTab: true, hasSelection: true, canGoBack: true, canGoForward: true,
-            isLoading: false, archiveCount: 1, hasEditableTextFocus: true, supportsSplitView: true
+            hasActiveTab: true, canGoBack: true, canGoForward: true,
+            isLoading: false, archiveCount: 1, hasEditableTextFocus: false, supportsSplitView: true
         )
         let busy = CommandContext(
-            hasActiveTab: true, hasSelection: true, canGoBack: true, canGoForward: true,
-            isLoading: true, archiveCount: 1, hasEditableTextFocus: true, supportsSplitView: true
+            hasActiveTab: true, canGoBack: true, canGoForward: true,
+            isLoading: true, archiveCount: 1, hasEditableTextFocus: false, supportsSplitView: true
         )
         // A history with both directions available — reachable after one undo.
         let withHistory = CommandContext(

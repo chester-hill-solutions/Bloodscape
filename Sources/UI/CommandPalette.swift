@@ -20,13 +20,12 @@ extension Command {
         guard let first = unmet.first else { return "Unavailable" }
         switch first {
         case .activeTab: return "Needs an open tab"
-        case .selection: return "Needs a selection"
         case .canGoBack: return "Nothing to go back to"
         case .canGoForward: return "Nothing to go forward to"
         case .isLoading: return "Only while loading"
         case .isNotLoading: return "Only when not loading"
         case .archiveNotEmpty: return "Archive is empty"
-        case .editableTextFocus: return "Needs a text field"
+        case .noEditableTextFocus: return "Typing in a text field"
         case .supportsSplitView: return "Needs a split view"
         case .canUndo: return "Nothing to undo"
         case .canRedo: return "Nothing to redo"
