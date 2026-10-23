@@ -19,7 +19,11 @@ public struct BrowserRootView: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .top) {
+        // Built once per render, but the monitor installed below captures the first closure — which is
+        // safe because the registry is immutable, and the *context* is read fresh from the controller
+        // on every press. A snapshot of the context would freeze "is a split open?" at launch.
+        let dispatcher = ShortcutDispatcher(registry: controller.registry)
+        return ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     if controller.isSidebarVisible {
@@ -124,6 +128,17 @@ public struct BrowserRootView: View {
         // window and macOS remembers it, so the capability goes — which also covers SwiftUI's own
         // View-menu item, which we cannot edit. See `FullScreenGuard`.
         .background(FullScreenGuard())
+        // Every shortcut the menu bar advertises is an AppKit key equivalent, and AppKit hands a
+        // modifier-bearing equivalent to the key window's view hierarchy **before** the menu bar — so
+        // the page's own `keydown` fired and the command fired too. This claims the app's chords
+        // first, above AppKit's dispatch, and performs them itself; every key the app does not claim
+        // still reaches the page. See `ShortcutDispatcher`.
+        .claimApplicationShortcuts(
+            resolve: { event in
+                dispatcher.command(for: event, in: controller.commandContext)
+            },
+            perform: { controller.perform($0) }
+        )
     }
 
     @ViewBuilder
