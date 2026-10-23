@@ -96,13 +96,26 @@ Two related traps worth knowing:
 - **CEF applies the mock-keychain switch via `onBeforeCommandLineProcessing`**, so it does *not*
   appear in `ps`. Absence from the process command line is not evidence the policy was ignored.
 
-## Bundle identifier — still to decide
+## Bundle identifier — decided, and worth confirming
 
-Needs to be registered under the team. Suggested shape follows the org, e.g.
-`in.chesterhill.crabbrowser`. Whatever is chosen becomes the **prefix for the keychain access
-groups** and the identity the agent surface reports (`AGENT-SURFACE.md` §6). Decide before
-entitlements harden, because changing it later invalidates keychain groups and passkey
-credentials.
+**`com.chesterhillsolutions.crabscape`**, set in `Sources/CrabApp/cefapp.json` — which is the single
+place the `cef bundle` plugin reads it from. Until now it was that plugin's own default,
+`com.cefswift.crabapp`, which is nobody's identity, so every build was carrying someone else's.
+
+Two things to be deliberate about, which is why this is written down rather than just changed:
+
+- **The domain is inferred from the repository's org name.** An earlier note here suggested
+  `in.chesterhill.crabbrowser` — a *different* domain, and a name from before the app was called
+  CrabScape. If the right domain is `chesterhill.in`, change `bundleIdentifier` in `cefapp.json`:
+  it is one line, and this is the cheap moment for it, because nothing persists under the current
+  identity yet.
+- **It is the prefix for the keychain access groups** (`CGS99Q64W8.<bundle>.webauthn`, `…auth`) and
+  the identity the agent surface reports (`AGENT-SURFACE.md` §6). Changing it *after* entitlements
+  harden invalidates keychain groups and passkey credentials — which is exactly why it was decided
+  before them rather than alongside them.
+
+Deliberately **not** set here: `minimumSystemVersion`. The deployment target belongs to `Package.swift`,
+and two places to change one version is how the two drift.
 
 ## Entitlements we will need
 
