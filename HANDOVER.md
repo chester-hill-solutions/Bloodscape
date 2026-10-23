@@ -149,7 +149,7 @@ honest by `check.sh`, which compares README's stated count against the count der
 
 | Subsystem | State | How it is known |
 |---|---|---|
-| Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view, **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
+| Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view (a row or a column, per space), **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
 | Agent surface | **21 tools served** of 22 declared (`type_text` is declared and withheld — §4.N); tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
@@ -186,7 +186,9 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 ### B. Tabs, sidebar and spaces
 
 - **Now:** sidebar in three tiers (favourites/pinned/unpinned); spaces owning their own tabs *and* panes
-  *and* profile; per-pane width; archive ("close ≠ quit") with ⌘Z; space switcher; ⌘W; **⌃⇥/⌃⇧⇥**; new tab
+  *and* profile; per-pane width; a split that runs **side by side or stacked** (the space's `arrangement`,
+  toggled by `cmd.toggleSplitOrientation` and persisted); archive ("close ≠ quit") with ⌘Z; space switcher;
+  ⌘W; **⌃⇥/⌃⇧⇥**; new tab
   focuses the address bar; pin/unpin; move to favourites.
 - **Missing:** drag to reorder **anywhere** (there is no `onDrag`/`onMove`/`NSDragging` in the repo at
   all — so no tab reorder, no drag-to-split, no file drop); **folders** (the commands exist, the concept
@@ -242,7 +244,7 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 ### F. Data
 
 - **Now:** history (store, search, view), downloads (store, view, destination policy, unique naming, real
-  1 MB download verified), session restore, archive (stored), workspace JSON (schema v3, hand-written
+  1 MB download verified), session restore, archive (stored), workspace JSON (schema v4, hand-written
   `Codable`, migrations).
 - **History's recording rule — stated, because it was documented wrongly.** A visit is recorded on every
   **settled tick** of a tab, deduped **per tab** by URL. That is deliberate: a settled tab reports further

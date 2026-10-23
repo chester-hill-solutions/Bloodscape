@@ -59,14 +59,14 @@ split came from. The evidence is in the repo.
 
 | Area | State |
 |---|---|
-| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), **spaces as separate instances** — their own tabs *and* their own panes, so switching one swaps the content, not just the list — per-pane width (contain, or a fixed 1024/1280/1440 px viewport with a horizontal scrollbar), archive ("close ≠ quit"), session restore, history, downloads, settings |
+| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), a split that runs side by side or stacked (the arrangement is per space and persists), **spaces as separate instances** — their own tabs *and* their own panes, so switching one swaps the content, not just the list — per-pane width (contain, or a fixed 1024/1280/1440 px viewport with a horizontal scrollbar), archive ("close ≠ quit"), session restore, history, downloads, settings |
 | **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
 | **Agent surface (MCP)** | Read-only tools over stdio; the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) and the **read** verb (`get_page_text`, the page's own rendered text) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
 | **Events** | `GET /mcp` opens a server-to-client **stream** (`text/event-stream`), so an agent acts and then *waits* instead of polling: `tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`, `load_failed` (which says whether it was a *refusal* or a *failure*), `title_changed`, `download_started`, `space_changed`, `agent_action_completed`. Scoped to the agent's profile and carried on the same authorization boundary as the tools |
 | **Blocking waits** | `wait_for_navigation` — waits for a tab to settle and returns **evidence** (url, title, `is_loading`, `timed_out`, a timestamp), not a bare boolean. This is what gives a **stdio** client the act loop: the loopback port can be *told* an event, stdio cannot, so for that client a blocking call is the only way to "navigate and wait" |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **846 tests (626 XCTest + 220 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **849 tests (628 XCTest + 221 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet, and deliberately recorded rather than implied:** there is no multi-window (so `⌘N` is
 disabled) and no permission prompts. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
@@ -94,7 +94,7 @@ action that did not happen, and it is withheld until it works (`HANDOVER.md` §4
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 846 tests
+./scripts/check.sh                      # engine seam + build + 849 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

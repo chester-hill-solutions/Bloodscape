@@ -220,6 +220,125 @@ final class WorkspaceOperationTests: XCTestCase {
 
     // MARK: Migration
 
+    /// The v3 shape is a v4 shape that omits the two newest fields: a space carries no `arrangement`
+    /// and a pane carries no `share`. This fixture is a **real v3 payload** — three panes in one
+    /// space, one of them pinned to a fixed 1280 px page viewport — so the migration's contract can
+    /// be checked against the thing it will actually be handed rather than against a struct the test
+    /// built.
+    ///
+    /// "No visible change" is the contract: three panes, in order, in a **row**, equally sized. The
+    /// row and the equal split are not asserted as "whatever the decoder happened to do" — they are
+    /// the two tolerant defaults in `Space.init(from:)` and `ContentPane.init(from:)`, which is why
+    /// the migration is identity by construction. The width mode is checked beside the share on
+    /// purpose: it proves the migration kept the *page* axis (1280) while leaving the *window* axis
+    /// unset, which is the two-axes distinction this slice exists to hold.
+    func testV3DocumentMigratesToARowWithEqualShares() throws {
+        let v3 = """
+        {
+          "schemaVersion": 3,
+          "document": {
+            "profiles": [
+              { "id": { "rawValue": "pf_test" }, "name": "Default",
+                "isIncognito": false, "isAgentProfile": false }
+            ],
+            "windows": [
+              {
+                "id": { "rawValue": "ws_test" },
+                "mode": "normal",
+                "activeSpaceID": { "rawValue": "sp_active" },
+                "spaces": [
+                  {
+                    "id": { "rawValue": "sp_active" },
+                    "title": "Personal",
+                    "profileID": { "rawValue": "pf_test" },
+                    "theme": { "identifier": "default" },
+                    "topApps": [],
+                    "pinned": [],
+                    "unpinned": [
+                      { "id": { "rawValue": "si_one" },
+                        "content": { "kind": "tab", "value": { "url": "https://a.example", "isAudible": false } },
+                        "isArchived": false },
+                      { "id": { "rawValue": "si_two" },
+                        "content": { "kind": "tab", "value": { "url": "https://b.example", "isAudible": false } },
+                        "isArchived": false },
+                      { "id": { "rawValue": "si_three" },
+                        "content": { "kind": "tab", "value": { "url": "https://c.example", "isAudible": false } },
+                        "isArchived": false }
+                    ],
+                    "content": [
+                      { "id": { "rawValue": "pn_one" }, "itemID": { "rawValue": "si_one" } },
+                      { "id": { "rawValue": "pn_two" }, "itemID": { "rawValue": "si_two" },
+                        "widthMode": "1280" },
+                      { "id": { "rawValue": "pn_three" }, "itemID": { "rawValue": "si_three" } }
+                    ],
+                    "activePaneID": { "rawValue": "pn_two" }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """
+
+        let loaded = try WorkspaceStore(url: try writeTemp(v3, as: "v3.json")).load()
+        let window = try XCTUnwrap(loaded.windows.first)
+        let space = try XCTUnwrap(window.activeSpace)
+
+        XCTAssertEqual(space.arrangement, .row,
+                       "a v3 space had no arrangement; a row is what its content area was")
+        XCTAssertEqual(space.content.map(\.id.rawValue), ["pn_one", "pn_two", "pn_three"],
+                       "the panes must survive in order — this is the 'three panes stays three' case")
+        XCTAssertEqual(space.content.map(\.share), [nil, nil, nil],
+                       "no pane had a share, so all three divide equally")
+        XCTAssertEqual(space.content[1].widthMode, .wide1280,
+                       "the page-viewport axis is untouched — and it is not the share axis")
+        XCTAssertEqual(space.activePaneID?.rawValue, "pn_two", "the active pane travels unchanged")
+        XCTAssertEqual(space.unpinned.count, 3, "the items themselves are untouched")
+    }
+
+    /// The other half of "the schema bump lands once": a v4 document with a **non-default**
+    /// arrangement and a **non-nil** share must come back from disk unchanged. The v3 test above
+    /// pins the default side of the contract; this pins the side that has to survive a round-trip or
+    /// the field has no reason to exist. Asserting the whole workspace *and* the specific values is
+    /// deliberate: the equality catches any field drifting, and the specific reads document which
+    /// two values the slice is about.
+    func testV4RoundTripPreservesArrangementAndShare() throws {
+        var (workspace, spaceID, _) = makeWorkspace()
+        // `makeWorkspace` bootstraps a single tab, so build the three the panes will point at.
+        var itemIDs: [SidebarItemID] = []
+        for host in ["one.example", "two.example", "three.example"] {
+            let item = SidebarItem(content: .tab(TabContent(url: URL(string: "https://\(host)"))))
+            itemIDs.append(item.id)
+            workspace.updateSpace(spaceID) { $0.append(item, to: .unpinned) }
+        }
+        let paneIDs = [PaneID(rawValue: "pn_a"), PaneID(rawValue: "pn_b"), PaneID(rawValue: "pn_c")]
+
+        workspace.updateSpace(spaceID) { space in
+            space.content = [
+                ContentPane(id: paneIDs[0], itemID: itemIDs[0], share: 0.25),
+                ContentPane(id: paneIDs[1], itemID: itemIDs[1]),
+                ContentPane(id: paneIDs[2], itemID: itemIDs[2]),
+            ]
+            space.activePaneID = paneIDs[1]
+            space.arrangement = .column
+        }
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crab-v4-rt-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("workspace.json")
+        let store = WorkspaceStore(url: url)
+        try store.save(workspace)
+
+        let loaded = try store.load()
+        XCTAssertEqual(loaded, workspace, "a v4 document must round-trip losslessly")
+
+        let space = try XCTUnwrap(loaded.space(spaceID))
+        XCTAssertEqual(space.arrangement, .column, "the arrangement is a persisted choice, not a transient one")
+        XCTAssertEqual(space.content.map(\.share), [0.25, nil, nil],
+                       "a set share survives, and an unset one stays 'divide equally'")
+        XCTAssertEqual(space.activePaneID, paneIDs[1])
+    }
+
     /// The v2 shape owned its panes on the **window**, and `content` could be absent entirely (it
     /// arrived additively after v2 was on disk). v2 → v3 moves them onto the space that was active —
     /// the one the person was looking at — and leaves every other space empty, which the model now

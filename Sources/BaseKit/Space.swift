@@ -19,6 +19,47 @@ public struct SpaceTheme: Sendable, Codable, Equatable {
     public static let `default` = SpaceTheme()
 }
 
+/// How a space arranges its panes: side by side, or stacked.
+///
+/// A property of the **space**, not of a pane, because it describes one content area: a space is
+/// either a row or a column of its *n* panes, and there is no nesting (a pane is never itself a
+/// split). Arc models the same choice as a per-window `SplitView`; ours keeps the flat pane list
+/// (`Space.content`) and puts the single choice here, which is what keeps a split *tree* reachable
+/// later without rewriting the list every call site already depends on.
+///
+/// **Not** to be confused with `PaneWidthMode`, and the different names exist so they cannot be.
+/// That field is how wide a *page* renders — a viewport preset, per pane. This one is how the
+/// *window* is divided. Collapsing the two is the drift this model keeps deleting, so the second
+/// axis to arrive is called `arrangement` rather than anything "width"- or "orientation"-shaped.
+public enum PaneArrangement: String, Sendable, Codable, CaseIterable {
+    /// Panes side by side, left to right. What the content area has always been, and what the
+    /// v3 → v4 migration defaults to.
+    case row
+
+    /// Panes stacked, top to bottom.
+    case column
+
+    /// What a person sees in a menu or a status line.
+    public var label: String {
+        switch self {
+        case .row: "Side by side"
+        case .column: "Stacked"
+        }
+    }
+
+    /// The other arrangement.
+    ///
+    /// A two-way toggle is the whole of the choice, so `next` would be ceremony — `cyclePaneWidth`
+    /// needs a cycle because it walks four presets. Naming it here rather than in the controller is
+    /// what keeps the one place that flips it from spelling the pair out a second time.
+    public var toggled: PaneArrangement {
+        switch self {
+        case .row: .column
+        case .column: .row
+        }
+    }
+}
+
 /// A space: the container that makes Arc's sidebar a three-tier list.
 public struct Space: Identifiable, Sendable, Codable, Equatable {
     public let id: SpaceID
@@ -45,6 +86,9 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
     public var content: [ContentPane]
     public var activePaneID: PaneID?
 
+    /// How the panes in `content` are laid out. See ``PaneArrangement``.
+    public var arrangement: PaneArrangement
+
     public init(
         id: SpaceID = .mint(),
         title: String,
@@ -54,7 +98,8 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         pinned: [SidebarItem] = [],
         unpinned: [SidebarItem] = [],
         content: [ContentPane] = [],
-        activePaneID: PaneID? = nil
+        activePaneID: PaneID? = nil,
+        arrangement: PaneArrangement = .row
     ) {
         self.id = id
         self.title = title
@@ -65,6 +110,7 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         self.unpinned = unpinned
         self.content = content
         self.activePaneID = activePaneID ?? content.first?.id
+        self.arrangement = arrangement
     }
 
     public var isEmpty: Bool { topApps.isEmpty && pinned.isEmpty && unpinned.isEmpty }
@@ -199,6 +245,12 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
     /// and the next load must not treat that as damage. It also keeps a v3 file readable by a
     /// build that has not yet learned a later additive field, which is the property the two
     /// hand-written decoders in this module exist to provide.
+    ///
+    /// `arrangement` is the newest such field, and it is decoded the same tolerant way: a space with
+    /// no recorded arrangement reads as `.row`, because that is what the content area *was* before
+    /// the field existed. Exactly one writer produces such a space — the v3 → v4 migration, whose
+    /// input predates it by construction — so `decodeIfPresent` is the whole of the migration's work
+    /// here (see `WorkspaceMigration.migrateV3`).
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(SpaceID.self, forKey: .id)
@@ -211,5 +263,6 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         content = try container.decodeIfPresent([ContentPane].self, forKey: .content) ?? []
         activePaneID = try container.decodeIfPresent(PaneID.self, forKey: .activePaneID)
             ?? content.first?.id
+        arrangement = try container.decodeIfPresent(PaneArrangement.self, forKey: .arrangement) ?? .row
     }
 }

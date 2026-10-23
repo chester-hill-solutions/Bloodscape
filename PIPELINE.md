@@ -38,8 +38,8 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 
 | Ledger | Count | Source |
 |---|---|---|
-| Commands in the catalogue | 78 | `Sources/BaseKit/CommandCatalog.swift` |
-| …implemented in the controller | 51 | the `perform(_:)` switch |
+| Commands in the catalogue | 79 | `Sources/BaseKit/CommandCatalog.swift` |
+| …implemented in the controller | 52 | the `perform(_:)` switch |
 | …**advertised and not built** | **27** | `CommandCatalog.unimplemented` |
 | …of those, **advertising a shortcut they cannot honour** | **0** | `CommandRegistryTests.testShortcutBearingUnimplementedCommandsAreKnownByName` |
 | README "not built yet" | multi-window · permission prompts | `README.md` |

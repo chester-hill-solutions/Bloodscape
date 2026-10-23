@@ -168,6 +168,29 @@ struct BrowserControllerTests {
         #expect(controller.activePane?.itemID == only)
     }
 
+    @Test("toggle split orientation flips the space's arrangement, and refuses a lone pane")
+    func togglingSplitOrientation() throws {
+        let (controller, _) = makeController()
+
+        // One pane is both a row and a column, so the command must say so rather than toggle into a
+        // state no one can see. The guard mirrors `supportsSplitView` so a ⌘K invocation that raced
+        // the requirement still gets an honest answer.
+        #expect(controller.panes.count == 1)
+        controller.perform(CommandID("cmd.toggleSplitOrientation"))
+        #expect(controller.paneArrangement == .row, "a lone pane must not pretend to have flipped")
+
+        // Two panes: the arrangement is the space's, and toggling walks row ⇄ column.
+        controller.openTab(url: URL(string: "https://example.com"))
+        #expect(controller.panes.count == 2)
+
+        controller.perform(CommandID("cmd.toggleSplitOrientation"))
+        #expect(controller.paneArrangement == .column)
+        #expect(controller.activeSpace?.arrangement == .column, "the choice is stored on the space")
+
+        controller.perform(CommandID("cmd.toggleSplitOrientation"))
+        #expect(controller.paneArrangement == .row)
+    }
+
     /// Escape while editing, and a click away from a half-typed address, both mean "never mind". Without
     /// this the bar keeps the abandoned typing, so the next ⌘L reads as though the page changed — the one
     /// thing an address bar must never imply.

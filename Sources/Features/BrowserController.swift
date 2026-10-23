@@ -382,6 +382,13 @@ public final class BrowserController {
 
     public var activePane: ContentPane? { window?.activePane }
 
+    /// How the active space lays its panes out.
+    ///
+    /// The renderer reads this rather than reaching into the space itself, so "what arrangement is
+    /// on screen" has one answer and falls back to `.row` for the same reason `activeSpace` may be
+    /// nil: a window with no space still has to draw the empty state, and the empty state is a row.
+    public var paneArrangement: PaneArrangement { activeSpace?.arrangement ?? .row }
+
     public func item(_ itemID: SidebarItemID) -> SidebarItem? { workspace.item(itemID) }
 
     public func live(_ itemID: SidebarItemID) -> LiveTabState { liveState[itemID] ?? LiveTabState() }
@@ -932,6 +939,8 @@ public final class BrowserController {
 
         case "cmd.addSplitView":
             openSplit()
+        case "cmd.toggleSplitOrientation":
+            toggleSplitOrientation()
         case "cmd.closeSplitPane":
             if let paneID = activePane?.id { closePane(paneID: paneID) }
         case "cmd.archiveTab":
@@ -1062,6 +1071,33 @@ public final class BrowserController {
     }
 
     // MARK: Pane operations
+
+    /// Flips the active space between a row and a column.
+    ///
+    /// This is the reason `Space.arrangement` exists now rather than with the draggable divider: a
+    /// field nothing writes is dead code, and this repo deletes that class of thing rather than
+    /// storing it "for later". The divider slice still owns *sizing* the split; this owns *which way*
+    /// it runs.
+    ///
+    /// Deliberately **not** an undo entry, matching `cyclePaneWidth`: rearranging the view has no
+    /// destructive effect, and a layout change on the undo stack would make ⌘Z undo a toggle before
+    /// it undid the thing you actually did. The way back is the same command, which is always
+    /// available — so nothing needs a history entry.
+    ///
+    /// It refuses below two panes and says why. A single pane is genuinely both a row and a column,
+    /// so "toggled" would be a change no one could see; the command's `supportsSplitView` requirement
+    /// already greys it out, and this guard is the backstop for a palette invocation that raced the
+    /// requirement — the same two-layer posture `canClosePane` takes for the last pane.
+    public func toggleSplitOrientation() {
+        guard panes.count > 1, let space = activeSpace else {
+            note("Split a tab first")
+            return
+        }
+        let next = space.arrangement.toggled
+        workspace.updateSpace(space.id) { $0.arrangement = next }
+        persist()
+        note(next.label)
+    }
 
     private func openSplit() {
         guard let itemID = activePane?.itemID,

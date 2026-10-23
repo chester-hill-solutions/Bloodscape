@@ -74,24 +74,52 @@ public struct ContentPane: Identifiable, Sendable, Codable, Equatable {
     /// point is to put a fixed-width pane next to a contained one.
     public var widthMode: PaneWidthMode
 
-    public init(id: PaneID = .mint(), itemID: SidebarItemID, widthMode: PaneWidthMode = .contain) {
+    /// This pane's proportion of its space's content area, or `nil` to divide equally.
+    ///
+    /// How the **window** is divided — a different question from `widthMode`, which is how wide the
+    /// **page** renders. They are separate fields with separate names on purpose: folding a layout
+    /// axis into a viewport preset is exactly the drift this model keeps deleting. See
+    /// ``Space/arrangement`` for the other axis of the split.
+    ///
+    /// A **weight**, not a number of points, normalised when the space is laid out — so removing a
+    /// pane cannot leave the space half-empty, and resizing the window cannot lose the split. `nil`
+    /// is "an equal share", which is what every pane is until something sets one. Nothing sets one
+    /// yet (the draggable divider is a later slice), and that is deliberate: the schema bump is the
+    /// expensive part of changing a persisted model, so the field lands now and its editor lands
+    /// with the gesture, rather than paying for a second version later.
+    ///
+    /// Setting a share is **not undoable**, matching `setPaneWidth`, which mutates the space
+    /// directly: a resize is view state and putting it on the undo stack would make ⌘Z undo a drag
+    /// before the thing you actually did. That absence is a decision here, not an oversight.
+    public var share: Double?
+
+    public init(
+        id: PaneID = .mint(),
+        itemID: SidebarItemID,
+        widthMode: PaneWidthMode = .contain,
+        share: Double? = nil
+    ) {
         self.id = id
         self.itemID = itemID
         self.widthMode = widthMode
+        self.share = share
     }
 
-    /// Decoded by hand so a pane with no recorded width is still valid rather than corrupt.
+    /// Decoded by hand so a pane with no recorded width or share is still valid rather than corrupt.
     ///
-    /// Exactly one writer produces such a pane: the v2 → v3 migration, whose input predates this
-    /// field by construction. `contain` is the right answer there — it is what every pane did before
-    /// the field existed — and making it non-optional instead would mean a *second* schema bump for
-    /// a value with an obviously correct default, which is the ceremony `WorkspaceSchema` reserves
+    /// Exactly one writer produces such a pane: the v2 → v3 migration, whose input predates
+    /// `widthMode` by construction, and the v3 → v4 migration, whose input predates `share`. Both
+    /// defaults are the obviously correct answer — `contain` is what every pane did before a width
+    /// mode existed, and `nil` (an equal share) is what every pane did before the window was
+    /// divided any other way. Making either non-optional would mean a *second* schema bump for a
+    /// value with an obviously correct default, which is the ceremony `WorkspaceSchema` reserves
     /// its versions against.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(PaneID.self, forKey: .id)
         itemID = try container.decode(SidebarItemID.self, forKey: .itemID)
         widthMode = try container.decodeIfPresent(PaneWidthMode.self, forKey: .widthMode) ?? .contain
+        share = try container.decodeIfPresent(Double.self, forKey: .share)
     }
 }
 

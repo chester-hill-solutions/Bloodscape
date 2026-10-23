@@ -6,7 +6,7 @@ import Foundation
 /// `{ "tab": { "_0": { … } } }` — the `_0` is a compiler implementation detail leaking into the
 /// on-disk format. That is a real liability for us, because this format:
 ///
-///   * **persists** and will be migrated (`WorkspaceSchema` is already at v2), and
+///   * **persists** and will be migrated (`WorkspaceSchema` is already at v4), and
 ///   * will be **read by tooling**, including the agent surface, where a hand-inspectable shape
 ///     matters.
 ///

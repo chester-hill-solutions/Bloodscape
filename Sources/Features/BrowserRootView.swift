@@ -129,13 +129,27 @@ public struct BrowserRootView: View {
     private var paneRow: some View {
         if controller.panes.isEmpty {
             emptySpace
+        } else if controller.paneArrangement == .column {
+            // Stacked. The chrome around the panes is deliberately identical to the row case below
+            // — same zero spacing, same `Divider()`, same per-pane view — so switching arrangement
+            // moves the boundary and nothing else. The divider is still plain: the draggable one is
+            // a later slice (SP2) that owns the gesture, the cursor and the minimum, and folding a
+            // first draft of it in here would be two implementations of one boundary.
+            VStack(spacing: 0) { paneSequence }
         } else {
-            HStack(spacing: 0) {
-                ForEach(Array(controller.panes.enumerated()), id: \.element.id) { index, pane in
-                    if index > 0 { Divider() }
-                    paneView(pane)
-                }
-            }
+            HStack(spacing: 0) { paneSequence }
+        }
+    }
+
+    /// The panes in layout order, with a divider between each pair.
+    ///
+    /// Extracted so the row and the column share **one** sequence: an arrangement that laid its
+    /// panes out through a second `ForEach` would be a second place for the divider, the ordering
+    /// and the pane identity to drift, which is the whole failure a second code path invites.
+    private var paneSequence: some View {
+        ForEach(Array(controller.panes.enumerated()), id: \.element.id) { index, pane in
+            if index > 0 { Divider() }
+            paneView(pane)
         }
     }
 

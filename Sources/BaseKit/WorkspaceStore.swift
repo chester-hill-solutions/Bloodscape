@@ -30,11 +30,18 @@ public enum WorkspaceSchema {
     /// v3 — the panes moved from `Window` onto `Space`. This is the version that makes a space a
     ///      separate instance: before it, switching spaces swapped the sidebar and left the content
     ///      showing the previous space's tabs, because the window owned the one set of panes.
+    /// v4 — a space carries an `arrangement` (`row` | `column`) and each pane an optional `share`.
     ///
-    /// Versions exist so a transformation is **exercised by a test rather than assumed** — which is
-    /// why the two that genuinely transform data (v1 → v2, v2 → v3) have migrations, and the
-    /// additive fields do not.
-    public static let current = 3
+    /// Versions exist so a transformation is **exercised by a test rather than assumed**. The two
+    /// that genuinely transform data (v1 → v2, v2 → v3) each have a migration doing real work.
+    /// **v3 → v4 is the deliberate exception:** its fields are additive and it moves nothing, but it
+    /// is still a version because a pane's `share` *round-trips* — a v3-only build decoding a v4 file
+    /// would silently ignore the key and then write the file back without it, losing part of the
+    /// layout with nothing to show for it. Bumping the version makes an older build **refuse** the
+    /// file instead. `migrateV3` therefore has nothing to transform and says so, rather than
+    /// inventing a transformation to look busy; the "no visible change" contract is proven by a test
+    /// driven from a real v3 payload.
+    public static let current = 4
 }
 
 /// Loads and saves the workspace, migrating older schemas forward.
@@ -67,6 +74,8 @@ public struct WorkspaceStore: Sendable {
             } catch {
                 throw StoreError.corrupt("v\(version) decode failed: \(error)")
             }
+        case 3:
+            return try WorkspaceMigration.migrateV3(data: data)
         case 2:
             return try WorkspaceMigration.migrateV2(data: data)
         case 1:
@@ -260,5 +269,28 @@ public enum WorkspaceMigration {
             return Window(id: window.id, mode: window.mode, spaces: spaces, activeSpaceID: activeID)
         }
         return Workspace(profiles: v2.profiles, windows: windows, archive: v2.archive ?? [])
+    }
+
+    // MARK: v3 → v4
+
+    /// v3 → v4: identity, by construction.
+    ///
+    /// Unlike v1 → v2 (favourites moved between tiers) and v2 → v3 (panes moved between owners), this
+    /// version adds two fields and changes no structure. Every v3 pane already *means* `.row` with no
+    /// share — that is exactly what the content area did before either field existed — so the whole
+    /// transformation is the two tolerant defaults in `Space.init(from:)` and `ContentPane.init(from:)`,
+    /// which read an absent `arrangement` as `.row` and an absent `share` as `nil`.
+    ///
+    /// Writing a private `WorkspaceV3` shape to re-spell those keys would be a second decoder for an
+    /// answer the model already gives, and this repo deletes second paths rather than adding them.
+    /// Decoding through the **current** model is also what makes the contract hold by construction
+    /// rather than by luck: a v3 file is a v4 file that simply omits two keys, and the file's version
+    /// is what tells `load()` to expect the omission.
+    static func migrateV3(data: Data) throws -> Workspace {
+        do {
+            return try JSONDecoder().decode(StoreEnvelope<Workspace>.self, from: data).document
+        } catch {
+            throw StoreError.corrupt("v3 decode failed: \(error)")
+        }
     }
 }

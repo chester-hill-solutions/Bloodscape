@@ -567,6 +567,26 @@ public enum CommandCatalog {
             keywords: ["split", "side by side", "pane", "divide"],
             requirements: [.activeTab, .supportsSplitView]
         ),
+        // Flips the whole space between a row and a column. `supportsSplitView` (more than one pane)
+        // is the honest gate: a single pane is both at once, so there is nothing a toggle could show
+        // — the same requirement `expandSplitPane` and `closeSplitPane` carry.
+        //
+        // **No `shortcut:`**, deliberately, and for the reason the dead-shortcut test exists: there is
+        // no convention for this key, and inventing one would put a real binding on a verb whose
+        // meaning changes with the pane count. The command stays addressable — it has a title, a
+        // symbol and keywords, so the menu and ⌘K both find it — and pressing no key is better than
+        // pressing a key that surprises. The cheat-sheet is generated from shortcut-bearing commands,
+        // so a command with no key correctly contributes no row rather than a blank one.
+        Command(
+            id: CommandID("cmd.toggleSplitOrientation"),
+            title: "Toggle Split Orientation",
+            category: .tab,
+            symbol: "rectangle.split.1x2",
+            keywords: ["split", "orientation", "row", "column", "stack", "vertical", "horizontal",
+                       "side by side"],
+            requirements: [.supportsSplitView],
+            summary: "Swap a split between side by side and stacked"
+        ),
         Command(
             id: CommandID("cmd.expandSplitPane"),
             title: "Expand Current Split",
