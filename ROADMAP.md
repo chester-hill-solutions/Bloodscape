@@ -603,9 +603,29 @@ note at the end.**
 
 **Landed since (M5b):** the mutating verbs — `open_tab`, `navigate`, `close_tab`, `move_tab`,
 `pin_tab` — **and the read verb**, `get_page_text`, which is the sequencing decision
-[`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2 argued for. The one piece of this milestone still outstanding
-is the **events/SSE channel**: `GET /mcp` answers `405` until it exists, which is the honest answer
-rather than a half-open socket.
+[`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) F2 argued for.
+
+**Remaining: the events/SSE channel — scoped, not started, and it needs one decision.** `GET /mcp`
+answers `405` today, which is honest but means a client cannot subscribe to anything; §10 step 4 calls
+this half "the first useful act loop", because an agent that opens or navigates a tab otherwise has to
+*poll* to find out whether the page arrived. Three pieces, and only the third is a decision:
+
+1. **The transport.** `LoopbackHTTPServer` is deliberately "one request per connection" — the strongest
+   form of "no pipelining" — which is also exactly what a stream cannot be. A `GET /mcp` response has to
+   be handed to a writer that outlives its request handler, with a heartbeat and a bounded lifetime, and
+   the other four non-negotiables (loopback only, token required, no CORS header, no chunked *requests*)
+   have to survive that unchanged. **This is the part with real risk**, and it is why this is a milestone
+   slice rather than an increment: it changes a component whose current shape *is* a security property.
+2. **The framing.** MCP 2024-11-05's HTTP+SSE shape: `GET /mcp` opens the stream, events carry JSON-RPC
+   notifications, and the stream is tied to the `POST` session it belongs to — so a client with no
+   session is refused exactly as `DELETE` is today.
+3. **The decision — which notifications.** The standard MCP set is nearly useless here
+   (`notifications/tools/list_changed` fires never; the catalogue is static per session). The vocabulary
+   that earns its place is the act loop: tab opened / closed / pinned / moved, a navigation **started**,
+   a navigation **finished or failed**, and space switched — so an agent can act and then *wait* instead
+   of polling. That is an agent-visible contract, so it gets decided rather than guessed; and every one of
+   those events carries page-authored values (titles, URLs), so each carries provenance the way tool
+   results do (§11).
 
 **Exit criteria:** a security review signs off that the four non-negotiables hold; a hostile page
 cannot reach the listener (DNS-rebinding and CSRF tests both fail closed). The refusals themselves are
