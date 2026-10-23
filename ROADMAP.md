@@ -288,6 +288,18 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   mode is named in the status bar beside the pane's title, and it survives a relaunch (the v3 file carries
   `"widthMode": "1280"`). It is deliberately **not** an undo entry: a resize on the undo stack would mean
   ⌘Z undid a view change before it undid the thing you actually did.
+- **The blank-pane hint is unreachable for the exact state it was written for.** Its own comment says
+  *"A brand-new tab renders `about:blank` — … the only state in the app that looks broken while working
+  exactly as designed"*, and its condition is `url == nil`. But CEF reports `about:blank` as soon as the
+  pane's browser loads, and `engineTab(_:didUpdate:)` writes that straight into the model through
+  `setURL` — so a fresh workspace's tab reads `url = about:blank` (**measured**: `workspace.json` after a
+  reset), the hint never appears, and the blank page it exists to explain is exactly what you get.
+  Found while verifying the spaces change, because a fresh workspace is the easiest way to see it, and
+  **left unfixed on purpose**: it is a pre-existing one-line condition
+  (`url == nil || url == about:blank`), unrelated to that change, and folding an unrelated UX edit into a
+  1,000-line diff makes the diff harder to review — which is the thing this repo's habit of recording
+  gaps instead of opportunistically fixing them buys. Needs its own verification: the hint appears on a
+  new tab and goes away on the first real navigation.
 - **⌘W now closes the active tab. (Resolved — and how it got there is the interesting part.)** A
   `.file` command carrying `cmd.archiveTab`'s implementation holds ⌘W, titled "Close Tab": it archives
   (recoverable with ⌘Z) and refuses on the last pane via `Workspace.canClosePane`. `cmd.closeWindow` —
