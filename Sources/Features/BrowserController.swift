@@ -224,54 +224,40 @@ public final class BrowserController {
         public var point: EnginePoint
         /// The tool that acted, so an overlay could word itself if it ever needed to.
         public var tool: String
-        /// When the action happened, which is what makes the ring expire.
-        public var at: Date
 
-        public init(itemID: SidebarItemID, point: EnginePoint, tool: String, at: Date) {
+        public init(itemID: SidebarItemID, point: EnginePoint, tool: String) {
             self.itemID = itemID
             self.point = point
             self.tool = tool
-            self.at = at
         }
     }
 
-    /// The last agent action, or `nil` once its ring has expired.
+    /// The last agent action — the ring a pane draws, and the state it is drawn from.
+    ///
+    /// **It does not expire.** An earlier version cleared it after 1.1 s, and a person watching six clicks in
+    /// a row missed every one of them: a marker that is gone before somebody looks does not make an agent's
+    /// activity *visible*, which is the whole of §8. It is therefore cleared only where keeping it would
+    /// **mislead** — a navigation replaces the DOM the point referred to, so the mark would point at nothing.
     public private(set) var agentCursor: AgentCursorState?
 
-    /// How long a ring stays before it fades away.
+    /// The ring's position for a pane, or `nil` when the agent has not acted in it.
     ///
-    /// Long enough to be seen after a fast action, short enough that it is not a permanent mark on the
-    /// page the person is trying to read.
-    private static let agentCursorLifetime: TimeInterval = 1.1
-
-    /// Guards the expiry, so a *new* action's ring is not cleared by the *previous* action's timer.
-    private var agentCursorToken = UUID()
-
-    /// The ring's position for a pane, or `nil` when there is nothing recent to draw.
-    ///
-    /// Expiry is decided from the timestamp rather than from a stored flag, so it is a *pure* question a
-    /// test can ask with any `now` — no clock, no sleeping, and no timer to leak. The view calls it with
-    /// the real clock; a test calls it with a future one to prove the ring expires.
-    public func agentCursorPoint(for itemID: SidebarItemID, now: Date = Date()) -> EnginePoint? {
+    /// A pure question about state, with **no clock in it**: the ring persists until something changes the
+    /// state — another action moves it, or a navigation clears it — so there is no timer to leak, no sleep to
+    /// take, and a test asks exactly the question the view asks.
+    public func agentCursorPoint(for itemID: SidebarItemID) -> EnginePoint? {
         guard let cursor = agentCursor, cursor.itemID == itemID else { return nil }
-        return now.timeIntervalSince(cursor.at) < Self.agentCursorLifetime ? cursor.point : nil
+        return cursor.point
     }
 
-    /// Records where an agent just acted, and schedules the ring's removal.
+    /// Records where an agent just acted. The ring stays there until the agent acts again, or until the page
+    /// it acted on is replaced.
     ///
     /// Called only by verbs that know a point (`click`, `type_text`). `pin_tab` and `move_tab` do not call
     /// it: they change the model, not a place on a page, so there is nothing to draw a ring on — the
     /// sidebar's own treatment is what makes them visible.
     private func showAgentCursor(itemID: SidebarItemID, point: EnginePoint, tool: String) {
-        let token = UUID()
-        agentCursorToken = token
-        agentCursor = AgentCursorState(itemID: itemID, point: point, tool: tool, at: Date())
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(Self.agentCursorLifetime))
-            // Only the newest action's task may clear the cursor: an earlier action's timer firing after a
-            // later action must not blank the later ring.
-            if agentCursorToken == token { agentCursor = nil }
-        }
+        agentCursor = AgentCursorState(itemID: itemID, point: point, tool: tool)
     }
 
     /// Announces an acting verb that succeeded (§8), routed by the tab's profile like every other event.
@@ -1618,6 +1604,13 @@ extension BrowserController: EngineTabDelegate {
         live.canGoForward = state.canGoForward
         live.faviconURL = state.faviconURL
         liveState[itemID] = live
+
+        // The ring marks a place in a DOM. A load starting replaces that DOM, so a mark left behind would be
+        // pointing at nothing — the one case where no ring is more honest than a ring. This is the load-started
+        // edge, not the settle edge: by the time a load settles the old mark has been wrong for a while.
+        if !wasLoading, state.isLoading, agentCursor?.itemID == itemID {
+            agentCursor = nil
+        }
 
         // Persist the address when it actually changes, so restoring a session brings back the
         // page you were on rather than the page you started on. Guarded inside `setURL`.

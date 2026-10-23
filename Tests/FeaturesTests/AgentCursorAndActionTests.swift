@@ -128,11 +128,12 @@ struct AgentCursorAndActionTests {
 
     // MARK: The cursor
 
-    @Test("a click records the cursor at the point it clicked, and the ring expires")
-    func cursorIsSetAndExpires() async throws {
+    @Test("a click records the cursor at the point it clicked, and the ring stays there")
+    func cursorIsSetAndPersists() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
-        linkBox(harness.engine.createdTabs[0])
+        let tab = harness.engine.createdTabs[0]
+        linkBox(tab)
 
         _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
 
@@ -141,12 +142,40 @@ struct AgentCursorAndActionTests {
         #expect(cursor.point == EnginePoint(x: 5, y: 5), "the cursor sits where the click was sent")
         #expect(cursor.tool == "click")
 
-        // The ring is visible now, and gone later — proven through the pure `now` parameter, so no test
-        // sleeps to observe an expiry.
-        #expect(harness.controller.agentCursorPoint(for: harness.agentTab) != nil)
+        // It does **not** expire. It used to, after 1.1 s, and a person watching six clicks in a row missed
+        // all six — so "still there after the pane redraws" is the property that matters, and a settled state
+        // change (which redraws the pane) must not clear it.
+        tab.delegate?.engineTab(
+            tab,
+            didUpdate: EngineNavigationState(url: nil, title: "later", isLoading: false)
+        )
         #expect(
-            harness.controller.agentCursorPoint(for: harness.agentTab, now: Date().addingTimeInterval(60)) == nil,
-            "the ring expires; it is a trace, not a mark on the page"
+            harness.controller.agentCursorPoint(for: harness.agentTab) != nil,
+            "a settled redraw is not a reason to forget where the agent acted — the mark *is* the point"
+        )
+    }
+
+    @Test("a navigation clears the ring, because the DOM it marked is gone")
+    func aNavigationClearsTheCursor() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        linkBox(tab)
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        #expect(harness.controller.agentCursorPoint(for: harness.agentTab) != nil)
+
+        // The load-*started* edge, not the settle edge: by the time a load settles, a mark on the old DOM has
+        // been wrong for a while.
+        tab.delegate?.engineTab(
+            tab,
+            didUpdate: EngineNavigationState(
+                url: URL(string: "https://elsewhere.example/"), title: "", isLoading: true
+            )
+        )
+        #expect(
+            harness.controller.agentCursorPoint(for: harness.agentTab) == nil,
+            "a mark that outlives its DOM points at nothing, which is worse than having none"
         )
     }
 

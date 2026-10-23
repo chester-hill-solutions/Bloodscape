@@ -233,9 +233,10 @@ public struct BrowserRootView: View {
             if let failure = live.failure { failureBanner(failure, itemID: pane.itemID) }
         }
         // The agent cursor (§8): where an acting verb just acted, drawn by us rather than the page. It is
-        // **implicit** — recorded by `click`/`type_text`, not requested through a tool — and it expires on
-        // its own, so it is a trace of the last action rather than a mark on the page. Non-interactive, so
-        // it can never intercept a click meant for the page.
+        // **implicit** — recorded by `click`/`type_text`, not requested through a tool — and it **persists**
+        // until the agent acts again or the page it marked is replaced: a mark that expires before somebody
+        // looks is one nobody sees, which defeats the reason it exists. Non-interactive, so it can never
+        // intercept a click meant for the page.
         .overlay {
             if let point = controller.agentCursorPoint(for: pane.itemID) {
                 AgentCursorRing()
@@ -303,22 +304,32 @@ public struct BrowserRootView: View {
     /// Drawn **implicitly** by `click` and `type_text`, and that is this wave's decision rather than an
     /// omission: an explicit `agent_cursor` tool whose only effect is a ring would be a verb with nothing
     /// an agent could observe, and the implicit draw already satisfies §8's requirement that visibility be
-    /// present from the first acting tool. The ring fades on its own so it reads as a trace, not a mark.
+    /// present from the first acting tool.
+    ///
+    /// It **fades in and then stays** — it used to fade *out* after about a second, and a person watching six
+    /// clicks in a row missed every one. A ring that vanishes before it is looked at cannot make an agent's
+    /// activity visible; see `BrowserController.agentCursor` for what clears it instead.
     private struct AgentCursorRing: View {
-        /// Kept in `@State` rather than driven from the controller so the fade cannot be re-triggered by an
-        /// unrelated redraw of the pane.
-        @State private var visible = true
+        /// Kept in `@State` rather than driven from the controller, so the fade-in cannot be re-triggered by
+        /// an unrelated redraw of the pane.
+        @State private var visible = false
 
         var body: some View {
-            Circle()
-                .strokeBorder(Color.accentColor, lineWidth: 2)
-                .frame(width: 22, height: 22)
-                .opacity(visible ? 1 : 0)
-                .onAppear {
-                    // Appears solid, then fades — the controller removes the ring after the same interval,
-                    // so the two ends agree about how long it lasts.
-                    withAnimation(.easeOut(duration: 0.35).delay(0.7)) { visible = false }
-                }
+            ZStack {
+                Circle()
+                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                // A centre dot, and a *persistent* ring is why it is needed: as a bare circle it reads as a
+                // control the page drew (a radio button), and the dot is what makes it a pointer.
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 4, height: 4)
+            }
+            .frame(width: 22, height: 22)
+            .opacity(visible ? 1 : 0)
+            .onAppear {
+                withAnimation(.easeIn(duration: 0.18)) { visible = true }
+            }
+            .allowsHitTesting(false)
         }
     }
 

@@ -655,6 +655,19 @@ One design point is locked: `agent_cursor` is **both an explicit tool and implic
 callable for "look here", and `click` / `type_text` (step 5) draw it automatically, because §8
 makes visibility the **default**, not something a user has to request.
 
+**How long the mark lasts is part of that decision, and the first answer to it was wrong.** The first cut drew
+the ring for about a second and cleared it on a timer. A person watching six agent clicks in a row, with the
+window in front of them, missed every one — so the mechanism failed at the single thing it exists for. The ring
+therefore **persists**, and is cleared only where keeping it would *mislead*:
+
+- another action moves it;
+- the **load of a page** replaces the DOM the point referred to, so the mark would point at nothing;
+- the pane goes away with its tab.
+
+There is no timer at all, not a longer one: expiry-by-clock was the cheap version of the same idea, and it is
+the version that fails the person it was built for. The ring also carries a **centre dot** now — a bare circle
+left standing on a page reads as a control the page drew, and it is the dot that makes it a pointer.
+
 ### Agent tabs — a distinct, reclaimable surface (design decision)
 
 The first rule above ("everything the agent does is visible") needs a place for agent-opened tabs to
