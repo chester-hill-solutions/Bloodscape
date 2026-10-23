@@ -123,6 +123,29 @@ states the engine actually reports, with richer ones **refused rather than faked
 verbs — an explicit `agent_cursor` *tool* is still deliberately not built, because it would be a verb with
 nothing an agent can observe.
 
+**Then Wave 4's SP5, SP7, SP11 and SP12 landed, with two shortcut defects fixed on top.** **SP5** gave pane
+focus its own binding — ⌥⌘↓/↑, in layout order, wrapping, moving the *model*'s active pane so the accent
+line and omnibox follow — chosen as the vertical siblings of the space switcher because ⌥⌘←/→ were already
+spent on spaces (`HANDOVER.md` §7 carries the refusals). **SP7** put the space's `arrangement` and each
+pane's `share` into `list_windows`, `get_active_context` and `list_spaces` — `appState`, with a `nil` share
+rendered as an **absent key** rather than `0.0`. **SP12** made the four pane verbs reachable from a tab's
+right-click menu, taking enablement and wording from the one `Command.unavailableReason(in:)` ⌘K uses. It
+also **deleted** `cmd.expandSplitPane` and `cmd.separateFromSplit`; because `cmd.nextPane`/`cmd.previousPane`
+were added in the same commit, the catalogue stayed at **79**, the implemented count moved 52 → 54, and the
+unimplemented set 27 → 25 — all measured, and the ledger above is that measurement. **SP11** added
+`CRAB_SUPPORT_DIR` (`HANDOVER.md` §1), which is what made SP10's migration check safe: a v3 fixture built
+from the real workspace came back at `schemaVersion: 4` with tabs and pane order preserved, and the real
+support directory was byte-identical before and after.
+
+**Two defects in the shortcut path were fixed, not scheduled.** First, a chord the app handled was *also*
+reaching the page: AppKit hands a modifier-bearing menu equivalent to the key window's view hierarchy (the
+pane's CEF view) before the menu bar, so ⌥⌘↓ moved focus *and* logged the page's own `keydown`. A local
+`NSEvent` monitor now claims a chord when it is advertised, available right now and modifier-bearing, and
+performs it there, so the press has one effect; everything unclaimed still reaches the page. Second, that
+claim swept up ⌘Z in a text field — with the address bar focused it **closed a tab**. ⌘Z/⇧⌘Z now require
+`noEditableTextFocus` (`HANDOVER.md` §7), a requirement rather than a branch in the dispatcher. **The live
+half of both is still owed, and is its own row below (S28).**
+
 Sizes: **T** = trivial (one commit, no new behaviour), **S** = small, **M** = medium, **L** = large.
 Each slice names the ledger row it deletes.
 
@@ -143,11 +166,12 @@ Every slice landed: **S12** `get_distilled_dom` · **S13** `get_element_handles`
 `type_text` · **S15** `wait_for_selector` / `wait_for_load_state`. What each of them *is* — and the limits worth
 knowing — is described in [`HANDOVER.md`](HANDOVER.md) §4.N rather than repeated here.
 
-### P2 — the agent surface's leftovers
+### P2 — leftovers: the agent surface, and a verification still owed
 
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
-| S27 | **`type_text` does not type.** Its key events never reach the renderer (four hypotheses eliminated — `HANDOVER.md` §4.N), so the verb is withheld from `tools/list` rather than reporting success. Next instrument: **CDP as a reference** for whether *any* synthetic key reaches this renderer. | `ToolCatalog.unimplemented` | M |
+| S27 | **`type_text` does not type.** Its key events never reach the renderer (four hypotheses eliminated — `HANDOVER.md` §4.N), so the verb is withheld from `tools/list` rather than reporting success. **Still owed, and unverified.** Next instrument, reframed: the agent's own `click` first — a bare `CGEvent` key left the fixture's page log empty while the agent `click` (the path that calls `makeFirstResponder`) made a later key fire, so this looks like a **focus** problem, not a delivery one, and **CDP may not be the instrument it was assumed to be**. | `ToolCatalog.unimplemented` | M |
+| S28 | **Verify the new shortcut behaviour live.** The dispatcher and the editing-chord rule are unit-tested; the live half is owed. In a **scratch instance** (`CRAB_SUPPORT_DIR`), with a *positive control in the same run*, check that a claimed chord stops at the app and adds **no** page `keydown`, that a plain ↓ / a letter / an unclaimed ⌘-chord still arrive, and that with the address bar focused and an undo stack non-empty ⌘Z undoes the *typing* with the tab count unchanged. | `HANDOVER.md` §4.J | S |
 
 **S16 and S18 landed together** (Wave 2's tail), and both deleted a ledger row rather than adding one:
 **S16** shipped `title_changed` and `download_started`, the last two events §5 deferred — each reachable through

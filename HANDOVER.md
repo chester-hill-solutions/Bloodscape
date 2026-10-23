@@ -108,6 +108,18 @@ while somebody believes they pointed at a scratch copy is how a destructive chec
 original. `crab-mcp` resolves the directory the same way (`SupportDirectory`), so a client launched in the
 same environment finds the scratch browser.
 
+**It is also the only sound instrument for any check that synthesises input.** A synthesised keystroke goes to
+whatever window actually has focus, so on a machine somebody is using it can land in *their* session — which
+is exactly what happened once and voided a whole run. Chromium's singleton lock is per-directory, so a
+scratch instance runs **alongside** the real one; launch it as
+`CRAB_SUPPORT_DIR=<scratch path> dist/CrabScape.app/Contents/MacOS/CrabApp`, drive it, and delete the
+directory after. The checks that need this are owed in [`PIPELINE.md`](PIPELINE.md) (S28).
+
+Measured on a live scratch launch, not merely built: everything landed in the scratch directory —
+`workspace.json`, `agent.sock`, `agent-surface.json`, `chrome_debug.log`, and Chromium's own user-data
+(`cache`, `First Run`, `Local State`…), so the engine's cache root moved too — and the **real** directory's
+digest was byte-identical before and after. That is the safety claim, measured rather than argued.
+
 ### How to verify anything you do not believe
 
 The project's rule is that a claim names how it was checked. The tools for that:
@@ -167,9 +179,10 @@ Five invariants, each of which is **enforced by something that runs**, not by co
 
 ## 3. State, measured
 
-Repo: 40 commits, 78 source files (~20.6k lines), 63 test files, **843 tests green** (`check.sh`), **21 MCP
-tools served of 22 declared**, **8 event types**. Measured at the end of Wave 2 (§8). The test figure is kept
-honest by `check.sh`, which compares README's stated count against the count derived from the sources.
+Repo: 49 commits, 81 source files (~21.8k lines), 69 test files, **895 tests green** (`check.sh`), **21 MCP
+tools served of 22 declared**, **8 event types**. Measured at HEAD; at the end of Wave 2 (§8) this read
+40 commits / 78 files / 63 test files / 843 tests. The test figure is kept honest by `check.sh`, which
+compares README's stated count against the count derived from the sources.
 
 | Subsystem | State | How it is known |
 |---|---|---|
@@ -214,7 +227,12 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   toggled by `cmd.toggleSplitOrientation` and persisted) with a **draggable boundary** — the divider
   between two panes resizes just those two, clamped to a 160 pt minimum, and writes their `share` on drag
   end (not undoable, matching per-pane width); archive ("close ≠ quit") with ⌘Z; space switcher;
-  ⌘W; **⌃⇥/⌃⇧⇥**; pane focus (**⌥⌘↑/↓**) that moves the model's active pane; new tab
+  ⌘W; **⌃⇥/⌃⇧⇥**; pane focus (**⌥⌘↑/↓**) that moves the model's active pane; a tab's **right-click
+  menu** carrying the four pane verbs the model can express (duplicate the tab, toggle the split
+  orientation, close this split pane, cycle its width) alongside the tab verbs — each acting on the
+  *row that was clicked* rather than on the active pane, and each taking its enablement and its reason
+  from the same `Command.unavailableReason(in:)` the ⌘K palette shows, so the two surfaces cannot
+  disagree about whether an item exists; new tab
   focuses the address bar; pin/unpin; move to favourites.
 - **Missing:** drag to reorder **anywhere** (the split divider's resize is the only drag gesture in the
   repo — there is no `onDrag`/`onMove`/`NSDragging` at all — so no tab reorder, no drag-to-split, no file
@@ -350,6 +368,25 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   notes, and **unimplemented commands drawn disabled rather than hidden** (a deliberate honesty choice).
 - **Now (added this wave):** `essentialKeyboardShortcuts` — a cheat-sheet **generated from the catalogue**,
   so it cannot advertise a key that does nothing — and `toggleToolbar`.
+- **Now (added this wave):** a **shortcut dispatcher** that sees a key press *above* AppKit's dispatch and
+  claims the chord only when it is advertised, available right now, and carries a command modifier, so a
+  browser shortcut is no longer *also* delivered to the page. AppKit hands a modifier-bearing menu key
+  equivalent to the key window's view hierarchy (the pane's windowed CEF view) before the menu bar, so
+  ⌥⌘↓ moved the focused pane **and** the page's own `keydown` fired; claiming it above that dispatch removes
+  the second effect. Everything unclaimed still reaches the page — a plain arrow, a letter, a ⌘-chord the
+  app does not own, and any chord whose command the menu would draw disabled. A **modifier-less** binding
+  (Escape) is deliberately left to the menu bar: AppKit only routes modifier-bearing events through the path
+  that reaches the page, so claiming it here would race the monitors that already handle it to fix a bug
+  that does not exist on that path.
+- **Now (added this wave):** an **editing chord stands aside, as a requirement rather than a special case.**
+  ⌘Z and ⇧⌘Z require `noEditableTextFocus`, and `BrowserController` now reports that value for real — the
+  first responder being an `NSTextView`, which is what a focused text field installs — so a focused address
+  bar, find bar or palette field keeps its own undo. A page's own text input lives inside CEF's view and is
+  *not* a field editor, so ⌘Z with a page focused still reaches the app; that split is the intent, not a
+  loophole. The dispatcher needed no new code: "the command is unavailable" was already its rule for letting
+  a key through. **Unverified:** the unit tests pin the decision, but no check on an idle machine or a
+  scratch instance yet shows a claimed chord stopping at the app, unclaimed keys still arriving, or ⌘Z in
+  the address bar undoing the typing with the tab count unchanged — see the owed row in [`PIPELINE.md`](PIPELINE.md).
 - **Missing:** settings search; per-setting help; appearance/theme; an About panel with versions;
   reset-to-defaults; a first-run experience (there is none — the app opens with one blank tab).
 - **Bar:** the palette is the single best surface in the app; the generated cheat-sheet now covers what the
@@ -396,6 +433,15 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
   SSE event stream (**8 events** — §5's vocabulary is now complete — profile-scoped), CDP opt-in, and profile
   isolation that has been **measured**. A security review exists with its findings on record.
+- **Now (added in Wave 4):** the payloads that already describe pane structure — `list_windows`,
+  `get_active_context`, `list_spaces` — now also carry the space's `arrangement` (`row` / `column`) and every
+  pane's `share`, so an agent can tell a stacked split from a side-by-side one and read the proportions
+  without a new tool. Additive, and all of it `appState`: a pane's id is a slot *we* made and its `share` is
+  a proportion *we* divided, so neither raises any payload's label. A `share` of `nil` means "divide
+  equally" and is encoded as an **absent key**, never `0.0`, which would report an untouched pane as dragged
+  to nothing. **Unverified:** that the added fields reach an agent over a **live socket** — the projection is
+  tested directly, the socket path is the same one every other payload takes, but no live read has confirmed
+  it.
 - **Landed in Wave 2:** `get_distilled_dom` (title, lang, headings, links); **`get_element_handles`** — the
   page's addressable elements with role + text + box, addressed by attributes the script writes **into the
   DOM**, so a stale handle is detected by *absence* rather than by bookkeeping on our side; and the **acting
@@ -493,6 +539,15 @@ Things that were **not** recorded anywhere before, found by enumerating rather t
     **not** reopen the engine decision (CDP is the reason that actually shipped, and `WKWebView` cannot
     provide it), but it does mean the docs were wrong in three places, which is why `ARCHITECTURE.md` §1 now
     carries a visible *correction* rather than a quietly edited sentence.
+11. **A command requirement could be declared, advertised and unreachable — and the gate written to catch
+    that did not.** `editableTextFocus` and `selection` existed as `CommandRequirement` cases that no command
+    used and no `CommandContext` could satisfy (`hasEditableTextFocus` and `hasSelection` were hardcoded
+    `false`), so their "Needs a text field" / "Needs a selection" palette wording was unreachable. Found only
+    by tightening `testEveryRequirementIsExercisedByTheCatalogue`, whose comment had promised this check all
+    along while its code verified only that a *used* requirement was satisfiable — not that a *declared* one
+    was used. Both are deleted; the gate now enforces both directions. A third dead field,
+    `CommandContext.isIncognito`, is read by nothing and is **recorded here rather than removed**, because
+    deleting it is a call about private windows, not a correctness fix (§7 records the decision).
 
 ---
 
@@ -545,6 +600,8 @@ Every one of these was measured the hard way. They are here so they are not re-l
 | — | **App Sandbox off** (like Arc). Bundle id `com.chesterhillsolutions.crabscape`. |
 | — | **No telemetry.** (Which is also why §5.4 — nothing is measured — is a problem to solve another way.) |
 | — | **⌃⇥/⌃⇧⇥ and ⌘1…⌘9 both address the sidebar's unpinned tabs.** The unit of "tab" is therefore what a person can *see*, and the cost is stated: with a split open, ⌃⇥ switches the tab the active pane shows rather than moving focus between panes. Pane **focus** now has its own binding — **⌥⌘↑/↓** move the active pane in layout order and wrap (resolved in Wave 4's SP5; `CommandCatalog.cmd.nextPane` carries why the *vertical* siblings of the space switcher, rather than iTerm's ⌥⌘←/→, which this app spent on spaces). ⌃⇥ is unchanged. |
+| — | **A browser chord that is also a text field's editing key defers to the field.** ⌘Z/⇧⌘Z carry the requirement `noEditableTextFocus`, which `BrowserController` now reports from the real first responder (an `NSTextView`, i.e. a focused field editor). It is a **requirement, not a branch inside the dispatcher**, because the dispatcher already declines an *unavailable* chord — "the command is unavailable" is its rule for letting a key through — so a special case would be a second place deciding what a key means. |
+| — | **A command requirement that nothing can use is deleted, not exempted.** `editableTextFocus` and `selection` were declared requirements no command used and no `CommandContext` could satisfy (their backing fields were hardcoded `false`), so their palette wording was unreachable; both are gone and `testEveryRequirementIsExercisedByTheCatalogue` now asserts that *every declared* requirement is used **and** every used one is satisfiable. The third dead field, `CommandContext.isIncognito` (read by nothing), is a product call about private windows rather than a correctness fix, so it is recorded in §5, not deleted here. |
 
 **Open — needs the maintainer, not more code:**
 
@@ -560,7 +617,7 @@ Every one of these was measured the hard way. They are here so they are not re-l
    trusted agent at a time? The transport and the audit log both need to know.
 5. **How do we learn about crashes** with no telemetry? Opt-in crash reports, a local log a person can
    attach, or nothing.
-6. **What is the first-run experience?** Today: one blank tab and a menu of 27 disabled items.
+6. **What is the first-run experience?** Today: one blank tab and a menu of 25 disabled items.
 
 ---
 

@@ -106,7 +106,8 @@ Editing a signed bundle invalidates its seal, and the symptom — "CrabApp is da
 opened" — does not point back at the missing step.
 
 Everything it persists lives in `~/Library/Application Support/crab-browser/` — deleting
-`workspace.json` gives you a fresh start.
+`workspace.json` gives you a fresh start. (A single launch can be pointed elsewhere with
+`CRAB_SUPPORT_DIR`; that exists so a risky check can run against a copy, not for daily use.)
 
 **To let an agent drive it:**
 
@@ -172,9 +173,10 @@ There is one command to run before believing anything:
 
 1. **Signing.** This machine has **no valid codesigning identity**, so the app cannot be sandboxed,
    cannot use the real keychain, and cannot be distributed. The team and the account role are settled;
-   it is a two-minute certificate step with a long tail. Decided, and deliberately ordered first:
-   settle a real **bundle identifier** (the build still carries the plugin default,
-   `com.cefswift.crabapp`) before the certificate work, because changing it later invalidates keychain
+   it is a two-minute certificate step with a long tail. Decided and since done, deliberately ordered
+   first: a real **bundle identifier** — `com.chesterhillsolutions.crabscape`, in
+   `Sources/CrabApp/cefapp.json` (it used to be the plugin default, `com.cefswift.crabapp`) — before the
+   certificate work, because changing it later invalidates keychain
    groups and passkeys. Everything downstream — sandboxing, persistent keychain grants, shipping — is
    waiting on it.
 2. **The vanishing window is closed, with one loose end left honestly recorded.** Two mechanisms were
