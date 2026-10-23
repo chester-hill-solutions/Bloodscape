@@ -77,6 +77,8 @@ final class FakeEngineTab: EngineTab {
         case setZoom(Double)
         case toggleDevTools
         case evaluateJavaScript(String)
+        case find(String, forward: Bool, matchCase: Bool)
+        case setMuted(Bool)
         case close
     }
 
@@ -107,6 +109,11 @@ final class FakeEngineTab: EngineTab {
     /// The byte budgets the controller asked for, in order, so a test can prove the *cap* reached the
     /// engine rather than being applied somewhere above it.
     private(set) var requestedPageTextBudgets: [Int] = []
+
+    /// The fake's mute state, so a test can prove a toggle actually flipped it rather than only that
+    /// the setter was called with *a* value. `false` by default, matching the seam's own default for a
+    /// backend that cannot mute.
+    var isMuted = false
 
     init(profileID: EngineProfileID, initialURL: URL? = nil) {
         self.profileID = profileID
@@ -142,5 +149,12 @@ final class FakeEngineTab: EngineTab {
     func setZoom(_ level: Double) { calls.append(.setZoom(level)) }
     func toggleDevTools() { calls.append(.toggleDevTools) }
     func evaluateJavaScript(_ script: String) { calls.append(.evaluateJavaScript(script)) }
+    func find(_ text: String, forward: Bool, matchCase: Bool) {
+        calls.append(.find(text, forward: forward, matchCase: matchCase))
+    }
+    func setMuted(_ muted: Bool) {
+        isMuted = muted
+        calls.append(.setMuted(muted))
+    }
     func close() { calls.append(.close) }
 }

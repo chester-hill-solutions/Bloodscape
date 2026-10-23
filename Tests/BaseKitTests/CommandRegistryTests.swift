@@ -124,26 +124,24 @@ final class CommandRegistryTests: XCTestCase {
         XCTAssertTrue(CommandCatalog.isUnimplemented(CommandID("cmd.toggleFullScreen")))
     }
 
-    /// Six commands claim a keyboard shortcut they cannot honour. A command that cannot honour its
-    /// shortcut should not advertise one — the key silently does nothing, which is worse than a lost
-    /// key, because it makes the app look unresponsive rather than limited.
+    /// **No** command claims a shortcut it cannot honour — this set has now reached zero.
     ///
-    /// Asserted by *name* rather than by count: a count only says the number moved, and the number is
-    /// the least interesting thing about the set. If one of these is implemented, delete its row.
+    /// It was written as "the set should only ever shrink", and it has emptied: find's three keys (⌘F,
+    /// ⌘G, ⇧⌘G) were the last entries, and implementing find released them. The assertion is kept rather
+    /// than deleted because the *empty* set is the invariant from here on: a new command that advertises
+    /// a key nothing performs must **fail this test**, which a removed test could not do. The expectation
+    /// is by *name* for the same reason as before — a name says which key regressed, where a count would
+    /// only say the number moved.
     func testShortcutBearingUnimplementedCommandsAreKnownByName() {
-        let expected: Set<String> = [
-            // ⌘N, ⌘S and ⌘P were released: multi-window has no meaning yet, and the kit has no
-            // page-save or print API, so all three could only ever be keys that do nothing. That
-            // leaves find's three — and find (PIPELINE S4) is next.
-            "Find (⌘F)", "Find Next (⌘G)", "Find Previous (⇧⌘G)",
-        ]
+        let expected: Set<String> = []
         let actual = Set(CommandCatalog.all.filter {
             CommandCatalog.isUnimplemented($0.id) && $0.shortcut != nil
         }.map { "\($0.title) (\($0.shortcut!.displayString))" })
 
         XCTAssertEqual(actual, expected, """
-            A dead shortcut was added or a live one was removed. Every entry here is a key that does \
-            nothing when pressed, so the set should only ever shrink.
+            A dead shortcut was added. Every entry here is a key that does nothing when pressed, and \
+            the set was empty: any key that appears is a command advertising a shortcut it cannot \
+            honour. Release the key, or implement the command.
             """)
     }
 
@@ -176,6 +174,19 @@ final class CommandRegistryTests: XCTestCase {
             XCTAssertFalse(CommandCatalog.isUnimplemented(CommandID(id)),
                            "\(id) is performed, so it must not be declared unimplemented")
         }
+    }
+
+    /// Mute is a real command with no keyboard convention, so it deliberately claims no key.
+    ///
+    /// Asserted because "no shortcut" is a *decision* here, not an omission: a later hand adding one
+    /// would re-create exactly the dead-key risk the find slice just removed from this catalogue.
+    func testMuteTabIsWiredWithNoShortcut() throws {
+        let command = try XCTUnwrap(CommandCatalog.all.first { $0.id == CommandID("cmd.muteTab") })
+        XCTAssertEqual(command.title, "Mute Tab")
+        XCTAssertEqual(command.category, .tab)
+        XCTAssertEqual(command.requirements, [.activeTab])
+        XCTAssertNil(command.shortcut, "mute claims no key: there is no convention for tab mute")
+        XCTAssertFalse(CommandCatalog.isUnimplemented(CommandID("cmd.muteTab")))
     }
 
     // MARK: Search

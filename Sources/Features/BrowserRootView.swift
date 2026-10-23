@@ -78,13 +78,25 @@ public struct BrowserRootView: View {
                 SettingsView(controller: controller)
                     .padding(.top, 56)
             }
+
+            // Drawn **last**, so the find bar sits above every other overlay — which is why Escape
+            // closes it before anything else (`dismissTopmostOverlay` checks it first). It is
+            // deliberately compact and trailing-aligned rather than a full sheet: a find bar belongs
+            // over the *panes*, and covering the page you are searching would defeat it.
+            if controller.isFindPresented {
+                FindBar(controller: controller)
+                    .padding(.top, 56)
+                    .padding(.trailing, 16)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
         .frame(minWidth: 900, minHeight: 600)
         // Escape closes an overlay even though the CEF view holds first responder, which is why
         // SwiftUI's own shortcut never fired. Only consumed while an overlay is open.
         .escapeToDismiss(
             isOverlayPresented: {
-                controller.isPalettePresented || controller.isSettingsPresented
+                controller.isFindPresented
+                    || controller.isPalettePresented || controller.isSettingsPresented
                     || controller.isHistoryPresented || controller.isDownloadsPresented
             },
             dismiss: { controller.dismissTopmostOverlay() }

@@ -53,8 +53,7 @@ public enum CommandCatalog {
             CommandID("cmd.collapseAllFolders"),
             CommandID("cmd.editSpaceTheme"),
             CommandID("cmd.essentialKeyboardShortcuts"), CommandID("cmd.expandAllFolders"),
-            CommandID("cmd.expandSplitPane"), CommandID("cmd.find"),
-            CommandID("cmd.findNext"), CommandID("cmd.findPrevious"),
+            CommandID("cmd.expandSplitPane"),
             CommandID("cmd.importFromBrowser"), CommandID("cmd.manageSpaces"),
             CommandID("cmd.newBoost"), CommandID("cmd.newEasel"),
             CommandID("cmd.newFolder"), CommandID("cmd.newIncognitoWindow"),
@@ -530,6 +529,18 @@ public enum CommandCatalog {
             symbol: "pin",
             keywords: ["pin", "unpin", "stick", "keep"],
             requirements: [.activeTab]
+        ),
+        Command(
+            id: CommandID("cmd.muteTab"),
+            title: "Mute Tab",
+            category: .tab,
+            symbol: "speaker.slash",
+            keywords: ["mute", "unmute", "silence", "audio", "sound", "quiet"],
+            requirements: [.activeTab]
+            // **No `shortcut:`**, deliberately. There is no convention to honour — Chrome, Safari and
+            // Firefox all put tab mute behind a context menu, not a key — and claiming one here would
+            // add a new dead-key risk for no muscle memory gained. The command is still real (enabled,
+            // and requiring an active tab); it is just addressed by the menu and the palette.
         ),
         Command(
             id: CommandID("cmd.reopenClosedTab"),

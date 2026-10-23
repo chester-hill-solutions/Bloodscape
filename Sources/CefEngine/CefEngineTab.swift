@@ -62,6 +62,21 @@ final class CefEngineTab: EngineTab {
     func toggleDevTools() { browser.toggleDevTools() }
     func evaluateJavaScript(_ script: String) { browser.executeJavaScript(script) }
 
+    /// Finds in the page through the kit's own find verb, which is fire-and-forget: the kit exposes no
+    /// match callback, so this can only *ask* and never answer — see
+    /// ``EngineTab/find(_:forward:matchCase:)`` for what that means for the UI.
+    func find(_ text: String, forward: Bool, matchCase: Bool) {
+        browser.find(text, forward: forward, matchCase: matchCase)
+    }
+
+    /// Whether CEF currently has this page's audio muted, read straight off the browser.
+    ///
+    /// Deliberately nothing more: the value is never mirrored into the model, because the engine owns
+    /// it — see `BrowserController.toggleMute(itemID:)` for why copying it into the workspace would be
+    /// a claim the model cannot keep.
+    var isMuted: Bool { browser.isAudioMuted }
+    func setMuted(_ muted: Bool) { browser.isAudioMuted = muted }
+
     /// The page's own rendered text, by asking the page to report it.
     ///
     /// The direction is inverted on purpose, and it is worth stating plainly: `executeJavaScript`

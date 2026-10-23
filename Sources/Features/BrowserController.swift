@@ -41,6 +41,9 @@ public final class BrowserController {
     public let registry: CommandRegistry = CommandCatalog.registry
 
     public var isPalettePresented = false
+    /// The find bar's visibility. A separate overlay flag like the others, and added **first** to
+    /// ``dismissTopmostOverlay()`` because it is drawn above every other overlay — see there.
+    public var isFindPresented = false
     public var isSidebarVisible = true
     /// Whether the omnibox bar is showing. Its own flag rather than a fold of the sidebar's,
     /// because the two are independent surfaces and a person may want either without the other.
@@ -57,6 +60,25 @@ public final class BrowserController {
     public var historyQuery = ""
     public var statusMessage: String?
     public var omniboxText = ""
+
+    /// What the find bar is searching for.
+    ///
+    /// Held in the controller rather than in the view because ⌘G must be able to search the *same*
+    /// query the bar holds while the field is not focused — and because ``submitFind(forward:)`` is
+    /// where the "no query" answer is decided, and that answer has to be reachable from the model.
+    public var findQuery = ""
+
+    /// Bumped when something asks the find bar's field to take focus.
+    ///
+    /// A counter for exactly the reason ``omniboxFocusRequest`` is one: a `Bool` makes the second ⌘F a
+    /// no-op, so pressing it after clicking into the page would move nothing.
+    public private(set) var findFocusRequest = 0
+
+    /// The request the find bar has actually honoured. Mirrored here, like
+    /// ``appliedOmniboxFocusRequest``, because the bar appears *with* the value already bumped when ⌘F
+    /// reveals it — `onChange` cannot fire for a view that was not in the tree, so `onAppear` is what
+    /// catches that case, and this is what lets it tell a fresh request from a stale one.
+    public var appliedFindFocusRequest = 0
 
     /// Bumped when something asks the address bar to take focus.
     ///
@@ -665,6 +687,48 @@ public final class BrowserController {
         omniboxBlurRequest += 1
     }
 
+    // MARK: Find in page
+
+    /// Opens the find bar and asks its field to take focus — what ⌘F performs.
+    ///
+    /// Focus is a request rather than a write, exactly as for the address bar: the view owns focus, and
+    /// a second ⌘F while the bar is already open must still move the cursor into the field, so the
+    /// counter is bumped unconditionally rather than guarded on `isFindPresented`.
+    public func showFindBar() {
+        isFindPresented = true
+        findFocusRequest += 1
+    }
+
+    /// Runs the current query against the active tab, in the given direction — what ⌘G and ⇧⌘G perform.
+    ///
+    /// **⌘G must have something to search.** With the bar closed and no query there is nothing to move
+    /// to, and silently doing nothing reads as an unresponsive key — so this says so in the status bar
+    /// instead. When the bar *is* open the query may simply be empty because the person has not typed
+    /// yet; a note on every keystroke would be noise, so that case stays quiet.
+    public func submitFind(forward: Bool) {
+        guard !findQuery.isEmpty else {
+            if !isFindPresented { note("Press ⌘F to find in the page") }
+            return
+        }
+        guard let tab = activeTab else {
+            note("Nothing to search")
+            return
+        }
+        tab.find(findQuery, forward: forward, matchCase: false)
+    }
+
+    /// Closes the find bar.
+    ///
+    /// Dismissal ends the engine's find session as **best effort**, by issuing an empty search — the
+    /// kit exposes no `StopFinding`, so this is the closest verb available and *not* a promise that the
+    /// highlight is cleared. Saying otherwise would be a comment claiming behaviour nothing here can
+    /// observe; whether the highlight goes is unverified from this seam.
+    public func dismissFind() {
+        guard isFindPresented else { return }
+        isFindPresented = false
+        activeTab?.find("", forward: true, matchCase: false)
+    }
+
     private func setURL(_ url: URL, for itemID: SidebarItemID) {
         // No-op when unchanged. `didUpdate` fires on every progress tick, so without this guard
         // every page load would rewrite the workspace file dozens of times.
@@ -713,6 +777,16 @@ public final class BrowserController {
 
         case "cmd.preferences":
             isSettingsPresented = true
+
+        // Find's three, one command each so the menu bar can claim ⌘F, ⌘G and ⇧⌘G as separate rows.
+        // All three land on the controller's own verbs rather than the engine directly: ⌘G has to say
+        // "nothing to search" when it has nothing, and that decision belongs where the query lives.
+        case "cmd.find":
+            showFindBar()
+        case "cmd.findNext":
+            submitFind(forward: true)
+        case "cmd.findPrevious":
+            submitFind(forward: false)
 
         // We deliberately do not put Quit in our own app menu (see `CommandMenuBar`), because SwiftUI
         // already provides it and ⌘Q works. But "we delegated it" is not "it does nothing": without a
@@ -795,6 +869,9 @@ public final class BrowserController {
         case "cmd.pinTab":
             guard let target else { note("Nothing to pin"); break }
             togglePin(itemID: target)
+
+        case "cmd.muteTab":
+            toggleMute(itemID: target)
 
         case "cmd.undo":
             if undoStack.undo(on: &workspace) {
@@ -921,6 +998,32 @@ public final class BrowserController {
         let destination: SidebarTier = current == .pinned ? .unpinned : .pinned
         guard move(itemID: itemID, to: destination) else { return }
         note(destination == .pinned ? "Pinned" : "Unpinned")
+    }
+
+    /// Toggles a tab's muted state, and says which way it went.
+    ///
+    /// Addressed by **target** rather than the active pane, like every other verb reached from a context
+    /// menu: the sidebar offers this on the row that was right-clicked, and muting a different tab than
+    /// the one you clicked is the failure `perform(_:target:)` exists to prevent. The overload above
+    /// defaults the target to the active pane, so the menu bar and the palette still mean "this tab".
+    ///
+    /// A tab with no browser is *not* given one. Muting a tab that is not loaded cannot silence anything
+    /// — there is no audio — so saying "Nothing to mute" is the honest answer, and creating a browser
+    /// purely to mute it would be a side effect nobody asked for.
+    ///
+    /// **The state is deliberately not written to the workspace.** Mute is engine state, not model
+    /// state: the model has no field for it, and adding one would be a claim it cannot keep — the engine
+    /// owns the switch, so a restore would have to re-apply a value the model merely *thinks* it holds.
+    /// Nothing is reported as an event for the same reason: there is no durable fact here to announce.
+    private func toggleMute(itemID: SidebarItemID?) {
+        guard let itemID, let tab = tabsByItem[itemID], let tabItem = item(itemID) else {
+            note("Nothing to mute")
+            return
+        }
+        let muted = !tab.isMuted
+        tab.setMuted(muted)
+        let name = tabItem.url?.host() ?? displayTitle(for: tabItem)
+        note(muted ? "Muted \(name)" : "Unmuted \(name)")
     }
 
     /// The one place a tab changes tier.
@@ -1435,6 +1538,11 @@ extension BrowserController: EngineTabDelegate {
     /// is why Escape did nothing even though the button advertised it.
     @discardableResult
     public func dismissTopmostOverlay() -> Bool {
+        // Find is checked **first** because it is drawn above every other overlay: it is a thin bar over
+        // the panes rather than a full-page sheet, so it can be open at the same time as the palette or
+        // a settings sheet. Closing it first is what makes Escape mean "the thing on top" — and it is
+        // also why it is in the `isOverlayPresented` closure in `BrowserRootView` at all.
+        if isFindPresented { dismissFind(); return true }
         if isPalettePresented { isPalettePresented = false; return true }
         if isSettingsPresented { isSettingsPresented = false; return true }
         if isHistoryPresented { isHistoryPresented = false; return true }

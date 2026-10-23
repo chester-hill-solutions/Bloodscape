@@ -28,6 +28,30 @@ public protocol EngineTab: AnyObject, Identifiable {
     func setZoom(_ level: Double)
     func toggleDevTools()
 
+    /// Finds `text` in the page, in the given direction, or ends a find session when `text` is empty.
+    ///
+    /// **There is no result callback**, and that is the whole shape of this verb: a caller cannot
+    /// learn how many matches there were or which one is current, so a UI built on it must offer
+    /// *next* and *previous* rather than a count — "2 of 7" is not obtainable and must not be implied.
+    /// `forward` is explicit because "find" alone cannot say which way to move, and only the caller
+    /// knows whether the person asked to go on or back.
+    ///
+    /// Dismissal is the same verb with empty `text`. The kit exposes **no `StopFinding`**, so this is
+    /// the closest available thing and is **best effort**: it asks the engine to end the session, and
+    /// nothing at this seam can observe whether the highlight actually cleared.
+    func find(_ text: String, forward: Bool, matchCase: Bool)
+
+    /// Whether the page's audio is muted.
+    ///
+    /// A *setting*, not an indicator — and the distinction is deliberate. The kit exposes mute but no
+    /// "is playing" signal, so there is no audible-in-page state for a caller to read, and a property
+    /// that meant "is playing" would be invented. This reports the switch, which is the only thing the
+    /// engine actually knows.
+    var isMuted: Bool { get }
+
+    /// Mutes or unmutes the page's audio.
+    func setMuted(_ muted: Bool)
+
     /// Fire-and-forget script execution.
     ///
     /// Deliberately *not* `async -> String?`: the underlying kit exposes no completion form, so a
@@ -91,6 +115,23 @@ extension EngineTab {
     /// every existing conformer — including the test double — keeps compiling while being honest
     /// about what it can do. The CEF backend overrides it; see `CefEngineTab`.
     public func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? { nil }
+
+    /// Default: **this backend cannot search a page**, so this does nothing.
+    ///
+    /// A default rather than a requirement, for the same reason the read above has one: a backend that
+    /// has no way to answer should not have to write a method that lies, and every existing conformer —
+    /// including the test double — keeps compiling while being honest about what it can do. The CEF
+    /// backend overrides it; see `CefEngineTab`.
+    public func find(_ text: String, forward: Bool, matchCase: Bool) {}
+
+    /// Defaults: **this backend cannot mute**, so it reports unmuted and ignores the setter.
+    ///
+    /// Both halves are the honest answer rather than a lie: ``isMuted`` says `false` — nothing is muted,
+    /// because this backend has no mute — and ``setMuted(_:)`` does nothing, because a setter that
+    /// pretended would leave a caller reporting a state the engine never entered. Same reasoning as the
+    /// two defaults above.
+    public var isMuted: Bool { false }
+    public func setMuted(_ muted: Bool) {}
 }
 
 /// A page's report of its own text, as the page sends it.

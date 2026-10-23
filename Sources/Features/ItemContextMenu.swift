@@ -89,6 +89,18 @@ public struct ItemContextMenu: View {
         }
         .disabled(item.url == nil)
 
+        // Mute is engine state this menu cannot read, so the label is the catalogue's neutral "Mute Tab"
+        // rather than a live "Unmute" — unlike the pin verb above, there is nothing here to ask. It is
+        // disabled where there is no address, mirroring Reload and the copy verbs: an easel or a document
+        // has no engine to mute. The action travels with the same target closure as every row, so it
+        // mutes the row that was right-clicked rather than whatever pane happens to be active.
+        Button {
+            perform(CommandID("cmd.muteTab"))
+        } label: {
+            Label("Mute Tab", systemImage: "speaker.slash")
+        }
+        .disabled(item.url == nil)
+
         Divider()
 
         Button {
