@@ -149,6 +149,7 @@ There is one command to run before believing anything:
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | The engine decision and its rationale, the domain model, and an **as-built** note per milestone |
 | [`AGENT-SURFACE.md`](AGENT-SURFACE.md) | The agent contract: locked decisions, the tool catalogue, the transport tiers, and the safety model |
 | [`ROADMAP.md`](ROADMAP.md) | Milestones M0–M7, what is done, what is a known gap, and the blockers |
+| [`PIPELINE.md`](PIPELINE.md) | The **executable queue**: the remaining work as ordered, gated slices — and the ledger each slice deletes a row from |
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | A second pair of eyes on the agent boundary: what held, and the two High findings still open (SR-1, SR-2) |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |
 | [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
