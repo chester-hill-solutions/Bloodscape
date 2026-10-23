@@ -266,10 +266,15 @@ acting.
   non-loopback bind is a separate, explicit, loudly-confirmed decision — see §7.
 - **Authenticated + opt-in.** A per-client token, minted on explicit user approval, revocable
   from Settings. Show which clients are connected and what each has done.
-- **Per-profile scoping.** An agent is bound to one profile. It cannot see other profiles'
-  tabs, history, cookies or storage. The agent gets a **dedicated profile by default**
-  (locked decision 4) so it never touches the user's logged-in identity unless they
-  deliberately escalate.
+- **Per-profile scoping — the intent, with the measurement that qualifies it.** An agent is *meant* to
+  be bound to one profile, unable to see another's tabs, history, cookies or storage, with a **dedicated
+  profile by default** (locked decision 4) so it never touches the user's logged-in identity unless they
+  escalate deliberately. **As built, this is not in force and the app does not create an agent profile
+  at all**: exactly one profile exists, per-profile storage does not work, and an agent's tabs therefore
+  share the global context with the user's. The mechanism, the measurements and the one wrong turn are
+  in `ARCHITECTURE.md` §1. Until that changes, an agent's isolation comes from the capability and policy
+  layers (§12) and **not** from a profile boundary — read this bullet as a design goal, and any code or
+  doc that relies on it as though it held should be corrected.
 - **Never expose secrets.** No tool returns cookies, the password store, keychain items,
   autofill data, or raw `CefRequestContext` internals. `search_history` returns
   titles/URLs/timestamps, never payloads.

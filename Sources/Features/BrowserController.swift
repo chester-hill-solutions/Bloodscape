@@ -1226,9 +1226,12 @@ extension BrowserController {
         downloads: DownloadStore,
         settings: SettingsStore?
     ) -> BrowserController {
-        let profileID = engine.makeProfile(name: "Default", incognito: false)
-
-        var workspace = Workspace.bootstrap(defaultProfileID: profileID)
+        // A **placeholder** identity, deliberately: `bootstrap` needs *an* id, but a real engine
+        // profile can only be minted from the profile's *name*, which is a property of the model. Both
+        // paths below then go through `alignProfiles`, so a fresh workspace and a loaded one take the
+        // same route and exactly one engine profile exists either way — minting one here as well would
+        // leave a second, unreferenced profile with its own request context and directory on disk.
+        var workspace = Workspace.bootstrap(defaultProfileID: .mint())
         var loadError: String?
         var isFreshStart = true
 
@@ -1244,6 +1247,13 @@ extension BrowserController {
                 isFreshStart = false
             }
         }
+
+        // Always, and that is the fix for a silent bug rather than tidiness. Ids are minted per launch
+        // while the workspace persists them, so from the second launch onwards every persisted id names
+        // nothing, `makeTab(profile:)` looks it up and finds `nil`, and every tab runs in the *global*
+        // request context — no failure, no log, and per-profile isolation quietly absent. See
+        // `alignProfiles`.
+        Self.alignProfiles(&workspace, with: engine)
 
         func controller(with workspace: Workspace, windowID: WindowID, isFreshStart: Bool) -> BrowserController {
             let controller = BrowserController(
@@ -1262,12 +1272,60 @@ extension BrowserController {
 
         guard let window = workspace.windows.first else {
             // `bootstrap` always produces a window, so this is unreachable — but a crash here
-            // would be a bad way to find that out.
-            let fallback = Workspace.bootstrap(defaultProfileID: profileID)
+            // would be a bad way to find that out. The profile id is the *aligned* one already in
+            // `workspace`, so the fallback does not mint a second engine profile either.
+            let fallback = Workspace.bootstrap(
+                defaultProfileID: workspace.defaultProfileID ?? .mint()
+            )
             return controller(with: fallback, windowID: fallback.windows[0].id, isFreshStart: true)
         }
 
         return controller(with: workspace, windowID: window.id, isFreshStart: isFreshStart)
+    }
+
+    /// Re-points a loaded workspace's profile identities at the profiles this launch's engine minted,
+    /// **by name**.
+    ///
+    /// Profile ids come from `EngineProfileID.mint()` — fresh every launch — while the workspace
+    /// persists them. From the second launch onwards every persisted id therefore names nothing,
+    /// `EngineApplication.makeTab(profile:)` looks it up and finds `nil`, and **every tab silently runs
+    /// in the global request context**. Silent is the operative word: nothing fails, nothing logs,
+    /// pages load normally, and the only visible sign is that per-profile isolation — locked decision
+    /// 4's whole point — is not in force. Measured three ways before it was believed: CEF logged
+    /// `Cannot create profile at path …/Profiles/Default`, the profile's own directory stayed empty
+    /// while the page's `localStorage` landed in the global user-data directory, and the workspace file
+    /// held an id no live profile had.
+    ///
+    /// The durable key is the **name**, because the name is what puts a profile's directory on disk and
+    /// what a person chose when they made it. So ids are rewritten to whatever the engine minted this
+    /// launch, and a profile the engine cannot name is left exactly as it is rather than guessed at.
+    static func alignProfiles(_ workspace: inout Workspace, with engine: any EngineApplication) {
+        var minted: [EngineProfileID: EngineProfileID] = [:]
+        for profile in workspace.profiles {
+            minted[profile.id] = engine.makeProfile(name: profile.name, incognito: profile.isIncognito)
+        }
+        guard !minted.isEmpty else { return }
+
+        // `Profile.id` is a `let`, deliberately — an identity that could be reassigned in place is one
+        // that can disagree with the `Space.profileID` next to it — so the value is rebuilt rather
+        // than mutated.
+        workspace.profiles = workspace.profiles.map { profile in
+            guard let fresh = minted[profile.id] else { return profile }
+            return Profile(
+                id: fresh,
+                name: profile.name,
+                isIncognito: profile.isIncognito,
+                isAgentProfile: profile.isAgentProfile
+            )
+        }
+        for windowIndex in workspace.windows.indices {
+            for spaceIndex in workspace.windows[windowIndex].spaces.indices {
+                let persisted = workspace.windows[windowIndex].spaces[spaceIndex].profileID
+                if let fresh = minted[persisted] {
+                    workspace.windows[windowIndex].spaces[spaceIndex].profileID = fresh
+                }
+            }
+        }
     }
 }
 

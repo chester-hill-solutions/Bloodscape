@@ -271,6 +271,25 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   Space 3 / New Space…`, with picking `Personal` from it performing the switch. Four controller-level
   tests drive the same path (`Tests/FeaturesTests/SpaceSwitchingTests.swift`), plus the model-level
   property — *the panes follow the active space* — in `BaseKitTests`.
+- **Per-profile isolation is not in force, and finding that out was the point of asking.** Reported as a
+  question rather than a bug ("is profile isolation actually in force?"), and the answer is **no** —
+  measured four ways (CEF's `Cannot create profile` line, an instrumented `makeTab … known=true` showing
+  the context *is* attached, a page's storage not surviving a relaunch, and an in-memory context creating
+  cleanly). Two causes: **a real bug in our code** — profile ids are minted per launch while the workspace
+  persists them, so from the second launch every persisted id names nothing and `makeTab(profile:)` finds
+  `nil`, silently falling back to the *global* context (fixed: `BrowserController.alignProfiles`, three
+  regression tests, plus one profile instead of two per launch) — and a **CEF-level failure to create a
+  persistent profile** that no name avoids, which is what actually leaves the page in the global context.
+  The consequence is a **security** one, not a storage one: §6's "dedicated agent profile" does not exist
+  in the running app, so an agent's isolation rests on the capability layer alone. Full record, including
+  the wrong turn (the rename that looked like a fix and was read before anything had tried), in
+  `ARCHITECTURE.md` §1. Next step is a feature: an in-memory context for the agent, verified with **two**
+  profiles.
+- **One test in the gate is flaky, and a gate that lies is worse than no gate.** `UnixSocketChannelTests`
+  `testBindingTheSamePathTwiceReplacesTheStaleSocketFile` failed once in five runs of `./scripts/check.sh`
+  this session and passed the next. Timing-based, pre-existing, and recorded rather than dismissed,
+  because the failure mode of a flaky gate is that people stop believing it — which costs more than the
+  test is worth.
 - **A pane's width is per-pane and toggleable — contain (default) or a fixed 1024 / 1280 / 1440 px
   viewport.** Asked for as "contain (default) or full 1280pxw with scrollbar". Three decisions came out of
   it: the mode lives on the **pane** (`ContentPane.widthMode`), because *how wide a page is rendered is

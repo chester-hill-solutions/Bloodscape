@@ -125,22 +125,40 @@ Two things to decide early because they're hard to retrofit:
 
 ### Known integration issues
 
-**CEF reports that it cannot create our profile, and the consequence is unmeasured.**
-`ERROR:cef/libcef/browser/chrome/chrome_browser_context.cc:116] Cannot create profile at path
-…/crab-browser/Profiles/Default` appears on **every** launch — including after moving the entire support
-directory aside, so it is not a stale lock, a leftover profile or my relaunch cycles. It was found while
-chasing the read verb (the bridge failure sent me looking at the log at all), and it is recorded here
-rather than in passing because of what it might mean.
+**Per-profile storage is not in force — and it is a *security* claim, not a storage detail.**
+`AGENT-SURFACE.md` §6 (locked decision 4) says an agent "gets a dedicated profile by default ... so it
+never touches the user's logged-in identity unless they deliberately escalate". That is not what happens
+today. Measured four ways before it was believed:
 
-**What is unknown, and why it matters:** whether `CefProfile.persistent(name:)` then hands back a usable
-`cef_request_context_t` at all, and therefore whether locked decision 4's *"the agent gets a dedicated
-profile by default"* (`AGENT-SURFACE.md` §6) is actually in force — or whether our tabs are quietly
-sharing a context. Nothing observed so far distinguishes those: pages load, tabs persist, per-profile
-state reads consistently, and the read verb works. That is exactly what makes it worth stating rather than
-assuming: **profile isolation is a security property whose absence looks like nothing at all.**
+- CEF logs `ERROR:…chrome_browser_context.cc:116] Cannot create profile at path
+  …/crab-browser/Profiles/<name>` on **every** launch — on a clean install, and for every name tried
+  (including one prefixed away from Chromium's own `Default`).
+- The profile **does** resolve when a tab is created — instrumented: `makeTab profile=… known=true`, with
+  the same id the workspace holds — so the context is attached and handed to
+  `cef_browser_host_create_browser_sync` (`CefBrowser.swift:320`). The plumbing is not the fault.
+- A page's `localStorage` marker **does not survive a relaunch**, and the profile's own directory stays
+  empty while Chromium writes instead under the global user-data directory (`…/crab-browser/Default/`).
+  So the *persistent* profile is not what the page ends up using.
+- An **in-memory** context (`CefProfile.incognito()`, i.e. an empty `cache_path`, which skips Chromium's
+  profile machinery) creates cleanly: **zero** error lines. That is the one lever that behaves.
 
-The next step is cheap and decisive — assert, at startup, which request context the browsers are created
-with, and log the answer next to this line.
+One wrong turn is recorded because it was convincing: renaming the profile away from `Default` *looked*
+like it fixed the error line, and did not — the count was read *before* any page had loaded, so nothing
+had tried to create the context yet. The error names the renamed path too. (The rename survived as a
+guard against a collision that would bite if creation worked; it is not a fix.)
+
+Two consequences, and the second is the one that matters:
+
+1. **Per-profile persistence is broken.** A persistent profile's storage is not where it claims to be.
+2. **The dedicated agent profile does not exist in the running app.** Exactly one profile is created and
+   nothing creates an agent profile, so an agent's tabs share the **global** context with the user's. The
+   isolation an agent has rests **entirely on the capability and policy layer** (§12), not on a profile
+   boundary — and any statement to the contrary should be read as a design goal.
+
+**Next step, and it is a feature rather than a fix:** give the agent an **in-memory** context — the one
+configuration measured to work — and verify isolation the only way it can be: with **two** profiles and a
+page that tries to read the other's storage. Until a test like that exists, "isolated" is a claim nobody
+has tested.
 
 **Custom-scheme handlers do not reach our tabs, so CefSwift's JS bridge is unusable for page reads.**
 CEF registers a custom scheme's handler factory per **request context**, and CefSwift's bridge uses the

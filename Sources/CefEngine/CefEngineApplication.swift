@@ -31,7 +31,20 @@ public final class CefEngineApplication: EngineApplication {
         // CEF profiles are request contexts: `persistent` gives isolated on-disk storage,
         // `incognito` is ephemeral. That isolation is what makes an agent's dedicated profile
         // (locked decision 4) a real boundary rather than a label.
-        profiles[id] = incognito ? CefProfile.incognito() : CefProfile.persistent(name: name)
+        //
+        // The on-disk **directory** name is prefixed so our profiles cannot collide with Chromium's own
+        // names inside a user-data directory (`Default`, `Profile 1`, …), and path separators are
+        // replaced for the reason CefSwift sanitises them too — a name must not escape `Profiles/`.
+        //
+        // That prefix is a guard for a case that does not currently work, and it is **not** the cause of
+        // the failure: measured the other way round first, and wrongly — renaming away from `Default`
+        // *looked* like it removed CEF's `Cannot create profile at path …` line, but that reading was
+        // taken before any page had loaded, so nothing had tried to create the context yet. The line
+        // names this prefixed path too. See `ARCHITECTURE.md` §1 for what is actually in force.
+        let directory = "crab-" + name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        profiles[id] = incognito ? CefProfile.incognito() : CefProfile.persistent(name: directory)
         return id
     }
 
@@ -41,7 +54,7 @@ public final class CefEngineApplication: EngineApplication {
         profile: EngineProfileID,
         initialURL: URL?
     ) -> any EngineTab {
-        CefEngineTab(
+        return CefEngineTab(
             container: container,
             bounds: bounds,
             profile: profiles[profile],
