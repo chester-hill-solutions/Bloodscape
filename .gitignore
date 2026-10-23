@@ -14,3 +14,7 @@ re/thin/
 
 # A stray capture is easy to miss, and none of it is source.
 *.log
+
+# Captures from spike/tools/wave1-window.sh. A window capture is a copy of a workspace, so it can carry tab
+# titles and whatever was in the omnibox. Useful to look at once, never useful to commit.
+spike/tools/out/

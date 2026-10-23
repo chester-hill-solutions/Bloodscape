@@ -134,6 +134,13 @@ The project's rule is that a claim names how it was checked. The tools for that:
   accessibility tree, and **captures a screenshot as an image**. This is the answer to "I cannot see the
   window": the *page* renders its own pixels, so the old "screencapture will not composite here" caveat is
   gone for page content (browser chrome still needs the a11y tree or a screenshot of the window).
+- **`spike/tools/wave1-window.sh`** — the window battery, and the answer to "the *application's* window is doing
+  something no page probe can see". It launches a throwaway browser (`CRAB_SUPPORT_DIR`), serves its own fixture,
+  and measures: `get_distilled_dom` on a real page, whether ⌘1…⌘N select the tab they name (the model is the
+  oracle, not pixels), and whether ⌘F opens the find bar (a capture). It sends synthesised input **only** when it
+  can prove its own process is frontmost, and says *inconclusive* rather than guessing when the machine will not
+  let it. Run it from anywhere in the checkout; `--owed` lists the checks it cannot settle for you, with the
+  exact route to each. Takes minutes, and it kills only the browser it started.
 - **The audit log** — `audit.jsonl`, one line per tool call, with the **transport**, an argument digest,
   and the outcome. This is where "did the boundary hold when something asked it not to" is answered.
 - **The real-click helper** — when the thing under test is an *event handler*, a synthesised click is not a
@@ -656,7 +663,9 @@ Every one of these was measured the hard way. They are here so they are not re-l
   AppleScript's `set frontmost of (first process whose unix id is …) to true` **races a person** and loses
   silently. One run typed ⌘1/⌘2/⌘3/⌘F into a different application altogether, and a region capture then
   photographed that application's window — `screencapture -R` takes a screen **region**, not a window, so it has
-  no idea whose pixels it is copying. The fix is to *prove* frontmost-ness rather than request it: read
+  no idea whose pixels it is copying — and a rectangle computed at launch frames the wrong thing if the window
+  has moved since, so it is re-read immediately before the capture, for the same reason. The fix is to *prove*
+  frontmost-ness rather than request it: read
   `unix id of first process whose frontmost is true` immediately before **every** key and **every** capture, and
   skip — loudly — when it is not ours. Compare the **unix id**, never the name: two CrabApp instances run side by
   side and the name cannot tell them apart.
@@ -708,22 +717,29 @@ The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
 items 1 and 10 are the same thing seen twice — both need a window, which no agent can open. This list gets a
 full pass at the wave's integration step rather than a half-pass now.
 
-1. **Verify Wave 1 in a running window — partly done, and its premise was wrong.** It said *"the one item no
-   agent can do: launch the app"*. An agent **can** open a window: a scratch instance made with `CRAB_SUPPORT_DIR`
-   coexists with the person's, because Chromium's singleton lock is per-directory. What an agent cannot do is
-   *drive* one reliably while somebody else is using the machine — synthesised keys race them for the frontmost
-   window and lose **silently**, which is how one run typed into the wrong application entirely (§6).
-   **Measured green:** `get_distilled_dom` returns real structure from a real page — title, `lang`, headings and
-   links — with no input involved, so nothing can skew it; and **⌘1 and ⌘2 move the model's selected tab to the
-   tab they name**, confirmed by the *change* rather than by a match (a match alone proves nothing: the third
-   chord's target was already selected, which is exactly how a self-check lies).
-   **Unresolved, and measured:** ⌘F produced **no visible find bar** while keys were demonstrably arriving in the
-   same run, and the bar renders top-**trailing** over the panes — inside the captured frame. That is either a
-   defect or a swallowed key, and it needs a quiet machine to separate them; it is precisely the kind of thing
-   this item exists to catch. **Still owed, for the same reason:** mute, the toolbar toggle, the cheat-sheet and
-   the sidebar reveal — all menu-only or shortcut commands needing the same synthetic input. The instrument now
-   refuses to send a key unless it can prove our own process is frontmost, so a future run reports *inconclusive*
-   instead of typing into somebody's session.
+1. **Verify Wave 1 in a running window — two of its three automated checks are green, and it is now one
+   command.** The old premise ("the one item no agent can do") was wrong: an agent *can* open a window, because
+   a scratch instance made with `CRAB_SUPPORT_DIR` coexists with the person's (Chromium's lock is
+   per-directory). It is now **`spike/tools/wave1-window.sh`**, self-contained — it serves its own fixture,
+   carries the MCP probe, and builds the input helper to a *stable* path so macOS has to be asked for
+   Accessibility once rather than every run. **Measured green:** `get_distilled_dom` returns real structure from
+   a real page (title, `lang`, headings, links — no input, so nothing can skew it), and **⌘1, ⌘2 and ⌘3 each
+   move the model's selected tab to the tab they name — 3 of 3** — confirmed through `get_active_context` rather
+   than through pixels. **⌘F is still inconclusive, and the reason is written down instead of guessed:** the
+   capture shows no find bar at top-trailing, and `cmd.find` requires only `.activeTab`
+   (`CommandCatalog.swift:287-295`), so a focused omnibox does *not* excuse it — but a capture is a rectangle of
+   the *screen*, and its pixels showed structure this session could not account for in a workspace with exactly
+   one window, so the absence of a bar is not evidence of a defect. The tool now re-proves the rectangle at
+   capture time and reports the window count. **The four remaining checks name their exact route** (`--owed`):
+   none of them declares a shortcut, so each is a menu item — Mute Tab, Show/Hide Toolbar, Essential Keyboard
+   Shortcuts, Show/Hide Sidebar — and none has an oracle an agent can read, which is why they are a person's
+   job and not the tool's. **Two of this item's own instruments lied first**, which is worth more than the green
+   checks: the tool "asked" the input helper whether it was trusted by calling a subcommand it never had, read
+   the resulting *usage* error as "not trusted", and skipped both keyboard checks on a machine where they worked
+   (trust is now discovered by trying, which is safe because the helper posts nothing and exits 3 when it is
+   untrusted); and the chord check compared each chord against the *launch* selection, which hid ⌘3 behind a
+   coincidental match — it now compares against the previous observation, which is what "a change, not a match"
+   has to mean to be true.
 2. **The L1/L2 injection-detection layer and its eval harness** (§12) — the safety work the acting surface
    makes urgent, because `click` and `type_text` are the first verbs whose *input* a page can influence. Every
    payload that works becomes a permanent test; that harness does not exist yet.
