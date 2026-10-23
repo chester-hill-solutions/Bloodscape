@@ -375,8 +375,9 @@ separate profile. `EngineConfiguration.development` now takes `remoteDebugging:`
 survives a save.
 
 **Turning CDP off does not make the browser undrivable.** The MCP surface remains, and it is
-the *authorized* path — granted per session and revocable — whereas CDP has no grant mechanism
-at all. The change is that the *default* drivable path becomes the authorized one.
+the *authorized* path by design — granted per session and revocable (§6) — whereas CDP has no
+grant mechanism at all, and can have none. The change is that the *default* drivable path
+becomes the authorized one.
 
 ### What a CDP client should read, and what it must expect
 
@@ -535,9 +536,12 @@ plus a `Content-Disposition` filename — the very value `DownloadDestination` e
 because it is attacker-controlled. Storage does not launder provenance, and the reason to ship the
 envelope with the *first* tool is that retrofitting provenance onto a bare string is impossible.
 
-What this slice deliberately does **not** include: any page content from any tool; authentication
-(§7 tier 1 needs none, and tier 2 is not built); session grants; an audit log; any mutating tool;
-AppleScript parity. And the surface is not yet **visible** — there is no UI indication that a
+What this slice **does** include beyond the tools themselves: the **L0 policy engine and the L4 audit
+log**, enforced on the stdio path. A call naming a profile other than the session's is denied and
+recorded as `denied` — verified, not designed. What it deliberately does **not** include: any page
+content from any tool; authentication (§7 tier 1 needs none, and tier 2 is not built); *per-session*
+grants, because there is no approval flow yet to mint one, so the grant is fixed at the least it can
+be; any mutating tool; AppleScript parity. And the surface is not yet **visible** — there is no UI indication that a
 socket is listening, which belongs with tier 2's controls (§7, "Controls required before the port
 can be enabled"), not with a tier that needs no consent.
 

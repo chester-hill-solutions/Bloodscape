@@ -324,9 +324,17 @@ guidance now reads: read `agent-surface.json` (not `DevToolsActivePort`) and key
   mutating command and its tool schema from drifting apart.
 - **No page content from any tool.** Deliberate — distilled DOM is step 6 — so this slice adds no
   new injection surface. `get_page_text` and `get_accessibility_tree` do not exist yet.
-- **No authentication, no session grants, no audit log.** Tier 1 needs no auth because its
-  boundary is the process and the socket's `0600` permissions; tier 2 (which does need a token)
-  is not built.
+- **No authentication, and no *per-session* grants.** Tier 1 needs no auth because its boundary is
+  the process and the socket's `0600` permissions; tier 2 (which does need a token) is not built, so
+  the grant is **fixed** at the least it can be — `read:sidebar` on the default profile — rather than
+  minted on approval. What is missing is the approval flow that would let it vary, not the enforcement.
+- **L0 policy and the L4 audit log are now enforced, not merely written.** Verified on the stdio path:
+  a call naming a profile other than the session's is **denied** (the rule that protects the user's
+  identity) and recorded as `denied`, which is the point of an audit log. §12 calls L0 *the* boundary,
+  so this is the layer that matters most landing first.
+- **The audit log grows without rotation.** The in-memory ring is bounded at 2,000 entries; the file is
+  deliberately append-only and unbounded, which is correct for an audit log and wrong for a file sitting
+  in Application Support forever. Rotation is owed before this is used in anger.
 - **No mutating tool**, and therefore no undo integration.
 - **The surface is not visible.** There is no UI indication that a socket is listening — that
   belongs with tier 2's controls (`AGENT-SURFACE.md` §7).
