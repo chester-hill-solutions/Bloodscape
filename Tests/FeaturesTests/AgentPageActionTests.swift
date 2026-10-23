@@ -295,8 +295,11 @@ struct AgentPageActionTests {
             "the key-down carries the text, which is how a real keystroke inserts it"
         )
         #expect(
-            keyEvents(tab).filter { $0.kind == .keyUp }.allSatisfy { $0.character.isEmpty },
-            "the key-up carries no character, because a key-up inserts nothing"
+            keyEvents(tab).filter { $0.kind == .keyUp }.map(\.character) == ["h", "i"], """
+            the key-up carries the character it released: a real AppKit key-up does, and it is what a page's \
+            `keyup` listener derives `event.key` from — measured, with it left empty the page reported \
+            `key=Unidentified`
+            """
         )
     }
 

@@ -2595,14 +2595,16 @@ extension BrowserController: AgentPageActing {
             // code and a separate character phase, is not the path this browser's renderer listens on: it
             // was measured delivering nothing twice, once with an event built field-for-field like the
             // engine kit's own working path. So the key-down carries the character, and the key-up carries
-            // none — a real keystroke makes the page log `keydown → keypress → beforeinput → input →
-            // keyup`, and AppKit derives the middle three from the key-down.
+            // **its own** — that is what a real AppKit key-up does, and a page's `keyup` listener derives
+            // `event.key` from it. Leaving it out was measured too: the page reported `keyup
+            // key=Unidentified`, which no real browser produces. AppKit derives the middle three of
+            // `keydown → keypress → beforeinput → input → keyup` from the key-down.
             tab.sendKey(EngineKeyEvent(
                 kind: .keyDown, character: String(character),
                 nativeKeyCode: nativeKeyCode, modifiers: []
             ))
             tab.sendKey(EngineKeyEvent(
-                kind: .keyUp, character: "",
+                kind: .keyUp, character: String(character),
                 nativeKeyCode: nativeKeyCode, modifiers: []
             ))
             sent += 1

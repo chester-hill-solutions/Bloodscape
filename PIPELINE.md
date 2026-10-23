@@ -171,7 +171,6 @@ knowing — is described in [`HANDOVER.md`](HANDOVER.md) §4.N rather than repea
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
 | S28 | **Verify the new shortcut behaviour live.** The dispatcher and the editing-chord rule are unit-tested; the live half is owed. In a **scratch instance** (`CRAB_SUPPORT_DIR`), with a *positive control in the same run*, check that a claimed chord stops at the app and adds **no** page `keydown`, that a plain ↓ / a letter / an unclaimed ⌘-chord still arrive, and that with the address bar focused and an undo stack non-empty ⌘Z undoes the *typing* with the tab count unchanged. | `HANDOVER.md` §4.J | S |
-| S29 | **`type_text`'s key-up carries no character.** The fixture's own instrumentation reports `keyup key=Unidentified`: our key-up arrives with an empty `character`, because the controller sends `character: ""` for `.keyUp` and `sendKey` builds the `NSEvent` from that seam event (see the doc on `EngineKeyEvent.Kind`). A real browser reports the character on the key-up. Typing is unaffected — the value is right — but a page that inspects `event.key` on `keyup` sees something a real browser would not produce. **Direction:** carry the character on the key-up too (the controller already has it), or derive it in the backend from the platform code; verify with a live scratch run — which is why this is a row rather than a fix here, because the person who can run one is not the one writing it. | `HANDOVER.md` §4.N | S |
 
 **Then S27 landed — `type_text` types, and the six hypotheses are explained rather than merely exhausted.**
 It had been the queue's oldest open row: the verb reported *"Typed N characters"* while the page observed no key
@@ -184,8 +183,10 @@ the fixture reported `value=hello` and the full trusted sequence (`keydown → k
 keyup`) on its `text-field` (`HANDOVER.md` §4.N quotes it verbatim). So the row is deleted, its ledger —
 `ToolCatalog.unimplemented` — is **empty**, and the surface serves **22 of 22** declared tools. The platform key
 code is required by this route (an `NSEvent` has no DOM code) and the now-dead DOM key code was deleted with it;
-the event construction is unit-tested (`CefEngineTests`). One imperfection the same measurement exposed is
-recorded as **S29** above rather than quietly fixed.
+the event construction is unit-tested (`CefEngineTests`). One imperfection the same measurement exposed was
+found and then fixed in the same session: the key-up carried no character, so the page reported `keyup
+key=Unidentified` where a real browser reports the key. It now carries the character it released, and the page
+reports `keyup key=h` with the whole five-phase sequence trusted.
 
 **S16 and S18 landed together** (Wave 2's tail), and both deleted a ledger row rather than adding one:
 **S16** shipped `title_changed` and `download_started`, the last two events §5 deferred — each reachable through

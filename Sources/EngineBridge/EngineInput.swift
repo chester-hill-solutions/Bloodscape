@@ -73,10 +73,13 @@ public struct EngineKeyModifiers: OptionSet, Sendable {
 /// does not exist, so the seam says one key code — the one a keystroke actually has — rather than two,
 /// one of which was always ignored.
 ///
-/// ``character`` is what the event inserts, and is empty for a key that inserts nothing (every `keyUp`,
-/// every ``Kind/rawKeyDown``, and a ``Kind/keyDown`` for a control key). It is a `String` rather than a
-/// `Character` so an empty value is as ordinary as a non-empty one, which is what "this key inserts
-/// nothing" has to be able to say.
+/// ``character`` is the character the event carries: what a ``Kind/keyDown`` inserts, and — for a
+/// ``Kind/keyUp`` — the character of the key being **released**, which is what a real AppKit key-up carries
+/// and what a page's `keyup` listener derives `event.key` from. Measured: a key-up sent with no character
+/// made the page report `key=Unidentified`, which no real browser produces. It is empty for a key that
+/// inserts nothing and releases no character — every ``Kind/rawKeyDown``, and a ``Kind/keyDown`` for a
+/// control key. It is a `String` rather than a `Character` so an empty value is as ordinary as a non-empty
+/// one, which is what "this key inserts nothing" has to be able to say.
 public struct EngineKeyEvent: Sendable, Equatable {
     /// Which phase of a keystroke this is.
     public enum Kind: Sendable {
@@ -84,11 +87,13 @@ public struct EngineKeyEvent: Sendable, Equatable {
         case rawKeyDown
         /// A physical key pressed whose press produces a character; ``character`` carries it.
         case keyDown
+        /// A physical key released. ``character`` carries the character of the key being released.
         case keyUp
     }
 
     public var kind: Kind
-    /// What this event inserts into the page — empty for a key that inserts nothing.
+    /// The character this event carries — what a key-down inserts, or, for a key-up, the character of the key
+    /// being released (which inserts nothing, but is what a page's `keyup` listener reads as `event.key`).
     public var character: String
     /// The platform key code — on macOS the hardware virtual key code from `NSEvent.keyCode`.
     ///
