@@ -187,6 +187,19 @@ Agents driving a browser need to *wait* for things. Two mechanisms:
 - **Events** as MCP notifications: `tab_created`, `tab_closed`, `navigation_started`,
   `navigation_finished`, `load_failed`, `title_changed`, `download_started`,
   `space_changed`, `agent_action_completed`.
+
+  **This vocabulary was settled in the first cut and has not changed. What is decided now is which of it
+  ships first: the act loop** — everything except `title_changed`, `download_started` and
+  `agent_action_completed` — because that is what lets an agent act and then *wait* rather than poll, and
+  those three each arrive with the surface that gives them meaning (`title_changed` wants a client that
+  renders titles; `agent_action_completed` belongs with the cursor work in §8).
+
+  Two rules that apply to every one of them. **Each carries page-authored values** — a title, a URL, a
+  failed address — so each carries provenance the way tool results do (§11): a notification is data, and
+  a client must not treat a page's words as instructions because they arrived out of band. And
+  `load_failed` distinguishes a *refusal* from a *failure*, for the reason at the end of this section:
+  ad/tracker filtering cancels a navigation on purpose, and "the product said no" and "the load broke"
+  call for opposite responses.
 - **Blocking helpers** with a timeout: `wait_for_navigation(tab_id)`,
   `wait_for_selector` / `wait_for_a11y_handle`, `wait_for_load_state`. Return *evidence*
   (the observed state + timestamp), not a bare boolean — same discipline as REA.

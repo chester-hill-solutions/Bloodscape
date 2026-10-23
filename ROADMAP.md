@@ -619,13 +619,15 @@ this half "the first useful act loop", because an agent that opens or navigates 
 2. **The framing.** MCP 2024-11-05's HTTP+SSE shape: `GET /mcp` opens the stream, events carry JSON-RPC
    notifications, and the stream is tied to the `POST` session it belongs to — so a client with no
    session is refused exactly as `DELETE` is today.
-3. **The decision — which notifications.** The standard MCP set is nearly useless here
-   (`notifications/tools/list_changed` fires never; the catalogue is static per session). The vocabulary
-   that earns its place is the act loop: tab opened / closed / pinned / moved, a navigation **started**,
-   a navigation **finished or failed**, and space switched — so an agent can act and then *wait* instead
-   of polling. That is an agent-visible contract, so it gets decided rather than guessed; and every one of
-   those events carries page-authored values (titles, URLs), so each carries provenance the way tool
-   results do (§11).
+3. **Which notifications — already specified, and the first slice is now named.** This was written here
+   as a decision still to make, and **that was wrong**: `AGENT-SURFACE.md` §5's first cut has carried the
+   vocabulary since M4 (`tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`,
+   `load_failed`, `title_changed`, `download_started`, `space_changed`, `agent_action_completed`).
+   Writing "needs deciding" without re-reading the section that answered it is the same failure mode this
+   project keeps finding in itself, one more turn of the screw: a claim about the spec, made without the
+   spec open. The vocabulary stands; what is decided is that **the act loop ships first** (everything
+   except `title_changed`, `download_started` and `agent_action_completed`, which need their own actors),
+   and that every event carries provenance because every one of them carries page-authored values.
 
 **Exit criteria:** a security review signs off that the four non-negotiables hold; a hostile page
 cannot reach the listener (DNS-rebinding and CSRF tests both fail closed). The refusals themselves are
