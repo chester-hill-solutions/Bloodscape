@@ -5,8 +5,9 @@ import SwiftUI
 /// The sidebar: spaces, and their items in three tiers.
 ///
 /// The layout follows the coop mockup: a compact ~192 pt rail with one space header, a row of
-/// favourites, the pinned/tabs lists, a new-tab row, and a small footer (archive, settings, space
-/// dots). The model still decides the ordering and grouping — the view does not sort or regroup.
+/// favourites, the pinned/tabs lists, the external agent's tabs as their own group, a new-tab row,
+/// and a small footer (archive, settings, space dots). The model still decides the ordering and
+/// grouping — the view does not sort or regroup.
 public struct SidebarView: View {
     private let controller: BrowserController
 
@@ -130,7 +131,7 @@ public struct SidebarView: View {
                     Button {
                         controller.select(item: item.id)
                     } label: {
-                        icon(for: item, isActive: controller.activePane?.itemID == item.id)
+                        SidebarIcon(controller: controller, item: item)
                             .frame(width: 22, height: 22)
                             .background(
                                 controller.activePane?.itemID == item.id
@@ -184,50 +185,8 @@ public struct SidebarView: View {
                 .padding(.bottom, 3)
 
             ForEach(items) { item in
-                row(item, tier: tier)
+                SidebarRow(controller: controller, item: item, tier: tier)
             }
-        }
-    }
-
-    private func row(_ item: SidebarItem, tier: SidebarTier) -> some View {
-        let isShown = controller.panes.contains { $0.itemID == item.id }
-        let isActive = controller.activePane?.itemID == item.id
-
-        return Button {
-            controller.select(item: item.id)
-        } label: {
-            HStack(spacing: 7) {
-                icon(for: item, isActive: isActive)
-
-                Text(controller.displayTitle(for: item))
-                    .font(.system(size: 12))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(isActive ? .primary : .secondary)
-
-                Spacer(minLength: 4)
-
-                if controller.live(item.id).isLoading {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .scaleEffect(0.55)
-                }
-                if isShown {
-                    Circle().fill(Color.accentColor.opacity(0.8)).frame(width: 5, height: 5)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
-            .background(isActive ? Color.accentColor.opacity(0.14) : .clear)
-        }
-        .buttonStyle(.plain)
-        .help(tier.rawValue)
-        // The target `revealRequestToken` scrolls to: `ScrollViewReader` matches on this id, so the
-        // reveal command has a specific row to bring into view.
-        .id(item.id)
-        .contextMenu {
-            contextMenu(for: item, tier: tier)
         }
     }
 
@@ -244,42 +203,6 @@ public struct SidebarView: View {
             // The target travels with the closure, so a menu opened on a background tab acts on
             // *that* tab rather than on whichever pane happens to be active.
             controller.perform(command, target: item.id)
-        }
-    }
-
-    // MARK: Icons
-
-    /// A favicon when the page offered one, otherwise a symbol for the item's kind.
-    ///
-    /// `AsyncImage` falls back to the symbol while loading *and* on failure, which matters:
-    /// favicon URLs are frequently dead or blocked, and a row that goes blank on a 404 looks
-    /// broken.
-    @ViewBuilder
-    private func icon(for item: SidebarItem, isActive: Bool) -> some View {
-        let fallback = Image(systemName: symbol(for: item))
-            .foregroundStyle(isActive ? Color.accentColor : .secondary)
-
-        if let favicon = controller.live(item.id).faviconURL {
-            AsyncImage(url: favicon) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().interpolation(.high).scaledToFit()
-                default:
-                    fallback
-                }
-            }
-            .frame(width: 15, height: 15)
-        } else {
-            fallback.frame(width: 15, height: 15)
-        }
-    }
-
-    private func symbol(for item: SidebarItem) -> String {
-        switch item.content {
-        case .tab: "globe"
-        case .easel: "pencil.and.outline"
-        case .document: "doc.text"
-        case .sharedObject: "person.2"
         }
     }
 
@@ -331,10 +254,8 @@ public struct SidebarView: View {
             controller.select(item: item.id)
         } label: {
             HStack(spacing: 7) {
-                Image(systemName: symbol(for: item))
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 15)
+                SidebarIcon(controller: controller, item: item, tint: .accentColor)
+                    .frame(width: 15, height: 15)
 
                 Text(controller.displayTitle(for: item))
                     .font(.system(size: 12))
@@ -434,5 +355,137 @@ public struct SidebarView: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+    }
+}
+
+// MARK: - Row
+
+/// One sidebar row, with the mockup's close affordance.
+///
+/// The close button shows on **hover or when the row is active**, which is Chrome's rule and the
+/// one the mockup draws: a row you are not pointing at keeps its loading spinner and its "shown in a
+/// pane" dot, and a row you are pointing at trades them for a close control. It is an overlay rather
+/// than a button nested in the row's label, because a `Button` inside another `Button`'s label is
+/// not reliably hittable.
+private struct SidebarRow: View {
+    let controller: BrowserController
+    let item: SidebarItem
+    let tier: SidebarTier
+
+    @State private var hovering = false
+
+    var body: some View {
+        let isShown = controller.panes.contains { $0.itemID == item.id }
+        let isActive = controller.activePane?.itemID == item.id
+        let showClose = hovering || isActive
+
+        Button {
+            controller.select(item: item.id)
+        } label: {
+            HStack(spacing: 7) {
+                SidebarIcon(controller: controller, item: item)
+
+                Text(controller.displayTitle(for: item))
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(isActive ? .primary : .secondary)
+
+                Spacer(minLength: 4)
+
+                if !showClose {
+                    if controller.live(item.id).isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.55)
+                    }
+                    if isShown {
+                        Circle().fill(Color.accentColor.opacity(0.8)).frame(width: 5, height: 5)
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+            .background(
+                isActive
+                    ? Color.accentColor.opacity(0.14)
+                    : (hovering ? Color.primary.opacity(0.05) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .help(tier.rawValue)
+        // The target `revealRequestToken` scrolls to: `ScrollViewReader` matches on this id, so the
+        // reveal command has a specific row to bring into view.
+        .id(item.id)
+        .onHover { hovering = $0 }
+        .overlay(alignment: .trailing) {
+            if showClose {
+                Button {
+                    controller.perform(CommandID("cmd.archiveTab"), target: item.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Close tab")
+                .accessibilityLabel("Close \(controller.displayTitle(for: item))")
+                .padding(.trailing, 5)
+            }
+        }
+        .contextMenu {
+            ItemContextMenu(
+                item: item,
+                tier: { controller.activeSpace?.tier(of: item.id) ?? tier },
+                registry: controller.registry,
+                context: { controller.commandContext }
+            ) { command in
+                controller.perform(command, target: item.id)
+            }
+        }
+    }
+}
+
+// MARK: - Icon
+
+/// A favicon when the page offered one, otherwise a symbol for the item's kind.
+///
+/// `AsyncImage` falls back to the symbol while loading *and* on failure, which matters: favicon URLs
+/// are frequently dead or blocked, and a row that goes blank on a 404 looks broken. Shared by the
+/// list rows and the favourite strip so the two cannot disagree about what an item looks like.
+private struct SidebarIcon: View {
+    let controller: BrowserController
+    let item: SidebarItem
+    var tint: Color? = nil
+
+    var body: some View {
+        let fallback = Image(systemName: sidebarSymbol(item))
+            .foregroundStyle(tint ?? .secondary)
+
+        if let favicon = controller.live(item.id).faviconURL {
+            AsyncImage(url: favicon) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().interpolation(.high).scaledToFit()
+                default:
+                    fallback
+                }
+            }
+            .frame(width: 15, height: 15)
+        } else {
+            fallback.frame(width: 15, height: 15)
+        }
+    }
+}
+
+private func sidebarSymbol(_ item: SidebarItem) -> String {
+    switch item.content {
+    case .tab: "globe"
+    case .easel: "pencil.and.outline"
+    case .document: "doc.text"
+    case .sharedObject: "person.2"
     }
 }

@@ -360,10 +360,7 @@ public struct BrowserRootView: View {
         let host = item?.url?.host()
 
         return HStack(spacing: 6) {
-            Image(systemName: "globe")
-                .font(.system(size: 10))
-                .foregroundStyle(isActive ? Color.accentColor : .secondary)
-                .frame(width: 14)
+            paneIdentityIcon(item, isActive: isActive)
 
             Text(item.map { controller.displayTitle(for: $0) } ?? "—")
                 .font(.system(size: 11.5, weight: .medium))
@@ -417,6 +414,30 @@ public struct BrowserRootView: View {
             Rectangle()
                 .fill(isActive ? Color.accentColor : .clear)
                 .frame(height: 1.5)
+        }
+    }
+
+    /// The pane's favicon when the page offered one, with the globe as the fallback — the same rule
+    /// the sidebar rows use, so an item does not look like two things in two places.
+    @ViewBuilder
+    private func paneIdentityIcon(_ item: SidebarItem?, isActive: Bool) -> some View {
+        let fallback = Image(systemName: "globe")
+            .font(.system(size: 10))
+            .foregroundStyle(isActive ? Color.accentColor : .secondary)
+            .frame(width: 14)
+
+        if let item, let favicon = controller.live(item.id).faviconURL {
+            AsyncImage(url: favicon) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().interpolation(.high).scaledToFit()
+                default:
+                    fallback
+                }
+            }
+            .frame(width: 14, height: 14)
+        } else {
+            fallback
         }
     }
 
