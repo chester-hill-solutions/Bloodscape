@@ -85,6 +85,13 @@ struct CrabMain: CefSwiftApp {
     private let agentSurface: AgentSurfaceHost?
 
     init() {
+        // A disabled CDP endpoint leaves no file. Remove one a previous launch wrote, so a client
+        // keyed on `DevToolsActivePort` cannot find a dead port: `agent-surface.json` already says
+        // `cdpPort: 0`, and this closes the other discovery path the docs name.
+        if Self.resolvedRemoteDebugging == .disabled {
+            AgentSurfaceDiscovery.removeDevToolsActivePort(cacheDirectory: Self.supportDirectory)
+        }
+
         Engine.install(CefBackend.makeApplication(), identifier: CefBackend.identifier)
 
         let support = Self.supportDirectory

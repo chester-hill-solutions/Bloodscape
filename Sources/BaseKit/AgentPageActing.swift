@@ -106,6 +106,18 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
     /// name the space to bring forward, so a caller can say which one rather than only that it failed.
     case notDisplayed(SidebarItemID, spaceID: SpaceID, spaceTitle: String)
 
+    /// The tab is displayed in the model, but the app/window is not presenting it — the app is not
+    /// frontmost, or its window is hidden or miniaturized.
+    ///
+    /// ``notDisplayed(_:spaceID:spaceTitle:)`` is the *model* half of the precondition; this is the
+    /// *screen* half. Both are needed, and the field measured why: with the tab selected in the active
+    /// space but another application frontmost, `click` returned `"Clicked the element."` and the page
+    /// received nothing. The model check passed; the screen check did not exist.
+    ///
+    /// The repair belongs to a person, exactly as `notDisplayed`'s does: this session has no verb that
+    /// takes the person's focus, so it cannot bring the app forward itself.
+    case notFrontmost(SidebarItemID)
+
     public var description: String {
         switch self {
         case .noSuchItem(let id):
@@ -118,6 +130,8 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
             "Tab \(id) has no live browser yet — nothing has displayed it, and acting on a page will not create one. Navigate it first, then act on it."
         case .notDisplayed(let id, let spaceID, let spaceTitle):
             "Tab \(id) is not displayed, so input sent to it would reach nothing: the engine delivers input only to a pane's selected tab in the window's active space, and \(spaceID) (\"\(spaceTitle)\") is not showing it. Have the person bring that space and tab forward — this session deliberately has no verb that takes the person's focus."
+        case .notFrontmost(let id):
+            "Tab \(id) is displayed in the browser's model, but CrabScape is not frontmost (or its window is hidden), so input would reach nothing. Have the person bring CrabScape forward — this session deliberately has no verb that takes the person's focus."
         case .timedOut(let id):
             "Tab \(id) did not report the element's position in time. It may still be loading; try again, or reload it."
         case .noSuchHandle(let handle):

@@ -136,6 +136,17 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
         cacheDirectory.appendingPathComponent("DevToolsActivePort")
     }
 
+    /// Removes a `DevToolsActivePort` left by a previous launch.
+    ///
+    /// When CDP is **disabled** this build writes nothing, so the file is neither updated nor removed
+    /// by the engine. A client keyed on the documented file then finds a **dead port owned by a
+    /// previous launch** — the field measured one 17 hours old, while `agent-surface.json` correctly
+    /// said `cdpPort: 0`. Removing it at launch makes "no file" mean "no CDP", which is the truth,
+    /// instead of leaving the two discovery paths disagreeing.
+    public static func removeDevToolsActivePort(cacheDirectory: URL) {
+        try? FileManager.default.removeItem(at: devToolsActivePortURL(cacheDirectory: cacheDirectory))
+    }
+
     /// CEF writes the port on the first line and the browser's WebSocket path on the second.
     ///
     /// Parsed defensively: the file is written by another process asynchronously, so a client can

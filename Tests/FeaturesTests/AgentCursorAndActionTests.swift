@@ -62,6 +62,8 @@ struct AgentCursorAndActionTests {
         )
         let recorder = Recorder()
         controller.eventReporter = recorder
+        // These tests are about the event and the cursor, not the screen precondition.
+        controller.isInputPresented = { true }
         return Harness(
             controller: controller,
             engine: engine,

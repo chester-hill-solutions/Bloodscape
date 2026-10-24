@@ -261,6 +261,20 @@ public final class BrowserController {
         agentCursor = AgentCursorState(itemID: itemID, point: point, tool: tool)
     }
 
+    /// Whether the app is actually presenting a window that can receive input.
+    ///
+    /// The **screen half** of the page-action precondition. `agentActableTab` already checks the model
+    /// half — the tab is the selected tab of a pane in the active space — and the field measured that
+    /// the two can disagree: with another application frontmost, the model check passed, `click`
+    /// reported `"Clicked the element."`, and the page received nothing. A closure rather than a direct
+    /// `NSApp` read so the gate is testable without an active `NSApplication`; production reads AppKit.
+    public var isInputPresented: () -> Bool = {
+        // `NSApp` is nil only outside an application (the unit-test process). Treat that as "not the
+        // field's question" rather than crashing; a test that exercises the gate sets this explicitly.
+        guard let app = NSApp else { return true }
+        return app.isActive && app.windows.contains { $0.isVisible && !$0.isMiniaturized }
+    }
+
     /// Announces an acting verb that succeeded (§8), routed by the tab's profile like every other event.
     ///
     /// Fail closed: a tab whose profile cannot be resolved produces no event, rather than one aimed at a
@@ -2855,6 +2869,13 @@ extension BrowserController: AgentPageActing {
         let isDisplayed = window?.activeSpace?.content.contains(where: { $0.itemID == itemID }) ?? false
         guard isDisplayed else {
             throw AgentPageActionError.notDisplayed(itemID, spaceID: space.id, spaceTitle: space.title)
+        }
+        // The **screen** half, and the field is why it exists: the model can say "displayed" while the
+        // app is behind another application, and input then reaches nothing. Without this check the
+        // call reports success for an action that did not happen — the one failure mode this seam's
+        // own error vocabulary was built to refuse.
+        guard isInputPresented() else {
+            throw AgentPageActionError.notFrontmost(itemID)
         }
         return tab
     }

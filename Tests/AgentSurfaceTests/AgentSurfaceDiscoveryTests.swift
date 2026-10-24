@@ -75,6 +75,26 @@ final class AgentSurfaceDiscoveryTests: XCTestCase {
         XCTAssertEqual(parsed.path, "/devtools/browser/x")
     }
 
+    /// When CDP is disabled the app writes nothing, so a file from a previous launch would name a
+    /// dead port. Removing it at launch makes "no file" mean "no CDP" — the field measured one 17
+    /// hours old while `agent-surface.json` correctly said `cdpPort: 0`.
+    func testRemovingAStaleDevToolsPortDeletesIt() throws {
+        let directory = temporaryURL("cache").deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = AgentSurfaceDiscovery.devToolsActivePortURL(cacheDirectory: directory)
+        try "64156\n/devtools/browser/old".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+
+        AgentSurfaceDiscovery.removeDevToolsActivePort(cacheDirectory: directory)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testRemovingAnAbsentDevToolsPortIsANoOp() {
+        let directory = temporaryURL("empty").deletingLastPathComponent()
+        AgentSurfaceDiscovery.removeDevToolsActivePort(cacheDirectory: directory)
+    }
+
     // MARK: Round-trip
 
     func testRoundTripsEveryField() throws {

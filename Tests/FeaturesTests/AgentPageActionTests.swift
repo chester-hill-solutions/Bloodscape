@@ -86,6 +86,10 @@ struct AgentPageActionTests {
             workspace: workspace,
             windowID: workspace.windows[0].id
         )
+        // The suite is about the model-side gate and the engine calls; the screen-side gate is
+        // exercised by its own test. Without this, the test process (no active NSApplication) would
+        // decide the app is not frontmost and refuse every successful-action case.
+        controller.isInputPresented = { true }
         return Harness(controller: controller, engine: engine, agentSpace: space.id, agentTab: agentTab.id)
     }
 
@@ -430,6 +434,30 @@ struct AgentPageActionTests {
             _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
         }
         #expect(clickCalls(tab).isEmpty)
+    }
+
+    /// The **screen** half of the precondition: the model can say "displayed" while the app is behind
+    /// another application. The field measured the false success this refuses — `click` reported
+    /// `"Clicked the element."` and the page received nothing.
+    @Test("both acting verbs refuse a displayed tab when the app is not frontmost, and send nothing")
+    func notFrontmostIsRefused() async throws {
+        let harness = makeController(placement: .displayed)
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "link", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+        harness.controller.isInputPresented = { false }
+
+        let expected = AgentPageActionError.notFrontmost(harness.agentTab)
+        await #expect(throws: expected) {
+            _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        }
+        await #expect(throws: expected) {
+            _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_1", text: "x")
+        }
+        #expect(clickCalls(tab).isEmpty, "a click must not be sent when the app cannot present it")
+        #expect(typedCharacters(tab).isEmpty, "and neither must typing")
     }
 
     /// The other side of the precondition, stated so a fix that simply refused everything would fail:

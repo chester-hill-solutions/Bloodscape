@@ -75,13 +75,14 @@ final class MCPClient {
     }
 
     /// MCP handshake. The server answers `initialize` and ignores the notification, which is the
-    /// shape every MCP client uses.
+    /// shape every MCP client uses. The handshake gets a short budget: the round trip is local, and a
+    /// server that accepts the socket but does not answer is not something a retry can fix.
     func initialize() throws {
         _ = try request("initialize", params: [
             "protocolVersion": MCPServer.protocolVersion,
             "capabilities": [:],
             "clientInfo": ["name": "crab-cli", "version": "0.1"],
-        ])
+        ], timeout: 5)
         notify("notifications/initialized")
     }
 
@@ -182,7 +183,7 @@ final class MCPClient {
     }
 }
 
-func connect() -> MCPClient {
+func connect(attempts: Int = 5) -> MCPClient {
     let discovery = loadDiscovery()
     if kill(discovery.pid, 0) != 0 {
         fail("""
@@ -190,13 +191,26 @@ func connect() -> MCPClient {
               That file is stale. Relaunch crab-browser.
             """)
     }
-    do {
-        let client = try MCPClient(socketPath: discovery.mcpSocketPath)
-        try client.initialize()
-        return client
-    } catch {
-        fail("could not talk to the browser: \(error)", code: 2)
+
+    // The browser accepts one client at a time and refuses the second by closing it. At this layer
+    // that is indistinguishable from a crash, and the field measured the misleading message it
+    // produced ("the browser closed the connection") on two concurrent `crab exec` calls. Retry
+    // briefly: the sibling call is usually a few milliseconds from finishing.
+    var lastError: Error?
+    for attempt in 1...attempts {
+        do {
+            let client = try MCPClient(socketPath: discovery.mcpSocketPath)
+            try client.initialize()
+            return client
+        } catch {
+            lastError = error
+            if attempt < attempts {
+                Thread.sleep(forTimeInterval: 0.1 * Double(attempt))
+            }
+        }
     }
+    let reason = lastError.map { String(describing: $0) } ?? "unknown error"
+    fail("could not talk to the browser after \(attempts) attempts: \(reason)", code: 2)
 }
 
 /// The `crab-mcp` binary that sits next to this one, or its name on `PATH` when it does not.
@@ -221,6 +235,7 @@ Usage:
 
 The browser must be running. crab talks to the same Unix socket and MCP surface an agent uses.
 It ships no model: the agent is the one you already have.
+The browser accepts one client at a time; concurrent calls are retried briefly.
 """
 
 let replHelp = """
