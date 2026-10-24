@@ -244,10 +244,12 @@ public struct SidebarView: View {
     }
 
     /// A row in the agent's group. It uses the accent tint rather than the user's neutral row, and a
-    /// dot marks the tab the agent last acted on (`agentCursor`), which is the one piece of live
-    /// "where is it working" evidence the app already keeps.
+    /// dot marks the tab the agent is working on — live while a tool call is **in flight**
+    /// (`isAgentActive`), and otherwise where it last acted (`agentCursor`). Those are two different
+    /// facts and both are worth the dot: "it is doing something here now" and "it did something here".
     private func agentRow(_ item: SidebarItem, spaceID: SpaceID) -> some View {
         let isLive = controller.agentCursor?.itemID == item.id
+            || controller.isAgentActive(itemID: item.id)
 
         return Button {
             // Space first, then item: the item lives in the agent's space, and `select(item:)` edits

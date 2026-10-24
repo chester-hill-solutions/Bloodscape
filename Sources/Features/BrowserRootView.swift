@@ -383,6 +383,16 @@ public struct BrowserRootView: View {
                     .background(.quaternary, in: Capsule())
             }
 
+            // "Where is the agent working?" answered in the pane itself: a dot while a call is in
+            // flight on this tab. The bar names the tab too, but the pane is where a person's eye is.
+            if controller.isAgentActive(itemID: pane.itemID) {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 6, height: 6)
+                    .help("The agent is working on this tab")
+                    .accessibilityLabel("Agent working on this tab")
+            }
+
             Spacer(minLength: 4)
 
             if let host, !host.isEmpty {
