@@ -513,8 +513,9 @@ guidance now reads: read `agent-surface.json` (not `DevToolsActivePort`) and key
   (`AGENT-SURFACE.md` §7, "What a CDP client should read").
 - **`browser.close()` on a `connectOverCDP` connection leaves the navigated target behind**
   ([`FIELD-NOTES.md`](FIELD-NOTES.md) §2.3), so every agent run leaves a tab on the user's screen.
-  A **session-scoped target**, reclaimed when the transport closes, is the designed fix — not
-  built (`AGENT-SURFACE.md` §7 and §8).
+  A **session-scoped target**, reclaimed when the transport closes, is the designed fix — **built** for
+  `open_tab` (attribution at birth, reclaim on disconnect, archived so recoverable); a raw
+  `Target.createTarget` still bypasses it, which is the remaining enforcement point.
 - **The discovery file's address field was wrong, and is fixed.** An earlier M4 build hard-coded
   `cdpAddress: "[::1]"` while the listener was on IPv4, so a client that followed the file — the
   whole instruction — connected to nothing. It now measures which loopback family answers before

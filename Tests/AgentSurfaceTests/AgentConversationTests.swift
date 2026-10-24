@@ -58,10 +58,20 @@ struct AgentConversationTests {
     @MainActor
     final class RecordingActionPerformer: AgentActionPerforming {
         var navigations: [(itemID: SidebarItemID, url: URL)] = []
+        var attributed: [(itemID: SidebarItemID, sessionID: String)] = []
+        var reclaimed: [String] = []
 
         @discardableResult
         func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID {
             SidebarItemID(rawValue: "si_new")
+        }
+
+        func agentAttributeTab(_ itemID: SidebarItemID, toSession sessionID: String) {
+            attributed.append((itemID, sessionID))
+        }
+
+        func agentReclaimTabs(sessionID: String) {
+            reclaimed.append(sessionID)
         }
 
         func agentNavigate(itemID: SidebarItemID, to url: URL) throws {
@@ -185,6 +195,39 @@ struct AgentConversationTests {
         client.close()
         try await waitUntil { !reporter.closed.isEmpty }
         #expect(reporter.closed.first == opened.id, "the close names the session that opened")
+    }
+
+    /// §8's reclaim, driven through the real socket: the tab is attributed at birth and closed when
+    /// the connection that opened it goes away. This is the wiring test the roadmap's "agent tabs
+    /// outlive their session" gap was waiting for.
+    @Test("a tab opened by a session is reclaimed when that session disconnects")
+    func openTabIsReclaimedOnDisconnect() async throws {
+        let reporter = FakeActivityReporter()
+        let performer = RecordingActionPerformer()
+        let host = makeHost(reporter: reporter, performer: performer)
+        host.start()
+        defer { host.stop() }
+
+        let client = try UnixSocketListener.connect(
+            path: host.socketPath,
+            queue: DispatchQueue(label: "crab.test.agent-conversation.reclaim")
+        )
+        client.send(
+            #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Reclaimer"}}}"#
+        )
+        try await waitUntil { !reporter.opened.isEmpty }
+        let session = try #require(reporter.opened.first)
+
+        client.send(
+            #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_tab","arguments":{"url":"https://example.com/"}}}"#
+        )
+        try await waitUntil { !performer.attributed.isEmpty }
+        #expect(performer.attributed.first?.itemID.rawValue == "si_new")
+        #expect(performer.attributed.first?.sessionID == session.id, "attributed to the session that opened it")
+
+        client.close()
+        try await waitUntil { !performer.reclaimed.isEmpty }
+        #expect(performer.reclaimed == [session.id], "the disconnect reclaims that session's tabs")
     }
 
     @Test("a client that never names itself still gets a neutral session name")

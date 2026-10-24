@@ -402,6 +402,13 @@ public final class BrowserController {
     private var backgroundHost: NSView?
     private var tabsByItem: [SidebarItemID: any EngineTab] = [:]
     private var itemByTab: [EngineTabID: SidebarItemID] = [:]
+
+    /// Which agent session opened each tab, **in memory**.
+    ///
+    /// Deliberately not persisted: a session id names a live connection, and a relaunch cannot
+    /// resurrect it. The map is the whole of "who owns this tab" for reclaim, so an entry is dropped
+    /// as soon as its tab closes.
+    private var agentTabSessions: [SidebarItemID: String] = [:]
     private var liveState: [SidebarItemID: LiveTabState] = [:]
 
     public init(
@@ -1422,6 +1429,9 @@ public final class BrowserController {
         // is no longer a space to name in the event.
         let closing = hosting?.content.first(where: { $0.id == paneID })?.itemID
         let closingHost = closing.flatMap(profileHosting)
+        // The tab is gone, so its reclaim attribution is too: a stale entry would make a later
+        // reclaim try to close an id that no longer names anything.
+        if let closing { agentTabSessions[closing] = nil }
 
         // The browser goes with the pane. Undo re-creates it from the stored address rather than
         // resurrecting a torn-down one, which is why `ClosePaneEdit.revert` clears the handle.
@@ -2428,6 +2438,26 @@ extension BrowserController: AgentActionPerforming {
         let enforcement = space.id == activeSpace?.id
         guard !enforcement || workspace.canClosePane(pane.id) else { throw AgentActionError.lastTab }
         closePane(paneID: pane.id, enforcingLastPaneRule: enforcement)
+    }
+
+    // MARK: Session reclaim (§8)
+
+    public func agentAttributeTab(_ itemID: SidebarItemID, toSession sessionID: String) {
+        agentTabSessions[itemID] = sessionID
+    }
+
+    public func agentReclaimTabs(sessionID: String) {
+        let itemIDs = agentTabSessions.filter { $0.value == sessionID }.map(\.key)
+        for itemID in itemIDs {
+            agentTabSessions[itemID] = nil
+            guard let space = workspace.spaceContaining(item: itemID),
+                  let pane = space.content.first(where: { $0.itemID == itemID })
+            else { continue }
+            // Not the person's close: the last-pane rule is about what the window shows, and an
+            // agent's space is normally shown by nothing. The same close path still archives, so the
+            // tab is recoverable rather than destroyed.
+            closePane(paneID: pane.id, enforcingLastPaneRule: false)
+        }
     }
 
     public func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {

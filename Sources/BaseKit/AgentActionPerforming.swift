@@ -31,6 +31,23 @@ public protocol AgentActionPerforming: AnyObject {
     @discardableResult
     func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID
 
+    /// Records that `sessionID` opened `itemID`, so the tab can be **reclaimed** when that session
+    /// ends (`AGENT-SURFACE.md` §8).
+    ///
+    /// The attribution is in-memory in the product, and that is the correct lifetime: a session does
+    /// not survive a relaunch, so an id persisted across one would name a session that can never
+    /// return. Reclaiming is therefore a lifecycle step for the *connection*, not a property of the
+    /// tab.
+    func agentAttributeTab(_ itemID: SidebarItemID, toSession sessionID: String)
+
+    /// Closes every tab `sessionID` opened — through the same close path a person uses, so the tab is
+    /// archived and the close is undoable rather than destroyed.
+    ///
+    /// This is the §8 "reclaim": an agent that opened a dozen tabs must not leave them as strays on
+    /// the person's screen after it disconnects. A tab a person deliberately kept can be restored from
+    /// the archive; nothing is silently lost.
+    func agentReclaimTabs(sessionID: String)
+
     /// Navigates an existing item to a URL.
     func agentNavigate(itemID: SidebarItemID, to url: URL) throws
 

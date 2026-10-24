@@ -1016,6 +1016,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             let openURL = arguments["url"].flatMap { URL(string: $0) }
             let space = arguments["space_id"].map { SpaceID(rawValue: $0) }
             let created = try performAction { try $0.agentOpenTab(url: openURL, spaceID: space) }
+            // Tag it with the session that opened it. §8 reclaims a session's tabs when it ends, and
+            // that needs the attribution recorded at birth rather than guessed at close time.
+            try performAction { $0.agentAttributeTab(created, toSession: sessionID) }
             result = BrowserSnapshot.action("open_tab", itemID: created, url: openURL, note: "Opened a tab.")
 
         case "navigate":
@@ -1385,6 +1388,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// A session ended, however it ended: a disconnect, `DELETE`, the idle reap, or the kill switch.
     private func sessionDidEnd(id: String) {
         guard sessions.close(id: id) != nil else { return }
+        // Reclaim the tabs this session opened before announcing the close, through the same close
+        // path a person uses — archived and undoable, not destroyed. `try?` because a host with no
+        // performer (a test, or a surface with no window) has nothing to reclaim.
+        try? performAction { $0.agentReclaimTabs(sessionID: id) }
         report { $0.agentDidCloseSession(id: id) }
     }
 

@@ -714,9 +714,9 @@ space, whose profile is the in-memory Agent profile, and it is **born in the off
 agent can read and drive what it just opened without a person displaying it, which is what makes the act
 loop possible at all. Also built: the sidebar's provenance grouping, the **activity surface** (the
 in-flight call and the ordered log, reported live by the surface and replayed from the audit log at
-connect), and the **human-in-the-loop request/approval flow** (§13). Not built: per-session reclaim — an
-agent's tabs currently outlive its session like any other tab — and the `Target.createTarget` enforcement
-point below.
+connect), the **human-in-the-loop request/approval flow** (§13), and **session-scoped reclaim** — a tab
+is attributed to the session that opened it and closed (archived, so recoverable) when that session
+ends. Not built: the `Target.createTarget` enforcement point below.
 
 **Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
 request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw
@@ -725,10 +725,11 @@ hidden host as an agent tab**. Which of those two it should be is a genuine open
 open here; what is *not* open is that the current outcome — a CEF-owned top-level window, in the
 foreground — is one of the allowed ones.
 
-**Status: built, with two gaps.** What exists: the offscreen host, the provenance envelope, the audit
-log, the sidebar tiers and grouping, the activity surface, the request/approval flow, and the
-retire/adopt machinery. What does not: session-scoped reclamation and the enforcement point. Recorded
-here so the gap is a rule with a mechanism owed, not a preference — see `ROADMAP.md`, M4 known gaps.
+**Status: built, with one gap.** What exists: the offscreen host, the provenance envelope, the audit
+log, the sidebar tiers and grouping, the activity surface, the request/approval flow, session-scoped
+reclaim, and the retire/adopt machinery. What does not: the `Target.createTarget` enforcement point.
+Recorded here so the gap is a rule with a mechanism owed, not a preference — see `ROADMAP.md`, M4
+known gaps.
 
 ## 9. Architecture impact
 
