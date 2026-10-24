@@ -113,6 +113,31 @@ final class SessionGrantTests: XCTestCase {
         }
     }
 
+    /// `isReadOnly` is the truth `capabilities` reports, so it has to mean exactly "holds no capability
+    /// that can change anything". The failure it guards is the one that shipped: the field was hardcoded
+    /// `true` while the surface could already act.
+    func testIsReadOnlyIsTrueOnlyWhenNoMutatingCapabilityIsHeld() {
+        XCTAssertTrue(SessionGrant.readOnly(profileID: agentProfile, transport: .stdio).isReadOnly)
+        XCTAssertFalse(SessionGrant.acting(profileID: agentProfile, transport: .stdio).isReadOnly)
+
+        // The two page reads on their own are still read-only: `mutating` is their complement.
+        let reads = SessionGrant(capabilities: [.readSidebar, .readPage], profileID: agentProfile, transport: .http)
+        XCTAssertTrue(reads.isReadOnly)
+
+        // Every mutating capability, held alone, makes the grant non-read-only.
+        for capability in SessionGrant.mutating {
+            let grant = SessionGrant(capabilities: [capability], profileID: agentProfile, transport: .stdio)
+            XCTAssertFalse(grant.isReadOnly, "'\(capability.rawValue)' changes something, so a grant holding it is not read-only")
+        }
+
+        // And every capability is classified: an unclassified one would silently default to "read",
+        // which is the dangerous direction to be wrong in.
+        XCTAssertEqual(
+            SessionGrant.mutating.union([.readSidebar, .readPage]), Set(SessionGrant.Capability.allCases),
+            "every capability must be a read or be in `mutating`"
+        )
+    }
+
     /// `act:page` drives the page inside a tab the session already owns, so its reach is bounded by the
     /// same `(own)` scope `act:tabs(own)` draws: holding it widens *what* a session may do to its own page,
     /// not *whose* pages it can reach. This pins that it is in the default acting grant and that holding it

@@ -78,18 +78,21 @@ final class BrowserSnapshotTests: XCTestCase {
                 engineID: 3, fileName: "three.pdf",
                 sourceURL: URL(string: "https://three.example/f.pdf"),
                 receivedBytes: 10, totalBytes: 10, state: .completed,
+                profileID: defaultProfileID,
                 startedAt: base.addingTimeInterval(120)
             ),
             DownloadItem(
                 engineID: 2, fileName: "two.pdf",
                 sourceURL: URL(string: "https://two.example/f.pdf"),
                 state: .inProgress,
+                profileID: defaultProfileID,
                 startedAt: base.addingTimeInterval(60)
             ),
             DownloadItem(
                 engineID: 1, fileName: "one.pdf",
                 sourceURL: URL(string: "https://one.example/f.pdf"),
                 state: .failed,
+                profileID: defaultProfileID,
                 startedAt: base
             ),
         ]
@@ -192,8 +195,8 @@ final class BrowserSnapshotTests: XCTestCase {
             ("get_active_context", BrowserSnapshot.activeContext(workspace, windowID: WindowID(rawValue: "ws_a"), as: defaultProfileID), .pageContent),
             ("list_profiles", BrowserSnapshot.profiles(workspace), .appState),
             ("search_history", BrowserSnapshot.history(history, query: nil, limit: 10, profileID: defaultProfileID), .pageContent),
-            ("list_downloads", BrowserSnapshot.downloads(downloads, limit: 10), .pageContent),
-            ("capabilities", BrowserSnapshot.capabilities(), .appState),
+            ("list_downloads", BrowserSnapshot.downloads(downloads, limit: 10, profileID: defaultProfileID), .pageContent),
+            ("capabilities", BrowserSnapshot.capabilities(grant: SessionGrant.readOnly(profileID: defaultProfileID, transport: .stdio)), .appState),
         ]
 
         XCTAssertEqual(cases.count, 9)
@@ -631,7 +634,7 @@ final class BrowserSnapshotTests: XCTestCase {
 
     func testDownloadsRespectLimitAndKeepNewestFirst() throws {
         let store = makeDownloadStore(temporaryURL("downloads.json"))
-        let result = BrowserSnapshot.downloads(store, limit: 2)
+        let result = BrowserSnapshot.downloads(store, limit: 2, profileID: defaultProfileID)
         let object = try object(from: result)
 
         XCTAssertEqual(object["count"] as? Int, 2)
@@ -642,12 +645,40 @@ final class BrowserSnapshotTests: XCTestCase {
     /// The fields that make a download page-derived are present and unaltered.
     func testDownloadsReportTheServerAuthoredFields() throws {
         let store = makeDownloadStore(temporaryURL("downloads.json"))
-        let downloads = try XCTUnwrap(try object(from: BrowserSnapshot.downloads(store, limit: 10))["downloads"] as? [[String: Any]])
+        let downloads = try XCTUnwrap(
+            try object(from: BrowserSnapshot.downloads(store, limit: 10, profileID: defaultProfileID))["downloads"] as? [[String: Any]]
+        )
         let first = try XCTUnwrap(downloads.first)
         XCTAssertEqual(first["source_url"] as? String, "https://three.example/f.pdf")
         XCTAssertEqual(first["state"] as? String, "completed")
         XCTAssertEqual(first["is_active"] as? Bool, false)
         XCTAssertEqual(first["fraction_completed"] as? Double, 1.0)
+    }
+
+    /// A session bound to one profile sees only that profile's downloads — SR-9's rule, applied to
+    /// the other product-wide store. The person's downloads carry a page-authored `source_url` and a
+    /// server-suggested `file_name`, so an agent must not be able to enumerate them.
+    func testDownloadsAreScopedToTheSessionsProfile() throws {
+        let store = makeDownloadStore(temporaryURL("downloads.json"))  // all attributed to defaultProfileID
+
+        let mine = try object(from: BrowserSnapshot.downloads(store, limit: 10, profileID: defaultProfileID))
+        XCTAssertEqual(mine["count"] as? Int, 3, "the session's own profile's downloads are visible")
+
+        let theirs = try object(from: BrowserSnapshot.downloads(store, limit: 10, profileID: workProfileID))
+        XCTAssertEqual(theirs["count"] as? Int, 0, "another profile's downloads must not be visible")
+    }
+
+    /// Unattributed downloads belong to nobody, so a scoped read sees none of them rather than
+    /// guessing their owner — the direction that cannot leak.
+    func testUnattributedDownloadsAreInvisibleToAScopedRead() throws {
+        var store = DownloadStore(fileURL: temporaryURL("downloads.json"), limit: 100)
+        store.begin(engineID: 1, fileName: "legacy.bin", sourceURL: nil, destination: nil)  // no profile
+
+        let scoped = try object(from: BrowserSnapshot.downloads(store, limit: 10, profileID: defaultProfileID))
+        XCTAssertEqual(scoped["count"] as? Int, 0,
+                       "an unattributed download belongs to nobody, so it must not be handed to anybody")
+
+        XCTAssertEqual(store.recent(limit: 10).count, 1, "the person's own view still has it")
     }
 
     // MARK: Timestamps
@@ -665,7 +696,9 @@ final class BrowserSnapshotTests: XCTestCase {
                                          "the timestamp must be a JSON string, never a Date object")
         XCTAssertEqual(ISO8601DateFormatter().date(from: historyStamp), visited)
 
-        let downloadsObject = try object(from: BrowserSnapshot.downloads(makeDownloadStore(temporaryURL("d.json")), limit: 10))
+        let downloadsObject = try object(from: BrowserSnapshot.downloads(
+            makeDownloadStore(temporaryURL("d.json")), limit: 10, profileID: defaultProfileID
+        ))
         let downloads = try XCTUnwrap(downloadsObject["downloads"] as? [[String: Any]])
         let downloadStamp = try XCTUnwrap(downloads.first?["started_at"] as? String,
                                           "the timestamp must be a JSON string, never a Date object")
@@ -675,12 +708,14 @@ final class BrowserSnapshotTests: XCTestCase {
 
     // MARK: capabilities
 
-    func testCapabilitiesNamesReadOnlyToolsOnly() throws {
-        let result = BrowserSnapshot.capabilities()
+    func testCapabilitiesReportsTheReadOnlyGrantHonestly() throws {
+        let grant = SessionGrant.readOnly(profileID: defaultProfileID, transport: .stdio)
+        let result = BrowserSnapshot.capabilities(grant: grant)
         XCTAssertEqual(result.provenance, .appState)
 
         let object = try object(from: result)
         XCTAssertEqual(object["read_only"] as? Bool, true)
+        XCTAssertEqual(object["capabilities"] as? [String], ["read:sidebar"])
 
         let tools = try XCTUnwrap(object["tools"] as? [[String: Any]])
         let names = tools.compactMap { $0["name"] as? String }
@@ -690,25 +725,43 @@ final class BrowserSnapshotTests: XCTestCase {
             "list_windows", "list_spaces", "list_tabs", "get_tab", "get_active_context",
             "list_profiles", "search_history", "list_downloads", "capabilities",
         ] {
-            XCTAssertTrue(names.contains(expected), "capabilities must name \(expected)")
+            XCTAssertTrue(names.contains(expected), "a read grant must be told it may call \(expected)")
         }
 
-        // The whole payload is scanned, not just the names: a mutating verb hiding in a flag or a
-        // note would be just as misleading as one in the tool list.
-        for verb in ["open_tab", "close_tab", "navigate", "click", "type_text", "select_tab", "set_"] {
-            XCTAssertFalse(names.contains(verb), "capabilities must not advertise \(verb)")
-            XCTAssertFalse(result.data.contains(verb), "capabilities must not mention the mutating verb \(verb)")
+        // A read-only grant is told the truth: the mutating verbs are not offered.
+        for verb in ["open_tab", "close_tab", "navigate", "click", "type_text"] {
+            XCTAssertFalse(names.contains(verb), "a read-only grant must not be told it may call \(verb)")
         }
     }
 
-    /// The advertised set is read from the catalogue, so it cannot drift from `tools/list`.
-    func testCapabilitiesMatchesTheCatalogueExactly() throws {
-        let tools = try XCTUnwrap(try object(from: BrowserSnapshot.capabilities())["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ToolCatalog.readOnly.map(\.name))
-        XCTAssertEqual(
-            tools.compactMap { $0["returns_page_content"] as? Bool },
-            ToolCatalog.readOnly.map(\.returnsPageContent)
-        )
+    /// The acting grant the broker actually mints is reported as acting, and it names the verbs it
+    /// may call. This is the regression the old payload hid: it hardcoded `read_only: true` while the
+    /// surface could already click, type and navigate.
+    func testCapabilitiesReportsTheActingGrantHonestly() throws {
+        let grant = SessionGrant.acting(profileID: defaultProfileID, transport: .stdio)
+        let object = try object(from: BrowserSnapshot.capabilities(grant: grant))
+
+        XCTAssertEqual(object["read_only"] as? Bool, false,
+                       "the surface can act, so it must not claim to be read-only")
+        XCTAssertEqual(object["capabilities"] as? [String],
+                       ["act:page", "act:tabs(own)", "read:page", "read:sidebar"])
+
+        let names = try XCTUnwrap((object["tools"] as? [[String: Any]])?.compactMap { $0["name"] as? String })
+        for verb in ["open_tab", "close_tab", "navigate", "click", "type_text", "pin_tab", "move_tab", "get_page_text"] {
+            XCTAssertTrue(names.contains(verb), "an acting grant must be told it may call \(verb)")
+        }
+    }
+
+    /// The advertised set is exactly the served catalogue filtered by the grant, so it cannot drift
+    /// from `tools/list` in either direction.
+    func testCapabilitiesMatchesTheCatalogueFilteredByTheGrant() throws {
+        let grant = SessionGrant.acting(profileID: defaultProfileID, transport: .stdio)
+        let tools = try XCTUnwrap(try object(from: BrowserSnapshot.capabilities(grant: grant))["tools"] as? [[String: Any]])
+        let expected = ToolCatalog.all.filter {
+            PolicyEngine.capability(forTool: $0.name).map(grant.permits) ?? false
+        }
+        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, expected.map(\.name))
+        XCTAssertEqual(tools.compactMap { $0["returns_page_content"] as? Bool }, expected.map(\.returnsPageContent))
     }
 
     // MARK: bootstrap

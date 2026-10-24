@@ -86,6 +86,27 @@ struct AgentScopeWiringTests {
         #expect(titles == ["Mine"], "the person's visits must be invisible to the session — SR-9")
     }
 
+    /// The same rule for the *other* product-wide store. A download is not a property of any tab
+    /// either, so it needs the same scoping — and it leaks a page-authored `source_url` and a
+    /// server-suggested `file_name` when it does not. This asserts against `grant.profileID`, the
+    /// exact value `dispatch` passes, so the wiring — not just the store — is under test.
+    @Test("a session reads its own downloads and not the person's")
+    func downloadsAreScopedToTheGrantProfile() throws {
+        var state = makeState()
+        let agent = try #require(state.workspace.agentProfileID)
+        let user = try #require(state.workspace.defaultProfileID)
+        state.downloads.begin(engineID: 1, fileName: "theirs.pdf", sourceURL: URL(string: "https://theirs.example/t.pdf"), destination: nil, profileID: user)
+        state.downloads.begin(engineID: 2, fileName: "mine.pdf", sourceURL: URL(string: "https://mine.example/m.pdf"), destination: nil, profileID: agent)
+
+        let grant = try AgentSurfaceHost.sessionGrant(for: state, transport: .http)
+        let result = BrowserSnapshot.downloads(state.downloads, limit: 50, profileID: grant.profileID)
+        let data = try #require(result.data.data(using: .utf8))
+        let payload = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let names = (payload["downloads"] as? [[String: Any]])?.compactMap { $0["file_name"] as? String }
+
+        #expect(names == ["mine.pdf"], "the person's downloads must be invisible to the session — SR-9's rule for downloads")
+    }
+
     @Test("with no agent profile the grant fails closed rather than falling back to the user's")
     func grantFailsClosedWithoutAnAgentProfile() {
         var state = makeState()

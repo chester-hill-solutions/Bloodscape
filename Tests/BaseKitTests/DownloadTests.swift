@@ -1,4 +1,5 @@
 import XCTest
+import EngineBridge
 
 @testable import BaseKit
 
@@ -23,6 +24,32 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(store.items[0].state, .inProgress)
         XCTAssertTrue(store.items[0].isActive)
         XCTAssertEqual(store.activeCount, 1)
+    }
+
+    // MARK: Profile scoping (SR-9's rule, applied to downloads)
+
+    /// `recent(limit:)` is the person's unscoped view; `recent(limit:inProfile:)` is the only one an
+    /// agent gets, and it returns one profile's downloads and no other's.
+    func testScopedReadReturnsOnlyOneProfilesDownloads() {
+        let mine = EngineProfileID(rawValue: "pf_mine")
+        let theirs = EngineProfileID(rawValue: "pf_theirs")
+        var store = DownloadStore(fileURL: tempURL())
+        store.begin(engineID: 1, fileName: "mine.bin", sourceURL: nil, destination: nil, profileID: mine)
+        store.begin(engineID: 2, fileName: "theirs.bin", sourceURL: nil, destination: nil, profileID: theirs)
+
+        XCTAssertEqual(store.recent(limit: 10, inProfile: mine).map(\.fileName), ["mine.bin"])
+        XCTAssertEqual(store.recent(limit: 10, inProfile: theirs).map(\.fileName), ["theirs.bin"])
+        XCTAssertEqual(store.recent(limit: 10).count, 2, "the person's own view is still unscoped")
+    }
+
+    /// A download recorded with no profile belongs to nobody, so a scoped read sees none of it — the
+    /// direction that cannot leak.
+    func testUnattributedDownloadsAreInvisibleToAScopedRead() {
+        var store = DownloadStore(fileURL: tempURL())
+        store.begin(engineID: 1, fileName: "legacy.bin", sourceURL: nil, destination: nil)  // no profile
+
+        XCTAssertEqual(store.recent(limit: 10, inProfile: EngineProfileID(rawValue: "pf_x")).count, 0)
+        XCTAssertEqual(store.recent(limit: 10).count, 1, "the person's own view is unaffected")
     }
 
     func testNewestFirst() {

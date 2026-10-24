@@ -287,7 +287,7 @@ public enum BrowserSnapshot {
 
     // MARK: Downloads
 
-    /// Recent downloads, newest first, capped at `limit`.
+    /// Recent downloads in one profile, newest first, capped at `limit`.
     ///
     /// Reported as `.pageContent`, deliberately. A download looks like product state — a byte count,
     /// a state, a timestamp — but two of its fields are not ours: `source_url` is the address the
@@ -295,8 +295,14 @@ public enum BrowserSnapshot {
     /// `Content-Disposition`, which is exactly the string `DownloadDestination.sanitise` exists to
     /// tame because it is attacker-controlled. A payload carrying either is a payload a caller may
     /// read but must not follow.
-    public static func downloads(_ store: DownloadStore, limit: Int) -> ToolResult {
-        let entries = store.recent(limit: max(0, limit))
+    ///
+    /// Scoped to `profileID`: the store is browser-wide, but a session may only see its own
+    /// profile's downloads, so this reads the scoped form and never ``DownloadStore/recent(limit:)``.
+    public static func downloads(_ store: DownloadStore, limit: Int, profileID: EngineProfileID) -> ToolResult {
+        // Scoped to the session's profile (`SECURITY-REVIEW.md` SR-9's rule, applied to downloads):
+        // the person's downloads carry a page-authored `source_url` and a server-suggested
+        // `file_name`, so an agent bound to its own profile must not be able to enumerate them.
+        let entries = store.recent(limit: max(0, limit), inProfile: profileID)
         let payload = DownloadsPayload(
             downloads: entries.map { item in
                 DownloadPayload(
@@ -324,21 +330,32 @@ public enum BrowserSnapshot {
 
     // MARK: Capabilities
 
-    /// What this session may do.
+    /// What this session may do, read from **the grant it runs under** and the served catalogue.
     ///
-    /// Reported as `.appState`: it describes the surface, not the browser's contents. The tool list
-    /// is read from ``ToolCatalog/readOnly`` rather than kept as a second hand-written list, so it
-    /// cannot drift from what `tools/list` advertises — and a test pins that every entry is a
-    /// read-only tool, so a mutating tool added to the catalogue carelessly fails loudly here rather
-    /// than quietly appearing as permitted.
-    public static func capabilities() -> ToolResult {
-        let tools = ToolCatalog.readOnly.map { descriptor in
-            CapabilityPayload(name: descriptor.name, returnsPageContent: descriptor.returnsPageContent)
-        }
+    /// Reported as `.appState`: it describes the surface, not the browser's contents.
+    ///
+    /// This advertises exactly the tools the session's grant permits — `ToolCatalog.all` filtered by
+    /// ``PolicyEngine/capability(forTool:)`` and ``SessionGrant/permits(_:)`` — so it cannot promise a
+    /// verb the boundary will refuse nor hide one it would allow, and it cannot drift from `tools/list`
+    /// because both read the same catalogue. `read_only` comes from the grant too
+    /// (``SessionGrant/isReadOnly``); it was hardcoded `true` while the surface could act, which made
+    /// this the one summary a caller reads *into* a lie.
+    ///
+    /// The `navigate` caveat is real and stated in the note rather than hidden: the tool is listed when
+    /// the grant holds `act:tabs(own)` (which it requires for an ordinary address), but a `file:`
+    /// destination is refused at call time because it needs `navigate:file`, which no default grant
+    /// holds. Listing it is honest about the capability; the boundary still gets the last word.
+    public static func capabilities(grant: SessionGrant) -> ToolResult {
+        let tools = ToolCatalog.all
+            .filter { descriptor in
+                guard let required = PolicyEngine.capability(forTool: descriptor.name) else { return false }
+                return grant.permits(required)
+            }
+            .map { CapabilityPayload(name: $0.name, returnsPageContent: $0.returnsPageContent) }
         let payload = CapabilitiesPayload(
             server: "crab-browser",
-            milestone: "M4",
-            readOnly: true,
+            readOnly: grant.isReadOnly,
+            capabilities: grant.capabilities.map(\.rawValue).sorted(),
             tools: tools,
             toolCount: tools.count
         )
@@ -346,7 +363,9 @@ public enum BrowserSnapshot {
             tool: "capabilities",
             provenance: .appState,
             data: encode(payload),
-            note: "This surface is read-only; it exposes browser state and page-authored values, and nothing else."
+            note: grant.isReadOnly
+                ? "This session is read-only: it may read browser state and page-authored values, and change nothing."
+                : "This session may change the browser it is bound to. The tools listed are the ones its grant permits; a call may still be refused by the boundary — a file: navigation, for instance, needs a capability no default grant holds."
         )
     }
 
@@ -1075,13 +1094,15 @@ private struct DownloadPayload: Encodable {
 
 private struct CapabilitiesPayload: Encodable {
     var server: String
-    var milestone: String
     var readOnly: Bool
+    /// The grant's capability raw values, sorted, so a caller sees exactly what it holds rather
+    /// than inferring it from the tool list.
+    var capabilities: [String]
     var tools: [CapabilityPayload]
     var toolCount: Int
 
     enum CodingKeys: String, CodingKey {
-        case server, milestone, tools
+        case server, capabilities, tools
         case readOnly = "read_only"
         case toolCount = "tool_count"
     }

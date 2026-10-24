@@ -115,4 +115,26 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     public func permits(_ capability: Capability) -> Bool {
         capabilities.contains(capability)
     }
+
+    /// The capabilities that let a session **change** something, as opposed to read it.
+    ///
+    /// Kept as one list so "is this session read-only?" is a fact a caller reads rather than a
+    /// condition each surface invents. Every capability that is not a read lives here; a read is
+    /// exactly ``Capability/readSidebar`` or ``Capability/readPage``, and the two are the complement
+    /// of this set. A capability added later must be classified here on purpose — the alternative is
+    /// that it defaults to "read", which is the dangerous direction to be wrong in.
+    public static let mutating: Set<Capability> = [
+        .actTabsOwn, .actTabsAny, .actPage, .actSpaces,
+        .actProfile, .navigateFile, .executeScript, .download, .netLocal,
+    ]
+
+    /// Whether this session can only read. True when it holds no ``mutating`` capability.
+    ///
+    /// `capabilities` reports this, and it is the one field a caller can use to decide how much to
+    /// trust the surface. It was **stale while the surface could already act** — it hardcoded `true`
+    /// and listed only the read tools even after the broker began minting an acting grant — which
+    /// made the one honest summary a session could read into a lie (`capabilities`' own purpose).
+    public var isReadOnly: Bool {
+        capabilities.isDisjoint(with: Self.mutating)
+    }
 }

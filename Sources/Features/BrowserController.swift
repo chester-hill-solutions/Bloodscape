@@ -1875,11 +1875,19 @@ extension BrowserController: EngineTabDelegate {
             FileManager.default.fileExists(atPath: $0.path)
         }
 
+        // The tab's profile, resolved once: it scopes both the stored item and the announcing event,
+        // so the download an agent may read back and the event it is told about are the same
+        // profile's. A tab whose profile cannot be resolved leaves the item unattributed rather than
+        // guessing — and a scoped read never returns an unattributed item (`SECURITY-REVIEW.md` SR-9's
+        // rule, applied to downloads as well as history).
+        let owner = itemByTab[tab.id].flatMap(profileHosting)
+
         downloads.begin(
             engineID: download.id,
             fileName: destination.lastPathComponent,
             sourceURL: download.url,
-            destination: destination
+            destination: destination,
+            profileID: owner?.profile
         )
         saveDownloads()
         note("Downloading \(destination.lastPathComponent)")
@@ -1888,10 +1896,10 @@ extension BrowserController: EngineTabDelegate {
         // by the tab's profile like every other event, so a download in the user's profile is not told to
         // the agent (`AGENT-SURFACE.md` §6, and §5's rule that the stream is not a way to watch the
         // person). The name carried is the sanitised destination, not the page's raw suggestion.
-        if let itemID = itemByTab[tab.id], let host = profileHosting(itemID) {
+        if let itemID = itemByTab[tab.id], let owner {
             report(.downloadStarted(DownloadStartedEvent(
                 tabID: itemID,
-                profileID: host.profile,
+                profileID: owner.profile,
                 url: download.url?.absoluteString,
                 fileName: destination.lastPathComponent
             )))

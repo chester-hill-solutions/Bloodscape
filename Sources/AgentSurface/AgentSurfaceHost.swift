@@ -513,7 +513,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
         let result: ToolResult
         do {
-            result = try dispatch(name, arguments: arguments, state: state, as: grant.profileID)
+            result = try dispatch(name, arguments: arguments, state: state, as: grant)
         } catch {
             audit(name, arguments, outcome: .failed, transport: transport)
             throw error
@@ -638,8 +638,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         _ name: String,
         arguments: [String: String],
         state: AgentSurfaceState,
-        as profile: EngineProfileID
+        as grant: SessionGrant
     ) throws -> ToolResult {
+        let profile = grant.profileID
         func windowID() throws -> WindowID? {
             guard let raw = arguments["window_id"] else { return nil }
             let id = WindowID(rawValue: raw)
@@ -686,9 +687,18 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 profileID: profile
             )
         case "list_downloads":
-            result = BrowserSnapshot.downloads(state.downloads, limit: Int(arguments["limit"] ?? "") ?? Self.defaultLimit)
+            // Scoped to the session's profile (`SECURITY-REVIEW.md` SR-9's rule, applied to the other
+            // product-wide store): the person's downloads carry page-authored fields, so a session
+            // bound to its own profile must not be able to enumerate them.
+            result = BrowserSnapshot.downloads(
+                state.downloads,
+                limit: Int(arguments["limit"] ?? "") ?? Self.defaultLimit,
+                profileID: profile
+            )
         case "capabilities":
-            result = BrowserSnapshot.capabilities()
+            // Read from the grant this call already runs under, so the surface cannot advertise a
+            // verb the boundary would refuse (nor hide one it would allow).
+            result = BrowserSnapshot.capabilities(grant: grant)
         // MARK: The acting verbs
         //
         // The first tools that **change** the browser. Every one of them goes through `performAction`

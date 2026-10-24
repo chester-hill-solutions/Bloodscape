@@ -1,3 +1,4 @@
+import EngineBridge
 import Foundation
 
 /// One download, as the product sees it.
@@ -23,6 +24,16 @@ public struct DownloadItem: Identifiable, Sendable, Codable, Equatable {
     public var state: State
     public var startedAt: Date
 
+    /// The profile the download was started in, when one was recorded.
+    ///
+    /// Optional on purpose, and `nil` is a *real value* rather than "unknown": it means the download
+    /// is **unattributed** — written before this was tracked, or started by a tab whose profile
+    /// nobody could name. Unattributed downloads belong to no one in particular, so the
+    /// profile-scoped query (``DownloadStore/recent(limit:inProfile:)``) never returns them. The
+    /// same rule and the same direction as ``HistoryEntry/profileID`` (`AGENT-SURFACE.md` §6, SR-9):
+    /// a scoped reader sees *less*, never a guess.
+    public var profileID: EngineProfileID?
+
     public init(
         id: UUID = UUID(),
         engineID: UInt32,
@@ -32,6 +43,7 @@ public struct DownloadItem: Identifiable, Sendable, Codable, Equatable {
         receivedBytes: Int64 = 0,
         totalBytes: Int64 = 0,
         state: State = .inProgress,
+        profileID: EngineProfileID? = nil,
         startedAt: Date = Date()
     ) {
         self.id = id
@@ -42,6 +54,7 @@ public struct DownloadItem: Identifiable, Sendable, Codable, Equatable {
         self.receivedBytes = receivedBytes
         self.totalBytes = totalBytes
         self.state = state
+        self.profileID = profileID
         self.startedAt = startedAt
     }
 
@@ -159,12 +172,17 @@ public struct DownloadStore: Sendable {
     // MARK: Mutating
 
     /// Records an allowed download. Returns the new item's product identity.
+    ///
+    /// `profileID` is optional only so that a caller with no profile to name does not have to invent
+    /// one; the app always has one and always passes it. An item recorded without one is
+    /// unattributed and will not appear in a profile-scoped read — the safe direction.
     @discardableResult
     public mutating func begin(
         engineID: UInt32,
         fileName: String,
         sourceURL: URL?,
         destination: URL?,
+        profileID: EngineProfileID? = nil,
         at date: Date = Date()
     ) -> UUID {
         let item = DownloadItem(
@@ -172,6 +190,7 @@ public struct DownloadStore: Sendable {
             fileName: fileName,
             sourceURL: sourceURL,
             destination: destination,
+            profileID: profileID,
             startedAt: date
         )
         items.insert(item, at: 0)
@@ -217,6 +236,21 @@ public struct DownloadStore: Sendable {
 
     public func recent(limit: Int = 50) -> [DownloadItem] {
         Array(items.prefix(limit))
+    }
+
+    /// One profile's downloads, newest first — the **scoped** view, and the only one an agent gets.
+    ///
+    /// This mirrors ``HistoryStore/recent(limit:inProfile:)`` and exists for the same reason
+    /// (`SECURITY-REVIEW.md` SR-9's rule, applied to the other product-wide store): every download
+    /// was written to one log and read back unscoped, so a session bound to its own profile could
+    /// enumerate the person's downloads — reading a `source_url` the page chose and a `file_name`
+    /// the server suggested, both page-authored, through a capability every session holds.
+    ///
+    /// Unattributed downloads (`profileID == nil`) are **not** returned: they predate attribution,
+    /// so nobody can say whose they are, and the safe answer for a scoped reader is to see nothing
+    /// rather than guess.
+    public func recent(limit: Int = 50, inProfile profileID: EngineProfileID) -> [DownloadItem] {
+        Array(items.lazy.filter { $0.profileID == profileID }.prefix(limit))
     }
 
     public var activeCount: Int {
