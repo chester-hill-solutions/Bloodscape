@@ -418,6 +418,46 @@ final class CefEngineTab: EngineTab {
         browser.sendMouseUp(at: cgPoint, button: .left, clickCount: clickCount, modifiers: 0)
     }
 
+    /// The script that reports the page's text selection, installed on every settled load.
+    ///
+    /// It reports over the **console** channel the reads use, and it reports a **cleared** selection as
+    /// `null` rather than staying silent — without that, an action bar built on the selection would
+    /// float over text that is no longer selected after a click or a scroll.
+    ///
+    /// `mouseup` and `keyup` cover the two ways a person selects (a drag, and a keyboard range), both
+    /// deferred a tick so the selection is settled by the time it is read. `scroll` clears, because the
+    /// reported rectangle is viewport-relative and would otherwise point at the wrong place.
+    private static func selectionObserverScript() -> String {
+        """
+        (function () {
+          try {
+            if (window.__crabSelectionInstalled) return;
+            window.__crabSelectionInstalled = true;
+            function report() {
+              try {
+                var sel = window.getSelection ? window.getSelection() : null;
+                var text = sel ? String(sel.toString()) : '';
+                if (!sel || sel.rangeCount === 0 || text.length === 0) {
+                  console.log('\(EngineSelectionReport.sentinel)' + 'null');
+                  return;
+                }
+                var rect = sel.getRangeAt(0).getBoundingClientRect();
+                console.log('\(EngineSelectionReport.sentinel)' + JSON.stringify({
+                  text: text,
+                  box: { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+                }));
+              } catch (e) { }
+            }
+            document.addEventListener('mouseup', function () { setTimeout(report, 0); }, true);
+            document.addEventListener('keyup', function () { setTimeout(report, 0); }, true);
+            document.addEventListener('scroll', function () {
+              try { console.log('\(EngineSelectionReport.sentinel)' + 'null'); } catch (e) { }
+            }, true);
+          } catch (e) { }
+        })();
+        """
+    }
+
     /// The element-role vocabulary, the box rule, and the **handle table** the element scripts share.
     ///
     /// Extracted rather than written twice, because the list script, the box re-derivation and the
@@ -727,6 +767,12 @@ extension CefEngineTab: CefBrowserDelegate {
             $0.canGoForward = canGoForward
             if !isLoading { $0.progress = 1 }
         }
+        // Install the selection observer on every settled load. A navigation replaces `window` and the
+        // listener with it, so this has to run per page; the script guards against installing twice
+        // within one document, which keeps a same-document load from stacking listeners.
+        if !isLoading {
+            b.executeJavaScript(Self.selectionObserverScript())
+        }
     }
 
     func browser(_ b: CefBrowser, didChangeProgress progress: Double) {
@@ -774,6 +820,12 @@ extension CefEngineTab: CefBrowserDelegate {
         source: String,
         line: Int
     ) {
+        // The selection report is **unsolicited**, so it has no nonce and is not one of the read
+        // frames: it is asked for first, by its own sentinel, and routed straight to the delegate.
+        if let report = EngineSelectionReport.parse(message) {
+            delegate?.engineTab(self, didChangeSelection: report.selection)
+            return
+        }
         // Page text has its own frame — `<sentinel><nonce>:<totalBytes>:<text>` — so it is not one of the
         // JSON-bodied frames and is asked for first.
         if let report = EnginePageTextReport.parse(message) {

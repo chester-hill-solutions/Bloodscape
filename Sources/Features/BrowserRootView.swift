@@ -464,6 +464,19 @@ public struct BrowserRootView: View {
         }
     }
 
+    /// Where the selection bar sits, clamped inside the pane: centred on the selection, below it when
+    /// there is room and above it when there is not. The clamping is the point — an unclamped bar near
+    /// an edge is a bar that is half off-screen at exactly the moment it is needed.
+    private func barX(for box: EngineElementHandles.Box, in size: CGSize) -> CGFloat {
+        let centre = CGFloat(box.x + box.width / 2)
+        return min(max(72, centre), max(72, size.width - 72))
+    }
+
+    private func barY(for box: EngineElementHandles.Box, in size: CGSize) -> CGFloat {
+        let below = CGFloat(box.y + box.height) + 20
+        return below + 20 < size.height ? below : max(20, CGFloat(box.y) - 20)
+    }
+
     private func paneContent(_ pane: ContentPane) -> some View {
         let live = controller.live(pane.itemID)
 
@@ -499,6 +512,24 @@ public struct BrowserRootView: View {
                 AgentCursorRing()
                     .position(x: point.x, y: point.y)
                     .allowsHitTesting(false)
+            }
+        }
+        // The person's selection, with the non-AI actions. This one **is** hit-testable — the cursor
+        // ring above is deliberately not — because it is real UI a person is meant to press.
+        .overlay {
+            GeometryReader { proxy in
+                if let selection = controller.selection, selection.itemID == pane.itemID {
+                    SelectionActionBar(
+                        isURL: SelectionAction.url(from: selection.text) != nil,
+                        copy: { controller.copySelection() },
+                        search: { controller.searchSelection() },
+                        open: { controller.openSelectedURL() }
+                    )
+                    .position(
+                        x: barX(for: selection.box, in: proxy.size),
+                        y: barY(for: selection.box, in: proxy.size)
+                    )
+                }
             }
         }
         .contentShape(Rectangle())
@@ -627,6 +658,45 @@ public struct BrowserRootView: View {
         /// axis-specific flip to get backwards.
         private func translation(of value: DragGesture.Value) -> Double {
             isColumn ? value.translation.height : value.translation.width
+        }
+    }
+
+    /// The small action bar a selection raises — with **no AI in it**: copy, search, and (only when
+    /// the text is an address) open. Three actions, each one a thing a person could have done
+    /// themselves; the bar only saves them the trip to the menu. Real UI, so it takes clicks, unlike
+    /// the agent cursor ring.
+    private struct SelectionActionBar: View {
+        let isURL: Bool
+        let copy: () -> Void
+        let search: () -> Void
+        let open: () -> Void
+
+        var body: some View {
+            HStack(spacing: 2) {
+                item("Copy", "doc.on.doc", copy)
+                item("Search", "magnifyingglass", search)
+                if isURL { item("Open", "arrow.up.right.square", open) }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(.separator))
+            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+        }
+
+        private func item(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
+            Button(action: action) {
+                HStack(spacing: 4) {
+                    Image(systemName: symbol).font(.system(size: 10))
+                    Text(title).font(.system(size: 11, weight: .medium))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(title)
+            .accessibilityLabel(title)
         }
     }
 

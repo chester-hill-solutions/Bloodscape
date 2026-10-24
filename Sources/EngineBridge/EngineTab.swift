@@ -896,6 +896,13 @@ public protocol EngineTabDelegate: AnyObject {
     func engineTab(_ tab: any EngineTab, decideDownload download: EngineDownload) -> EngineDownloadDecision
     /// Progress, completion and cancellation for a download already allowed.
     func engineTab(_ tab: any EngineTab, didUpdateDownload download: EngineDownload)
+
+    /// The page's text selection changed, or was cleared (`nil`).
+    ///
+    /// A **push**, not one of the reads: the page reports it when a person selects, so there is no
+    /// nonce and no waiter. The default is a no-op — a backend that never reports a selection is not
+    /// claiming one exists.
+    func engineTab(_ tab: any EngineTab, didChangeSelection selection: EngineSelection?)
 }
 
 extension EngineTabDelegate {
@@ -930,4 +937,5 @@ extension EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, decideDownload download: EngineDownload) -> EngineDownloadDecision { .deny }
 
     public func engineTab(_ tab: any EngineTab, didUpdateDownload download: EngineDownload) {}
+    public func engineTab(_ tab: any EngineTab, didChangeSelection selection: EngineSelection?) {}
 }

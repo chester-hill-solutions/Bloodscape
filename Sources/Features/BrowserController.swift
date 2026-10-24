@@ -261,6 +261,72 @@ public final class BrowserController {
         agentCursor = AgentCursorState(itemID: itemID, point: point, tool: tool)
     }
 
+    // MARK: The page selection (shortcuts)
+
+    /// A person's current text selection on a page, and where it is.
+    ///
+    /// Unlike the agent cursor, this is **not ours**: it is what the person selected, reported by the
+    /// page. The product turns it into non-AI actions (copy, search, open) — there is no model call,
+    /// which is the whole point of the direction this app is built in.
+    public struct SelectionState: Sendable, Equatable {
+        public var itemID: SidebarItemID
+        public var text: String
+        /// The selection's viewport rectangle, which is the pane's coordinate space.
+        public var box: EngineElementHandles.Box
+
+        public init(itemID: SidebarItemID, text: String, box: EngineElementHandles.Box) {
+            self.itemID = itemID
+            self.text = text
+            self.box = box
+        }
+    }
+
+    /// The live selection, or `nil`. Cleared when the page reports none (a click, a scroll) and when
+    /// the page it belonged to navigates away.
+    public private(set) var selection: SelectionState?
+
+    /// Forgets the selection — the action bar's dismiss, and what a navigation does.
+    public func clearSelection() {
+        selection = nil
+    }
+
+    /// Copies the selection to the pasteboard.
+    public func copySelection() {
+        guard let selection else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(selection.text, forType: .string)
+        let count = selection.text.count
+        note("Copied \(count) character\(count == 1 ? "" : "s")")
+        self.selection = nil
+    }
+
+    /// Searches for the selection in the configured engine, in a new tab.
+    public func searchSelection() {
+        guard let selection,
+              let url = SelectionAction.searchURL(for: selection.text, engine: settings.searchEngine)
+        else { return }
+        self.selection = nil
+        openTab(url: url)
+        note("Searching for “\(Self.summarise(selection.text))”")
+    }
+
+    /// Opens the selection as an address, when it is one.
+    public func openSelectedURL() {
+        guard let selection, let url = SelectionAction.url(from: selection.text) else { return }
+        self.selection = nil
+        openTab(url: url)
+        note("Opened \(url.host() ?? url.absoluteString)")
+    }
+
+    /// A short, single-line form of the selection for a status message.
+    private static func summarise(_ text: String) -> String {
+        let collapsed = text
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        return collapsed.count > 40 ? String(collapsed.prefix(40)) + "…" : collapsed
+    }
+
     /// Announces an acting verb that succeeded (§8), routed by the tab's profile like every other event.
     ///
     /// Fail closed: a tab whose profile cannot be resolved produces no event, rather than one aimed at a
@@ -1852,6 +1918,17 @@ public final class BrowserController {
 }
 
 extension BrowserController: EngineTabDelegate {
+    /// The page reported a selection, or its clearance. Mapped to the item the tab is showing so the
+    /// overlay can be drawn in the pane that owns it; a report for a tab nothing maps to is dropped.
+    public func engineTab(_ tab: any EngineTab, didChangeSelection selection: EngineSelection?) {
+        guard let itemID = itemByTab[tab.id] else { return }
+        if let selection, !selection.text.isEmpty {
+            self.selection = SelectionState(itemID: itemID, text: selection.text, box: selection.box)
+        } else if self.selection?.itemID == itemID {
+            self.selection = nil
+        }
+    }
+
     public func engineTab(_ tab: any EngineTab, didUpdate state: EngineNavigationState) {
         guard let itemID = itemByTab[tab.id] else { return }
         var live = liveState[itemID] ?? LiveTabState()
@@ -1873,6 +1950,12 @@ extension BrowserController: EngineTabDelegate {
         // edge, not the settle edge: by the time a load settles the old mark has been wrong for a while.
         if !wasLoading, state.isLoading, agentCursor?.itemID == itemID {
             agentCursor = nil
+        }
+
+        // A selection is a range in a DOM. A load starting replaces that DOM, so the range is gone and
+        // an action bar over it would point at nothing — the same rule as the ring one line up.
+        if !wasLoading, state.isLoading, selection?.itemID == itemID {
+            selection = nil
         }
 
         // Persist the address when it actually changes, so restoring a session brings back the
