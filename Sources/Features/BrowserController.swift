@@ -1244,6 +1244,37 @@ public final class BrowserController {
         return true
     }
 
+    /// Moves a sidebar item to a **position** in a tier — the drag gesture's one edit.
+    ///
+    /// Public because the sidebar's drag is a view concern that still has to go through the model's
+    /// undoable path. `MoveSidebarItemEdit` captures the origin (tier *and* index) when it applies,
+    /// so a reorder is one undoable entry rather than one per hovered row; the view computes the
+    /// destination and this performs it once, on drop.
+    ///
+    /// A drop that changes nothing returns `false` and records nothing: without that check, ⌘Z would
+    /// offer to undo a drag that never moved anything.
+    @discardableResult
+    public func move(itemID: SidebarItemID, to tier: SidebarTier, at index: Int) -> Bool {
+        guard let space = workspace.spaceContaining(item: itemID),
+              let currentTier = space.tier(of: itemID),
+              let currentIndex = space.items(in: currentTier).firstIndex(where: { $0.id == itemID })
+        else { return false }
+
+        // `Space.move` shifts the destination left when the item is removed from the same tier above
+        // it, so compare against the index it will *effectively* land at.
+        let effective = (currentTier == tier && currentIndex < index) ? index - 1 : index
+        guard currentTier != tier || effective != currentIndex else { return false }
+
+        let edit = MoveSidebarItemEdit(
+            spaceID: space.id,
+            itemID: itemID,
+            destination: SidebarPosition(tier: tier, index: index)
+        )
+        guard undoStack.perform(edit, on: &workspace) else { return false }
+        persist()
+        return true
+    }
+
     /// Promotes a tab into the Favourites tier.
     ///
     /// The tier already existed, rendered, persisted and was written into every fixture — and

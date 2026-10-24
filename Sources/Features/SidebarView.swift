@@ -373,6 +373,8 @@ private struct SidebarRow: View {
     let tier: SidebarTier
 
     @State private var hovering = false
+    /// Whether a dragged row is currently over this one, so the drop line is drawn.
+    @State private var isDropTarget = false
 
     var body: some View {
         let isShown = controller.panes.contains { $0.itemID == item.id }
@@ -419,6 +421,35 @@ private struct SidebarRow: View {
         // reveal command has a specific row to bring into view.
         .id(item.id)
         .onHover { hovering = $0 }
+        // Drag to reorder — or to move between tiers. The destination is computed from the row the
+        // item is dropped on (insert it *above* that row), and the whole gesture becomes one edit
+        // because the move is performed once here rather than on every hovered row.
+        .draggable(item.id.rawValue)
+        .dropDestination(for: String.self) { dropped, _ in
+            guard let raw = dropped.first,
+                  let space = controller.activeSpace,
+                  let targetIndex = space.items(in: tier).firstIndex(where: { $0.id == item.id })
+            else { return false }
+
+            // Direction-aware, so a downward drag can actually land lower: dragging *down* puts the
+            // item after the hovered row, dragging *up* puts it before. Without this, "insert before
+            // the target" makes every downward drag a no-op — the item is already before it.
+            let sourceID = SidebarItemID(rawValue: raw)
+            let sourceTier = space.tier(of: sourceID)
+            let sourceIndex = sourceTier.flatMap { tier in
+                space.items(in: tier).firstIndex(where: { $0.id == sourceID })
+            }
+            let destination = (sourceTier == tier && (sourceIndex ?? 0) < targetIndex)
+                ? targetIndex + 1
+                : targetIndex
+
+            return controller.move(itemID: sourceID, to: tier, at: destination)
+        } isTargeted: { isDropTarget = $0 }
+        .overlay(alignment: .top) {
+            if isDropTarget {
+                Rectangle().fill(Color.accentColor).frame(height: 2)
+            }
+        }
         .overlay(alignment: .trailing) {
             if showClose {
                 Button {

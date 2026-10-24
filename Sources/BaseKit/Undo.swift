@@ -37,6 +37,15 @@ public final class MoveSidebarItemEdit: WorkspaceEdit {
     private let itemID: SidebarItemID
     private let destination: SidebarPosition
     private var origin: SidebarPosition?
+    /// The item as it was when the move applied.
+    ///
+    /// `revert` re-inserts **this value** rather than calling `Space.move`, and that is a bug fix
+    /// rather than a preference: a move is a remove-then-insert, and `Space.move`'s index shift is
+    /// for a destination expressed *before* the item is removed. Reusing it to restore the original
+    /// index re-applied the shift and landed the item one position off — measured with
+    /// `SidebarReorderTests`, where undoing "c to the top" produced `a, c, b` instead of `a, b, c`.
+    /// The shift was never exercised before because the only callers moved to tier index 0.
+    private var movedItem: SidebarItem?
 
     public init(spaceID: SpaceID, itemID: SidebarItemID, destination: SidebarPosition) {
         self.spaceID = spaceID
@@ -52,6 +61,7 @@ public final class MoveSidebarItemEdit: WorkspaceEdit {
         else { return false }
 
         origin = SidebarPosition(tier: originTier, index: originIndex)
+        movedItem = space.item(itemID)
 
         var moved = false
         workspace.updateSpace(spaceID) { space in
@@ -62,10 +72,15 @@ public final class MoveSidebarItemEdit: WorkspaceEdit {
 
     @discardableResult
     public func revert(on workspace: inout Workspace) -> Bool {
-        guard let origin else { return false }
+        guard let origin, let item = movedItem else { return false }
         var moved = false
         workspace.updateSpace(spaceID) { space in
-            moved = space.move(itemID, to: origin.tier, at: origin.index) != nil
+            // Remove it wherever it is now, then insert it back at the recorded index. Every *other*
+            // item keeps its relative order through a move, so the list with the moved item removed
+            // is the original list minus that item — which is what makes the recorded index correct.
+            _ = space.removeItem(itemID)
+            space.insert(item, into: origin.tier, at: origin.index)
+            moved = true
         }
         return moved
     }

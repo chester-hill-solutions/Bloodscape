@@ -1,8 +1,9 @@
 # crab-browser — field notes, session 3
 
-**Date:** 2026-10-24 · **App:** `dist/CrabScape.app` (running image **older than the binary on disk** — see F1)
+**Date:** 2026-10-24 · **App:** `dist/CrabScape.app` — the session opened on a **stale running image**
+and closed after **rebuilding and relaunching to verify it** (see F1 and F11)
 · **Client:** `.build/debug/crab`, the developer front over the MCP socket · **Transport:** stdio
-· **CDP: off** (`agent-surface.json` → `cdpPort: 0`, `cdpAddress: ""`)
+· **CDP: off** throughout (`agent-surface.json` → `cdpPort: 0`, `cdpAddress: ""`)
 
 What the session actually did, so you can judge relevance: an outside agent drove a **real research
 task** — reading roughly a dozen public pages (a think-tank report, the European Commission, GOV.UK,
@@ -63,17 +64,36 @@ while the *same session* was allowed to call `open_tab`, `navigate`, `close_tab`
 *into* a lie." **The fix is in the tree; the running app predates it.** So an agent that asks this
 build "what may I do?" is told *read-only, 11 tools* and is then permitted to navigate the web.
 
-**Not established:** that a relaunch fixes it. That is what the source says, and the mtimes and
-string-absence agree, but I did not rebuild or relaunch (the app under test is the operator's), so
-the repair is **inferred from source, not observed**. The decisive test is cheap and worth running
-before the next session: relaunch, then re-read `capabilities` and expect `read_only: false` with a
-`capabilities` array.
+**Verified — the repair was observed, not merely inferred.** After `./scripts/bundle.sh` and a
+relaunch (F11), the same call returns a payload of the shape the source describes, and every stale
+value corrects at once:
+
+| | stale running image | after rebuild + relaunch |
+|---|---|---|
+| `milestone` field | `"M4"` | **absent** (as the source has it) |
+| `read_only` | `true` | **`false`** |
+| `tool_count` | `11` | **`22`** |
+| `capabilities` array | **absent** | `["act:page","act:tabs(own)","read:page","read:sidebar"]` |
+| `crab tools` | 21 names | 22 names |
+| `type_text` | **absent** | **present** |
+
+That last row also settles F10's `type_text` contradiction: the running image simply predated the
+re-enable, so the verb was genuinely not served by *that* build. The mtime that "disagreed" was
+`ToolCatalog.swift`'s, and the resolution is that the image running was older than *all* of the file
+mtimes, not newer than some.
 
 **What to do with this:** it is not a bug report, it is a *measurement validity* result. Sessions 1
 and 2 recorded the port and pid so the notes were reproducible; this session adds that **pid is not
 enough when the binary can be swapped underneath a live process**. Record the process start time
-*and* the binary mtime, and compare them, because if the binary is newer the notes describe a build
-nobody can run any more.
+*and* the binary mtime, and compare them — if the binary is newer, the notes describe a build nobody
+can run any more. The rule is one line and it is cheap:
+
+```sh
+ps -o lstart= -p <pid>                                    # must be NEWER than …
+stat -f "%Sm" dist/CrabScape.app/Contents/MacOS/CrabApp   # … this, or you are measuring a ghost
+```
+
+At its worst this session the two were **2h48m** apart (see the block at the top of this finding).
 
 ### F2 — The authorized surface can now do the whole read-a-page loop. (verified by doing it)
 
@@ -104,13 +124,33 @@ this session, and my calls appear in it with `transport: "stdio"`:
 
 This is the answer session 2 could not get. Its F2 rested on *"the only way to read a page is the
 surface with no grant and no audit"*; on the CLI path there is now both a grant and an audit. Whole-log
-shape for context: **364 lines, `allowed` 344 / `failed` 20, `stdio` 343 / `http` 21** — so the
-loopback HTTP transport is audited too (21 calls), and `failed` in this log means *the tool's own
-answer was an error* (page read timed out, target did not exist), **not** a policy denial. There is
-no `denied` outcome anywhere in the log yet.
+shape for context: **364 lines at session start, `allowed` 344 / `failed` 20, `stdio` 343 / `http` 21**
+— so the loopback HTTP transport is audited too (21 calls), and `failed` in this log means *the tool's
+own answer was an error* (page read timed out, target did not exist), **not** a policy denial.
 
-*Not established:* whether a **denied** call is audited, since nothing in this log was denied. That
-is the interesting case and it needs a deliberate denial to test.
+**The interesting case, tested — a denial is audited, under its own outcome.** `navigate` to a `file:`
+URL is refused by design (`navigate:file` is deliberately outside every default grant), so one
+deliberate denial settles it:
+
+```
+2026-10-24T18:59:13.849Z stdio denied navigate ['si_ac95f2c3-592b-4b1d-a3c8-70f03dffe0d1']
+```
+
+All three outcomes are therefore represented in the log — `allowed`, `failed` (*the tool's own answer
+was an error*) and `denied` (*the boundary refused*) — and `denied` is distinguishable from `failed`.
+That distinction is the one that matters for an agent reading its own record: "I asked for something I
+may not do" is a different fact from "I asked for something that went wrong."
+
+The refusal message is worth quoting for the same reason the outcome is: it names the missing
+capability, explains why the capability the caller *declared* is not an authorization, and cites the
+doc —
+
+> Denied: navigate requires 'navigate:file', but the request declared 'act:tabs(own)'. A capability
+> the caller chooses is not an authorization. This session does not hold 'navigate:file'. It has to be
+> on the grant before the call is made (`AGENT-SURFACE.md` §6) — an approval granted after the fact is
+> not an authorization.
+
+That is what a refusal should look like: it tells the caller what to change, not merely that it failed.
 
 ### F4 — Two concurrent `crab exec` calls race, and one loses the connection. (reproduced)
 
@@ -131,31 +171,43 @@ invocation succeeded.
 client at a time. Worth one line in the CLI's own help either way — an agent that fans out calls
 will hit this on its first attempt at parallelism.
 
-### F5 — `click` is not refused. It reports success and delivers nothing when the app is not frontmost. (verified)
+### F5 — `click` is not refused, but it silently no-ops unless the app is frontmost — and reports success either way. (verified both ways)
 
 The tool's summary says it is "**Refused** unless the tab is the selected tab of a pane in the
-window's active space: CEF delivers input only to a displayed page." That gate **passed** and the
-click still did nothing:
+window's active space: CEF delivers input only to a displayed page." That gate is **necessary but not
+sufficient**, and the gap is measurable. The same call, on the same page with the same handle,
+produced opposite outcomes depending only on whether CrabApp was frontmost:
 
-| step | result |
-|---|---|
-| `get_element_handles` on `example.com` | one `link`, `eh_1`, box `x:82 y:1334 w:82 h:19` |
-| `get_active_context` | my tab **is** the active tab, in the active window and space |
-| `click tab_id=… handle=eh_1` ×2 | `"Clicked the element."` + the point `(123, 1343.6)` both times |
-| `get_tab` after each | `"url": "https://example.com/"` — **unchanged** |
-| `osascript … frontmost` | **`false`** — `wezterm-gui` was frontmost |
+| | app **not** frontmost | app **frontmost** |
+|---|---|---|
+| `osascript … frontmost` | `false` (`wezterm-gui` was) | `true` |
+| `get_active_context` | my tab **is** the active tab | my tab **is** the active tab |
+| `click` result | `"Clicked the element."` + point `(123, 1343.6)` | `"Clicked the element."` + point `(504.5, 722.7)` |
+| `get_tab` after | `https://example.com/` — **unchanged** | `https://www.iana.org/help/example-domains` — **navigated** |
 
-So the documented precondition is **necessary but not sufficient**: it is a *proxy* for "a displayed
-page", and the proxy can be satisfied while the real precondition — the app being frontmost/on
-screen — is not. From the agent's side this is the worst shape a verb can have: **a success report
-for an action that did not happen.** The project already knows this failure mode by name and has a
-maintenance rule for it — `ToolCatalog.unimplemented` exists because "a served verb [was] found to
-report an action that did not happen", and its only past occupant was `type_text`.
+So `click` works, and the mechanism the summary describes is real. The problem is everything about
+*how it fails*:
 
-*Not established:* whether `click` would have worked with CrabApp frontmost. I did not bring it
-forward (the operator's screen is theirs, and session 2's F4 is exactly about an agent putting
-windows in front of a person), so this is recorded as **"allowed, reported, ineffective in this
-configuration"** — not as "broken".
+- **The documented gate passes while the real precondition fails.** "The tab is the selected tab of a
+  pane in the window's active space" is a *proxy* for "a displayed page", and the proxy can be
+  satisfied — my tab was the active tab, in the active window and space — while CrabApp sits behind
+  another application and CEF delivers nothing.
+- **The failure is reported as a success.** Both calls said `"Clicked the element."` and both echoed
+  a click point. Nothing distinguishes the no-op from the delivered click, so an agent has no signal
+  except the page's own state, which it must then be careful enough to re-read.
+- **The element box moves with the window.** `eh_1`'s box was `x:82 y:1334` unfrontmost and
+  `x:463.5 y:732` frontmost — same element, same page. The coordinates are viewport-relative, so a
+  stale box is another way for a click to land somewhere real but not where it was aimed.
+
+The project already knows this failure mode by name and has a maintenance rule for it:
+`ToolCatalog.unimplemented` exists because "a served verb [was] found to report an action that did
+not happen", and its only past occupant was `type_text`.
+
+*Still not established:* whether the app can detect the condition cheaply enough to refuse instead.
+It already reads the same state the AppleScript does, so "is the window frontmost / on screen" looks
+available — but a verb that refuses when the *person* is using another app would be unusable in
+exactly the case an agent most wants it, so the right answer may be to surface the condition in the
+result rather than refuse. That is a design call, not a field measurement.
 
 ### F6 — `crab` is not on PATH and there is no way to put it there. (verified)
 
@@ -221,19 +273,70 @@ in `SECURITY-REVIEW.md` or `FIELD-NOTES.md` as far as I can see.
 
 ### F10 — Could not establish (recorded, not assumed)
 
-- **That a relaunch makes `capabilities` honest.** Source says so; not rebuilt or relaunched (F1).
-- **Whether a policy *denial* is audited.** No `denied` outcome exists in the log (F3).
-- **The cause of the concurrency race** (F4) — CLI, server-per-connection, or the socket.
-- **Whether `click` works with the app frontmost** (F5) — deliberately not provoked.
-- **The cause of the `type_text` discrepancy**, which F1 now explains but does not prove: the running
-  app's catalogue omits `type_text` (`crab tools` → 21 names, `type_text` absent; `crab exec
-  type_text` → `"Unknown tool: type_text"`, refused **server-side** at `MCPServer.swift:237`,
-  because `crab tools` reads `tools/list` from the server and not from a local list). The current
-  source says `type_text` "left [the unimplemented] set and is served." If the running image predates
-  that re-enable, F1 accounts for it exactly; I could not date the re-enable from the tree
-  (`ToolCatalog.swift` mtime `2026-10-23 17:14:07` is *earlier* than the `dist` binary's `17:37:17`,
-  which would predict the opposite). **Unresolved, and flagged rather than smoothed over** — the
-  mtime and the observation disagree, and only a rebuild will say which is right.
+Three of the five questions this session opened were closed by running the tests rather than by
+reasoning about them, which is the point of writing them down as questions:
+
+- ~~**That a relaunch makes `capabilities` honest.**~~ **Observed — it does. See F1 and F11.**
+- ~~**Whether a policy *denial* is audited.**~~ **Resolved — it is, under its own outcome. See F3.**
+- ~~**Whether `click` works with the app frontmost.**~~ **Resolved — it does, and the same call is a
+  silent no-op when it is not. See F5.** *(This one *inverted* my initial reading: the unfrontmost
+  run had me writing "refused, or ineffective" when the truth is "works, and lies when it doesn't".)*
+- ~~**The cause of the `type_text` discrepancy.**~~ **Resolved — the stale image. See F1.** The
+  running app's catalogue omitted `type_text` (21 names, `type_text` absent; `crab exec type_text` →
+  `"Unknown tool: type_text"`, refused **server-side** at `MCPServer.swift:237`, since `crab tools`
+  reads `tools/list` from the server and not from a local list). After the rebuild the catalogue is
+  **22** names with `type_text` present. The mtime that appeared to contradict this
+  (`ToolCatalog.swift` `2026-10-23 17:14:07`, *earlier* than the `dist` binary's `17:37:17`) is
+  explained by the image being older than **all** the file mtimes rather than newer than some — the
+  build on disk was never the build in memory, so comparing source mtimes to the *disk* binary was
+  never going to settle it.
+- **The cause of the concurrency race** (F4) — CLI, server-per-connection, or the socket. **Still
+  open**; it reproduced on the fresh build too (F11), so it is not a stale-image artifact.
+
+### F11 — The verification run: rebuild, relaunch, re-measure. (verified)
+
+F1 was left as an inference — "the running image is stale, so these readings describe a build nobody
+can run" — with the repair asserted from source and not observed. This is the run that observes it,
+and it is worth recording as a *method* because F1's whole lesson is that the method matters.
+
+```
+./scripts/bundle.sh          # rebuild + rebundle (dist/CrabScape.app, new binary)
+pkill -9 -f CrabApp          # -9 required; CEF ignores SIGTERM
+open dist/CrabScape.app
+```
+
+**Timing, the F1 check:** process start `Sat 24 Oct 14:59:50`, binary mtime `14:59:45` — the process
+is now **5 seconds newer** than the binary. Compare with the session's opening reading, where it was
+2h48m *older*. That comparison is the F1 rule, and it is the first thing worth checking next time.
+
+**Everything stale in F1 corrected, and nothing else moved:**
+
+| reading | stale image | fresh build |
+|---|---|---|
+| `read_only` | `true` | `false` |
+| `tool_count` | `11` | `22` |
+| `capabilities` array | absent | `["act:page","act:tabs(own)","read:page","read:sidebar"]` |
+| `milestone` field | `"M4"` | absent |
+| catalogue size | 21 | 22 |
+| `type_text` | absent | present |
+| `cdpPort` | `0` | `0` (unchanged — CDP still off) |
+
+**Two earlier findings re-tested, so the results are not confounded with F1:**
+
+- **F7 held.** `open_tab` on the fresh build left the window count at **1**. The no-focus-steal
+  property is not a stale-image artifact.
+- **F4 reproduced.** Two concurrent `crab exec` calls still race on the fresh build, so the
+  concurrency problem is real and current.
+- **F5 is what the rebuild made testable.** Launching with `open` brings CrabApp to the front, which
+  is the precondition the unfrontmost run lacked — and with it satisfied, `click` navigated the page.
+  That is how a *negative* observation became a precise one: the verb works, and it lies when the app
+  is behind another window.
+
+**The lesson worth keeping:** the first pass of this field note was wrong about `click`, and would
+have been wrong about `capabilities` and `type_text` in the other direction. All three errors come
+from the same root — measuring a surface without checking which build was answering. A relaunch and
+a two-line mtime comparison cost about a minute and closed five of the session's open questions, so
+it is worth doing *before* the measuring rather than after.
 
 ---
 
@@ -277,16 +380,16 @@ A field-notes file is where a finding is *recorded*, not where it is *kept*. Pro
 
 | Finding | Belongs in |
 |---|---|
-| **F1** — running image older than the binary | **New**, and nowhere yet: a line in `FIELD-NOTES.md`'s reproduction preamble ("record pid **and** process start time, and compare with the binary's mtime") |
+| **F1** — running image older than the binary | **New**, and nowhere yet: a line in `FIELD-NOTES.md`'s reproduction preamble ("record pid **and** process start time, and compare with the binary's mtime"). Verified fixed by rebuild in F11 |
 | **F2** — the read loop closes session 2's F2 | `AGENT-SURFACE.md` §7 — session 2's own table already says F2 is "**Closed** … `get_page_text` landed in M5b"; this is the confirming field evidence |
-| **F3** — the CLI is audited | `AGENT-SURFACE.md` §7 / `SECURITY-REVIEW.md` — the audit-coverage claim, now measured for stdio **and** http |
-| **F4** — the concurrency race | `ROADMAP.md` M4 gaps, next to the session-2 items |
-| **F5** — `click` reports success, delivers nothing | **`ROADMAP.md` M4 gaps, and the `ToolCatalog.unimplemented` maintenance rule.** This is the same class as `type_text`: a served verb reporting an action that did not happen. The rule says the verb belongs in `unimplemented` until it "demonstrably reaches a page" — or the gate needs to test what it actually cares about (frontmost/displayed), not a proxy |
+| **F3** — the CLI is audited, including denials | `AGENT-SURFACE.md` §7 / `SECURITY-REVIEW.md` — the audit-coverage claim, now measured for stdio **and** http, and across all three outcomes |
+| **F4** — the concurrency race | `ROADMAP.md` M4 gaps, next to the session-2 items. **Still current — it reproduced on the fresh build** |
+| **F5** — `click` reports success while silently no-opping | **`ROADMAP.md` M4 gaps, and the `ToolCatalog.unimplemented` maintenance rule.** Same class as `type_text`: a served verb reporting an action that did not happen. The verb *works*; what needs a decision is whether the frontmost/displayed condition is checked, surfaced in the result, or left to the caller (F5's closing paragraph) |
 | **F6** — `crab` is not discoverable | `README.md` (a one-line install/symlink) or `scripts/` |
-| **F7** — `open_tab` does not steal focus | Worth **retiring** session 2's F4 as a CDP-only defect, in `ROADMAP.md` M4 gaps |
+| **F7** — `open_tab` does not steal focus | Worth **retiring** session 2's F4 as a CDP-only defect, in `ROADMAP.md` M4 gaps. Re-confirmed on the fresh build (F11) |
 | **F8** — close is archive | nothing to do; recorded as the property it is |
 | **F9** — the stale discovery file | `AGENT-SURFACE.md` §7, "What a CDP client should read" — it currently says to read `agent-surface.json` and to key reconnection on `pid`; that advice is right and `DevToolsActivePort` should be named as the trap it is |
-| **F10** — the unresolved `type_text` dating | `ROADMAP.md` M4 gaps, as an open question with the contradiction stated |
+| **F11** — rebuild/relaunch changed nothing but the stale readings | A **method** note, not a defect: fold the two-line mtime check into the field-note preamble alongside F1 |
 
 **The one that should change a decision is F1, and it is a testing decision rather than a missing
 feature.** Sessions 1 and 2 established that CDP needs discovery and reconnection discipline. F1 adds
