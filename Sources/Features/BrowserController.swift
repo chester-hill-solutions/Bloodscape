@@ -187,6 +187,17 @@ public final class BrowserController {
         revealedAgentToken = nil
     }
 
+    // MARK: The agent activity surface (§8)
+
+    /// What connected agents are doing right now, and what they are asking the person.
+    ///
+    /// Held as its own `@Observable` model (`AgentActivityModel.swift`) rather than as more stored
+    /// properties here, because the session bar is one cohesive surface — sessions, the in-flight call,
+    /// the ordered log, the pending requests — and keeping it together is what lets this controller stay
+    /// the window's driver. The controller implements `AgentActivityReporting` by **forwarding** there,
+    /// so the composition root walks the seam by handing the surface *this* object, not the model.
+    public let agentActivity = AgentActivityModel()
+
     public private(set) var history: HistoryStore
     public private(set) var downloads: DownloadStore
 

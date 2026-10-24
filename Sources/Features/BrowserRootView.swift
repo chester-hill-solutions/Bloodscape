@@ -37,6 +37,13 @@ public struct BrowserRootView: View {
                             Divider()
                         }
                         paneRow
+                        // The agent session bar: the mockup's one slim row for everything persistent
+                        // about a connected agent, under the pages so it never takes width from them.
+                        // Shown only while there is a session or an unanswered request, so a browser
+                        // with no agent looks exactly as it did before this surface existed.
+                        if controller.hasAgentSessionBarContent {
+                            AgentSessionBar(controller: controller)
+                        }
                     }
                 }
                 Divider()
