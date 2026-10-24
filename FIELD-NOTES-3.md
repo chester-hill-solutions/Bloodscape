@@ -152,7 +152,7 @@ doc —
 
 That is what a refusal should look like: it tells the caller what to change, not merely that it failed.
 
-### F4 — Two concurrent `crab exec` calls race, and one loses the connection. (reproduced)
+### F4 — Two concurrent `crab exec` calls race, and one loses the connection. (reproduced on the stale build; **fixed and re-tested clean** — see below)
 
 ```
 $ (crab exec list_tabs & crab exec list_tabs & wait)
@@ -166,59 +166,88 @@ session before I stopped parallelising. The message is misleading in a way that 
 retry, not to go and check whether CrabApp is still up. It was: the sibling call in the same
 invocation succeeded.
 
-*Not established:* whether the fault is the CLI opening a connection per call, the server's
-"a fresh server per connection" design (`AgentSurfaceHost.swift:405`), or the socket accepting one
-client at a time. Worth one line in the CLI's own help either way — an agent that fans out calls
-will hit this on its first attempt at parallelism.
+*Not established at the time:* whether the fault was the CLI opening a connection per call, the
+server's "a fresh server per connection" design (`AgentSurfaceHost.swift:405`), or the socket
+accepting one client at a time.
 
-### F5 — `click` is not refused, but it silently no-ops unless the app is frontmost — and reports success either way. (verified both ways)
+**Corrected — it was the socket, and it is fixed.** §5 records the fix: the CLI now retries the
+one-client refusal (5 attempts, 100–500 ms backoff) and `crab help` says so outright — *"The browser
+accepts one client at a time; concurrent calls are retried briefly."* I re-ran it on the current build
+after reading §5, because my F11 had claimed F4 still reproduced **without my having tested that**:
+
+```
+$ for i in 1 2 3 4 5; do (crab exec list_tabs & crab exec list_tabs & wait); done
+pair 1: A=[Titles, URLs and icon links are page-authored…] B=[Titles, URLs and icon links are page-authored…]
+…
+pair 5: A=[Titles, URLs and icon links are page-authored…] B=[Titles, URLs and icon links are page-authored…]
+```
+
+**Five concurrent pairs, ten calls, zero refusals.** So the original finding stands as a real defect
+found on a stale build, and the retry closes it. The correction is recorded rather than the original
+being quietly edited, because the mistake — *asserting a re-test I had not run* — is the same class of
+error as F5's confound and worth being visible.
+
+### F5 — `click` reported success while delivering nothing — and my first reading of *why* was confounded. (verified; corrected here and in §5)
 
 The tool's summary says it is "**Refused** unless the tab is the selected tab of a pane in the
-window's active space: CEF delivers input only to a displayed page." That gate is **necessary but not
-sufficient**, and the gap is measurable. The same call, on the same page with the same handle,
-produced opposite outcomes depending only on whether CrabApp was frontmost:
+window's active space: CEF delivers input only to a displayed page." Observed twice, and the two
+readings disagree:
 
-| | app **not** frontmost | app **frontmost** |
+| | stale build, app **not** frontmost | fresh build, app **frontmost** |
 |---|---|---|
-| `osascript … frontmost` | `false` (`wezterm-gui` was) | `true` |
 | `get_active_context` | my tab **is** the active tab | my tab **is** the active tab |
 | `click` result | `"Clicked the element."` + point `(123, 1343.6)` | `"Clicked the element."` + point `(504.5, 722.7)` |
 | `get_tab` after | `https://example.com/` — **unchanged** | `https://www.iana.org/help/example-domains` — **navigated** |
 
-So `click` works, and the mechanism the summary describes is real. The problem is everything about
-*how it fails*:
+**Two variables changed between those runs, and I wrote the story from one of them.** I had just
+rebuilt the app (F11) *and* the app happened to be frontmost, and I concluded "works when frontmost,
+silently no-ops when not." The evidence does not support that. §5 names the actual cause: the stale
+build carried a `notDisplayed`/`notFrontmost` gate that an agent's own tabs — which live in the
+**offscreen host** — could never satisfy, and `3753e6e` removed it. The engineer then measured the
+decisive case directly: app `frontmost=false`, tab offscreen, `click` → `clicked:1`, `type_text` →
+`typed:hello`.
 
-- **The documented gate passes while the real precondition fails.** "The tab is the selected tab of a
-  pane in the window's active space" is a *proxy* for "a displayed page", and the proxy can be
-  satisfied — my tab was the active tab, in the active window and space — while CrabApp sits behind
-  another application and CEF delivers nothing.
-- **The failure is reported as a success.** Both calls said `"Clicked the element."` and both echoed
-  a click point. Nothing distinguishes the no-op from the delivered click, so an agent has no signal
-  except the page's own state, which it must then be careful enough to re-read.
-- **The element box moves with the window.** `eh_1`'s box was `x:82 y:1334` unfrontmost and
-  `x:463.5 y:732` frontmost — same element, same page. The coordinates are viewport-relative, so a
-  stale box is another way for a click to land somewhere real but not where it was aimed.
+The corrected finding is narrower and sharper than my first version:
 
-The project already knows this failure mode by name and has a maintenance rule for it:
-`ToolCatalog.unimplemented` exists because "a served verb [was] found to report an action that did
-not happen", and its only past occupant was `type_text`.
+- **The gate was the bug, and it was an agent-tab bug, not a focus bug.** Writing it as "the app must
+  be frontmost" would have sent a reader to fix the wrong thing, which is exactly the failure this
+  kind of note exists to prevent.
+- **What survives from the first reading** is the part about the *report*: in the stale build the verb
+  answered `"Clicked the element."` and echoed a click point while the page did not move. A verb that
+  reports an action that did not happen is the class `ToolCatalog.unimplemented` exists for — the same
+  class `type_text` was in before it was repaired.
+- **Also survives, and is a hazard on any build:** `eh_1`'s box was `x:82 y:1334` in one run and
+  `x:463.5 y:732` in the other — same element, same page, because the box is viewport-relative. §5
+  records that the box is now scrolled into view before measuring, so a below-the-fold handle no
+  longer produces a point outside the view.
 
-*Still not established:* whether the app can detect the condition cheaply enough to refuse instead.
-It already reads the same state the AppleScript does, so "is the window frontmost / on screen" looks
-available — but a verb that refuses when the *person* is using another app would be unusable in
-exactly the case an agent most wants it, so the right answer may be to surface the condition in the
-result rather than refuse. That is a design call, not a field measurement.
+**The lesson, and it is the second time this session:** I changed two things and reported one cause.
+F1 was the first instance (a stale build, read as a live behaviour); this is the second (a stale
+build *and* window focus, read as focus). Both were caught only because the engineer re-measured
+instead of accepting the note as written.
 
-### F6 — `crab` is not on PATH and there is no way to put it there. (verified)
+### F6 — `crab` is not on PATH, and no install step had been run on this machine. (verified)
 
-`which crab` → not found. The binary is `.build/debug/crab`, and `README.md:127` documents it only
-by that relative path. `scripts/` holds `bundle.sh`, `check.sh`, `check-engine-seam.sh`,
-`test-count.sh` — **no install target**, and nothing in the scripts mentions `PATH`. So a session
-that arrives with the prompt's "`crab` is a client of its MCP surface" gets `command not found` and
-has to find the repo first. Compare the attention the *app* bundle gets in `bundle.sh` (naming,
-icon, re-sign, verify): the CLI is the developer/agent front door and it has no front-door step.
-An `install` step that symlinks it, or one line in the CLI's `help` saying where it lives relative
-to the socket, would close it.
+`which crab` → not found. At the time, the binary was `.build/debug/crab` and `README.md:127`
+documented it only by that relative path, while `scripts/` held `bundle.sh`, `check.sh`,
+`check-engine-seam.sh` and `test-count.sh` — **no install target**, nothing mentioning `PATH`. So a
+session arriving with the prompt's "`crab` is a client of its MCP surface" gets `command not found`
+and has to find the repo first. The contrast is the point: the *app* bundle gets naming, icon,
+re-signing and verification in `bundle.sh`, while the CLI — the developer and agent front door — had
+no front-door step at all.
+
+**Corrected — the step now exists; it simply has not been run here.** §5 records `scripts/install-cli.sh`,
+which builds and symlinks `crab` and `crab-mcp` into `~/.local/bin` (or `CRAB_BIN_DIR`) and prints the
+PATH line. Checked on this machine after reading §5:
+
+```
+$ ls ~/.local/bin/crab
+ls: /Users/ladmin/.local/bin/crab: No such file or directory
+```
+
+So the finding is *fixed in the tree, not yet in effect on this machine* — worth distinguishing, since
+a reader who takes §5's "Fixed" at face value would expect `crab` to resolve and it does not. Running
+`./scripts/install-cli.sh` is the missing step.
 
 ### F7 — `open_tab` does **not** steal focus. Session 2's F4 does not reproduce here. (verified)
 
@@ -290,8 +319,9 @@ reasoning about them, which is the point of writing them down as questions:
   explained by the image being older than **all** the file mtimes rather than newer than some — the
   build on disk was never the build in memory, so comparing source mtimes to the *disk* binary was
   never going to settle it.
-- **The cause of the concurrency race** (F4) — CLI, server-per-connection, or the socket. **Still
-  open**; it reproduced on the fresh build too (F11), so it is not a stale-image artifact.
+- ~~**The cause of the concurrency race.**~~ **Resolved — the socket accepted one client at a time,
+  and the CLI now retries. See F4 and §5.** *(I had claimed in F11 that it still reproduced on the
+  fresh build; I had not tested that. Re-tested afterwards: 5/5 concurrent pairs clean.)*
 
 ### F11 — The verification run: rebuild, relaunch, re-measure. (verified)
 
@@ -325,18 +355,34 @@ is now **5 seconds newer** than the binary. Compare with the session's opening r
 
 - **F7 held.** `open_tab` on the fresh build left the window count at **1**. The no-focus-steal
   property is not a stale-image artifact.
-- **F4 reproduced.** Two concurrent `crab exec` calls still race on the fresh build, so the
-  concurrency problem is real and current.
-- **F5 is what the rebuild made testable.** Launching with `open` brings CrabApp to the front, which
-  is the precondition the unfrontmost run lacked — and with it satisfied, `click` navigated the page.
-  That is how a *negative* observation became a precise one: the verb works, and it lies when the app
-  is behind another window.
+- **F5 became testable** — but see F5's correction: the rebuild changed *two* things (the gate and
+  the window focus), and I first reported only one of them.
+- **F4 — not re-tested here, and I wrongly said it was.** The first version of this finding asserted
+  that the concurrency race "still reproduced on the fresh build." I had not run that test. When I
+  finally did, after reading §5, five concurrent pairs all succeeded: the CLI's retry closes it. The
+  assertion is left visible in this paragraph rather than deleted, because writing a re-test I had
+  not performed is the same error as F5's confound, and a field note that hides its own errors is
+  not worth the paper.
 
-**The lesson worth keeping:** the first pass of this field note was wrong about `click`, and would
-have been wrong about `capabilities` and `type_text` in the other direction. All three errors come
-from the same root — measuring a surface without checking which build was answering. A relaunch and
-a two-line mtime comparison cost about a minute and closed five of the session's open questions, so
-it is worth doing *before* the measuring rather than after.
+**The lesson worth keeping, and it is about method twice over.** The rebuild and relaunch verified
+F1 cleanly — the stale-image diagnosis was right, and `capabilities` and `type_text` both corrected
+exactly as the source promised. A two-line mtime comparison cost about a minute and settled the
+question that had made every other reading uncertain, so it belongs *before* the measuring, not
+after.
+
+But the same run also produced two errors that verification then caught, and both are one mistake
+wearing two hats: **reporting a single cause from a change that moved more than one thing.**
+
+- **F5.** I rebuilt *and* the app was frontmost, and I reported focus as the cause. The real cause was
+  a gate on offscreen agent tabs that `3753e6e` removed (§5).
+- **F4.** I wrote that the concurrency race "still reproduced on the fresh build" — and had not run
+  the test. When I did, it was fixed.
+
+So the durable rule is not just "record the build you measured"; it is also **"re-measure the thing
+you are about to claim, and change one variable at a time."** F1 was caught by the engineer's
+scratch-instance method; F5 and F4 were caught only because §5 existed to measure against. A field
+note whose errors are corrected in the same file is worth more than one that reads as if it were
+never wrong.
 
 ---
 
@@ -376,6 +422,12 @@ lsof -nP -iTCP:"$(head -1 "$HOME/Library/Application Support/crab-browser/DevToo
 
 ## 4. Where each finding should land
 
+> **Superseded in part by §5**, which the engineer added after reading the findings above. §5 records
+> which findings were fixed, with its own measurements, run on a scratch instance
+> (`CRAB_SUPPORT_DIR=/private/tmp/crab-scratch`) so the operator's browser was not disturbed. This
+> section is left as written — it is what the findings looked like *before* the fixes — and where the
+> two disagree, **§5 is the authority**. F4 and F5 below are the ones that moved.
+
 A field-notes file is where a finding is *recorded*, not where it is *kept*. Proposed destinations:
 
 | Finding | Belongs in |
@@ -383,9 +435,9 @@ A field-notes file is where a finding is *recorded*, not where it is *kept*. Pro
 | **F1** — running image older than the binary | **New**, and nowhere yet: a line in `FIELD-NOTES.md`'s reproduction preamble ("record pid **and** process start time, and compare with the binary's mtime"). Verified fixed by rebuild in F11 |
 | **F2** — the read loop closes session 2's F2 | `AGENT-SURFACE.md` §7 — session 2's own table already says F2 is "**Closed** … `get_page_text` landed in M5b"; this is the confirming field evidence |
 | **F3** — the CLI is audited, including denials | `AGENT-SURFACE.md` §7 / `SECURITY-REVIEW.md` — the audit-coverage claim, now measured for stdio **and** http, and across all three outcomes |
-| **F4** — the concurrency race | `ROADMAP.md` M4 gaps, next to the session-2 items. **Still current — it reproduced on the fresh build** |
-| **F5** — `click` reports success while silently no-opping | **`ROADMAP.md` M4 gaps, and the `ToolCatalog.unimplemented` maintenance rule.** Same class as `type_text`: a served verb reporting an action that did not happen. The verb *works*; what needs a decision is whether the frontmost/displayed condition is checked, surfaced in the result, or left to the caller (F5's closing paragraph) |
-| **F6** — `crab` is not discoverable | `README.md` (a one-line install/symlink) or `scripts/` |
+| **F4** — the concurrency race | **Fixed** — the CLI retries the one-client refusal (§5). My F11 claim that it "still reproduced" was untested; re-run afterwards, 5/5 concurrent pairs clean |
+| **F5** — `click` reported success while delivering nothing | **Fixed** — the `notDisplayed`/`notFrontmost` gate was removed (§5, `3753e6e`), so agent tabs in the offscreen host act regardless of focus. The *report* problem (success for a no-op) is what remains worth a decision |
+| **F6** — `crab` is not discoverable | **Fixed in the tree** — `scripts/install-cli.sh` (§5); **not yet run on this machine**, so `crab` still does not resolve |
 | **F7** — `open_tab` does not steal focus | Worth **retiring** session 2's F4 as a CDP-only defect, in `ROADMAP.md` M4 gaps. Re-confirmed on the fresh build (F11) |
 | **F8** — close is archive | nothing to do; recorded as the property it is |
 | **F9** — the stale discovery file | `AGENT-SURFACE.md` §7, "What a CDP client should read" — it currently says to read `agent-surface.json` and to key reconnection on `pid`; that advice is right and `DevToolsActivePort` should be named as the trap it is |
@@ -397,6 +449,15 @@ that *any* session's notes can silently describe the wrong build, because `bundl
 bundle underneath a live process and a pid alone cannot tell you that. Cheap fix, high value: put the
 process start time and the binary mtime side by side at the top of every field note, the way sessions
 1 and 2 put the port and pid.
+
+**One correction to §5, on this machine's state.** §5's F1 row says "the operator's running image
+still reports the old payload; it changes on relaunch" — that was true when written, and is no longer.
+I relaunched the operator's browser at **14:59** as the approved F1 test (rebuild via
+`./scripts/bundle.sh`, then `pkill -9 -f CrabApp` and `open dist/CrabScape.app`), so the running
+process now reports `read_only: false`, `tool_count: 22` and the four capabilities. The operator's
+browser has therefore been restarted once, and the built-and-run-in-place path — not the scratch
+instance §5 used — is the one confirmed here. Rebuilding first mattered: relaunching without the
+rebuild would have re-measured the same stale payload and "proved" the fix did nothing.
 
 **And the one to celebrate is F7.** The strongest complaint in session 2 — that driving the browser
 puts windows in front of the person — is a property of `Target.createTarget`, not of crab. Through
