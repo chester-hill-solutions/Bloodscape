@@ -25,6 +25,7 @@ public struct SidebarView: View {
                             favouritesRow(space.topApps)
                             section("Pinned", space.pinned, .pinned)
                             section("Tabs", space.unpinned, .unpinned)
+                            agentSection
                             newTabRow
                         }
                         .padding(.vertical, 4)
@@ -279,6 +280,82 @@ public struct SidebarView: View {
         case .easel: "pencil.and.outline"
         case .document: "doc.text"
         case .sharedObject: "person.2"
+        }
+    }
+
+    // MARK: Agent provenance
+
+    /// The external agent's tabs, as their own provenance group.
+    ///
+    /// The agent's tabs live in a dedicated space with its own incognito profile (`AGENT-SURFACE.md`
+    /// §6), so this is deliberately a **cross-space** list: the point is that a person can see what
+    /// the agent has open without the agent's tabs appearing in their own space. Selecting one
+    /// switches to the agent's space first — the model will not render an agent tab in the user's
+    /// profile, so viewing it *is* going there.
+    ///
+    /// Hidden until the agent opens something, so an unused agent surface costs no space.
+    @ViewBuilder
+    private var agentSection: some View {
+        if let agentSpaceID = controller.agentSpaceID,
+           let agentSpace = controller.workspace.space(agentSpaceID),
+           !agentSpace.allItems.isEmpty {
+            HStack(spacing: 4) {
+                Text("AGENT")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Text("\(agentSpace.allItems.count)")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 12)
+            .padding(.bottom, 3)
+
+            ForEach(agentSpace.allItems) { item in
+                agentRow(item, spaceID: agentSpaceID)
+            }
+        }
+    }
+
+    /// A row in the agent's group. It uses the accent tint rather than the user's neutral row, and a
+    /// dot marks the tab the agent last acted on (`agentCursor`), which is the one piece of live
+    /// "where is it working" evidence the app already keeps.
+    private func agentRow(_ item: SidebarItem, spaceID: SpaceID) -> some View {
+        let isLive = controller.agentCursor?.itemID == item.id
+
+        return Button {
+            // Space first, then item: the item lives in the agent's space, and `select(item:)` edits
+            // the *active* space's active pane.
+            controller.select(space: spaceID)
+            controller.select(item: item.id)
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: symbol(for: item))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 15)
+
+                Text(controller.displayTitle(for: item))
+                    .font(.system(size: 12))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 4)
+
+                if isLive {
+                    Circle().fill(Color.accentColor).frame(width: 5, height: 5)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Agent tab — opens the agent's space")
+        .contextMenu {
+            contextMenu(for: item, tier: .unpinned)
         }
     }
 
