@@ -712,9 +712,11 @@ The model, and what each part reuses rather than invents:
 **What is built, as of this pass, and what is not.** Built: an agent tab is created in the agent's own
 space, whose profile is the in-memory Agent profile, and it is **born in the offscreen host** — so an
 agent can read and drive what it just opened without a person displaying it, which is what makes the act
-loop possible at all. Not built: the sidebar's provenance grouping, the activity list over the audit log,
-and per-session reclaim — so an agent's tabs currently outlive its session like any other tab. Each is a
-view or a lifecycle step rather than a new mechanism, and the model they need is already there.
+loop possible at all. Also built: the sidebar's provenance grouping, the **activity surface** (the
+in-flight call and the ordered log, reported live by the surface and replayed from the audit log at
+connect), and the **human-in-the-loop request/approval flow** (§13). Not built: per-session reclaim — an
+agent's tabs currently outlive its session like any other tab — and the `Target.createTarget` enforcement
+point below.
 
 **Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
 request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw
@@ -723,10 +725,10 @@ hidden host as an agent tab**. Which of those two it should be is a genuine open
 open here; what is *not* open is that the current outcome — a CEF-owned top-level window, in the
 foreground — is one of the allowed ones.
 
-**Status: designed, not built.** What exists: the offscreen host, the provenance envelope, the audit
-log, the sidebar tiers, and the retire/adopt machinery. What does not: the agent grouping, the
-activity surface, session-scoped reclamation, and the enforcement point. Recorded here so the gap is
-a rule with a mechanism owed, not a preference — see `ROADMAP.md`, M4 known gaps.
+**Status: built, with two gaps.** What exists: the offscreen host, the provenance envelope, the audit
+log, the sidebar tiers and grouping, the activity surface, the request/approval flow, and the
+retire/adopt machinery. What does not: session-scoped reclamation and the enforcement point. Recorded
+here so the gap is a rule with a mechanism owed, not a preference — see `ROADMAP.md`, M4 known gaps.
 
 ## 9. Architecture impact
 
@@ -1048,8 +1050,13 @@ bar.
 
 ### Status
 
-**Designed and building.** The contract (`BaseKit/AgentActivity.swift`) is frozen; the `AgentSurface`
-half (the three tools, the reporting calls, the `requireConfirmation` prompt) and the `Features`
-half (the activity model, the session bar and cards) are implemented against it. The
-provenance-grouped sidebar section §8 once listed as owed **is built** (`SidebarView`), and this
-section is the surface beside it.
+**Built and verified end to end.** The contract (`BaseKit/AgentActivity.swift`); the `AgentSurface`
+half (the three tools, the reporting calls, the `requireConfirmation` prompt); the `Features` half (the
+activity model, the session bar, request cards, and the pane/row "working" marks). A real `crab exec
+ask_user` was held open by the surface, rendered as a card in the browser, answered by a click, and
+returned to the client as `{"answer": "Source B"}` with `provenance: appState` — §11's rule holding on
+the way back. The provenance-grouped sidebar section §8 once listed as owed is built too.
+
+One wire detail worth stating: the MCP argument reducer accepts **scalars only** (a security rule — a
+nested object must not be able to smuggle a type), so `ask_user`'s `options` travels as a JSON-array
+*string*; the tool schema says so and `ToolCatalog` validates it.
