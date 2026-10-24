@@ -70,6 +70,10 @@ public enum Omnibox {
     /// The text to show in the address bar for a URL — schemes and trailing slashes are noise.
     public static func displayString(for url: URL?) -> String {
         guard let url else { return "" }
+        // The engine's own blank page is not something a person navigated to, so it does not belong
+        // in the address bar: "about:blank" there reads like an address they typed. A new tab shows
+        // an empty bar.
+        if url.absoluteString == "about:blank" { return "" }
         var text = url.absoluteString
         for prefix in ["https://", "http://"] where text.hasPrefix(prefix) {
             text.removeFirst(prefix.count)

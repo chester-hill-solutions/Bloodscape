@@ -386,6 +386,12 @@ public struct BrowserRootView: View {
                     .truncationMode(.middle)
             }
 
+            if controller.live(pane.itemID).isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.55)
+            }
+
             if let item {
                 Menu {
                     ItemContextMenu(
@@ -405,6 +411,22 @@ public struct BrowserRootView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .help("Tab actions")
+
+                // The strip carries the close because a pane has no tab to hover: closing is the one
+                // per-pane verb a person reaches for constantly. The last-pane rule still applies —
+                // the controller refuses to leave the space with nothing to show.
+                Button {
+                    controller.perform(CommandID("cmd.archiveTab"), target: item.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Close tab")
+                .accessibilityLabel("Close \(controller.displayTitle(for: item))")
             }
         }
         .padding(.horizontal, 8)
@@ -455,7 +477,7 @@ public struct BrowserRootView: View {
         // which is the only state in the app that looks broken while working exactly as designed.
         // Non-interactive, so it can never intercept a click meant for the page.
         .overlay {
-            if controller.item(pane.itemID)?.url == nil, live.failure == nil {
+            if BrowserController.isBlankAddress(controller.item(pane.itemID)?.url), live.failure == nil {
                 emptyPaneHint.allowsHitTesting(false)
             }
         }
@@ -674,7 +696,26 @@ public struct BrowserRootView: View {
                     .frame(maxWidth: 260, alignment: .leading)
             }
 
+            if let itemID = controller.activePane?.itemID, controller.live(itemID).isLoading {
+                Text("\(Int(controller.live(itemID).progress * 100))%")
+                    .foregroundStyle(.secondary)
+            }
+
             Spacer()
+
+            if controller.downloads.activeCount > 0 {
+                Button {
+                    controller.isDownloadsPresented = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle")
+                        Text("\(controller.downloads.activeCount) downloading")
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Downloads in progress")
+            }
 
             if let message = controller.statusMessage {
                 Text(message).foregroundStyle(.secondary).lineLimit(1)

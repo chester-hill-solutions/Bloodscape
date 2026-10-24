@@ -111,6 +111,8 @@ final class OmniboxTests: XCTestCase {
         XCTAssertEqual(Omnibox.displayString(for: URL(string: "https://example.com/")), "example.com")
         XCTAssertEqual(Omnibox.displayString(for: URL(string: "http://example.com/a")), "example.com/a")
         XCTAssertEqual(Omnibox.displayString(for: nil), "")
+        XCTAssertEqual(Omnibox.displayString(for: URL(string: "about:blank")), "",
+                       "the engine's blank page is not an address a person typed; a new tab shows an empty bar")
     }
 
     /// The value shown in the bar must resolve back to the same place — otherwise editing an

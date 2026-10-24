@@ -385,10 +385,23 @@ public final class BrowserController {
     public var activeTab: (any EngineTab)? { activePane.flatMap { tabsByItem[$0.itemID] } }
 
     /// The title to show: a person's rename wins, then the live page title, then the address.
+    ///
+    /// A **blank** tab is the one special case: the engine reports its page as `about:blank`, which is
+    /// an implementation detail rather than a title, so a tab with no address and no real title reads
+    /// as "New Tab".
     public func displayTitle(for item: SidebarItem) -> String {
         if let custom = item.customTitle, !custom.isEmpty { return custom }
         let title = live(item.id).title
+        if Self.isBlankAddress(item.url), title.isEmpty || title == "about:blank" {
+            return "New Tab"
+        }
         return title.isEmpty ? item.content.fallbackTitle : title
+    }
+
+    /// Whether an address is "no page yet" — absent, or the engine's own blank page.
+    public static func isBlankAddress(_ url: URL?) -> Bool {
+        guard let url else { return true }
+        return url.scheme?.lowercased() == "about"
     }
 
     /// Whether a text field currently holds the keyboard focus — the omnibox, the find bar, the palette's
