@@ -96,7 +96,7 @@ through the window's own delivery of an `NSEvent` (the route a real keystroke ta
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 920 tests
+./scripts/check.sh                      # engine seam + build + 936 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
@@ -118,6 +118,21 @@ swift build --product crab-mcp
 # your agent runs .build/debug/crab-mcp and speaks MCP over stdio; it reads
 # ~/Library/Application Support/crab-browser/agent-surface.json to find the browser
 ```
+
+**To drive it from a shell:**
+
+```sh
+swift build --product crab
+.build/debug/crab mcp                     # print an mcp.json fragment for your agent
+.build/debug/crab tools                   # list the tool catalogue
+.build/debug/crab exec list_windows       # one tool call
+.build/debug/crab exec get_tab tab_id=si_… --json
+.build/debug/crab repl                    # interactive tool calls
+```
+
+`crab` is a client of the same socket and MCP surface an agent uses; it ships no model and makes no
+decisions. Point your own agent at `crab-mcp` (stdio) or at the tier-2 port, and use `crab` when you
+want to inspect or script a call.
 
 **To let an agent reach it over a port** (tier 2 — a token is required):
 

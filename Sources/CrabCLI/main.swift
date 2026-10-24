@@ -1,0 +1,356 @@
+import AgentSurface
+import BaseKit
+import CrabCLIKit
+import Foundation
+
+// crab — the developer front for a running crab-browser.
+//
+// It is deliberately a client of the same MCP surface an agent uses: the socket, the policy
+// engine, the audit log and the tool catalogue are the product, and this binary adds only a
+// command line over them. It ships no model and makes no decisions. That is the whole point of
+// "agent-first, no bundled AI": the agent is the one you already have.
+
+let discoveryURL = AgentSurfaceDiscovery.defaultURL()
+
+func fail(_ message: String, code: Int32 = 2) -> Never {
+    FileHandle.standardError.write(Data(("crab: " + message + "\n").utf8))
+    exit(code)
+}
+
+/// The browser publishes the discovery file shortly after launch, so a CLI started immediately can
+/// legitimately find nothing yet. Waiting briefly keeps a race from presenting as "not running".
+func loadDiscovery(timeout: TimeInterval = 15) -> AgentSurfaceDiscovery {
+    let deadline = Date().addingTimeInterval(timeout)
+    repeat {
+        if let found = AgentSurfaceDiscovery.load(from: discoveryURL) { return found }
+        Thread.sleep(forTimeInterval: 0.25)
+    } while Date() < deadline
+    fail("""
+        no running crab-browser found.
+          Looked for: \(discoveryURL.path)
+          Start the browser first; it publishes this file on launch.
+        """)
+}
+
+/// One request at a time. The CLI is a human tool, not a concurrent client, and serialising keeps
+/// response matching trivial: the channel's queue delivers lines, this waits for the one whose id
+/// it just sent.
+final class MCPClient {
+
+    private final class Pending {
+        let semaphore = DispatchSemaphore(value: 0)
+        var response: [String: Any]?
+        var error: String?
+    }
+
+    enum ClientError: Error, CustomStringConvertible {
+        case encoding
+        case timeout
+        case server(String)
+        case malformedResponse
+        case closed(String)
+
+        var description: String {
+            switch self {
+            case .encoding: "could not encode a request"
+            case .timeout: "the browser did not answer in time"
+            case .server(let message): message
+            case .malformedResponse: "the browser sent a response this CLI could not read"
+            case .closed(let reason): reason
+            }
+        }
+    }
+
+    private let channel: UnixSocketChannel
+    private let lock = NSLock()
+    private var nextID = 0
+    private var pendingID: Int?
+    private var pending: Pending?
+
+    init(socketPath: String) throws {
+        let queue = DispatchQueue(label: "crab-cli.socket")
+        channel = try UnixSocketListener.connect(path: socketPath, queue: queue)
+        channel.onLine = { [weak self] line in self?.receive(line) }
+        channel.onClose = { [weak self] in self?.closePending("the browser closed the connection") }
+    }
+
+    /// MCP handshake. The server answers `initialize` and ignores the notification, which is the
+    /// shape every MCP client uses.
+    func initialize() throws {
+        _ = try request("initialize", params: [
+            "protocolVersion": MCPServer.protocolVersion,
+            "capabilities": [:],
+            "clientInfo": ["name": "crab-cli", "version": "0.1"],
+        ])
+        notify("notifications/initialized")
+    }
+
+    func listTools() throws -> [[String: Any]] {
+        let result = try request("tools/list")
+        return result["tools"] as? [[String: Any]] ?? []
+    }
+
+    /// One `tools/call`. A tool-level failure is returned, not thrown: the caller needs to print
+    /// the server's own explanation, and an exit code is a decision made at the edge.
+    func callTool(_ name: String, arguments: [String: String]) throws -> (text: String, isError: Bool) {
+        let result = try request("tools/call", params: ["name": name, "arguments": arguments])
+        let content = result["content"] as? [[String: Any]]
+        let text = content?.first?["text"] as? String ?? ""
+        return (text, result["isError"] as? Bool ?? false)
+    }
+
+    // MARK: Wire
+
+    private func request(
+        _ method: String,
+        params: [String: Any]? = nil,
+        timeout: TimeInterval = 130
+    ) throws -> [String: Any] {
+        lock.lock()
+        nextID += 1
+        let id = nextID
+        let box = Pending()
+        pendingID = id
+        pending = box
+        lock.unlock()
+
+        var object: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method]
+        if let params { object["params"] = params }
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              let line = String(data: data, encoding: .utf8)
+        else { throw ClientError.encoding }
+        channel.send(line)
+
+        if box.semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            lock.lock()
+            if pending === box { pending = nil; pendingID = nil }
+            lock.unlock()
+            throw ClientError.timeout
+        }
+        if let error = box.error { throw ClientError.server(error) }
+        guard let response = box.response,
+              let result = response["result"] as? [String: Any]
+        else { throw ClientError.malformedResponse }
+        return result
+    }
+
+    private func notify(_ method: String, params: [String: Any]? = nil) {
+        var object: [String: Any] = ["jsonrpc": "2.0", "method": method]
+        if let params { object["params"] = params }
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              let line = String(data: data, encoding: .utf8)
+        else { return }
+        channel.send(line)
+    }
+
+    private func receive(_ line: String) {
+        guard let data = line.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return }
+        // A notification has no id; the CLI does not subscribe to events, so ignoring it is correct.
+        guard let id = Self.intID(object["id"]) else { return }
+
+        lock.lock()
+        let matches = pendingID == id
+        let box = matches ? pending : nil
+        if matches { pending = nil; pendingID = nil }
+        lock.unlock()
+
+        guard let box else { return }
+        if let error = object["error"] as? [String: Any] {
+            box.error = (error["message"] as? String) ?? "the browser returned an error"
+        } else {
+            box.response = object
+        }
+        box.semaphore.signal()
+    }
+
+    private func closePending(_ reason: String) {
+        lock.lock()
+        let box = pending
+        pending = nil
+        pendingID = nil
+        lock.unlock()
+        box?.error = reason
+        box?.semaphore.signal()
+    }
+
+    private static func intID(_ value: Any?) -> Int? {
+        if let int = value as? Int { return int }
+        if let number = value as? NSNumber { return number.intValue }
+        return nil
+    }
+}
+
+func connect() -> MCPClient {
+    let discovery = loadDiscovery()
+    if kill(discovery.pid, 0) != 0 {
+        fail("""
+            \(discoveryURL.path) names pid \(discovery.pid), which is not running.
+              That file is stale. Relaunch crab-browser.
+            """)
+    }
+    do {
+        let client = try MCPClient(socketPath: discovery.mcpSocketPath)
+        try client.initialize()
+        return client
+    } catch {
+        fail("could not talk to the browser: \(error)", code: 2)
+    }
+}
+
+/// The `crab-mcp` binary that sits next to this one, or its name on `PATH` when it does not.
+/// An absolute path is better in an `mcp.json`: an MCP client may not inherit the shell's `PATH`.
+func crabMCPPath() -> String {
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    let sibling = executable.deletingLastPathComponent().appendingPathComponent("crab-mcp")
+    if FileManager.default.isExecutableFile(atPath: sibling.path) { return sibling.path }
+    return "crab-mcp"
+}
+
+let usage = """
+crab — drive a running crab-browser
+
+Usage:
+  crab help
+  crab version
+  crab mcp [--write <path>]              Print or write an mcp.json fragment
+  crab tools [--json]                    List the tool catalogue
+  crab exec <tool> [key=value ...] [--json]
+  crab repl                              Interactive tool calls
+
+The browser must be running. crab talks to the same Unix socket and MCP surface an agent uses.
+It ships no model: the agent is the one you already have.
+"""
+
+let replHelp = """
+  tools                 list tool names
+  <tool> key=value ...  call a tool (values may not contain spaces)
+  quit                  leave the repl
+"""
+
+func printToolResult(_ text: String, isError: Bool, json: Bool) {
+    if isError {
+        FileHandle.standardError.write(Data(("crab: " + text + "\n").utf8))
+        exit(1)
+    }
+    if json {
+        print(text)
+    } else {
+        print(ToolOutput.payload(from: text))
+        if let note = ToolOutput.note(from: text) {
+            FileHandle.standardError.write(Data((note + "\n").utf8))
+        }
+    }
+}
+
+// MARK: - Dispatch
+
+let command: CLICommand
+switch CLIArguments.parse(Array(CommandLine.arguments.dropFirst())) {
+case .success(let parsed):
+    command = parsed
+case .failure(let error):
+    fail(error.description, code: 1)
+}
+
+switch command {
+case .help:
+    print(usage)
+
+case .version:
+    print("crab 0.1")
+
+case .mcp(let writePath):
+    let snippet = MCPSnippet.json(command: crabMCPPath())
+    if let writePath {
+        do {
+            try snippet.write(toFile: writePath, atomically: true, encoding: .utf8)
+            print(writePath)
+        } catch {
+            fail("could not write \(writePath): \(error)", code: 1)
+        }
+    } else {
+        print(snippet)
+    }
+
+case .tools(let json):
+    let client = connect()
+    do {
+        let tools = try client.listTools()
+        if json {
+            let data = try JSONSerialization.data(
+                withJSONObject: tools,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
+            print(String(data: data, encoding: .utf8) ?? "[]")
+        } else {
+            for tool in tools {
+                let name = tool["name"] as? String ?? "?"
+                let description = tool["description"] as? String ?? ""
+                print("\(name)\t\(description)")
+            }
+        }
+    } catch {
+        fail("\(error)", code: 1)
+    }
+
+case .exec(let tool, let arguments, let json):
+    let client = connect()
+    do {
+        let result = try client.callTool(tool, arguments: arguments)
+        printToolResult(result.text, isError: result.isError, json: json)
+    } catch {
+        fail("\(error)", code: 1)
+    }
+
+case .repl:
+    let client = connect()
+    FileHandle.standardError.write(Data("crab repl — type 'help', 'tools', or 'quit'.\n".utf8))
+    while true {
+        FileHandle.standardError.write(Data("crab> ".utf8))
+        guard let line = readLine(strippingNewline: true) else { break }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+
+        switch trimmed {
+        case "quit", "exit", "q":
+            exit(0)
+        case "help":
+            print(replHelp)
+            continue
+        case "tools":
+            do {
+                for tool in try client.listTools() {
+                    print(tool["name"] as? String ?? "?")
+                }
+            } catch {
+                FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
+            }
+            continue
+        default:
+            break
+        }
+
+        let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let tool = parts.first else { continue }
+        switch CLIArguments.parsePairs(Array(parts.dropFirst())) {
+        case .failure(let error):
+            FileHandle.standardError.write(Data(("crab: \(error.description)\n").utf8))
+        case .success(let arguments):
+            do {
+                let result = try client.callTool(tool, arguments: arguments)
+                if result.isError {
+                    FileHandle.standardError.write(Data(("crab: " + result.text + "\n").utf8))
+                } else {
+                    print(ToolOutput.payload(from: result.text))
+                    if let note = ToolOutput.note(from: result.text) {
+                        FileHandle.standardError.write(Data((note + "\n").utf8))
+                    }
+                }
+            } catch {
+                FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
+            }
+        }
+    }
+}

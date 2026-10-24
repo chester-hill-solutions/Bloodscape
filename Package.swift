@@ -23,6 +23,10 @@ let package = Package(
         // `crab-mcp`, and `scripts/*` and the docs name `CrabApp`.
         .executable(name: "CrabApp", targets: ["CrabApp"]),
         .executable(name: "crab-mcp", targets: ["CrabMCP"]),
+        // The developer front (AGENT-SURFACE.md §7's tier-1 socket, with a command line over it).
+        // It ships no model and makes no decisions; it is a client of the same MCP surface an agent
+        // uses, which is what keeps "agent-first, no bundled AI" true in the tooling as well.
+        .executable(name: "crab", targets: ["CrabCLI"]),
     ],
     dependencies: [
         .package(url: "https://github.com/Rajaniraiyn/CefSwift.git", from: "0.1.0")
@@ -61,6 +65,17 @@ let package = Package(
             dependencies: ["AgentSurface", "BaseKit", "EngineBridge"]
         ),
 
+        // The CLI's pure parts — argument parsing, the mcp.json fragment, and ToolResult
+        // formatting — split out so they are testable without a running browser or a socket.
+        .target(name: "CrabCLIKit"),
+
+        // The developer front. A client of the same socket and protocol `crab-mcp` uses, so the
+        // command line cannot drift from the agent surface.
+        .executableTarget(
+            name: "CrabCLI",
+            dependencies: ["CrabCLIKit", "AgentSurface", "BaseKit", "EngineBridge"]
+        ),
+
         // The CEF layer's own test target. It depends on `CefEngine` — and so on CefKit — but the tests
         // here exercise only the **pure** event construction, which is AppKit and seam values, so no CEF
         // code runs and no runtime is loaded. The *delivery* into CEF's renderer cannot be asserted from a
@@ -88,6 +103,12 @@ let package = Package(
         .testTarget(
             name: "FeaturesTests",
             dependencies: ["Features", "BaseKit", "EngineBridge", "UI"]
+        ),
+
+        // The CLI's pure layer: parsing, the mcp.json fragment, and ToolResult formatting.
+        .testTarget(
+            name: "CrabCLIKitTests",
+            dependencies: ["CrabCLIKit"]
         ),
     ]
 )
