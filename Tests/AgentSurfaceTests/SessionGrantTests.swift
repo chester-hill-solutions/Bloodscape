@@ -23,6 +23,7 @@ final class SessionGrantTests: XCTestCase {
             .actTabsOwn: "act:tabs(own)",
             .actTabsAny: "act:tabs(any)",
             .actPage: "act:page",
+            .askUser: "ask:user",
             .actSpaces: "act:spaces",
             .actProfile: "act:profile",
             .navigateFile: "navigate:file",
@@ -91,20 +92,20 @@ final class SessionGrantTests: XCTestCase {
 
     /// `acting` is the first grant that is not read-only, and this test's job is to keep it from
     /// quietly becoming a superset of everything. It holds exactly the capabilities the acting verbs
-    /// need — the tab verbs, the three page reads, and the page-acting verbs — and every authority that
-    /// would let a session touch the user's own tabs, the user's profile or the machine is absent, and
-    /// each absence is a thing the user never approved.
+    /// need — the tab verbs, the three page reads, the page-acting verbs, and the conversation verbs —
+    /// and every authority that would let a session touch the user's own tabs, the user's profile or
+    /// the machine is absent, and each absence is a thing the user never approved.
     func testActingHoldsTheOwnTabAndPageCapabilitiesAndNothingDangerous() {
         let grant = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
 
         XCTAssertEqual(
-            grant.capabilities, [.readSidebar, .readPage, .actTabsOwn, .actPage],
-            "acting is a superset of read-only that adds only the capabilities the acting verbs need"
+            grant.capabilities, [.readSidebar, .readPage, .actTabsOwn, .actPage, .askUser],
+            "acting is a superset of read-only that adds only the capabilities the acting and conversation verbs need"
         )
         XCTAssertEqual(grant.profileID, agentProfile, "an acting grant is still bound to the profile it was minted for")
         XCTAssertEqual(grant.transport, .stdio)
 
-        let intended: Set<SessionGrant.Capability> = [.readSidebar, .readPage, .actTabsOwn, .actPage]
+        let intended: Set<SessionGrant.Capability> = [.readSidebar, .readPage, .actTabsOwn, .actPage, .askUser]
         for capability in SessionGrant.Capability.allCases where !intended.contains(capability) {
             XCTAssertFalse(
                 grant.permits(capability),

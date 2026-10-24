@@ -151,6 +151,27 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// be truthful, and a kill switch needs something to close.
     private var clientChannel: UnixSocketChannel?
 
+    /// The live sessions, keyed by the transport's id for each. It holds the one thing a call cannot
+    /// rebuild from the model — what a person has approved **into this session** — so it is the single
+    /// source of truth for a session's grant and for the activity list's session names.
+    private let sessions = AgentSessionRegistry()
+
+    /// The tier-1 connection's session id. Tier 1 serves one client at a time, so one id is enough;
+    /// tier 2 gets its id from the HTTP transport, which owns several sessions at once.
+    private var stdioSessionID: String?
+
+    /// The app's picture of what agents are doing, and how an agent asks the person something
+    /// (`AGENT-SURFACE.md` §8; the contract is `BaseKit/AgentActivity.swift`).
+    ///
+    /// **Weak, because the app owns the reporter and the surface must not extend its life.** A strong
+    /// reference would mean the activity model outlives the window that shows it — the surface is a
+    /// leaf (§9) and must be safe to keep running while the UI is gone. Nil is a normal state (a
+    /// headless build, a test): reports are dropped, and a question that needs the person is answered
+    /// `.cancelled` rather than blocking a connection on a card nobody can see.
+    ///
+    /// Set once, before the surface starts, by the composition root.
+    public weak var activityReporter: (any AgentActivityReporting)?
+
     private let configuration: Configuration
     /// Reads the app's state, on the main actor. The tools run on the socket's queue while the
     /// model is main-actor state, so the two have to be bridged explicitly rather than raced.
@@ -319,18 +340,31 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 // carries frames (§6, §12.1).
                 events: events,
                 tools: ToolCatalog.all,
-                call: { [weak self] name, arguments in
+                call: { [weak self] name, arguments, sessionID in
                     // The *same* `call` the socket uses, including the same policy engine and the
                     // same audit log — only the recorded transport differs. §12.1 is explicit that
                     // authorization lives in the broker precisely so a second transport cannot
-                    // arrive with a weaker one.
-                    try self?.call(name, arguments: arguments, transport: .http) ?? "{}"
+                    // arrive with a weaker one. The session id is the transport's, not the caller's:
+                    // a tool argument can never name another session.
+                    try self?.call(
+                        name, arguments: arguments, transport: .http, sessionID: sessionID ?? ""
+                    ) ?? "{}"
                 }
             )
             // The indicator has to move when a session opens or closes, not only when the listener
             // starts: "2 clients connected" is exactly the kind of fact a person needs in order to
             // decide whether to hit the kill switch.
             server.onSessionsChanged = { [weak self] in self?.onStatusChange?() }
+            // The same lifecycle the stdio connection reports, per HTTP session: opened when the
+            // client names itself, ended however the session ends (DELETE, the idle reap, the kill
+            // switch). Without this a tier-2 client would act invisibly, which is the state §8 exists
+            // to end.
+            server.onSessionInitialize = { [weak self] sessionID, clientName in
+                self?.sessionDidInitialize(id: sessionID, name: clientName)
+            }
+            server.onSessionEnded = { [weak self] sessionID in
+                self?.sessionDidEnd(id: sessionID)
+            }
             try server.start()
             httpServer = server
             mintedToken = token
@@ -402,10 +436,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         isClientConnected = true
         clientChannel = channel
 
+        // One id for this connection, minted before the server exists so both the call path and the
+        // handshake can carry it. It is the id every activity report and every approval is keyed by.
+        let sessionID = AgentSessionRegistry.mintID()
+        stdioSessionID = sessionID
+
         // A fresh server per connection: it holds no session state beyond the channel, so this
         // avoids inventing re-attach semantics for something that has nothing to re-attach.
         let server = MCPServer(identity: identity, tools: ToolCatalog.all) { [weak self] name, arguments in
-            try self?.call(name, arguments: arguments, transport: .stdio) ?? "{}"
+            try self?.call(name, arguments: arguments, transport: .stdio, sessionID: sessionID) ?? "{}"
+        }
+        // The session becomes visible to the person at `initialize`, when the client's own name is
+        // known — not at accept, when it would be a bare id with a guessed label.
+        server.onInitialize = { [weak self] clientName in
+            self?.sessionDidInitialize(id: sessionID, name: clientName)
         }
         server.attach(channel)
 
@@ -427,6 +471,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     private func clientDisconnected() {
+        // Report the close before dropping the id: the activity list has to learn that the session is
+        // gone, and a session that was never initialized is simply not in the registry, so this is a
+        // no-op for a connection that never spoke MCP.
+        if let sessionID = stdioSessionID {
+            sessionDidEnd(id: sessionID)
+        }
+        stdioSessionID = nil
         server = nil
         clientChannel = nil
         isClientConnected = false
@@ -434,10 +485,21 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     // MARK: Tool dispatch
 
-    private func call(
+    /// Handles one tool call: validate, report, authorize, dispatch, audit.
+    ///
+    /// `sessionID` is the transport's identity for the connection the call arrived on. It is **not a
+    /// tool argument** — a caller cannot name it — and it is what the activity seam attributes a call
+    /// to and what an approved `request_permission` is recorded against.
+    ///
+    /// Internal rather than private so the wiring is testable: the boundary's *arguments* (the grant,
+    /// the resolved target) are already exposed for that reason, and the observation seam needs the
+    /// same treatment — a reporter that is wired up but never called is the failure mode this file's
+    /// tests exist to catch.
+    func call(
         _ name: String,
         arguments rawArguments: [String: String],
-        transport: SessionGrant.Transport
+        transport: SessionGrant.Transport,
+        sessionID: String
     ) throws -> String {
         // The catalogue validates — this function must not re-implement it, and originally did.
         // `tools/list` advertises an `inputSchema`; if the server does not enforce it then the schema
@@ -456,16 +518,81 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
         guard let state = currentState() else { throw ToolCallError.stateUnavailable }
 
+        // **The observation seam, exactly once per call.** A call that reaches the model is something
+        // the person is entitled to see *while it runs* and *after it finishes*, so `begin` is
+        // announced before the policy decision — a denial is an outcome the activity list must show,
+        // not a call that never happened — and `end` on every path out. The same id is used for both
+        // so a UI can replace the in-flight row with its finished one rather than guess which is which.
+        //
+        // A call that fails *before* this point — an unknown tool, an argument the catalogue refuses,
+        // no state at all — is not an action the browser took, so it is not reported; the MCP error the
+        // caller receives is its record. Reporting those would put "the agent tried to call a tool that
+        // does not exist" in the same list as "the agent clicked Sign in", which is noise in the one
+        // place a person goes to see what happened.
+        let activityID = UUID()
+        let targets = Self.targetItemIDs(in: arguments)
+        reportBegin(tool: name, targetItemIDs: targets, sessionID: sessionID, id: activityID)
+
+        do {
+            let result = try perform(
+                name,
+                arguments: arguments,
+                state: state,
+                transport: transport,
+                sessionID: sessionID
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let encoded = String(data: try encoder.encode(result), encoding: .utf8) ?? "{}"
+            reportEnd(
+                tool: name, targetItemIDs: targets, sessionID: sessionID,
+                id: activityID, outcome: .allowed
+            )
+            return encoded
+        } catch {
+            reportEnd(
+                tool: name, targetItemIDs: targets, sessionID: sessionID,
+                id: activityID, outcome: Self.outcome(for: error)
+            )
+            throw error
+        }
+    }
+
+    /// The half of a call the activity seam brackets: authorization, the person's confirmation,
+    /// dispatch and the audit line.
+    ///
+    /// Split from ``call(_:arguments:transport:sessionID:)`` so the begin/end pair is written once
+    /// rather than repeated on each of the four exits, and so "what a call does" stays readable next
+    /// to "what the person is told about it".
+    private func perform(
+        _ name: String,
+        arguments: [String: String],
+        state: AgentSurfaceState,
+        transport: SessionGrant.Transport,
+        sessionID: String
+    ) throws -> ToolResult {
         // --- L0: authorize before anything happens ------------------------------------------------
-        guard let capability = PolicyEngine.capability(forTool: name) else {
+        guard let baseCapability = PolicyEngine.capability(forTool: name) else {
             // A tool with no declared capability would bypass the boundary entirely, so it is refused
             // rather than allowed — and the message points at the missing mapping, because that is
             // where the fault is, not with the caller.
+            audit(name, arguments, outcome: .denied, transport: transport)
             throw PolicyDenial.denied(
                 missing: .readSidebar,
                 reason: "\(name) declares no capability, so it cannot be authorized"
             )
         }
+        // The capability a **call** needs is not always the one its tool row names: any URL-carrying
+        // verb that resolves to a `file:` destination needs `navigate:file` (`PolicyEngine`'s rule 6).
+        // It is resolved *here*, before the request is built, and the resolved value is what the
+        // request declares — otherwise rule 6 compares `act:tabs(own)` against `navigate:file` and
+        // refuses the call as a capability mismatch, which is how the L3 branch below stayed
+        // unreachable for a file navigation. The destination decides which authority is demanded; it
+        // never weakens the decision, because the demand then runs through every rule as usual.
+        let targetURL = arguments["url"].flatMap(URL.init(string:))
+        let capability = PolicyEngine.requiredCapability(
+            for: PolicyRequest(tool: name, capability: baseCapability, targetURL: targetURL)
+        ) ?? baseCapability
         // **The posture change.** Until this milestone the grant was `readOnly`, which was true: every
         // tool only read. The acting verbs need `act:tabs(own)`, so the broker now mints an *acting*
         // grant, and that means a local agent that connects can change the browser. §12's L3 is for
@@ -481,7 +608,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // a call naming only a `tab_id` carried no profile at all and the rule never ran. The engine
         // was correct the whole time; the *wiring* was inverted, and `PolicyEngineTests` could not
         // see it because they build the grant themselves. See `SECURITY-REVIEW.md` SR-1.
-        let grant = try Self.sessionGrant(for: state, transport: transport)
+        let baseGrant = try Self.sessionGrant(for: state, transport: transport)
+        // A capability the person approved **into this session** is part of its grant from then on.
+        // Merged here rather than kept as a second grant: `sessionGrant` stays the one place a grant
+        // is *shaped*, and an approval only adds to the capabilities it already chose.
+        let grant = SessionGrant(
+            capabilities: baseGrant.capabilities.union(sessions.approvedCapabilities(for: sessionID)),
+            profileID: baseGrant.profileID,
+            transport: baseGrant.transport
+        )
         let request = PolicyRequest(
             tool: name,
             capability: capability,
@@ -492,7 +627,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             // a security rule that passes its own tests and protects nothing, which is the failure
             // mode this codebase keeps finding. `open_tab` carries a URL for the same reason:
             // opening a local file is the same reach as navigating to one.
-            targetURL: arguments["url"].flatMap(URL.init(string:))
+            targetURL: targetURL
         )
 
         // The request carries no page content and cannot: see `PolicyRequest`. A decision that could
@@ -504,25 +639,35 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             audit(name, arguments, outcome: .denied, transport: transport)
             throw PolicyDenial.denied(missing: missing, reason: reason)
         case .requireConfirmation(let reason):
-            // Nothing consumes this yet: no shipped tool is an irreversible verb, and L3 is its own
-            // layer (§12). Refusing is the fail-closed reading; it becomes a prompt when the first
-            // such verb exists.
-            audit(name, arguments, outcome: .denied, transport: transport)
-            throw PolicyDenial.confirmationRequired(reason: reason)
+            // **L3, consumed for the first time.** §12 puts these verbs behind a person's decision and
+            // the engine has modelled that since the boundary landed — but nothing ever asked, so the
+            // branch failed closed. It now asks, through the same blocking mechanism a page read uses,
+            // and only an explicit `.approved` proceeds. Every other answer is the existing denial,
+            // audited as denied: `.cancelled` is "no answer is coming", not consent.
+            switch try askPerson(permission: capability, reason: reason, sessionID: sessionID) {
+            case .approved:
+                // Recorded so the approval outlives this call: the session's grant now holds the
+                // capability, which is what `capabilities` reports and what a later call is judged
+                // against. It is still recorded even though rule 4 will ask again for an L3 verb —
+                // the grant must be truthful, and "held but still asked" is the L3 rule working.
+                sessions.approve(capability, for: sessionID)
+            case .answer, .denied, .cancelled:
+                audit(name, arguments, outcome: .denied, transport: transport)
+                throw PolicyDenial.confirmationRequired(reason: reason)
+            }
         }
 
         let result: ToolResult
         do {
-            result = try dispatch(name, arguments: arguments, state: state, as: grant)
+            result = try dispatch(
+                name, arguments: arguments, state: state, as: grant, sessionID: sessionID
+            )
         } catch {
             audit(name, arguments, outcome: .failed, transport: transport)
             throw error
         }
         audit(name, arguments, outcome: .allowed, transport: transport)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return String(data: try encoder.encode(result), encoding: .utf8) ?? "{}"
+        return result
     }
 
     // MARK: Authorization inputs
@@ -598,7 +743,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             transport: transport,
             tool: tool,
             argumentsDigest: AuditEntry.digest(tool: tool, arguments: arguments),
-            targetIDs: targetIDs(in: arguments),
+            targetIDs: Self.targetIDs(in: arguments),
             outcome: outcome
         )
         do {
@@ -611,8 +756,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// Ids only, and only ones the catalogue already validated. An id is app-assigned and
     /// prefix-checked at the boundary, so no page can author one — which is why ids are recorded
     /// verbatim while argument *values* are only ever digested.
-    private func targetIDs(in arguments: [String: String]) -> [String] {
+    private static func targetIDs(in arguments: [String: String]) -> [String] {
         arguments.filter { $0.key.hasSuffix("_id") }.values.sorted()
+    }
+
+    /// The same extraction, as the activity contract's `SidebarItemID`s.
+    ///
+    /// **One extraction for the activity list and the audit log, on purpose.** The person's "what did
+    /// it touch" and the investigator's "what did it touch" must not be able to disagree, so this is
+    /// ``targetIDs(in:)`` mapped rather than a second filter with its own idea of which keys count.
+    /// The contract calls these tab ids and the extraction is by key suffix, so a call naming a
+    /// `window_id` yields that id too; that is the audit log's existing rule, and changing it here
+    /// would make the two records disagree about the same call.
+    private static func targetItemIDs(in arguments: [String: String]) -> [SidebarItemID] {
+        targetIDs(in: arguments).map { SidebarItemID(rawValue: $0) }
     }
 
     // MARK: Dispatch
@@ -638,7 +795,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         _ name: String,
         arguments: [String: String],
         state: AgentSurfaceState,
-        as grant: SessionGrant
+        as grant: SessionGrant,
+        sessionID: String
     ) throws -> ToolResult {
         let profile = grant.profileID
         func windowID() throws -> WindowID? {
@@ -902,6 +1060,93 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 note: "Moved to the \(rawTier) group."
             )
 
+        // MARK: The conversation verbs
+        //
+        // §8's other direction: the agent asks the person, and the call **blocks** until they answer
+        // in the browser. The blocking is the same mechanism a page read uses — this connection's
+        // thread waits on the main actor — so there is one concurrency model in this file, not two.
+
+        case "ask_user":
+            guard let question = arguments["question"] else { throw ToolArgumentError.missing("question") }
+            let options = try Self.decodeOptions(arguments["options"])
+            let reply = try askPerson(
+                AgentRequest(
+                    kind: .question,
+                    prompt: question,
+                    options: options,
+                    sessionID: sessionID
+                )
+            )
+            // An answer is returned verbatim: it is the person's words, and this surface has no
+            // business rewriting them. Anything that is not an answer means no answer arrived, which
+            // the caller is told explicitly (`cancelled`) rather than as an empty string it might
+            // mistake for consent to proceed.
+            if case .answer(let text) = reply {
+                result = ToolResult(
+                    tool: "ask_user",
+                    provenance: .appState,
+                    data: Self.encode(AskUserPayload(answer: text, isCancelled: false)),
+                    note: "The person's answer, verbatim."
+                )
+            } else {
+                result = ToolResult(
+                    tool: "ask_user",
+                    provenance: .appState,
+                    data: Self.encode(AskUserPayload(answer: nil, isCancelled: true)),
+                    note: "No answer is coming: the person dismissed the request or the session ended."
+                )
+            }
+
+        case "request_permission":
+            guard
+                let rawCapability = arguments["capability"],
+                let capability = SessionGrant.Capability(rawValue: rawCapability)
+            else {
+                throw ToolArgumentError.unknownValue(
+                    "capability", arguments["capability"] ?? "(missing)"
+                )
+            }
+            let reason = arguments["reason"]
+            let reply = try askPerson(
+                AgentRequest(
+                    kind: .permission,
+                    // `prompt` is the reason for a permission, by the contract's own doc: the person
+                    // reads *why* before deciding. When the agent gave no reason, say what it is
+                    // asking for in our own words rather than showing an empty card.
+                    prompt: reason ?? "This session is asking to be allowed '\(capability.rawValue)'.",
+                    capability: capability.rawValue,
+                    reason: reason,
+                    sessionID: sessionID
+                )
+            )
+            let approved: Bool
+            if case .approved = reply {
+                // The same recording `requireConfirmation` does: an approval is a fact about the
+                // session, so it outlives the call that asked for it.
+                sessions.approve(capability, for: sessionID)
+                approved = true
+            } else {
+                approved = false
+            }
+            result = ToolResult(
+                tool: "request_permission",
+                provenance: .appState,
+                data: Self.encode(PermissionPayload(approved: approved)),
+                note: approved
+                    ? "The person approved '\(capability.rawValue)'; it is on this session's grant now."
+                    : "The person did not approve '\(capability.rawValue)'; the grant is unchanged."
+            )
+
+        case "report_activity":
+            guard let status = arguments["status"] else { throw ToolArgumentError.missing("status") }
+            reportStatus(status, sessionID: sessionID)
+            result = ToolResult(
+                tool: "report_activity",
+                provenance: .appState,
+                data: "{}",
+                note: "Recorded as the agent's own claim about what it is doing."
+            )
+
         default:
             throw ToolCallError.unknownTool(name)
         }
@@ -1092,6 +1337,230 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return try DispatchQueue.main.sync { try MainActor.assumeIsolated { try body(actionPerformer) } }
     }
 
+    // MARK: Activity reporting and the person's answers
+
+    /// How long a person has to answer a question or a permission before the surface reports that no
+    /// answer is coming.
+    ///
+    /// Five minutes: long enough for someone who stepped away to come back, short enough that an
+    /// agent's process is never parked indefinitely on a card that was missed. A timeout is reported
+    /// as `.cancelled` — the contract's word for "no answer is coming" — never as a silent hang and
+    /// never as consent.
+    private static let userRequestTimeoutMs = 300_000
+
+    /// How many audit lines are replayed as history when a session connects. A window, not the whole
+    /// log: the list is a *view* for a person, and the file remains the complete record.
+    private static let historyLimit = 50
+
+    /// A session became nameable, at `initialize`. Opens it for the person and replays recent history.
+    ///
+    /// Opened here rather than at `accept` because this is the first moment the client has a name: a
+    /// session the person cannot name is a session the activity list cannot usefully show, and the
+    /// contract has no "rename" call — so the alternative would be announcing it twice for one id.
+    private func sessionDidInitialize(id: String, name: String?) {
+        guard let state = currentState(), let profileID = state.workspace.agentProfileID else {
+            // No agent profile means the surface cannot serve this session at all; reporting one would
+            // put a session in the list that can do nothing. Fail closed, exactly as the grant does.
+            return
+        }
+        let resolvedName = name ?? "Agent"
+        let startedAt = Date()
+        guard sessions.open(id: id, name: resolvedName, profileID: profileID, startedAt: startedAt) else {
+            return
+        }
+        let info = AgentSessionInfo(
+            id: id, name: resolvedName, profileID: profileID, startedAt: startedAt
+        )
+        report { $0.agentDidOpenSession(info) }
+
+        // History is replayed once, at connect, from the durable log, so a surface opened mid-life is
+        // not empty. Read from disk rather than from the in-memory ring: `record` mutates that ring
+        // from other threads, and a replay is exactly the read that must not race a write.
+        let history = AuditLog.load(from: auditLog.fileURL)
+            .recent(limit: Self.historyLimit)
+            .map { Self.activityEntry(from: $0) }
+        report { $0.agentDidLoadHistory(history) }
+    }
+
+    /// A session ended, however it ended: a disconnect, `DELETE`, the idle reap, or the kill switch.
+    private func sessionDidEnd(id: String) {
+        guard sessions.close(id: id) != nil else { return }
+        report { $0.agentDidCloseSession(id: id) }
+    }
+
+    /// A replayed audit line as the activity list shows it.
+    ///
+    /// The audit log records the **transport**, not a session id — it was written before sessions were
+    /// tracked — so a replayed entry carries `""` rather than borrowing the loading session's id. An id
+    /// it never had would attribute an old action to a session that did not do it, which is the one
+    /// thing an activity list must not do.
+    private static func activityEntry(from entry: AuditEntry) -> AgentActivityEntry {
+        AgentActivityEntry(
+            at: entry.timestamp,
+            tool: entry.tool,
+            targetItemIDs: entry.targetIDs.map { SidebarItemID(rawValue: $0) },
+            sessionID: "",
+            outcome: AgentActivityOutcome(rawValue: entry.outcome.rawValue) ?? .failed
+        )
+    }
+
+    /// What a failed call becomes in the activity list.
+    ///
+    /// A policy denial — including `confirmationRequired` — is `.denied`, not `.failed`: the browser
+    /// refused on purpose, and §5's rule that "blocked must not look like failed" applies to the
+    /// person's list as much as to an agent's tool result.
+    private static func outcome(for error: Error) -> AgentActivityOutcome {
+        error is PolicyDenial ? .denied : .failed
+    }
+
+    private func reportBegin(tool: String, targetItemIDs: [SidebarItemID], sessionID: String, id: UUID) {
+        report { reporter in
+            reporter.agentDidBegin(
+                AgentInFlightAction(
+                    id: id, tool: tool, targetItemIDs: targetItemIDs, sessionID: sessionID
+                )
+            )
+        }
+    }
+
+    private func reportEnd(
+        tool: String,
+        targetItemIDs: [SidebarItemID],
+        sessionID: String,
+        id: UUID,
+        outcome: AgentActivityOutcome
+    ) {
+        report { reporter in
+            reporter.agentDidEnd(
+                AgentActivityEntry(
+                    id: id, at: Date(), tool: tool, targetItemIDs: targetItemIDs,
+                    sessionID: sessionID, outcome: outcome
+                )
+            )
+        }
+    }
+
+    private func reportStatus(_ text: String, sessionID: String) {
+        report { reporter in
+            reporter.agentDidReportStatus(AgentStatusUpdate(sessionID: sessionID, text: text))
+        }
+    }
+
+    /// Runs one reporting method on the main actor, from whichever queue asked.
+    ///
+    /// `sync` rather than `async`, for a reason the person can see: an activity entry must be in the
+    /// list *before* the tool result leaves, or the list can show "ended" before "began" and the next
+    /// call can overtake the last one's report. The hop blocks this connection's thread for one short
+    /// main-actor method — never the main actor itself — and this thread is already the one that waits
+    /// (`currentState`, `performAction`, `blockingMainActorRead`). A nil reporter is the normal headless
+    /// case, so it is checked before hopping rather than after.
+    private func report(_ body: @escaping @Sendable @MainActor (any AgentActivityReporting) -> Void) {
+        guard activityReporter != nil else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { [weak self] in
+                guard let reporter = self?.activityReporter else { return }
+                body(reporter)
+            }
+        } else {
+            DispatchQueue.main.sync { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let reporter = self?.activityReporter else { return }
+                    body(reporter)
+                }
+            }
+        }
+    }
+
+    /// Blocks this connection's thread on the person's answer, or on the timeout.
+    ///
+    /// The same shape as ``blockingMainActorRead`` — semaphore plus a main-actor hop, refused on the
+    /// main thread — because a second concurrency model in one file is a second set of failure modes.
+    /// The one difference is the timeout: a page read has a page that will answer or not, while a
+    /// question has a *person* who may have walked away, so the wait has to end on its own.
+    ///
+    /// After a timeout the `Task` calling the reporter is left parked: the reporter owns the
+    /// continuation and the contract has no way to withdraw a card. A later answer is written into a
+    /// box nobody reads and discarded — which is why the agent has already been told "no answer is
+    /// coming" instead of the call waiting for one.
+    private func blockingMainActorRequest(
+        timeoutMs: Int,
+        _ body: @escaping @MainActor () async -> AgentRequestReply
+    ) throws -> AgentRequestReply {
+        guard !Thread.isMainThread else { throw ToolCallError.readOnMainThread }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = OneShotResult<AgentRequestReply>()
+        _ = DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                Task { @MainActor in
+                    let reply = await body()
+                    box.value = .success(reply)
+                    semaphore.signal()
+                }
+            }
+        }
+
+        if semaphore.wait(timeout: .now() + .milliseconds(timeoutMs)) == .timedOut {
+            return .cancelled
+        }
+        guard let result = box.value else { return .cancelled }
+        return (try? result.get()) ?? .cancelled
+    }
+
+    /// Asks the person, and returns their answer. With no reporter there is nobody to ask, and
+    /// `.cancelled` is the honest answer — never a fabricated approval and never a blocked connection
+    /// waiting on a card that does not exist.
+    private func askPerson(_ request: AgentRequest) throws -> AgentRequestReply {
+        guard let reporter = activityReporter else { return .cancelled }
+        return try blockingMainActorRequest(timeoutMs: Self.userRequestTimeoutMs) {
+            await reporter.agentRequests(request)
+        }
+    }
+
+    /// The permission request `requireConfirmation` raises. `prompt` carries the reason, which is what
+    /// the contract says a permission's prompt *is*; `reason` repeats it because that is the field the
+    /// UI shows beside the approve/deny controls.
+    private func askPerson(
+        permission capability: SessionGrant.Capability,
+        reason: String,
+        sessionID: String
+    ) throws -> AgentRequestReply {
+        try askPerson(
+            AgentRequest(
+                kind: .permission,
+                prompt: reason,
+                capability: capability.rawValue,
+                reason: reason,
+                sessionID: sessionID
+            )
+        )
+    }
+
+    /// `ask_user`'s `options`, from the string the catalogue validated.
+    ///
+    /// The catalogue checked that it parses as an array of strings, so a failure here is the two layers
+    /// disagreeing rather than a caller's mistake; it is reported as a bad value rather than silently
+    /// treated as "no options", because a question that quietly loses its choices is worse than one
+    /// that says it could not read them.
+    private static func decodeOptions(_ raw: String?) throws -> [String] {
+        guard let raw else { return [] }
+        guard
+            let data = raw.data(using: .utf8),
+            let parsed = try? JSONSerialization.jsonObject(with: data),
+            let options = parsed as? [String]
+        else {
+            throw ToolArgumentError.unknownValue("options", raw)
+        }
+        return options
+    }
+
+    private static func encode<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     // MARK: Discovery
 
     private func chooseSocketPath() -> String {
@@ -1204,6 +1673,41 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 /// describe a relationship that is already exactly one write followed by one read.
 private final class OneShotResult<T: Sendable>: @unchecked Sendable {
     var value: Result<T, Error>?
+}
+
+// MARK: - Conversation payloads
+
+/// `ask_user`'s result: the answer, or an explicit "no answer is coming".
+///
+/// The cancelled shape is `{"answer": null, "cancelled": true}` and the answered one is
+/// `{"answer": "<text>"}`. That asymmetry is deliberate and is why this encodes itself: a cancelled
+/// question must say `answer` is *null* rather than omit it, because a missing key reads as "this
+/// shape has no answer field" instead of "there was no answer"; and an answered question must not
+/// carry `"cancelled": false`, which would invite a caller to branch on a field that is only
+/// meaningful in the negative case.
+private struct AskUserPayload: Encodable {
+    var answer: String?
+    var isCancelled: Bool
+
+    private enum CodingKeys: String, CodingKey { case answer, cancelled }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let answer {
+            try container.encode(answer, forKey: .answer)
+        } else {
+            try container.encodeNil(forKey: .answer)
+        }
+        if isCancelled {
+            try container.encode(true, forKey: .cancelled)
+        }
+    }
+}
+
+/// `request_permission`'s result. One boolean, because "denied" and "no answer" are the same thing to
+/// a caller that must not proceed either way — the reason they differ is for the person, not the agent.
+private struct PermissionPayload: Encodable {
+    var approved: Bool
 }
 
 // MARK: - AgentEventReporting

@@ -297,5 +297,14 @@ extension PolicyEngine {
         // session cannot ask to act on a page without holding this, and cannot reach a tab it does not own.
         "click": .actPage,
         "type_text": .actPage,
+        // The conversation verbs (AGENT-SURFACE.md §8, human-in-the-loop). All three are one reach —
+        // talking to the person — so all three need one capability, `ask:user`: the authority to
+        // interrupt the person, which is separate from the authority to drive the browser. `ask_user`
+        // and `request_permission` block on the person's answer, and `report_activity` tells them what
+        // the agent says it is doing; none of the three acts on the browser, and `request_permission`
+        // can only *ask* for an authority — the person is what grants it, never the capability itself.
+        "ask_user": .askUser,
+        "request_permission": .askUser,
+        "report_activity": .askUser,
     ]
 }

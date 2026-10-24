@@ -744,7 +744,7 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(object["read_only"] as? Bool, false,
                        "the surface can act, so it must not claim to be read-only")
         XCTAssertEqual(object["capabilities"] as? [String],
-                       ["act:page", "act:tabs(own)", "read:page", "read:sidebar"])
+                       ["act:page", "act:tabs(own)", "ask:user", "read:page", "read:sidebar"])
 
         let names = try XCTUnwrap((object["tools"] as? [[String: Any]])?.compactMap { $0["name"] as? String })
         for verb in ["open_tab", "close_tab", "navigate", "click", "type_text", "pin_tab", "move_tab", "get_page_text"] {

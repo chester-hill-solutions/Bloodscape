@@ -128,7 +128,7 @@ struct LoopbackHTTPTransportTests {
             ),
             events: events,
             tools: ToolCatalog.readOnly,
-            call: { name, arguments in
+            call: { name, arguments, _ in
                 calls(name)
                 return "{\"called\":\"\(name)\",\"args\":\(arguments.count)}"
             }

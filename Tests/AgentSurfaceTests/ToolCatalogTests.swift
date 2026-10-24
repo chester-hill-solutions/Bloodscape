@@ -39,19 +39,21 @@ final class ToolCatalogTests: XCTestCase {
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Eleven, and five of them are page tools.** `get_page_text` was written alongside the acting verbs
+    /// **Fourteen, and six of them are page tools.** `get_page_text` was written alongside the acting verbs
     /// and held back while it could only fail — its engine read is asynchronous and the call path is not.
     /// It leads the list now, for two reasons: reading before acting is the order a caller should work
     /// in, and its capability is `read:page` rather than `act:*`. `get_distilled_dom` follows it as the
     /// second read (the page's structure) and `get_element_handles` as the third (the page's addressable
     /// elements), all on the same console channel and the same `read:page` authority. `wait_for_selector`
     /// is the fourth: the same reach, asked repeatedly until the element appears. Then `click` and
-    /// `type_text` put those handles to use under `act:page`. That is why
+    /// `type_text` put those handles to use under `act:page`. The last three are the conversation verbs
+    /// (§8): `ask_user`, `request_permission` and `report_activity`, all under `ask:user`. That is why
     /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
         "get_page_text", "get_distilled_dom", "get_element_handles", "wait_for_selector",
         "click", "type_text", "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+        "ask_user", "request_permission", "report_activity",
     ]
 
     /// The arguments each acting verb is documented to accept. Used to prove the happy path validates
@@ -68,6 +70,12 @@ final class ToolCatalogTests: XCTestCase {
         "close_tab": ["tab_id": "si_1"],
         "pin_tab": ["tab_id": "si_1", "pinned": "true"],
         "move_tab": ["tab_id": "si_1", "to": "pinned"],
+        // `options` is a **string holding a JSON array**, not a JSON array: the transport passes every
+        // argument as a scalar (`MCPServer`), so the tool's wire shape has to be a string and the
+        // catalogue parses it once at the boundary. See `ToolCatalog.optionList`.
+        "ask_user": ["question": "Which tab?", "options": #"["Yes","No"]"#],
+        "request_permission": ["capability": "navigate:file", "reason": "to read a local file"],
+        "report_activity": ["status": "Reading the page"],
     ]
 
     private func actingDescriptor(_ name: String) throws -> ToolDescriptor {
@@ -264,10 +272,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: The acting verbs (M5b)
 
-    func testTheCatalogueBeyondReadOnlyIsExactlyTheseElevenInContractOrder() {
+    func testTheCatalogueBeyondReadOnlyIsExactlyTheseFourteenInContractOrder() {
         XCTAssertEqual(
             Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
-            "an extra or renamed verb changes what an agent may do; this pass ships exactly these eleven"
+            "an extra or renamed verb changes what an agent may do; this pass ships exactly these fourteen"
         )
         XCTAssertEqual(
             ToolCatalog.acting.map(\.name), actingNames,
@@ -333,17 +341,18 @@ final class ToolCatalogTests: XCTestCase {
     }
 
     /// The pane structure SP7 exposes rides in payloads that already exist; it adds **no tool**, and
-    /// this pins that. The served count is **22 of 22 declared** since `type_text` stopped being withheld
-    /// (that measurement is named on `testTypeTextIsServedAndTheWithheldSetIsEmpty`) — a number a change to
-    /// the surface must move deliberately rather than by accident.
+    /// this pins that. The served count is **25 of 25 declared** since `type_text` stopped being withheld
+    /// and the three conversation verbs landed (that measurement is named on
+    /// `testTypeTextIsServedAndTheWithheldSetIsEmpty`) — a number a change to the surface must move
+    /// deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 22,
-            "22 tools are declared (11 read-only + 11 acting)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 25,
+            "25 tools are declared (11 read-only + 14 acting)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 22,
-            "all 22 are served: SP7 reports the arrangement and shares inside existing payloads, and the last withheld verb types now, so a change here is a new tool arriving unannounced"
+            ToolCatalog.all.count, 25,
+            "all 25 are served: SP7 reports the arrangement and shares inside existing payloads, and the last withheld verb types now, so a change here is a new tool arriving unannounced"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -397,6 +406,9 @@ final class ToolCatalogTests: XCTestCase {
             "wait_for_selector": ["tab_id", "selector"],
             "click": ["tab_id", "handle"],
             "type_text": ["tab_id", "handle", "text"],
+            "ask_user": ["question"],
+            "request_permission": ["capability"],
+            "report_activity": ["status"],
             ]
         XCTAssertEqual(Set(expected.keys), Set(actingNames))
         for (name, required) in expected {

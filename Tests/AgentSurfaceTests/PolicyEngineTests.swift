@@ -259,12 +259,13 @@ final class PolicyEngineTests: XCTestCase {
 
     // MARK: The acting verbs — the first verbs that change the browser
 
-    /// The ten acting verbs' mappings, kept as a literal so a drift in the engine fails here rather
+    /// The fourteen acting verbs' mappings, kept as a literal so a drift in the engine fails here rather
     /// than passing silently. A tool whose capability is missing is a verb nothing authorizes, which is
     /// a verb that walks around the boundary; a tool mapped to the wrong capability is a verb and its
     /// authority drifted apart. This is the same contract as ``expectedToolCapabilities``, applied to
-    /// the verbs that change the browser instead of the ones that read it — and, like that one, closure
-    /// is asserted against the catalogue itself, not against this list.
+    /// the verbs that change the browser (and the three that talk to the person) instead of the ones
+    /// that read it — and, like that one, closure is asserted against the catalogue itself, not against
+    /// this list.
     private let expectedActingToolCapabilities: [String: SessionGrant.Capability] = [
         "open_tab": .actTabsOwn,
         "navigate": .actTabsOwn,
@@ -277,6 +278,12 @@ final class PolicyEngineTests: XCTestCase {
         "wait_for_selector": .readPage,
         "click": .actPage,
         "type_text": .actPage,
+        // The conversation verbs. One capability for all three: asking the person, asking for a
+        // capability, and saying what you are doing are one reach — talking to the person — and none
+        // of them touches the browser.
+        "ask_user": .askUser,
+        "request_permission": .askUser,
+        "report_activity": .askUser,
     ]
 
     func testEveryActingToolMapsToExactlyOneCapability() {
@@ -431,9 +438,10 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(missing, .navigateFile)
     }
 
-    /// An end-to-end pass over the acting grant: every one of the ten verbs it is minted for is
+    /// An end-to-end pass over the acting grant: every one of the fourteen verbs it is minted for is
     /// allowed, with a normal URL for `navigate`. This is the mirror of
-    /// ``testTheReadOnlyGrantAllowsEveryShippedTool`` for the verbs that change the browser.
+    /// ``testTheReadOnlyGrantAllowsEveryShippedTool`` for the verbs that change the browser and the
+    /// three that talk to the person.
     func testTheActingGrantAllowsEveryActingVerbItCovers() {
         let acting = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
         let calls: [(tool: String, capability: SessionGrant.Capability, url: URL?)] = [
@@ -447,12 +455,15 @@ final class PolicyEngineTests: XCTestCase {
             ("get_element_handles", .readPage, nil),
             ("click", .actPage, nil),
             ("type_text", .actPage, nil),
+            ("ask_user", .askUser, nil),
+            ("request_permission", .askUser, nil),
+            ("report_activity", .askUser, nil),
         ]
         for call in calls {
             XCTAssertEqual(
                 engine.evaluate(request(call.tool, call.capability, url: call.url), grant: acting),
                 .allow,
-                "\(call.tool) is one of the ten the acting grant is minted for, so it must work without further escalation"
+                "\(call.tool) is one of the fourteen the acting grant is minted for, so it must work without further escalation"
             )
         }
     }

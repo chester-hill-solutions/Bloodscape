@@ -370,12 +370,29 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     /// happened to look. Set by `AgentSurfaceHost`; nil in every test that does not care.
     public var onSessionsChanged: (@Sendable () -> Void)?
 
+    /// Called when a session sends `initialize`, with the id the transport gave it and the name the
+    /// client gave itself (or `nil`). This is the moment a session becomes *nameable* to the person,
+    /// which is why the surface reports it as opened here rather than when the socket was accepted.
+    public var onSessionInitialize: (@Sendable (String, String?) -> Void)?
+
+    /// Called when a live session ends, however it ends — `DELETE`, the idle reap, or the kill switch.
+    ///
+    /// Every one of those paths is a place the person's activity list would otherwise keep showing a
+    /// session that is gone, which is why the callback lives on the server that owns the table rather
+    /// than on whichever caller happened to end it.
+    public var onSessionEnded: (@Sendable (String) -> Void)?
+
     private let configuration: Configuration
     private let validator: HTTPRequestValidator
     private let sessions: HTTPSessionTable
     private let identity: MCPServer.Identity
     private let tools: [ToolDescriptor]
-    private let call: MCPServer.CallHandler
+    /// The tool-call handler, carrying the **session id** the call arrived under.
+    ///
+    /// The id is part of a call's context rather than the tool's arguments: it is what the activity
+    /// seam attributes a call to, and it is assigned by the transport, so a tool cannot name another
+    /// session's id. Passing it here is what keeps one source of truth for "which session is this".
+    private let call: @Sendable (String, [String: String], String?) throws -> String
     /// Where the open `GET /mcp` streams live. Required rather than optional: with the events channel
     /// implemented, a server with no broadcaster would have to answer `GET /mcp` with a refusal, which
     /// is the "half-open socket" the roadmap rejected — so there is no such state to represent.
@@ -395,7 +412,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         identity: MCPServer.Identity = .init(name: "crab-browser", version: "0.1", tools: true),
         events: AgentEventBroadcaster,
         tools: [ToolDescriptor],
-        call: @escaping MCPServer.CallHandler
+        call: @escaping @Sendable (String, [String: String], String?) throws -> String
     ) throws {
         self.configuration = configuration
         self.identity = identity
@@ -490,7 +507,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         isListening = false
         listenSource?.cancel()
         listenSource = nil
-        sessions.endAll()
+        endAllSessions()
         // And the streams, or the kill switch would leave open sockets that a client is still reading
         // — "ended every session" has to include the channel each session was carried on.
         events.unsubscribeAll()
@@ -503,10 +520,22 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     /// connected" rather than implying it did something.
     @discardableResult
     public func disconnectAllClients() -> Int {
-        let ended = sessions.endAll()
+        let ended = sessions.liveSessionIDs
+        endAllSessions()
         events.unsubscribeAll()
-        if ended > 0 { onSessionsChanged?() }
-        return ended
+        if !ended.isEmpty { onSessionsChanged?() }
+        return ended.count
+    }
+
+    /// Ends every session and announces each id.
+    ///
+    /// `HTTPSessionTable.endAll` returns only a count, and a count cannot be turned back into ids
+    /// after the fact — so the ids are captured first and each is reported. That is what keeps the
+    /// person's activity list from showing a session the kill switch has already ended.
+    private func endAllSessions() {
+        let ended = sessions.liveSessionIDs
+        sessions.endAll()
+        for id in ended { onSessionEnded?(id) }
     }
 
     private func acceptOne() {
@@ -556,8 +585,12 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         // Idle sessions are reaped **before** the request is judged, so a slot freed by a dead client
         // is available to this one rather than surfacing as a phantom 429. `SECURITY-REVIEW.md` SR-3;
         // the reap is a mutation, which is why the validator's `policy(for:)` read stays pure and this
-        // lives here.
-        if sessions.reap() > 0 { onSessionsChanged?() }
+        // lives here. The ids are captured first because the table reports a count, not the ids.
+        let liveBeforeReap = sessions.liveSessionIDs
+        if sessions.reap() > 0 {
+            for id in liveBeforeReap.subtracting(sessions.liveSessionIDs) { onSessionEnded?(id) }
+            onSessionsChanged?()
+        }
 
         // L0's transport half: the four non-negotiables, then the session rules. Every request walks
         // through here, including `healthz` — which needs no token but still needs an allowed `Host`,
@@ -583,7 +616,10 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
             // Ending the session must end its stream too: a `DELETE` that left a live stream attached
             // would be revocation in name only, and this is the one place the two are known together.
             events.unsubscribe(sessionID: sessionID)
-            if ended { onSessionsChanged?() }
+            if ended {
+                onSessionEnded?(sessionID)
+                onSessionsChanged?()
+            }
             return ended
                 ? HTTPResponse(status: 204)
                 : refusal(.noSuchSession)
@@ -648,7 +684,17 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         // A fresh server per request, because it is stateless by construction and sharing one would
         // mean sharing its channel handlers across connections — mutable state with no purpose.
         let capture = LineCapture()
-        let server = MCPServer(identity: identity, tools: tools, call: call)
+        // The session id is captured *by value* before the closures are built: it is part of each
+        // call's context and of the handshake that names the session, and neither closure may read a
+        // variable that a later line could still change.
+        let callSessionID = effectiveSessionID
+        let server = MCPServer(identity: identity, tools: tools) { [weak self] name, arguments in
+            try self?.call(name, arguments, callSessionID) ?? "{}"
+        }
+        server.onInitialize = { [weak self] clientName in
+            guard let callSessionID else { return }
+            self?.onSessionInitialize?(callSessionID, clientName)
+        }
         server.attach(capture)
         server.receive(line, from: capture)
 

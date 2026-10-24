@@ -306,6 +306,34 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to move: its durable `si_*` id (preferred) or a live `tb_*` handle."},"to":{"type":"string","enum":["favourites","pinned","unpinned"],"description":"Which group the tab should end up in."}},"required":["tab_id","to"]}"#,
             returnsPageContent: false
         ),
+        // MARK: The conversation verbs
+        //
+        // `AGENT-SURFACE.md` §8 turns the surface around to face the person: `ask_user` and
+        // `request_permission` **block the tool call** until the person answers in the browser, and
+        // `report_activity` lets the agent say what it is doing without waiting. All three need
+        // `ask:user` and nothing else — none of them touches the browser.
+        ToolDescriptor(
+            name: "ask_user",
+            title: "Ask the person",
+            summary: "Ask the person a question and wait for their answer.",
+            inputSchema: #"{"type":"object","properties":{"question":{"type":"string","description":"The question. Shown to the person as text and never executed."},"options":{"type":"string","description":"Optional choices, as a JSON array of strings (for example `[\"Yes\",\"No\"]`). When present the person picks one; when absent they answer in their own words. The answer comes back verbatim. It is a *string* holding JSON, not a JSON array, because the transport passes every argument as a scalar (`MCPServer`)."}},"required":["question"]}"#,
+            // The answer is the person's words, not a page's, so nothing here is page-authored.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "request_permission",
+            title: "Request a capability",
+            summary: "Ask the person to grant this session a capability, and wait for their decision.",
+            inputSchema: #"{"type":"object","properties":{"capability":{"type":"string","description":"The capability's wire name, for example 'navigate:file' or 'execute:javascript'. A name that is not a capability is refused."},"reason":{"type":"string","description":"Why you need it, in your own words. Shown beside the approve and deny controls."}},"required":["capability"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "report_activity",
+            title: "Report activity",
+            summary: "Tell the person, in your own words, what you are doing.",
+            inputSchema: #"{"type":"object","properties":{"status":{"type":"string","description":"A short human-readable status — what you are doing now. Shown as your claim, never as something the browser observed."}},"required":["status"]}"#,
+            returnsPageContent: false
+        ),
         // `get_page_text` now leads this group — a *read* among verbs, which is the right place for it
         // twice over: its capability is `read:page`, and there is no case for acting before you have
         // read. It was held back while it could only fail (its engine read is asynchronous and the
@@ -490,6 +518,30 @@ public enum ToolCatalog {
 
         case "move_tab":
             return validateMoveTab(arguments)
+
+        case "ask_user":
+            return requireString("question", arguments["question"])
+                .flatMap { question in
+                    optionList("options", arguments["options"]).map { options in
+                        var normalised: [String: String] = ["question": question]
+                        if let options { normalised["options"] = options }
+                        return normalised
+                    }
+                }
+
+        case "request_permission":
+            return requireString("capability", arguments["capability"])
+                .flatMap { capability in
+                    guard SessionGrant.Capability(rawValue: capability) != nil else {
+                        return .failure(.unknownValue("capability", capability))
+                    }
+                    var normalised: [String: String] = ["capability": capability]
+                    if let reason = trimmed(arguments["reason"]) { normalised["reason"] = reason }
+                    return .success(normalised)
+                }
+
+        case "report_activity":
+            return requireString("status", arguments["status"]).map { ["status": $0] }
 
         default:
             // The server rejects an unknown tool before it reaches here, so this is the typed
@@ -724,7 +776,35 @@ public enum ToolCatalog {
     /// validity is the page's own `querySelector` to answer, and the wait reports an invalid selector at
     /// once rather than spending its budget on a syntax error.
     private static func requireSelector(_ field: String, _ raw: String?) -> Result<String, ToolArgumentError> {
+        requireString(field, raw)
+    }
+
+    /// A required non-empty string that is neither an identifier nor a closed-set value: a question,
+    /// a capability name or a status line. Trimmed, so whitespace cannot satisfy it, and otherwise kept
+    /// exactly as the caller wrote it — none of these is a value whose content we get to rewrite.
+    private static func requireString(_ field: String, _ raw: String?) -> Result<String, ToolArgumentError> {
         guard let value = trimmed(raw) else { return .failure(.missing(field)) }
+        return .success(value)
+    }
+
+    /// The `options` argument of `ask_user`, kept as a **string holding a JSON array**.
+    ///
+    /// The wire form is forced rather than chosen: the transport reduces every argument to a scalar
+    /// (`MCPServer`), and the catalogue's rule is that a container argument is refused rather than
+    /// stringified — so `ask_user` cannot receive a JSON array as an array. It is therefore a string
+    /// that must parse as an array of strings, and this is where that is checked: at the boundary,
+    /// once, so a malformed value is a typed refusal and not a decode failure inside the tool. The
+    /// string is passed through unchanged — order is meaningful, because it is the order the person
+    /// sees the choices in — so the tool parses the bytes the caller sent rather than a re-encoding
+    /// that could have reordered them.
+    private static func optionList(_ field: String, _ raw: String?) -> Result<String?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        guard
+            let data = value.data(using: .utf8),
+            (try? JSONSerialization.jsonObject(with: data)) as? [String] != nil
+        else {
+            return .failure(.unknownValue(field, value))
+        }
         return .success(value)
     }
 

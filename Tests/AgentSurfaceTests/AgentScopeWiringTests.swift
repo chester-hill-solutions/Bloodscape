@@ -60,7 +60,7 @@ struct AgentScopeWiringTests {
             "the grant must name the agent's profile — building it from defaultProfileID is precisely SR-1"
         )
         #expect(grant.profileID != user, "binding to the user's profile is the inversion this fixes")
-        #expect(grant.capabilities == [.readSidebar, .readPage, .actTabsOwn, .actPage])
+        #expect(grant.capabilities == [.readSidebar, .readPage, .actTabsOwn, .actPage, .askUser])
     }
 
     // MARK: SR-9 — history is scoped by the same profile the grant names

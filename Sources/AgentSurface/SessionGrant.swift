@@ -29,6 +29,16 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         /// tab verbs are — the boundary ``actTabsOwn`` draws — so it widens *what* a session may do to its
         /// own page, not *whose* pages it can reach.
         case actPage = "act:page"
+        /// Ask the **person**: the three conversation tools — `ask_user`, `request_permission` and
+        /// `report_activity` (`AGENT-SURFACE.md` §8, human-in-the-loop).
+        ///
+        /// It is one capability for all three because they are one reach: talking to the person through
+        /// the app. Keeping it separate from the acting capabilities is the point — a session that may
+        /// drive its own tabs is not thereby a session that may interrupt the person, and vice versa:
+        /// a session that may only ask can change nothing on its own. `request_permission` is why this
+        /// is not read-only in `isReadOnly`'s sense below: an approval it records widens what a *later*
+        /// call may do, so a session holding it can end up changing the browser by the person's hand.
+        case askUser = "ask:user"
         case actSpaces = "act:spaces"
         /// Change which profile a session is using. This is the escalation that can reach the user's
         /// logged-in identity, which is why it is granted per session and never by default (§6,
@@ -95,6 +105,13 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     ///     so it adds no reach the grant did not already have; it widens *what* a session may do to its
     ///     own page, not *whose* pages it can reach. The verbs go through the engine's own input pipeline
     ///     so the page sees real input, and they have no undo entry because they change no browser state.
+    ///   * ``Capability/askUser`` — the authority to **ask the person** (`ask_user`,
+    ///     `request_permission`, `report_activity`). It is in the default grant because §8 makes
+    ///     human-in-the-loop a first-class part of the surface, not something a session has to be
+    ///     escalated into: an agent that cannot ask is an agent that cannot be supervised, and the
+    ///     person is already the one who let it connect. It can change nothing on its own — a question
+    ///     changes nothing, and a permission it asks for is the person's decision, not the capability's.
+    ///     See ``Capability/askUser`` for why it is nonetheless classified as mutating.
     ///
     /// Deliberately **not** held, each because it is an authority the user has to grant on purpose and
     /// none is implied by "may act": ``Capability/navigateFile`` (a file navigation is L3's and is a
@@ -104,7 +121,7 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     /// and ``Capability/netLocal``.
     public static func acting(profileID: EngineProfileID, transport: Transport) -> SessionGrant {
         SessionGrant(
-            capabilities: [.readSidebar, .readPage, .actTabsOwn, .actPage],
+            capabilities: [.readSidebar, .readPage, .actTabsOwn, .actPage, .askUser],
             profileID: profileID,
             transport: transport
         )
@@ -123,9 +140,14 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     /// exactly ``Capability/readSidebar`` or ``Capability/readPage``, and the two are the complement
     /// of this set. A capability added later must be classified here on purpose — the alternative is
     /// that it defaults to "read", which is the dangerous direction to be wrong in.
+    ///
+    /// ``Capability/askUser`` is here although asking changes nothing *by itself*: an approval it
+    /// records widens the session's grant, so a grant holding it is not read-only in the sense
+    /// ``isReadOnly`` promises. Classifying it as a read would make that summary a lie, which is the
+    /// exact failure ``isReadOnly`` was fixed for once already.
     public static let mutating: Set<Capability> = [
         .actTabsOwn, .actTabsAny, .actPage, .actSpaces,
-        .actProfile, .navigateFile, .executeScript, .download, .netLocal,
+        .actProfile, .navigateFile, .executeScript, .download, .netLocal, .askUser,
     ]
 
     /// Whether this session can only read. True when it holds no ``mutating`` capability.

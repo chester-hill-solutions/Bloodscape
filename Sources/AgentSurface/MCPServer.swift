@@ -68,6 +68,14 @@ public final class MCPServer {
     private let call: CallHandler
     private let toolNames: Set<String>
 
+    /// Called when a client sends `initialize`, with the name it gave itself in
+    /// `params.clientInfo.name` (`nil` when it gave none).
+    ///
+    /// The transport uses it to *name* a session for the person; this server never interprets it, and
+    /// it never reaches a decision — it is the client's label for itself, not a credential. That
+    /// distinction is §11's rule applied to the handshake: an agent's own words are shown, not trusted.
+    public var onInitialize: (@Sendable (String?) -> Void)?
+
     public init(identity: Identity, tools: [ToolDescriptor], call: @escaping CallHandler) {
         self.identity = identity
         self.tools = tools
@@ -122,6 +130,10 @@ public final class MCPServer {
     private func respond(to request: MCPRequest, on channel: MCPChannel) {
         switch request.method {
         case "initialize":
+            // The name arrives *after* the transport has a connection, so this is how a session gets a
+            // human label rather than a bare id. Announced before the reply so the person sees "Claude
+            // Desktop connected" as the first thing, not a session that renames itself a moment later.
+            onInitialize?(Self.clientName(from: request.params))
             channel.send(MCPResponse.result(initializeResult(), id: request.id).jsonLine)
 
         case "ping":
@@ -142,6 +154,21 @@ public final class MCPServer {
         default:
             fail(.methodNotFound, "Unknown method: \(request.method)", id: request.id, on: channel)
         }
+    }
+
+    /// The client's self-reported name from `initialize`, if it gave one.
+    ///
+    /// Read defensively because it is *untrusted text crossing into a label the person reads*: a
+    /// missing field, a non-object `clientInfo`, or a name that is only whitespace all mean "no name",
+    /// and the transport falls back to a neutral one. It is never used to identify or authorize.
+    static func clientName(from params: MCPValue?) -> String? {
+        guard
+            case .object(let fields)? = params,
+            case .object(let clientInfo)? = fields["clientInfo"],
+            case .string(let name)? = clientInfo["name"]
+        else { return nil }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func initializeResult() -> MCPValue {
