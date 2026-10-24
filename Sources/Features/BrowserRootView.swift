@@ -28,7 +28,7 @@ public struct BrowserRootView: View {
                 HStack(spacing: 0) {
                     if controller.isSidebarVisible {
                         SidebarView(controller: controller)
-                            .frame(width: 232)
+                            .frame(width: 192)
                         Divider()
                     }
                     VStack(spacing: 0) {
@@ -326,17 +326,97 @@ public struct BrowserRootView: View {
     /// lets the **pane** scroll horizontally, so a 1280 px page can be examined beside a contained
     /// one. Only *horizontal* scrolling moves out here — vertical scrolling stays inside CEF, because
     /// an outer vertical scroll view would fight the page's own.
+    /// One pane: a compact identity strip, then the page at the width its mode asks for.
+    ///
+    /// The strip is the mockup's 28 pt row — title, ownership, origin, and the item's verbs — so the
+    /// page does not have to carry a second navigation bar. The width-mode scroll view wraps only
+    /// the page, not the strip, so a fixed-width page scrolls under a fixed identity row.
     @ViewBuilder
     private func paneView(_ pane: ContentPane) -> some View {
-        if let width = pane.widthMode.fixedWidth {
-            ScrollView(.horizontal) {
+        VStack(spacing: 0) {
+            paneIdentityStrip(pane)
+            Divider()
+
+            if let width = pane.widthMode.fixedWidth {
+                ScrollView(.horizontal) {
+                    paneContent(pane)
+                        .frame(width: width)
+                        .frame(maxHeight: .infinity)
+                }
+                .scrollIndicators(.visible)
+            } else {
                 paneContent(pane)
-                    .frame(width: width)
-                    .frame(maxHeight: .infinity)
             }
-            .scrollIndicators(.visible)
-        } else {
-            paneContent(pane)
+        }
+    }
+
+    /// What this pane is showing, who it belongs to, where it came from, and its verbs.
+    private func paneIdentityStrip(_ pane: ContentPane) -> some View {
+        let item = controller.item(pane.itemID)
+        let isActive = pane.id == controller.activePane?.id
+        let profile = controller.workspace
+            .spaceContaining(item: pane.itemID)
+            .flatMap { controller.workspace.profile($0.profileID) }
+        let host = item?.url?.host()
+
+        return HStack(spacing: 6) {
+            Image(systemName: "globe")
+                .font(.system(size: 10))
+                .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                .frame(width: 14)
+
+            Text(item.map { controller.displayTitle(for: $0) } ?? "—")
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if let profile {
+                Text(profile.isAgentProfile ? "Agent" : "You")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary, in: Capsule())
+            }
+
+            Spacer(minLength: 4)
+
+            if let host, !host.isEmpty {
+                Text(host)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            if let item {
+                Menu {
+                    ItemContextMenu(
+                        item: item,
+                        tier: { controller.activeSpace?.tier(of: item.id) ?? .unpinned },
+                        registry: controller.registry,
+                        context: { controller.commandContext }
+                    ) { command in
+                        controller.perform(command, target: item.id)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .help("Tab actions")
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(isActive ? Color.accentColor.opacity(0.07) : Color.clear)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(isActive ? Color.accentColor : .clear)
+                .frame(height: 1.5)
         }
     }
 
@@ -350,11 +430,6 @@ public struct BrowserRootView: View {
             controller.makeTab(for: pane.itemID, in: container, bounds: bounds)
         }
         .id(pane.itemID)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(pane.id == controller.activePane?.id ? Color.accentColor : .clear)
-                .frame(height: 2)
-        }
         // A brand-new tab renders `about:blank` — a white rectangle with no affordance of any kind,
         // which is the only state in the app that looks broken while working exactly as designed.
         // Non-interactive, so it can never intercept a click meant for the page.
@@ -546,7 +621,7 @@ public struct BrowserRootView: View {
     }
 
     private var statusBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             // With the sidebar hidden nothing else on screen names the space — and "which instance am
             // I in?" is exactly the question a person has after hiding it.
             if !controller.isSidebarVisible, let space = controller.activeSpace {
@@ -558,7 +633,7 @@ public struct BrowserRootView: View {
 
             Circle()
                 .fill(controller.panes.contains { controller.live($0.itemID).isLoading } ? .orange : .green)
-                .frame(width: 8, height: 8)
+                .frame(width: 7, height: 7)
 
             Text(
                 controller.panes.isEmpty
@@ -567,31 +642,15 @@ public struct BrowserRootView: View {
             )
             .foregroundStyle(.secondary)
 
-            Divider().frame(height: 10)
-
-            ForEach(controller.panes) { pane in
-                HStack(spacing: 5) {
-                    if pane.id == controller.activePane?.id {
-                        Image(systemName: "smallcircle.filled.circle").foregroundStyle(Color.accentColor)
-                    }
-                    Text(controller.item(pane.itemID).map { controller.displayTitle(for: $0) } ?? "—")
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    // Only worth stating when it is *not* the default, and the status bar is the one
-                    // strip that is always visible — so a pane left at 1280 px says so.
-                    if pane.widthMode != .contain {
-                        Text(pane.widthMode.label)
-                            .foregroundStyle(.tertiary)
-                    }
-                    if controller.live(pane.itemID).isLoading {
-                        Text("\(Int(controller.live(pane.itemID).progress * 100))%")
-                            .foregroundStyle(.secondary)
-                    }
-                    if controller.live(pane.itemID).failure != nil {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                    }
-                }
-                .frame(maxWidth: 220, alignment: .leading)
+            // The per-pane titles now live in each pane's identity strip, so this strip names only
+            // the active one — the mockup's rule that the bottom bar reports the session, not every
+            // tab.
+            if let active = controller.activeItem {
+                Divider().frame(height: 10)
+                Text(controller.displayTitle(for: active))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 260, alignment: .leading)
             }
 
             Spacer()
@@ -632,6 +691,6 @@ public struct BrowserRootView: View {
         }
         .font(.caption)
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .frame(height: 36)
     }
 }

@@ -36,7 +36,9 @@ public struct OmniboxBar: View {
     private var isSecure: Bool { Omnibox.isSecure(controller.activeItem?.url) }
 
     public var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
+            chromeButton("sidebar.left", "cmd.toggleSidebar", help: "Show/Hide Sidebar")
+
             navButton("chevron.backward", "cmd.back", enabled: context.canGoBack)
             navButton("chevron.forward", "cmd.forward", enabled: context.canGoForward)
             navButton(
@@ -75,16 +77,33 @@ public struct OmniboxBar: View {
             .padding(.vertical, 5)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
 
-            Button {
-                controller.perform(CommandID("cmd.newTab"))
+            chromeButton(
+                "rectangle.split.1x2",
+                "cmd.addSplitView",
+                help: "Duplicate the active tab into a new pane",
+                enabled: context.hasActiveTab
+            )
+
+            Menu {
+                Button("History") { controller.perform(CommandID("cmd.viewHistory")) }
+                Button("Downloads") { controller.perform(CommandID("cmd.viewDownloads")) }
+                Divider()
+                Button("Toggle Split Orientation") { controller.perform(CommandID("cmd.toggleSplitOrientation")) }
+                Button("Close Split Pane") { controller.perform(CommandID("cmd.closeSplitPane")) }
+                Divider()
+                Button("Keyboard Shortcuts") { controller.perform(CommandID("cmd.essentialKeyboardShortcuts")) }
+                Button("Settings…") { controller.perform(CommandID("cmd.preferences")) }
             } label: {
-                Image(systemName: "plus")
+                Image(systemName: "ellipsis")
+                    .frame(width: 22)
             }
-            .help("New tab")
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .help("More")
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .frame(height: 42)
         .onAppear { installEscapeMonitor() }
         .onDisappear {
             if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
@@ -153,5 +172,23 @@ public struct OmniboxBar: View {
                 .foregroundStyle(enabled ? .primary : .tertiary)
         }
         .disabled(!enabled)
+    }
+
+    /// A toolbar button that names a command, for the controls that are not back/forward/reload.
+    private func chromeButton(
+        _ symbol: String,
+        _ command: String,
+        help: String,
+        enabled: Bool = true
+    ) -> some View {
+        Button {
+            controller.perform(CommandID(command))
+        } label: {
+            Image(systemName: symbol)
+                .frame(width: 22)
+                .foregroundStyle(enabled ? .primary : .tertiary)
+        }
+        .disabled(!enabled)
+        .help(help)
     }
 }

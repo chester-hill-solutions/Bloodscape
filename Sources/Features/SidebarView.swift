@@ -1,11 +1,12 @@
+import AppKit
 import BaseKit
 import SwiftUI
 
 /// The sidebar: spaces, and their items in three tiers.
 ///
-/// This is the first place M1's domain model becomes visible. The three tiers come straight from
-/// `Arc.sdef`'s `location` enum (`topApp | pinned | unpinned`), and the ordering is the model's
-/// ordering — the view does not sort or regroup anything.
+/// The layout follows the coop mockup: a compact ~192 pt rail with one space header, a row of
+/// favourites, the pinned/tabs lists, a new-tab row, and a small footer (archive, settings, space
+/// dots). The model still decides the ordering and grouping — the view does not sort or regroup.
 public struct SidebarView: View {
     private let controller: BrowserController
 
@@ -20,12 +21,13 @@ public struct SidebarView: View {
             if let space = controller.activeSpace {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            section("Favourites", space.topApps, .topApp)
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            favouritesRow(space.topApps)
                             section("Pinned", space.pinned, .pinned)
                             section("Tabs", space.unpinned, .unpinned)
+                            newTabRow
                         }
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 4)
                     }
                     // The scroll position lives here, so the controller only says *when* to bring
                     // the active row into view (`revealRequestToken`). Nothing to scroll to when no
@@ -50,7 +52,9 @@ public struct SidebarView: View {
         .background(.regularMaterial)
     }
 
-    /// The space switcher.
+    // MARK: Space header
+
+    /// The space switcher, in the mockup's one compact row: the app mark, the space name, a chevron.
     ///
     /// This used to be a *label*: the active space's name plus a count of how many existed, with no
     /// way to change space except a keyboard shortcut — and the only interactive space control in the
@@ -58,64 +62,125 @@ public struct SidebarView: View {
     /// as separate instances. Now it is a menu, and because a space owns its panes it switches the
     /// whole context rather than only the list.
     private var spaceHeader: some View {
-        Menu {
-            ForEach(controller.window?.spaces ?? []) { space in
-                Button {
-                    controller.select(space: space.id)
-                } label: {
-                    // A checkmark rather than an absence: the active space has to be *visible* in the
-                    // list, or the menu shows where you could go but not where you are.
-                    if space.id == controller.activeSpace?.id {
-                        Label(space.title, systemImage: "checkmark")
-                    } else {
-                        Text(space.title)
+        HStack(spacing: 7) {
+            // The app mark sits **outside** the `Menu` label: inside it, an `NSImage` renders at its
+            // intrinsic size and stretched the header to ~100 pt.
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 18, height: 18)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+            Menu {
+                ForEach(controller.window?.spaces ?? []) { space in
+                    Button {
+                        controller.select(space: space.id)
+                    } label: {
+                        // A checkmark rather than an absence: the active space has to be *visible* in the
+                        // list, or the menu shows where you could go but not where you are.
+                        if space.id == controller.activeSpace?.id {
+                            Label(space.title, systemImage: "checkmark")
+                        } else {
+                            Text(space.title)
+                        }
                     }
                 }
-            }
-            Divider()
-            Button("New Space…") { controller.perform(CommandID("cmd.newSpace")) }
-        } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.7))
-                    .frame(width: 8, height: 8)
-                Text(controller.activeSpace?.title ?? "—")
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if let window = controller.window, window.spaces.count > 1 {
-                    Text("\(window.spaces.count) spaces")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                Divider()
+                Button("New Space…") { controller.perform(CommandID("cmd.newSpace")) }
+                Button("New Private Space…") { controller.perform(CommandID("cmd.newIncognitoWindow")) }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(controller.activeSpace?.title ?? "—")
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
                 }
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("Space: \(controller.activeSpace?.title ?? "—")")
+            .accessibilityHint("Switches to another space, or creates one")
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        // The label is custom content, so state what this control *is* for anyone not reading the
-        // pixels. Measured need: the AX title of this pop-up was the space name alone ("Space 3"),
-        // which says where you are but not that it is a control you can change that with.
-        .accessibilityLabel("Space: \(controller.activeSpace?.title ?? "—")")
-        .accessibilityHint("Switches to another space, or creates one")
-        .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
     }
+
+    // MARK: Favourites
+
+    /// The favourite tier as a compact icon row, the way the mockup does it.
+    ///
+    /// It is still the same `topApps` list — the tier is not a separate model — but a row of icons
+    /// keeps four bookmarks from consuming four full rows and leaves the vertical space for the
+    /// pinned/tabs lists. A tooltip carries the title a person would otherwise read.
+    @ViewBuilder
+    private func favouritesRow(_ items: [SidebarItem]) -> some View {
+        if !items.isEmpty {
+            HStack(spacing: 5) {
+                ForEach(items.prefix(5)) { item in
+                    Button {
+                        controller.select(item: item.id)
+                    } label: {
+                        icon(for: item, isActive: controller.activePane?.itemID == item.id)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                controller.activePane?.itemID == item.id
+                                    ? Color.accentColor.opacity(0.14)
+                                    : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(controller.displayTitle(for: item))
+                    .contextMenu {
+                        contextMenu(for: item, tier: .topApp)
+                    }
+                }
+
+                if items.count > 5 {
+                    Menu {
+                        ForEach(items.dropFirst(5)) { item in
+                            Button(controller.displayTitle(for: item)) {
+                                controller.select(item: item.id)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 22)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
+        }
+    }
+
+    // MARK: Sections
 
     @ViewBuilder
     private func section(_ title: String, _ items: [SidebarItem], _ tier: SidebarTier) -> some View {
         if !items.isEmpty {
             Text(title.uppercased())
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(.tertiary)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
                 .padding(.top, 10)
-                .padding(.bottom, 2)
+                .padding(.bottom, 3)
 
             ForEach(items) { item in
                 row(item, tier: tier)
@@ -130,10 +195,11 @@ public struct SidebarView: View {
         return Button {
             controller.select(item: item.id)
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 icon(for: item, isActive: isActive)
 
                 Text(controller.displayTitle(for: item))
+                    .font(.system(size: 12))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .foregroundStyle(isActive ? .primary : .secondary)
@@ -143,14 +209,14 @@ public struct SidebarView: View {
                 if controller.live(item.id).isLoading {
                     ProgressView()
                         .controlSize(.mini)
-                        .scaleEffect(0.6)
+                        .scaleEffect(0.55)
                 }
                 if isShown {
                     Circle().fill(Color.accentColor.opacity(0.8)).frame(width: 5, height: 5)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
             .contentShape(Rectangle())
             .background(isActive ? Color.accentColor.opacity(0.14) : .clear)
         }
@@ -160,21 +226,27 @@ public struct SidebarView: View {
         // reveal command has a specific row to bring into view.
         .id(item.id)
         .contextMenu {
-            ItemContextMenu(
-                item: item,
-                // Asked at display time so the verbs never go stale (see `ItemContextMenu`).
-                tier: { controller.activeSpace?.tier(of: item.id) ?? tier },
-                // The one registry and the live context, so a pane verb's availability is the same
-                // answer ⌘K gives rather than a second copy of the rule.
-                registry: controller.registry,
-                context: { controller.commandContext }
-            ) { command in
-                // The target travels with the closure, so a menu opened on a background tab acts
-                // on *that* tab rather than on whichever pane happens to be active.
-                controller.perform(command, target: item.id)
-            }
+            contextMenu(for: item, tier: tier)
         }
     }
+
+    private func contextMenu(for item: SidebarItem, tier: SidebarTier) -> some View {
+        ItemContextMenu(
+            item: item,
+            // Asked at display time so the verbs never go stale (see `ItemContextMenu`).
+            tier: { controller.activeSpace?.tier(of: item.id) ?? tier },
+            // The one registry and the live context, so a pane verb's availability is the same
+            // answer ⌘K gives rather than a second copy of the rule.
+            registry: controller.registry,
+            context: { controller.commandContext }
+        ) { command in
+            // The target travels with the closure, so a menu opened on a background tab acts on
+            // *that* tab rather than on whichever pane happens to be active.
+            controller.perform(command, target: item.id)
+        }
+    }
+
+    // MARK: Icons
 
     /// A favicon when the page offered one, otherwise a symbol for the item's kind.
     ///
@@ -195,9 +267,9 @@ public struct SidebarView: View {
                     fallback
                 }
             }
-            .frame(width: 16, height: 16)
+            .frame(width: 15, height: 15)
         } else {
-            fallback.frame(width: 16, height: 16)
+            fallback.frame(width: 15, height: 15)
         }
     }
 
@@ -210,39 +282,80 @@ public struct SidebarView: View {
         }
     }
 
-    private var footer: some View {
-        HStack(spacing: 8) {
-            Button {
-                controller.perform(CommandID("cmd.newTab"))
-            } label: {
+    // MARK: New tab + footer
+
+    private var newTabRow: some View {
+        Button {
+            controller.perform(CommandID("cmd.newTab"))
+        } label: {
+            HStack(spacing: 7) {
                 Image(systemName: "plus")
+                    .font(.system(size: 10, weight: .medium))
+                Text("New tab")
+                    .font(.system(size: 12))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 8)
+        .help("New tab in this space")
+    }
+
+    /// The mockup's footer: archive count, settings, and one dot per space.
+    ///
+    /// The archive button restores the last closed tab rather than opening a list, because there is
+    /// no archive view in this build; the tooltip says so instead of implying one.
+    private var footer: some View {
+        HStack(spacing: 9) {
+            Button {
+                controller.perform(CommandID("cmd.reopenClosedTab"))
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "archivebox")
+                    if !controller.workspace.archive.isEmpty {
+                        Text("\(controller.workspace.archive.count)")
+                    }
+                }
             }
             .buttonStyle(.plain)
-            .help("New tab in this space")
+            .disabled(controller.workspace.archive.isEmpty)
+            .help("Restore the last archived tab")
 
             Button {
-                controller.perform(CommandID("cmd.newSpace"))
+                controller.perform(CommandID("cmd.preferences"))
             } label: {
-                Image(systemName: "plus.rectangle.portrait")
+                Image(systemName: "gearshape")
             }
             .buttonStyle(.plain)
-            .help("New space — its own tabs and its own panes")
+            .help("Settings")
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            if !controller.workspace.archive.isEmpty {
-                Button {
-                    controller.perform(CommandID("cmd.reopenClosedTab"))
-                } label: {
-                    Label("\(controller.workspace.archive.count)", systemImage: "archivebox")
-                        .labelStyle(.titleAndIcon)
-                        .font(.caption)
+            HStack(spacing: 4) {
+                ForEach(controller.window?.spaces ?? []) { space in
+                    Button {
+                        controller.select(space: space.id)
+                    } label: {
+                        Circle()
+                            .fill(
+                                space.id == controller.activeSpace?.id
+                                    ? Color.accentColor
+                                    : Color.secondary.opacity(0.3)
+                            )
+                            .frame(width: 5, height: 5)
+                    }
+                    .buttonStyle(.plain)
+                    .help(space.title)
                 }
-                .buttonStyle(.plain)
-                .help("Restore the last archived tab")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
     }
 }
