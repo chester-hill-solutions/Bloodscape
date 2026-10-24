@@ -526,6 +526,11 @@ final class CefEngineTab: EngineTab {
             }
             var slot = { found: false };
             if (el) {
+              // Bring it into the viewport before measuring. `getBoundingClientRect` is
+              // viewport-relative, so a below-the-fold element would otherwise report a point
+              // outside the view and the click would land on nothing — the field measured exactly
+              // that at y=1334 on a page whose viewport was shorter.
+              try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) {}
               var box = boxOf(el);
               if (box) slot = { found: true, role: roleOf(el), box: box };
             }

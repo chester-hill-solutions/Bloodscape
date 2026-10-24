@@ -96,7 +96,7 @@ through the window's own delivery of an `NSEvent` (the route a real keystroke ta
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 939 tests
+./scripts/check.sh                      # engine seam + build + 938 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

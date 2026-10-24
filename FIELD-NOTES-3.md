@@ -319,15 +319,17 @@ record the build under test.
 | **F2** — read loop works | unchanged | confirmed again on the scratch build |
 | **F3** — are denials audited? | **Measured: yes** | `navigate` to `file:///etc/hosts` was denied (`navigate:file`), and the scratch `audit.jsonl` contains `{"outcome":"denied","tool":"navigate","transport":"stdio",…}`. |
 | **F4** — concurrent `crab exec` race | **Fixed** | The CLI retries the one-client refusal (5 attempts, 100–500 ms backoff). Five concurrent pairs of `crab exec list_tabs` all returned data; none reported "the browser closed the connection". `crab help` now says the browser accepts one client at a time. |
-| **F5** — `click` reports success, delivers nothing | **Fixed at the gate** | The model-side check was a proxy. `AgentPageActionError.notFrontmost` now refuses `click`/`type_text` when the app is not frontmost or its window is hidden; the check is injectable (`BrowserController.isInputPresented`) and covered by `AgentPageActionTests.notFrontmostIsRefused`. The old false success is no longer reachable. |
+| **F5** — `click` reports success, delivers nothing | **Fixed by removing the proxy gate** | The gate was the bug: an agent's tabs live in the offscreen host, and CEF's host input API reaches them regardless of app activation. `notDisplayed`/`notFrontmost` are gone; `click`/`type_text` act on the session's own tabs wherever they are. The element box is also scrolled into view before measuring, so a below-the-fold handle no longer produces a point outside the view. **Measured:** with the app `frontmost=false` and the tab offscreen, `click` produced `clicked:1`, `type_text` produced `typed:hello`, and the below-the-fold button produced `below:1`. |
 | **F6** — `crab` not on PATH | **Fixed** | `scripts/install-cli.sh` builds and symlinks `crab` and `crab-mcp` into `~/.local/bin` (or `CRAB_BIN_DIR`), and prints the PATH line. README's shell block starts there. |
 | **F7** — `open_tab` does not steal focus | unchanged | the good news stands |
 | **F8** — close archives | unchanged | |
 | **F9** — stale `DevToolsActivePort` | **Fixed; verified** | With CDP off, the app removes the file at launch. Verified on the scratch build: present before launch, absent after. |
 | **F10** — `type_text` dating | **Resolved by the rebuild** | The fresh build's `crab tools` contains `type_text`; the old running image's 21-name catalogue omitted it. The mtime contradiction was a stale-image artefact, not a source disagreement. |
 
-**Still not established:** whether `click` actually reaches a page when CrabApp *is* frontmost and
-the tab is displayed. The fix makes the not-frontmost case an honest refusal; it does not prove the
-positive case. That needs a deliberate frontmost test, which is the operator's screen to give.
+**Established since the first follow-up:** background driving works. The fixture test ran with the app
+explicitly not frontmost and the agent's tab in the offscreen host; both verbs landed, and the
+below-the-fold case proved the scroll fix. The remaining limit is non-ASCII/IME typing, documented in
+`AgentPageActing`.
 
-Committed as `a5b78d8`. The gate is 939 tests (666 XCTest + 273 swift-testing), all passing.
+Committed as `a5b78d8` (the first pass) and the background-driving change that follows it. The gate is
+939 tests (666 XCTest + 273 swift-testing), all passing.

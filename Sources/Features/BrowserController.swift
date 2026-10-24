@@ -261,20 +261,6 @@ public final class BrowserController {
         agentCursor = AgentCursorState(itemID: itemID, point: point, tool: tool)
     }
 
-    /// Whether the app is actually presenting a window that can receive input.
-    ///
-    /// The **screen half** of the page-action precondition. `agentActableTab` already checks the model
-    /// half — the tab is the selected tab of a pane in the active space — and the field measured that
-    /// the two can disagree: with another application frontmost, the model check passed, `click`
-    /// reported `"Clicked the element."`, and the page received nothing. A closure rather than a direct
-    /// `NSApp` read so the gate is testable without an active `NSApplication`; production reads AppKit.
-    public var isInputPresented: () -> Bool = {
-        // `NSApp` is nil only outside an application (the unit-test process). Treat that as "not the
-        // field's question" rather than crashing; a test that exercises the gate sets this explicitly.
-        guard let app = NSApp else { return true }
-        return app.isActive && app.windows.contains { $0.isVisible && !$0.isMiniaturized }
-    }
-
     /// Announces an acting verb that succeeded (§8), routed by the tab's profile like every other event.
     ///
     /// Fail closed: a tab whose profile cannot be resolved produces no event, rather than one aimed at a
@@ -2841,7 +2827,9 @@ extension BrowserController: AgentPageActing {
     }
 
     /// The preconditions every page action shares, in the order that gives the most useful answer first:
-    /// the item must exist, be the session's own, be a page, have a live browser, and be **displayed**.
+    /// the item must exist, be the session's own, be a page, and have a live browser. It does **not**
+    /// need to be displayed, and the app does not need to be frontmost: an agent's tabs live in the
+    /// offscreen host, and CEF's host input API is addressed to the browser rather than the OS window.
     ///
     /// Extracted so the two verbs cannot drift apart in *which* tab they consider actable — the failure
     /// that would make typing reach somewhere clicking could not.
@@ -2852,30 +2840,10 @@ extension BrowserController: AgentPageActing {
         // A tab with no browser is refused, not given one — the same decision the reads make, and for the
         // same reason: this capability does not include making the browser fetch anything.
         guard let tab = tabsByItem[itemID] else { throw AgentPageActionError.noBrowser(itemID) }
-        // The display precondition, and it is **only** for acting. CEF delivers synthetic input only to a
-        // web view it is presenting, so input sent to a tab in another space — or to a *background* tab
-        // inside a displayed pane — is dropped by the renderer while the call reports success. That silent
-        // success is the bug this refuses. `isInAgentSpace` above resolved the item to a space, so the
-        // lookup below succeeds; it is reported rather than forced because a trap in a tool call is worse
-        // than a typed refusal.
-        guard let space = workspace.spaceContaining(item: itemID) else {
+        // A defensive lookup: `isInAgentSpace` already resolved a space, so this should not fail. It is
+        // reported rather than forced because a trap in a tool call is worse than a typed refusal.
+        guard workspace.spaceContaining(item: itemID) != nil else {
             throw AgentPageActionError.foreignItem(itemID)
-        }
-        // The precise condition: the tab is the **selected tab of a pane** in the window's **active space**.
-        // A pane shows exactly one item, so "selected tab of a pane" is `pane.itemID`; both panes of a
-        // side-by-side split are in `content` and so both count as displayed. Reads deliberately skip this
-        // check — they work on non-displayed tabs, and refusing them there would remove capability for no
-        // reason (measured live, in the same session that found this bug).
-        let isDisplayed = window?.activeSpace?.content.contains(where: { $0.itemID == itemID }) ?? false
-        guard isDisplayed else {
-            throw AgentPageActionError.notDisplayed(itemID, spaceID: space.id, spaceTitle: space.title)
-        }
-        // The **screen** half, and the field is why it exists: the model can say "displayed" while the
-        // app is behind another application, and input then reaches nothing. Without this check the
-        // call reports success for an action that did not happen — the one failure mode this seam's
-        // own error vocabulary was built to refuse.
-        guard isInputPresented() else {
-            throw AgentPageActionError.notFrontmost(itemID)
         }
         return tab
     }

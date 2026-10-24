@@ -62,10 +62,11 @@ public struct AgentPageTyping: Sendable, Equatable {
 /// forever, and one that cannot tell "no such handle" from either will click into the void.
 ///
 /// It mirrors the read's vocabulary (`noSuchItem`, `foreignItem`, `notAPage`, `noBrowser`, `timedOut`)
-/// deliberately, because the preconditions are the same ones the read enforces, and adds two cases of its
-/// own: ``noSuchHandle(_:)`` for a handle the DOM no longer has, and ``notDisplayed(_:spaceID:spaceTitle:)``
-/// for a page the engine is not presenting — a precondition **only acting needs**, because a read works on
-/// a tab nothing is showing.
+/// deliberately, because the preconditions are the same ones the read enforces, and adds one case of its
+/// own: ``noSuchHandle(_:)`` for a handle the DOM no longer has. There is deliberately no
+/// "not displayed" or "not frontmost" case: an agent's tabs live in the offscreen host, and CEF's host
+/// input API is addressed to the browser rather than the OS window, so the person's focus is not a
+/// precondition for driving a page (measured: click and type both land with the app in the background).
 public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConvertible {
     case noSuchItem(SidebarItemID)
     /// The item exists but is in **someone else's** space — in practice, the user's. The action
@@ -89,34 +90,6 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
     /// found — and is never resolved to a guessed position. The repair is to re-read the handles, not to
     /// retry the same one.
     case noSuchHandle(String)
-    /// The tab's page is **not displayed**, so real input sent to it would be delivered to a renderer the
-    /// engine is not presenting — the call would report success and the page would receive nothing.
-    ///
-    /// The condition is precise: a tab receives input only when it is the **selected tab of a pane in the
-    /// window's active space**. A tab in a different space, and a *background* tab inside a displayed pane,
-    /// both fail it — while side-by-side panes in the active space both pass, because both are displayed.
-    ///
-    /// This is an error rather than a silent success — which is exactly what it used to be: the acting verbs
-    /// reported a handle, a role and a point while the page observed nothing. It is also the one page
-    /// precondition the reads deliberately do **not** share: a read works on a tab nothing is showing, so
-    /// restricting a read this way would remove capability for no reason.
-    ///
-    /// The repair belongs to a *person*, and that is the honest shape of it: this session has no verb that
-    /// takes the person's focus, so it cannot bring the tab forward itself. ``spaceID`` and ``spaceTitle``
-    /// name the space to bring forward, so a caller can say which one rather than only that it failed.
-    case notDisplayed(SidebarItemID, spaceID: SpaceID, spaceTitle: String)
-
-    /// The tab is displayed in the model, but the app/window is not presenting it — the app is not
-    /// frontmost, or its window is hidden or miniaturized.
-    ///
-    /// ``notDisplayed(_:spaceID:spaceTitle:)`` is the *model* half of the precondition; this is the
-    /// *screen* half. Both are needed, and the field measured why: with the tab selected in the active
-    /// space but another application frontmost, `click` returned `"Clicked the element."` and the page
-    /// received nothing. The model check passed; the screen check did not exist.
-    ///
-    /// The repair belongs to a person, exactly as `notDisplayed`'s does: this session has no verb that
-    /// takes the person's focus, so it cannot bring the app forward itself.
-    case notFrontmost(SidebarItemID)
 
     public var description: String {
         switch self {
@@ -128,10 +101,6 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
             "Tab \(id) is not a web page, so it has no elements to act on."
         case .noBrowser(let id):
             "Tab \(id) has no live browser yet — nothing has displayed it, and acting on a page will not create one. Navigate it first, then act on it."
-        case .notDisplayed(let id, let spaceID, let spaceTitle):
-            "Tab \(id) is not displayed, so input sent to it would reach nothing: the engine delivers input only to a pane's selected tab in the window's active space, and \(spaceID) (\"\(spaceTitle)\") is not showing it. Have the person bring that space and tab forward — this session deliberately has no verb that takes the person's focus."
-        case .notFrontmost(let id):
-            "Tab \(id) is displayed in the browser's model, but CrabScape is not frontmost (or its window is hidden), so input would reach nothing. Have the person bring CrabScape forward — this session deliberately has no verb that takes the person's focus."
         case .timedOut(let id):
             "Tab \(id) did not report the element's position in time. It may still be loading; try again, or reload it."
         case .noSuchHandle(let handle):
@@ -166,9 +135,12 @@ public protocol AgentPageActing: AnyObject {
     /// that resolves the handle. `clickCount` is 1 or 2 and selects a single or double click.
     ///
     /// Throws ``AgentPageActionError`` — `noSuchHandle` in particular when the page no longer carries the
-    /// handle, which is a *successful observation of absence*, never a click at a guessed position, and
-    /// `notDisplayed` when the tab is not the selected tab of a pane in the window's active space, which
-    /// is a refusal rather than a click that silently reaches a renderer the engine is not presenting.
+    /// handle, which is a *successful observation of absence*, never a click at a guessed position.
+    ///
+    /// Input goes through CEF's host API to the tab's **browser**, not through the OS window, so the app
+    /// does not need to be frontmost and the tab does not need to be displayed in a pane. That is what
+    /// makes background driving possible; it was measured with the app behind another application and
+    /// the tab in the offscreen host.
     func agentClick(itemID: SidebarItemID, handle: String, clickCount: Int) async throws -> AgentPageClick
 
     /// Types `text` into the element a handle addresses, one character at a time.
@@ -178,8 +150,9 @@ public protocol AgentPageActing: AnyObject {
     /// text it inserts are a single event on the platform this seam serves, so there is no separate
     /// character event to send; the backend that delivers the press is what inserts the text.
     ///
-    /// Throws ``AgentPageActionError`` exactly as ``agentClick(itemID:handle:clickCount:)`` does, including
-    /// `notDisplayed`: input is only delivered to a pane's selected tab in the window's active space.
+    /// Throws ``AgentPageActionError`` exactly as ``agentClick(itemID:handle:clickCount:)`` does. Like the
+    /// click, the key events reach the tab's browser rather than the OS window, so the app need not be
+    /// frontmost.
     ///
     /// **Two limits, stated rather than implied.** Non-ASCII input is not reliable — the character field is
     /// a single UTF-16 code unit, so a character outside the Basic Multilingual Plane cannot fit it, and

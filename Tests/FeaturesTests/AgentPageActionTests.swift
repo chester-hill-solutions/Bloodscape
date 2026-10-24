@@ -86,10 +86,6 @@ struct AgentPageActionTests {
             workspace: workspace,
             windowID: workspace.windows[0].id
         )
-        // The suite is about the model-side gate and the engine calls; the screen-side gate is
-        // exercised by its own test. Without this, the test process (no active NSApplication) would
-        // decide the app is not frontmost and refuse every successful-action case.
-        controller.isInputPresented = { true }
         return Harness(controller: controller, engine: engine, agentSpace: space.id, agentTab: agentTab.id)
     }
 
@@ -391,77 +387,51 @@ struct AgentPageActionTests {
         #expect(harness.engine.createdTabs.isEmpty, "a foreign refusal must not have touched the engine")
     }
 
-    // MARK: The display precondition — the bug D2 fixes
+    // MARK: Driving an offscreen tab
 
-    /// Acting in a space the window is not showing used to report success while the renderer received
-    /// nothing. It is now refused with a typed error that names the space, and **nothing is sent**.
-    @Test("both acting verbs refuse a tab whose space is not the active one, and send nothing")
-    func otherSpaceIsRefused() async throws {
+    /// The agent's tabs live in the offscreen host, so "displayed in a pane" is not a precondition for
+    /// driving them. This is the regression that matters: the old gate refused exactly the tabs an
+    /// agent owns. Both verbs must act with the agent's space *not* active.
+    @Test("both acting verbs act on a tab whose space the window is not showing")
+    func otherSpaceStillActs() async throws {
         let harness = makeController(placement: .otherSpaceShowing)
         giveTheTabABrowser(harness)
         let tab = harness.engine.createdTabs[0]
         tab.elementBoxSlots = [
-            EngineElementBoxSlot(found: true, role: "link", box: .init(x: 0, y: 0, width: 10, height: 10))
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
         ]
 
-        let expected = AgentPageActionError.notDisplayed(
-            harness.agentTab, spaceID: harness.agentSpace, spaceTitle: "Agent"
+        let click = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        let typing = try await harness.controller.agentTypeText(
+            itemID: harness.agentTab, handle: "eh_1", text: "ok"
         )
-        await #expect(throws: expected) {
-            _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
-        }
-        await #expect(throws: expected) {
-            _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_1", text: "x")
-        }
-        #expect(clickCalls(tab).isEmpty, "a tab in a background space must not receive a click")
-        #expect(typedCharacters(tab).isEmpty, "and must not receive typing")
+
+        #expect(click.point == EnginePoint(x: 5, y: 5))
+        #expect(typing.characterCount == 2)
+        #expect(clickCalls(tab).count == 2, "the click itself, plus the click that focuses typing")
+        #expect(typedCharacters(tab) == ["o", "k"])
     }
 
-    /// The second half of the precise condition: a **background tab inside a displayed pane** is not
-    /// displayed either. The space is active, but no pane is showing this tab.
-    @Test("a background tab inside a displayed pane is refused too")
-    func backgroundTabIsRefused() async throws {
+    /// The second shape: the agent's space is active but a *different* tab is in the pane. The tab under
+    /// test is still the session's own, so it acts.
+    @Test("both acting verbs act on a background tab inside a displayed pane")
+    func backgroundTabStillActs() async throws {
         let harness = makeController(placement: .backgroundTabInActiveSpace)
         giveTheTabABrowser(harness)
         let tab = harness.engine.createdTabs[0]
         tab.elementBoxSlots = [
-            EngineElementBoxSlot(found: true, role: "link", box: .init(x: 0, y: 0, width: 10, height: 10))
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
         ]
 
-        await #expect(throws: AgentPageActionError.notDisplayed(
-            harness.agentTab, spaceID: harness.agentSpace, spaceTitle: "Agent"
-        )) {
-            _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
-        }
-        #expect(clickCalls(tab).isEmpty)
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_1", text: "ok")
+
+        #expect(clickCalls(tab).count == 2)
+        #expect(typedCharacters(tab) == ["o", "k"])
     }
 
-    /// The **screen** half of the precondition: the model can say "displayed" while the app is behind
-    /// another application. The field measured the false success this refuses — `click` reported
-    /// `"Clicked the element."` and the page received nothing.
-    @Test("both acting verbs refuse a displayed tab when the app is not frontmost, and send nothing")
-    func notFrontmostIsRefused() async throws {
-        let harness = makeController(placement: .displayed)
-        giveTheTabABrowser(harness)
-        let tab = harness.engine.createdTabs[0]
-        tab.elementBoxSlots = [
-            EngineElementBoxSlot(found: true, role: "link", box: .init(x: 0, y: 0, width: 10, height: 10))
-        ]
-        harness.controller.isInputPresented = { false }
-
-        let expected = AgentPageActionError.notFrontmost(harness.agentTab)
-        await #expect(throws: expected) {
-            _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
-        }
-        await #expect(throws: expected) {
-            _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_1", text: "x")
-        }
-        #expect(clickCalls(tab).isEmpty, "a click must not be sent when the app cannot present it")
-        #expect(typedCharacters(tab).isEmpty, "and neither must typing")
-    }
-
-    /// The other side of the precondition, stated so a fix that simply refused everything would fail:
-    /// when the tab *is* the selected tab of a pane in the active space, both verbs act.
+    /// The other side, kept: the displayed placement still acts, so the change is a widening and not a
+    /// replacement.
     @Test("both acting verbs act when the tab is the selected tab of a pane in the active space")
     func displayedTabActs() async throws {
         let harness = makeController(placement: .displayed)
