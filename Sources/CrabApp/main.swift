@@ -23,7 +23,10 @@ import UI
 struct CrabMain: CefSwiftApp {
     @MainActor static var cefConfiguration: CefConfiguration {
         CefBackend.makeCefConfiguration(
-            .development(remoteDebugging: resolvedRemoteDebugging)
+            .development(
+                remoteDebugging: resolvedRemoteDebugging,
+                persistSessionCookies: persistSessionCookiesRequested
+            )
         )
     }
 
@@ -40,6 +43,17 @@ struct CrabMain: CefSwiftApp {
     @MainActor private static var cdpRequestedInSettings: Bool {
         SettingsStore.load(from: supportDirectory.appendingPathComponent("settings.json"))
             .settings.remoteDebuggingEnabled
+    }
+
+    /// Whether the persisted setting asks the engine to keep cookies and sessions across launches.
+    ///
+    /// Read here rather than through the controller for the same reason CDP is: CEF is configured
+    /// **before** `init()` runs, so the engine is up before there is a controller to ask. Defaults
+    /// to `true` for a settings file that predates the key — a browser that forgets logins is not
+    /// one a person can use daily.
+    @MainActor private static var persistSessionCookiesRequested: Bool {
+        SettingsStore.load(from: supportDirectory.appendingPathComponent("settings.json"))
+            .settings.persistSessionCookies
     }
 
     /// Whether the tier-2 agent HTTP listener runs: the environment asked for it, or the persisted
@@ -179,7 +193,10 @@ extension EngineConfiguration {
     /// `remoteDebugging` is a parameter with no default rather than a hard-coded `.ephemeral`: the
     /// decision belongs to the opt-in, and a default here would be one more place for it to drift
     /// back on without anyone asking.
-    static func development(remoteDebugging: RemoteDebugging) -> EngineConfiguration {
+    static func development(
+        remoteDebugging: RemoteDebugging,
+        persistSessionCookies: Bool
+    ) -> EngineConfiguration {
         let support = CrabMain.supportDirectory
 
         return EngineConfiguration(
@@ -188,7 +205,9 @@ extension EngineConfiguration {
             // 127.0.0.1:9222 while crab held [::1]:9222, so a client pointed at IPv4 drove Chrome.
             remoteDebugging: remoteDebugging,
             cacheRoot: support,
-            persistSessionCookies: false,
+            // On by default: a daily browser has to remember logins. The private space uses an
+            // in-memory profile regardless, so this only governs the ordinary profile.
+            persistSessionCookies: persistSessionCookies,
             // Ad-hoc signed development builds cannot use the sandbox, and cannot use the real
             // keychain without a modal prompt blocking launch. Both are consequences of the
             // missing signing identity — see SIGNING.md.

@@ -176,6 +176,20 @@ final class CommandRegistryTests: XCTestCase {
         }
     }
 
+    /// "New Incognito Window" is a private **space** in this single-window build. The historical id
+    /// is kept (`CommandID` is a contract) while the title tells the truth, and the command must not
+    /// still be declared unimplemented.
+    func testPrivateSpaceIsImplementedUnderTheHistoricalIncognitoID() {
+        let id = CommandID("cmd.newIncognitoWindow")
+        let command = CommandCatalog.all.first { $0.id == id }
+
+        XCTAssertEqual(command?.title, "New Private Space")
+        XCTAssertEqual(command?.category, .space)
+        XCTAssertEqual(command?.shortcut, KeyChord("n", [.command, .shift]))
+        XCTAssertFalse(CommandCatalog.isUnimplemented(id),
+                       "the command is performed, so it must not be declared unimplemented")
+    }
+
     /// Mute is a real command with no keyboard convention, so it deliberately claims no key.
     ///
     /// Asserted because "no shortcut" is a *decision* here, not an omission: a later hand adding one

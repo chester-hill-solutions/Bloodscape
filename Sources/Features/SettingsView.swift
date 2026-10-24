@@ -119,6 +119,14 @@ public struct SettingsView: View {
 
                 Divider()
 
+                Toggle("Keep me signed in across launches", isOn: $controller.settings.persistSessionCookies)
+
+                Text("Saves cookies and site sessions for the ordinary profile. Takes effect after relaunch. A private space always uses an in-memory profile and is never written to disk.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Divider()
+
                 hostList(
                     title: "Always blocked",
                     hosts: controller.settings.additionalBlockedHosts,

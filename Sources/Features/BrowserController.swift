@@ -1003,6 +1003,8 @@ public final class BrowserController {
 
         case "cmd.newSpace":
             newSpace()
+        case "cmd.newIncognitoWindow":
+            newPrivateSpace()
         case "cmd.nextSpace": cycleSpace(by: 1)
         case "cmd.previousSpace": cycleSpace(by: -1)
 
@@ -1276,7 +1278,13 @@ public final class BrowserController {
     /// agent's own space is normally shown by nothing, and the model explicitly allows a space with
     /// zero panes, so an agent may empty its own space without leaving the user looking at nothing.
     private func closePane(paneID: PaneID, enforcingLastPaneRule: Bool = true) {
-        if enforcingLastPaneRule {
+        // Resolved first, because the private space is the one place the last-pane rule does not
+        // apply: a space whose whole promise is "nothing survives" may be emptied, and the model
+        // already allows a space with zero panes.
+        let hosting = workspace.spaceContaining(pane: paneID)
+        let isPrivate = hosting.map { isPrivateProfile($0.profileID) } ?? false
+
+        if enforcingLastPaneRule && !isPrivate {
             // The product rule, applied to a user's intent: a window must keep something to show.
             // The model deliberately does not enforce this, because undo needs to reach zero.
             guard workspace.canClosePane(paneID) else {
@@ -1289,7 +1297,6 @@ public final class BrowserController {
         // space's list, and a pane can belong to a space nothing is showing — the agent's space, most
         // importantly. Looking it up in `panes` left that pane's engine browser alive: nothing visible
         // broke, which is exactly why a leaked browser is worth this much comment.
-        let hosting = workspace.spaceContaining(pane: paneID)
         // Resolved *before* the archive, because afterwards the item is gone from the sidebar and there
         // is no longer a space to name in the event.
         let closing = hosting?.content.first(where: { $0.id == paneID })?.itemID
@@ -1303,7 +1310,11 @@ public final class BrowserController {
             itemByTab[tab.id] = nil
         }
 
-        guard undoStack.perform(ClosePaneEdit(paneID: paneID), on: &workspace) else {
+        // A private space closes without archiving: an archive entry is workspace state that is
+        // written to disk, so archiving there would keep the URL the space exists to forget.
+        let archiving = !isPrivate
+
+        guard undoStack.perform(ClosePaneEdit(paneID: paneID, archiving: archiving), on: &workspace) else {
             note("Could not close that tab")
             return
         }
@@ -1314,11 +1325,20 @@ public final class BrowserController {
         // The **hosting** space's count, so a close in a background space does not report the active
         // space's pane count as though that were what changed.
         let remaining = hosting.flatMap { workspace.space($0.id)?.content.count } ?? panes.count
-        note("Archived — \(remaining) pane\(remaining == 1 ? "" : "s") left")
+        note(archiving
+            ? "Archived — \(remaining) pane\(remaining == 1 ? "" : "s") left"
+            : "Closed — \(remaining) pane\(remaining == 1 ? "" : "s") left")
     }
 
     private func restoreLastArchived() {
         guard let archived = workspace.archive.last, let spaceID = activeSpace?.id else { return }
+        // A private space must not adopt a tab from the archive: the restored tab would be dropped
+        // on quit (private spaces are never persisted), so the archive entry would be consumed and
+        // the tab lost. Refuse instead of silently destroying it.
+        guard !isPrivateProfile(workspace.space(spaceID)?.profileID ?? defaultProfileID) else {
+            note("Cannot restore a tab into a private space")
+            return
+        }
         if workspace.restoreArchived(archived.id, into: spaceID) {
             persist()
             note("Restored “\(archived.item.title)”")
@@ -1352,7 +1372,10 @@ public final class BrowserController {
             itemByTab[tab.id] = nil
         }
 
-        guard undoStack.perform(ClearUnpinnedTabsEdit(spaceID: spaceID), on: &workspace) else {
+        guard undoStack.perform(
+            ClearUnpinnedTabsEdit(spaceID: spaceID, archiving: !isPrivateProfile(space.profileID)),
+            on: &workspace
+        ) else {
             note("Could not clear unpinned tabs")
             return
         }
@@ -1375,6 +1398,60 @@ public final class BrowserController {
         select(space: spaceID)
         note("Created Space \(count + 1)")
     }
+
+    /// Opens (or reuses) the private space.
+    ///
+    /// A private space is a space whose profile is **incognito**: the engine gives it an in-memory
+    /// request context, so its cookies, storage and history are gone at quit. This is the
+    /// single-window equivalent of an incognito window — the model already makes a space the unit
+    /// that owns a profile, tabs and panes, so no second window is needed to get the isolation.
+    ///
+    /// It reuses an existing private space rather than opening a second one, matching the one
+    /// incognito session a person expects. And it is deliberately **not persisted**: `persist()`
+    /// strips private spaces and their profiles before writing, so the URLs a private space holds
+    /// never reach `workspace.json` — and a close there does not archive either.
+    private func newPrivateSpace() {
+        if let existing = window?.spaces.first(where: { isPrivateProfile($0.profileID) }) {
+            select(space: existing.id)
+            note("Private space — history and tabs are not saved")
+            return
+        }
+
+        let profileID: EngineProfileID
+        if let existingProfile = workspace.profiles.first(where: {
+            $0.isIncognito && !$0.isAgentProfile
+        }) {
+            profileID = existingProfile.id
+        } else {
+            let fresh = engine.makeProfile(name: Self.privateProfileName, incognito: true)
+            workspace.profiles.append(
+                Profile(id: fresh, name: Self.privateProfileName, isIncognito: true)
+            )
+            profileID = fresh
+        }
+
+        guard let spaceID = workspace.addSpace(
+            title: Self.privateSpaceTitle,
+            profileID: profileID,
+            to: windowID
+        ) else { return }
+        select(space: spaceID)
+        note("Private space — history and tabs are not saved")
+    }
+
+    /// Whether a profile is the **private** one: in-memory, and not the agent's.
+    ///
+    /// The agent's profile is incognito too, but it is a visible, named surface whose tabs are meant
+    /// to survive; conflating the two would either make the agent's space private or make the
+    /// private space persist. This predicate is the one place the distinction is made.
+    private func isPrivateProfile(_ profileID: EngineProfileID) -> Bool {
+        guard let profile = workspace.profile(profileID) else { return false }
+        return profile.isIncognito && !profile.isAgentProfile
+    }
+
+    /// The private profile and space names. Two constants because two call sites must agree.
+    static let privateProfileName = "Private"
+    static let privateSpaceTitle = "Private"
 
     /// Switches the active space — what the sidebar's space switcher performs.
     ///
@@ -1685,10 +1762,39 @@ public final class BrowserController {
         }
     }
 
+    /// The workspace as it may be written to disk: **private spaces are dropped**.
+    ///
+    /// A private space's whole promise is that its URLs do not survive the session, and the
+    /// workspace file is exactly where they would survive. The agent's space is incognito too, but
+    /// it is not private — it is a visible surface whose tabs are meant to be restored — so it is
+    /// kept. Removing a space can leave the window's `activeSpaceID` naming it, so the persisted
+    /// copy re-points at the first space that remains.
+    private var persistableWorkspace: Workspace {
+        let privateProfileIDs = Set(
+            workspace.profiles
+                .filter { $0.isIncognito && !$0.isAgentProfile }
+                .map(\.id)
+        )
+        guard !privateProfileIDs.isEmpty else { return workspace }
+
+        var copy = workspace
+        copy.windows = copy.windows.map { window in
+            var window = window
+            window.spaces.removeAll { privateProfileIDs.contains($0.profileID) }
+            if let active = window.activeSpaceID,
+               !window.spaces.contains(where: { $0.id == active }) {
+                window.activeSpaceID = window.spaces.first?.id
+            }
+            return window
+        }
+        copy.profiles.removeAll { privateProfileIDs.contains($0.id) }
+        return copy
+    }
+
     private func persist() {
         guard let store else { return }
         do {
-            try store.save(workspace)
+            try store.save(persistableWorkspace)
         } catch {
             // Never silent: a browser that forgets your tabs without saying so is worse than
             // one that tells you it failed.
@@ -1882,14 +1988,20 @@ extension BrowserController: EngineTabDelegate {
         // rule, applied to downloads as well as history).
         let owner = itemByTab[tab.id].flatMap(profileHosting)
 
-        downloads.begin(
-            engineID: download.id,
-            fileName: destination.lastPathComponent,
-            sourceURL: download.url,
-            destination: destination,
-            profileID: owner?.profile
-        )
-        saveDownloads()
+        // An incognito profile — private or the agent's — leaves no trace: the download store is
+        // persisted, so a row would keep the source URL and file name the profile exists to forget.
+        // The download itself still proceeds; it just is not recorded.
+        let recordsDownload = owner.map { workspace.profile($0.profile)?.isIncognito != true } ?? true
+        if recordsDownload {
+            downloads.begin(
+                engineID: download.id,
+                fileName: destination.lastPathComponent,
+                sourceURL: download.url,
+                destination: destination,
+                profileID: owner?.profile
+            )
+            saveDownloads()
+        }
         note("Downloading \(destination.lastPathComponent)")
         // Announced here — where the download is registered and its destination chosen — rather than from
         // a progress tick, because "started" is the edge and a progress callback fires repeatedly. Scoped

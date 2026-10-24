@@ -27,6 +27,8 @@ final class SettingsTests: XCTestCase {
                       "the bundled list is the baseline; the user's list must start empty")
         XCTAssertTrue(settings.allowedHosts.isEmpty)
         XCTAssertTrue(settings.restoreSessionOnLaunch)
+        XCTAssertTrue(settings.persistSessionCookies,
+                      "a daily browser must remember logins by default; false is the explicit opt-out")
     }
 
     // MARK: Search engines
@@ -68,7 +70,8 @@ final class SettingsTests: XCTestCase {
             blocksAdsAndTrackers: false,
             additionalBlockedHosts: ["ads.example"],
             allowedHosts: ["shop.example"],
-            restoreSessionOnLaunch: false
+            restoreSessionOnLaunch: false,
+            persistSessionCookies: false
         )
 
         let data = try JSONEncoder().encode(original)
@@ -78,6 +81,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(decoded.homepage, url("https://home.example/"))
         XCTAssertEqual(decoded.newTabURL, url("https://newtab.example/"))
         XCTAssertEqual(decoded.downloadsDirectory, url("file:///tmp/crab-downloads/"))
+        XCTAssertFalse(decoded.persistSessionCookies, "the opt-out must survive the round trip")
     }
 
     /// A file written by an older build is missing keys a newer build added. That is an older
@@ -87,6 +91,8 @@ final class SettingsTests: XCTestCase {
 
         XCTAssertEqual(snapshot.settings, .default,
                        "an empty settings object must decode to defaults, not throw and reset the browser")
+        XCTAssertTrue(snapshot.settings.persistSessionCookies,
+                      "a file written before the key existed must start persisting sessions, not forget logins")
     }
 
     // MARK: Store

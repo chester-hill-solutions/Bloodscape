@@ -55,7 +55,7 @@ public enum CommandCatalog {
             CommandID("cmd.expandAllFolders"),
             CommandID("cmd.importFromBrowser"), CommandID("cmd.manageSpaces"),
             CommandID("cmd.newBoost"), CommandID("cmd.newEasel"),
-            CommandID("cmd.newFolder"), CommandID("cmd.newIncognitoWindow"),
+            CommandID("cmd.newFolder"),
             CommandID("cmd.newLittleWindow"), CommandID("cmd.newNote"),
             CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
             CommandID("cmd.openLibrary"),
@@ -145,13 +145,6 @@ public enum CommandCatalog {
             // limited one. Releasing it is safe — `CommandGroup(replacing: .newItem)` in
             // `CommandMenuBar` already deletes SwiftUI's own New Window, so nothing else claims the
             // key. Multi-window (PIPELINE S25) gives it back.
-        ),
-        Command(
-            id: CommandID("cmd.newIncognitoWindow"),
-            title: "New Incognito Window",
-            category: .file,
-            symbol: "eye.slash",
-            keywords: ["private", "incognito", "anonymous", "window"]
         ),
         Command(
             id: CommandID("cmd.newLittleWindow"),
@@ -677,6 +670,20 @@ public enum CommandCatalog {
             category: .space,
             symbol: "plus.rectangle.portrait",
             keywords: ["new", "space", "create", "workspace"]
+        ),
+        // The single-window equivalent of "New Incognito Window": a space whose profile is
+        // in-memory. The id stays historical (`cmd.newIncognitoWindow`) for the same reason
+        // `cmd.addSplitView` keeps its own — a `CommandID` is a contract, and the title is what a
+        // person reads. A space rather than a window because this build has one window, and the
+        // model already makes a space the unit that owns a profile, tabs and panes.
+        Command(
+            id: CommandID("cmd.newIncognitoWindow"),
+            title: "New Private Space",
+            category: .space,
+            symbol: "eye.slash",
+            keywords: ["private", "incognito", "anonymous", "space", "no history"],
+            shortcut: KeyChord("n", [.command, .shift]),
+            summary: "Open a space that keeps no history and writes nothing to disk"
         ),
         Command(
             id: CommandID("cmd.manageSpaces"),

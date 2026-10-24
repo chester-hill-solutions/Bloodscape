@@ -121,6 +121,10 @@ public final class ClosePaneEdit: WorkspaceEdit {
     public let name = "Close Tab"
 
     private let paneID: PaneID
+    /// Whether the close leaves an archive entry. A private space closes without archiving: an
+    /// archive entry is workspace state that is written to disk, so archiving there would keep the
+    /// very URL the private space exists to forget.
+    private let archiving: Bool
     private var removedItem: SidebarItem?
     private var itemSpaceID: SpaceID?
     private var itemTier: SidebarTier?
@@ -128,8 +132,9 @@ public final class ClosePaneEdit: WorkspaceEdit {
     private var paneIndex = 0
     private var paneWidth: PaneWidthMode = .contain
 
-    public init(paneID: PaneID) {
+    public init(paneID: PaneID, archiving: Bool = true) {
         self.paneID = paneID
+        self.archiving = archiving
     }
 
     @discardableResult
@@ -149,7 +154,7 @@ public final class ClosePaneEdit: WorkspaceEdit {
         if let tier = itemTier {
             itemIndex = space.items(in: tier).firstIndex { $0.id == pane.itemID } ?? 0
         }
-        return workspace.closePane(paneID, archiving: true)
+        return workspace.closePane(paneID, archiving: archiving)
     }
 
     @discardableResult
@@ -194,12 +199,16 @@ public final class ClearUnpinnedTabsEdit: WorkspaceEdit {
     public let name = "Clear Unpinned Tabs"
 
     private let spaceID: SpaceID
+    /// Whether the removed items leave archive entries — `false` in a private space, where an
+    /// archive entry would persist the URL the space exists to forget.
+    private let archiving: Bool
     private var removedItems: [SidebarItem] = []
     private var removedPanes: [(pane: ContentPane, index: Int)] = []
     private var activePaneID: PaneID?
 
-    public init(spaceID: SpaceID) {
+    public init(spaceID: SpaceID, archiving: Bool = true) {
         self.spaceID = spaceID
+        self.archiving = archiving
     }
 
     @discardableResult
@@ -227,7 +236,7 @@ public final class ClearUnpinnedTabsEdit: WorkspaceEdit {
             }
         }
         for item in removedItems {
-            workspace.archive.append(ArchivedItem(item: item))
+            if archiving { workspace.archive.append(ArchivedItem(item: item)) }
         }
         return true
     }

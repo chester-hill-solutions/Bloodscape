@@ -83,6 +83,18 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
     public var allowedHosts: [String]
     public var restoreSessionOnLaunch: Bool
 
+    /// Whether profile storage (cookies, localStorage, sessions) survives a relaunch.
+    ///
+    /// **On by default**, because a browser that forgets every login on quit is not a browser a
+    /// person can use daily. The engine reads this once at launch — CEF's profile storage is
+    /// process-global — so changing it takes effect on the next launch, which the settings overlay
+    /// says plainly.
+    ///
+    /// It is a separate switch from a private space: a private space always uses an in-memory
+    /// profile, so its cookies are gone whatever this says. This setting is about the *ordinary*
+    /// profile.
+    public var persistSessionCookies: Bool = true
+
     /// Whether the user asked for the DevTools (CDP) endpoint. **Off by default.** CDP is
     /// unauthenticated and cannot be made otherwise, so it is an explicit choice rather than
     /// something that happens to be running — see `RemoteDebugging.optedIn` for the reasoning and the
@@ -107,6 +119,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         additionalBlockedHosts: [String] = [],
         allowedHosts: [String] = [],
         restoreSessionOnLaunch: Bool = true,
+        persistSessionCookies: Bool = true,
         remoteDebuggingEnabled: Bool = false,
         agentHTTPEnabled: Bool = false
     ) {
@@ -118,6 +131,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         self.additionalBlockedHosts = additionalBlockedHosts
         self.allowedHosts = allowedHosts
         self.restoreSessionOnLaunch = restoreSessionOnLaunch
+        self.persistSessionCookies = persistSessionCookies
         // Both of these were **inert parameters** until now: the properties carry `= false`
         // declaration defaults, so an initializer that took them and never assigned them meant
         // `BrowserSettings(remoteDebuggingEnabled: true)` built an object with it `false` — a
@@ -145,6 +159,9 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         additionalBlockedHosts = try container.decodeIfPresent([String].self, forKey: .additionalBlockedHosts) ?? []
         allowedHosts = try container.decodeIfPresent([String].self, forKey: .allowedHosts) ?? []
         restoreSessionOnLaunch = try container.decodeIfPresent(Bool.self, forKey: .restoreSessionOnLaunch) ?? true
+        // Defaults to **true** so a settings file written before this key existed starts persisting
+        // sessions, which is the daily-driver behaviour; `false` is the explicit opt-out.
+        persistSessionCookies = try container.decodeIfPresent(Bool.self, forKey: .persistSessionCookies) ?? true
         // Without this line the property would keep its declaration default on every load and the
         // user's "on" would silently revert to "off" on the next save.
         remoteDebuggingEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteDebuggingEnabled) ?? false

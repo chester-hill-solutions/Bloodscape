@@ -96,6 +96,39 @@ Two related traps worth knowing:
 - **CEF applies the mock-keychain switch via `onBeforeCommandLineProcessing`**, so it does *not*
   appear in `ps`. Absence from the process command line is not evidence the policy was ignored.
 
+## Daily-driver build: persistent logins and the keychain
+
+The browser persists sessions by default (`BrowserSettings.persistSessionCookies`, read at launch in
+`CrabMain` and passed into the engine). What that means depends on how it was signed:
+
+| Build | `credentialStorage` | Cookies/sessions | At-rest encryption | Launch |
+|---|---|---|---|---|
+| Current dev and bundled builds | `.ephemeral` (mock keychain) | persist | **decorative** | works |
+| Stable identity, after the one-line change below | `.systemKeychain` | persist | real Keychain | works |
+| `.systemKeychain` with an ad-hoc signature | `.systemKeychain` | persist | real Keychain | **blocked by a modal `securityd` prompt** |
+
+The current build deliberately uses `.ephemeral`: a browser that forgets every login is not a daily
+driver, and a real keychain cannot be used until a stable certificate exists. Cookies therefore
+survive a relaunch, but the profile files are not meaningfully encrypted. Do not distribute a build
+that stores real credentials in this mode.
+
+To move a personal build onto the real keychain:
+
+1. Mint an **Apple Development** certificate for the team (see above), or a **Developer ID
+   Application** certificate for distribution.
+2. Confirm it took: `security find-identity -v -p codesigning` lists a valid identity.
+3. In `Sources/CrabApp/main.swift`, change `credentialStorage: .ephemeral` to `.systemKeychain`.
+4. Rebuild with `scripts/bundle.sh`. If the `securityd` prompt appears at launch, the identity is not
+   stable (or it is the wrong team); do not kill the dialog — it is owned by `SecurityAgent`.
+5. Verify: `codesign --verify --deep --strict dist/CrabScape.app` and
+   `spctl -a -vvv -t exec dist/CrabScape.app`.
+
+The setting is read once at launch — CEF's profile storage is process-global — so a change takes
+effect on the next launch. The settings overlay says so.
+
+A **private space** ignores all of this: it always uses an in-memory profile, and its URLs, history,
+archive entries and download rows are never written to disk.
+
 ## Bundle identifier — decided, and worth confirming
 
 **`com.chesterhillsolutions.crabscape`**, set in `Sources/CrabApp/cefapp.json` — which is the single
