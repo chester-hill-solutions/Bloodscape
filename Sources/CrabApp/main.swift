@@ -151,6 +151,11 @@ struct CrabMain: CefSwiftApp {
         // Set here, after the host exists, because the host needs the controller for its tools.
         built.eventReporter = host
 
+        // And the person's half: the surface reports what an agent is doing, and what it is asking the
+        // person, into the app's activity model (`AGENT-SURFACE.md` §13). The reference is **weak** —
+        // the controller owns the host — so this is a one-way report, never a cycle.
+        host.activityReporter = built
+
         // The chrome reaches the listener through `BaseKit`'s protocol rather than through this
         // type: `AgentSurface` is a leaf (§9), so the window must not be able to name it.
         built.attachAgentSurface(host)
