@@ -236,7 +236,7 @@ public struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Text("Read-only today: the same nine browser-model tools the MCP socket serves. It can change nothing yet.")
+                Text("Agents work in their own profile and space: they can read and drive the tabs they open, and cannot reach yours without your say-so. What they are doing — and anything they need from you — appears in the agent bar at the bottom of the window.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
