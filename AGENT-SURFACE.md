@@ -977,3 +977,79 @@ honest instead of regressing silently.
 **Sequencing.** L0 lands with tier-2 transport. L1 lands with the a11y/click tools (the first
 tools that act on page-derived targets). L2 after. L3 before `execute_javascript` and
 downloads. L4 ongoing from the first mutating tool.
+
+---
+
+## 13. The person's half — an in-browser agent interface
+
+Everything above faces the **agent**. §8 names the gap that leaves: the person driving alongside an
+agent has no surface at all. The activity list over the audit log is owed ("the missing piece is a
+*surface*, not a store"), `agent_cursor` shows *where* but not *what*, and — the sharpest gap —
+there is no way for an agent to **ask the person** anything. `PolicyDecision.requireConfirmation`
+has existed since L0 with nothing consuming it, failing closed, because there was no prompt to
+consume it into.
+
+This section closes that gap with two halves on one seam.
+
+### The seam is inverted, and that is the whole design
+
+`AgentSurface` is **removable** (§9): nothing depends on it, so the app cannot import it to learn
+what an agent is doing. The direction is therefore turned around. `BaseKit/AgentActivity.swift`
+declares `AgentActivityReporting`; the surface *calls* it and the product *implements* it. This is
+the same inversion the engine seam uses, one layer up, and it is what keeps §9's rule true while
+still letting the browser render agent state.
+
+### Observation — what the browser shows
+
+Two values that a UI must not confuse, because one is observed and one is claimed:
+
+- **`AgentInFlightAction`** — *right now*. This is the signal the app had no representation of: a
+  blocking `click` was, to the app, silence. It is what turns "an agent is connected" into "the
+  agent is clicking Sign in on this tab".
+- **`AgentActivityEntry`** — *what happened*, in order, with the §8 outcome vocabulary
+  (`allowed`/`denied`/`failed`). The surface reports one around every call; the same facts go to the
+  durable `audit.jsonl`.
+- **`AgentStatusUpdate`** — the agent's **own words** (`report_activity`). Shown beside the observed
+  log and read as a claim, never as an observation.
+
+### Action — how an agent asks, and is answered
+
+Three tools, and the first two **block** exactly as `wait_for_navigation` already does — the agent's
+process is paused on the call until the person acts, so the answer is returned as an ordinary tool
+result and neither side polls:
+
+| Tool | Shape | Returns |
+|---|---|---|
+| `ask_user` | `question`, optional `options` | the chosen option or free text; `cancelled` if dismissed |
+| `request_permission` | a capability + a reason | `approved`, and on approval the capability is **recorded on the session grant** |
+| `report_activity` | a status line | `{}` — non-blocking, it only feeds the status surface |
+
+`AgentRequest`/`AgentRequestReply` carry these across the seam. `cancelled` is a first-class reply
+rather than an error: a dismissal or a disconnect must tell the agent "no answer is coming" instead
+of leaving it paused forever.
+
+**Two consequences worth stating.** First, `request_permission` *is* the L3 confirmation prompt
+§12 says is owed — the `requireConfirmation` branch now prompts the person and, on approval, records
+the capability and proceeds, instead of failing closed. Second, the answer is delivered **as a tool
+result**, so the untrusted-input rule (§11) is unaffected: a person's words come back to the agent
+labelled as a result of the person's own action, never as page content.
+
+The three tools carry a capability of their own, `ask:user`. Requiring one to *ask* is not a wart:
+every tool is judged against the grant (§12 L0), and the grant is the single place "what may this
+session do" is answered. Asking is not acting on a page, so a read-only grant does not carry it.
+
+### Where it lives
+
+The **bottom session bar** — the mockup's slim ~36 pt row under the panes, not a side rail (mockup
+v2 deletes the right-hand inspector on purpose). Collapsed it states the agent's name, the current
+activity and its target; expanded it is the ordered log, and it is where request cards appear. A
+pane whose tab an agent is touching is marked, so "where" is answered in the pane as well as in the
+bar.
+
+### Status
+
+**Designed and building.** The contract (`BaseKit/AgentActivity.swift`) is frozen; the `AgentSurface`
+half (the three tools, the reporting calls, the `requireConfirmation` prompt) and the `Features`
+half (the activity model, the session bar and cards) are implemented against it. The
+provenance-grouped sidebar section §8 once listed as owed **is built** (`SidebarView`), and this
+section is the surface beside it.
