@@ -411,6 +411,7 @@ public struct BrowserRootView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .help("Tab actions")
+                .accessibilityLabel("Tab actions")
 
                 // The strip carries the close because a pane has no tab to hover: closing is the one
                 // per-pane verb a person reaches for constantly. The last-pane rule still applies —

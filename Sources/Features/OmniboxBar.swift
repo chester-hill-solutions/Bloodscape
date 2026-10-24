@@ -41,11 +41,7 @@ public struct OmniboxBar: View {
 
             navButton("chevron.backward", "cmd.back", enabled: context.canGoBack)
             navButton("chevron.forward", "cmd.forward", enabled: context.canGoForward)
-            navButton(
-                context.isLoading ? "xmark" : "arrow.clockwise",
-                context.isLoading ? "cmd.stopLoading" : "cmd.reload",
-                enabled: context.hasActiveTab
-            )
+            loadButton
 
             HStack(spacing: 6) {
                 // Where you are, at a glance. This browser's whole premise is that a *program* may be
@@ -172,6 +168,47 @@ public struct OmniboxBar: View {
                 .foregroundStyle(enabled ? .primary : .tertiary)
         }
         .disabled(!enabled)
+        .accessibilityLabel(controller.registry.command(CommandID(command))?.title ?? command)
+    }
+
+    /// The reload/stop control, with the active pane's load progress drawn as a ring while it loads.
+    ///
+    /// The one control a person presses to reload is the one that should show the page is still
+    /// coming: an indeterminate spinner says "busy", and the ring says how far. The `xmark` in the
+    /// centre is still the stop action, so nothing is lost to the progress display.
+    private var loadButton: some View {
+        let loading = context.isLoading
+        let command = loading ? "cmd.stopLoading" : "cmd.reload"
+
+        return Button {
+            controller.perform(CommandID(command))
+        } label: {
+            ZStack {
+                if loading {
+                    Circle()
+                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1.5)
+                    Circle()
+                        .trim(from: 0, to: max(0.03, loadProgress))
+                        .stroke(Color.accentColor, lineWidth: 1.5)
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(.primary)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .foregroundStyle(context.hasActiveTab ? .primary : .tertiary)
+                }
+            }
+            .frame(width: 18, height: 18)
+        }
+        .disabled(!context.hasActiveTab)
+        .help(loading ? "Stop loading" : "Reload")
+        .accessibilityLabel(loading ? "Stop loading" : "Reload")
+    }
+
+    private var loadProgress: Double {
+        guard let itemID = controller.activePane?.itemID else { return 0 }
+        return controller.live(itemID).progress
     }
 
     /// A toolbar button that names a command, for the controls that are not back/forward/reload.
@@ -190,5 +227,6 @@ public struct OmniboxBar: View {
         }
         .disabled(!enabled)
         .help(help)
+        .accessibilityLabel(controller.registry.command(CommandID(command))?.title ?? help)
     }
 }

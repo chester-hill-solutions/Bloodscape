@@ -27,6 +27,7 @@ public struct SidebarView: View {
                             section("Pinned", space.pinned, .pinned)
                             section("Tabs", space.unpinned, .unpinned)
                             agentSection
+                            emptyHint(space.isEmpty)
                             newTabRow
                         }
                         .padding(.vertical, 4)
@@ -142,6 +143,7 @@ public struct SidebarView: View {
                     }
                     .buttonStyle(.plain)
                     .help(controller.displayTitle(for: item))
+                    .accessibilityLabel(controller.displayTitle(for: item))
                     .contextMenu {
                         contextMenu(for: item, tier: .topApp)
                     }
@@ -280,6 +282,26 @@ public struct SidebarView: View {
         }
     }
 
+    // MARK: Empty
+
+    /// A space with nothing in it still has to say something: an empty rail reads as broken rather
+    /// than as new, and the mockup's rail is otherwise dense.
+    @ViewBuilder
+    private func emptyHint(_ isEmpty: Bool) -> some View {
+        if isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("No tabs yet")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text("⌘T opens one")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 14)
+        }
+    }
+
     // MARK: New tab + footer
 
     private var newTabRow: some View {
@@ -301,6 +323,7 @@ public struct SidebarView: View {
         .buttonStyle(.plain)
         .padding(.top, 8)
         .help("New tab in this space")
+        .accessibilityLabel("New tab")
     }
 
     /// The mockup's footer: archive count, settings, and one dot per space.
@@ -322,6 +345,7 @@ public struct SidebarView: View {
             .buttonStyle(.plain)
             .disabled(controller.workspace.archive.isEmpty)
             .help("Restore the last archived tab")
+            .accessibilityLabel("Archive")
 
             Button {
                 controller.perform(CommandID("cmd.preferences"))
@@ -330,6 +354,7 @@ public struct SidebarView: View {
             }
             .buttonStyle(.plain)
             .help("Settings")
+            .accessibilityLabel("Settings")
 
             Spacer(minLength: 4)
 
@@ -348,6 +373,7 @@ public struct SidebarView: View {
                     }
                     .buttonStyle(.plain)
                     .help(space.title)
+                    .accessibilityLabel("Space: \(space.title)")
                 }
             }
         }
@@ -477,6 +503,23 @@ private struct SidebarRow: View {
                 controller.perform(command, target: item.id)
             }
         }
+        // Reordering is a drag, which a keyboard or VoiceOver user cannot perform — so the same
+        // move is offered as two accessibility actions. Cheaper than a second UI, and it is the
+        // difference between a reorderable list and one that is only reorderable with a mouse.
+        .accessibilityHint("Drag to reorder, or use the Move Up and Move Down actions")
+        .accessibilityAction(named: "Move Up") { move(by: -1) }
+        .accessibilityAction(named: "Move Down") { move(by: 1) }
+    }
+
+    private func move(by delta: Int) {
+        guard let space = controller.activeSpace,
+              let index = space.items(in: tier).firstIndex(where: { $0.id == item.id })
+        else { return }
+        let target = index + delta
+        guard target >= 0, target < space.items(in: tier).count else { return }
+        // Moving down means landing after the next row, so the destination index is one past it —
+        // the same convention the drag uses. Moving up lands before the previous row.
+        _ = controller.move(itemID: item.id, to: tier, at: delta > 0 ? target + 1 : target)
     }
 }
 
