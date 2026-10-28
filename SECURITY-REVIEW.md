@@ -335,6 +335,33 @@ broader capability than the one piece of data it now guards, so a narrower one m
 
 ---
 
+## SR-10 — profile confidentiality is filesystem confidentiality (Info, non-goal)
+
+**Where:** the whole profile boundary, from `SupportDirectory` to Chromium's profile encryption.
+
+`FIELD-NOTES-4.md` F6 measured this, and it should be recorded here explicitly rather than left to be
+rediscovered as a surprise: **a local process running as the same user can copy the support directory,
+flip `remoteDebuggingEnabled` in `settings.json`, and launch a second instance against the copy.** The
+copied profile stays authenticated, no Keychain prompt appears, and that instance's traffic never passes
+through `PolicyEngine` or `AuditLog` — so the authorized surface's audit shows nothing while CDP does
+everything the grant refuses. The measured sequence took about thirty seconds and required no exploit.
+
+This is not a code defect and cannot be fixed in `PolicyEngine`. Chromium's profile encryption is not a
+boundary against a process that can read the same files and execute the same binary; tightening the tool
+catalogue does not change that. It is **the** reason SR-2's blast radius is "any local process running as
+the same user", and it means the honest claim is:
+
+> The per-profile and per-capability rules govern the **authorized agent surface**. They do not make the
+> on-disk profile confidential from other processes of the same user; profile confidentiality is
+> filesystem confidentiality, and macOS does not provide that between processes of one account.
+
+Two things follow, both future work rather than present promises: discovery and the audit story should
+make a second instance **visible** to the person (today it is not), and any claim that an agent "cannot
+reach your logged-in identity" must be read as a statement about this app's surface, not about the
+machine. `SECURITY-REVIEW.md` SR-5 already states the same limit from the grant's side.
+
+---
+
 ## What was checked and held
 
 Each of these was verified by reading the code and, where noted, by the end-to-end tests over a real

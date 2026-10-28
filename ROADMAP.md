@@ -12,6 +12,19 @@ Field evidence gathered by an external agent driving a live build over CDP — i
 CDP-exposure incident — is in [`FIELD-NOTES.md`](FIELD-NOTES.md). This file refers to it rather
 than restating it.
 
+## Current browser work — pane focus and equalization
+
+The pane workspace and cursor/header milestones are implemented in separate local previews.
+The implemented focus preview adds temporary pane focus, exact arrangement restoration, and one undoable
+Equalize Panes action. It keeps live native browser hosts and the existing configured tree;
+transient focus is also available as additive read-only app metadata. All 1,448 tests and the final
+packaged real-page focus/equalize/cooperation/quit/restart checks pass.
+The acceptance checklist and packaged/native evidence are in [`.plan/pane-focus.md`](.plan/pane-focus.md).
+An intermittent delay inside final CEF shutdown remains open in both focus modes; the evidence and
+next investigation are in [`.plan/cef-shutdown-latency.md`](.plan/cef-shutdown-latency.md).
+The locked Mac blocks physical interaction QA.
+Layout presets, keyboard resizing, release identity and endurance work remain later slices.
+
 ## Sequencing principle
 
 One rule drives everything: **keep the CEF decision reversible.** That means the engine seam
@@ -704,6 +717,13 @@ before the first mutating tool exists, which is the whole reason the work was sp
 
 ## M6 — Arc differentiators
 
+**Completed: pane workspace (2026-10-26).** Move and swap live panes by dragging within a space/window,
+drop tabs beside a page to create a split, and orient each split group independently. One large
+pane on the left with two stacked on the right is verified against real Chromium. Destination
+previews, menu alternatives, constrained resizing, undo/redo and restart restoration preserve live
+page state. The local preview is `dist/CrabScape-Panes.app`; 1,411 tests, packaged probes and actual
+native gestures pass. Execution and evidence: [`.plan/pane-workspace.md`](.plan/pane-workspace.md).
+
 Split view · **Space theming** (`SpaceStyleEditor`/`WindowThemeUI` — spaces themselves, with their own
 tabs and panes and a switcher, landed early with schema v3, above) · Little Arc · Library
 (Easels/Notes/Documents) · Import from another browser · accessibility-tree addressing +
@@ -831,14 +851,16 @@ with the rule that every payload that ever works becomes a permanent test.
    token is in-memory in these builds precisely because the Keychain is unusable unsigned.
 2. **Events/SSE — landed, and the first blocking helper with it.** `GET /mcp` now opens the event stream
    and M5b is complete (see the M5 entry above and §5 of the agent contract); `wait_for_navigation` gives
-   a **stdio** client the same act loop, since tier 1 has no event channel at all. What
+   a **stdio** client the same act loop, since tier 1 had no event channel then. What
    remains on the observation side is `wait_for_selector` / `wait_for_load_state` — which need the
    accessibility tree and a load-state vocabulary §10 step 5 has not built — and the three events that
    need their own surfaces (`title_changed`, `download_started`, `agent_action_completed`).
 
    *(Since this was written: `wait_for_selector` and `wait_for_load_state` landed with only the two states
    the engine reports, and all three events landed — so the observation side is complete except where it is
-   blocked by the kit.)*
+   blocked by the kit. Delivery was then revised so a stdio session is subscribed at `initialize`: the
+   socket is an event channel too, events are routed per session by profile, and "listening" is the
+   connection rather than a recent pull. `wait_for_navigation` remains for waiting inside one call.)*
 3. **The security review — done, and it found two High issues; both are now fixed**, along with the
    Medium and both Lows. See [SECURITY-REVIEW.md](SECURITY-REVIEW.md) and the M5 entry above. **A
    *human* review is still owed** — the one performed was by a different agent, not a person — and it

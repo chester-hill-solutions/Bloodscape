@@ -59,17 +59,18 @@ split came from. The evidence is in the repo.
 
 | Area | State |
 |---|---|
-| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes (no fixed limit), a split that runs side by side or stacked (the arrangement is per space and persists), **spaces as separate instances** — their own tabs *and* their own panes, so switching one swaps the content, not just the list — per-pane width (contain, or a fixed 1024/1280/1440 px viewport with a horizontal scrollbar), archive ("close ≠ quit"), session restore, history, downloads, settings |
+| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes, nested side-by-side and stacked groups, pane/tab drag-to-split and center swaps, undoable pane movement/rotation/resizing, saved layouts, **spaces as separate instances** with their own tabs/panes/profile, per-pane viewport width, archive ("close ≠ quit"), session restore, history, downloads, settings |
 | **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
 | **Agent surface (MCP)** | Read-only tools over stdio; the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) and the **read** verb (`get_page_text`, the page's own rendered text) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
 | **Events** | `GET /mcp` opens a server-to-client **stream** (`text/event-stream`), so an agent acts and then *waits* instead of polling: `tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`, `load_failed` (which says whether it was a *refusal* or a *failure*), `title_changed`, `download_started`, `space_changed`, `agent_action_completed`. Scoped to the agent's profile and carried on the same authorization boundary as the tools |
 | **Blocking waits** | `wait_for_navigation` — waits for a tab to settle and returns **evidence** (url, title, `is_loading`, `timed_out`, a timestamp), not a bare boolean. This is what gives a **stdio** client the act loop: the loopback port can be *told* an event, stdio cannot, so for that client a blocking call is the only way to "navigate and wait" |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
-| **Delivery discipline** | `./scripts/check.sh` → **904 tests (641 XCTest + 263 swift-testing), all gates pass**. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
+| **Delivery discipline** | `./scripts/check.sh` → **1455 tests (704 XCTest + 751 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet, and deliberately recorded rather than implied:** there is no multi-window (so `⌘N` is
-disabled) and no permission prompts. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
+disabled). Website permissions can be saved in cooperation controls and applied when the site asks again. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
 count**, because the engine kit exposes no find-result callback, and a fabricated "2 of 7" would be worse
 than none. An agent can read a page
 (`get_page_text` returns what the page renders, labelled `pageContent`), and can **wait** rather than
@@ -84,32 +85,265 @@ title, language, headings and links, on the console channel `get_page_text` prov
 `get_element_handles` returns the page's addressable elements (role, text and a box) as handles that are
 stable only while the DOM is, so an agent can **find** what to act on — and `click` acts on them with **real
 input events** through Chromium's own input pipeline, which is what makes this competitive with Playwright
-rather than a script pretending to be a person. **`click` is now measured in a live page**: the page's own
-handler reports `isTrusted === true`, and an agent cannot act on a tab that is not being displayed. **`type_text`
-is served now, and it types**: it used to report success while delivering nothing, and it stayed out of
-`tools/list` until a live run proved otherwise — on a scratch instance the fixture reported `value=hello` with
-the full trusted keystroke sequence (`keydown → keypress → beforeinput → input → keyup`) landing on its field,
-through the window's own delivery of an `NSEvent` (the route a real keystroke takes). See `HANDOVER.md` §4.N.
+rather than a script pretending to be a person. The cooperation build now delivers text, clicks, control keys and scrolling directly to the target
+browser's native input view. It does not change the person's window first responder. The live
+renderer regression probe is `spike/tools/coop-engine-probe.py`; earlier delivery investigations
+remain in `HANDOVER.md` §4.N.
+
+## Pane workspace
+
+Drag a pane's header/title area, or the grab handle beside a sidebar tab, onto another pane.
+Drop near its left, right, top or bottom edge to place it beside that page; the preview shows
+the destination. Drop in the center to swap positions. For example, keep one large page on
+the left and stack two related pages on the right.
+
+Each pane's actions menu also offers **Move pane** with the same destinations and **Rotate this
+split** for its nearest group. Other groups keep their direction. Drag a divider to resize a
+group; each completed move, rotation or resize is one Undo step. Pane identities, live forms,
+viewport settings and unsent drafts stay with their pages. Layouts restore with the workspace.
+When the minimum pane sizes exceed the window, scroll the workspace to reach the remaining panes.
+
+Double-click a pane's header, or choose **Focus Pane** from its three-dot menu, to temporarily fill
+the workspace with that pane. **Escape**, another header double-click, or **Restore Layout** returns
+the same arrangement and proportions. Other pages stay alive. Selecting another page keeps that
+page visible; switching spaces or closing down to one pane ends focus mode. Focus does not restore
+after quitting. Open panels and active gestures take Escape first.
+
+Choose **Equalize Panes** from a pane menu or the command palette to balance the existing groups
+by their page counts. It preserves grouping and direction and uses one Undo step. Layout commands
+show the arranged view so their result is visible. Both commands are person actions.
+
+Pane headers and grab handles show an open hand, a closed hand while dragging, and a no-drop
+cursor outside valid destinations. A small movement threshold keeps header clicks from moving a
+pane. The three-dot menu and other header buttons stay clickable. Dividers highlight on hover and
+while resizing. Escape cancels either gesture;
+closing the window or switching apps releases its cursor feedback. The agent's last page action
+has a separate violet target with a short **Agent clicked** or **Agent typed** label. Its label fits
+inside the visible page, including fixed-width panes; the target stays at the actual action point.
+The marker never blocks page input and clears on the same person interactions as before.
+
+Workspace schema 6 stores nested layout; schema 5 and earlier migrate forward. Older app builds
+refuse newer workspace files rather than silently flattening the layout. Agent clients can read
+the configured `pane_layout` and optional transient `expanded_pane_id` metadata; rearranging panes
+remains a person action.
+
+## Cooperation
+
+Select page text and choose **Ask agent**, right-click an element, or press **⇧⌘A** to preview
+context from the current page. The person-opened **Agent work** side panel keeps the page visible
+beside the conversation, pending questions, activity, and saved work review. Preview the excerpt
+and page address, choose the connected agent, confirm sending personal-page context, and send.
+Sending an excerpt does not share the tab or grant browser control.
+
+The connected agent is notified of each request over its own connection — the stdio socket or its
+event stream — and replies with `answer_turn`; the notification carries only an id, so
+`get_person_turns` remains the authoritative read. The browser does not require the person to send
+the agent listening instructions. Requests that go unanswered remain visibly sent and expire after
+five minutes. CrabScape runs no model and cannot make an idle client that ignores notifications
+answer. A compatible agent can answer and revise the request without copying prompts between
+applications.
+
+Use **Follow up** to keep the same source excerpt and conversation, then **Keep answer** to add
+an agent-labelled result to durable work review. Conversations start as temporary; **Save on this
+Mac** explicitly saves the selected conversation's source snapshots, replies and unfinished drafts,
+including future updates. Private conversations remain temporary. Closing the panel keeps requests
+waiting. Replies never open it or move your tab; a passive count signals unread replies. Disconnects
+cancel delivery and never silently resend a request to a replacement session.
+
+Use **Conversations** to search and switch between page threads. Each thread keeps its own unsent
+question, captured excerpt, selected agent and pending revision while the browser remains open.
+Asking about another page preserves that draft. Switching back requires fresh sending consent;
+it does not navigate to the source page or share it. Replies in other threads add an unread count
+and leave the selected thread and composer alone. **Copy answer and sources** copies the stored
+reply and its matched excerpts with their captured address as plain text. Drafts and conversations
+remain temporary unless explicitly saved; **Keep answer** creates a separate work review record.
+
+Saved conversations return in the chooser after reopening the browser. **Resume saved conversation**
+opens the most recently updated saved thread only when clicked. Restored requests are disconnected,
+source excerpts are historical snapshots, and sending requires a live agent and fresh consent.
+No page control or live element binding is restored. **Stop saving** removes the local archive copy
+while keeping the current in-memory conversation. Archive failures are visible and preserve the
+existing file; corrupt or newer archives are never silently replaced.
+
+The current-task row shows observed state: **Request sent**, **Waiting for reply**, **Needs
+you**, or **Reply received**, with a relevant next action. Delivery is a fact about the connection;
+it does not imply that the agent is currently working. Stale revision instructions remain saved and
+point to the newer reply for review; they cannot overwrite that reply without a valid new target.
+
+A live connection is what **Listening** means. The browser holds a delivery channel for every
+session it opened — the `crab-mcp` socket for a stdio client, its event stream for an HTTP one — so
+requests are pushed to the agent without anyone asking it to start listening. The last request pull
+is shown as history, not as the thing that grants reachability. Disconnected drafts are retained.
+Preparing a retry restores the question and captured context, then requires a person to choose a
+live session and confirm sending it again.
+
+Agent setup asks which app you use: **Codex**, **Claude Desktop**, **Cursor**, or another MCP app.
+It copies the matching setup format (TOML for Codex; JSON for the others), shows where to add it,
+and gives client-specific restart and recovery instructions. Existing settings are never edited.
+Cursor also offers **Add to Cursor…**, opening Cursor's own install confirmation with the local
+server configuration and no page content; manual setup remains available.
+The app choice is kept for this browser session and never selects or authenticates a connection.
+Choose the actual **Connected agent** separately when it appears.
+
+For a first task, **Prepare page summary** captures the current page and opens a suggested question
+for review. **Ask my own question** opens a blank question instead. Both still require consent
+and an explicit Send; neither shares a tab. Existing conversations and passage revisions are
+preserved when continuing setup. **Need help with this step?** follows observed connection and reply
+evidence and gives the selected app's recovery steps.
+
+The panel offers explicit recovery actions for stalled work rather than instructions to paste into
+the agent. **⌘Return** sends the prepared request; Return adds
+a line. Revision retries retain their exact passage target and require fresh consent. A disconnected
+revision stays with its original session; **New question for another agent** preserves that draft
+and opens a blank question rather than silently changing its meaning. A late page preview yields
+to newer page input, editor focus, or another conversation.
+
+Agents can attach literal `source_quotes` from the sent excerpt. The browser rejects invented or
+altered quotes and labels accepted ones **Matched in sent excerpt**. **Show source** finds the quote
+only in the same live document; changed pages keep their captured evidence. Kept answers preserve
+quotes, source address and capture time in work review, subject to the existing private-page rules.
+
+Select a passage in a reply and choose **Revise selected passage**, or use **Revise whole answer**.
+The agent returns a replacement for that exact Unicode range. The browser preserves everything
+outside the range and keeps the earlier reply. Late revisions based on superseded answers are
+rejected. These are local reply revisions; website submissions are not rolled back.
+
+Press **⇧⌘O** to search tabs and history in the current profile. Arrow keys choose a result and
+Return switches to its existing tab or opens the history page. Search includes titles, addresses
+and space names; private profiles never query persisted history.
+
+Open the panel's connection and tab controls to copy MCP configuration or explicitly share a tab
+when the agent needs to act on the live page. The bundled `crab-mcp` supplies the connection; your
+existing agent supplies the reasoning.
+
+**Guided setup** shows three observed steps: connection, request delivery, and the first accepted
+reply. Copy the configuration into your agent's MCP settings and choose the connection; delivery
+follows from it, so there is nothing to paste into the agent. **Prepare first question** previews
+the current page for that agent;
+review the excerpt, write a question and confirm sending it. An existing conversation resumes
+with its draft, recipient and revision target intact. Setup never sends a question or shares a tab
+automatically. A checked reply confirms delivery on that connection, not answer accuracy or future
+availability. Reconnecting starts with fresh evidence.
+
+Configuration uses the bridge bundled beside the running app executable and includes this browser's
+support-directory path. Copy it again after moving the app. If the bridge is missing or cannot run,
+setup explains the problem instead of supplying a guessed command. CrabScape does not edit another
+client's configuration, start its model, or copy authentication credentials.
+
+A share grants that session access to one tab on one origin. Clicking or typing in the page takes
+control back; **Let agent continue** requires a fresh page read before another edit. **Pause all agents**
+revokes current page authority, and **Disconnect all** closes both HTTP and stdio clients. Agent page
+input targets the browser directly and does not change the person's window first responder.
+
+Reviewed work separates the **Agent claim** from **Browser observations**. Use **Check result**
+to capture existing referenced pages, optionally entering an exact phrase to look for. A match
+means the page reported that literal text at check time; it does not establish that a website
+submission or server-side save succeeded. Partial captures, unavailable pages and pages changed
+since the check are labelled explicitly. Editing the phrase applies to the next check; the earlier
+capture keeps its own phrase and timestamp. Updating a claim requires a new check and preserves
+any phrase you are typing.
+
+The ready-work count and the **Review** tab open a dedicated review view, with ready results
+first. The **Conversation** tab retains the current question separately. Approval and other
+review-only decisions retain the claim's observations; a new agent submission requires a new
+check even when its text is identical. Capture details expand without crowding the primary decision.
+
+These observations and phrases stay in the current browser session. They are excluded from saved
+work, agent responses and audit logs. Private work and private or unresolved pages are not read.
+Checks read at most five references with an 8 KiB excerpt and two-second budget per page; the
+twenty most recently requested checks are retained. A check never opens a page, shares it with an
+agent, changes the selected tab or moves keyboard focus. **Approve result** remains a separate
+person decision.
+
+The 35-tool MCP surface includes native Unicode text input, `fill`, `press_key`, `scroll`,
+`click_at` / `element_at_point` (point addressing, for surfaces with no addressable controls),
+`get_cooperation`, `submit_work`, `list_work`, `get_person_turns` and `answer_turn`. New documents invalidate old element handles;
+covered, disabled, moving and non-editable targets are refused. Tool success describes delivered
+input, not proof that a website completed a transaction.
+
+Submitted work appears in the person-opened **Agent work** inbox. Results, referenced tabs and review
+comments survive disconnects and relaunches; private-profile results stay in memory. Approval records
+the review only: it does not submit a website form or automatically return control to the agent.
+Schema v5 preserves existing v1–v4 workspaces. Agent-created results can be kept; completed or
+discarded results can be removed from the inbox.
+
+`list_work` now returns a bounded page (`items`, `count`, `has_more`, optional `next_cursor`). Pass
+the opaque cursor back to continue the same session's snapshot; `limit` is an upper bound of 1–50,
+default 20. Full nested replies fit 1 MiB, so large results may produce fewer items. New submissions
+appear in a fresh listing. Clients must follow the page fields rather than assume an unbounded array.
+
+Turning off tab restoration preserves saved work, favorites, pins, profiles and archive history.
+Ordinary tabs move to the archive and startup opens a fresh tab. If the saved workspace is corrupt
+or comes from a newer schema, its original bytes stay untouched. New work autosaves to a separate
+recovery file, reused on subsequent launches, with a persistent notice and **Show recovery file**.
+
+**Remember agent sign-ins** opts into a separate persistent agent profile after relaunch. Personal
+cookies are not copied into it. Sharing authority always expires at session end. Site permission
+decisions are profile/origin scoped; private decisions stay in memory, and agent-controlled pages
+cannot inherit media permissions. Because the current engine callback is synchronous, choose an
+allowed site permission in cooperation controls and then ask the site again.
+
+Permission decisions use a stable profile identity across relaunches. Older broad personal-profile
+grants are discarded and need a new decision. Taking over an agent tab and stopping its share
+leaves it with the person; an explicit new share transfers ownership and requires another page read.
+
+`scripts/bundle.sh` embeds `crab` and `crab-mcp` in the app. `scripts/release.sh --help` describes
+Developer ID packaging and notarization; the signed distribution runtime enables Chromium sandboxing
+and system Keychain storage. Actual signed release validation requires the owner's credentials. `CRAB_UPDATE_FEED_URL` configures
+an HTTPS JSON feed (`version`, `downloadURL`, optional `notes`); **Check for Updates** offers a
+person-initiated download and never installs software automatically. Development builds without a
+feed make no update request.
+
+Showing a background work tab keeps the same renderer and live document, including unfinished
+forms. After a debug bundle (`CRAB_CONFIGURATION=debug ./scripts/bundle.sh`), run
+`python3 spike/tools/coop-handoff-probe.py` to verify sharing, takeover, correction, fresh-read
+handback, review, and background handoff against a disposable local form. It also runs an external
+MCP peer to verify selected-text requests, correction, keeping an answer, and element context. It writes evidence into
+a temporary support directory and never uses the personal browsing profile. To explicitly test a
+real authenticated Codex client, add `--real-agent --codex /path/to/codex`. This uses an ephemeral,
+read-only client run with only the two request tools against the disposable fixture; it does not
+change your agent configuration. The authenticated live check passed for a sourced answer,
+a selected-passage revision, and preserved-draft delivery after reconnect. See [OpenAI's non-interactive CLI guide](https://learn.chatgpt.com/docs/non-interactive-mode).
+
+`python3 spike/tools/coop-work-capacity-probe.py` exercises 150 maximum-size results through the
+bundled stdio client, encoded response bounds, stable pagination, new submissions, and cursor
+isolation after explicit reconnect, using only disposable local state.
+
+The pinned SDK source lives in `Vendor/CefSwift`; `PATCHES.md` records the upstream revision and
+profile-path, asynchronous profile startup, and actor-isolation fixes. These preserve isolated
+persistent storage across clean builds without modifying SwiftPM checkouts.
 
 ## Try it
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 977 tests
+./scripts/check.sh                      # engine seam + build + 1534 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
+
+# A separate preview bundle for native QA and real quit/relaunch verification:
+CRAB_CONFIGURATION=debug CRAB_BUNDLE_PATH=dist/CrabScape-Preview.app ./scripts/bundle.sh
+python3 spike/tools/coop-handoff-probe.py --app dist/CrabScape-Preview.app --save-relaunch
+
+# Mixed pane layout, live form preservation, undo and a real restart:
+python3 spike/tools/pane-workspace-probe.py --app dist/CrabScape-Preview.app
 ```
+
+The packaged probe requires the process to exit normally after every successful run. A ten-second
+quit timeout fails the check and captures a sample of that disposable process before cleanup.
+`--save-relaunch` also verifies saved history and the final draft edit in a second process.
 
 `scripts/bundle.sh` is a wrapper rather than a copy-paste of `swift package cef bundle` because the
 icon has to be applied **after** the bundler signs the app, and the bundle then has to be re-signed.
 Editing a signed bundle invalidates its seal, and the symptom — "CrabApp is damaged and can't be
 opened" — does not point back at the missing step.
 
-Everything it persists lives in `~/Library/Application Support/crab-browser/` — deleting
-`workspace.json` gives you a fresh start. (A single launch can be pointed elsewhere with
-`CRAB_SUPPORT_DIR`; that exists so a risky check can run against a copy, not for daily use.)
+Everything it persists lives in `~/Library/Application Support/crab-browser/`.
+`workspace.json` contains the browser workspace; `conversations.json` separately contains explicitly
+saved nonprivate threads. A single launch can use a disposable directory through `CRAB_SUPPORT_DIR`
+for isolated checks.
 
 **To let an agent drive it:**
 
@@ -180,6 +414,7 @@ There is one command to run before believing anything:
 | [`AGENT-SURFACE.md`](AGENT-SURFACE.md) | The agent contract: locked decisions, the tool catalogue, the transport tiers, and the safety model |
 | [`ROADMAP.md`](ROADMAP.md) | Milestones M0–M7, what is done, what is a known gap, and the blockers |
 | [`PIPELINE.md`](PIPELINE.md) | The **executable queue**: the remaining work as ordered, gated slices — and the ledger each slice deletes a row from |
+| [`TERMINAL-PANEL.md`](TERMINAL-PANEL.md) | The terminal's investigation: where it lives (dock, not pane), the pinned dependency and the toolchain gate, the safety boundary, the measured risks, and the T0–T5 slices |
 | [`HANDOVER.md`](HANDOVER.md) | **Handover + engineering plan**: how to run it, the invariants, the complete inventory of what is left *by area*, the risks, and the open decisions |
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | A second pair of eyes on the agent boundary: what held, and the two High findings still open (SR-1, SR-2) |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |

@@ -17,6 +17,38 @@ open decisions. Use this to decide what to do next; use that to see the whole sh
 
 ---
 
+## Completed browser milestone — pane workspace
+
+The user authorized pane dragging, drag-to-split and independently oriented groups on 2026-10-26.
+The completed checklist and verification evidence are in [`.plan/pane-workspace.md`](.plan/pane-workspace.md).
+The signed local preview is `dist/CrabScape-Panes.app`: live page moves, mixed nested groups,
+undo/redo and restart restoration pass 1,411 tests plus packaged and native interaction checks.
+Cross-window dragging and file drops remain outside this milestone.
+The historical ledger below predates the cooperation, setup and recovery slices in `.plan/` and
+must not be used as evidence that those completed features are still unbuilt.
+
+## Completed polish — cursor feedback
+
+The user requested clearer cursor UI for both pane interactions and agent actions after trying
+the pane preview, then asked to drag from the pane header while clicking the three-dot menu.
+The signed `dist/CrabScape-Cursors.app` includes both, with 1,427 tests and packaged/native checks
+passing. Page input and existing authority/visibility rules are preserved. Evidence and scope:
+[`.plan/cursor-feedback.md`](.plan/cursor-feedback.md).
+
+## Implemented preview — pane focus and equalization
+
+The user authorized the next visible improvement: temporary pane focus and Equalize Panes.
+The checklist is [`.plan/pane-focus.md`](.plan/pane-focus.md). The separate signed local preview
+`dist/CrabScape-Focus.app` passes 1,448 tests and packaged real-page focus/restore, equalize/Undo,
+background cooperation, natural quit and restart checks. Exact arrangements and live native page
+hosts survive; focus remains transient. Physical interaction acceptance is still pending.
+
+Verification also found [intermittent CEF shutdown latency](.plan/cef-shutdown-latency.md) in both
+focused and arranged modes. Browser closure completes promptly; final engine shutdown remains an
+open reliability issue. Physical interaction QA is pending while the Mac is locked.
+
+---
+
 ## The rules of the pipeline
 
 1. **One slice, one gate.** A slice is not done until `./scripts/check.sh` is green *and* it names how it

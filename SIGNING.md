@@ -98,36 +98,44 @@ Two related traps worth knowing:
 
 ## Daily-driver build: persistent logins and the keychain
 
-The browser persists sessions by default (`BrowserSettings.persistSessionCookies`, read at launch in
-`CrabMain` and passed into the engine). What that means depends on how it was signed:
+The browser persists personal sessions by default (`BrowserSettings.persistSessionCookies`, read
+at launch in `CrabMain`). Agent sessions are temporary unless the person enables **Remember agent
+logins**; remembered agent cookies use a separate `crab-agent` profile directory.
 
-| Build | `credentialStorage` | Cookies/sessions | At-rest encryption | Launch |
-|---|---|---|---|---|
-| Current dev and bundled builds | `.ephemeral` (mock keychain) | persist | **decorative** | works |
-| Stable identity, after the one-line change below | `.systemKeychain` | persist | real Keychain | works |
-| `.systemKeychain` with an ad-hoc signature | `.systemKeychain` | persist | real Keychain | **blocked by a modal `securityd` prompt** |
+| Build | Credential storage | Chromium sandbox | Distribution |
+|---|---|---|---|
+| `scripts/bundle.sh`, valid signing identity | System Keychain | Disabled | Identity-signed development build |
+| `scripts/bundle.sh`, no identity | Mock keychain | Disabled | Ad-hoc signed for local testing |
+| `scripts/release.sh --package` | System Keychain | Enabled | Developer ID signed candidate |
+| `scripts/release.sh --notarize` | System Keychain | Enabled | Notarized and stapled candidate |
 
-The current build deliberately uses `.ephemeral`: a browser that forgets every login is not a daily
-driver, and a real keychain cannot be used until a stable certificate exists. Cookies therefore
-survive a relaunch, but the profile files are not meaningfully encrypted. Do not distribute a build
-that stores real credentials in this mode.
+Two bundle flags, deliberately **not** one:
 
-To move a personal build onto the real keychain:
+- `CrabDistribution` — written by `release.sh`. Enables the Chromium renderer sandbox.
+- `CrabSystemKeychain` — written by `bundle.sh` when it signs with a real identity. Selects the
+  system Keychain instead of CEF's mock one.
 
-1. Mint an **Apple Development** certificate for the team (see above), or a **Developer ID
-   Application** certificate for distribution.
-2. Confirm it took: `security find-identity -v -p codesigning` lists a valid identity.
-3. In `Sources/CrabApp/main.swift`, change `credentialStorage: .ephemeral` to `.systemKeychain`.
-4. Rebuild with `scripts/bundle.sh`. If the `securityd` prompt appears at launch, the identity is not
-   stable (or it is the wrong team); do not kill the dialog — it is owned by `SecurityAgent`.
-5. Verify: `codesign --verify --deep --strict dist/CrabScape.app` and
-   `spctl -a -vvv -t exec dist/CrabScape.app`.
+They used to be the same flag, which meant a development build could not use the real Keychain
+without also claiming to be a distribution build (and turning on the sandbox). Now the Keychain
+follows the *identity*, and the sandbox follows the *distribution decision*. A build with no valid
+identity keeps the mock keychain, because an unstable ad-hoc identity blocks launch behind a
+`securityd` prompt on every rebuild.
 
-The setting is read once at launch — CEF's profile storage is process-global — so a change takes
-effect on the next launch. The settings overlay says so.
+Development profile encryption with the mock keychain does not provide production credential
+protection.
 
-A **private space** ignores all of this: it always uses an in-memory profile, and its URLs, history,
-archive entries and download rows are never written to disk.
+For distribution, install a valid **Developer ID Application** identity and configure a notarytool
+Keychain profile. Supply `CRAB_SIGNING_IDENTITY`, `CRAB_NOTARY_PROFILE`, `CRAB_VERSION`, and
+`CRAB_BUILD_NUMBER`, then run `./scripts/release.sh --preflight`. Use `--package` to build and sign,
+and `--notarize` to also submit, staple and verify. `CRAB_UPDATE_FEED_URL` optionally configures the
+HTTPS update feed. Installation remains a person action.
+
+The release workflow verifies the nested signatures and requires the CEF sandbox library. Actual
+sandbox startup and Keychain behavior still need validation with the publisher's certificate;
+this development machine currently has no valid signing identity.
+
+A **private space** always uses an in-memory profile. Its URLs, history, archive entries, download
+rows and work results are not written to disk.
 
 ## Bundle identifier — decided, and worth confirming
 
@@ -154,11 +162,30 @@ and two places to change one version is how the two drift.
 
 Mirroring what Arc requests (see `re/REPORT.md` §1), but only as actually needed:
 
+> As built, the App Sandbox is **off**, so none of the sandbox-scoped device entitlements below are
+> applied: `scripts/entitlements/app.plist` is deliberately empty and TCC gates on the
+> `NS*UsageDescription` strings instead. The list records what turning the sandbox on would require.
+
 - `com.apple.security.network.client`
 - `com.apple.security.device.camera`, `com.apple.security.device.audio-input`
   (permission-gated, per-origin)
 - `com.apple.security.personal-information.location`
-- `keychain-access-groups`: `CGS99Q64W8.<bundle>.webauthn`, `CGS99Q64W8.<bundle>.auth` — passkeys
+- `keychain-access-groups`: `CGS99Q64W8.org.chromium.Chromium.webauthn` — passkeys. Two details here
+  fail *silently* if wrong, so both are worth stating:
+  - The group must end in **`.org.chromium.Chromium.webauthn`**. That is the suffix Chromium's Touch
+    ID backend checks (`touch_id_context.mm`); a group named after our own bundle id is accepted by
+    macOS and then ignored by Chromium, leaving passkeys switched off with no error a person sees.
+  - The `CGS99Q64W8` prefix must equal the **Team ID (OU)** of the certificate that signs the app.
+    It is therefore not hand-written into the checked-in plist: `scripts/render-entitlements.sh
+    <identity>` reads the OU from the certificate and emits the plist to sign with, and both
+    `bundle.sh` and `release.sh` go through it. Signing ad-hoc cannot carry this entitlement at all.
+  - It also requires an **embedded provisioning profile**, not just a certificate. Measured on this
+    machine: signed with a valid Apple Development identity and the group, but no
+    `Contents/embedded.provisionprofile`, the process is **SIGKILLed at exec** (exit 137, nothing on
+    stderr, "Launch failed … launchd job spawn failed"). So `render-entitlements.sh` emits the group
+    only when the bundle actually carries a profile, and otherwise reports `passkeys: off`. Closing
+    that gap means an explicit App ID for the bundle in the developer portal and a Mac Development
+    profile matching it — a deliberate step, not an accident of signing.
 - later, if we do sidebar sync: iCloud/CloudKit — **one** provider only, per
   `ARCHITECTURE.md` §4
 

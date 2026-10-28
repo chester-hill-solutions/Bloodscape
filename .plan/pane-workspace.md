@@ -1,0 +1,113 @@
+# Pane workspace
+
+Authorized by the user's “Go” after identifying pane dragging, drag-to-split and independent
+orientation as the next browser milestone. This is the active execution plan for that work.
+
+## Scope and acceptance
+
+- [x] PW1: Persist a nested split layout while retaining existing pane, item and browser identities.
+  Old flat rows/columns retain their order, proportions, active pane and viewport presets.
+- [x] PW2: Move panes and sidebar tabs to left/right/above/below a target; center swaps positions.
+  Each split group can change orientation independently. Drop previews explain the result.
+- [x] PW3: Provide clear grab handles and menu alternatives; resize nested dividers live and commit
+  one reversible edit per gesture. Reject stale, self and cross-space drops.
+- [x] PW4: Keep page state, native browser hosts and authority intact during layout changes; preserve
+  unfinished address edits. Undo/redo and closing/restoring panes retain nested layout.
+- [x] PW5: Expose nested layout as additive read-only app metadata to connected clients.
+- [x] PW6: Run focused regressions, full gates, packaged real-renderer layout/form checks, natural
+  quit/relaunch and native drag/drop checks where computer control is available.
+- [x] PW7: Reconcile product/architecture docs and package the verified result.
+
+The key example is one large page on the left with two independently stacked pages on the right.
+Moving a pane rearranges the existing live page; it does not navigate, reload or clone the page.
+No new agent acting capability or profile access is introduced.
+
+## Implementation decisions
+
+- Keep `Space.content` as the pane records and spatial order, with a separate binary split tree
+  referencing stable pane IDs. A split owns its direction and proportion. This extends the existing
+  placement/content distinction instead of putting URLs or engines into the layout.
+- Bump the workspace schema for nested layout; an older build must refuse a file rather than
+  flattening and losing the person's arrangement.
+- Render one flat set of stable pane hosts at calculated rectangles. Recursively nesting browser
+  views would remount their SwiftUI parents when a pane changes groups and risk losing live state.
+- Use a private in-app drag payload and explicit person actions. Website text and unrelated apps
+  cannot masquerade as pane moves. Drag-and-drop must work over the native Chromium content.
+- Keep the current external-agent, explicit sharing/consent and person-opened panel rules.
+
+## Work allocation
+
+- Domain/persistence/undo: pane tree, migration, normalization, invariant and recovery tests.
+- Controller/UI: stable canvas, native drag/drop, preview, independent orientation, divider editing
+  and menu alternatives, controller/geometry tests.
+- Integration: disposable CEF fixture, live form identity, undo/redo, real quit/restart and additive
+  read-only layout projection.
+- Parent: plan progress, integration review, all gates, packaging and native QA.
+
+## Verification evidence
+
+The focused domain/undo, geometry/controller, existing pane context menu and browser operations,
+snapshot wire/privacy/bounds and migration checks pass. The final implementation adds 22 model,
+12 workspace, 7 native routing and 3 snapshot cases. The 19 workspace/routing tests passed before
+diagnostic cleanup: `/private/tmp/crab-pane-gesture-tests.log`.
+Final full gates pass: **1,411 tests** (702 XCTest + 709 Swift Testing), engine/terminal seams,
+no-ambush gate/self-test, build and documented count. Log: `/private/tmp/crab-pane-final-check.log`.
+One existing successful-selector test exhausted its two-second deadline under full-suite main-actor
+contention, returning after two of its three fake responses. It passes alone in 73ms
+(`/private/tmp/crab-selector-isolated.log`). Its success-path ceiling is now ten seconds; assertions,
+separate deadline tests and product polling behavior are unchanged. The subsequent full run passes.
+The debug package `dist/CrabScape-Panes.app` is rebuilt without drag diagnostics. Its bundled
+clients, icon, names and deep/strict local signature verify. Build log:
+`/private/tmp/crab-pane-final-bundle.log`. The usual `dist/CrabScape.app` is not replaced.
+Real Chromium verification passes: 9 first-process checks and 3 restart checks, including native
+frame geometry, local rotation/resize, swap/move, invalid drops, unchanged browser/view/document
+identities, unfinished Unicode forms, dirty address/question drafts, native focus and sharing.
+The exact nested tree, proportions, pane order, active pane and viewport modes survive real quit
+and restart, with authority absent after restart. Both processes exit naturally (5.50s / 1.25s
+observed waits). Evidence: `/private/tmp/crab-pane-workspace-9ge3nczr`;
+log: `/private/tmp/crab-pane-final-live.log`.
+
+The first rotation assertion compared bottom edges of browser content; a fixed-width pane's
+horizontal scrollbar occupies 15pt there. Captured frames proved the rotated page tops align and
+the left pane stays fixed. The assertion now checks actual top alignment and horizontal placement.
+No product geometry change was needed for that test correction.
+
+Native app selection by bundle ID timed out; selecting the exact temporary app path works.
+The separate QA copy is `/private/tmp/crab-pane-native-qa-lew1j_oq/CrabScape Pane QA.app`
+(`local.crabscape.paneqa`). Native menu rotation, right-group divider resizing and one-step Undo
+are verified, with live forms intact. Actual OS drag delivery remains inconsistent: source events
+arrive, the session and target are valid, but AppKit sometimes sends no destination callbacks.
+Registration before drag and initial-press startup improved one attempt but did not make it
+reliable. Tagged traces at `/private/tmp/crab-pane-workspace-wflnjcnx/app.log` show a successful
+edge drop followed by a failed center drop even though hit-testing finds the registered target.
+
+The replacement uses app-owned mouse dragging and a window-scoped registry of the existing
+native anchors. Pane/sidebar moves stay within the current space/window and need no external
+pasteboard or OS drag arbitration. Native press/drag/release now verifies edge placement, center
+swap, sidebar-to-pane placement, sidebar reorder and outside release cancellation. Ordinary page
+clicks and typing still work after cancellation. Local rotation, divider resize and one-step Undo
+pass, including a 900×650 window. All three unfinished forms and browser/view/document identities
+survive. The fixture exits naturally in 0.23s after the finish marker. Evidence:
+`/private/tmp/crab-pane-workspace-t5d3uxt1`; log: `/private/tmp/crab-pane-direct-drag-native.log`.
+`[DEBUG-pane-drag]` instrumentation is removed. The final package's separate signed QA copy
+repeats actual edge placement, center swap, sidebar-to-pane placement, outside release cancellation
+and ordinary page typing. All original forms/browser/view/document identities survive, and the
+process exits naturally in 0.18s. Evidence: `/private/tmp/crab-pane-workspace-cv26ma84`;
+log: `/private/tmp/crab-pane-shipping-native.log`.
+
+Existing cooperation regression passed against the pane package, including saved last draft and
+real quit/relaunch: `/private/tmp/crab-pane-cooperation-regression.log`, evidence
+`/private/tmp/crab-coop-handoff-al77x3sk` (natural exits 2.03s / 0.90s).
+
+Final delivered-package probes also pass:
+- Layout/form preservation and actual restart: `/private/tmp/crab-pane-shipping-layout.log`,
+  evidence `/private/tmp/crab-pane-workspace-flzkfinf` (natural exits 0.12s / 0.00s observed waits).
+- Cooperation and saved draft restart: `/private/tmp/crab-pane-shipping-cooperation.log`,
+  evidence `/private/tmp/crab-coop-handoff-3xckmmzo` (natural exits 0.34s / 0.40s observed waits).
+
+All PW1–PW7 acceptance items are complete. Same-space, same-window moves are the current scope;
+cross-window dragging and file drops remain outside this milestone. Test fixtures are stopped;
+the person's browsing profile and usual running app are untouched.
+
+A model test or programmatic move alone does not verify the native drag target above Chromium;
+report those separately. VoiceOver stays off at the user's request.

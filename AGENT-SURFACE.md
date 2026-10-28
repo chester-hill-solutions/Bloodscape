@@ -164,6 +164,7 @@ Grouped so the schema stays navigable; names are the MCP tool names.
 `close_tab`, `archive_tab`, `move_tab`, `pin_tab` / `unpin_tab`, `create_space`,
 `focus_space`, `switch_profile`, `open_split`, `close_split`, `click` (a11y handle),
 `type_text` (a11y handle), `press_key`, `scroll`, `select_option`,
+`click_at` (viewport point), `element_at_point` (viewport point, read),
 `agent_cursor` (presentation only — it draws where the agent is acting and touches no page
 content; also drawn implicitly by `click` and `type_text`, see §8),
 `execute_javascript`.
@@ -179,6 +180,24 @@ allowlist — never arbitrary prefs).
 **Meta**
 `capabilities` (what this session may do), `undo` (revert the last agent action),
 `explain_last_action` (what changed and why).
+
+**Built so far.** The catalogue above is the first cut, not a promise that every name is served. This
+pass added a navigation/view batch, all gated by `act:tabs(own)`: `reload`, `stop`, `go_back`,
+`go_forward`, `set_zoom` (an explicit level, 0 = 100%), `set_pane_width`
+(`contain|1024|1280|1440`, own-space panes only), and `restore_last_closed` (only tabs this session
+closed). `get_tab` now carries the live engine half — `is_loading`, `can_go_back`, `can_go_forward`,
+`progress`, `zoom_factor`, `is_muted`, `failure` — and every pane payload carries `item_id` and
+`width_mode`, so "what is that pane showing, and at what width" is answerable without a guess.
+
+Navigation commands report the state **immediately after delivery**, never that a navigation finished;
+`wait_for_navigation` (or a later `get_tab`) remains the way to observe the result.
+
+**A workspace the agent can arrange.** `open_split` duplicates a tab into a new pane beside it —
+optionally at a different URL — and returns both the new tab and the pane showing it; `close_split`
+closes that pane through the person's own close path, so the tab is archived and undoable. Both are
+scoped to the agent's **own space**: sharing a page delegates the page, not the person's arrangement,
+the same rule `set_pane_width` already carried. The point is the one the demo makes: a film in one
+pane and the research about it in the other, built by the agent without touching the person's screen.
 
 ## 5. Observation, not polling
 
@@ -226,7 +245,7 @@ outcome to surface back, a failure is a retry or a fallback. The read-only tools
 shape they must carry, so a block arrives as its own observable fact rather than being inferred
 from an absence.
 
-**As built (M5b).** The act-loop slice ships. `GET /mcp` opens a server-to-client stream
+**As built (M5b, delivery revised).** The act-loop slice ships. `GET /mcp` opens a server-to-client stream
 (`text/event-stream`) on the same token-and-session boundary as everything else, and each event is one
 JSON-RPC **notification**:
 
@@ -245,18 +264,31 @@ Four decisions inside that shape are worth stating rather than leaving to be inf
   `"space_id": "sp_a"` and not an encoder's accident (§9).
 - **`load_failed` always carries `blocked`**, true for a refusal and false for a failure, so the
   distinction above is a field and not an inference.
-- **The channel is scoped to the session's profile.** A change in the user's tabs is not published,
-  because an agent that may not *read* the user's page title must not be *told* when it changes — an
-  event stream would otherwise be the hole in exactly the boundary §6 describes.
+- **The channel belongs to the session, not to a stream someone opened.** The delivery table is keyed by
+  session id and holds whichever channel that session connected on: the `crab-mcp` socket for tier 1, the
+  `GET /mcp` stream for tier 2. A stdio session is subscribed when `initialize` opens it, and an HTTP
+  session when its stream opens. There is no separate "start listening" step to ask an agent for — and
+  no `GET /mcp` to open before events can arrive. Framing follows the transport: one SSE frame on
+  loopback, one newline-delimited JSON-RPC notification on the socket. (The tier-2 precondition is the
+  client's own: streamable HTTP carries server messages on `GET /mcp`, so a client that never opens the
+  stream has not finished connecting.)
+- **The channel is scoped to the session's profile.** Routing asks the session registry which live
+  sessions were opened for the event's profile and delivers to those, rather than broadcasting to every
+  stream that happens to be attached. A change in the user's tabs is not published, because an agent that
+  may not *read* the user's page title must not be *told* when it changes — an event stream would
+  otherwise be the hole in exactly the boundary §6 describes.
 
 Two limits, recorded so they are not mistaken for bugs: `navigation_started` is emitted from **our**
 navigation intent (`navigate`), so a navigation a *page* starts reports its finish but not its start; and
 the events describe the **agent's own profile only** (§6) — the channel is not a way to watch the person.
+A connected client that ignores notifications can still miss an event. The browser can say it delivered
+over the connection; it cannot say the agent attended to it, and it does not ask the person to make the
+agent listen.
 
-**`wait_for_navigation` — the blocking helper, and why it still exists next to a stream.** A client on
-the loopback port can be *told* that a navigation finished; a **stdio** client cannot be told anything at
-all, because tier 1 has no event channel. So the one blocking helper lands as a **tool**, sharing the new
-`AgentNavigationObserving` seam, and it returns §5's evidence — `url`, `title`, `is_loading`,
+**`wait_for_navigation` — the blocking helper, and why it still exists next to a stream.** Both transports
+can now be *told* that a navigation finished, so the helper is no longer the only way to learn it. It
+remains a **tool** for a caller that wants to wait inside one call rather than correlate an event, sharing
+the new `AgentNavigationObserving` seam, and it returns §5's evidence — `url`, `title`, `is_loading`,
 `timed_out`, and a timestamp — where `timed_out` is a field of its own rather than something a caller
 deduces from `is_loading`. A budget running out is an observation, never an error: a caller that had to
 catch an exception to learn "still loading" would treat a slow page as a broken tool. It is scoped like
@@ -330,6 +362,49 @@ clean five-second timeout rather than a hang. A tab with no live browser is **re
 one, because creating a browser would fetch a page under a `read:page` capability, and fetching is
 acting.
 
+**Seeing a page: `screenshot`, and the disclosure it carries.** `get_page_text` describes a page; a
+screenshot shows one. The verb captures the tab's rendered viewport as PNG, downscaled so its long edge
+is at most `max_pixel_size` (1 200 by default, 4 000 at most), and returns the image as base64 beside
+its dimensions and the page's own title.
+
+Three things about it are deliberate:
+
+- **Pixels are page content.** Every pixel was chosen by the page, so the envelope is
+  `provenance: pageContent` — an image is not more trustworthy than text, it is the same untrusted
+  surface, rendered. The verb is gated by `read:page` for exactly the reason the text read is.
+- **A tab with no frame has no pixels.** The capture asks the renderer (`Page.captureScreenshot`
+  through CEF's in-process dispatcher), because Chromium composites the page rather than drawing it
+  into the view — an `NSView` snapshot is a blank bitmap, measured. A tab with no live browser is
+  refused earlier (`noBrowser`); one whose renderer cannot produce a frame is refused as `noPixels`.
+  A blank image is never substituted, because "I saw nothing" has to be a conclusion a caller can trust.
+- **Pixels leave the machine.** This is the first verb that hands *image* data to the model provider
+  rather than text derived from the page. That is a real widening of what leaves this Mac, which is why
+  it exists only under an explicit `read:page` grant, why every call is in the audit log, and why it is
+  never automatic: a session that never asks for a screenshot never sends one.
+
+**Aiming at a surface: `get_dom_outline`.** An image shows *where* a control is; an outline says *what*
+it is. The verb walks the top document in order and returns, for each element, its tag, id, classes,
+role, `aria-label`/`title`, its own text and its viewport box — bounded by a node count, like the
+distilled read.
+
+It exists because a canvas-shaped app is ordinary DOM but its chrome carries almost no accessible name.
+Measured on Webflow's Designer: of ten plausible selectors, only the left rail's `[aria-label="Settings"]`
+matched; the right-panel tabs, the Navigator rows and the Add-panel entries are anonymous divs.
+`get_element_handles` lists only links, buttons and fields, and `wait_for_selector` can only match what a
+selector can name — so without an outline an agent can see a control and still have no way to address it.
+Read once, derive a selector, then act with `wait_for_selector` → `click` **by handle**: no coordinates,
+no guessing.
+
+Like every other read it carries `provenance: pageContent` and is gated by `read:page`.
+
+**A field reports its value.** `get_element_handles` reports a form control's *current value* as its
+`text` — the same 200-character cap a label gets — so a subject or body that was just written can be
+read back instead of guessed. A `password` field is the one exception: its value stays empty, because a
+secret has no legitimate read-back. A control the page does not render (`display:none`, `type=hidden`)
+is still absent from the list, and no verb writes one: the surface has no JavaScript execution verb, by
+design (§12). An app whose document is a hidden field is the case this deliberately does not cover
+(`FIELD-NOTES-4.md` F4).
+
 **Non-negotiables**
 - **Off by default, and loopback by default.** stdio, or HTTP bound to `127.0.0.1`. A
   non-loopback bind is a separate, explicit, loudly-confirmed decision — see §7.
@@ -364,13 +439,19 @@ acting.
   over-claiming `pageContent` (`SECURITY-REVIEW.md` SR-7). Per-profile *persistence* is still
   impossible, for the CEF reason recorded in `ARCHITECTURE.md` §1.
 
-  **The split's shape is reported too, as of Wave 4's SP7.** `list_windows`, `get_active_context` and
-  `list_spaces` each carry the space's `arrangement` (`row` / `column`) and every pane's `share`, so an
-  agent can tell a vertical split from a horizontal one and read the proportions without a new tool.
-  All of it is **browser state** — a proportion and a slot id *we* made, never a value a page can write
-  — so it does not change any payload's provenance: `list_windows` is still `pageContent` only because
-  of the active entry's page-authored title. A `share` of `nil` means "divide equally" and is encoded
-  as an **absent** key, never as `0.0`, which would report an untouched pane as dragged to nothing.
+  **Nested pane layout is read-only browser metadata.** `list_windows`, `get_active_context` and
+  `list_spaces` add `pane_layout`: a pane leaf is `{kind:"pane",pane_id}`, and a split is
+  `{kind:"split",id,arrangement,fraction,first,second}`. `arrangement` is `row` or `column`;
+  `fraction` describes the first child's share of its split, subject to minimum pane sizes.
+  The existing space `arrangement` remains the root direction and pane `share` remains a legacy
+  flat-layout weight, omitted when unset. Use the tree for mixed layouts. Projection is bounded
+  to 2,047 nodes, depth 64, 256 UTF-8 bytes per identifier and 131,072 identifier bytes overall;
+  an oversized tree is omitted with `pane_layout_truncated:true`. Empty spaces omit the tree.
+  Optional `expanded_pane_id` identifies the active space's temporarily focused pane in windows,
+  spaces and active-context responses. The configured tree stays intact; absent means arranged view.
+  Focus is transient, is not restored after restart, and adds no acting tool or grant.
+  These app-owned IDs and proportions add no page text or authority and do not change provenance
+  or profile scoping. Layout movement, rotation, resizing, equalization and focus remain person actions.
 - **Never expose secrets.** No tool returns cookies, the password store, keychain items,
   autofill data, or raw `CefRequestContext` internals. `search_history` returns
   titles/URLs/timestamps, never payloads — and only for the session's **own profile**. That scoping was
@@ -672,9 +753,12 @@ therefore **persists**, and is cleared only where keeping it would *mislead*:
 - the **load of a page** replaces the DOM the point referred to, so the mark would point at nothing;
 - the pane goes away with its tab.
 
-There is no timer at all, not a longer one: expiry-by-clock was the cheap version of the same idea, and it is
-the version that fails the person it was built for. The ring also carries a **centre dot** now — a bare circle
-left standing on a page reads as a control the page drew, and it is the dot that makes it a pointer.
+There is no timer. The current marker uses a violet/white target and a compact **Agent clicked** or
+**Agent typed** label describing the last completed action. The target keeps the exact action point;
+only the annotation flips or clamps to fit the visible page, including a horizontally scrolled
+fixed-width pane. Offscreen points remain hidden. The marker is clipped to its page, never intercepts
+input, and uses no animation, including with Reduce Motion enabled. Existing person-interaction,
+navigation and space visibility rules still clear or hide it.
 
 ### Agent tabs — a distinct, reclaimable surface (design decision)
 
@@ -1061,3 +1145,168 @@ the way back. The provenance-grouped sidebar section §8 once listed as owed is 
 One wire detail worth stating: the MCP argument reducer accepts **scalars only** (a security rule — a
 nested object must not be able to smuggle a type), so `ask_user`'s `options` travels as a JSON-array
 *string*; the tool schema says so and `ToolCatalog` validates it.
+
+
+## Cooperation extension (2026-10)
+
+The default agent profile remains separate from personal browsing. The person can now delegate one
+existing web tab to one connected session on its exact origin. This explicit tab grant is the only
+exception to the default own-profile rule; it never authorizes profile enumeration, other tabs,
+private history, or tab organization. The person can revoke it by taking over, stopping sharing,
+pausing agents, or disconnecting. Grants are runtime-only and expire on session end.
+
+`get_cooperation` reports the session's shared tabs and goals. Clients pull this state before work
+and after handoff; the browser does not initiate model inference. A shared page must be read again
+after resuming before any write. Document changes invalidate pending element actions; ownership is
+rechecked after renderer waits and during typing. Popups, downloads and media requests from
+agent-controlled pages cannot inherit personal authority.
+
+**What a shared tab authorizes is derived from the catalogue.** Every tool gated by `read:page` or
+`act:page` — including `get_dom_outline` and `screenshot` — carries the shared tab's profile into the
+policy decision, alongside `get_tab`, the two load-state reads and `navigate`. The set is computed from
+`PolicyEngine.capability(forTool:)` rather than remembered by hand, because a hand-written second list
+had already drifted: a session could read, click and type on a shared tab and was refused
+`get_dom_outline` on that same tab (`FIELD-NOTES-4.md` F2). Tab-model verbs (`close_tab`, `pin_tab`,
+`move_tab`) remain outside it: a page share is not a grant to reorganize the tab.
+
+`fill`, `press_key` and `scroll` complement click and typing. Browser-owned text insertion uses a
+fixed in-process `Input.insertText` call and never exposes arbitrary DevTools methods, JavaScript,
+a CDP listener, the system clipboard, or native window focus. A tool's acknowledgment reports input
+submitted, not proof that an external website completed a transaction.
+
+**Point addressing is what makes an arbitrary surface reachable.** Handle addressing depends on the
+page offering elements as handles — links, buttons, fields — and a canvas application (design editor,
+map, diagram, spreadsheet) offers none, so an agent could read such a page and never act on it.
+`element_at_point` and `click_at` give every rendered surface a coordinate address, and they take the
+same authorities as their handle-based counterparts (`read:page`, `act:page`) rather than a wider
+one: a point is a different address, not a different permission.
+
+Pointer input uses a fixed in-process `Input.dispatchMouseEvent` sequence. Renderer activation is
+enabled only for programmatic input, so the targeted page can receive trusted input while the
+person keeps the native keyboard editor. Actions await the renderer's activation acknowledgment,
+then recheck authority and derive fresh geometry before sending input. Takeover, physical page input, pause, sharing changes,
+disconnect, navigation and close end that activation. Page geometry converts CSS pixels to native
+view points at the CEF boundary using Chromium's page zoom; pointer dispatch applies the inverse.
+
+**A covered control gets one chance to reveal itself.** Acting verbs re-derive the element's box
+immediately before input and refuse an element that is hidden, disabled, moving or covered — but a
+video player's control bar exists while being hit-testable only on hover, so a pre-input check called
+a clickable fullscreen button "covered". The verb now moves the pointer over the element, waits 140 ms,
+re-derives, and only then refuses; a second refusal names the failed preconditions (`covered at its
+centre`, `moving between measurements`) instead of the old four-way guess. The box probe also stops
+calling `scrollIntoView` on a control already inside the viewport: scrolling fixed chrome was itself
+what made the element look like it had moved. Measured on YouTube's player: the agent's `click` now
+enters fullscreen **inside the pane**, with the pointer marker on the button.
+
+`submit_work` stores a session-attributed claim and referenced tabs for review. `list_work` returns
+`{items,count,has_more,next_cursor?}` for that session. `limit` is an upper bound of 1–50 (default 20);
+the full nested MCP reply fits 1 MiB, so large records can reduce the item count. Follow the opaque,
+signed, session-bound cursor to continue the captured membership snapshot. Updates keep their
+position, deleted records disappear, and new submissions require a fresh listing. The person's
+inbox persists review decisions with revision checks and cannot be
+opened by the agent. Agent-authored summaries carry `agentAuthored` provenance. Approval records a
+review; it neither submits a web form nor restores page write authority. Private results are not
+encoded in Workspace v5. Runtime profile IDs are not used as durable work ownership keys.
+
+Saved conversations are a separate per-thread person choice. The local `conversations.json` archive
+contains captured source text, drafts and agent-authored replies only for opted-in nonprivate
+threads. Source quotes and revision ranges are revalidated, but archived content remains historical
+page text and agent claims. Waiting requests restore as disconnected. Consent, page-control grants,
+live document bindings and element handles do not restore; no request is automatically replayed.
+Only a person action resumes a saved thread. Stale revision drafts retain their exact source and
+instruction while runtime submission still refuses a superseded base. The versioned archive is
+bounded to 100 threads/100 requests and 16 MiB encoded, saved atomically, and refuses to overwrite
+corrupt or unsupported originals. Stop saving removes the archive entry and keeps the live thread.
+
+Persistent agent authentication is opt-in and uses a distinct named CEF profile. It does not copy
+personal authentication. Website permission decisions are profile/origin scoped and private-site
+decisions remain in memory. The current synchronous engine permission callback applies decisions
+on a later request; the UI says to ask the site again.
+
+Personal profiles have distinct durable permission identities across engine-ID remapping. Legacy
+broad personal/agent permission keys do not grant access. Person takeover survives removal of a
+shared grant on agent-profile tabs; explicitly resharing to another session transfers tab attribution
+and still requires a fresh read. Every final asynchronous selector probe rechecks authority.
+
+Audit target fields record only IDs present in the pre-call app state. Unknown supplied IDs are
+field-separated SHA-256 redactions, and do not become UI target rows. Raw arguments remain digests.
+
+
+## Person-initiated page requests
+
+Person-opened work review also offers **Check result**, a local browser observation outside the
+agent tool surface. The controller reads up to five existing referenced tabs through the rendered
+text seam (8 KiB, two seconds each), using a canonical claim/submission/author binding and per-check
+generation. Tab object, document, address and profile are revalidated across each await. Captures,
+timestamps and optional person-entered literal-match criteria are runtime-only; neither `WorkItem`
+nor `list_work`, `submit_work`, persistence or audit payloads acquire these observations. Private
+work and private or unresolved profiles are skipped. Source-page changes mark earlier captures as
+historical. A literal match is page-reported content, not proof of an external outcome. Checks do
+not grant authority, create browsers, navigate, select tabs, present panels or request native focus.
+
+`WorkItem.claimRevision` changes on agent submission, while the existing `revision` still changes
+on every verdict to reject stale review actions. The additive optional `submittedRevision` field
+preserves this distinction in saved work; older records use their existing revision until reviewed
+or resubmitted. Approval, feedback and completion retain observations of the unchanged claim.
+An identical agent resubmission still invalidates earlier observations.
+
+`get_person_turns(include_answered=false, limit=20)` pulls this session's explicitly sent page
+requests. The limit is an upper bound; responses carry at most 6 turns to stay within the transport's
+wire budget (`max_batch_size=6`). `answer_turn(turn_id, answer)` answers one waiting request with up to 16 KiB of text.
+Both tools require `ask:user` and remain available while page access is paused. They do not grant
+page access. To change a page, obtain the browser's existing sharing authority separately.
+
+A connected session receives `notifications/crab/person_turn` with `turn_id` only, over the channel it
+connected on — the stdio socket or its `GET /mcp` stream. **Connection is the subscription**: a client
+does not have to open a stream first, and the person is never asked to send it listening instructions.
+The nudge is best-effort and carries only an id, so the pull tools remain authoritative for content: call
+`get_person_turns` when one arrives, and again when starting work. Use `include_answered=true` when
+conversation history is needed.
+
+Person-opened guided setup projects two observations for the selected session: connection (which is also
+delivery) and accepted `answer_turn`. Evidence belongs to the exact live connection and is never
+persisted. A checked reply is not evidence of accuracy or continued attention.
+Setup uses the existing page-request contract for the first question: it previews actual page
+content, requires person consent even in an agent profile, and never sends or grants page access
+automatically. An unaddressed draft adopts the person's explicit setup selection without creating
+another conversation and requires fresh consent. Addressed drafts and revisions keep their original
+recipient. Delayed previews yield to cancellation,
+modal dismissal, recipient disconnect, changed documents, newer editor intent and native focus.
+The copied MCP configuration resolves only an existing executable sibling `crab-mcp` and includes
+the running browser's support path. It contains no authentication tokens and never edits a client.
+
+The person chooses instruction format independently of connection identity: Codex TOML,
+Claude Desktop JSON, Cursor JSON with explicit STDIO type, or a generic JSON example. Paths are
+encoded for their target format; the optional Codex registration command quotes every shell
+argument and is copied only, never run. Client choice persists only in this window's runtime
+controller and invalidates pending context preparation. It never auto-selects a connected session.
+Preparing a first page summary supplies a person-reviewed starter question after a real capture;
+it does not queue a turn or bypass consent. Existing drafts and revision targets take precedence.
+
+A turn includes `id`, `conversation_id`, the person's `question`, and `context` with source tab,
+document version, source URL, selected text, and optional element identity. Context is page content,
+questions are person-authored, replies are agent-authored claims, and state/identity are app state.
+The payload carries field provenance and `context_authorized_by=person`; it does not turn page text
+into instructions. The outer pageContent provenance is conservative for mixed request payloads.
+The audit records person initiation plus digests, never raw question or excerpt text.
+
+Only the addressed session may pull or answer a request. Repeated pulls do not extend the five-minute
+deadline. Cancellation, disconnect and expiry refuse late answers; replacement sessions cannot take
+over old requests. Follow-ups carry the original context and conversation id after fresh person
+consent. Conversations remain temporary unless the person explicitly saves a nonprivate thread on
+this Mac. Saved history never restores delivery or page authority. The person may also keep an answer in the
+existing durable work store; private source context retains its privacy when kept.
+
+
+`answer_turn` optionally accepts `source_quotes`, a JSON string array of up to 5 literal quotes.
+Each must exactly match `context.text`, with no case or Unicode normalization, and is limited to
+1024 UTF-8 bytes (4096 bytes total). Source URLs come from the browser's captured context, never
+from an agent-supplied citation target. Matching proves presence in the sent excerpt, not factual
+correctness. Source evidence is retained when the person keeps a reply.
+
+A person can prepare an exact-passage revision. Its request carries `answer_mode=replace_passage`,
+`revision_of`, `target_quote`, `start_utf16`, and `length_utf16`. Return only the replacement in
+`answer`; the browser reconstructs the full reply and preserves the surrounding text. The target
+must remain the latest answered version in that conversation, and ranges must cover whole Unicode
+characters. Previous replies are immutable. Changed sessions or superseded replies require a new
+person-prepared request with fresh consent. Ordinary follow-ups retain `answer_mode=full_answer`.

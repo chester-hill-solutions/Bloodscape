@@ -187,7 +187,7 @@ Five invariants, each of which is **enforced by something that runs**, not by co
 ## 3. State, measured
 
 Repo: 54 commits, 81 source files (~22.0k lines), 70 test files, **904 tests green** (`check.sh`), **22 MCP
-tools served of 22 declared**, **8 event types**. Measured at HEAD; at the end of Wave 2 (§8) this read
+tools served of 43 declared**, **9 event types**. Measured at HEAD; at the end of Wave 2 (§8) this read
 40 commits / 78 files / 63 test files / 843 tests. The test figure is kept honest by `check.sh`, which
 compares README's stated count against the count derived from the sources.
 
@@ -196,10 +196,10 @@ compares README's stated count against the count derived from the sources.
 | Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view (a row or a column, per space), pane focus (⌥⌘↑/↓), **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
-| Agent surface | **22 tools served** of 22 declared; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Agent surface | **43 tools served** of 43 declared; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
-| Events | `GET /mcp` SSE, 8 notifications, scoped to the agent's profile | `AgentEvent*Tests`; real-socket stream tests |
-| Blocking wait | `wait_for_navigation` — evidence, not a boolean; gives **stdio** clients the act loop | `AgentNavigationWaitTests` |
+| Events | Delivered to every connected session — `GET /mcp` SSE or the tier-1 socket — 8 notifications, routed by the session's profile | `AgentEvent*Tests`; real-socket stream and channel tests |
+| Blocking wait | `wait_for_navigation` — evidence, not a boolean; still useful for waiting inside one call now that stdio sessions receive events | `AgentNavigationWaitTests` |
 | DevTools | CDP **off** by default, opt-in, ephemeral port read from CEF's own file | Playwright/Puppeteer connected; `CDPOptInTests` |
 | Bundle | `dist/CrabScape.app`, own bundle id, icon, **ad-hoc signed only** | `./scripts/bundle.sh` |
 
@@ -229,11 +229,35 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### B. Tabs, sidebar and spaces
 
+**Pane focus and equalization (2026-10-26):** the separate `dist/CrabScape-Focus.app` preview adds
+temporary focus by header double-click or pane menu, with Escape/Restore Layout returning the
+configured arrangement. Equalize Panes balances existing groups as one undoable edit. Native hosts,
+live documents and unfinished fields remain mounted; hidden panes reject person input. Focus follows
+explicit pane selection, ends on a space change or collapse to one pane, and is not persisted.
+All 1,448 tests and packaged layout/focus/cooperation/quit/restart checks pass. Evidence and limitations are recorded in
+[pane focus](.plan/pane-focus.md); physical interaction checks are currently blocked by the locked Mac.
+The successful final exits do not resolve the separately reproduced intermittent delay inside
+`cef_shutdown`, also present with focus off: [shutdown evidence](.plan/cef-shutdown-latency.md).
+
+**Cursor polish (2026-10-26):** `dist/CrabScape-Cursors.app` adds whole pane-header dragging with
+click-only dots/close/agent buttons, bounded native drag/resize cursor ownership, divider highlights
+and a distinct labeled agent last-action target. Actual compact/wide header/menu checks and live
+forms pass, along with 1,427 tests. See [cursor feedback](.plan/cursor-feedback.md) for evidence.
+The person's existing app/profile were left untouched.
+
+**Completed milestone (2026-10-26):** [pane workspace](.plan/pane-workspace.md) adds pane movement,
+drag-to-split, mixed split directions, undo and saved nested layouts. All 1,411 tests, packaged
+layout/cooperation restarts and native drag/input checks pass. The signed local preview is
+`dist/CrabScape-Panes.app`; the usual app is unchanged. Its checklist records evidence; unrelated
+gaps below remain the historical inventory.
+
 - **Now:** sidebar in three tiers (favourites/pinned/unpinned); spaces owning their own tabs *and* panes
-  *and* profile; per-pane width; a split that runs **side by side or stacked** (the space's `arrangement`,
-  toggled by `cmd.toggleSplitOrientation` and persisted) with a **draggable boundary** — the divider
-  between two panes resizes just those two, clamped to a 160 pt minimum, and writes their `share` on drag
-  end (not undoable, matching per-pane width); archive ("close ≠ quit") with ⌘Z; space switcher;
+  *and* profile; per-pane width; nested side-by-side and stacked groups, each with its own direction
+  and proportion. Pane and sidebar handles support edge placement and center swaps within the
+  current space/window. Persistent native anchors work over Chromium without intercepting page
+  input. Dividers preserve recursive 160 pt leaf minimums; moves, local rotation and resizing are
+  undoable. Schema 6 restores the exact tree and migrates older flat layouts; archive ("close ≠ quit")
+  with ⌘Z; space switcher;
   ⌘W; **⌃⇥/⌃⇧⇥**; pane focus (**⌥⌘↑/↓**) that moves the model's active pane; a tab's **right-click
   menu** carrying the four pane verbs the model can express (duplicate the tab, toggle the split
   orientation, close this split pane, cycle its width) alongside the tab verbs — each acting on the
@@ -241,23 +265,17 @@ Read this as the specification of "best possible browser": `Now` is what exists,
   from the same `Command.unavailableReason(in:)` the ⌘K palette shows, so the two surfaces cannot
   disagree about whether an item exists; new tab
   focuses the address bar; pin/unpin; move to favourites.
-- **Missing:** drag to reorder **anywhere** (the split divider's resize is the only drag gesture in the
-  repo — there is no `onDrag`/`onMove`/`NSDragging` at all — so no tab reorder, no drag-to-split, no file
-  drop); **folders** (the commands exist, the concept
+- **Missing:** cross-window pane dragging and file drops; **folders** (the commands exist, the concept
   does not); tab search (⌘⇧A); "close others"/"close to the right"; an **audible
   indicator** (**[kit]** there is no "is playing" signal, so it is not buildable — mute is, and landed);
   space rename / reorder / manage /
   **theming** (`SpaceTheme` exists in the model and nothing uses it); sidebar width/position; tab previews
   on hover; a visual "this tab is loading" beyond the button glyph.
-- **Deleted, not deferred:** `cmd.expandSplitPane` ("Expand Current Split") and
-  `cmd.separateFromSplit` ("Separate Page from Split View") are gone from the catalogue rather than
-  sitting in `CommandCatalog.unimplemented`. Both are the inverse operations of a model where a
-  "split view" is a *mode* whose members can be hidden — but here every open tab is already its own
-  pane (`Workspace.openTab`: "a tab that is not shown, or a pane showing nothing, are both invalid
-  states"), so there is nothing to expand a split into and nothing to separate a page from. Leaving
-  them declared would be roadmap for a feature the model cannot express; the palette would keep
-  honestly offering "Not built yet" for a thing that will never be built. The four pane verbs the
-  model *can* express (duplicate, orientation, close, cycle width) are in a tab's right-click menu.
+- **Catalogue history:** the old `cmd.expandSplitPane` and `cmd.separateFromSplit` placeholders were
+  removed because their proposed model mutations violated the open-tab/pane invariant. Temporary
+  focus now uses `cmd.togglePaneFocus`: it changes presentation while retaining every configured
+  pane and browser. `cmd.equalizePanes` edits only placement proportions through the existing Undo
+  path. No placeholder was revived and no hidden tab was removed from the workspace model.
 - **Needs:** model work for folders; undoable reorder edits; a theming surface; a tab-search overlay
   (the palette's plumbing already searches tabs).
 - **Bar:** the sidebar should be *better than a tab strip* — which is Arc's whole bet — or it is just an
@@ -435,10 +453,14 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 
 ### N. The agent surface (the differentiator)
 
-- **Now:** 22 tools served of 22 declared (11 read-only + 11 acting), including `get_distilled_dom`,
+- **Pane workspace update (2026-10-26):** `list_windows`, `get_active_context` and `list_spaces` add
+  bounded `pane_layout` trees as read-only app metadata. Split fractions are authoritative; older
+  `arrangement` and legacy `share` fields remain for compatibility. No acting grant is added.
+- **Now:** 43 tools served of 43 declared (11 read-only + 23 acting + 3 cooperation + 4 page-action + 2 person-turn), including `get_distilled_dom`,
   `get_element_handles`, `click`, `type_text` and `wait_for_navigation`, the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
-  SSE event stream (**8 events** — §5's vocabulary is now complete — profile-scoped), CDP opt-in, and profile
+  event channel (**8 events** — §5's vocabulary is now complete — routed per session by profile, delivered
+  over whichever transport the session connected on), CDP opt-in, and profile
   isolation that has been **measured**. A security review exists with its findings on record.
 - **Now (added in Wave 4):** the payloads that already describe pane structure — `list_windows`,
   `get_active_context`, `list_spaces` — now also carry the space's `arrangement` (`row` / `column`) and every
