@@ -1,6 +1,6 @@
 # Master plan — closing the evaluation gaps
 
-Status: in progress, 2026-10-28. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled).
+Status: in progress, 2026-10-28. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation).
 Basis: code audit + runtime smoke of the 2026-10-28 tree (308 Swift files, 40,798 lines; `swift build`; 1,533 executed tests; `dist/CrabScape.app` 1.0 launched against a scratch support directory and driven through the bundled `crab` CLI).
 
 This file exists to close the gaps between **a working local build** and **a product a stranger can find, install, trust, pay for, and return to**. It is the single backlog for that work. Existing documents remain the reference for engine internals, the agent contract, and the roadmap narrative; this plan does not restate them.
@@ -31,12 +31,12 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | G4 | No runtime observability | Zero `os_log`/`Logger` call sites in `Sources`; no crash reporter; failures surface only in UI state or stderr | Yes |
 | G5 | No monetization | No StoreKit, Stripe, license-key, trial, or entitlement path anywhere in `Sources`; Settings has no account or purchase section (`Sources/Features/SettingsView.swift:35-47`) | Decision, then P1 |
 | G6 | No usage or retention signal | No analytics/telemetry code; no activation, session, or return-use events | P1 |
-| G7 | Command surface incomplete | 20 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`), including `cmd.newWindow` and `cmd.importFromBrowser`. Print, Save Page as PDF, and Toggle Full Screen left the set with E2/E3/E4. | P1 for New Window; P2 for the rest |
+| G7 | Command surface incomplete | 20 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`), including `cmd.newWindow` and `cmd.importFromBrowser`. Print, Save Page as PDF, and Toggle Full Screen left the set with E2/E3/E4; the first-run surface is E5. | P1 for New Window; P2 for the rest |
 | G8 | Single window only | `cmd.newWindow` and `cmd.newLittleWindow` are unimplemented. Full screen is implemented again and targets the controller's own window rather than `NSApp.keyWindow`; the multi-window ownership decision remains DEC-5. | P1 |
 | G9 | No archive or library surface | The sidebar footer restores only the last closed tab; `cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive` are unimplemented | P2 |
 | G10 | Release runtime policy unverified | App entitlements are deliberately empty and sandbox is off; distribution policy is selected by `CrabDistribution` in `Sources/CrabApp/CrabMain.swift:233`, which only `scripts/release.sh` sets. No package has exercised that path | P0 (with G1) |
 | G11 | Test-gate count drift (fixed) | A commented-out `@Test` was counted as a declaration, so the declared total ran one ahead of the suite. `scripts/check.sh` now reads the executed XCTest + swift-testing totals, and `scripts/test-count.sh` anchors `@Test` to the start of a line | Fixed |
-| G12 | Zero-friction install path for a stranger | Agent setup, MCP configuration copy, and connection checks are built (`Sources/Features/AgentSetupClient.swift:5`, `Sources/Features/AgentMCPConfiguration.swift:39`), but the app has no first-run statement of what it is and the repository contains no install or trust surface | P1 (follows G1) |
+| G12 | Zero-friction install path for a stranger | The app now explains the two-profile model on a blank first run (E5), and agent setup, MCP configuration copy, and connection checks are built (`Sources/Features/AgentSetupClient.swift:5`, `Sources/Features/AgentMCPConfiguration.swift:39`). The repository still has no install or trust surface | P1 (follows G1) |
 
 Severity meaning: **P0** blocks any public release; **P1** blocks a paid or repeatable release; **P2** is product depth that can follow a first release.
 
@@ -130,9 +130,9 @@ Recommended defaults, to keep the plan moving: direct Developer ID distribution,
 | E2 | Implement Print via CEF's print path | Print opens the system panel; cancel leaves the page unchanged; a test covers the command's enabled state | None |
 | E3 | Implement Save Page As | Save writes the page (format chosen by the command) to the chosen location; failure produces a visible error, not a silent no-op | None |
 | E4 | Fix the full-screen window-count bug and re-enable `cmd.toggleFullScreen` | Done: entering and leaving full screen keeps one window and one controller; `FullScreenSmoke` reports `1/1/1` with the same window visible; `FullScreenGuard` is deleted | G8 |
-| E5 | Make first-run state explicit | A fresh workspace explains that the person browses in Personal and the agent works in Agent; the Agent section points at setup; no empty dead end | G12 |
+| E5 | Make first-run state explicit | Done: a blank workspace with no history shows an inline card naming Personal and Agent; `Set up an agent` opens the section's setup; dismissal persists in settings. | G12 |
 
-**Landed 2026-10-28:** E2 (`Print…`, ⌘P), E3 (`Save Page as PDF…`, ⌘S), and E4 (`Toggle Full Screen`, ⌃⌘F). Print and PDF are recorded against the fake tab; full screen is bound to the controller's `hostWindow` instead of `NSApp.keyWindow`, and the live `FullScreenSmoke` reports `before/during/after = 1/1/1` with the same window visible.
+**Landed 2026-10-28:** E2 (`Print…`, ⌘P), E3 (`Save Page as PDF…`, ⌘S), E4 (`Toggle Full Screen`, ⌃⌘F), and E5 (first-run explanation). Print and PDF are recorded against the fake tab; full screen is bound to the controller's `hostWindow` instead of `NSApp.keyWindow`, and the live `FullScreenSmoke` reports `before/during/after = 1/1/1` with the same window visible. The first-run card is state-driven and its dismissal is persisted in `settings.hasSeenWelcome`.
 
 #### P2 — after the first release
 
@@ -174,7 +174,7 @@ DEC-1–DEC-5 decisions
       │
       └─► WS-D: D1 → D2 → D3 → D4 → D5        (needs B4; no dependency on A)
                                     │
-WS-E: E1–E5 after DEC-5 and A1 (they change the release surface); E6–E11 after first release
+WS-E: E1 after DEC-5 and A1 (it changes the release surface); E2–E5 landed; E6–E11 after first release
 WS-F: F1–F5 run alongside A1–A4; F2–F4 are release gates
 ```
 

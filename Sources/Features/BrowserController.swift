@@ -280,6 +280,9 @@ public final class BrowserController {
     public private(set) var keptPersonAnswerIDs: Set<String> = []
     public let cooperation = CooperationModel()
     public var isCooperationPresented = false { didSet { if oldValue != isCooperationPresented { personEditorIntentGeneration &+= 1 } } }
+    /// Whether the Agent section's setup form is open. Session-scoped: the first-run card opens it
+    /// once, and a connection collapses it because the surface is then about work.
+    public var isAgentSetupExpanded = false
     public var isWorkInboxPresented = false { didSet { if oldValue != isWorkInboxPresented { personEditorIntentGeneration &+= 1 } } }
 
     /// The bounded run the work panel shows, if any. Nil until the first task; replaced by the next one.
@@ -2380,6 +2383,44 @@ public final class BrowserController {
 
     private func note(_ message: String) {
         statusMessage = message
+    }
+}
+
+// MARK: - First run
+
+extension BrowserController {
+    /// A blank workspace with no history is the only state that shows the first-run card.
+    ///
+    /// The card is not a modal and not a tour: it names the two profiles and offers the one action
+    /// that makes the agent side usable. Once the person has dismissed it, or has any history at
+    /// all, it stays gone.
+    public var shouldShowFirstRun: Bool {
+        guard !settings.hasSeenWelcome,
+              workspace.windows.count == 1,
+              workspace.workItems.isEmpty,
+              history.entries.isEmpty
+        else { return false }
+
+        let items = workspace.allItems
+        guard items.count <= 1 else { return false }
+        return items.allSatisfy { item in
+            guard case .tab = item.content else { return false }
+            return item.url == nil || item.url?.absoluteString == "about:blank"
+        }
+    }
+
+    /// The card's primary action: dismiss it and open the agent setup that it points at.
+    public func beginAgentSetup() {
+        dismissFirstRun()
+        isSidebarVisible = true
+        isCooperationPresented = true
+        isAgentSetupExpanded = true
+    }
+
+    public func dismissFirstRun() {
+        guard !settings.hasSeenWelcome else { return }
+        // `settings`'s observer persists the change; there is no second save to forget.
+        settings.hasSeenWelcome = true
     }
 }
 

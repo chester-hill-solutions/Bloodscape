@@ -19,7 +19,6 @@ struct CooperationSection: View {
     @State private var sessionID = ""
     @State private var selectedSessionName = ""
     @State private var didInitialize = false
-    @State private var isSetupExpanded = false
     @State private var setupPreparation: Task<Void, Never>?
     @State private var goal = ""
     @State private var task = ""
@@ -42,7 +41,7 @@ struct CooperationSection: View {
         // The section is mounted for the whole app run, so `onAppear` fires before an agent exists.
         // Collapse the first-run form the moment one connects: from then on this surface is about work.
         .onChange(of: controller.agentActivity.sessions.isEmpty) { _, isEmpty in
-            if !isEmpty { isSetupExpanded = false }
+            if !isEmpty { controller.isAgentSetupExpanded = false }
         }
         // A session can connect long after the section mounted. Adopt the first one unless the person
         // has already chosen, or "Share this tab" stays disabled for an agent that is right there.
@@ -183,11 +182,11 @@ struct CooperationSection: View {
     private var setup: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                isSetupExpanded.toggle()
+                controller.isAgentSetupExpanded.toggle()
             } label: {
                 HStack(spacing: 4) {
                     heading("Set up an agent")
-                    Image(systemName: isSetupExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: controller.isAgentSetupExpanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundStyle(ChromeColors.secondaryText)
                 }
@@ -195,7 +194,7 @@ struct CooperationSection: View {
             }
             .buttonStyle(.plain)
 
-            if isSetupExpanded {
+            if controller.isAgentSetupExpanded {
                 AgentSetupView(controller: controller, sessionID: sessionID, preparation: $setupPreparation)
             }
         }
@@ -464,7 +463,7 @@ struct CooperationSection: View {
             .map { sessionLabel($0.name) } ?? ""
         // Setup is a first-run surface. Once anything is connected, opening the agent surface should
         // show the work — connection, sharing, shared tabs — not a form.
-        isSetupExpanded = controller.agentActivity.sessions.isEmpty
+        controller.isAgentSetupExpanded = controller.agentActivity.sessions.isEmpty
         hasJevKey = JevCredentials.resolve() != nil
         if let selection = controller.selection { goal = "Help with this selection: " + selection.text.prefix(400) }
     }
@@ -475,7 +474,7 @@ struct CooperationSection: View {
         selectedSessionName = controller.agentActivity.sessions.first(where: { $0.id == selected })
             .map { sessionLabel($0.name) } ?? ""
         let readiness = controller.agentReadiness.status(sessionID: selected.isEmpty ? nil : selected)
-        if !readiness.isConnected || !readiness.hasAnswered { isSetupExpanded = true }
+        if !readiness.isConnected || !readiness.hasAnswered { controller.isAgentSetupExpanded = true }
     }
 
     private func cancelSetupPreparation() {

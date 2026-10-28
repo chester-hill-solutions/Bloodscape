@@ -53,6 +53,10 @@ public struct BrowserRootView: View {
                             OmniboxBar(controller: controller)
                             Divider()
                         }
+                        if controller.shouldShowFirstRun {
+                            FirstRunCard(controller: controller)
+                            Divider()
+                        }
                         paneRow
                         // The terminal dock: the person's shell, under the page. Person-only and
                         // session-scoped (`TERMINAL-PANEL.md`) — nothing an agent does opens it, and

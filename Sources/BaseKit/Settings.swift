@@ -83,6 +83,13 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
     public var allowedHosts: [String]
     public var restoreSessionOnLaunch: Bool
 
+    /// Whether the person has dismissed the first-run explanation.
+    ///
+    /// Not a feature switch: it records that the two-profile model and agent setup were shown once,
+    /// so a blank launch does not repeat the card forever. Absent in older files, where `false` is
+    /// the right answer — those people have not seen this surface either.
+    public var hasSeenWelcome: Bool = false
+
     /// Whether profile storage (cookies, localStorage, sessions) survives a relaunch.
     ///
     /// **On by default**, because a browser that forgets every login on quit is not a browser a
@@ -125,7 +132,8 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         remoteDebuggingEnabled: Bool = false,
         agentHTTPEnabled: Bool = false,
         persistAgentSessions: Bool = false,
-        sitePermissions: [String: Bool] = [:]
+        sitePermissions: [String: Bool] = [:],
+        hasSeenWelcome: Bool = false
     ) {
         self.homepage = homepage
         self.newTabURL = newTabURL
@@ -145,6 +153,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         self.agentHTTPEnabled = agentHTTPEnabled
         self.persistAgentSessions = persistAgentSessions
         self.sitePermissions = sitePermissions
+        self.hasSeenWelcome = hasSeenWelcome
     }
 
     // MARK: Decoding
@@ -174,6 +183,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         agentHTTPEnabled = try container.decodeIfPresent(Bool.self, forKey: .agentHTTPEnabled) ?? false
         persistAgentSessions = try container.decodeIfPresent(Bool.self, forKey: .persistAgentSessions) ?? false
         sitePermissions = try container.decodeIfPresent([String: Bool].self, forKey: .sitePermissions) ?? [:]
+        hasSeenWelcome = try container.decodeIfPresent(Bool.self, forKey: .hasSeenWelcome) ?? false
     }
 
     // MARK: Host bookkeeping
