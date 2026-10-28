@@ -481,6 +481,14 @@ final class BrowserSnapshotTests: XCTestCase {
         let panes = try XCTUnwrap(window["panes"] as? [[String: Any]])
         XCTAssertEqual(panes.compactMap { $0["id"] as? String }, splitPaneIDs(workspace))
         XCTAssertEqual(panes[1]["share"] as? Double, 0.25)
+        // Geometry without content cannot answer "what is that pane showing?", and a viewport width is
+        // the pane's own fact — so both ride beside the id rather than requiring a guess.
+        XCTAssertEqual(
+            panes.compactMap { $0["item_id"] as? String },
+            workspace.window(WindowID(rawValue: "ws_split"))?.spaces.first?.content.map(\.itemID.rawValue),
+            "each pane must name the item it renders"
+        )
+        XCTAssertEqual(panes.compactMap { $0["width_mode"] as? String }, ["contain", "contain"])
     }
 
     /// A `nil` share is "divide equally", and it must arrive **absent** — never as `0.0`, which would
@@ -1042,5 +1050,40 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(payload["handle"] as? String, "eh_4")
         XCTAssertEqual(payload["role"] as? String, "textbox")
         XCTAssertEqual(payload["characters"] as? Int, 5)
+    }
+
+    /// The engine's half of `get_tab`: loading, history availability, zoom, mute and a load failure are
+    /// facts the workspace cannot hold. They are reported only when a browser was actually observed —
+    /// absent means "not measured", never a set of defaults that looks measured.
+    func testGetTabCarriesTheLiveEngineHalfOnlyWhenObserved() throws {
+        let workspace = makeWorkspace()
+        let live = AgentTabObservation(
+            isLoading: true,
+            canGoBack: true,
+            canGoForward: false,
+            progress: 0.5,
+            zoomFactor: 1.2,
+            isMuted: true,
+            failure: EngineLoadFailure(code: -105, message: "NAME_NOT_RESOLVED", url: "https://a.example/")
+        )
+
+        let observed = try object(from: try XCTUnwrap(
+            BrowserSnapshot.tab(workspace, itemID: SidebarItemID(rawValue: "si_a"), live: live)
+        ))
+        let liveObject = try XCTUnwrap(observed["live"] as? [String: Any])
+        XCTAssertEqual(liveObject["is_loading"] as? Bool, true)
+        XCTAssertEqual(liveObject["can_go_back"] as? Bool, true)
+        XCTAssertEqual(liveObject["can_go_forward"] as? Bool, false)
+        XCTAssertEqual(liveObject["progress"] as? Double, 0.5)
+        XCTAssertEqual(liveObject["zoom_factor"] as? Double, 1.2)
+        XCTAssertEqual(liveObject["is_muted"] as? Bool, true)
+        let failure = try XCTUnwrap(liveObject["failure"] as? [String: Any])
+        XCTAssertEqual(failure["code"] as? Int, -105)
+        XCTAssertEqual(failure["message"] as? String, "NAME_NOT_RESOLVED")
+
+        let modelOnly = try object(from: try XCTUnwrap(
+            BrowserSnapshot.tab(workspace, itemID: SidebarItemID(rawValue: "si_a"))
+        ))
+        XCTAssertNil(modelOnly["live"], "without a browser there is no observation to report")
     }
 }

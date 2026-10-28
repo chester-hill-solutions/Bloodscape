@@ -26,6 +26,50 @@ public struct CommandRegistry: Sendable {
         commands.filter { $0.category == category }
     }
 
+    /// What a **menu** shows for a category: the commands that exist today.
+    ///
+    /// A menu is a map of what you can do now, not a roadmap. Twenty-three "not built yet" entries
+    /// (Boosts, Easel, Notes, Import from Browser, New Little Window) made most menus mostly grey, and
+    /// a menu that is mostly disabled teaches a person to stop opening it. The roadmap stays in the
+    /// catalogue — and in the palette, which is a search surface and can explain itself.
+    public func menuCommands(in category: CommandCategory) -> [Command] {
+        commands(in: category).filter { !CommandCatalog.isUnimplemented($0.id) }
+    }
+
+    /// What the ⌘K palette lists before anything is typed: the commands that exist today.
+    ///
+    /// Typing is different: a query may surface an unbuilt command with its reason ("Not built yet"),
+    /// because someone asking for a feature deserves the truth rather than silence. The distinction is
+    /// the same one `Command.unavailableReason` already draws between *absent* and *unavailable now*.
+    ///
+    /// **Resting order is usage-ranked, and the list is not truncated.** It used to stop at 40 in
+    /// catalogue order, which by the time the catalogue reached 64 implemented commands meant a
+    /// quarter of the browser was invisible until you already knew its name — and the visible quarter
+    /// began with "About CrabScape". Ordering by what the person actually invokes makes the top of the
+    /// list useful; showing everything keeps the rest reachable. `limit` exists for callers that
+    /// genuinely need a short list, not as a default.
+    public func paletteCommands(
+        matching query: String,
+        usage: CommandUsage = .empty,
+        now: Date = Date(),
+        limit: Int? = nil
+    ) -> [Command] {
+        let isResting = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard isResting else { return search(query, usage: usage, now: now, limit: limit ?? 12) }
+
+        let ranked = commands.enumerated()
+            .filter { !CommandCatalog.isUnimplemented($0.element.id) }
+            .sorted { left, right in
+                let leftScore = usage.score(for: left.element.id, now: now)
+                let rightScore = usage.score(for: right.element.id, now: now)
+                if leftScore != rightScore { return leftScore > rightScore }
+                return left.offset < right.offset
+            }
+            .map(\.element)
+
+        return limit.map { Array(ranked.prefix($0)) } ?? ranked
+    }
+
     /// Categories that actually have commands, in menu-bar order.
     public var categoriesInUse: [CommandCategory] {
         CommandCategory.allCases
@@ -65,20 +109,30 @@ public struct CommandRegistry: Sendable {
 
     /// Ranked fuzzy-ish search over title, keywords and id.
     ///
-    /// Deterministic by construction: ties fall back to registry order, so the list never
-    /// reshuffles between keystrokes for the same query. An agent and a human typing the same
-    /// thing must get the same answer.
-    public func search(_ query: String, limit: Int = 12) -> [Command] {
+    /// Deterministic by construction: equal relevance falls back to usage, then to registry order, so
+    /// the list never reshuffles between keystrokes for the same query. Usage is a **tie-break and
+    /// never outweighs relevance** — a weak keyword match must not outrank an exact title because it
+    /// was used more often. An agent and a human with the same usage history get the same answer.
+    public func search(
+        _ query: String,
+        usage: CommandUsage = .empty,
+        now: Date = Date(),
+        limit: Int = 12
+    ) -> [Command] {
         let needle = Self.normalise(query)
         guard !needle.isEmpty else { return Array(commands.prefix(limit)) }
 
-        var hits: [(index: Int, command: Command, score: Int)] = []
+        var hits: [(index: Int, command: Command, score: Int, habit: Double)] = []
         for (index, command) in commands.enumerated() {
             if let score = Self.score(command, needle: needle) {
-                hits.append((index, command, score))
+                hits.append((index, command, score, usage.score(for: command.id, now: now)))
             }
         }
-        hits.sort { $0.score == $1.score ? $0.index < $1.index : $0.score > $1.score }
+        hits.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            if $0.habit != $1.habit { return $0.habit > $1.habit }
+            return $0.index < $1.index
+        }
         return hits.prefix(limit).map(\.command)
     }
 

@@ -81,7 +81,7 @@ final class ShortcutSheetTests: XCTestCase {
         let sheet = CommandCatalog.shortcutSheet
 
         XCTAssertEqual(sheet.groups.map(\.category),
-                       [.application, .file, .edit, .page, .tab, .space],
+                       [.application, .file, .edit, .page, .tab, .space, .agent],
                        "groups must appear in the catalogue's own order, not a dictionary's")
         XCTAssertEqual(sheet.groups.map(\.category.menuOrder),
                        sheet.groups.map(\.category.menuOrder).sorted(),

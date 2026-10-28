@@ -48,7 +48,7 @@ public enum CommandCatalog {
     /// View-menu item cannot reach the same result either.
     public static let unimplemented: Set<CommandID> = [
             CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
-            CommandID("cmd.checkForUpdates"), CommandID("cmd.clearArchive"),
+            CommandID("cmd.clearArchive"),
             CommandID("cmd.closeWindow"),
             CommandID("cmd.collapseAllFolders"),
             CommandID("cmd.editSpaceTheme"),
@@ -351,6 +351,74 @@ public enum CommandCatalog {
             symbol: "menubar.rectangle",
             keywords: ["toolbar", "show", "hide", "toggle"]
         ),
+        // The terminal dock (TERMINAL-PANEL.md). **Person-only**: no agent tool opens it, and whether
+        // it is on screen is session state, not workspace state, so the command has no requirement
+        // and nothing persists. ⌃` is VS Code's toggle-terminal chord and was free in this catalogue;
+        // the key is claimed only while the command is available, which is always — so a later hand
+        // giving the terminal its own key set (`TERMINAL-PANEL.md` T2) should start here.
+        Command(
+            id: CommandID("cmd.toggleTerminal"),
+            title: "Show/Hide Terminal",
+            category: .page,
+            symbol: "terminal",
+            keywords: [
+                "terminal", "shell", "console", "command line", "pty", "zsh", "bash", "panel",
+            ],
+            shortcut: KeyChord("`", .control),
+            summary: "A local shell in a panel under the page"
+        ),
+        // The agent session bar is **person-opened** (INTERACTION-SURFACE-PLAN.md D1/D2): connecting a
+        // session or receiving a blocking ask must not put chrome on the person's screen. This command
+        // is the person's way in, and it is deliberately palette-only — no chord is invented for a
+        // surface whose whole point is that it never appears unbidden. The status bar's content-free
+        // count dot is the always-on signal that something is waiting.
+        Command(
+            id: CommandID("cmd.agentWork"),
+            title: "Show/Hide Agent Work",
+            category: .agent,
+            symbol: "person.bubble",
+            keywords: ["agent", "ask", "conversation", "review", "work", "panel"],
+            shortcut: KeyChord("y", [.command, .shift]),
+            summary: "Open requests, replies, activity and work review beside the page"
+        ),
+        Command(
+            id: CommandID("cmd.shareTabWithAgent"),
+            title: "Share This Tab With Agent",
+            category: .agent,
+            symbol: "person.badge.key",
+            keywords: ["agent", "share", "connect", "grant", "tab", "control", "cooperate"],
+            requirements: [.activeTab],
+            summary: "Open the connection panel to choose an agent and share this tab"
+        ),
+        Command(
+            id: CommandID("cmd.takeOverTab"),
+            title: "Take Over This Tab",
+            category: .agent,
+            symbol: "hand.raised",
+            keywords: ["agent", "take", "over", "stop", "control", "pause", "tab"],
+            shortcut: KeyChord("e", [.command, .shift]),
+            requirements: [.activeTab, .agentDrivenTab],
+            summary: "Stop the agent on this tab and give the page back to you"
+        ),
+        Command(
+            id: CommandID("cmd.toggleAgentPause"),
+            title: "Pause/Resume Agent",
+            category: .agent,
+            symbol: "pause.circle",
+            keywords: ["agent", "pause", "resume", "stop", "halt", "continue"],
+            shortcut: KeyChord("p", [.command, .shift]),
+            summary: "Pause every shared tab, or let the agent continue"
+        ),
+        Command(
+            id: CommandID("cmd.askAgent"),
+            title: "Ask Agent About This Page",
+            category: .page,
+            symbol: "text.bubble",
+            keywords: ["agent", "ask", "selection", "explain", "question"],
+            shortcut: KeyChord("a", [.command, .shift]),
+            requirements: [.activeTab],
+            summary: "Preview selected text or page context before sending a request"
+        ),
         Command(
             id: CommandID("cmd.zoomIn"),
             title: "Zoom In",
@@ -619,9 +687,8 @@ public enum CommandCatalog {
             keywords: ["duplicate", "copy", "clone", "tab", "pane"],
             requirements: [.activeTab]
         ),
-        // Flips the whole space between a row and a column. `supportsSplitView` (more than one pane)
-        // is the honest gate: a single pane is both at once, so there is nothing a toggle could show
-        // — the same requirement `closeSplitPane` carries.
+        // Rotates the closest split group containing the addressed pane. Other groups keep their
+        // direction; for two panes this is the whole layout. A lone pane has no group to rotate.
         //
         // **No `shortcut:`**, deliberately, and for the reason the dead-shortcut test exists: there is
         // no convention for this key, and inventing one would put a real binding on a verb whose
@@ -631,26 +698,32 @@ public enum CommandCatalog {
         // so a command with no key correctly contributes no row rather than a blank one.
         Command(
             id: CommandID("cmd.toggleSplitOrientation"),
-            title: "Toggle Split Orientation",
+            title: "Rotate Pane Group",
             category: .tab,
             symbol: "rectangle.split.1x2",
             keywords: ["split", "orientation", "row", "column", "stack", "vertical", "horizontal",
                        "side by side"],
             requirements: [.supportsSplitView],
-            summary: "Swap a split between side by side and stacked"
+            summary: "Arrange this pane's group side by side or stacked"
         ),
-        // `cmd.expandSplitPane` ("Expand Current Split") and `cmd.separateFromSplit` ("Separate Page
-        // from Split View") were **deleted**, not implemented and not left declared.
-        //
-        // Both are the inverse operations of a model where a "split view" is a *mode* with a hidden
-        // member list — a page can be in a split without being shown, and can be pulled out of it.
-        // This model is the opposite and says so in `Workspace.openTab`: every open tab is already
-        // its own pane, and "a tab that is not shown, or a pane showing nothing, are both invalid
-        // states". So there is nothing to "expand" a split *into* (one pane filling the space would
-        // leave the others showing at their minimum, not hidden) and nothing to separate a page
-        // *from* (it is already the only thing that pane shows). Leaving them in
-        // `CommandCatalog.unimplemented` would be roadmap for a feature the model cannot express —
-        // the thing this codebase deletes rather than stores. See `PIPELINE.md`'s ledger.
+        Command(
+            id: CommandID("cmd.togglePaneFocus"),
+            title: "Focus Pane / Restore Layout",
+            category: .tab,
+            symbol: "arrow.up.left.and.arrow.down.right",
+            keywords: ["focus", "pane", "expand", "restore", "layout", "maximize"],
+            requirements: [.supportsSplitView],
+            summary: "Temporarily fill the workspace with one pane, keeping its layout ready to restore"
+        ),
+        Command(
+            id: CommandID("cmd.equalizePanes"),
+            title: "Equalize Panes",
+            category: .tab,
+            symbol: "rectangle.split.2x2",
+            keywords: ["equal", "even", "balance", "reset", "pane", "size", "layout"],
+            requirements: [.supportsSplitView],
+            summary: "Balance pane sizes while keeping the same groups and directions"
+        ),
         Command(
             id: CommandID("cmd.closeSplitPane"),
             title: "Close this Split Pane",

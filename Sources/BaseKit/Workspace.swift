@@ -25,11 +25,14 @@ public struct Workspace: Sendable, Codable, Equatable {
     public var profiles: [Profile]
     public var windows: [Window]
     public var archive: [ArchivedItem]
+    public var workItems: [WorkItem]
 
-    public init(profiles: [Profile] = [], windows: [Window] = [], archive: [ArchivedItem] = []) {
+    public init(profiles: [Profile] = [], windows: [Window] = [], archive: [ArchivedItem] = [],
+                workItems: [WorkItem] = []) {
         self.profiles = profiles
         self.windows = windows
         self.archive = archive
+        self.workItems = workItems
     }
 
     // MARK: Lookup
@@ -273,5 +276,23 @@ public struct Workspace: Sendable, Codable, Equatable {
         profiles = try container.decode([Profile].self, forKey: .profiles)
         windows = try container.decode([Window].self, forKey: .windows)
         archive = try container.decodeIfPresent([ArchivedItem].self, forKey: .archive) ?? []
+        workItems = try container.decodeIfPresent([WorkItem].self, forKey: .workItems) ?? []
+    }
+
+    private enum CodingKeys: String, CodingKey { case profiles, windows, archive, workItems }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(profiles, forKey: .profiles)
+        try container.encode(windows, forKey: .windows)
+        try container.encode(archive, forKey: .archive)
+        // Private results never leave memory, including when a caller saves Workspace directly.
+        let privateProfileIDs = Set(profiles.filter { $0.isIncognito && !$0.isAgentProfile }.map(\.id))
+        let durableWork = workItems.filter { item in
+            !item.isPrivate && !item.tabIDs.contains { id in
+                spaceContaining(item: id).map { privateProfileIDs.contains($0.profileID) } ?? false
+            }
+        }
+        try container.encode(durableWork, forKey: .workItems)
     }
 }

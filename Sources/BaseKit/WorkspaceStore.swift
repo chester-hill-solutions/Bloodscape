@@ -41,7 +41,9 @@ public enum WorkspaceSchema {
     /// file instead. `migrateV3` therefore has nothing to transform and says so, rather than
     /// inventing a transformation to look busy; the "no visible change" contract is proven by a test
     /// driven from a real v3 payload.
-    public static let current = 4
+    /// v5 — durable work and person review. Older builds must refuse rather than discard results.
+    /// v6 — nested pane placement. Older builds must refuse rather than flatten mixed splits.
+    public static let current = 6
 }
 
 /// Loads and saves the workspace, migrating older schemas forward.
@@ -74,6 +76,14 @@ public struct WorkspaceStore: Sendable {
             } catch {
                 throw StoreError.corrupt("v\(version) decode failed: \(error)")
             }
+        case 5:
+            do {
+                return try JSONDecoder().decode(StoreEnvelope<Workspace>.self, from: data).document
+            } catch {
+                throw StoreError.corrupt("v5 decode failed: \(error)")
+            }
+        case 4:
+            return try WorkspaceMigration.migrateV4(data: data)
         case 3:
             return try WorkspaceMigration.migrateV3(data: data)
         case 2:
@@ -175,6 +185,15 @@ private enum WorkspaceV2 {
 }
 
 public enum WorkspaceMigration {
+    /// The new inbox is empty for a v4 file; every existing browser value stays unchanged.
+    static func migrateV4(data: Data) throws -> Workspace {
+        do {
+            return try JSONDecoder().decode(StoreEnvelope<Workspace>.self, from: data).document
+        } catch {
+            throw StoreError.corrupt("v4 decode failed: \(error)")
+        }
+    }
+
     /// v1 → v3, via the v2 tier change: lift items flagged `isFavorite` out of `pinned` into the
     /// new `topApps` tier, preserving their relative order, and leave everything else where it was.
     ///

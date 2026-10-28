@@ -509,8 +509,9 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         listenSource = nil
         endAllSessions()
         // And the streams, or the kill switch would leave open sockets that a client is still reading
-        // — "ended every session" has to include the channel each session was carried on.
-        events.unsubscribeAll()
+        // — "ended every session" has to include the channel each session was carried on. Only
+        // streams: a connected tier-1 session's socket is not this listener's to close.
+        events.unsubscribeAllStreams()
         onSessionsChanged?()
     }
 
@@ -522,7 +523,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     public func disconnectAllClients() -> Int {
         let ended = sessions.liveSessionIDs
         endAllSessions()
-        events.unsubscribeAll()
+        events.unsubscribeAllStreams()
         if !ended.isEmpty { onSessionsChanged?() }
         return ended.count
     }

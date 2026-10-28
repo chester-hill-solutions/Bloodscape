@@ -8,6 +8,131 @@ import XCTest
 /// a colliding shortcut does not crash, it just quietly behaves wrong when someone presses a key.
 final class CommandRegistryTests: XCTestCase {
 
+    // MARK: Surface projections
+
+    /// A menu is a map of what a person can do now. The 23 unimplemented catalogue entries are the
+    /// roadmap, and drawing them made the File menu two-thirds grey.
+    func testMenusProjectOnlyImplementedCommands() {
+        let registry = CommandCatalog.registry
+        for category in CommandCategory.allCases {
+            let menu = registry.menuCommands(in: category)
+            XCTAssertTrue(menu.allSatisfy { !CommandCatalog.isUnimplemented($0.id) },
+                          "\(category) menu still contains an unbuilt command")
+            XCTAssertEqual(menu, registry.commands(in: category)
+                .filter { !CommandCatalog.isUnimplemented($0.id) })
+        }
+        XCTAssertTrue(registry.menuCommands(in: .boosts).isEmpty,
+                      "Boosts has nothing implemented; its menu must not be drawn at all")
+        XCTAssertTrue(registry.menuCommands(in: .profile).isEmpty,
+                      "Profile has nothing implemented; its menu must not be drawn at all")
+    }
+
+    /// The palette's resting list is what a person sees before typing — it must not be a roadmap,
+    /// and it must not silently drop commands. It used to stop at 40 in catalogue order; the
+    /// catalogue reached 64 implemented commands, so a quarter of the browser was unreachable until
+    /// you already knew its name. Every implemented command must be listed.
+    func testPaletteRestingListShowsEveryImplementedCommand() {
+        let registry = CommandCatalog.registry
+        let resting = registry.paletteCommands(matching: "")
+        XCTAssertFalse(resting.isEmpty)
+        XCTAssertTrue(resting.allSatisfy { !CommandCatalog.isUnimplemented($0.id) })
+        let implemented = Set(registry.commands.map(\.id).filter { !CommandCatalog.isUnimplemented($0) })
+        XCTAssertEqual(Set(resting.map(\.id)), implemented,
+                       "a command nobody can find in the resting list is not really available")
+    }
+
+    /// Usage decides the resting order, because a list of 64 things invoked by name is only usable
+    /// if the top of it is what this person actually does.
+    func testPaletteRestingListLeadsWithWhatThePersonUses() {
+        let registry = CommandCatalog.registry
+        var usage = CommandUsage()
+        let now = Date()
+        for offset in 0..<6 {
+            usage.record(CommandID("cmd.takeOverTab"), at: now.addingTimeInterval(Double(-offset) * 60))
+        }
+        let resting = registry.paletteCommands(matching: "", usage: usage, now: now)
+        XCTAssertEqual(resting.first?.id, CommandID("cmd.takeOverTab"),
+                       "the most-used command must lead the resting list")
+        XCTAssertEqual(resting.count, registry.paletteCommands(matching: "").count,
+                       "ordering must never cost reachability")
+    }
+
+    /// A habit is a tie-break, not an override. Built from synthetic commands so the score
+    /// difference is unambiguous: an exact title match (1000) must stay above a word-prefix match
+    /// (800) no matter how often the latter is used.
+    func testUsageNeverOutranksRelevance() {
+        let exact = Command(id: CommandID("cmd.testExact"), title: "Alpha",
+                            category: .tab, symbol: "a")
+        let partial = Command(id: CommandID("cmd.testPartial"), title: "Beta Alpha",
+                              category: .tab, symbol: "b")
+        let registry = CommandRegistry([partial, exact])
+        var usage = CommandUsage()
+        for _ in 0..<50 { usage.record(partial.id) }
+
+        let hits = registry.paletteCommands(matching: "alpha", usage: usage)
+        XCTAssertEqual(hits.first?.id, exact.id,
+                       "relevance decides what a query returns; usage only breaks ties")
+        XCTAssertEqual(hits.map(\.id), [exact.id, partial.id])
+    }
+
+    /// Usage must not resurrect a command that does not match the query at all.
+    func testUsageDoesNotWidenAQuery() {
+        let registry = CommandCatalog.registry
+        var usage = CommandUsage()
+        usage.record(CommandID("cmd.newTab"))
+        let hits = registry.paletteCommands(matching: "history", usage: usage)
+        XCTAssertFalse(hits.contains { $0.id == CommandID("cmd.newTab") })
+    }
+
+    /// Two people with the same habits must get the same list, and a fresh install must be stable.
+    func testPaletteOrderingIsDeterministic() {
+        let registry = CommandCatalog.registry
+        let usage = CommandUsage()
+        XCTAssertEqual(
+            registry.paletteCommands(matching: "").map(\.id),
+            registry.paletteCommands(matching: "").map(\.id)
+        )
+        XCTAssertEqual(
+            registry.paletteCommands(matching: "", usage: usage).map(\.id),
+            registry.paletteCommands(matching: "").map(\.id),
+            "no usage must reproduce catalogue order exactly"
+        )
+    }
+
+    /// Typing is a question, and a question about a feature that does not exist deserves the truth.
+    func testPaletteQueryStillRevealsUnbuiltCommands() {
+        let registry = CommandCatalog.registry
+        let built = registry.paletteCommands(matching: "new boost")
+        XCTAssertTrue(built.contains { $0.id == CommandID("cmd.newBoost") },
+                      "searching for an unbuilt feature must still surface it, with its reason")
+        XCTAssertTrue(built.allSatisfy { CommandCatalog.isUnimplemented($0.id) },
+                      "the only hits for an unbuilt feature are unbuilt commands")
+    }
+
+    /// The cooperation model's three real actions were panel-only until they became commands, which is
+    /// what lets them appear in ⌘K, the Agent menu, the shortcut sheet and the agent surface at once.
+    func testAgentActionsAreCommands() {
+        let registry = CommandCatalog.registry
+        let agent = Set(registry.menuCommands(in: .agent).map(\.id))
+        for expected in ["cmd.agentWork", "cmd.shareTabWithAgent",
+                         "cmd.takeOverTab", "cmd.toggleAgentPause"] {
+            XCTAssertTrue(agent.contains(CommandID(expected)), "\(expected) must live in the Agent menu")
+        }
+        XCTAssertEqual(registry.menuCommands(in: .agent).count, 4)
+        XCTAssertNotNil(registry.command(CommandID("cmd.agentWork"))?.shortcut,
+                        "the panel people open most needs a key, not just a menu row")
+    }
+
+    /// "Take Over" is meaningless unless an agent holds the tab, and the menu must say so rather than
+    /// offering a click that does nothing.
+    func testTakeOverExplainsItselfWhenNoAgentDrivesTheTab() {
+        let command = CommandCatalog.registry.command(CommandID("cmd.takeOverTab"))
+        XCTAssertNotNil(command)
+        XCTAssertTrue(command?.requirements.contains(.agentDrivenTab) == true)
+        XCTAssertFalse(command?.isEnabled(in: CommandContext(hasActiveTab: true)) ?? true)
+        XCTAssertTrue(command?.isEnabled(in: CommandContext(hasActiveTab: true, hasAgentDrivenTab: true)) ?? false)
+    }
+
     // MARK: Catalogue invariants
 
     func testCatalogueHasNoDuplicateIDs() {
@@ -313,7 +438,9 @@ final class CommandRegistryTests: XCTestCase {
         let withHistory = CommandContext(
             hasActiveTab: true, archiveCount: 1, canUndo: true, canRedo: true
         )
-        let states = [idle, busy, withHistory]
+        // An agent holding the active tab — the state "Take Over This Tab" exists for.
+        let agentDriven = CommandContext(hasActiveTab: true, hasAgentDrivenTab: true)
+        let states = [idle, busy, withHistory, agentDriven]
 
         for requirement in used {
             XCTAssertTrue(states.contains { $0.satisfies(requirement) },

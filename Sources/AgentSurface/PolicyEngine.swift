@@ -114,7 +114,7 @@ public enum PolicyDenial: Error, CustomStringConvertible, Equatable {
         case .denied(let missing, let reason):
             "Denied: \(reason) This session does not hold '\(missing.rawValue)'. It has to be on the grant before the call is made (`AGENT-SURFACE.md` §6) — an approval granted after the fact is not an authorization."
         case .confirmationRequired(let reason):
-            "Confirmation required: \(reason) This session holds the capability, but `AGENT-SURFACE.md` §12 puts this behind L3, and nothing in this pass performs it at all."
+            "Confirmation required: \(reason) This session holds the capability, but `AGENT-SURFACE.md` §12 puts this behind L3, so it needs the person's approval — and this call was not approved."
         }
     }
 }
@@ -141,6 +141,11 @@ public struct PolicyEngine: Sendable {
     /// Rules, in the order they are applied. Deny is the default and every rule is a check that has to
     /// be passed rather than an exception carved out of an allow.
     public func evaluate(_ request: PolicyRequest, grant: SessionGrant) -> PolicyDecision {
+        // Navigation is not a script-execution or OS-launch escape hatch. Refuse unsafe schemes
+        // even when a session holds every capability; the surface serves no such operation.
+        if let url = request.targetURL, !Self.supportsNavigation(to: url) {
+            return .deny(missing: .executeScript, reason: "The agent surface cannot navigate to this URL scheme.")
+        }
         // Rule 6, enforced rather than assumed: the catalogue's mapping is the authority for what a
         // tool requires, so a request that pairs `list_downloads` with a `download` authority — or any
         // other pairing the catalogue disagrees with — is refused instead of evaluated. A caller who
@@ -179,7 +184,10 @@ public struct PolicyEngine: Sendable {
 
         // Rule 4. Reached only when the capability is held — otherwise rule 2 already denied. These
         // two are never `.allow`, held or not: §12 puts them behind L3, so the best a grant can buy is
-        // "the user will be asked", and nothing in this pass performs the verb at all.
+        // "the user will be asked". What happens next belongs to the host, not to this engine:
+        // `AgentSurfaceHost.call` asks the person through `askPerson` and only an explicit `.approved`
+        // proceeds. (This comment used to say nothing performed the verb at all; that went stale when
+        // the confirmation branch was wired, and is exactly the drift §4 of `TERMINAL-PANEL.md` flagged.)
         if Self.verbsNeedingConfirmation.contains(request.capability) {
             return .requireConfirmation(
                 reason: "\(request.tool) uses '\(request.capability.rawValue)', which `AGENT-SURFACE.md` §12 keeps behind L3 no matter what the grant holds."
@@ -191,6 +199,14 @@ public struct PolicyEngine: Sendable {
 }
 
 extension PolicyEngine {
+    static func supportsNavigation(to url: URL) -> Bool {
+        switch url.scheme?.lowercased() {
+        case "https", "http": return url.host() != nil
+        case "file", "data": return true
+        case "about": return url.absoluteString.lowercased() == "about:blank"
+        default: return false
+        }
+    }
     /// The one capability each catalogue tool requires. Every tool maps to exactly one, and none is
     /// exempt — an exempt tool, `capabilities` say because it only reports the grant, would be a hole
     /// in the boundary: the boundary has to be something every call passes through, not something a
@@ -256,6 +272,11 @@ extension PolicyEngine {
         "search_history": .readSidebar,
         "list_downloads": .readSidebar,
         "capabilities": .readSidebar,
+        "get_cooperation": .readSidebar,
+        "list_work": .readSidebar,
+        "submit_work": .askUser,
+        "get_person_turns": .askUser,
+        "answer_turn": .askUser,
         // A blocking read of a tab's navigation state. `read:sidebar`, the same capability as the other
         // navigation-state reads (`get_tab`, `list_tabs`): it reports what a tab is doing, and a
         // read-only session may do that. It blocks, but blocking is not acting.
@@ -272,15 +293,35 @@ extension PolicyEngine {
         // tabs is the host's job when it resolves a target. `get_page_text` is a read of page content
         // and needs `read:page`.
         "open_tab": .actTabsOwn,
+        "open_split": .actTabsOwn,
         "navigate": .actTabsOwn,
         "close_tab": .actTabsOwn,
+        "close_split": .actTabsOwn,
         "pin_tab": .actTabsOwn,
         "move_tab": .actTabsOwn,
+        // Navigation and view verbs. All are changes to a tab this session owns: reloading, stopping a
+        // load, stepping through history, zooming and choosing a pane's width are the same reach as
+        // `navigate` — the tab's own presentation — and none touches another profile's tab.
+        "reload": .actTabsOwn,
+        "stop": .actTabsOwn,
+        "go_back": .actTabsOwn,
+        "go_forward": .actTabsOwn,
+        "set_zoom": .actTabsOwn,
+        "set_pane_width": .actTabsOwn,
+        "restore_last_closed": .actTabsOwn,
         "get_page_text": .readPage,
+        // A screenshot is the same reach as the text read: the page's own rendering, returned to the
+        // caller. Pixels are not a lower authority than prose — they are the same untrusted surface —
+        // so this is `read:page` and not an acting capability.
+        "screenshot": .readPage,
         // The distilled DOM is page *structure*, read from the page and labelled `pageContent` — the same
         // authority as `get_page_text`, because it is the same reach: a page's own titles, headings and
         // (page-chosen) link targets. It is a read, so it needs `read:page` and not `act:tabs(own)`.
         "get_distilled_dom": .readPage,
+        // The document outline is the same reach as the distilled read — the page's own tags, classes,
+        // labels and text, plus where it laid them out. It exists for controls that offer no handle,
+        // not for a wider authority, so it is `read:page` exactly as the other reads are.
+        "get_dom_outline": .readPage,
         // The addressable element list is read *from* the page — its own element text, roles and
         // layout — so it is the same reach as the other two page reads and needs `read:page`. It is the
         // raw material `click`/`type_text` will use, but this verb only *lists*; the acting comes later
@@ -297,6 +338,15 @@ extension PolicyEngine {
         // session cannot ask to act on a page without holding this, and cannot reach a tab it does not own.
         "click": .actPage,
         "type_text": .actPage,
+        "fill": .actPage,
+        "press_key": .actPage,
+        "scroll": .actPage,
+        // Point addressing. `element_at_point` is a read — it observes what the page renders at a
+        // coordinate and acts on nothing. `click_at` is the acting counterpart, and it is the only
+        // verb that can drive a surface with no addressable controls, so it takes exactly the same
+        // authority as `click` rather than a wider one.
+        "element_at_point": .readPage,
+        "click_at": .actPage,
         // The conversation verbs (AGENT-SURFACE.md §8, human-in-the-loop). All three are one reach —
         // talking to the person — so all three need one capability, `ask:user`: the authority to
         // interrupt the person, which is separate from the authority to drive the browser. `ask_user`

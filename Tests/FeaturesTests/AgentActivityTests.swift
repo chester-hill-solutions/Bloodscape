@@ -38,14 +38,19 @@ struct AgentActivityTests {
 
     /// Parks a request in a child task and waits until it is published, so the assertions describe a
     /// request that is actually waiting rather than one the scheduler has not reached yet.
+    ///
+    /// `waitingFor` is the number of requests that must be parked before returning: with more than
+    /// one ask, "the list is non-empty" is already true from the first, so a second call has to wait
+    /// for its own arrival rather than for non-emptiness.
     @discardableResult
     private func parkRequest(
         _ controller: BrowserController,
-        _ request: AgentRequest
+        _ request: AgentRequest,
+        waitingFor count: Int = 1
     ) async -> Task<AgentRequestReply, Never> {
         let task = Task { @MainActor in await controller.agentRequests(request) }
         for _ in 0..<10_000 {
-            if !controller.agentActivity.pendingRequests.isEmpty { break }
+            if controller.agentActivity.pendingRequests.count >= count { break }
             await Task.yield()
         }
         return task
@@ -187,22 +192,138 @@ struct AgentActivityTests {
         #expect(controller.agentActivity.pendingRequests.isEmpty)
     }
 
-    @Test("the bar has content while a session is connected or a request is pending, and not otherwise")
+    @Test("the content signal tracks sessions and requests, but it never opens the bar")
     func barVisibility() async throws {
         let controller = makeController()
         #expect(!controller.hasAgentSessionBarContent, "an idle browser shows no agent chrome")
+        #expect(!controller.isAgentWorkPresented)
 
         controller.agentDidOpenSession(session())
         #expect(controller.hasAgentSessionBarContent)
+        #expect(!controller.isAgentWorkPresented, "connecting a session must not open the bar")
 
         controller.agentDidCloseSession(id: "s1")
         #expect(!controller.hasAgentSessionBarContent)
 
         let request = AgentRequest(kind: .question, prompt: "Which one?", sessionID: "s2")
         let handle = await parkRequest(controller, request)
-        #expect(controller.hasAgentSessionBarContent, "a pending request alone must show the bar")
+        #expect(controller.hasAgentSessionBarContent, "a pending request alone is still content")
+        #expect(!controller.isAgentWorkPresented, "a pending request alone must not open the bar")
 
         controller.dismiss(request)
         #expect(await handle.value == .cancelled)
+    }
+
+    // MARK: The person-opened bar (D1/D2)
+
+    @Test("connecting a session leaves the bar closed — the count dot is the only signal")
+    func connectingASessionLeavesTheBarClosed() {
+        let controller = makeController()
+
+        controller.agentDidOpenSession(session())
+
+        #expect(!controller.isAgentWorkPresented, "no agent event may open the bar")
+        #expect(controller.hasAgentAttention, "the status-bar dot appears for a connected session")
+        #expect(controller.agentAttentionCount == 0)
+        #expect(controller.agentAttentionLabel == "Agent connected")
+    }
+
+    @Test("a pending request leaves the bar closed, increments the count, and lights the dot")
+    func aPendingRequestRaisesTheCountWithoutOpeningTheBar() async throws {
+        let controller = makeController()
+        controller.agentDidOpenSession(session())
+
+        let first = AgentRequest(kind: .question, prompt: "Which one?", sessionID: "s1")
+        let firstHandle = await parkRequest(controller, first)
+
+        #expect(!controller.isAgentWorkPresented, "a blocking ask must not open the bar")
+        #expect(controller.agentAttentionCount == 1)
+        #expect(controller.agentAttentionLabel == "1 agent request waiting")
+
+        let second = AgentRequest(kind: .permission, prompt: "Allow?", sessionID: "s1")
+        let secondHandle = await parkRequest(controller, second, waitingFor: 2)
+
+        #expect(controller.agentAttentionCount == 2, "each waiting ask adds to the count")
+        #expect(!controller.isAgentWorkPresented, "a second ask still does not open the bar")
+
+        controller.dismiss(first)
+        controller.dismiss(second)
+        #expect(await firstHandle.value == .cancelled)
+        #expect(await secondHandle.value == .cancelled)
+        #expect(controller.agentAttentionCount == 0, "answering takes the count back down")
+        #expect(!controller.isAgentWorkPresented)
+    }
+
+    @Test("one command is the person's opener and flips the surface both ways")
+    func theToggleCommandFlipsTheSurface() {
+        let controller = makeController()
+        controller.agentDidOpenSession(session())
+        #expect(!controller.isAgentWorkPresented, "a connected session alone leaves it closed")
+
+        controller.perform(CommandID("cmd.agentWork"))
+        #expect(controller.isAgentWorkPresented, "the palette command is a person action and opens the surface")
+
+        controller.perform(CommandID("cmd.agentWork"))
+        #expect(!controller.isAgentWorkPresented, "the same command closes it")
+    }
+
+    @Test("closing the surface sets the flag false without disturbing the count")
+    func closeControlHidesTheSurface() async throws {
+        let controller = makeController()
+        controller.agentDidOpenSession(session())
+        controller.openAgentWorkPanel()
+
+        let request = AgentRequest(kind: .question, prompt: "Which one?", sessionID: "s1")
+        let handle = await parkRequest(controller, request)
+        #expect(controller.isAgentWorkPresented)
+
+        controller.closeAgentWorkPanel()
+
+        #expect(!controller.isAgentWorkPresented, "the person's close control hides the surface")
+        #expect(controller.agentAttentionCount == 1, "the ask is still waiting, so the dot still counts it")
+
+        controller.dismiss(request)
+        #expect(await handle.value == .cancelled)
+    }
+
+    @Test("the always-on label carries no session name, page title, prompt or activity line")
+    func theIndicatorLabelIsContentFree() async throws {
+        let controller = makeController()
+        controller.agentDidOpenSession(
+            AgentSessionInfo(id: "s1", name: "Secret Session", profileID: .mint())
+        )
+        controller.agentDidReportStatus(
+            AgentStatusUpdate(sessionID: "s1", text: "Reading your bank statement")
+        )
+
+        let request = AgentRequest(
+            kind: .permission,
+            prompt: "Allow access to bank.example.com?",
+            capability: "act:page",
+            sessionID: "s1"
+        )
+        let handle = await parkRequest(controller, request)
+
+        let label = controller.agentAttentionLabel
+        #expect(label == "1 agent request waiting", "the label is a count, not a description")
+        for leaked in ["Secret Session", "bank", "statement", "Reading", "Allow"] {
+            #expect(!label.contains(leaked), "the always-on label must not carry “\(leaked)”")
+        }
+
+        controller.dismiss(request)
+        #expect(await handle.value == .cancelled)
+    }
+
+    @Test("the person's opener exists in the catalogue, is searchable, and is not unimplemented")
+    func theOpenerIsDiscoverable() {
+        let id = CommandID("cmd.agentWork")
+        let command = CommandCatalog.registry.command(id)
+
+        #expect(command?.title == "Show/Hide Agent Work")
+        #expect(command?.shortcut == KeyChord("y", [.command, .shift]))
+        #expect(!CommandCatalog.isUnimplemented(id), "a performed command must not be greyed out")
+
+        let hits = CommandCatalog.registry.search("agent work").map(\.id)
+        #expect(hits.contains(id), "⌘K must be able to find the only way to open the surface")
     }
 }

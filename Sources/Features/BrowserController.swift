@@ -3,6 +3,24 @@ import BaseKit
 import Carbon.HIToolbox
 import EngineBridge
 import Foundation
+import TerminalKit
+import UI
+
+/// Who caused a write to the address bar.
+///
+/// The omnibox is the person's field, not a read-out. There are three writers — the person moving
+/// through the model, an agent driving a tab, and the engine reporting a navigation it started — and
+/// only the first may ever change it. Naming the origin at each call site makes that a property of
+/// the signature rather than a comment someone has to remember (`INTERACTION-SURFACE-PLAN.md` G8).
+public enum OmniboxOrigin: Sendable {
+    /// A person action: a row click, a pane focus, a space switch, or typing an address.
+    case person
+    /// An agent verb. Never writes: the person's bar is not the agent's status line.
+    case agent
+    /// The engine's own navigation tick. Writes only for a person-owned tab, and only when the field
+    /// is not being edited.
+    case engine
+}
 
 /// Drives one window: owns the persisted `Workspace`, creates engine tabs for it, and executes
 /// commands.
@@ -37,18 +55,40 @@ public final class BrowserController {
         public init() {}
     }
 
-    public private(set) var workspace: Workspace
+    public private(set) var workspace: Workspace {
+        didSet { reconcilePaneFocus() }
+    }
+    // Presentation only: the arranged tree remains the source of truth, including while hidden.
+    private var focusedPaneSpaceID: SpaceID?
     public let windowID: WindowID
     public let registry: CommandRegistry = CommandCatalog.registry
 
-    public var isPalettePresented = false
+    public private(set) var personEditorIntentGeneration: UInt64 = 0
+    public var isPalettePresented = false { didSet { if oldValue != isPalettePresented { personEditorIntentGeneration &+= 1 } } }
     /// The find bar's visibility. A separate overlay flag like the others, and added **first** to
     /// ``dismissTopmostOverlay()`` because it is drawn above every other overlay — see there.
-    public var isFindPresented = false
+    public var isFindPresented = false { didSet { if oldValue != isFindPresented { personEditorIntentGeneration &+= 1 } } }
     public var isSidebarVisible = true
     /// Whether the omnibox bar is showing. Its own flag rather than a fold of the sidebar's,
     /// because the two are independent surfaces and a person may want either without the other.
     public var isToolbarVisible = true
+
+    /// Whether the person has opened the sidebar's AGENT group.
+    ///
+    /// **Default `false`, and only a person action changes it.** The group used to render every agent
+    /// tab's title the moment the agent opened one — chrome, and page text, the person never asked to
+    /// see (`INTERACTION-SURFACE-PLAN.md` D1/D2). The always-visible part is now a content-free count;
+    /// the rows sit behind this disclosure. Session-scoped like ``isSidebarVisible``, so it does not
+    /// persist and a relaunch starts collapsed again.
+    public var isAgentSectionExpanded = false
+
+    /// Whether the terminal dock is showing (`TERMINAL-PANEL.md`).
+    ///
+    /// Session-scoped on purpose: the shell is a child process we own, so whether it is on screen is
+    /// not workspace state and does not persist — the same cheap path `isSidebarVisible` took, and
+    /// the reason this needed no schema change. **Person-only**: no agent tool sets it, and the
+    /// dock's shell is not reachable from the agent surface.
+    public var isTerminalPresented = false { didSet { if oldValue != isTerminalPresented { personEditorIntentGeneration &+= 1 } } }
     /// Bumped when a command asks the sidebar to scroll to the active row.
     ///
     /// A counter rather than a stored item id, and for the same reason ``omniboxFocusRequest`` is
@@ -56,14 +96,26 @@ public final class BrowserController {
     /// ask to reveal it. Only a fresh request can move the sidebar, and only a counter can tell a
     /// second reveal apart from the first.
     public private(set) var revealRequestToken = 0
-    public var isHistoryPresented = false
-    public var isDownloadsPresented = false
+    public var isHistoryPresented = false { didSet { if oldValue != isHistoryPresented { personEditorIntentGeneration &+= 1 } } }
+    public var isDownloadsPresented = false { didSet { if oldValue != isDownloadsPresented { personEditorIntentGeneration &+= 1 } } }
     /// The cheat-sheet's visibility — an overlay flag like the rest, so it opens and closes on the
     /// same paths (`perform`, `dismissTopmostOverlay`, the Escape monitor) rather than a fourth way.
-    public var isShortcutsPresented = false
+    public var isShortcutsPresented = false { didSet { if oldValue != isShortcutsPresented { personEditorIntentGeneration &+= 1 } } }
     public var historyQuery = ""
     public var statusMessage: String?
+    public private(set) var workspaceRecoveryMessage: String?
+    public private(set) var workspaceRecoveryURL: URL?
+    public private(set) var workspaceSaveError: String?
     public var omniboxText = ""
+
+    /// The last value *this controller* wrote into ``omniboxText``.
+    ///
+    /// The bar and this property diverge the moment the person types: every keystroke goes to
+    /// `omniboxText` and nothing here. Comparing the two is therefore the whole dirty check — when they
+    /// differ, the field holds half-typed text and no automatic writer may overwrite it
+    /// (`INTERACTION-SURFACE-PLAN.md` G8). Initialised with the same value as the bar in ``init`` so a
+    /// fresh window is not mistaken for an edited one.
+    public private(set) var lastProgrammaticOmniboxWrite = ""
 
     /// What the find bar is searching for.
     ///
@@ -107,7 +159,7 @@ public final class BrowserController {
         didSet { settingsDidChange(from: oldValue) }
     }
 
-    public var isSettingsPresented = false
+    public var isSettingsPresented = false { didSet { if oldValue != isSettingsPresented { personEditorIntentGeneration &+= 1 } } }
 
     // MARK: The agent surface (tier 2)
 
@@ -178,6 +230,8 @@ public final class BrowserController {
     /// connected" instead of implying it disconnected something.
     @discardableResult
     public func disconnectAgentClients() -> Int {
+        cooperation.pause()
+        for tab in tabsByItem.values { tab.endProgrammaticInput() }
         let ended = agentSurface?.disconnectAllAgentClients() ?? 0
         refreshAgentStatus()
         return ended
@@ -197,6 +251,42 @@ public final class BrowserController {
     /// the window's driver. The controller implements `AgentActivityReporting` by **forwarding** there,
     /// so the composition root walks the seam by handing the surface *this* object, not the model.
     public let agentActivity = AgentActivityModel()
+    public let personTurns: PersonTurnModel
+    @ObservationIgnored var personContextRequestGeneration: UInt64 = 0
+    public let agentReadiness = AgentReadinessModel()
+    public var agentSetupClient: AgentSetupClient? {
+        didSet { if oldValue != agentSetupClient { personEditorIntentGeneration &+= 1 } }
+    }
+    public let workObservations = WorkObservationModel()
+    public var isQuickSwitchPresented = false { didSet { if oldValue != isQuickSwitchPresented { personEditorIntentGeneration &+= 1 } } }
+    public var quickSwitchQuery = ""
+    public private(set) var keptPersonAnswerIDs: Set<String> = []
+    public let cooperation = CooperationModel()
+    public var isCooperationPresented = false { didSet { if oldValue != isCooperationPresented { personEditorIntentGeneration &+= 1 } } }
+    public var isWorkInboxPresented = false { didSet { if oldValue != isWorkInboxPresented { personEditorIntentGeneration &+= 1 } } }
+
+    /// The bounded run the work panel shows, if any. Nil until the first task; replaced by the next one.
+    /// `BrowserTaskTrace` lives in `BrowserTaskPage.swift` with the rest of the driver's surface.
+    public internal(set) var browserTaskTrace: BrowserTaskTrace?
+    public internal(set) var workReviewRequest: UInt64 = 0
+    public var isUpdatePresented = false { didSet { if oldValue != isUpdatePresented { personEditorIntentGeneration &+= 1 } } }
+    public var isCheckingUpdates = false
+    public var updateStatus = "Check for an available release."
+    public var availableRelease: BrowserRelease?
+    public var cooperationMessage: String?
+    public private(set) var pendingSitePermissions: [SitePermissionNotice] = []
+    private var keptAgentTabs: Set<SidebarItemID> = []
+    private var personControlledAgentTabs: Set<SidebarItemID> = []
+
+    /// The tab whose handover the person has asked for and not yet confirmed.
+    ///
+    /// **Handing control back is deliberate.** An agent driving a tab used to lose it on the first
+    /// interaction — a click to read the page, a keystroke in a field — which made "the agent is working
+    /// here" indistinguishable from "the agent stopped working". Now the first click in a driven tab only
+    /// arms this and draws `TakeoverPrompt` over the page; the second click transfers control; Escape
+    /// cancels. A keystroke transfers nothing at all.
+    public private(set) var pendingTakeoverItemID: SidebarItemID?
+    private var privateSitePermissions: [String: Bool] = [:]
 
     public private(set) var history: HistoryStore
     public private(set) var downloads: DownloadStore
@@ -246,30 +336,60 @@ public final class BrowserController {
 
     /// The last agent action — the ring a pane draws, and the state it is drawn from.
     ///
-    /// **It does not expire.** An earlier version cleared it after 1.1 s, and a person watching six clicks in
-    /// a row missed every one of them: a marker that is gone before somebody looks does not make an agent's
-    /// activity *visible*, which is the whole of §8. It is therefore cleared only where keeping it would
-    /// **mislead** — a navigation replaces the DOM the point referred to, so the mark would point at nothing.
+    /// **It does not expire on a clock.** An earlier version cleared it after 1.1 s, and a person watching
+    /// six clicks in a row missed every one of them: a marker that is gone before somebody looks does not
+    /// make an agent's activity *visible*, which is the whole of §8. But it is **confined** (D7): the ring
+    /// is drawn only while the item's space is the active space, so it can never appear on a page the person
+    /// did not summon. Leaving the agent space, selecting a row, clicking in a pane, or a navigation that
+    /// replaces the DOM all clear it — see ``clearAgentCursor()`` and ``agentLastActedItemID``, which is the
+    /// signal that *does* persist.
     public private(set) var agentCursor: AgentCursorState?
 
-    /// The ring's position for a pane, or `nil` when the agent has not acted in it.
+    /// The item the agent last acted on — the sidebar's persistent mark, and the whole of the durable
+    /// signal that an agent did something here.
+    ///
+    /// Deliberately separate from ``agentCursor``. The ring is transient by decision D7 (confined to the
+    /// active agent space, cleared by any person interaction), but "the agent did something in this tab"
+    /// must survive the person looking away — otherwise the only trace of background work vanishes exactly
+    /// when the person leaves. It is cleared only when the DOM it referred to is gone (a load starting).
+    public private(set) var agentLastActedItemID: SidebarItemID?
+
+    /// The ring's position for a pane, or `nil` when the ring must not be drawn.
     ///
     /// A pure question about state, with **no clock in it**: the ring persists until something changes the
-    /// state — another action moves it, or a navigation clears it — so there is no timer to leak, no sleep to
-    /// take, and a test asks exactly the question the view asks.
+    /// state — another action moves it, a person interacts, or a navigation clears it — so there is no timer
+    /// to leak, no sleep to take, and a test asks exactly the question the view asks.
+    ///
+    /// Two conditions, and the second is the no-ambush rule (D7): the cursor must name this item **and**
+    /// the item's space must be the active one. An agent working in its own space while the person reads
+    /// elsewhere leaves no mark on the page the person is looking at.
     public func agentCursorPoint(for itemID: SidebarItemID) -> EnginePoint? {
         guard let cursor = agentCursor, cursor.itemID == itemID else { return nil }
+        // `let` on the space id, so an item in no space and no active space cannot compare `nil == nil`
+        // and draw a ring on nothing.
+        guard let spaceID = workspace.spaceContaining(item: itemID)?.id,
+              spaceID == activeSpace?.id
+        else { return nil }
         return cursor.point
     }
 
-    /// Records where an agent just acted. The ring stays there until the agent acts again, or until the page
-    /// it acted on is replaced.
+    /// Records where an agent just acted, for the ring and for the sidebar's persistent mark.
     ///
     /// Called only by verbs that know a point (`click`, `type_text`). `pin_tab` and `move_tab` do not call
     /// it: they change the model, not a place on a page, so there is nothing to draw a ring on — the
     /// sidebar's own treatment is what makes them visible.
     private func showAgentCursor(itemID: SidebarItemID, point: EnginePoint, tool: String) {
         agentCursor = AgentCursorState(itemID: itemID, point: point, tool: tool)
+        agentLastActedItemID = itemID
+    }
+
+    /// Forgets the ring, because a person did something — switched space, selected a row, clicked in a pane.
+    ///
+    /// It deliberately **leaves ``agentLastActedItemID`` alone**: the ring is what a person summons by being
+    /// in the agent's space, while the sidebar mark is the record that the agent worked here at all. Clearing
+    /// both would punish the person for looking away from a background agent.
+    public func clearAgentCursor() {
+        agentCursor = nil
     }
 
     // MARK: The page selection (shortcuts)
@@ -396,7 +516,6 @@ public final class BrowserController {
     private var filterList = FilterList()
 
     /// Tabs whose browser lives in the background host rather than in a pane.
-    private var backgroundTabs: Set<SidebarItemID> = []
     /// The offscreen window that hosts those browsers. See `ensureBackgroundHost()`.
     private var backgroundHostWindow: NSWindow?
     private var backgroundHost: NSView?
@@ -409,7 +528,24 @@ public final class BrowserController {
     /// resurrect it. The map is the whole of "who owns this tab" for reclaim, so an entry is dropped
     /// as soon as its tab closes.
     private var agentTabSessions: [SidebarItemID: String] = [:]
+
+    /// Tabs this session closed, most recent last — the material for `restore_last_closed`.
+    ///
+    /// Keyed by session so one agent session cannot restore another's close. Not `workspace.archive`:
+    /// an agent's space is private, and a private close deliberately writes no archive entry (the
+    /// archive is persisted, and the space exists to forget). So the undo material is in memory,
+    /// bounded, and lost with the process — which is exactly the lifetime of the session it belongs to.
+    private var agentClosedTabs: [String: [SidebarItem]] = [:]
+    private static let agentClosedTabsLimit = 50
+
+    /// The current call's session, or the empty key for a direct call outside one (tests).
+    private var agentClosedTabsKey: String { AgentOperationContext.current?.sessionID ?? "" }
     private var liveState: [SidebarItemID: LiveTabState] = [:]
+
+    /// ⌘K's ordering hint: what the person actually invokes. Never authority — relevance decides
+    /// what a query returns — and never a source of truth, so its store swallows write failures.
+    public private(set) var commandUsage: CommandUsage
+    private let commandUsageStore: CommandUsageStore?
 
     public init(
         engine: any EngineApplication,
@@ -418,7 +554,9 @@ public final class BrowserController {
         store: WorkspaceStore? = nil,
         history: HistoryStore? = nil,
         downloads: DownloadStore? = nil,
-        settings: SettingsStore? = nil
+        settings: SettingsStore? = nil,
+        conversationStore: ConversationStore? = nil,
+        commandUsageStore: CommandUsageStore? = nil
     ) {
         // Read before any `self` access so the blocklist can be compiled in the initialiser
         // rather than lazily — the first navigation can arrive before the first run loop tick.
@@ -430,12 +568,51 @@ public final class BrowserController {
         self.store = store
         self.settingsStore = settings
         self.settings = loadedSettings
+        self.personTurns = PersonTurnModel(store: conversationStore)
+        self.commandUsageStore = commandUsageStore
+        self.commandUsage = commandUsageStore?.load() ?? .empty
         self.history = history ?? HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null"))
         self.downloads = downloads ?? DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
         self.defaultProfileID = workspace.defaultProfileID
             ?? engine.makeProfile(name: "Default", incognito: false)
         self.filterList = Self.compileFilter(settings: loadedSettings)
-        self.omniboxText = Omnibox.displayString(for: workspace.window(windowID)?.activeItem.flatMap(\.url))
+        // Both, from one value: the bar starts showing the window's tab, and that write is *ours*, so a
+        // later automatic refresh is allowed to replace it. Setting only `omniboxText` would make the
+        // bar look permanently dirty and freeze every automatic update (G8).
+        let initialOmnibox = Omnibox.displayString(for: workspace.window(windowID)?.activeItem.flatMap(\.url))
+        self.omniboxText = initialOmnibox
+        self.lastProgrammaticOmniboxWrite = initialOmnibox
+    }
+
+    // MARK: The omnibox write path
+
+    /// The single write path for the address bar — every automatic writer goes through here.
+    ///
+    /// Three rules, in order:
+    ///
+    ///   1. **An agent never writes.** An agent navigation on the visible agent tab used to rewrite the
+    ///      person's bar, which told them the page had changed when their page had not (G8).
+    ///   2. **The engine never writes for an agent-owned tab.** The engine tick is an agent-caused write
+    ///      by another name: the agent's navigation started the load that produces it. Refusing only the
+    ///      verb and not the tick would let the same rewrite in one frame later.
+    ///   3. **A dirty field is never clobbered.** `omniboxText != lastProgrammaticOmniboxWrite` means the
+    ///      person is typing, so the automatic refresh yields — see ``lastProgrammaticOmniboxWrite``.
+    ///
+    /// The person's explicit revert is *not* routed here, because it is meant to overwrite typing;
+    /// ``revertOmnibox()`` writes both properties directly.
+    private func syncOmnibox(itemID: SidebarItemID?, origin: OmniboxOrigin) {
+        if origin == .agent { return }
+
+        if origin == .engine,
+           let itemID,
+           workspace.spaceContaining(item: itemID)?.id == agentSpaceID {
+            return
+        }
+
+        guard omniboxText == lastProgrammaticOmniboxWrite else { return }
+
+        omniboxText = Omnibox.displayString(for: itemID.flatMap { item($0)?.url })
+        lastProgrammaticOmniboxWrite = omniboxText
     }
 
     // MARK: Derived state
@@ -458,7 +635,56 @@ public final class BrowserController {
     /// The renderer reads this rather than reaching into the space itself, so "what arrangement is
     /// on screen" has one answer and falls back to `.row` for the same reason `activeSpace` may be
     /// nil: a window with no space still has to draw the empty state, and the empty state is a row.
-    public var paneArrangement: PaneArrangement { activeSpace?.arrangement ?? .row }
+    public var paneArrangement: PaneArrangement { activeSpace?.effectivePaneLayout?.arrangement ?? activeSpace?.arrangement ?? .row }
+
+    public var paneLayout: PaneLayout? { activeSpace?.effectivePaneLayout }
+
+    public var expandedPaneID: PaneID? {
+        guard focusedPaneSpaceID == activeSpace?.id, focusedPaneSpaceID != nil,
+              let pane = activePane, panes.contains(where: { $0.id == pane.id }) else { return nil }
+        return pane.id
+    }
+
+    public var isPaneFocusMode: Bool { expandedPaneID != nil }
+
+    private func reconcilePaneFocus() {
+        if focusedPaneSpaceID != activeSpace?.id || panes.count < 2 { focusedPaneSpaceID = nil }
+    }
+
+    @discardableResult
+    public func togglePaneFocus(paneID: PaneID? = nil) -> Bool {
+        guard let space = activeSpace, let target = paneID ?? activePane?.id,
+              space.content.contains(where: { $0.id == target }) else { return false }
+        if expandedPaneID == target { return restorePaneLayout() }
+        guard space.content.count > 1 else { return false }
+        PaneDragSession.shared.finish()
+        if activePane?.id != target { activate(pane: target) }
+        focusedPaneSpaceID = space.id
+        clearSelection()
+        clearAgentCursor()
+        personEditorIntentGeneration &+= 1
+        return true
+    }
+
+    @discardableResult
+    public func restorePaneLayout() -> Bool {
+        guard focusedPaneSpaceID != nil else { return false }
+        PaneDragSession.shared.finish()
+        focusedPaneSpaceID = nil
+        clearSelection()
+        clearAgentCursor()
+        personEditorIntentGeneration &+= 1
+        return true
+    }
+
+    @discardableResult
+    public func equalizePanes() -> Bool {
+        guard let space = activeSpace, space.content.count > 1 else { return false }
+        let changed = performPaneLayoutAction(.equalize, in: space.id)
+        // Even an already balanced layout should be revealed when the person asks to arrange it.
+        let restored = restorePaneLayout()
+        return changed || restored
+    }
 
     public func item(_ itemID: SidebarItemID) -> SidebarItem? { workspace.item(itemID) }
 
@@ -507,6 +733,17 @@ public final class BrowserController {
         return app.keyWindow?.firstResponder is NSTextView
     }
 
+    /// Whether the terminal dock holds the keyboard (`TERMINAL-PANEL.md` T2).
+    ///
+    /// Asked by **identifier**, not by type: the terminal is a SwiftTerm view and this file must not
+    /// (and does not) import SwiftTerm — `TerminalKit` stamps `TerminalFocus.marker` on it and this
+    /// reads that back. `NSApp` is read rather than `NSApplication.shared`, like ``isEditingText``, so
+    /// a test process that never created an application reports "no" instead of instantiating one.
+    private var isTerminalFocused: Bool {
+        guard let responder = NSApp?.keyWindow?.firstResponder as? NSView else { return false }
+        return responder.identifier?.rawValue == TerminalFocus.marker
+    }
+
     public var commandContext: CommandContext {
         let state = activeItem.map { live($0.id) }
         return CommandContext(
@@ -516,7 +753,9 @@ public final class BrowserController {
             isLoading: state?.isLoading ?? false,
             archiveCount: workspace.archive.count,
             hasEditableTextFocus: isEditingText,
+            hasTerminalFocus: isTerminalFocused,
             supportsSplitView: panes.count > 1,
+            hasAgentDrivenTab: activeItem.map { isAgentDriven($0.id) } ?? false,
             canUndo: undoStack.canUndo,
             canRedo: undoStack.canRedo
         )
@@ -530,15 +769,10 @@ public final class BrowserController {
     /// before then. Returning an existing tab is deliberate: SwiftUI rebuilds the host view, and
     /// the host adopts the tab's view rather than creating a second browser for the same item.
     public func makeTab(for itemID: SidebarItemID, in container: NSView, bounds: CGRect) -> (any EngineTab)? {
-        // A tab that was given a background browser — so an agent could drive it while nothing was
-        // displaying it — gets a *fresh* browser here rather than having its view moved between
-        // windows. Reparenting a windowed CEF browser across NSWindows is not something the kit
-        // supports, and a controlled reload is the honest trade: the address is already in the
-        // model, and the alternative is a pane that may never paint.
-        retireBackgroundTab(itemID)
-
-        if let existing = tabsByItem[itemID] { return existing }
-        return createTab(for: itemID, in: container, bounds: bounds, background: false)
+        if let existing = tabsByItem[itemID] {
+            return existing
+        }
+        return createTab(for: itemID, in: container, bounds: bounds)
     }
 
     /// Gives an item a live browser whether or not anything is displaying it.
@@ -549,18 +783,15 @@ public final class BrowserController {
     /// in *a* window — and "no pane view" would otherwise mean "no browser", which means nothing to
     /// drive.
     ///
-    /// Any tab may be created here, displayed or not. If a pane is showing the item, its host view
-    /// will create *its* browser when the view lands in a window — and `makeTab` retires this one
-    /// first, so a tab never ends up with two browsers. Creating one anyway is what makes this the
-    /// recovery path for a tab whose browser is gone while its pane still exists: the agent has
-    /// something to drive again without needing the user's window to come back.
+    /// A visible pane adopts the existing tab subtree. The browser and its live DOM survive
+    /// the move, including unfinished forms prepared while the person used another space.
     ///
     /// Returns `nil` for an item that cannot have a browser at all — an easel, a document.
     @discardableResult
     public func ensureTab(for itemID: SidebarItemID) -> (any EngineTab)? {
         if let existing = tabsByItem[itemID] { return existing }
         let host = ensureBackgroundHost()
-        return createTab(for: itemID, in: host, bounds: host.bounds, background: true)
+        return createTab(for: itemID, in: host, bounds: host.bounds)
     }
 
     /// The engine tab for an item, if one exists. Does not create anything.
@@ -569,8 +800,7 @@ public final class BrowserController {
     private func createTab(
         for itemID: SidebarItemID,
         in container: NSView,
-        bounds: CGRect,
-        background: Bool
+        bounds: CGRect
     ) -> (any EngineTab)? {
         guard case .tab(let content)? = workspace.item(itemID)?.content else { return nil }
         let url = content.url ?? URL(string: "about:blank")!
@@ -585,29 +815,15 @@ public final class BrowserController {
         tab.delegate = self
         tabsByItem[itemID] = tab
         itemByTab[tab.id] = itemID
-        if background { backgroundTabs.insert(itemID) }
-        liveState[itemID] = LiveTabState()
+        var initialState = LiveTabState()
+        initialState.isLoading = tab.state.isLoading
+        initialState.url = tab.state.url
+        initialState.title = tab.state.title
+        liveState[itemID] = initialState
         setEngineTabID(tab.id, for: itemID)
         return tab
     }
 
-    /// Closes an item's background browser so a pane can create its own.
-    private func retireBackgroundTab(_ itemID: SidebarItemID) {
-        guard backgroundTabs.contains(itemID), let tab = tabsByItem[itemID] else { return }
-        backgroundTabs.remove(itemID)
-        tabsByItem[itemID] = nil
-        itemByTab[tab.id] = nil
-        tab.close()
-    }
-
-    /// The offscreen window that hosts browsers for tabs nothing is displaying.
-    ///
-    /// Created once, lazily, and deliberately never ordered front: CEF needs a parent view that is
-    /// *in a window*, not a *visible* window. It is transparent, ignores mouse events, is outside
-    /// the window cycle and cannot become key — so it can neither flash on screen nor take focus
-    /// from the person. That is the property that makes this safe: driving a background tab does
-    /// not involve the user's window at all, which is exactly why it works when that window has
-    /// been closed and CDP is the only thing still listening.
     private func ensureBackgroundHost() -> NSView {
         if let backgroundHost { return backgroundHost }
 
@@ -657,9 +873,13 @@ public final class BrowserController {
     public func select(item itemID: SidebarItemID, inPane paneID: PaneID? = nil) {
         guard let spaceID = activeSpace?.id, let target = paneID ?? activePane?.id else { return }
 
+        // A person choosing a row is a person interacting with the pane it lands in, so the agent's ring
+        // goes — the sidebar's last-acted mark is what survives this (D7).
+        clearAgentCursor()
+
         if let existing = panes.first(where: { $0.itemID == itemID && $0.id != target }) {
             workspace.updateSpace(spaceID) { $0.activePaneID = existing.id }
-            omniboxText = Omnibox.displayString(for: item(itemID)?.url)
+            syncOmnibox(itemID: itemID, origin: .person)
             return
         }
 
@@ -670,13 +890,13 @@ public final class BrowserController {
             space.content[index].itemID = itemID
             space.activePaneID = target
         }
-        omniboxText = Omnibox.displayString(for: item(itemID)?.url)
+        syncOmnibox(itemID: itemID, origin: .person)
     }
 
     public func activate(pane paneID: PaneID) {
         guard let spaceID = activeSpace?.id else { return }
         workspace.updateSpace(spaceID) { $0.activePaneID = paneID }
-        omniboxText = Omnibox.displayString(for: activeItem?.url)
+        syncOmnibox(itemID: activePane?.itemID, origin: .person)
     }
 
     /// Activates the pane a click at `point` (in **window** coordinates) landed in.
@@ -687,17 +907,42 @@ public final class BrowserController {
     ///
     /// Returns early when the click is already in the active pane, so a normal click in the pane you
     /// are using does not churn the model — or rewrite the omnibox text — on every mouse-down.
+    ///
+    /// A click in a page also clears the agent's ring (D7): the ring is a mark the person summons by being
+    /// in the agent's space, not a sticker that outlives their first touch of the page. That happens even
+    /// when the clicked pane was already active, which is the single-pane case where there is nothing to
+    /// activate — otherwise the ring would survive every click in the commonest layout.
     public func activatePane(at point: CGPoint, in window: NSWindow?) {
-        // One pane means there is nothing to activate, and returning early keeps a single-pane window
-        // from doing this work on every click.
-        guard let window, panes.count > 1 else { return }
+        guard let window else { return }
+        // Modal chrome lies over the native page's rectangle. Its clicks are person UI actions,
+        // not page input, so closing the sharing panel must not immediately undo the handoff.
+        guard !isPalettePresented, !isQuickSwitchPresented,
+              !isSettingsPresented, !isHistoryPresented, !isDownloadsPresented,
+              !isShortcutsPresented, !isUpdatePresented else { return }
 
         for pane in panes {
-            guard let view = tabsByItem[pane.itemID]?.view, view.window === window else { continue }
+            guard expandedPaneID == nil || expandedPaneID == pane.id,
+                  let view = tabsByItem[pane.itemID]?.view, view.window === window,
+                  !view.isHiddenOrHasHiddenAncestor else { continue }
             // `convert(_:to: nil)` yields window coordinates with the same bottom-left origin as
             // `NSEvent.locationInWindow`, so the two are directly comparable.
             guard view.convert(view.bounds, to: nil).contains(point) else { continue }
-            if pane.id != activePane?.id { activate(pane: pane.id) }
+            if isAgentDriven(pane.itemID) {
+                guard pendingTakeoverItemID == pane.itemID else {
+                    // First click in a tab an agent is driving: show what the next click will do,
+                    // and leave authority exactly where it is. See `pendingTakeoverItemID`.
+                    requestTakeover(of: pane.itemID)
+                    clearAgentCursor()
+                    if panes.count > 1, pane.id != activePane?.id { activate(pane: pane.id) }
+                    return
+                }
+                confirmTakeover()
+            } else {
+                cancelTakeover()
+                personInteracted(with: pane.itemID)
+            }
+            clearAgentCursor()
+            if panes.count > 1, pane.id != activePane?.id { activate(pane: pane.id) }
             return
         }
     }
@@ -749,6 +994,7 @@ public final class BrowserController {
     /// intrusion `AGENT-SURFACE.md` §8 exists to prevent. Focus belongs to the command that a *person*
     /// invoked.
     public func focusAddressBar() {
+        personEditorIntentGeneration &+= 1
         // Show the toolbar first, because a focus request against a bar that is not in the view
         // tree is dropped: ⌘L on a hidden toolbar must never leave you looking at an unfocused bar,
         // which is indistinguishable from the key doing nothing.
@@ -790,7 +1036,12 @@ public final class BrowserController {
     /// A tab with no browser gets one, in the background host. That is deliberate rather than a
     /// side effect worth avoiding: "navigate tab X" is not an instruction anyone issues about a tab
     /// they did not intend to exist.
-    public func navigate(itemID: SidebarItemID, to url: URL) {
+    ///
+    /// `origin` decides whether the address bar follows. It defaults to ``OmniboxOrigin/person``
+    /// because the common caller *is* the person (the omnibox, a link, a command); an agent verb passes
+    /// ``OmniboxOrigin/agent`` so its navigation never rewrites the person's bar, even when the tab it
+    /// drives happens to be the one on screen (G8).
+    public func navigate(itemID: SidebarItemID, to url: URL, origin: OmniboxOrigin = .person) {
         // Record first, so the address is durable whichever happens next. The model is what a later
         // browser creation reads, and that is why this works regardless of ordering.
         setURL(url, for: itemID)
@@ -802,7 +1053,7 @@ public final class BrowserController {
         }
 
         if itemID == activePane?.itemID {
-            omniboxText = Omnibox.displayString(for: url)
+            syncOmnibox(itemID: itemID, origin: origin)
         }
 
         // The act loop's "I asked for this, now I wait" half. Emitted from *our* navigation intent
@@ -844,6 +1095,11 @@ public final class BrowserController {
             for: omniboxText,
             searchTemplate: settings.searchEngine.searchTemplate
         ) else { return }
+        // Enter is the person **committing** the field, so it is no longer half-typed. Recording what
+        // they submitted as the controller's last write is what lets the navigation below canonicalise
+        // it and lets the next automatic refresh through; without it the submitted text would read as
+        // dirty for the rest of the session and the bar would stop following tab switches (G8).
+        lastProgrammaticOmniboxWrite = omniboxText
         navigateActive(to: url)
     }
 
@@ -853,8 +1109,13 @@ public final class BrowserController {
     /// it the bar keeps your abandoned typing, so the next ⌘L reads as though the page changed — the
     /// field is lying about where you are, which is the one thing an address bar must never do. It is
     /// also what Escape means while the field has focus.
+    ///
+    /// This is the person's **explicit** revert, so it bypasses the dirty guard that
+    /// ``syncOmnibox(itemID:origin:)`` enforces: overwriting half-typed text is the whole point here.
+    /// Both properties are written, so the field is clean afterwards and automatic refreshes resume.
     public func revertOmnibox() {
         omniboxText = Omnibox.displayString(for: activeItem?.url)
+        lastProgrammaticOmniboxWrite = omniboxText
     }
 
     /// Whether the address bar has focus, mirrored here by the view.
@@ -862,7 +1123,7 @@ public final class BrowserController {
     /// Focus is a view concern — a `FocusState` cannot live in an observable model — but Escape has to be
     /// decided *before* the key reaches either the menu or the page, and only the model is reachable from
     /// an event monitor. So the view mirrors its focus here and the monitor reads it.
-    public var isOmniboxEditing = false
+    public var isOmniboxEditing = false { didSet { if oldValue != isOmniboxEditing { personEditorIntentGeneration &+= 1 } } }
 
     /// Bumped when something *outside* the view wants the address bar to give up focus — the same
     /// ask-don't-own idiom as ``omniboxFocusRequest``, and for the same reason.
@@ -889,6 +1150,7 @@ public final class BrowserController {
     /// a second ⌘F while the bar is already open must still move the cursor into the field, so the
     /// counter is bumped unconditionally rather than guarded on `isFindPresented`.
     public func showFindBar() {
+        personEditorIntentGeneration &+= 1
         isFindPresented = true
         findFocusRequest += 1
     }
@@ -955,6 +1217,8 @@ public final class BrowserController {
     /// choosing Pin would have pinned a different tab, which reads as the app ignoring you.
     /// Defaulting to the active item in the overload above keeps every existing call site correct.
     public func perform(_ id: CommandID, target: SidebarItemID?) {
+        recordCommandUsage(id)
+        personEditorIntentGeneration &+= 1
         let title = registry.command(id)?.title ?? id.rawValue
 
         switch id.rawValue {
@@ -971,6 +1235,9 @@ public final class BrowserController {
 
         case "cmd.preferences":
             isSettingsPresented = true
+        case "cmd.checkForUpdates":
+            isUpdatePresented = true
+            checkForUpdates()
 
         // The cheat-sheet is opened as its own overlay rather than routed through the palette, and
         // its contents are generated (`CommandCatalog.shortcutSheet`) so this case only shows it —
@@ -1047,6 +1314,13 @@ public final class BrowserController {
             duplicateTab(itemID: target)
         case "cmd.toggleSplitOrientation":
             toggleSplitOrientation(inSpaceOf: target)
+        case "cmd.togglePaneFocus":
+            if let target {
+                guard let pane = panes.first(where: { $0.itemID == target }) else { break }
+                _ = togglePaneFocus(paneID: pane.id)
+            } else { _ = togglePaneFocus() }
+        case "cmd.equalizePanes":
+            _ = equalizePanes()
         case "cmd.closeSplitPane":
             guard let target else { note("Nothing to close"); break }
             closePane(showing: target)
@@ -1084,6 +1358,7 @@ public final class BrowserController {
 
         case "cmd.undo":
             if undoStack.undo(on: &workspace) {
+                _ = restorePaneLayout()
                 persist()
                 note("Undid \(undoStack.redoName ?? "change")")
             } else {
@@ -1092,6 +1367,7 @@ public final class BrowserController {
 
         case "cmd.redo":
             if undoStack.redo(on: &workspace) {
+                _ = restorePaneLayout()
                 persist()
                 note("Redid \(undoStack.undoName ?? "change")")
             } else {
@@ -1112,6 +1388,43 @@ public final class BrowserController {
         case "cmd.toggleToolbar":
             isToolbarVisible.toggle()
             note(isToolbarVisible ? "Toolbar shown" : "Toolbar hidden")
+
+        // The terminal dock. Person-only and session-scoped — see `isTerminalPresented`. Nothing an
+        // agent does opens it, and the shell it starts is not on the agent surface.
+        case "cmd.toggleTerminal":
+            isTerminalPresented.toggle()
+            note(isTerminalPresented ? "Terminal shown" : "Terminal hidden")
+
+        // The agent bar is person-opened (D1/D2), so this is its only opener besides the bar's own
+        // close control. It changes nothing about the person's space, pane, tab or focus.
+        case "cmd.agentWork":
+            if personTurns.isPresented { closeAgentWorkPanel() }
+            else { openAgentWorkPanel() }
+
+        // The cooperation model's three real actions, as commands. They existed only as buttons
+        // inside the panel, so they could not be searched, bound or discovered.
+        case "cmd.shareTabWithAgent":
+            openCooperationControls()
+
+        case "cmd.takeOverTab":
+            guard let itemID = activeItem?.id, isAgentDriven(itemID) else {
+                note("No agent is driving this tab")
+                return
+            }
+            takeOverTab(itemID)
+            note("You have this tab")
+
+        case "cmd.toggleAgentPause":
+            if cooperation.isPaused { resumeAgents(); note("Agent resumed") }
+            else { pauseAgents(); note("Agent paused") }
+
+        case "cmd.quickSwitch":
+            quickSwitchQuery = ""
+            isQuickSwitchPresented = true
+
+        case "cmd.askAgent":
+            if selection != nil { askAboutSelection() }
+            else { Task { await askAboutCurrentPage() } }
 
         case "cmd.revealCurrentTab":
             revealActiveTab()
@@ -1141,6 +1454,16 @@ public final class BrowserController {
                 note("“\(title)” does nothing and is not declared unimplemented — catalogue bug")
             }
         }
+    }
+
+    /// Teaches ⌘K's ordering from the one place every surface performs a command.
+    ///
+    /// Unimplemented commands are skipped: they cannot run, so counting them would push a
+    /// "Not built yet" entry up the resting list every time someone tried it.
+    private func recordCommandUsage(_ id: CommandID) {
+        guard !CommandCatalog.isUnimplemented(id) else { return }
+        commandUsage.record(id)
+        commandUsageStore?.save(commandUsage)
     }
 
     /// The three forms an address can be copied in.
@@ -1183,42 +1506,56 @@ public final class BrowserController {
 
     // MARK: Pane operations
 
-    /// Flips the space **showing `itemID`** between a row and a column.
-    ///
-    /// This is the reason `Space.arrangement` exists now rather than with the draggable divider: a
-    /// field nothing writes is dead code, and this repo deletes that class of thing rather than
-    /// storing it "for later". The divider slice still owns *sizing* the split; this owns *which way*
-    /// it runs.
-    ///
-    /// **Addressed by the item, not the active pane.** Unlike the pane verbs beside it, this one's
-    /// unit is the *space* — the arrangement is the space's, so every pane flips together — which is
-    /// why the target resolves to a space rather than to a pane. The sidebar only ever lists the
-    /// active space's items, so this is the active space in every case today; the lookup is here so
-    /// the verb's subject is the row that was clicked *by construction* rather than by the accident
-    /// that only one space is ever on screen, and so a future surface that lists another space's tabs
-    /// cannot toggle the wrong one. `nil` (the menu bar and palette path) falls back to the active
-    /// space, which is what every non-context caller means.
-    ///
-    /// Deliberately **not** an undo entry, matching `cyclePaneWidth`: rearranging the view has no
-    /// destructive effect, and a layout change on the undo stack would make ⌘Z undo a toggle before
-    /// it undid the thing you actually did. The way back is the same command, which is always
-    /// available — so nothing needs a history entry.
-    ///
-    /// It refuses below two panes and says why. A single pane is genuinely both a row and a column,
-    /// so "toggled" would be a change no one could see; the command's `supportsSplitView` requirement
-    /// already greys it out, and this guard is the backstop for a palette invocation that raced the
-    /// requirement — the same two-layer posture `canClosePane` takes for the last pane.
+    /// Rotates the nearest split containing the addressed pane. Other groups keep their direction.
     public func toggleSplitOrientation(inSpaceOf itemID: SidebarItemID?) {
-        guard let space = (itemID.flatMap { workspace.spaceContaining(item: $0) }) ?? activeSpace,
-              space.content.count > 1
-        else {
+        guard let space = activeSpace else { note("Split a tab first"); return }
+        let addressed: ContentPane?
+        if let itemID { addressed = space.content.first(where: { $0.itemID == itemID }) }
+        else { addressed = activePane }
+        guard let pane = addressed,
+              togglePaneGroup(paneID: pane.id) else {
             note("Split a tab first")
             return
         }
-        let next = space.arrangement.toggled
-        workspace.updateSpace(space.id) { $0.arrangement = next }
+    }
+
+    public func canPlacePaneItem(_ itemID: SidebarItemID, relativeTo paneID: PaneID) -> Bool {
+        guard let space = activeSpace, case .tab? = space.item(itemID)?.content,
+              let target = space.content.first(where: { $0.id == paneID }) else { return false }
+        return target.itemID != itemID
+    }
+
+    /// A pane/tab drop is one person-owned layout edit. No browser is opened or recreated.
+    @discardableResult
+    public func placePaneItem(_ itemID: SidebarItemID, relativeTo paneID: PaneID,
+                              position: PaneDropPosition) -> Bool {
+        guard let space = activeSpace, canPlacePaneItem(itemID, relativeTo: paneID) else { return false }
+        return performPaneLayoutAction(.place(itemID: itemID, relativeTo: paneID, position: position),
+                                       in: space.id)
+    }
+
+    @discardableResult
+    public func togglePaneGroup(paneID: PaneID) -> Bool {
+        guard let space = activeSpace, space.content.contains(where: { $0.id == paneID }) else { return false }
+        return performPaneLayoutAction(.toggle(paneID: paneID), in: space.id)
+    }
+
+    @discardableResult
+    public func resizePaneSplit(id: String, fraction: Double) -> Bool {
+        guard let space = activeSpace, fraction.isFinite, fraction > 0, fraction < 1 else { return false }
+        return performPaneLayoutAction(.resize(splitID: id, fraction: fraction), in: space.id)
+    }
+
+    private func performPaneLayoutAction(_ action: PaneLayoutAction, in spaceID: SpaceID) -> Bool {
+        guard undoStack.perform(PaneLayoutEdit(spaceID: spaceID, action: action), on: &workspace) else { return false }
+        // Layout edits invalidate delayed context previews, but leave the active page, native
+        // responder and unfinished address text alone. Every browser stays keyed to its item.
+        personEditorIntentGeneration &+= 1
+        clearSelection()
+        clearAgentCursor()
+        _ = restorePaneLayout()
         persist()
-        note(next.label)
+        return true
     }
 
     /// Moves focus to the next or previous pane, in layout order.
@@ -1405,7 +1742,7 @@ public final class BrowserController {
     /// something to show"), so it means something only for the space that is actually on screen. The
     /// agent's own space is normally shown by nothing, and the model explicitly allows a space with
     /// zero panes, so an agent may empty its own space without leaving the user looking at nothing.
-    private func closePane(paneID: PaneID, enforcingLastPaneRule: Bool = true) {
+    private func closePane(paneID: PaneID, enforcingLastPaneRule: Bool = true, origin: OmniboxOrigin = .person) {
         // Resolved first, because the private space is the one place the last-pane rule does not
         // apply: a space whose whole promise is "nothing survives" may be emptied, and the model
         // already allows a space with zero panes.
@@ -1436,6 +1773,10 @@ public final class BrowserController {
         // The browser goes with the pane. Undo re-creates it from the stored address rather than
         // resurrecting a torn-down one, which is why `ClosePaneEdit.revert` clears the handle.
         if let itemID = closing, let tab = tabsByItem[itemID] {
+            // A browser still waiting for its native child needs a live parent window until
+            // teardown finishes, even after its visible pane has left the view hierarchy.
+            let retirementHost = ensureBackgroundHost()
+            if tab.view.superview !== retirementHost { retirementHost.addSubview(tab.view) }
             tab.close()
             tabsByItem[itemID] = nil
             itemByTab[tab.id] = nil
@@ -1448,6 +1789,9 @@ public final class BrowserController {
         guard undoStack.perform(ClosePaneEdit(paneID: paneID, archiving: archiving), on: &workspace) else {
             note("Could not close that tab")
             return
+        }
+        if hosting?.id == activeSpace?.id {
+            syncOmnibox(itemID: activePane?.itemID, origin: origin)
         }
         persist()
         if let closing, let host = closingHost {
@@ -1498,6 +1842,10 @@ public final class BrowserController {
         // `closePane`, one level up: what leaves the model takes its browser with it.
         for itemID in space.unpinned.map(\.id) {
             guard let tab = tabsByItem[itemID] else { continue }
+            // A browser still waiting for its native child needs a live parent window until
+            // teardown finishes, even after its visible pane has left the view hierarchy.
+            let retirementHost = ensureBackgroundHost()
+            if tab.view.superview !== retirementHost { retirementHost.addSubview(tab.view) }
             tab.close()
             tabsByItem[itemID] = nil
             itemByTab[tab.id] = nil
@@ -1595,10 +1943,13 @@ public final class BrowserController {
               window.spaces.contains(where: { $0.id == spaceID })
         else { return }
 
+        // After the guard, so a no-op switch does not clear a ring the person is still looking at. A real
+        // switch is a person leaving the agent space, and the ring was drawn for that space only (D7).
+        clearAgentCursor()
         workspace.updateWindow(windowID) { $0.activeSpaceID = spaceID }
         // The address bar has to follow, or it keeps showing the previous space's tab — which is
         // exactly the tell that nothing switched.
-        omniboxText = Omnibox.displayString(for: activeItem?.url)
+        syncOmnibox(itemID: activePane?.itemID, origin: .person)
         persist()
         if let profile = workspace.space(spaceID)?.profileID {
             report(.spaceChanged(SpaceChangedEvent(windowID: windowID, spaceID: spaceID, profileID: profile)))
@@ -1748,11 +2099,15 @@ public final class BrowserController {
     }
 
     private func setZoom(_ level: Double) {
+        clearSelection()
+        clearAgentCursor()
         guard let itemID = activePane?.itemID else { return }
         let clamped = max(-2.0, min(2.0, level))
         liveState[itemID, default: LiveTabState()].zoom = clamped
         tabsByItem[itemID]?.setZoom(clamped)
-        note("Zoom \(Int((clamped + 1) * 100))%")
+        if let factor = tabsByItem[itemID]?.zoomFactor, factor.isFinite, factor > 0 {
+            note("Zoom \(Int((factor * 100).rounded()))%")
+        } else { note("Zoom adjusted") }
     }
 
     // MARK: Settings
@@ -1926,15 +2281,334 @@ public final class BrowserController {
         guard let store else { return }
         do {
             try store.save(persistableWorkspace)
+            workspaceSaveError = nil
         } catch {
             // Never silent: a browser that forgets your tabs without saying so is worse than
             // one that tells you it failed.
-            note("Could not save: \(error)")
+            let message = "Changes could not be saved: \(error)"
+            workspaceSaveError = message
+            note(message)
         }
+    }
+
+    public func revealWorkspaceRecovery() {
+        guard let workspaceRecoveryURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([workspaceRecoveryURL])
     }
 
     private func note(_ message: String) {
         statusMessage = message
+    }
+}
+
+// MARK: - Person-owned cooperation controls
+
+extension BrowserController {
+    public func cooperationLabel(for itemID: SidebarItemID) -> String {
+        if cooperation.isPaused { return "Agents paused" }
+        if let shared = cooperation.sharedTabs[itemID] { return shared.control == .agent ? "Agent controls" : "You control" }
+        if keptAgentTabs.contains(itemID) { return "You control" }
+        if agentTabSessions[itemID] != nil { return "Agent controls" }
+        return isInAgentSpace(itemID) ? "Agent profile" : "Personal profile"
+    }
+
+    public func pauseAgents() {
+        cooperation.pause()
+        for tab in tabsByItem.values { tab.endProgrammaticInput() }
+        clearAgentCursor()
+        cooperationMessage = "Agent access paused. You control your tabs."
+    }
+
+    public func resumeAgents() {
+        cooperation.resumeAgents()
+        cooperationMessage = "Agent access resumed. Shared tabs stay with you until handed back."
+    }
+
+    public func shareTab(_ itemID: SidebarItemID, with sessionID: String, goal: String) {
+        guard agentActivity.sessions.contains(where: { $0.id == sessionID }),
+              let url = live(itemID).url ?? item(itemID)?.url,
+              let profile = workspace.spaceContaining(item: itemID)?.profileID else {
+            cooperationMessage = "Connect an agent and open a web page before sharing."
+            return
+        }
+        do {
+            try cooperation.share(itemID: itemID, sessionID: sessionID, profileID: profile, url: url, goal: goal)
+            tabsByItem[itemID]?.endProgrammaticInput()
+            personControlledAgentTabs.remove(itemID)
+            if isInAgentSpace(itemID) { agentTabSessions[itemID] = sessionID }
+            ensureTab(for: itemID)
+            cooperationMessage = "This tab is shared. The agent must read it before making changes."
+        } catch { cooperationMessage = String(describing: error) }
+    }
+
+    /// Whether an agent currently holds authority on this tab.
+    public func isAgentDriven(_ itemID: SidebarItemID) -> Bool {
+        if cooperation.sharedTabs[itemID] != nil { return true }
+        guard isInAgentSpace(itemID), !personControlledAgentTabs.contains(itemID) else { return false }
+        return !agentActivity.sessions.isEmpty
+    }
+
+    public func requestTakeover(of itemID: SidebarItemID) {
+        guard isAgentDriven(itemID) else { return }
+        pendingTakeoverItemID = itemID
+        cooperationMessage = "Click again to take this tab and pause the agent here."
+    }
+
+    public func cancelTakeover() {
+        pendingTakeoverItemID = nil
+    }
+
+    public func confirmTakeover() {
+        guard let itemID = pendingTakeoverItemID, isAgentDriven(itemID) else {
+            pendingTakeoverItemID = nil
+            return
+        }
+        pendingTakeoverItemID = nil
+        takeOverTab(itemID)
+    }
+
+    public func takeOverTab(_ itemID: SidebarItemID) {
+        pendingTakeoverItemID = nil
+        tabsByItem[itemID]?.endProgrammaticInput()
+        cooperation.takeOver(itemID)
+        if isInAgentSpace(itemID) {
+            personControlledAgentTabs.insert(itemID)
+            keptAgentTabs.insert(itemID)
+        }
+        clearAgentCursor()
+    }
+
+    public func resumeSharedTab(_ itemID: SidebarItemID) {
+        guard let shared = cooperation.sharedTabs[itemID],
+              agentActivity.sessions.contains(where: { $0.id == shared.sessionID }) else {
+            cooperationMessage = "That session disconnected. Share the tab with a connected agent."
+            return
+        }
+        do {
+            try cooperation.resume(itemID, url: live(itemID).url ?? item(itemID)?.url)
+            personControlledAgentTabs.remove(itemID)
+            cooperationMessage = "Handed back. The agent must read your latest changes first."
+        } catch { cooperationMessage = String(describing: error) }
+    }
+
+    public func stopSharingTab(_ itemID: SidebarItemID) {
+        pendingTakeoverItemID = nil
+        tabsByItem[itemID]?.endProgrammaticInput()
+        if isInAgentSpace(itemID) {
+            personControlledAgentTabs.insert(itemID)
+            keptAgentTabs.insert(itemID)
+        }
+        cooperation.revoke(itemID)
+        clearAgentCursor()
+    }
+
+    /// Agent-space tabs the person has taken control of, in sidebar order.
+    ///
+    /// The panel needs this to offer the undo. Shared personal tabs are excluded: they already have
+    /// their own "Let agent continue" through `resumeSharedTab`.
+    public var agentHeldTabs: [SidebarItemID] {
+        workspace.allItems
+            .filter { isInAgentSpace($0.id) && cooperation.sharedTabs[$0.id] == nil }
+            .filter { personControlledAgentTabs.contains($0.id) || keptAgentTabs.contains($0.id) }
+            .map(\.id)
+    }
+
+    /// Hand an agent-space tab back to the agent after the person took control of it.
+    ///
+    /// `personInteracted(with:)` inserts the tab into **both** `personControlledAgentTabs` and
+    /// `keptAgentTabs`, and each of those denies the agent on its own at `agentAuthorizeOperation`.
+    /// Until this existed nothing removed either, so a single click — a click the person made to
+    /// *look* at the page — disabled the agent on its own tab for the rest of the session. That is
+    /// the deadlock this method is the answer to.
+    ///
+    /// It is deliberately person-only. The property the takeover tests protect is that an agent
+    /// cannot undo a takeover by asking for authority, and nothing here is reachable from the agent
+    /// surface: there is no tool that calls it.
+    public func handAgentTabBack(_ itemID: SidebarItemID) {
+        guard isInAgentSpace(itemID), cooperation.sharedTabs[itemID] == nil else { return }
+        tabsByItem[itemID]?.endProgrammaticInput()
+        personControlledAgentTabs.remove(itemID)
+        keptAgentTabs.remove(itemID)
+        // The agent acted on a page the person may have changed, so its next operation starts from a
+        // clean session rather than an attribution it inherited from before the takeover.
+        agentTabSessions[itemID] = nil
+        clearAgentCursor()
+        cooperationMessage = "Handed back to the agent."
+    }
+
+    public func keepAgentTab(_ itemID: SidebarItemID) {
+        guard workspace.item(itemID) != nil else { return }
+        tabsByItem[itemID]?.endProgrammaticInput()
+        keptAgentTabs.insert(itemID)
+        agentTabSessions[itemID] = nil
+        cooperation.takeOver(itemID)
+        cooperationMessage = "Tab kept. It will stay when the agent disconnects."
+    }
+
+    public func personInteracted(with itemID: SidebarItemID) {
+        personEditorIntentGeneration &+= 1
+        tabsByItem[itemID]?.endProgrammaticInput()
+        if cooperation.sharedTabs[itemID] != nil {
+            takeOverTab(itemID)
+        } else if isInAgentSpace(itemID) {
+            // Claim **this** tab, not the fleet.
+            //
+            // This used to call `pauseAgents()` as well, which made one stray click in one page a
+            // global outage: every other agent stopped, and the person had to notice and undo it
+            // separately. It was also redundant — claiming the tab already denies the agent here
+            // and ends its programmatic input in this pane. Global pause should stay a deliberate
+            // act, made with the pause control.
+            personControlledAgentTabs.insert(itemID)
+            keptAgentTabs.insert(itemID)
+        }
+    }
+
+    public func personTyped(in window: NSWindow?) {
+        guard let window, panes.contains(where: { tabsByItem[$0.itemID]?.view.window === window }) else { return }
+        // The same local search/answer field can stay first responder throughout a slow page read.
+        // Physical typing is newer intent even when responder identity and composer text do not change.
+        personEditorIntentGeneration &+= 1
+        // Deliberately **no** authority change. A keystroke is not a handover: the click that put the
+        // caret in the field already armed `pendingTakeoverItemID` and drew the prompt saying what the
+        // next click does, so typing into a driven tab cannot silently end the agent's session on it.
+    }
+
+    private func isAgentAccessible(_ itemID: SidebarItemID) -> Bool {
+        if isInAgentSpace(itemID) { return true }
+        guard let context = AgentOperationContext.current,
+              let shared = cooperation.sharedTabs[itemID] else { return false }
+        return context.itemID == itemID && context.sessionID == shared.sessionID
+    }
+
+    private func validateAgentOperation(itemID: SidebarItemID? = nil, writing: Bool = false) throws {
+        if let itemID, workspace.item(itemID) == nil { throw AgentActionError.noSuchItem(itemID) }
+        if let context = AgentOperationContext.current {
+            try cooperation.validate(context, itemID: itemID,
+                url: itemID.flatMap { live($0).url ?? item($0)?.url }, writing: writing)
+            if let itemID, let owner = agentTabSessions[itemID], owner != context.sessionID {
+                throw CooperationError.foreignSession
+            }
+            if let itemID, (keptAgentTabs.contains(itemID) || personControlledAgentTabs.contains(itemID)),
+               cooperation.sharedTabs[itemID] == nil {
+                throw CooperationError.takenOver
+            }
+        } else if cooperation.isPaused { throw CooperationError.paused }
+    }
+
+    private func didObserveAgentPage(_ itemID: SidebarItemID) throws {
+        guard let context = AgentOperationContext.current else { return }
+        try cooperation.observed(itemID, context: context, url: live(itemID).url ?? item(itemID)?.url)
+    }
+
+    public func decideSitePermission(_ notice: SitePermissionNotice, allowed: Bool) {
+        if notice.isPrivate { privateSitePermissions[notice.id] = allowed }
+        else { settings.sitePermissions[notice.id] = allowed }
+        pendingSitePermissions.removeAll { $0.id == notice.id }
+        cooperationMessage = allowed ? "Permission saved. Ask the site again to continue." : "Site permission blocked."
+    }
+
+    public func forgetSitePermissions() {
+        settings.sitePermissions = [:]
+        privateSitePermissions = [:]
+        cooperationMessage = "Saved site permissions removed."
+    }
+
+    public func removeCompletedWork(_ item: WorkItem) {
+        do { try workspace.removeWork(id: item.id); persist() }
+        catch { cooperationMessage = String(describing: error) }
+    }
+
+    public func reviewWork(_ item: WorkItem, decision: WorkReviewDecision, comment: String) {
+        do {
+            _ = try workspace.reviewWork(id: item.id, decision: decision, comment: comment,
+                                         expectedRevision: item.revision)
+            for id in item.tabIDs {
+                tabsByItem[id]?.endProgrammaticInput()
+                cooperation.takeOver(id)
+            }
+            persist()
+        } catch { cooperationMessage = String(describing: error) }
+    }
+
+    /// A person can keep a reply without changing page control or treating it as a verified fact.
+    public func keepPersonAnswer(_ turn: PersonTurn) {
+        guard !keptPersonAnswerIDs.contains(turn.id),
+              let canonical = personTurns.turns.first(where: { $0.id == turn.id }),
+              canonical.state == .answered, let answer = canonical.answer else { return }
+        do {
+            let tabs = workspace.item(canonical.context.tabID) == nil ? [] : [canonical.context.tabID]
+            _ = try workspace.submitWork(sessionID: canonical.sessionID,
+                title: String(canonical.question.prefix(160)), summary: answer, tabIDs: tabs,
+                isPrivate: canonical.context.isPrivate,
+                sourceEvidence: canonical.sourceQuotes.isEmpty ? nil : WorkSourceEvidence(
+                    url: canonical.context.url, quotes: canonical.sourceQuotes, capturedAt: canonical.createdAt))
+            keptPersonAnswerIDs.insert(canonical.id)
+            persist()
+        } catch { personTurns.errorMessage = String(describing: error) }
+    }
+
+    public func showWorkTab(_ itemID: SidebarItemID) {
+        guard let space = workspace.spaceContaining(item: itemID) else {
+            cooperationMessage = "This result's tab is no longer open."
+            return
+        }
+        isWorkInboxPresented = false
+        select(space: space.id)
+        select(item: itemID)
+    }
+}
+
+extension BrowserController: AgentCooperationAuthorizing {
+    public func agentAuthorizeOperation(sessionID: String, tool: String, itemID: SidebarItemID?) throws -> AgentOperationContext {
+        let metadata: Set<String> = ["get_cooperation", "capabilities", "list_work", "submit_work", "report_activity", "get_person_turns", "answer_turn"]
+        if cooperation.isPaused && !metadata.contains(tool) { throw CooperationError.paused }
+        let shared = itemID.flatMap { cooperation.sharedTabs[$0] }
+        let context = AgentOperationContext(sessionID: sessionID, tool: tool, itemID: itemID,
+            authorizedProfileID: shared?.profileID, generation: cooperation.generation)
+        if let itemID {
+            try cooperation.validate(context, itemID: itemID, url: live(itemID).url ?? item(itemID)?.url,
+                writing: ["navigate", "click", "type_text", "fill", "press_key", "select_option", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool))
+            if let owner = agentTabSessions[itemID], owner != sessionID { throw CooperationError.foreignSession }
+            if (keptAgentTabs.contains(itemID) || personControlledAgentTabs.contains(itemID)), shared == nil { throw CooperationError.takenOver }
+            if shared == nil, isInAgentSpace(itemID), agentTabSessions[itemID] == nil,
+               ["navigate", "click", "type_text", "fill", "press_key", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool) {
+                agentTabSessions[itemID] = sessionID
+            }
+        }
+        return context
+    }
+
+    public func agentCooperationSnapshot(sessionID: String) -> CooperationSnapshot {
+        cooperation.snapshot(sessionID: sessionID)
+    }
+
+    public func agentCooperationSessionEnded(sessionID: String) {
+        let affected = Set(agentTabSessions.filter { $0.value == sessionID }.map(\.key))
+            .union(cooperation.sharedTabs.values.filter { $0.sessionID == sessionID }.map(\.itemID))
+        for itemID in affected { tabsByItem[itemID]?.endProgrammaticInput() }
+        cooperation.sessionEnded(sessionID)
+    }
+}
+
+extension BrowserController: AgentWorkManaging {
+    public func agentListWork(sessionID: String) -> [WorkItem] { workspace.work(for: sessionID) }
+
+    public func agentSubmitWork(sessionID: String, id: String?, title: String,
+                                summary: String, tabIDs: [SidebarItemID]) throws -> WorkItem {
+        for tabID in tabIDs {
+            guard workspace.item(tabID) != nil else { throw AgentActionError.noSuchItem(tabID) }
+            let shared = cooperation.sharedTabs[tabID]
+            guard (shared?.sessionID == sessionID) || isInAgentSpace(tabID) else { throw CooperationError.foreignSession }
+            if let owner = agentTabSessions[tabID], owner != sessionID { throw CooperationError.foreignSession }
+        }
+        let result = try workspace.submitWork(sessionID: sessionID, id: id, title: title, summary: summary, tabIDs: tabIDs)
+        for tabID in tabIDs {
+            tabsByItem[tabID]?.endProgrammaticInput()
+            cooperation.takeOver(tabID)
+            keptAgentTabs.insert(tabID)
+        }
+        persist()
+        return result
     }
 }
 
@@ -1965,12 +2639,20 @@ extension BrowserController: EngineTabDelegate {
         live.canGoForward = state.canGoForward
         live.faviconURL = state.faviconURL
         liveState[itemID] = live
+        cooperation.navigationChanged(itemID: itemID, url: state.url)
 
         // The ring marks a place in a DOM. A load starting replaces that DOM, so a mark left behind would be
         // pointing at nothing — the one case where no ring is more honest than a ring. This is the load-started
         // edge, not the settle edge: by the time a load settles the old mark has been wrong for a while.
-        if !wasLoading, state.isLoading, agentCursor?.itemID == itemID {
-            agentCursor = nil
+        // Both halves go here, because this is the one event that invalidates the *fact* as well as the
+        // point: the sidebar's "the agent acted here" mark would be describing a page that no longer exists.
+        if !wasLoading, state.isLoading {
+            tab.endProgrammaticInput()
+            if cooperation.sharedTabs[itemID] != nil {
+                cooperation.documentChanged(itemID: itemID)
+            }
+            if agentCursor?.itemID == itemID { agentCursor = nil }
+            if agentLastActedItemID == itemID { agentLastActedItemID = nil }
         }
 
         // A selection is a range in a DOM. A load starting replaces that DOM, so the range is gone and
@@ -2019,12 +2701,19 @@ extension BrowserController: EngineTabDelegate {
         }
 
         if itemID == activePane?.itemID {
-            omniboxText = Omnibox.displayString(for: state.url)
+            syncOmnibox(itemID: itemID, origin: .engine)
         }
     }
 
     public func engineTab(_ tab: any EngineTab, didFail failure: EngineLoadFailure) {
         guard let itemID = itemByTab[tab.id] else { return }
+        // ERR_ABORTED is the engine saying **we** stopped this load — a pane re-host, a newer
+        // navigation, a policy refusal. It is not the page failing, and recording it left a
+        // "stopped before it loaded" banner over a page that was on screen and fine. Measured on
+        // every pane move: the move re-hosts the browser and CEF reports the interrupted load.
+        if failure.code == -3 || failure.message.localizedCaseInsensitiveContains("ABORTED") {
+            return
+        }
         liveState[itemID, default: LiveTabState()].failure = failure
         if let host = profileHosting(itemID) {
             report(.loadFailed(LoadFailedEvent(
@@ -2045,7 +2734,11 @@ extension BrowserController: EngineTabDelegate {
     }
 
     public func engineTab(_ tab: any EngineTab, didRequestNewTab request: EngineNewTabRequest) -> Bool {
-        openTab(url: request.url)
+        guard let itemID = itemByTab[tab.id], let source = workspace.spaceContaining(item: itemID) else { return false }
+        if (workspace.profile(source.profileID)?.isAgentProfile == true && !personControlledAgentTabs.contains(itemID)) || cooperation.sharedTabs[itemID]?.control == .agent {
+            return false
+        }
+        openTab(url: request.url, spaceID: source.id)
         return true
     }
 
@@ -2053,11 +2746,22 @@ extension BrowserController: EngineTabDelegate {
         _ tab: any EngineTab,
         decidePermission request: EnginePermissionRequest
     ) -> EnginePermissionDecision {
-        // Nothing can answer a permission request yet, so the honest response is still `.prompt`
-        // (which the backend maps to "not decided" rather than a hard denial). But doing that in
-        // silence made a page that wants location or a microphone look simply broken. Saying so
-        // costs one line and turns a mystery into a fact.
-        note("\(request.requestingOrigin?.host() ?? "This site") asked for \(request.permission.rawValue) — crab cannot answer yet")
+        guard request.permission != .other,
+              let origin = CooperationModel.origin(of: request.requestingOrigin),
+              origin == CooperationModel.origin(of: tab.state.url),
+              let itemID = itemByTab[tab.id] else { return .deny }
+        guard let profile = workspace.profile(tab.profileID) else { return .deny }
+        if (profile.isAgentProfile && !personControlledAgentTabs.contains(itemID)) || cooperation.sharedTabs[itemID]?.control == .agent { return .deny }
+        let isPrivate = profile.isIncognito && !profile.isAgentProfile
+        let profileKey = isPrivate ? "private:" + profile.id.rawValue : "profile:" + profile.storageID
+        let key = profileKey + "|" + origin + "|" + request.permission.rawValue
+        let saved = isPrivate ? privateSitePermissions[key] : settings.sitePermissions[key]
+        if let allowed = saved { return allowed ? .grant : .deny }
+        if !pendingSitePermissions.contains(where: { $0.id == key }) {
+            pendingSitePermissions.append(SitePermissionNotice(id: key, itemID: itemID,
+                origin: origin, permission: request.permission.rawValue, isPrivate: isPrivate))
+        }
+        note("A site permission is waiting in cooperation controls")
         return .prompt
     }
 
@@ -2068,6 +2772,11 @@ extension BrowserController: EngineTabDelegate {
     /// is why Escape did nothing even though the button advertised it.
     @discardableResult
     public func dismissTopmostOverlay() -> Bool {
+        // It is drawn over the page and under nothing, so Escape means "keep the agent working" first.
+        if pendingTakeoverItemID != nil { cancelTakeover(); return true }
+        if isUpdatePresented { isUpdatePresented = false; return true }
+        if isQuickSwitchPresented { isQuickSwitchPresented = false; return true }
+        if isWorkInboxPresented { isWorkInboxPresented = false; return true }
         // Find is checked **first** because it is drawn above every other overlay: it is a thin bar over
         // the panes rather than a full-page sheet, so it can be open at the same time as the palette or
         // a settings sheet. Closing it first is what makes Escape mean "the thing on top" — and it is
@@ -2081,6 +2790,11 @@ extension BrowserController: EngineTabDelegate {
         if isSettingsPresented { isSettingsPresented = false; return true }
         if isHistoryPresented { isHistoryPresented = false; return true }
         if isDownloadsPresented { isDownloadsPresented = false; return true }
+        if isAgentWorkPresented { closeAgentWorkPanel(); return true }
+        // The agent surface is a sidebar section, not an overlay, so it is collapsed last: Escape
+        // must close the thing on top before it takes away the place you are working in.
+        if isCooperationPresented { isCooperationPresented = false; return true }
+        if restorePaneLayout() { return true }
         return false
     }
 
@@ -2123,6 +2837,11 @@ extension BrowserController: EngineTabDelegate {
     /// `DownloadDestination`. And it would let a second download of `report.pdf` destroy the
     /// first.
     public func engineTab(_ tab: any EngineTab, decideDownload download: EngineDownload) -> EngineDownloadDecision {
+        guard let itemID = itemByTab[tab.id], let source = workspace.spaceContaining(item: itemID) else { return .deny }
+        if (workspace.profile(source.profileID)?.isAgentProfile == true && !personControlledAgentTabs.contains(itemID)) || cooperation.sharedTabs[itemID]?.control == .agent {
+            note("Take over this tab to download the file yourself")
+            return .deny
+        }
         let directory = downloadsDirectory()
 
         let destination = DownloadDestination.unique(in: directory, preferredName: download.suggestedName) {
@@ -2203,47 +2922,46 @@ extension BrowserController {
         store: WorkspaceStore?,
         history: HistoryStore,
         downloads: DownloadStore,
-        settings: SettingsStore?
+        settings: SettingsStore?,
+        conversationStore: ConversationStore? = nil,
+        commandUsageStore: CommandUsageStore? = nil
     ) -> BrowserController {
         // A **placeholder** identity, deliberately: `bootstrap` needs *an* id, but a real engine
         // profile can only be minted from the profile's *name*, which is a property of the model. Both
         // paths below then go through `alignProfiles`, so a fresh workspace and a loaded one take the
         // same route and exactly one engine profile exists either way — minting one here as well would
         // leave a second, unreferenced profile with its own request context and directory on disk.
-        var workspace = Workspace.bootstrap(defaultProfileID: .mint())
-        var loadError: String?
-        var isFreshStart = true
-
-        if settings?.settings.restoreSessionOnLaunch == false {
-            // Honour the setting rather than merely storing it. A switch that does nothing is
-            // worse than no switch at all: it claims a behaviour the product does not have.
-            loadError = "Started fresh — session restore is off in settings"
-        } else if let store, let loaded = try? store.load() {
-            if loaded.windows.isEmpty {
-                loadError = "Saved workspace had no windows; started fresh"
-            } else {
-                workspace = loaded
-                isFreshStart = false
-            }
-        }
+        let startup = WorkspaceStartup.load(store: store,
+            restoringTabs: settings?.settings.restoreSessionOnLaunch != false)
+        var workspace = startup.workspace
 
         // Always, and that is the fix for a silent bug rather than tidiness. Ids are minted per launch
         // while the workspace persists them, so from the second launch onwards every persisted id names
         // nothing, `makeTab(profile:)` looks it up and finds `nil`, and every tab runs in the *global*
         // request context — no failure, no log, and per-profile isolation quietly absent. See
         // `alignProfiles`.
+        for index in workspace.profiles.indices where workspace.profiles[index].isAgentProfile {
+            workspace.profiles[index].isIncognito = !(settings?.settings.persistAgentSessions ?? false)
+        }
         Self.alignProfiles(&workspace, with: engine)
         // And the agent's own surface, which nothing used to create: a profile and a space for the
         // agent's tabs to live in. Order matters — after alignment, so the profile it creates is one
         // this launch's engine actually has.
-        Self.ensureAgentSurface(&workspace, with: engine)
+        Self.ensureAgentSurface(&workspace, with: engine, persistent: settings?.settings.persistAgentSessions ?? false)
 
         func controller(with workspace: Workspace, windowID: WindowID, isFreshStart: Bool) -> BrowserController {
             let controller = BrowserController(
                 engine: engine, workspace: workspace, windowID: windowID,
-                store: store, history: history, downloads: downloads, settings: settings
+                store: startup.store, history: history, downloads: downloads, settings: settings,
+                conversationStore: conversationStore, commandUsageStore: commandUsageStore
             )
-            controller.statusMessage = loadError
+            controller.statusMessage = startup.notice
+            controller.workspaceRecoveryMessage = startup.recoveryURL == nil ? nil : startup.notice
+            controller.workspaceRecoveryURL = startup.recoveryURL
+            let scopedPermissions = controller.settings.sitePermissions.filter { $0.key.hasPrefix("profile:") }
+            if scopedPermissions != controller.settings.sitePermissions {
+                controller.settings.sitePermissions = scopedPermissions
+            }
             // A fresh workspace starts blank, so the homepage applies there and nowhere else. A
             // restored session keeps the page the person left open.
             if isFreshStart { controller.applyHomepageIfBlank() }
@@ -2263,7 +2981,7 @@ extension BrowserController {
             return controller(with: fallback, windowID: fallback.windows[0].id, isFreshStart: true)
         }
 
-        return controller(with: workspace, windowID: window.id, isFreshStart: isFreshStart)
+        return controller(with: workspace, windowID: window.id, isFreshStart: startup.isFreshStart)
     }
 
     /// Ensures the workspace has the agent's own profile and a space for its tabs.
@@ -2285,13 +3003,14 @@ extension BrowserController {
     /// person can see and reclaim, not something hidden.
     private static func ensureAgentSurface(
         _ workspace: inout Workspace,
-        with engine: any EngineApplication
+        with engine: any EngineApplication,
+        persistent: Bool = false
     ) {
         var agentProfileID = workspace.agentProfileID
         if agentProfileID == nil {
-            let fresh = engine.makeProfile(name: Self.agentProfileName, incognito: true)
+            let fresh = engine.makeProfile(name: Self.agentProfileName, incognito: !persistent)
             workspace.profiles.append(
-                Profile(id: fresh, name: Self.agentProfileName, isIncognito: true, isAgentProfile: true)
+                Profile(id: fresh, name: Self.agentProfileName, isIncognito: !persistent, isAgentProfile: true)
             )
             agentProfileID = fresh
         }
@@ -2322,6 +3041,39 @@ extension BrowserController {
     public var agentSpaceID: SpaceID? {
         guard let agentProfileID = workspace.agentProfileID else { return nil }
         return window?.spaces.first { $0.profileID == agentProfileID }?.id
+    }
+
+    /// How many items the agent's space holds — the number the collapsed AGENT group shows.
+    ///
+    /// Zero when there is no agent space, so a count can never imply a space that does not exist.
+    public var agentItemCount: Int {
+        guard let agentSpaceID, let space = workspace.space(agentSpaceID) else { return 0 }
+        return space.allItems.count
+    }
+
+    /// The agent's rows to render — and **only while the person has opened the group**.
+    ///
+    /// Empty when collapsed. That is deliberate: "no agent title is visible without a person action"
+    /// becomes a property of the model rather than a condition a view has to remember, so a view that
+    /// lost the guard would render nothing rather than leak titles.
+    public var agentSectionItems: [SidebarItem] {
+        guard isAgentSectionExpanded,
+              let agentSpaceID,
+              let space = workspace.space(agentSpaceID)
+        else { return [] }
+        return space.allItems
+    }
+
+    /// The group header's accessibility label: the literal name and a count, never a title, URL,
+    /// session name or activity line (D2).
+    public var agentSectionLabel: String {
+        "Agent tabs, \(agentItemCount)"
+    }
+
+    /// Flips the AGENT group, for the person's header click. No agent event calls this, and it moves
+    /// no space, pane, tab, omnibox, selection or focus.
+    public func toggleAgentSection() {
+        isAgentSectionExpanded.toggle()
     }
 
     /// Re-points a loaded workspace's profile identities at the profiles this launch's engine minted,
@@ -2356,7 +3108,8 @@ extension BrowserController {
                 id: fresh,
                 name: profile.name,
                 isIncognito: profile.isIncognito,
-                isAgentProfile: profile.isAgentProfile
+                isAgentProfile: profile.isAgentProfile,
+                storageID: profile.storageID
             )
         }
         for windowIndex in workspace.windows.indices {
@@ -2382,6 +3135,7 @@ extension BrowserController: AgentActionPerforming {
 
     @discardableResult
     public func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID {
+        try validateAgentOperation(writing: true)
         // The agent opens tabs in **its own space**, and a `space_id` naming any other is refused rather
         // than honoured. That is the boundary decision 4 describes, made structural: a tab placed in the
         // user's space would be a tab in the user's *profile*, sharing their logged-in identity — which
@@ -2415,12 +3169,63 @@ extension BrowserController: AgentActionPerforming {
         return created
     }
 
-    public func agentNavigate(itemID: SidebarItemID, to url: URL) throws {
+    /// Opens a second pane beside `itemID`, duplicating its address (or using `url`), and returns
+    /// both the new tab and the pane that shows it.
+    ///
+    /// **Only the agent's own space may be split.** Sharing a page delegates *that page*, not the
+    /// person's arrangement — the same rule `set_pane_width` already carries. So this never reshapes
+    /// the person's screen; it lets an agent build its own workspace, which is what a montage of a
+    /// film beside its research actually is.
+    public func agentOpenSplit(itemID: SidebarItemID, url: URL?) throws -> AgentSplitResult {
+        try validateAgentOperation(itemID: itemID, writing: true)
+        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
+        guard let source = workspace.item(itemID) else { throw AgentActionError.noSuchItem(itemID) }
+        guard case .tab = source.content else { throw AgentActionError.notAPage(itemID) }
+        guard let space = workspace.spaceContaining(item: itemID) else {
+            throw AgentActionError.notOpenInPane(itemID)
+        }
+        let target = url ?? source.url
+        let before = Set(space.allItems.map(\.id))
+        openTab(url: target, spaceID: space.id)
+        guard let created = workspace.space(space.id)?.allItems.map(\.id).first(where: { !before.contains($0) }),
+              let pane = workspace.space(space.id)?.content.first(where: { $0.itemID == created })
+        else { throw AgentActionError.openFailed }
+        ensureTab(for: created)
+        if let sessionID = AgentOperationContext.current?.sessionID {
+            agentAttributeTab(created, toSession: sessionID)
+        }
+        return AgentSplitResult(itemID: created, paneID: pane.id, sourceItemID: itemID,
+                                url: target?.absoluteString)
+    }
+
+    /// Closes the pane showing an agent-owned tab. The tab is archived through the person's close path,
+    /// so the last-pane rule and undo still apply.
+    public func agentCloseSplit(itemID: SidebarItemID) throws -> AgentClosedSplit {
+        try validateAgentOperation(itemID: itemID, writing: true)
+        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
+        guard let space = workspace.spaceContaining(item: itemID),
+              let pane = space.content.first(where: { $0.itemID == itemID })
+        else { throw AgentActionError.notOpenInPane(itemID) }
+        let enforcement = space.id == activeSpace?.id
+        guard !enforcement || workspace.canClosePane(pane.id) else { throw AgentActionError.lastTab }
+        closePane(paneID: pane.id, enforcingLastPaneRule: enforcement, origin: .agent)
+        return AgentClosedSplit(itemID: itemID, paneID: pane.id)
+    }
+
+    public func agentNavigate(itemID: SidebarItemID, to url: URL) throws {        try validateAgentOperation(itemID: itemID, writing: true)
+        if let shared = cooperation.sharedTabs[itemID], CooperationModel.origin(of: url) != shared.origin {
+            throw CooperationError.originChanged
+        }
         try requireAgentItem(itemID)
-        navigate(itemID: itemID, to: url)
+        // `.agent`, not the default: the tab may be the one on screen — the agent's space can be active —
+        // and an agent navigation must never rewrite the person's address bar (G8).
+        navigate(itemID: itemID, to: url, origin: .agent)
     }
 
     public func agentCloseTab(itemID: SidebarItemID) throws {
+        try validateAgentOperation(itemID: itemID, writing: true)
+        // Sharing page content does not delegate the person's tab organization.
+        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
         try requireAgentItem(itemID)
 
         // The pane is looked up in the tab's **own space**, not the active one, and that is a fix
@@ -2437,30 +3242,78 @@ extension BrowserController: AgentActionPerforming {
         // is the common case; the model allows a space with zero panes for exactly this reason.
         let enforcement = space.id == activeSpace?.id
         guard !enforcement || workspace.canClosePane(pane.id) else { throw AgentActionError.lastTab }
-        closePane(paneID: pane.id, enforcingLastPaneRule: enforcement)
+        // Captured before the close, because afterwards the item is gone from the sidebar and there is
+        // nothing left to restore. Only a close that actually happened is kept, so a refused close
+        // cannot leave a phantom on the stack.
+        let closing = workspace.item(itemID)
+        closePane(paneID: pane.id, enforcingLastPaneRule: enforcement, origin: .agent)
+        if let closing, workspace.item(itemID) == nil {
+            let key = agentClosedTabsKey
+            agentClosedTabs[key, default: []].append(closing)
+            if let count = agentClosedTabs[key]?.count, count > Self.agentClosedTabsLimit {
+                agentClosedTabs[key]?.removeFirst(count - Self.agentClosedTabsLimit)
+            }
+        }
     }
 
     // MARK: Session reclaim (§8)
 
+    /// Records that a session opened `itemID`, which is what lets `agentReclaimTabs` close it later.
+    ///
+    /// A **foreign item is ignored rather than attributed**, and that guard is the boundary rather
+    /// than a formality: attribution is the only thing that makes reclaim able to close a tab. Without
+    /// it, a session that named one of the person's tabs could have that tab closed when the session
+    /// ended — a close the person never asked for, on a tab the session was never allowed to touch.
+    /// Nothing is thrown, because the call site has already created the tab and a refusal there would
+    /// report a failure for a tab that exists; the item simply carries no attribution.
     public func agentAttributeTab(_ itemID: SidebarItemID, toSession sessionID: String) {
+        guard isInAgentSpace(itemID) else { return }
         agentTabSessions[itemID] = sessionID
     }
 
+    /// Closes the tabs a session opened — through the same path a person's close takes, so they are
+    /// archived rather than destroyed — **without changing what the person is looking at**.
+    ///
+    /// The rules are `agentCloseTab`'s, applied per tab: the last-pane rule binds only the space on
+    /// screen, and the pane the person is actually looking at is never closed at all. The second rule
+    /// is stronger than the last-pane rule and exists because reclaim is *not* the person's action:
+    /// emptying the agent's background space is the common case and is allowed, but closing the tab in
+    /// the active pane would move the person's view as a side effect of a session ending. A skipped
+    /// tab keeps its attribution, so nothing is lost — reclaim can take it later, when it is not on
+    /// screen.
     public func agentReclaimTabs(sessionID: String) {
         let itemIDs = agentTabSessions.filter { $0.value == sessionID }.map(\.key)
         for itemID in itemIDs {
-            agentTabSessions[itemID] = nil
+            tabsByItem[itemID]?.endProgrammaticInput()
+            if keptAgentTabs.contains(itemID) { agentTabSessions[itemID] = nil; continue }
             guard let space = workspace.spaceContaining(item: itemID),
                   let pane = space.content.first(where: { $0.itemID == itemID })
-            else { continue }
-            // Not the person's close: the last-pane rule is about what the window shows, and an
-            // agent's space is normally shown by nothing. The same close path still archives, so the
-            // tab is recoverable rather than destroyed.
-            closePane(paneID: pane.id, enforcingLastPaneRule: false)
+            else {
+                // The item no longer names anything: it was closed by some path, and that path
+                // already cleared the attribution. Dropping the stale entry is all that is left.
+                agentTabSessions[itemID] = nil
+                continue
+            }
+
+            // Only the space the window is showing is subject to display rules; the agent's space is
+            // normally shown by nothing, and the model allows it zero panes.
+            let enforcement = space.id == activeSpace?.id
+            // The person is looking at this tab. Reclaim must not change the view, so neither the
+            // pane nor the attribution is touched.
+            if enforcement, space.activePaneID == pane.id { continue }
+            guard !enforcement || workspace.canClosePane(pane.id) else { continue }
+
+            // Cleared before the close, matching the previous behaviour: the skip checks above are
+            // the only reasons a reclaim declines, so by here the close is going to happen (and
+            // `closePane` clears the same entry again for the tab it actually closes).
+            agentTabSessions[itemID] = nil
+            closePane(paneID: pane.id, enforcingLastPaneRule: enforcement, origin: .agent)
         }
     }
 
     public func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {
+        try validateAgentOperation(itemID: itemID, writing: true)
+        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
         try requireAgentItem(itemID)
         guard let space = workspace.spaceContaining(item: itemID),
               let tier = space.tier(of: itemID)
@@ -2479,12 +3332,119 @@ extension BrowserController: AgentActionPerforming {
     }
 
     public func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws {
+        try validateAgentOperation(itemID: itemID, writing: true)
+        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
         try requireAgentItem(itemID)
         guard workspace.spaceContaining(item: itemID)?.tier(of: itemID) != tier else { return }
         guard move(itemID: itemID, to: tier) else { throw AgentActionError.moveFailed }
         // The summary deliberately does not name the tier: the model's spelling (`topApp`) is not the
         // tool's (`favourites`), and the controller does not know which word the caller used.
         reportAgentAction(tool: "move_tab", itemID: itemID, summary: "moved the tab")
+    }
+
+    // MARK: Navigation and view (agent verbs)
+
+    public func agentReload(itemID: SidebarItemID, ignoringCache: Bool) throws -> AgentNavigationCommand {
+        let tab = try requireAgentTab(itemID)
+        tab.reload(ignoringCache: ignoringCache)
+        return navigationCommand(itemID, tab, action: ignoringCache ? .forceReload : .reload)
+    }
+
+    public func agentStopLoading(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+        let tab = try requireAgentTab(itemID)
+        tab.stopLoading()
+        return navigationCommand(itemID, tab, action: .stop)
+    }
+
+    public func agentGoBack(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+        let tab = try requireAgentTab(itemID)
+        tab.goBack()
+        return navigationCommand(itemID, tab, action: .back)
+    }
+
+    public func agentGoForward(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+        let tab = try requireAgentTab(itemID)
+        tab.goForward()
+        return navigationCommand(itemID, tab, action: .forward)
+    }
+
+    public func agentSetZoom(itemID: SidebarItemID, level: Double) throws -> AgentZoomResult {
+        guard level.isFinite else { throw AgentActionError.invalidZoom(level) }
+        let tab = try requireAgentTab(itemID)
+        // The same bound the person's zoom commands reach. Clamped rather than refused: a caller asked
+        // for a larger zoom than the product offers, and the honest answer is the closest one it does.
+        let clamped = max(-2.0, min(2.0, level))
+        liveState[itemID, default: LiveTabState()].zoom = clamped
+        tab.setZoom(clamped)
+        return AgentZoomResult(level: clamped, zoomFactor: tab.zoomFactor)
+    }
+
+    public func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
+        try validateAgentOperation(itemID: itemID, writing: true)
+        // Pane geometry is the person's arrangement: sharing a page does not delegate it, which is the
+        // same rule `agentCloseTab` applies to tab organization.
+        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
+        try requireAgentItem(itemID)
+        guard let space = workspace.spaceContaining(item: itemID),
+              let pane = space.content.first(where: { $0.itemID == itemID })
+        else { throw AgentActionError.notOpenInPane(itemID) }
+        setPaneWidth(width, for: pane.id)
+        return AgentPaneWidthResult(itemID: itemID, paneID: pane.id, widthMode: width)
+    }
+
+    public func agentRestoreLastClosed() throws -> AgentRestoredTab {
+        try validateAgentOperation(writing: true)
+        guard let agentSpace = agentSpaceID, workspace.space(agentSpace) != nil else {
+            throw AgentActionError.noAgentSpace
+        }
+        guard var restored = agentClosedTabs[agentClosedTabsKey]?.popLast() else {
+            throw AgentActionError.nothingToRestore
+        }
+        // A restored tab has no live browser any more; drop the stale engine handle so nothing tries
+        // to address a browser that was torn down with the pane.
+        if case .tab(var content) = restored.content {
+            content.engineTabID = nil
+            restored.content = .tab(content)
+        }
+        let placed = workspace.updateSpace(agentSpace) { space in
+            space.append(restored, to: .unpinned)
+            space.addPane(showing: restored.id)
+        }
+        guard placed else { throw AgentActionError.restoreFailed }
+        persist()
+        // The caller may act on it immediately; give it a browser in the offscreen host exactly as
+        // `open_tab` does, so restore does not hand back an id that cannot be read or driven yet.
+        ensureTab(for: restored.id)
+        if let sessionID = AgentOperationContext.current?.sessionID {
+            agentAttributeTab(restored.id, toSession: sessionID)
+        }
+        return AgentRestoredTab(itemID: restored.id)
+    }
+
+    /// The two-step a navigation verb needs: the tab must be the agent's, be a page, and have a live
+    /// browser. It creates one when it is missing — a restored or re-opened tab has no browser yet,
+    /// and refusing for that reason would make the act loop depend on a person having looked at it.
+    @discardableResult
+    private func requireAgentTab(_ itemID: SidebarItemID) throws -> any EngineTab {
+        try validateAgentOperation(itemID: itemID, writing: true)
+        try requireAgentItem(itemID)
+        guard case .tab? = workspace.item(itemID)?.content else {
+            throw AgentActionError.notAPage(itemID)
+        }
+        guard let tab = ensureTab(for: itemID) else { throw AgentActionError.openFailed }
+        return tab
+    }
+
+    private func navigationCommand(_ itemID: SidebarItemID, _ tab: any EngineTab,
+                                   action: AgentNavigationCommand.Action) -> AgentNavigationCommand {
+        let observed = tab.state
+        return AgentNavigationCommand(
+            itemID: itemID,
+            action: action,
+            isLoading: observed.isLoading,
+            canGoBack: observed.canGoBack,
+            canGoForward: observed.canGoForward
+        )
     }
 
     /// Whether an item lives in the agent's **own** space — `act:tabs(own)`'s `(own)`, as a predicate.
@@ -2506,7 +3466,29 @@ extension BrowserController: AgentActionPerforming {
     /// The two-step every acting verb performs: the item must exist, and it must be the agent's.
     private func requireAgentItem(_ itemID: SidebarItemID) throws {
         guard workspace.item(itemID) != nil else { throw AgentActionError.noSuchItem(itemID) }
-        guard isInAgentSpace(itemID) else { throw AgentActionError.foreignItem(itemID) }
+        guard isAgentAccessible(itemID) else { throw AgentActionError.foreignItem(itemID) }
+    }
+}
+
+// MARK: - AgentTabObservationProviding
+
+/// The live half of `get_tab`: what only the engine knows, for a tab that has a browser.
+///
+/// `nil` when there is no browser — the snapshot then reports the model alone rather than defaulting
+/// loading/history/zoom to values nobody measured.
+extension BrowserController: AgentTabObservationProviding {
+    public func agentTabObservation(_ itemID: SidebarItemID) -> AgentTabObservation? {
+        guard let tab = tabsByItem[itemID] else { return nil }
+        let observed = tab.state
+        return AgentTabObservation(
+            isLoading: observed.isLoading,
+            canGoBack: observed.canGoBack,
+            canGoForward: observed.canGoForward,
+            progress: observed.progress,
+            zoomFactor: tab.zoomFactor,
+            isMuted: tab.isMuted,
+            failure: live(itemID).failure
+        )
     }
 }
 
@@ -2529,18 +3511,22 @@ extension BrowserController: AgentNavigationObserving {
         timeout: Duration
     ) async throws -> NavigationObservation {
         guard let item = workspace.item(itemID) else { throw AgentNavigationWaitError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
         // The same scope rule as the acting verbs and the page read (SR-2): a wait is a read of a tab,
         // and a session may not read a tab it may not touch.
-        guard isInAgentSpace(itemID) else { throw AgentNavigationWaitError.foreignItem(itemID) }
+        guard isAgentAccessible(itemID) else { throw AgentNavigationWaitError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentNavigationWaitError.notATab(itemID) }
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
         while live(itemID).isLoading, clock.now < deadline {
             // Yields the main actor, so the engine's callbacks can run and actually settle the load.
-            try? await Task.sleep(for: .milliseconds(25))
+            try Task.checkCancellation()
+            try validateAgentOperation(itemID: itemID)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
+        try validateAgentOperation(itemID: itemID)
         let state = live(itemID)
         return NavigationObservation(
             tabID: itemID,
@@ -2576,9 +3562,10 @@ extension BrowserController: AgentNavigationObserving {
         timeout: Duration
     ) async throws -> SelectorObservation {
         guard let item = workspace.item(itemID) else { throw AgentWaitError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
         // The same scope rule as the acting verbs and the page read (SR-2): a wait is an observation of a
         // tab, and a session may not observe a tab it may not touch.
-        guard isInAgentSpace(itemID) else { throw AgentWaitError.foreignItem(itemID) }
+        guard isAgentAccessible(itemID) else { throw AgentWaitError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentWaitError.notATab(itemID) }
         // A tab with no browser is refused, not given one: the same decision the page reads make, because
         // this capability does not include making the browser fetch anything. There is genuinely nothing to
@@ -2600,6 +3587,7 @@ extension BrowserController: AgentNavigationObserving {
                 if report.match.invalid { throw AgentWaitError.invalidSelector(selector) }
                 let at = Date()
                 last = (report.match, at)
+                try validateAgentOperation(itemID: itemID)
                 if report.match.found {
                     return Self.selectorObservation(itemID: itemID, selector: selector, match: report.match,
                                                     pageAnswered: true, at: at, timedOut: false)
@@ -2607,12 +3595,17 @@ extension BrowserController: AgentNavigationObserving {
             }
             if clock.now >= deadline { break }
             // Yields the main actor, so the page can render the thing being waited for.
-            try? await Task.sleep(for: .milliseconds(25))
+            try Task.checkCancellation()
+            try validateAgentOperation(itemID: itemID)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
         // One final probe, so the evidence describes the state at the deadline rather than the last state
         // seen before it. Bounded by a fraction of a second, because the caller's budget has already run.
-        if let report = await tab.requestSelectorMatch(selector: selector, timeout: .milliseconds(250)) {
+        let finalReport = await tab.requestSelectorMatch(selector: selector, timeout: .milliseconds(250))
+        try Task.checkCancellation()
+        try validateAgentOperation(itemID: itemID)
+        if let report = finalReport {
             if report.match.invalid { throw AgentWaitError.invalidSelector(selector) }
             last = (report.match, Date())
         }
@@ -2665,15 +3658,19 @@ extension BrowserController: AgentNavigationObserving {
         timeout: Duration
     ) async throws -> LoadStateObservation {
         guard let item = workspace.item(itemID) else { throw AgentWaitError.noSuchItem(itemID) }
-        guard isInAgentSpace(itemID) else { throw AgentWaitError.foreignItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentWaitError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentWaitError.notATab(itemID) }
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
         while Self.loadState(of: live(itemID)) != state, clock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(25))
+            try Task.checkCancellation()
+            try validateAgentOperation(itemID: itemID)
+            try await Task.sleep(for: .milliseconds(25))
         }
 
+        try validateAgentOperation(itemID: itemID)
         let observed = live(itemID)
         let observedState = Self.loadState(of: observed)
         return LoadStateObservation(
@@ -2719,19 +3716,23 @@ extension BrowserController: AgentPageReading {
         timeout: Duration
     ) async throws -> AgentPageText {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
         // Same scope rule as the acting verbs: `read:page` is bound to a profile, so the user's tab
         // is off limits to a read exactly as it is to a navigate. Checked before the item's *kind*,
         // because "not yours" is the more useful answer for a foreign item whatever it is.
-        guard isInAgentSpace(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         // An easel, a note or a document has no page and never will. Distinguished from "no browser"
         // because it is a different fact with a different response: stop asking, versus give it one.
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
 
+        let documentVersion = tab.documentVersion
         guard let page = await tab.requestPageText(maxBytes: maxBytes, timeout: timeout) else {
             throw AgentPageReadError.timedOut(itemID)
         }
 
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
         return AgentPageText(
             text: page.text,
             isTruncated: page.isTruncated,
@@ -2760,14 +3761,18 @@ extension BrowserController: AgentPageReading {
         timeout: Duration
     ) async throws -> AgentDistilledPage {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
-        guard isInAgentSpace(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
 
+        let documentVersion = tab.documentVersion
         guard let dom = await tab.requestDistilledDOM(maxNodes: maxNodes, timeout: timeout) else {
             throw AgentPageReadError.timedOut(itemID)
         }
 
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
         return AgentDistilledPage(
             title: dom.title,
             lang: dom.lang,
@@ -2796,15 +3801,51 @@ extension BrowserController: AgentPageReading {
         timeout: Duration
     ) async throws -> AgentPageElements {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
-        guard isInAgentSpace(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
 
+        let documentVersion = tab.documentVersion
         guard let handles = await tab.requestElementHandles(maxHandles: maxHandles, timeout: timeout) else {
             throw AgentPageReadError.timedOut(itemID)
         }
 
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
         return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated)
+    }
+
+    /// Outlines the tab's top document.
+    ///
+    /// The same scope rule, kind check and "a read will not create a browser" decision as the three
+    /// reads above; only the answer differs. `requestDOMOutline` shares the distilled read's channel and
+    /// bound, so the difference really is the script, not a second transport.
+    public func agentDOMOutline(
+        itemID: SidebarItemID,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDOMOutline {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+
+        let documentVersion = tab.documentVersion
+        guard let outline = await tab.requestDOMOutline(maxNodes: maxNodes, timeout: timeout) else {
+            throw AgentPageReadError.timedOut(itemID)
+        }
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
+        return AgentDOMOutline(
+            nodes: outline.outline ?? [],
+            nodeCount: outline.nodeCount,
+            isTruncated: outline.isTruncated,
+            title: outline.title,
+            url: outline.url
+        )
     }
 }
 
@@ -2837,7 +3878,7 @@ extension BrowserController: AgentPageActing {
     /// diagnosable from the answer instead of mysterious.
     public func agentClick(itemID: SidebarItemID, handle: String, clickCount: Int) async throws -> AgentPageClick {
         let tab = try agentActableTab(itemID)
-        let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        let element = try await actionableElement(tab: tab, itemID: itemID, handle: handle)
         let point = Self.centre(of: element.box)
         tab.sendClick(at: point, clickCount: clickCount)
         // The point is now known, so this is where §8's implicit cursor and its ordered event both fire:
@@ -2851,31 +3892,60 @@ extension BrowserController: AgentPageActing {
         return AgentPageClick(handle: handle, role: element.role, point: point, clickCount: clickCount)
     }
 
-    /// Types `text` into the element a handle addresses, one character at a time.
-    ///
-    /// Focus is taken by clicking the element's re-derived box before anything is typed, because a key is
-    /// delivered to whatever the window's first responder is and an unfocused page drops it. Each character
-    /// of `text` then becomes **one key-down, carrying that character, and one key-up** — which is a real
-    /// keystroke's shape, and the shape the backend can actually deliver: a key press and the text it
-    /// inserts are a single event in AppKit, so there is no separate character event to send (see
-    /// ``EngineKeyEvent``). Sending one, as this verb used to, was a call that asked a backend for a phase
-    /// the platform does not have.
-    /// The count actually sent is carried back, and the limits of the character-carrying path are
-    /// documented on ``AgentPageActing`` rather than enforced here.
+    /// Clicks a viewport point rather than a handle-addressed element. See
+    /// ``AgentPageActing/agentClickAt(itemID:point:clickCount:)`` for why this exists.
+    public func agentClickAt(itemID: SidebarItemID, point: EnginePoint,
+                             clickCount: Int) async throws -> AgentPageClick {
+        let tab = try agentActableTab(itemID)
+        // The same activation every other acting verb performs. Without it CEF's dispatcher drops the
+        // event (`prepareProgrammaticInput()` is false) — which is why a point click used to work only
+        // as a side effect of a handle click having run first in the same tab.
+        try await beginAgentPageInput(tab: tab, itemID: itemID)
+        guard tab.sendClick(cssPoint: point, clickCount: clickCount) else {
+            throw AgentPageActionError.notDisplayed(itemID)
+        }
+        showAgentCursor(itemID: itemID, point: point, tool: "click_at")
+        reportAgentAction(tool: "click_at", itemID: itemID,
+                          summary: "clicked at (\(Int(point.x)), \(Int(point.y)))")
+        // `handle` is the conventional "eh_…" shape elsewhere; a point has no handle, and inventing
+        // one would invite a caller to feed it back to `click`. It says what it is instead.
+        return AgentPageClick(handle: "point", role: "point", point: point, clickCount: clickCount)
+    }
+
+    /// What sits under a viewport point. The read half of point addressing, so a client can look
+    /// before it clicks and confirm what it hit afterwards.
+    public func agentElementAtPoint(itemID: SidebarItemID,
+                                    point: EnginePoint) async throws -> EngineElementAtPoint? {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        // Same scope rule as every other page read: `read:page` is bound to a profile.
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        return await tab.elementAtPoint(cssPoint: point, timeout: .seconds(2))?.element
+    }
+
+    /// Inserts text in the targeted browser and yields between characters for person takeover.
     public func agentTypeText(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
         let tab = try agentActableTab(itemID)
-        let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        let element = try await actionableElement(tab: tab, itemID: itemID, handle: handle)
+        guard element.isEditable else { throw AgentPageActionError.notEditable }
         let point = Self.centre(of: element.box)
         tab.sendClick(at: point, clickCount: 1)
 
+        let documentVersion = tab.documentVersion
         var sent = 0
         for character in text {
-            // Non-ASCII is sent as characters too — the limit is documented, not enforced by dropping or
-            // folding what the caller asked to type, which would be the silent mangling to avoid. The
-            // **platform** key code is derived from the character so the key-down names a real key instead
-            // of 0; see `nativeKeyCode(for:)`. There is no DOM key code alongside it: the delivered
-            // `NSEvent` has no field for one, and Chromium derives the DOM key from the platform code (see
-            // ``EngineKeyEvent``).
+            await Task.yield()
+            try Task.checkCancellation()
+            guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+            try validateAgentOperation(itemID: itemID, writing: true)
+            if !character.isASCII && !Self.isControlCharacter(character) || (character.asciiValue.map { $0 >= 32 && $0 < 127 } ?? false) {
+                tab.insertText(String(character))
+                sent += 1
+                continue
+            }
+            // Control characters use native key events; printable text uses the text-input client.
             let nativeKeyCode = Self.nativeKeyCode(for: character)
             // The sequence, and why it is this one: the backend builds an `NSEvent` and hands it to the
             // window, so what it needs is what a real keystroke carries — the pressed key's **platform**
@@ -2927,6 +3997,50 @@ extension BrowserController: AgentPageActing {
     /// that would still not answer for a page that never saw a real key. A character that is not a key on
     /// ANSI/US — a shifted symbol such as `!`, a letter outside ASCII, or a control character with no named
     /// key — yields `0`, which says "no platform code" rather than sending a wrong one.
+    public func agentFill(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
+        let tab = try agentActableTab(itemID)
+        let element = try await actionableElement(tab: tab, itemID: itemID, handle: handle)
+        guard element.isEditable else { throw AgentPageActionError.notEditable }
+        tab.sendClick(at: Self.centre(of: element.box), clickCount: 1)
+        tab.selectAllText()
+        // Native IME insertion preserves Unicode and replaces the selected field content atomically.
+        if text.isEmpty {
+            tab.sendKey(EngineKeyEvent(kind: .keyDown, character: "\u{7F}", nativeKeyCode: kVK_Delete, modifiers: []))
+            tab.sendKey(EngineKeyEvent(kind: .keyUp, character: "\u{7F}", nativeKeyCode: kVK_Delete, modifiers: []))
+        } else { tab.insertText(text) }
+        reportAgentAction(tool: "fill", itemID: itemID, summary: "replaced the text field contents")
+        return AgentPageTyping(handle: handle, role: element.role, characterCount: text.count)
+    }
+
+    public func agentPressKey(itemID: SidebarItemID, handle: String, key: String) async throws -> AgentPageClick {
+        let keys: [String: (String, Int)] = [
+            "Enter": ("\r", kVK_Return), "Tab": ("\t", kVK_Tab), "Escape": ("\u{1B}", kVK_Escape),
+            "Backspace": ("\u{7F}", kVK_Delete), "ArrowUp": ("\u{F700}", kVK_UpArrow),
+            "ArrowDown": ("\u{F701}", kVK_DownArrow), "ArrowLeft": ("\u{F702}", kVK_LeftArrow),
+            "ArrowRight": ("\u{F703}", kVK_RightArrow), "Home": ("\u{F729}", kVK_Home),
+            "End": ("\u{F72B}", kVK_End), "PageUp": ("\u{F72C}", kVK_PageUp), "PageDown": ("\u{F72D}", kVK_PageDown)
+        ]
+        guard let (character, code) = keys[key] else { throw AgentPageActionError.unsupported }
+        let tab = try agentActableTab(itemID)
+        let element = try await actionableElement(tab: tab, itemID: itemID, handle: handle)
+        let point = Self.centre(of: element.box)
+        tab.sendClick(at: point, clickCount: 1)
+        tab.sendKey(EngineKeyEvent(kind: .keyDown, character: character, nativeKeyCode: code, modifiers: []))
+        tab.sendKey(EngineKeyEvent(kind: .keyUp, character: character, nativeKeyCode: code, modifiers: []))
+        return AgentPageClick(handle: handle, role: element.role, point: point, clickCount: 1)
+    }
+
+    public func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll {
+        let tab = try agentActableTab(itemID)
+        try await beginAgentPageInput(tab: tab, itemID: itemID)
+        guard tab.scroll(by: EnginePoint(x: deltaX, y: deltaY)) else { throw AgentPageActionError.unsupported }
+        return AgentPageScroll(deltaX: deltaX, deltaY: deltaY)
+    }
+
+    private static func isControlCharacter(_ character: Character) -> Bool {
+        character.unicodeScalars.contains { (0xF700...0xF8FF).contains($0.value) || $0.value < 32 || $0.value == 127 }
+    }
+
     private static func nativeKeyCode(for character: Character) -> Int {
         switch character {
         case "a", "A": return kVK_ANSI_A
@@ -3003,7 +4117,8 @@ extension BrowserController: AgentPageActing {
     /// that would make typing reach somewhere clicking could not.
     private func agentActableTab(_ itemID: SidebarItemID) throws -> any EngineTab {
         guard let item = workspace.item(itemID) else { throw AgentPageActionError.noSuchItem(itemID) }
-        guard isInAgentSpace(itemID) else { throw AgentPageActionError.foreignItem(itemID) }
+        try validateAgentOperation(itemID: itemID, writing: true)
+        guard isAgentAccessible(itemID) else { throw AgentPageActionError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageActionError.notAPage(itemID) }
         // A tab with no browser is refused, not given one — the same decision the reads make, and for the
         // same reason: this capability does not include making the browser fetch anything.
@@ -3024,15 +4139,154 @@ extension BrowserController: AgentPageActing {
         itemID: SidebarItemID,
         handle: String
     ) async throws -> EngineElementBox {
+        try await beginAgentPageInput(tab: tab, itemID: itemID)
+        let documentVersion = tab.documentVersion
         guard let report = await tab.requestElementBox(handle: handle, timeout: Self.agentPageActionTimeout) else {
             throw AgentPageActionError.timedOut(itemID)
         }
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try validateAgentOperation(itemID: itemID, writing: true)
         guard let element = report.slot.element else { throw AgentPageActionError.noSuchHandle(handle) }
         return element
+    }
+
+    /// Re-derives a handle and, if the element is not actionable **yet**, gives the page one chance to
+    /// reveal it. The measured case is a video player's control bar: the fullscreen button exists and is
+    /// in view, but the bar only becomes hit-testable on hover, so a check made before any pointer move
+    /// called a clickable button "covered" (`FIELD-NOTES-4.md` F7's cousin).
+    ///
+    /// One hover, one short settle, one re-measure. A second refusal is reported with the preconditions
+    /// that failed, which is the difference between an agent that retries intelligently and one that
+    /// re-reads the page on a guess.
+    private func actionableElement(
+        tab: any EngineTab,
+        itemID: SidebarItemID,
+        handle: String
+    ) async throws -> EngineElementBox {
+        let first = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        guard !first.isActionable else { return first }
+        _ = tab.sendPointerMove(at: Self.centre(of: first.box))
+        try await Task.sleep(for: .milliseconds(140))
+        try Task.checkCancellation()
+        let second = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        guard second.isActionable else {
+            throw AgentPageActionError.notActionableDetail(Self.actionabilityDetail(second))
+        }
+        return second
+    }
+
+    /// The preconditions that failed, in the acting vocabulary. No page-authored text: these are the
+    /// facts the puppeteer already owns.
+    private static func actionabilityDetail(_ element: EngineElementBox) -> String {
+        var failed: [String] = []
+        if !element.isVisible { failed.append("hidden") }
+        if !element.isEnabled { failed.append("disabled") }
+        if !element.receivesEvents { failed.append("covered at its centre") }
+        if !element.isStable { failed.append("moving between measurements") }
+        return failed.isEmpty ? "not actionable" : failed.joined(separator: ", ")
+    }
+
+    /// Renderer activation can cross a process boundary. It must finish before input and must never
+    /// turn an old authorization into a deferred write after person takeover or navigation.
+    private func beginAgentPageInput(tab: any EngineTab, itemID: SidebarItemID) async throws {
+        let documentVersion = tab.documentVersion
+        let ready = await tab.beginProgrammaticInput(timeout: Self.agentPageActionTimeout)
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try validateAgentOperation(itemID: itemID, writing: true)
+        guard ready else { throw AgentPageActionError.timedOut(itemID) }
     }
 
     /// The centre of a box: the point a click is aimed at.
     private static func centre(of box: EngineElementHandles.Box) -> EnginePoint {
         EnginePoint(x: box.x + box.width / 2, y: box.y + box.height / 2)
+    }
+}
+
+// MARK: - Pixels
+
+extension BrowserController {
+    /// Captures the pixels a tab is showing, bounded to `maxPixelSize` on the long edge.
+    ///
+    /// Every guard here is the text read's, deliberately: `read:page` is the same authority whether the
+    /// page answers in prose, structure or pixels, and a scope rule that held for two of the three
+    /// would be a rule with a hole in it. The one addition is the refusal: a tab with no view attached
+    /// has **no pixels**, and this throws rather than returning a blank image a caller cannot tell from
+    /// a genuinely white page.
+    ///
+    /// The title and address come from the page's own report, not from the model, exactly as they do for
+    /// the distilled read — a screenshot is evidence, and evidence should not carry a stale address.
+    public func agentPageScreenshot(
+        itemID: SidebarItemID,
+        maxPixelSize: Int,
+        timeout: Duration
+    ) async throws -> AgentPageScreenshot {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+
+        let documentVersion = tab.documentVersion
+        guard let raw = await tab.capturePNG(timeout: timeout) else {
+            throw AgentPageReadError.noPixels(itemID)
+        }
+        try Task.checkCancellation()
+        // A navigation mid-capture would blend two documents into one image, which is worse than a
+        // refusal because it looks like a single coherent page.
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        guard let bounded = Self.downscaledPNG(raw, maxPixelSize: max(1, maxPixelSize)) else {
+            throw AgentPageReadError.noPixels(itemID)
+        }
+        try didObserveAgentPage(itemID)
+        return AgentPageScreenshot(
+            png: bounded.png,
+            pixelWidth: bounded.width,
+            pixelHeight: bounded.height,
+            title: live(itemID).title,
+            url: item.url?.absoluteString ?? live(itemID).url?.absoluteString
+        )
+    }
+
+    /// Shrinks an image so its long edge fits `maxPixelSize`, never enlarging it.
+    ///
+    /// Downscaling happens here rather than in the engine because it is a *delivery* decision — how big
+    /// a picture the wire can carry — not a fact about what the page rendered.
+    private static func downscaledPNG(
+        _ data: Data,
+        maxPixelSize: Int
+    ) -> (png: Data, width: Int, height: Int)? {
+        guard let source = NSBitmapImageRep(data: data) else { return nil }
+        let width = source.pixelsWide
+        let height = source.pixelsHigh
+        guard width > 0, height > 0 else { return nil }
+        let longest = max(width, height)
+        guard longest > maxPixelSize else { return (data, width, height) }
+
+        let scale = Double(maxPixelSize) / Double(longest)
+        let targetWidth = max(1, Int((Double(width) * scale).rounded()))
+        let targetHeight = max(1, Int((Double(height) * scale).rounded()))
+        guard let target = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetWidth,
+            pixelsHigh: targetHeight,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let context = NSGraphicsContext(bitmapImageRep: target) else { return nil }
+        NSGraphicsContext.current = context
+        source.draw(in: NSRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        context.flushGraphics()
+        guard let png = target.representation(using: .png, properties: [:]) else { return nil }
+        return (png, targetWidth, targetHeight)
     }
 }

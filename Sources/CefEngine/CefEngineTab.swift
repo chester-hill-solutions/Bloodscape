@@ -14,17 +14,24 @@ final class CefEngineTab: EngineTab {
     weak var delegate: (any EngineTabDelegate)?
 
     private let browser: CefBrowser
-    /// The view the caller handed us to parent into. Used as a fallback while CEF has not yet
-    /// materialised its own view — better than handing back nil and crashing a layout pass.
-    private let container: NSView
+    /// A dedicated, stable CEF parent, movable between background and visible hosts. Keeping the
+    /// native child under this parent preserves CEF's parent pointer and pending async creation.
+    private let container: CefTabContainerView
     private(set) var state: EngineNavigationState
+    private(set) var documentVersion: UInt64 = 0
+    private var askAgentContextMenu = CefAskAgentContextMenu()
+    private var askAgentContextMenuDocument: UInt64?
+    private var programmaticInput: CefProgrammaticInputSession?
+    private var programmaticInputGeneration: UInt64 = 0
+    private var viewportCoordinates: CefViewportCoordinates? {
+        CefViewportCoordinates(zoomLevel: browser.zoomLevel)
+    }
 
-    /// CEF parents its view into `container` itself, so normally this is CEF's view. Callers
-    /// may size it, but must not assume its class or re-parent it.
-    var view: NSView { browser.nativeView ?? container }
+    /// The whole tab subtree moves together, including a native child created after adoption.
+    var view: NSView { container }
 
     init(
-        container: NSView,
+        container parentView: NSView,
         bounds: CGRect,
         profile: CefProfile?,
         profileID: EngineProfileID,
@@ -32,17 +39,19 @@ final class CefEngineTab: EngineTab {
     ) {
         self.id = .mint()
         self.profileID = profileID
+        let container = CefTabContainerView(frame: bounds)
+        parentView.addSubview(container)
         self.container = container
         self.state = EngineNavigationState(url: initialURL, isLoading: true)
 
         var options = CefBrowserOptions()
         options.profile = profile
 
-        // CEF requires `container` to already be in a window. The caller guarantees that:
-        // EngineTabHostView only creates tabs from `viewDidMoveToWindow`.
+        // CEF requires its parent to already be in a window. The caller's host guarantees that;
+        // the dedicated child lets one tab move without moving other background browsers.
         let browser = CefBrowser.createBrowser(
             parentView: container,
-            bounds: bounds,
+            bounds: container.bounds,
             url: initialURL,
             options: options,
             delegate: nil
@@ -53,12 +62,13 @@ final class CefEngineTab: EngineTab {
 
     // MARK: EngineTab
 
-    func load(_ url: URL) { browser.load(url) }
-    func reload(ignoringCache: Bool) { browser.reload(ignoreCache: ignoringCache) }
+    func load(_ url: URL) { endProgrammaticInput(); browser.load(url) }
+    func reload(ignoringCache: Bool) { endProgrammaticInput(); browser.reload(ignoreCache: ignoringCache) }
     func stopLoading() { browser.stopLoading() }
-    func goBack() { browser.goBack() }
-    func goForward() { browser.goForward() }
+    func goBack() { endProgrammaticInput(); browser.goBack() }
+    func goForward() { endProgrammaticInput(); browser.goForward() }
     func setZoom(_ level: Double) { browser.zoomLevel = level }
+    var zoomFactor: Double? { viewportCoordinates?.scale }
     func toggleDevTools() { browser.toggleDevTools() }
     func evaluateJavaScript(_ script: String) { browser.executeJavaScript(script) }
 
@@ -84,6 +94,7 @@ final class CefEngineTab: EngineTab {
     /// through the JS bridge and then waits for it. Everything else about the read — the nonce that
     /// identifies the answer, the cap, the timeout — belongs to ``CefPageTextRelay``.
     func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on.
         guard maxBytes > 0 else { return EnginePageText(text: "", isTruncated: false) }
@@ -142,6 +153,7 @@ final class CefEngineTab: EngineTab {
     /// script — the nonce, the timeout, the entry that a late report must not find — belongs to
     /// ``CefDistilledDOMRelay``.
     func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on. A zero bound is a caller that asked for nothing,
         // and it gets exactly that.
@@ -155,6 +167,23 @@ final class CefEngineTab: EngineTab {
         CefDistilledDOMRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
         evaluateJavaScript(Self.distilledDOMScript(nonce: nonce, maxNodes: maxNodes))
+        return await CefDistilledDOMRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    /// A bounded outline of the top document, over the same channel and with the same bound rule as the
+    /// distilled read. Only the script differs: it walks elements instead of collecting headings, and it
+    /// reports the attributes a caller needs to build a selector.
+    func requestDOMOutline(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
+        guard maxNodes > 0 else {
+            return EngineDistilledDOM(
+                title: "", lang: nil, url: nil, headings: [], links: [], outline: [],
+                nodeCount: 0, isTruncated: false
+            )
+        }
+        let nonce = UUID().uuidString
+        CefDistilledDOMRelay.shared.expect(nonce, from: id)
+        evaluateJavaScript(Self.domOutlineScript(nonce: nonce, maxNodes: maxNodes))
         return await CefDistilledDOMRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
@@ -223,6 +252,73 @@ final class CefEngineTab: EngineTab {
         """
     }
 
+    /// The script that outlines the top document.
+    ///
+    /// It reports each element's **own** text, not `innerText`: a container's `innerText` is its whole
+    /// subtree, and an outline whose every row repeats the page's prose is useless for choosing a
+    /// control. Leaf text plus `class`, `id`, `role`, `aria-label`/`title` and the viewport box is what
+    /// a caller needs to write a selector and then aim at it.
+    ///
+    /// Same bounding rule and same channel as ``distilledDOMScript(nonce:maxNodes:)`` — a nonce minted
+    /// here, a sentinel, and the page's JSON travelling as an untrusted body.
+    private static func domOutlineScript(nonce: String, maxNodes: Int) -> String {
+        """
+        (function () {
+          try {
+            var considered = 0;
+            var truncated = false;
+            var nodes = [];
+            function take() {
+              if (considered >= \(maxNodes)) { truncated = true; return false; }
+              considered++;
+              return true;
+            }
+            function ownText(el) {
+              var s = '';
+              for (var n = el.firstChild; n; n = n.nextSibling) {
+                if (n.nodeType === 3) { s += n.nodeValue; }
+              }
+              return String(s).replace(/\\s+/g, ' ').trim().slice(0, 80);
+            }
+            function walk(el, depth) {
+              if (!take()) { return; }
+              var r = el.getBoundingClientRect();
+              nodes.push({
+                depth: depth,
+                tag: String(el.tagName || '').toLowerCase(),
+                id: el.id ? String(el.id) : null,
+                classes: el.getAttribute('class') || null,
+                role: el.getAttribute('role') || null,
+                label: el.getAttribute('aria-label') || el.getAttribute('title') || null,
+                text: ownText(el) || null,
+                x: r.x, y: r.y, width: r.width, height: r.height
+              });
+              var kids = el.children;
+              for (var i = 0; i < kids.length; i++) {
+                if (considered >= \(maxNodes)) { truncated = true; break; }
+                walk(kids[i], depth + 1);
+              }
+            }
+            if (document.body) { walk(document.body, 0); }
+            var report = {
+              title: String(document.title || ''),
+              lang: document.documentElement && document.documentElement.lang
+                ? String(document.documentElement.lang) : null,
+              url: String(location.href),
+              headings: [],
+              links: [],
+              outline: nodes,
+              node_count: considered,
+              is_truncated: truncated
+            };
+            console.log('\(EngineDistilledDOMReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
+          } catch (e) {
+            // Swallowed: a page that throws here never reports, and the read times out honestly.
+          }
+        })();
+        """
+    }
+
     /// The page's own addressable elements, by asking the page to report them.
     ///
     /// The same inverted direction as ``requestDistilledDOM(maxNodes:timeout:)`` and for the same reason —
@@ -231,6 +327,7 @@ final class CefEngineTab: EngineTab {
     /// script — the nonce, the timeout, the entry a late report must not find — belongs to
     /// ``CefElementHandlesRelay``.
     func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on. A zero bound is a caller that asked for nothing,
         // and it gets exactly that.
@@ -253,12 +350,23 @@ final class CefEngineTab: EngineTab {
     /// `nil` here means the page never answered (the read timed out), while a report with a
     /// `found == false` slot means the page answered, and the answer was "no such element".
     func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
         let nonce = UUID().uuidString
         CefElementBoxRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
         evaluateJavaScript(Self.elementBoxScript(nonce: nonce, handle: handle))
         guard let slot = await CefElementBoxRelay.shared.wait(for: nonce, timeout: timeout) else { return nil }
         return EngineElementBoxReport(nonce: nonce, slot: slot)
+    }
+
+    func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? {
+        guard point.x.isFinite, point.y.isFinite, point.x >= 0, point.y >= 0,
+              let timeout = await readyReadBudget(timeout),
+              let coordinates = viewportCoordinates else { return nil }
+        let nonce = UUID().uuidString
+        CefElementAtPointRelay.shared.expect(nonce, from: id)
+        evaluateJavaScript(Self.elementAtPointScript(nonce: nonce, point: coordinates.cssPoint(fromNative: point)))
+        return await CefElementAtPointRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
     /// What `document.querySelector` matches right now, by asking the page to look.
@@ -273,6 +381,7 @@ final class CefEngineTab: EngineTab {
     /// — never as "the selector matched nothing", because the two are different facts with different
     /// repairs.
     func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
         let nonce = UUID().uuidString
         CefSelectorMatchRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
@@ -280,51 +389,89 @@ final class CefEngineTab: EngineTab {
         return await CefSelectorMatchRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
-    /// Sends a keyboard event to the page by building the `NSEvent` a real keystroke carries and handing
-    /// it to the window — **the path a keystroke from the window server actually takes**.
-    ///
-    /// **This is the reason the page sees `isTrusted === true`.** The renderer treats an event that
-    /// arrived through the view's own event delivery the way it treats one a person produced: a click or
-    /// key made from an evaluated script is *synthetic* (`isTrusted === false`) and a page is free to
-    /// ignore it. Nothing above this line can fix that, which is why input is a seam verb rather than a
-    /// script.
-    ///
-    /// ### Why not CEF's `SendKeyEvent`
-    ///
-    /// `browser.sendKeyEvent` was the previous mechanism and it delivered **nothing** to this browser,
-    /// measured twice: an OS-level keystroke reaches this renderer once the view is first responder,
-    /// while a `sendKeyEvent` built field-for-field like the engine kit's own working path produced no
-    /// `keydown`, no `input` and no value on a field the app itself had focused. The event's *contents*
-    /// are therefore not the fault; the *path* is. CEF's own host verb is not the path this browser's
-    /// renderer listens on, so the call is gone rather than left in as a known dead write.
-    ///
-    /// ### Why the window, and not the view
-    ///
-    /// Two mechanisms can carry a synthesized key to CEF's view, and only one of them is the path a real
-    /// keystroke takes:
-    ///
-    ///   * `view.window?.sendEvent(_:)` — **chosen**. This is exactly what AppKit does with an event the
-    ///     window server delivers: the window dispatches it to its first responder, and the first
-    ///     responder *is* the view (``sendClick(at:clickCount:)`` makes it so, and `type_text` clicks
-    ///     before it types, so the responder is already right by the time a key is sent). The event is
-    ///     built here from seam values, so nothing depends on which app has focus and nothing can land
-    ///     in another session.
-    ///   * `view.keyDown(with:)` / `view.keyUp(with:)` — **refused**. It is the same destination one step
-    ///     further in, but it is not the path the window server takes and it *depends* on CEF's view
-    ///     overriding those methods. If it does not, `NSResponder`'s default walks the event up the
-    ///     chain (or beeps) and the renderer never sees it — the same silent nothing `SendKeyEvent` gave.
-    ///     What class that view is and whether it overrides `keyDown` is **not determinable from here**:
-    ///     `nativeView` is CEF's own view and the comment on ``view`` forbids assuming its class, so the
-    ///     one mechanism that needs no such assumption is the one chosen.
-    ///
-    /// No window means no delivery: a view outside a window cannot receive a keystroke from the window
-    /// server either, so the event is dropped rather than sent down a path that does not exist. A
-    /// displayed tab — the only kind `type_text` acts on — always has one.
+    /// Spend the same caller budget on pending native creation and the subsequent page report.
+    private func readyReadBudget(_ timeout: Duration) async -> Duration? {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while browser.id < 0 {
+            guard !Task.isCancelled, clock.now < deadline else { return nil }
+            do { try await Task.sleep(for: .milliseconds(10)) } catch { return nil }
+        }
+        let remaining = clock.now.duration(to: deadline)
+        return remaining > .zero ? remaining : nil
+    }
+
+    /// Routes keys to this browser's native text-input view. The person may be typing in a
+    /// different pane, so neither the window's first responder nor its event dispatcher is changed.
+    /// Native key construction is pure and covered separately from renderer delivery.
     func sendKey(_ event: EngineKeyEvent) {
-        guard let window = view.window,
-              let nsEvent = Self.nsEvent(for: event, windowNumber: window.windowNumber)
+        guard let target = Self.textInputView(in: view),
+              let nsEvent = Self.nsEvent(for: event, windowNumber: view.window?.windowNumber ?? 0),
+              prepareProgrammaticInput()
         else { return }
-        window.sendEvent(nsEvent)
+        switch event.kind {
+        case .rawKeyDown, .keyDown: target.keyDown(with: nsEvent)
+        case .keyUp: target.keyUp(with: nsEvent)
+        }
+    }
+
+    func insertText(_ text: String) {
+        guard !text.isEmpty, prepareProgrammaticInput() else { return }
+        // Native keyDown accepts BMP characters but drops multi-unit graphemes in this renderer.
+        // The fixed native text-insertion command preserves the complete string.
+        _ = CefNativeTextInsertion.insert(text, browserID: browser.id)
+    }
+
+    func selectAllText() {
+        guard prepareProgrammaticInput() else { return }
+        browser.selectAll()
+    }
+
+    private func prepareProgrammaticInput() -> Bool {
+        programmaticInput?.isReady == true
+    }
+
+    func beginProgrammaticInput(timeout: Duration) async -> Bool {
+        let generation = programmaticInputGeneration
+        guard let remaining = await readyReadBudget(min(timeout, .seconds(5))), generation == programmaticInputGeneration,
+              !Task.isCancelled else { return false }
+        if programmaticInput == nil { programmaticInput = CefProgrammaticInputSession(browserID: browser.id) }
+        guard let programmaticInput else { return false }
+        let ready = await programmaticInput.begin(timeout: remaining)
+        return ready && generation == programmaticInputGeneration && !Task.isCancelled
+    }
+
+    func endProgrammaticInput() {
+        programmaticInputGeneration &+= 1
+        programmaticInput?.end()
+    }
+
+    /// Chromium's windowed renderer supplies an NSTextInputClient view. Address that browser's
+    /// input target directly; NSWindow.sendEvent would send input to whichever pane the person owns.
+    static func textInputView(in root: NSView) -> NSView? {
+        for child in root.subviews {
+            if let target = textInputView(in: child) { return target }
+        }
+        return root is any NSTextInputClient ? root : nil
+    }
+
+    func scroll(by delta: EnginePoint) -> Bool {
+        guard delta.x.isFinite, delta.y.isFinite,
+              abs(delta.x) <= 100_000, abs(delta.y) <= 100_000,
+              view.bounds.width > 0, view.bounds.height > 0,
+              let target = Self.textInputView(in: view),
+              let event = Self.scrollEvent(for: delta), prepareProgrammaticInput() else { return false }
+        target.scrollWheel(with: event)
+        return true
+    }
+
+    static func scrollEvent(for delta: EnginePoint) -> NSEvent? {
+        guard delta.x.isFinite, delta.y.isFinite,
+              abs(delta.x) <= 100_000, abs(delta.y) <= 100_000,
+              let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                  wheel1: Int32((-delta.y).rounded()),
+                                  wheel2: Int32((-delta.x).rounded()), wheel3: 0) else { return nil }
+        return NSEvent(cgEvent: event)
     }
 
     /// The `NSEvent` for a seam key phase.
@@ -397,25 +544,57 @@ final class CefEngineTab: EngineTab {
         return flags
     }
 
-    /// Sends a left-button click through CEF's own input pipeline; see ``sendKey(_:)`` for why that
-    /// matters. Focus is taken first, a move is sent before the press, and then the press and release —
-    /// mirroring the host view's own `mouseDown`/`mouseUp` so a synthetic click produces the same sequence
-    /// a real one does, rather than a press that arrives at a point the page never saw the pointer reach.
+    /// CSS-pixel point addressing. The engine owns the one place that converts: everything above this
+    /// seam speaks the page's CSS pixels, and `sendClick(at:)` below speaks the view's native space.
+    func sendClick(cssPoint: EnginePoint, clickCount: Int) -> Bool {
+        // No view is consulted: input travels over CEF's own dispatcher as CSS pixels, so rendering is
+        // irrelevant. Whether the event is accepted depends on the programmatic-input session, and the
+        // caller is responsible for beginning it.
+        guard let coordinates = viewportCoordinates else { return false }
+        sendClick(at: coordinates.nativePoint(fromCSS: cssPoint), clickCount: clickCount)
+        return true
+    }
+
+    func elementAtPoint(cssPoint: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? {
+        guard let coordinates = viewportCoordinates else { return nil }
+        return await requestElementAtPoint(coordinates.nativePoint(fromCSS: cssPoint), timeout: timeout)
+    }
+
+    /// The page's own pixels, as the view renders them.
     ///
-    /// Focus is taken in **both** the ways the kit's own host view takes it on a real mouse-down
-    /// (`CefSwiftUI`'s `CefMetalHostView.mouseDown`): the view is made the window's first responder *and*
-    /// CEF is told. `setFocus(true)` alone tells CEF the browser has focus, but on macOS the keyboard
-    /// events that follow a synthetic mouse-down can still be dropped while the view is not the
-    /// responder — the second of the two candidate mechanisms behind `type_text` delivering nothing. The
-    /// responder change is a fact of the click, the way a real click is: it does not activate the app or
-    /// raise the window, so it cannot pull focus to a person's screen from elsewhere.
-    func sendClick(at point: EnginePoint, clickCount: Int) {
-        let cgPoint = CGPoint(x: point.x, y: point.y)
-        view.window?.makeFirstResponder(view)
-        browser.setFocus(true)
-        browser.sendMouseMove(to: cgPoint, modifiers: 0)
-        browser.sendMouseDown(at: cgPoint, button: .left, clickCount: clickCount, modifiers: 0)
-        browser.sendMouseUp(at: cgPoint, button: .left, clickCount: clickCount, modifiers: 0)
+    /// A windowed tab draws into `view`, so the view *is* the page — no DevTools round trip, no base64,
+    /// no second coordinate space to get wrong. What it cannot do is capture a tab that is not on
+    /// screen: there is nothing rendered to copy, and returning an empty image would be a lie a caller
+    /// could not distinguish from a blank page. It returns `nil` there instead.
+    func capturePNG(timeout: Duration) async -> Data? {
+        // The view has nothing to draw: Chromium composites the page into its own layer, so an
+        // `NSView` snapshot is a blank bitmap (measured). Ask the renderer for its pixels instead.
+        await CefPageCapture.png(browserID: browser.id, timeout: timeout)
+    }
+
+    /// Sends a trusted click directly through this browser's input pipeline. CEF's SetFocus and
+    /// NSWindow.makeFirstResponder both change native keyboard focus, so neither belongs here.
+    func sendClick(at point: EnginePoint, clickCount: Int) {        guard let coordinates = viewportCoordinates else { return }
+        let cssPoint = coordinates.cssPoint(fromNative: point)
+        guard CefNativePointerInput.events(atCSS: cssPoint, clickCount: clickCount) != nil,
+              prepareProgrammaticInput() else { return }
+        _ = CefNativePointerInput.click(atCSS: cssPoint,
+                                       clickCount: clickCount, browserID: browser.id)
+    }
+
+    /// A hover, through the same input path and activation as a click. Used by the acting verb when a
+    /// control is covered: video players reveal their chrome on hover, and refusing before asking the
+    /// page to show it is how a clickable button became "covered".
+    func sendPointerMove(cssPoint: EnginePoint) -> Bool {
+        guard prepareProgrammaticInput() else { return false }
+        return CefNativePointerInput.move(atCSS: cssPoint, browserID: browser.id)
+    }
+
+    /// The native-space half: the box a read reports is in view points, so the acting verb hovers with
+    /// the same point it would click.
+    func sendPointerMove(at point: EnginePoint) -> Bool {
+        guard let coordinates = viewportCoordinates else { return false }
+        return sendPointerMove(cssPoint: coordinates.cssPoint(fromNative: point))
     }
 
     /// The script that reports the page's text selection, installed on every settled load.
@@ -463,22 +642,19 @@ final class CefEngineTab: EngineTab {
     /// Extracted rather than written twice, because the list script, the box re-derivation and the
     /// selector probe must agree about what an element *is* and about what it is *called*: a role computed
     /// one way in the read and another way at click time would make the same element look like two
-    /// different things, and a handle minted by one script and re-minted by another would make
-    /// `data-crab-h` mean two addresses. `roleOf` classifies by declared `role` first and by tag/`type`
-    /// second; `boxOf` returns `nil` for a zero-area element, because a click needs a point and an
-    /// invisible element has nothing to offer; `handleFor` lazily writes `data-crab-h="eh_<n>"` onto an
-    /// element and returns the same token on a later call, so a handle is stable for as long as the node
-    /// survives. Each rule lives once, in the one place that can enforce it.
-    private static let elementHelpersJS = """
+    /// different things. `roleOf` classifies semantic roles; `boxOf` measures geometry; the registry
+    /// supplies one opaque document-scoped identity for each surviving node. Each rule lives once.
+    static let elementHelpersJS = """
             var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
             function roleOf(el) {
+              if (el.isContentEditable) return 'textbox';
               var attr = el.getAttribute ? el.getAttribute('role') : null;
               if (attr) {
                 var named = String(attr).trim().toLowerCase();
                 if (roles.indexOf(named) !== -1) return named;
               }
               var tag = el.tagName ? el.tagName.toLowerCase() : '';
-              if (tag === 'a') return 'link';
+              if (tag === 'a' && el.getAttribute('href')) return 'link';
               if (tag === 'button') return 'button';
               if (tag === 'select') return 'combobox';
               if (tag === 'textarea') return 'textbox';
@@ -489,33 +665,57 @@ final class CefEngineTab: EngineTab {
                 if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') return 'button';
                 return 'textbox';
               }
-              return 'button';
+              return 'passage';
             }
             function boxOf(el) {
               var rect = el.getBoundingClientRect();
               if (!rect || !(rect.width > 0 && rect.height > 0)) return null;
               return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
             }
-            // New handles continue above anything already assigned, so a number is never reused for a
-            // second element while the first is still on the page. The `eh_` prefix is the addressing
-            // model's (`AGENT-SURFACE.md` §3): a handle is opaque and prefixed by kind, which is what lets
-            // the layer that validates ids tell a handle from a tab id or a space id at all — a bare
-            // integer cannot be validated by that layer, an `eh_`-prefixed one can.
-            var nextHandle = 1;
-            (function () {
-              var existing = document.querySelectorAll('[data-crab-h]');
-              for (var e = 0; e < existing.length; e++) {
-                var seen = parseInt(String(existing[e].getAttribute('data-crab-h')).replace(/^eh_/, ''), 10);
-                if (!isNaN(seen) && seen >= nextHandle) nextHandle = seen + 1;
-              }
-            })();
+            // Registry identity belongs to this document. A copied attribute or a new document
+            // cannot make a stale handle address a different node.
+            var registry = window.__crabElementHandlesV2;
+            if (!registry || registry.document !== document) {
+              var generation = (window.crypto && window.crypto.randomUUID)
+                ? window.crypto.randomUUID().replace(/-/g, '')
+                : Date.now().toString(36) + Math.random().toString(36).slice(2);
+              registry = { document: document, prefix: 'eh_' + generation + '_', next: 1,
+                           byElement: new WeakMap(), byHandle: new Map() };
+              window.__crabElementHandlesV2 = registry;
+            }
+            registry.byHandle.forEach(function (node, handle) {
+              if (!node.isConnected || node.ownerDocument !== document) registry.byHandle.delete(handle);
+            });
             function handleFor(el) {
-              var current = el.getAttribute ? el.getAttribute('data-crab-h') : null;
-              if (current != null && String(current) !== '') return String(current);
-              var minted = 'eh_' + nextHandle;
-              nextHandle += 1;
+              var current = registry.byElement.get(el);
+              if (current) return current;
+              var minted = registry.prefix + registry.next++;
+              registry.byElement.set(el, minted);
+              registry.byHandle.set(minted, el);
               if (el.setAttribute) el.setAttribute('data-crab-h', minted);
               return minted;
+            }
+            function visible(el, box) {
+              if (!box || !el.isConnected) return false;
+              for (var node = el; node; node = node.parentElement) {
+                var style = window.getComputedStyle(node);
+                if (style.visibility === 'hidden' || style.visibility === 'collapse'
+                    || style.display === 'none' || parseFloat(style.opacity || '1') <= 0) return false;
+              }
+              return true;
+            }
+            function enabled(el) {
+              return !el.disabled && !(el.matches && el.matches(':disabled'))
+                && !(el.closest && el.closest('[inert],[aria-disabled="true"]'));
+            }
+            function editable(el) {
+              if (!enabled(el) || el.readOnly || (el.closest && el.closest('[aria-readonly="true"]'))) return false;
+              if (el.isContentEditable) return true;
+              var tag = String(el.tagName || '').toLowerCase();
+              if (tag === 'textarea') return true;
+              if (tag !== 'input') return false;
+              var type = String(el.type || 'text').toLowerCase();
+              return ['text','search','email','password','tel','url','number'].indexOf(type) !== -1;
             }
             """
 
@@ -540,46 +740,107 @@ final class CefEngineTab: EngineTab {
     /// in the same walk that resolves the handle, which is the only way the position and the element are
     /// guaranteed to belong to the same moment. Re-deriving is a correctness step, not an optimisation.
     ///
-    /// ### The handle is looked up by equality, not by selector
-    ///
-    /// The script scans `[data-crab-h]` and compares the **attribute value** to the wanted handle, rather
-    /// than building an attribute selector out of it. A selector would need the handle escaped for CSS,
-    /// and an agent-supplied string reaching a selector unescaped is the same injection the string-literal
-    /// encoding above exists to prevent. Equality on the attribute needs no escaping at all.
-    ///
-    /// ### Absence is an answer
-    ///
-    /// A handle whose node a re-render replaced finds nothing, and the report is `{ found: false }` — the
-    /// staleness signal the handle model is built on, delivered as *evidence* rather than resolved to a
-    /// guessed position. An element found without a box (collapsed or hidden) reports the same thing, for
-    /// the same reason ``elementHelpersJS``'s `boxOf` gives: a click needs a point.
-    private static func elementBoxScript(nonce: String, handle: String) -> String {
+    /// A per-document registry resolves opaque handles to node identity. Copied DOM attributes do
+    /// not transfer that identity. The script scrolls the node, checks geometry across frames, and
+    /// reports visibility, hit testing and editability before the controller decides to send input.
+    static func elementBoxScript(nonce: String, handle: String) -> String {
         """
         (function () {
           try {
         \(elementHelpersJS)
             var wanted = \(jsStringLiteral(handle));
-            var el = null;
-            var tagged = document.querySelectorAll('[data-crab-h]');
-            for (var i = 0; i < tagged.length; i++) {
-              if (String(tagged[i].getAttribute('data-crab-h')) === wanted) { el = tagged[i]; break; }
+            var el = registry.byHandle.get(wanted);
+            var completed = false;
+            function report(slot) {
+              if (completed) return;
+              completed = true;
+              console.log('\(EngineElementBoxReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
             }
-            var slot = { found: false };
-            if (el) {
-              // Bring it into the viewport before measuring. `getBoundingClientRect` is
-              // viewport-relative, so a below-the-fold element would otherwise report a point
-              // outside the view and the click would land on nothing — the field measured exactly
-              // that at y=1334 on a page whose viewport was shorter.
+            if (!el || !el.isConnected || el.ownerDocument !== document) {
+              report({ found: false }); return;
+            }
+            // Scroll only when the element is **not already in view**. An unconditional
+            // `scrollIntoView` moved fixed/sticky chrome — a video player's control bar is the measured
+            // case — and the two-frame stability check then refused a button that a person could click
+            // (`FIELD-NOTES-4.md` F7's cousin). Scrolling something already visible is a side effect
+            // with no benefit.
+            var initial = boxOf(el);
+            var inView = !!initial && initial.x >= 0 && initial.y >= 0
+              && initial.x + initial.width <= window.innerWidth
+              && initial.y + initial.height <= window.innerHeight;
+            if (!inView) {
               try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) {}
-              var box = boxOf(el);
-              if (box) slot = { found: true, role: roleOf(el), box: box };
             }
-            console.log('\(EngineElementBoxReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+            var before = boxOf(el);
+            function measure() {
+              try {
+                if (!el.isConnected || el.ownerDocument !== document) { report({ found: false }); return; }
+                var box = boxOf(el);
+                if (!box) { report({ found: false }); return; }
+                var stable = !!before && Math.abs(before.x - box.x) < 0.5 && Math.abs(before.y - box.y) < 0.5
+                  && Math.abs(before.width - box.width) < 0.5 && Math.abs(before.height - box.height) < 0.5;
+                var x = box.x + box.width / 2, y = box.y + box.height / 2;
+                var hit = document.elementFromPoint(x, y);
+                report({ found: true, role: roleOf(el), box: box,
+                         isVisible: visible(el, box), isEnabled: enabled(el), isEditable: editable(el),
+                         receivesEvents: !!hit && (hit === el || el.contains(hit)), isStable: stable });
+              } catch (e) { report({ found: false }); }
+            }
+            // Background tabs can throttle animation frames, so the timer also completes the read.
+            if (window.requestAnimationFrame) window.requestAnimationFrame(function () { window.requestAnimationFrame(measure); });
+            window.setTimeout(measure, 50);
           } catch (e) {
             // Swallowed on purpose: a page that throws here simply never reports and the call times
             // out, which is the honest outcome — and letting it escape would tell the page that we
             // acted on it and how.
           }
+        })();
+        """
+    }
+
+    /// A bounded ancestor walk finds a semantic control or the nearest passage. No input event,
+    /// scrolling, field value, or guessed generic button is used to create this context.
+    static func elementAtPointScript(nonce: String, point: EnginePoint) -> String {
+        guard point.x.isFinite, point.y.isFinite, point.x >= 0, point.y >= 0 else { return "" }
+        return """
+        (function () {
+          try {
+        \(elementHelpersJS)
+            function report(value) {
+              console.log('\(EngineElementAtPointReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(value));
+            }
+            var hit = document.elementFromPoint(\(point.x), \(point.y));
+            if (!hit) { report({ found: false }); return; }
+            function interactive(el) {
+              var tag = String(el.tagName || '').toLowerCase();
+              var role = String((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+              return roles.indexOf(role) !== -1 || el.isContentEditable
+                || (tag === 'a' && !!el.getAttribute('href')) || tag === 'button'
+                || tag === 'select' || tag === 'textarea'
+                || (tag === 'input' && String(el.type || 'text').toLowerCase() !== 'hidden');
+            }
+            var target = null, node = hit, depth = 0;
+            for (; node && depth <= 6; node = node.parentElement, depth++) {
+              if (interactive(node)) { target = node; break; }
+            }
+            var role;
+            if (target) { role = roleOf(target); }
+            else {
+              target = hit;
+              var passages = ['p','li','blockquote','pre','h1','h2','h3','h4','h5','h6','article','section','figure','figcaption','td','th'];
+              for (node = hit, depth = 0; node && depth <= 6; node = node.parentElement, depth++) {
+                if (passages.indexOf(String(node.tagName || '').toLowerCase()) !== -1) { target = node; break; }
+              }
+              role = 'passage';
+            }
+            var box = boxOf(target);
+            if (!visible(target, box)) { report({ found: false }); return; }
+            var label = target.getAttribute ? target.getAttribute('aria-label') : '';
+            var text = String(label || target.innerText || target.textContent || '').replace(/\\s+/g, ' ').trim();
+            text = Array.from(text).slice(0, 2048).join('');
+            report({ found: true, handle: handleFor(target), role: role, text: text, box: box,
+                     isEditable: editable(target) });
+          } catch (e) {}
         })();
         """
     }
@@ -594,16 +855,11 @@ final class CefEngineTab: EngineTab {
     /// click needs a point, so an invisible element has nothing to offer, and including it would hand the
     /// caller a handle that cannot be used.
     ///
-    /// ### The DOM is the handle table
+    /// ### Identity survives only while the document and node survive
     ///
-    /// The script lazily writes `data-crab-h="eh_<n>"` onto each addressable element and reports the same
-    /// token. A handle already present is **kept**, so an element that survives a re-render keeps its
-    /// address while a replacement gets a fresh number — and that is what makes a stale handle find
-    /// *nothing* rather than a different element. There is no generation counter and no registry here;
-    /// the page is the address space, and staleness is detected by absence.
-    ///
-    /// The consequence is documented rather than hidden: **handles are stable only while the DOM is.** A
-    /// re-render invalidates some of them, and the honest response is to re-read.
+    /// A document registry owns a random generation and monotonically increasing node numbers.
+    /// WeakMap identity keeps surviving nodes stable; copied attributes, detached nodes and a later
+    /// document cannot reuse a previous handle.
     ///
     /// ### The bound lives here
     ///
@@ -615,17 +871,29 @@ final class CefEngineTab: EngineTab {
     /// Nothing a page wrote is spliced into the *frame* — the interpolations are a minted UUID and one
     /// integer — and the page-authored strings travel inside the JSON body, which the relay treats as
     /// untrusted.
-    private static func elementHandlesScript(nonce: String, maxHandles: Int) -> String {
+    static func elementHandlesScript(nonce: String, maxHandles: Int) -> String {
         """
         (function () {
           try {
             var doc = document;
         \(elementHelpersJS)
             var roleSelector = roles.map(function (r) { return '[role=' + r + ']'; }).join(',');
-            var selector = 'a[href],button,input:not([type=hidden]),select,textarea,' + roleSelector;
+            var selector = 'a[href],button,input:not([type=hidden]),select,textarea,[contenteditable]:not([contenteditable=false]),' + roleSelector;
 
+            // A field's **value** is the part of it a person can see and an agent needs back. `innerText`
+            // alone reports nothing for an `<input>` and only the default text for a `<textarea>`, so a
+            // written subject could not be read back (`FIELD-NOTES-4.md` F5). A password is the one
+            // exception: its value is a secret with no legitimate read-back, so it stays a label.
             function textOf(el) {
-              var raw = el.innerText || el.textContent || '';
+              var tag = String(el.tagName || '').toLowerCase();
+              var kind = String(el.type || (el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+              var raw;
+              if ((tag === 'input' || tag === 'textarea' || tag === 'select') && kind !== 'password') {
+                raw = el.value;
+              }
+              if (raw === undefined || raw === null || raw === '') {
+                raw = el.innerText || el.textContent || '';
+              }
               var text = String(raw).replace(/\\s+/g, ' ').trim();
               // 200 characters is enough to name an element a person would recognise; anything longer is
               // prose, not a label, and would make the report cost more than the page is worth reading.
@@ -647,7 +915,7 @@ final class CefEngineTab: EngineTab {
                 if (kind === 'hidden') continue;
               }
               var box = boxOf(el);
-              if (!box) continue;
+              if (!visible(el, box)) continue;
               if (elements.length >= \(maxHandles)) { truncated = true; break; }
               elements.push({ handle: handleFor(el), role: roleOf(el), text: textOf(el), box: box });
             }
@@ -728,6 +996,7 @@ final class CefEngineTab: EngineTab {
     }
 
     func close() {
+        endProgrammaticInput()
         browser.delegate = nil
         // **Detach the view before closing the browser.** Closing the browser makes CEF tear down the
         // window that hosts its view — and that window is *ours*, not CEF's, so closing a tab was
@@ -735,6 +1004,9 @@ final class CefEngineTab: EngineTab {
         // window survives; with it, `count of windows` goes to 0 while the model stays correct
         // (`panes` decrements, the tab lands in the archive, `modelWindows` stays 1). Removing the view
         // from the hierarchy first means there is no window for CEF's teardown to reach.
+        // Pending CEF creation still needs a parent in a window. Mark the wrapper first: if the
+        // native view exists, its removal cleans up now; otherwise the SDK detaches it on creation.
+        container.beginClosing()
         browser.nativeView?.removeFromSuperview()
         browser.close(force: true)
     }
@@ -752,15 +1024,45 @@ final class CefEngineTab: EngineTab {
 // MARK: - CefBrowserDelegate → EngineTabDelegate
 
 extension CefEngineTab: CefBrowserDelegate {
+    func browser(_ b: CefBrowser, configureContextMenu menu: CefMenuModel, params: CefContextMenuParams) {
+        let request = CefAskAgentContextMenu.request(from: params)
+        guard askAgentContextMenu.offer(request, allowed: delegate?.engineTab(self, shouldOfferAskAgent: request) == true)
+        else { return }
+        askAgentContextMenuDocument = documentVersion
+        if menu.count > 0 { menu.addSeparator() }
+        menu.addItem(commandID: CefAskAgentContextMenu.commandID, title: "Ask agent")
+    }
+
+    func browser(_ b: CefBrowser, contextMenuCommand commandID: Int, params: CefContextMenuParams) -> Bool {
+        guard commandID == CefAskAgentContextMenu.commandID else { return false }
+        let offeredDocument = askAgentContextMenuDocument
+        askAgentContextMenuDocument = nil
+        guard let request = askAgentContextMenu.takeRequest(commandID: commandID, matching: CefAskAgentContextMenu.request(from: params)),
+              offeredDocument == documentVersion,
+              delegate?.engineTab(self, shouldOfferAskAgent: request) == true else { return true }
+        delegate?.engineTab(self, didRequestAskAgent: request)
+        return true
+    }
+
+    func browserContextMenuDidClose(_ b: CefBrowser) {
+        askAgentContextMenu.dismiss()
+        askAgentContextMenuDocument = nil
+    }
+
     func browser(_ b: CefBrowser, didChangeTitle title: String) {
         mutate { $0.title = title }
     }
 
     func browser(_ b: CefBrowser, didChangeURL url: URL?) {
+        if url != state.url { endProgrammaticInput() }
         mutate { $0.url = url }
     }
 
     func browser(_ b: CefBrowser, didChangeLoading isLoading: Bool, canGoBack: Bool, canGoForward: Bool) {
+        if isLoading && !state.isLoading {
+            endProgrammaticInput()
+            documentVersion &+= 1
+        }
         mutate {
             $0.isLoading = isLoading
             $0.canGoBack = canGoBack
@@ -794,6 +1096,9 @@ extension CefEngineTab: CefBrowserDelegate {
     }
 
     func browserDidClose(_ b: CefBrowser) {
+        programmaticInputGeneration &+= 1
+        programmaticInput?.browserClosed()
+        programmaticInput = nil
         delegate?.engineTabDidClose(self)
     }
 
@@ -823,7 +1128,7 @@ extension CefEngineTab: CefBrowserDelegate {
         // The selection report is **unsolicited**, so it has no nonce and is not one of the read
         // frames: it is asked for first, by its own sentinel, and routed straight to the delegate.
         if let report = EngineSelectionReport.parse(message) {
-            delegate?.engineTab(self, didChangeSelection: report.selection)
+            delegate?.engineTab(self, didChangeSelection: viewportCoordinates?.native(report).selection)
             return
         }
         // Page text has its own frame — `<sentinel><nonce>:<totalBytes>:<text>` — so it is not one of the
@@ -838,6 +1143,7 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineDistilledDOMReport.sentinel,
                 EngineElementHandlesReport.sentinel,
                 EngineElementBoxReport.sentinel,
+                EngineElementAtPointReport.sentinel,
                 EngineSelectorMatchReport.sentinel,
             ]
         ) else { return }
@@ -848,16 +1154,20 @@ extension CefEngineTab: CefBrowserDelegate {
                 CefDistilledDOMRelay.shared.deliver(report, from: id)
             }
         case EngineElementHandlesReport.sentinel:
-            if let report = EngineElementHandlesReport.decode(frame) {
-                CefElementHandlesRelay.shared.deliver(report, from: id)
+            if let report = EngineElementHandlesReport.decode(frame), let coordinates = viewportCoordinates {
+                CefElementHandlesRelay.shared.deliver(coordinates.native(report), from: id)
             }
         case EngineElementBoxReport.sentinel:
-            if let report = EngineElementBoxReport.decode(frame) {
-                CefElementBoxRelay.shared.deliver(report, from: id)
+            if let report = EngineElementBoxReport.decode(frame), let coordinates = viewportCoordinates {
+                CefElementBoxRelay.shared.deliver(coordinates.native(report), from: id)
+            }
+        case EngineElementAtPointReport.sentinel:
+            if let report = EngineElementAtPointReport.decode(frame), let coordinates = viewportCoordinates {
+                CefElementAtPointRelay.shared.deliver(coordinates.native(report), from: id)
             }
         case EngineSelectorMatchReport.sentinel:
-            if let report = EngineSelectorMatchReport.decode(frame) {
-                CefSelectorMatchRelay.shared.deliver(report, from: id)
+            if let report = EngineSelectorMatchReport.decode(frame), let coordinates = viewportCoordinates {
+                CefSelectorMatchRelay.shared.deliver(coordinates.native(report), from: id)
             }
         default:
             break
@@ -872,28 +1182,55 @@ extension CefEngineTab: CefBrowserDelegate {
         )
     }
 
-    func browser(_ b: CefBrowser, requestsPopupFor url: URL?) -> CefPopupDecision {
-        // CEF's default here is `.allow`, which would let a page open a window nothing tracks.
-        // Route it through the delegate so the window layer decides. `.block` (rather than
-        // `.openInSameBrowser`) keeps a refused popup from silently hijacking the current tab.
-        guard let delegate else { return .block }
-        let allowed = delegate.engineTab(
-            self,
-            didRequestNewTab: EngineNewTabRequest(url: url, disposition: .newWindow)
-        )
-        return allowed ? .allow : .block
+    func browser(_ b: CefBrowser, decideWindowOpenFor request: CefWindowOpenRequest) -> CefWindowOpenAction {
+        Self.routeWindowOpen(request) { request in
+            delegate?.engineTab(self, didRequestNewTab: request) == true
+        }
     }
 
-    func browser(_ b: CefBrowser, requestsPermission request: CefPermissionRequest) -> CefPermissionDecision {        let engineRequest = EnginePermissionRequest(
-            permission: Self.mapPermission(request.kinds),
+    /// The product creates the managed tab. Returning `.handled` suppresses CEF's second native
+    /// popup; `.allowNativePopup` would also share the opener's native client and escape tracking.
+    ///
+    /// One exception, because "managed tab" and "popup" are not the same thing. A popup is a *child
+    /// browsing context*: `window.open` returns a live handle and `window.opener`/`postMessage` reach
+    /// back. A managed tab has neither, so `window.open` returns **null** — which is fatal for every
+    /// popup-based sign-in. Google Identity Services says so directly:
+    ///
+    ///     [GSI_LOGGER]: Failed to open popup window on url: https://accounts.google.com/o/oauth2/…
+    ///
+    /// and then falls back to a page that reads "This browser or app may not be secure", which looks
+    /// like a UA verdict and is not one. So a **user-initiated** popup is handed to CEF, which makes a
+    /// real one. Script-initiated popups keep the managed-tab route: that is how ad and tracker pages
+    /// try to escape the tab model, and the gesture is what browsers use to tell the two apart.
+    static func routeWindowOpen(_ request: CefWindowOpenRequest,
+                                openManagedTab: (EngineNewTabRequest) -> Bool) -> CefWindowOpenAction {
+        if request.disposition == .newPopup, request.userGesture, !request.isSourceOffscreen {
+            return .allowNativePopup
+        }
+        let disposition: EngineNewTabRequest.Disposition
+        switch request.disposition {
+        case .newBackgroundTab: disposition = .backgroundTab
+        case .newWindow, .newPopup: disposition = .newWindow
+        default: disposition = .foregroundTab
+        }
+        let handled = openManagedTab(.init(url: request.targetURL, disposition: disposition,
+                                          isUserInitiated: request.userGesture))
+        return handled ? .handled : .deny
+    }
+
+    func browser(_ b: CefBrowser, requestsPermission request: CefPermissionRequest) -> CefPermissionDecision {
+        let permission = Self.mapPermission(request.kinds)
+        guard permission != .other else { return .deny }
+        let engineRequest = EnginePermissionRequest(
+            permission: permission,
             requestingOrigin: URL(string: request.origin)
         )
         switch delegate?.engineTab(self, decidePermission: engineRequest) ?? .prompt {
         case .grant: return .allow
         case .deny: return .deny
         case .prompt:
-            // No permission UI exists yet. `.dismiss` is the honest answer: we did not decide,
-            // and the page may ask again — rather than silently granting or hard-denying.
+            // The controller records a request for the person. A later site retry observes the
+            // person's decision; this synchronous CEF callback never waits on UI.
             return .dismiss
         }
     }
@@ -961,11 +1298,15 @@ extension CefEngineTab: CefBrowserDelegate {
 
     /// CEF models permissions as an option set; the product-facing model is a closed enum.
     /// Anything unmapped collapses to `.other`, which no policy should ever grant.
-    private static func mapPermission(_ kinds: CefPermissionKind) -> EnginePermission {        if kinds.contains(.camera) { return .camera }
-        if kinds.contains(.microphone) { return .microphone }
-        if kinds.contains(.geolocation) { return .geolocation }
-        if kinds.contains(.notifications) { return .notifications }
-        if kinds.contains(.clipboard) { return .clipboardRead }
+    static func mapPermission(_ kinds: CefPermissionKind) -> EnginePermission {
+        // Granting an option set grants every requested kind. Exact equality prevents a prompt
+        // labelled "camera" from silently authorizing microphone or an unknown permission too.
+        if kinds == [.camera, .microphone] { return .cameraAndMicrophone }
+        if kinds == .camera { return .camera }
+        if kinds == .microphone { return .microphone }
+        if kinds == .geolocation { return .geolocation }
+        if kinds == .notifications { return .notifications }
+        if kinds == .clipboard { return .clipboardRead }
         return .other
     }
 }

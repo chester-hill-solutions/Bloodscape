@@ -36,6 +36,25 @@ public final class AgentActivityModel: AgentActivityReporting {
     /// Requests the person has not answered yet, oldest first.
     public private(set) var pendingRequests: [AgentRequest] = []
 
+    /// Whether the person has opened the session bar.
+    ///
+    /// How many blocking asks are waiting on the person — the only always-on attention signal.
+    ///
+    /// **Content-free by construction**: a number, never a prompt, title, URL or activity line. Those
+    /// stay inside the bar, which the person opens. A pending request increments this and lights the
+    /// status-bar dot; it does not open the bar, and the request card is waiting when the person does.
+    public var agentAttentionCount: Int { pendingRequests.count }
+
+    /// The status-bar indicator's accessibility label: a count or "Agent connected", nothing else.
+    ///
+    /// It is derived here, rather than assembled in the view, so a test can prove the always-on strip
+    /// cannot carry a session name, a page title, a request prompt or an activity line (D2, D19).
+    public var agentAttentionLabel: String {
+        if agentAttentionCount == 1 { return "1 agent request waiting" }
+        if agentAttentionCount > 1 { return "\(agentAttentionCount) agent requests waiting" }
+        return "Agent connected"
+    }
+
     /// The parked reply for each request, keyed by request id.
     ///
     /// This is the whole mechanism of ``agentRequests(_:)``: the continuation is stored here and resumed
@@ -174,10 +193,13 @@ public final class AgentActivityModel: AgentActivityReporting {
 extension BrowserController: AgentActivityReporting {
     public func agentDidOpenSession(_ session: AgentSessionInfo) {
         agentActivity.agentDidOpenSession(session)
+        agentReadiness.sessionOpened(session)
     }
 
     public func agentDidCloseSession(id: String) {
         agentActivity.agentDidCloseSession(id: id)
+        personTurns.disconnect(sessionID: id)
+        agentReadiness.sessionClosed(id: id)
     }
 
     public func agentDidBegin(_ action: AgentInFlightAction) {
@@ -242,8 +264,28 @@ extension BrowserController {
     }
 
     /// Whether the session bar has anything to show: a connected session or an unanswered request.
+    ///
+    /// A signal other surfaces can read. It does **not** gate rendering: the agent surface is
+    /// person-opened (`BrowserController.isAgentWorkPresented`), so a connected session or a pending
+    /// ask cannot put it on screen by itself.
     public var hasAgentSessionBarContent: Bool {
         !agentActivity.sessions.isEmpty || !agentActivity.pendingRequests.isEmpty
+    }
+
+    /// How many blocking asks are waiting — the content-free count the status-bar dot carries.
+    public var agentAttentionCount: Int {
+        agentActivity.agentAttentionCount + personTurns.unreadAnswerIDs.count
+    }
+
+    /// The status-bar dot's label: a count or "Agent connected", and nothing else.
+    public var agentAttentionLabel: String {
+        if personTurns.unreadAnswerIDs.isEmpty { return agentActivity.agentAttentionLabel }
+        return "\(agentAttentionCount) agent items waiting"
+    }
+
+    /// Whether the always-on indicator should be drawn: a connected session or an unanswered ask.
+    public var hasAgentAttention: Bool {
+        !agentActivity.sessions.isEmpty || agentAttentionCount > 0
     }
 
     /// Turns a tool's wire name and a tab title into something a person reads.

@@ -41,9 +41,10 @@ public enum BrowserSnapshot {
     /// Reported as `.pageContent` because a window's label is its active tab's title, and a title is
     /// page-authored. The window's own identity, mode and counts are trusted, but a payload that
     /// mixes trusted and untrusted fields is only as trustworthy as its worst field.
-    public static func windows(_ workspace: Workspace, as profile: EngineProfileID) -> ToolResult {
+    public static func windows(_ workspace: Workspace, as profile: EngineProfileID,
+                               expandedPaneID: PaneID? = nil) -> ToolResult {
         let payload = WindowsPayload(
-            windows: workspace.windows.map { windowPayload($0, as: profile) },
+            windows: workspace.windows.map { windowPayload($0, as: profile, expandedPaneID: expandedPaneID) },
             count: workspace.windows.count
         )
         // The label is page-authored, so the result is page content **when a label was projected at
@@ -57,7 +58,7 @@ public enum BrowserSnapshot {
             tool: "list_windows",
             provenance: projectedALabel ? .pageContent : .appState,
             data: encode(payload),
-            note: "Window identity, mode and counts; `title` is the active entry's label when that entry is in this session's profile, and empty otherwise. The split's `arrangement` and each pane's `share` are browser state."
+            note: "Window identity, mode and counts; `title` is the active entry's label when that entry is in this session's profile, and empty otherwise. `pane_layout` describes configured groups and ratios; `expanded_pane_id`, when present, temporarily fills the viewport. `arrangement` is the root axis and pane `share` is a legacy weight. All layout fields are browser state."
         )
     }
 
@@ -69,12 +70,12 @@ public enum BrowserSnapshot {
     /// order and its tab counts. No URL or page title is projected here, so nothing a page can write
     /// reaches the payload. A `windowID` that names no window yields an empty list rather than an
     /// error — the caller already rejects an unknown window before calling.
-    public static func spaces(_ workspace: Workspace, windowID: WindowID?) -> ToolResult {
+    public static func spaces(_ workspace: Workspace, windowID: WindowID?, expandedPaneID: PaneID? = nil) -> ToolResult {
         let windows = windowID.map { id in workspace.windows.filter { $0.id == id } } ?? workspace.windows
         var spaces: [SpacePayload] = []
         for window in windows {
             for space in window.spaces {
-                spaces.append(spacePayload(space, in: window))
+                spaces.append(spacePayload(space, in: window, expandedPaneID: expandedPaneID))
             }
         }
         let payload = SpacesPayload(spaces: spaces, count: spaces.count)
@@ -82,7 +83,7 @@ public enum BrowserSnapshot {
             tool: "list_spaces",
             provenance: .appState,
             data: encode(payload),
-            note: "Space identity, title, profile, tab counts, and the split's `arrangement` with each pane's `share` — all browser state."
+            note: "Space identity, title, profile, tab counts and configured `pane_layout` groups/ratios — all browser state. `expanded_pane_id` temporarily fills the viewport without replacing that layout. `arrangement` is the root axis; pane `share` remains a legacy weight."
         )
     }
 
@@ -134,17 +135,22 @@ public enum BrowserSnapshot {
     /// given out by ``tabs(_:spaceID:pinned:profileID:)``, so a caller that echoes an id back must
     /// resolve whichever one it received. `nil` is the not-found signal; the caller turns it into a
     /// typed tool error rather than a panic. Archived entries are not exposed by M4.
-    public static func tab(_ workspace: Workspace, itemID: SidebarItemID) -> ToolResult? {
+    /// `live` is the engine's own half of the answer, when the tab has a browser.
+    public static func tab(_ workspace: Workspace, itemID: SidebarItemID,
+                           live: AgentTabObservation? = nil) -> ToolResult? {
         for window in workspace.windows {
             for space in window.spaces {
                 for tier in SidebarTier.allCases {
                     for item in space.items(in: tier) where matches(item, itemID) {
-                        let payload = TabEnvelope(tab: itemPayload(item, tier: tier, window: window, space: space))
+                        let payload = TabEnvelope(
+                            tab: itemPayload(item, tier: tier, window: window, space: space),
+                            live: live.map(LiveTabPayload.init)
+                        )
                         return ToolResult(
                             tool: "get_tab",
                             provenance: .pageContent,
                             data: encode(payload),
-                            note: "One sidebar entry by stable id; title and URL are page-authored."
+                            note: "One sidebar entry by stable id, plus live engine state when the tab has a browser; title and URL are page-authored."
                         )
                     }
                 }
@@ -164,7 +170,8 @@ public enum BrowserSnapshot {
     public static func activeContext(
         _ workspace: Workspace,
         windowID: WindowID,
-        as profile: EngineProfileID
+        as profile: EngineProfileID,
+        expandedPaneID: PaneID? = nil
     ) -> ToolResult {
         let window = workspace.window(windowID)
         var spaceID: String?
@@ -173,6 +180,8 @@ public enum BrowserSnapshot {
         var tab: ItemPayload?
         var arrangement: String?
         var panes: [PaneSharePayload] = []
+        var layoutProjection = PaneLayoutProjection()
+        var expandedPane: String?
         if let window, let space = window.activeSpace {
             spaceID = space.id.rawValue
             spaceTitle = space.title
@@ -180,8 +189,10 @@ public enum BrowserSnapshot {
             // The split's shape is browser state and is reported for every session, whether or not
             // the active entry is this profile's — the structure is not page-authored (SR-7), and an
             // agent needs it to tell a vertical split from a horizontal one.
-            arrangement = space.arrangement.rawValue
+            arrangement = space.effectivePaneLayout?.arrangement?.rawValue ?? space.arrangement.rawValue
             panes = space.content.map(panePayload)
+            layoutProjection = paneLayoutProjection(space.effectivePaneLayout)
+            expandedPane = projectedExpandedPane(expandedPaneID, in: space)
             // The entry is page-authored and belongs to the active space's profile, so it is projected
             // only when that profile is the session's own. The window/space/pane **structure** is
             // browser state and stays: an agent may know the browser has windows, and may not read
@@ -199,15 +210,18 @@ public enum BrowserSnapshot {
             paneID: paneID,
             tab: tab,
             arrangement: arrangement,
-            panes: panes
+            panes: panes,
+            paneLayout: layoutProjection.layout,
+            paneLayoutTruncated: layoutProjection.truncated,
+            expandedPaneID: expandedPane
         )
         return ToolResult(
             tool: "get_active_context",
             provenance: tab == nil ? .appState : .pageContent,
             data: encode(payload),
             note: tab == nil
-                ? "The active window, space and pane — browser state, including the split's arrangement and each pane's share. The active entry's page-authored title and URL are withheld because it is not in this session's profile."
-                : "The active window, space and entry; the split's arrangement and pane shares are browser state, the entry's title and URL are page-authored."
+                ? "The active window, space and pane — browser state, including configured pane_layout and optional transient expanded_pane_id. The active entry's page-authored title and URL are withheld because it is not in this session's profile."
+                : "The active window, space and entry; configured pane_layout and optional transient expanded_pane_id are browser state, the entry's title and URL are page-authored."
         )
     }
 
@@ -377,8 +391,10 @@ public enum BrowserSnapshot {
     /// another profile's page title is not its to read — the field comes back empty rather than absent,
     /// so a caller still gets a well-formed record and can see there was a label it may not have
     /// (`SECURITY-REVIEW.md` SR-7).
-    private static func windowPayload(_ window: Window, as profile: EngineProfileID) -> WindowPayload {
+    private static func windowPayload(_ window: Window, as profile: EngineProfileID,
+                                      expandedPaneID: PaneID?) -> WindowPayload {
         let title = window.activeSpace?.profileID == profile ? (window.activeItem?.title ?? "") : ""
+        let layout = paneLayoutProjection(window.activeSpace?.effectivePaneLayout)
         return WindowPayload(
             id: window.id.rawValue,
             mode: window.mode.rawValue,
@@ -387,13 +403,17 @@ public enum BrowserSnapshot {
             activePaneID: window.activePane?.id.rawValue,
             spaceCount: window.spaces.count,
             paneCount: window.panes.count,
-            arrangement: window.activeSpace?.arrangement.rawValue,
-            panes: window.panes.map(panePayload)
+            arrangement: window.activeSpace.map { $0.effectivePaneLayout?.arrangement?.rawValue ?? $0.arrangement.rawValue },
+            panes: window.panes.map(panePayload),
+            paneLayout: layout.layout,
+            paneLayoutTruncated: layout.truncated,
+            expandedPaneID: window.activeSpace.flatMap { projectedExpandedPane(expandedPaneID, in: $0) }
         )
     }
 
-    private static func spacePayload(_ space: Space, in window: Window) -> SpacePayload {
-        SpacePayload(
+    private static func spacePayload(_ space: Space, in window: Window, expandedPaneID: PaneID?) -> SpacePayload {
+        let layout = paneLayoutProjection(space.effectivePaneLayout)
+        return SpacePayload(
             id: space.id.rawValue,
             title: space.title,
             profileID: space.profileID.rawValue,
@@ -405,17 +425,56 @@ public enum BrowserSnapshot {
                 unpinned: space.unpinned.count
             ),
             itemCount: space.allItems.count,
-            arrangement: space.arrangement.rawValue,
+            arrangement: space.effectivePaneLayout?.arrangement?.rawValue ?? space.arrangement.rawValue,
             paneCount: space.content.count,
-            panes: space.content.map(panePayload)
+            panes: space.content.map(panePayload),
+            paneLayout: layout.layout,
+            paneLayoutTruncated: layout.truncated,
+            expandedPaneID: window.activeSpace?.id == space.id ? projectedExpandedPane(expandedPaneID, in: space) : nil
         )
+    }
+
+    private static func projectedExpandedPane(_ paneID: PaneID?, in space: Space) -> String? {
+        guard let paneID, space.content.contains(where: { $0.id == paneID }) else { return nil }
+        return paneID.rawValue
+    }
+
+    /// Layout metadata contains only app-owned identities and geometry. Bound its additive wire
+    /// representation independently of the persisted model; an oversized tree is explicitly omitted.
+    private static func paneLayoutProjection(_ layout: PaneLayout?) -> PaneLayoutProjection {
+        guard let layout else { return PaneLayoutProjection() }
+        var remainingNodes = 2_047
+        var remainingIdentifierBytes = 131_072
+        func identifier(_ value: String) -> Bool {
+            let bytes = value.utf8.count
+            guard bytes > 0, bytes <= 256, bytes <= remainingIdentifierBytes else { return false }
+            remainingIdentifierBytes -= bytes
+            return true
+        }
+        func project(_ node: PaneLayout, depth: Int) -> PaneLayoutPayload? {
+            guard depth <= PaneLayout.maximumDepth, remainingNodes > 0 else { return nil }
+            remainingNodes -= 1
+            switch node {
+            case .pane(let paneID):
+                guard identifier(paneID.rawValue) else { return nil }
+                return .pane(paneID.rawValue)
+            case .split(let id, let arrangement, let fraction, let first, let second):
+                guard identifier(id), fraction.isFinite, fraction > 0, fraction < 1,
+                      let leading = project(first, depth: depth + 1),
+                      let trailing = project(second, depth: depth + 1) else { return nil }
+                return .split(id: id, arrangement: arrangement.rawValue, fraction: fraction, first: leading, second: trailing)
+            }
+        }
+        guard let projected = project(layout, depth: 0) else { return PaneLayoutProjection(truncated: true) }
+        return PaneLayoutProjection(layout: projected)
     }
 
     /// A pane as the wire sees it: its id and its weight. The one place the projection turns a
     /// `ContentPane` into a `PaneSharePayload`, so the three payloads that carry pane structure cannot
     /// disagree about which fields a pane has.
     private static func panePayload(_ pane: ContentPane) -> PaneSharePayload {
-        PaneSharePayload(id: pane.id.rawValue, share: pane.share)
+        PaneSharePayload(id: pane.id.rawValue, itemID: pane.itemID.rawValue,
+                         widthMode: pane.widthMode.rawValue, share: pane.share)
     }
 
     private static func itemPayload(
@@ -486,6 +545,86 @@ public enum BrowserSnapshot {
         var url: String?
         var tier: String?
         var pinned: Bool?
+    }
+
+    /// A split's answer names both identities: the new tab and the pane showing it. A caller that
+    /// only got the tab would have to guess which pane it landed in, which is the diffing wart the
+    /// controller already refuses to push out to clients.
+    public static func split(_ split: AgentSplitResult, note: String) -> ToolResult {
+        let payload = SplitPayload(
+            tab_id: split.itemID.rawValue,
+            pane_id: split.paneID.rawValue,
+            source_tab_id: split.sourceItemID.rawValue,
+            url: split.url
+        )
+        return ToolResult(tool: "open_split", provenance: .appState, data: encode(payload), note: note)
+    }
+
+    public static func closedSplit(_ closed: AgentClosedSplit, note: String) -> ToolResult {
+        let payload = ClosedSplitPayload(tab_id: closed.itemID.rawValue, pane_id: closed.paneID.rawValue)
+        return ToolResult(tool: "close_split", provenance: .appState, data: encode(payload), note: note)
+    }
+
+    private struct SplitPayload: Encodable {
+        var tab_id: String
+        var pane_id: String
+        var source_tab_id: String
+        var url: String?
+    }
+
+    private struct ClosedSplitPayload: Encodable {
+        var tab_id: String
+        var pane_id: String
+    }
+
+    // MARK: Agent command results
+
+    public static func navigationCommand(_ tool: String, _ command: AgentNavigationCommand) -> ToolResult {
+        let payload = NavigationCommandPayload(
+            tabID: command.itemID.rawValue,
+            action: command.action.rawValue,
+            isLoading: command.isLoading,
+            canGoBack: command.canGoBack,
+            canGoForward: command.canGoForward
+        )
+        return ToolResult(
+            tool: tool,
+            provenance: .appState,
+            data: encode(payload),
+            note: "The command was delivered. Loading, back and forward describe the state immediately after, not a finished navigation — read get_tab or wait_for_navigation to observe it."
+        )
+    }
+
+    public static func zoomResult(_ tool: String, _ result: AgentZoomResult) -> ToolResult {
+        let payload = ZoomPayload(level: result.level, zoomFactor: result.zoomFactor)
+        return ToolResult(
+            tool: tool,
+            provenance: .appState,
+            data: encode(payload),
+            note: "Each level step is roughly 20%; 0 is 100%. zoom_factor is what the engine reports, when it can report one."
+        )
+    }
+
+    public static func paneWidth(_ tool: String, _ result: AgentPaneWidthResult) -> ToolResult {
+        let payload = PaneWidthPayload(
+            tabID: result.itemID.rawValue,
+            paneID: result.paneID.rawValue,
+            widthMode: result.widthMode.rawValue
+        )
+        return ToolResult(
+            tool: tool,
+            provenance: .appState,
+            data: encode(payload),
+            note: "The pane now renders at this width. ‘contain’ fits the pane; the numbered modes render a fixed viewport and let the pane scroll."
+        )
+    }
+
+    public static func restoredTab(_ tool: String, _ restored: AgentRestoredTab) -> ToolResult {
+        action(
+            tool,
+            itemID: restored.itemID,
+            note: "Restored into this session's own space. Read get_tab for its page-authored title and address."
+        )
     }
 
     // MARK: Page reads
@@ -889,6 +1028,12 @@ private struct WindowsPayload: Encodable {
 /// the wire contract for all three.
 private struct PaneSharePayload: Encodable {
     var id: String
+    /// The item this pane renders. Geometry without content was the reason "look at that pane" had no
+    /// meaning: a pane id alone cannot be joined to a tab without guessing.
+    var itemID: String
+    /// How wide this pane renders its page (`contain`, `1024`, `1280`, `1440`). Per pane, not per space,
+    /// because putting a fixed-width pane beside a contained one is the whole feature.
+    var widthMode: String
     /// The pane's persisted weight, or **absent** for an equal share.
     ///
     /// Absent rather than `0.0`, and the difference is the whole reason the field is optional: `nil`
@@ -897,6 +1042,45 @@ private struct PaneSharePayload: Encodable {
     /// `Encodable` omits a `nil`, so "equal" is representable and is not a lie — the same convention
     /// an absent `lang` or `url` already uses.
     var share: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, share
+        case itemID = "item_id"
+        case widthMode = "width_mode"
+    }
+}
+
+private struct PaneLayoutProjection {
+    var layout: PaneLayoutPayload?
+    /// Present only when the additive tree exceeded its wire budget; legacy pane IDs still follow.
+    var truncated: Bool?
+}
+
+/// Explicit wire keys keep persisted enum encoding separate from the public read-only contract.
+private indirect enum PaneLayoutPayload: Encodable {
+    case pane(String)
+    case split(id: String, arrangement: String, fraction: Double, first: PaneLayoutPayload, second: PaneLayoutPayload)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, id, arrangement, fraction, first, second
+        case paneID = "pane_id"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .pane(let paneID):
+            try container.encode("pane", forKey: .kind)
+            try container.encode(paneID, forKey: .paneID)
+        case .split(let id, let arrangement, let fraction, let first, let second):
+            try container.encode("split", forKey: .kind)
+            try container.encode(id, forKey: .id)
+            try container.encode(arrangement, forKey: .arrangement)
+            try container.encode(fraction, forKey: .fraction)
+            try container.encode(first, forKey: .first)
+            try container.encode(second, forKey: .second)
+        }
+    }
 }
 
 private struct WindowPayload: Encodable {
@@ -912,6 +1096,9 @@ private struct WindowPayload: Encodable {
     var arrangement: String?
     /// The active space's panes, in layout order. See ``PaneSharePayload``.
     var panes: [PaneSharePayload]
+    var paneLayout: PaneLayoutPayload?
+    var paneLayoutTruncated: Bool?
+    var expandedPaneID: String?
 
     enum CodingKeys: String, CodingKey {
         case id, mode, title, arrangement, panes
@@ -919,6 +1106,9 @@ private struct WindowPayload: Encodable {
         case activePaneID = "active_pane_id"
         case spaceCount = "space_count"
         case paneCount = "pane_count"
+        case paneLayout = "pane_layout"
+        case paneLayoutTruncated = "pane_layout_truncated"
+        case expandedPaneID = "expanded_pane_id"
     }
 }
 
@@ -944,6 +1134,9 @@ private struct SpacePayload: Encodable {
     var paneCount: Int
     /// This space's panes, in layout order. See ``PaneSharePayload``.
     var panes: [PaneSharePayload]
+    var paneLayout: PaneLayoutPayload?
+    var paneLayoutTruncated: Bool?
+    var expandedPaneID: String?
 
     enum CodingKeys: String, CodingKey {
         case id, title, counts, arrangement, panes
@@ -952,6 +1145,9 @@ private struct SpacePayload: Encodable {
         case isActive = "is_active"
         case itemCount = "item_count"
         case paneCount = "pane_count"
+        case paneLayout = "pane_layout"
+        case paneLayoutTruncated = "pane_layout_truncated"
+        case expandedPaneID = "expanded_pane_id"
     }
 }
 
@@ -973,6 +1169,88 @@ private struct TabsPayload: Encodable {
 
 private struct TabEnvelope: Encodable {
     var tab: ItemPayload
+    var live: LiveTabPayload?
+}
+
+/// The engine-observed half of a tab. Only present when the tab has a live browser, so a caller can
+/// tell "not measured" from "not loading".
+private struct LiveTabPayload: Encodable {
+    var isLoading: Bool
+    var canGoBack: Bool
+    var canGoForward: Bool
+    var progress: Double
+    var zoomFactor: Double?
+    var isMuted: Bool
+    var failure: FailurePayload?
+
+    init(_ observation: AgentTabObservation) {
+        isLoading = observation.isLoading
+        canGoBack = observation.canGoBack
+        canGoForward = observation.canGoForward
+        progress = observation.progress
+        zoomFactor = observation.zoomFactor
+        isMuted = observation.isMuted
+        failure = observation.failure.map(FailurePayload.init)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case progress, failure
+        case isLoading = "is_loading"
+        case canGoBack = "can_go_back"
+        case canGoForward = "can_go_forward"
+        case zoomFactor = "zoom_factor"
+        case isMuted = "is_muted"
+    }
+}
+
+private struct FailurePayload: Encodable {
+    var code: Int
+    var message: String
+    var url: String
+
+    init(_ failure: EngineLoadFailure) {
+        code = failure.code
+        message = failure.message
+        url = failure.url
+    }
+}
+
+private struct NavigationCommandPayload: Encodable {
+    var tabID: String
+    var action: String
+    var isLoading: Bool
+    var canGoBack: Bool
+    var canGoForward: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case tabID = "tab_id"
+        case isLoading = "is_loading"
+        case canGoBack = "can_go_back"
+        case canGoForward = "can_go_forward"
+    }
+}
+
+private struct ZoomPayload: Encodable {
+    var level: Double
+    var zoomFactor: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case level
+        case zoomFactor = "zoom_factor"
+    }
+}
+
+private struct PaneWidthPayload: Encodable {
+    var tabID: String
+    var paneID: String
+    var widthMode: String
+
+    enum CodingKeys: String, CodingKey {
+        case tabID = "tab_id"
+        case paneID = "pane_id"
+        case widthMode = "width_mode"
+    }
 }
 
 /// One sidebar entry. `id` is the entry's own identity; `tab_id` is the live page handle when one
@@ -1013,6 +1291,9 @@ private struct ActiveContextPayload: Encodable {
     /// The active space's panes, in layout order — the structure an agent needs to know it is looking
     /// at a vertical split rather than a horizontal one. See ``PaneSharePayload``.
     var panes: [PaneSharePayload]
+    var paneLayout: PaneLayoutPayload?
+    var paneLayoutTruncated: Bool?
+    var expandedPaneID: String?
 
     enum CodingKeys: String, CodingKey {
         case found, tab, arrangement, panes
@@ -1021,6 +1302,9 @@ private struct ActiveContextPayload: Encodable {
         case spaceID = "space_id"
         case spaceTitle = "space_title"
         case paneID = "pane_id"
+        case paneLayout = "pane_layout"
+        case paneLayoutTruncated = "pane_layout_truncated"
+        case expandedPaneID = "expanded_pane_id"
     }
 }
 

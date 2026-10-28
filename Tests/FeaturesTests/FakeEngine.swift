@@ -90,6 +90,7 @@ final class FakeEngineTab: EngineTab {
     /// A `var`, and that is the point: a test stands in for the engine reporting a navigation by
     /// assigning here, so `BrowserController`'s delegate handling can be exercised without CEF.
     var state: EngineNavigationState
+    var documentVersion: UInt64 = 0
 
     var delegate: (any EngineTabDelegate)?
 
@@ -105,6 +106,7 @@ final class FakeEngineTab: EngineTab {
     /// exercise a read — a fake that answered by default would make "the read worked" untestable
     /// against "the read was never attempted".
     var pageText: String?
+    var pageTextRead: (@MainActor () async -> EnginePageText?)?
     /// Whether this page burns the clock instead of answering, which is how the timeout path is
     /// exercised without waiting for a real 5-second budget.
     var stallsReads = false
@@ -126,10 +128,14 @@ final class FakeEngineTab: EngineTab {
     /// backend that cannot mute.
     var isMuted = false
 
-    init(profileID: EngineProfileID, initialURL: URL? = nil) {
+    /// What the engine reports as the page's rendering scale, when a test stands in for a backend that
+    /// can report one. `nil` by default, matching the protocol's "cannot report" answer.
+    var zoomFactor: Double?
+
+    init(profileID: EngineProfileID, initialURL: URL? = nil, view: NSView = NSView()) {
         self.profileID = profileID
         self.state = EngineNavigationState(url: initialURL)
-        self.view = NSView()
+        self.view = view
     }
 
     /// Reads the fake page, applying the cap **in bytes**, which is what the real engine does.
@@ -139,6 +145,7 @@ final class FakeEngineTab: EngineTab {
     /// tests while the seam it depends on was never exercised.
     func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
         requestedPageTextBudgets.append(maxBytes)
+        if let pageTextRead { return await pageTextRead() }
         if stallsReads {
             try? await Task.sleep(for: timeout)
             return nil
@@ -196,6 +203,7 @@ final class FakeEngineTab: EngineTab {
     /// entry it is consumed as calls arrive and the **last one repeats**, which is what lets a test move the
     /// box between two re-derivations and prove the second is the one the click used.
     var elementBoxSlots: [EngineElementBoxSlot] = []
+    var beforeElementBoxResponse: (() -> Void)?
     /// The handles the controller asked to re-derive, in order — the element read's counterpart of
     /// ``requestedHandleBudgets``, proving the re-derivation actually happened and for which handle.
     private(set) var requestedElementBoxHandles: [String] = []
@@ -207,6 +215,7 @@ final class FakeEngineTab: EngineTab {
     /// box a read returned and the box at action time.
     func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? {
         requestedElementBoxHandles.append(handle)
+        beforeElementBoxResponse?()
         // An empty list means the page never answers — the timeout path — and it is modelled *without*
         // sleeping, because the controller owns its own multi-second budget and a test that honoured it
         // literally would idle for five seconds to prove nothing the empty answer does not.
@@ -224,9 +233,11 @@ final class FakeEngineTab: EngineTab {
     /// The selectors the controller probed, in order, so a test can prove the *caller's* selector reached
     /// the engine rather than some normalised form of it.
     private(set) var requestedSelectors: [String] = []
+    var beforeSelectorResponse: (() -> Void)?
 
     func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
         requestedSelectors.append(selector)
+        beforeSelectorResponse?()
         guard !selectorMatches.isEmpty else { return nil }
         let match = selectorMatches.count == 1 ? selectorMatches[0] : selectorMatches.removeFirst()
         return EngineSelectorMatchReport(nonce: "fake-selector", match: match)
@@ -251,5 +262,11 @@ final class FakeEngineTab: EngineTab {
     func sendClick(at point: EnginePoint, clickCount: Int) {
         calls.append(.sendClick(point, clickCount: clickCount))
     }
+    private(set) var endedProgrammaticInputCount = 0
+    var programmaticInputReadiness: (@MainActor () async -> Bool)?
+    func beginProgrammaticInput(timeout: Duration) async -> Bool {
+        await programmaticInputReadiness?() ?? true
+    }
+    func endProgrammaticInput() { endedProgrammaticInputCount += 1 }
     func close() { calls.append(.close) }
 }

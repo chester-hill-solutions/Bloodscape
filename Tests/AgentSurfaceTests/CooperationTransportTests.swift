@@ -1,0 +1,323 @@
+import BaseKit
+import EngineBridge
+import Foundation
+import Testing
+
+@testable import AgentSurface
+
+@MainActor
+@Suite("Cooperation authority across the transport")
+struct CooperationTransportTests {
+    private final class Browser: AgentActionPerforming, AgentCooperationAuthorizing, AgentPageReading {
+        var profile: EngineProfileID?
+        var denied = false
+        var contexts: [AgentOperationContext?] = []
+        var ended: [String] = []
+
+        func agentAuthorizeOperation(sessionID: String, tool: String, itemID: SidebarItemID?) throws -> AgentOperationContext {
+            if denied { throw CooperationError.paused }
+            return AgentOperationContext(sessionID: sessionID, tool: tool, itemID: itemID,
+                                         authorizedProfileID: profile, generation: 42)
+        }
+        func agentCooperationSnapshot(sessionID: String) -> CooperationSnapshot {
+            CooperationSnapshot(isPaused: denied, sharedTabs: [])
+        }
+        func agentCooperationSessionEnded(sessionID: String) { ended.append(sessionID) }
+        func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID {
+            contexts.append(AgentOperationContext.current)
+            return SidebarItemID(rawValue: "si_created")
+        }
+        func agentAttributeTab(_ itemID: SidebarItemID, toSession sessionID: String) {}
+        func agentReclaimTabs(sessionID: String) {}
+        func agentNavigate(itemID: SidebarItemID, to url: URL) throws { contexts.append(AgentOperationContext.current) }
+        func agentCloseTab(itemID: SidebarItemID) throws {}
+        func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {}
+        func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws {}
+        func agentReload(itemID: SidebarItemID, ignoringCache: Bool) throws -> AgentNavigationCommand {
+            throw AgentActionError.openFailed
+        }
+        func agentStopLoading(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+            throw AgentActionError.openFailed
+        }
+        func agentGoBack(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+            throw AgentActionError.openFailed
+        }
+        func agentGoForward(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+            throw AgentActionError.openFailed
+        }
+        func agentSetZoom(itemID: SidebarItemID, level: Double) throws -> AgentZoomResult {
+            throw AgentActionError.openFailed
+        }
+        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
+            throw AgentActionError.openFailed
+        }
+        func agentRestoreLastClosed() throws -> AgentRestoredTab {
+            throw AgentActionError.nothingToRestore
+        }
+        func agentPageText(itemID: SidebarItemID, maxBytes: Int, timeout: Duration) async throws -> AgentPageText {
+            contexts.append(AgentOperationContext.current)
+            await Task.yield()
+            contexts.append(AgentOperationContext.current)
+            return AgentPageText(text: "Observed page", isTruncated: false, title: "Page", url: "https://example.test")
+        }
+        func agentDistilledPage(itemID: SidebarItemID, maxNodes: Int, timeout: Duration) async throws -> AgentDistilledPage {
+            AgentDistilledPage(title: "", lang: nil, url: nil, headings: [], links: [], nodeCount: 0, isTruncated: false)
+        }
+        func agentPageElements(itemID: SidebarItemID, maxHandles: Int, timeout: Duration) async throws -> AgentPageElements {
+            AgentPageElements(elements: [], isTruncated: false)
+        }
+        func agentDOMOutline(itemID: SidebarItemID, maxNodes: Int, timeout: Duration) async throws -> AgentDOMOutline {
+            AgentDOMOutline(nodes: [], nodeCount: 0, isTruncated: false, title: "Page", url: "https://example.test")
+        }
+        func agentPageScreenshot(itemID: SidebarItemID, maxPixelSize: Int, timeout: Duration) async throws -> AgentPageScreenshot {
+            contexts.append(AgentOperationContext.current)
+            await Task.yield()
+            contexts.append(AgentOperationContext.current)
+            return AgentPageScreenshot(
+                png: Data([0x89, 0x50, 0x4E, 0x47]),
+                pixelWidth: 4,
+                pixelHeight: 2,
+                title: "Page",
+                url: "https://example.test"
+            )
+        }
+    }
+
+    private func fixture(_ browser: Browser) throws -> (AgentSurfaceHost, AgentSurfaceState, URL) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("coop-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var workspace = Workspace.bootstrap(defaultProfileID: .mint())
+        let agentProfile = EngineProfileID.mint()
+        workspace.profiles.append(Profile(id: agentProfile, name: "Agent", isIncognito: true, isAgentProfile: true))
+        var agentSpace = Space(title: "Agent", profileID: agentProfile)
+        agentSpace.append(SidebarItem(id: SidebarItemID(rawValue: "si_agent"), content: .tab(TabContent(url: nil))), to: .unpinned)
+        workspace.windows[0].spaces.append(agentSpace)
+        let state = AgentSurfaceState(workspace: workspace,
+            history: HistoryStore(fileURL: directory.appendingPathComponent("history.json")),
+            downloads: DownloadStore(fileURL: directory.appendingPathComponent("downloads.json")),
+            activeWindowID: workspace.windows[0].id)
+        let host = AgentSurfaceHost(configuration: .init(supportDirectory: directory,
+            socketPath: directory.appendingPathComponent("agent.sock").path, waitForCDPPort: false),
+            stateProvider: { state }, actionPerformer: browser, pageReader: browser)
+        return (host, state, directory)
+    }
+
+    private func call(_ host: AgentSurfaceHost, _ name: String, _ arguments: [String: String]) async throws -> String {
+        try await Task.detached {
+            try host.call(name, arguments: arguments, transport: .stdio, sessionID: "as_cooperation")
+        }.value
+    }
+
+    @Test("browser-issued context reaches synchronous actions and survives async renderer waits")
+    func contextSurvivesActorHops() async throws {
+        let browser = Browser()
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await call(host, "navigate", ["tab_id": "si_agent", "url": "https://example.test"])
+        _ = try await call(host, "get_page_text", ["tab_id": "si_agent"])
+        #expect(browser.contexts.count == 3)
+        #expect(browser.contexts.allSatisfy { $0?.sessionID == "as_cooperation" && $0?.generation == 42 })
+        #expect(browser.contexts[0]?.tool == "navigate")
+        #expect(browser.contexts[1]?.tool == "get_page_text")
+        #expect(browser.contexts[2] == browser.contexts[1])
+        #expect(AgentOperationContext.current == nil)
+    }
+
+    @Test("a screenshot answers as page content with an image payload")
+    func screenshotIsPageContentWithImage() async throws {
+        let browser = Browser()
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await call(host, "navigate", ["tab_id": "si_agent", "url": "https://example.test"])
+
+        let payload = try await call(host, "screenshot", ["tab_id": "si_agent", "max_pixel_size": "1200"])
+
+        let outer = try #require(
+            try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any]
+        )
+        #expect(outer["tool"] as? String == "screenshot")
+        #expect(outer["provenance"] as? String == "pageContent")
+        let innerText = try #require(outer["data"] as? String)
+        let inner = try #require(
+            try JSONSerialization.jsonObject(with: Data(innerText.utf8)) as? [String: Any]
+        )
+        #expect(inner["image_base64"] as? String == "iVBORw==", "the pixels travel in the payload")
+        #expect(inner["width"] as? Int == 4)
+        #expect(inner["height"] as? Int == 2)
+    }
+
+    @Test("a person-issued single-tab grant does not widen list_tabs to the personal profile")
+    func grantIsOnlyForNamedPage() async throws {
+        let browser = Browser()
+        let (host, state, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        browser.profile = state.workspace.defaultProfileID
+        let personalTab = try #require(state.workspace.windows[0].spaces[0].allItems.first?.id)
+        _ = try await call(host, "get_page_text", ["tab_id": personalTab.rawValue])
+        #expect(browser.contexts.count == 2)
+        do {
+            _ = try await call(host, "list_tabs", ["profile_id": try #require(browser.profile).rawValue])
+            Issue.record("A single-tab exception must not allow profile-wide enumeration")
+        } catch let error as PolicyDenial {
+            guard case .denied = error else { Issue.record("Expected policy denial"); return }
+        }
+    }
+
+    @Test("pause is enforced before the page reader is reached and audited as a denial")
+    func pausePreventsDispatch() async throws {
+        let browser = Browser()
+        browser.denied = true
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            _ = try await call(host, "get_page_text", ["tab_id": "si_agent"])
+            Issue.record("Paused access must fail")
+        } catch let error as CooperationError { #expect(error == .paused) }
+        #expect(browser.contexts.isEmpty)
+        #expect(AuditLog.load(from: directory.appendingPathComponent("audit.jsonl")).recent(limit: 1).first?.outcome == .denied)
+    }
+
+    @Test("a transport call from an ended or uninitialized session cannot mint fresh authority")
+    func endedSessionCannotMintAuthority() async throws {
+        let browser = Browser()
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        do {
+            _ = try await Task.detached {
+                try host.call("open_tab", arguments: [:], transport: .stdio,
+                              sessionID: "as_ended", requiresInitializedSession: true)
+            }.value
+            Issue.record("A closed session must not receive a new authority generation")
+        } catch let error as ToolCallError { #expect(error == .sessionEnded) }
+        #expect(browser.contexts.isEmpty)
+    }
+
+    @Test("the stop control closes stdio and revokes its browser authority")
+    func disconnectStopsStdio() async throws {
+        let browser = Browser()
+        let (host, _, directory) = try fixture(browser)
+        let reporter = AgentConversationTests.FakeActivityReporter()
+        host.activityReporter = reporter
+        host.start()
+        defer { host.stop(); try? FileManager.default.removeItem(at: directory) }
+        let client = try UnixSocketListener.connect(path: directory.appendingPathComponent("agent.sock").path,
+                                                     queue: DispatchQueue(label: "cooperation-stop-test"))
+        defer { client.close() }
+        client.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Stop test","version":"1"}}}"#)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while reporter.opened.isEmpty, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(reporter.opened.count == 1)
+        #expect(host.disconnectAllAgentClients() == 1)
+        #expect(!host.isClientConnected)
+        #expect(browser.ended == reporter.opened.map(\.id))
+        #expect(host.disconnectAllAgentClients() == 0)
+    }
+
+    @Test("a replacement stdio session survives the stopped peer closing later")
+    func replacementSurvivesOldPeerClose() async throws {
+        let browser = Browser()
+        let (host, _, directory) = try fixture(browser)
+        let reporter = AgentConversationTests.FakeActivityReporter()
+        host.activityReporter = reporter
+        host.start()
+        defer { host.stop(); try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("agent.sock").path
+        let first = try UnixSocketListener.connect(path: path, queue: DispatchQueue(label: "cooperation-old-peer"))
+        defer { first.close() }
+        first.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"First","version":"1"}}}"#)
+        let clock = ContinuousClock()
+        var deadline = clock.now.advanced(by: .seconds(2))
+        while reporter.opened.count < 1, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(reporter.opened.count == 1)
+        #expect(host.disconnectAllAgentClients() == 1)
+        let replacement = try UnixSocketListener.connect(path: path, queue: DispatchQueue(label: "cooperation-new-peer"))
+        defer { replacement.close() }
+        replacement.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Replacement","version":"1"}}}"#)
+        deadline = clock.now.advanced(by: .seconds(2))
+        while reporter.opened.count < 2, clock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(reporter.opened.count == 2)
+        first.close()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(host.isClientConnected)
+        #expect(host.liveAgentSessionCount == 1)
+        let firstSessionID = try #require(reporter.opened.first).id
+        #expect(reporter.closed == [firstSessionID])
+        #expect(host.disconnectAllAgentClients() == 1)
+        #expect(!host.isClientConnected)
+    }
+}
+
+@Suite("Navigation cannot execute code through its URL")
+struct AgentNavigationSchemeTests {
+    @Test("new input tools validate bounded values and preserve replacement text")
+    func newInputSchemasAreEnforced() {
+        #expect(ToolCatalog.validate("fill", arguments: ["tab_id": "si_1", "handle": "eh_1", "text": ""]) ==
+            .success(["tab_id": "si_1", "handle": "eh_1", "text": ""]))
+        #expect(ToolCatalog.validate("fill", arguments: ["tab_id": "si_1", "handle": "eh_1", "text": "  café 🦀  "]) ==
+            .success(["tab_id": "si_1", "handle": "eh_1", "text": "  café 🦀  "]))
+        for value in ["NaN", "inf", "5001", "-5001"] {
+            guard case .failure = ToolCatalog.validate("scroll", arguments: ["tab_id": "si_1", "delta_y": value]) else {
+                Issue.record("Unbounded scroll value accepted: \(value)"); continue
+            }
+        }
+        guard case .failure = ToolCatalog.validate("press_key", arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "Command+Q"]) else {
+            Issue.record("Browser shortcuts are not page keys"); return
+        }
+    }
+
+    @Test("cooperation tools have explicit capabilities and work text is bounded")
+    func cooperationContractsAreExplicit() {
+        #expect(ToolCatalog.cooperation.map(\.name) == ["get_cooperation", "list_work", "submit_work"])
+        #expect(ToolCatalog.pageActions.map(\.name) == ["fill", "press_key", "scroll", "click_at"])
+        #expect(PolicyEngine.capability(forTool: "get_cooperation") == .readSidebar)
+        #expect(PolicyEngine.capability(forTool: "list_work") == .readSidebar)
+        #expect(PolicyEngine.capability(forTool: "submit_work") == .askUser)
+        for tool in ToolCatalog.pageActions { #expect(PolicyEngine.capability(forTool: tool.name) == .actPage) }
+        guard case .failure = ToolCatalog.validate("submit_work", arguments: ["title": "Result", "summary": String(repeating: "x", count: 32_769)]) else {
+            Issue.record("Oversized work must fail at the wire boundary"); return
+        }
+        guard case .failure = ToolCatalog.validate("submit_work", arguments: ["title": "Result", "summary": "Done", "tab_ids": "[\"pf_personal\"]"]) else {
+            Issue.record("A work artifact must reference tabs, not an entire profile"); return
+        }
+    }
+
+    @Test("both navigation entry points reject executable and external application schemes")
+    func unsafeSchemesAreRefused() {
+        for url in ["javascript:alert(1)", "JaVaScRiPt:void(0)", "chrome://settings", "mailto:person@example.test", "customapp:run"] {
+            for tool in ["navigate", "open_tab"] {
+                let arguments = ["tab_id": "si_example", "url": url]
+                guard case .failure = ToolCatalog.validate(tool, arguments: arguments) else {
+                    Issue.record("\(tool) accepted \(url)"); continue
+                }
+            }
+        }
+    }
+
+    @Test("policy refuses script URLs even for an all-capabilities grant")
+    func policyDefendsBypass() throws {
+        let profile = EngineProfileID.mint()
+        let grant = SessionGrant(capabilities: Set(SessionGrant.Capability.allCases), profileID: profile, transport: .stdio)
+        let request = PolicyRequest(tool: "navigate", capability: .actTabsOwn,
+            targetProfileID: profile, targetURL: try #require(URL(string: "javascript:void(0)")))
+        guard case .deny = PolicyEngine().evaluate(request, grant: grant) else {
+            Issue.record("A script URL must never be admitted as navigation"); return
+        }
+    }
+
+    @Test("supported browser destinations stay available and file still requires its own capability")
+    func ordinaryNavigationAndFileGate() throws {
+        for url in ["https://example.test", "http://localhost:8080", "about:blank", "data:text/html,hello", "file:///tmp/example"] {
+            guard case .success = ToolCatalog.validate("open_tab", arguments: ["url": url]) else {
+                Issue.record("Supported URL was refused: \(url)"); continue
+            }
+        }
+        let profile = EngineProfileID.mint()
+        let request = PolicyRequest(tool: "open_tab", capability: .actTabsOwn,
+            targetURL: try #require(URL(string: "file:///tmp/example")))
+        guard case .deny(let missing, _) = PolicyEngine().evaluate(request, grant: .acting(profileID: profile, transport: .stdio)) else {
+            Issue.record("The existing file boundary must remain enforced"); return
+        }
+        #expect(missing == .navigateFile)
+    }
+}

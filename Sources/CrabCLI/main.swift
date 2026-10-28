@@ -41,6 +41,10 @@ final class MCPClient {
         let semaphore = DispatchSemaphore(value: 0)
         var response: [String: Any]?
         var error: String?
+        /// Set only when the socket closed under a waiting request. Kept separate from `error` because
+        /// a server-sent error and a dropped connection are different facts, and `connect` needs to
+        /// tell them apart to report contention rather than a crash.
+        var closedReason: String?
     }
 
     enum ClientError: Error, CustomStringConvertible {
@@ -128,6 +132,7 @@ final class MCPClient {
             lock.unlock()
             throw ClientError.timeout
         }
+        if let reason = box.closedReason { throw ClientError.closed(reason) }
         if let error = box.error { throw ClientError.server(error) }
         guard let response = box.response,
               let result = response["result"] as? [String: Any]
@@ -172,7 +177,7 @@ final class MCPClient {
         pending = nil
         pendingID = nil
         lock.unlock()
-        box?.error = reason
+        box?.closedReason = reason
         box?.semaphore.signal()
     }
 
@@ -192,10 +197,11 @@ func connect(attempts: Int = 5) -> MCPClient {
             """)
     }
 
-    // The browser accepts one client at a time and refuses the second by closing it. At this layer
-    // that is indistinguishable from a crash, and the field measured the misleading message it
-    // produced ("the browser closed the connection") on two concurrent `crab exec` calls. Retry
-    // briefly: the sibling call is usually a few milliseconds from finishing.
+    // The browser accepts one client at a time and refuses the second by closing it. A refusal is
+    // **not** a crash, and retrying cannot outlast a bridge that holds the socket for hours — so a
+    // closed connection is reported as what it is instead of being retried into a misleading
+    // "the browser closed the connection" (`FIELD-NOTES-4.md` F3). Other failures (a socket that is
+    // not there yet) still get the short backoff, because those can genuinely be a race.
     var lastError: Error?
     for attempt in 1...attempts {
         do {
@@ -203,6 +209,14 @@ func connect(attempts: Int = 5) -> MCPClient {
             try client.initialize()
             return client
         } catch {
+            if let clientError = error as? MCPClient.ClientError, case .closed = clientError {
+                fail("""
+                    the browser is already serving another client — it accepts one connection at a time.
+                      That is almost always a `crab-mcp` bridge (or another `crab`) holding the socket.
+                      Close that client and retry; the browser does not need to be relaunched.
+                      Socket: \(discovery.mcpSocketPath)
+                    """)
+            }
             lastError = error
             if attempt < attempts {
                 Thread.sleep(forTimeInterval: 0.1 * Double(attempt))
@@ -235,7 +249,7 @@ Usage:
 
 The browser must be running. crab talks to the same Unix socket and MCP surface an agent uses.
 It ships no model: the agent is the one you already have.
-The browser accepts one client at a time; concurrent calls are retried briefly.
+The browser accepts one client at a time; a second client is refused by name, not retried.
 """
 
 let replHelp = """

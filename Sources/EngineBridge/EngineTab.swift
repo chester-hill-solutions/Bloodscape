@@ -19,6 +19,8 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// Callers may only add it to a hierarchy and size it. They must not assume its class, or
     /// who created it — the engine may hand back a child view it manages itself.
     var view: NSView { get }
+    /// Changes when a new document starts loading, independently of tab identity.
+    var documentVersion: UInt64 { get }
 
     func load(_ url: URL)
     func reload(ignoringCache: Bool)
@@ -26,6 +28,8 @@ public protocol EngineTab: AnyObject, Identifiable {
     func goBack()
     func goForward()
     func setZoom(_ level: Double)
+    /// Actual page rendering scale (1 = 100%), when the backend can report it.
+    var zoomFactor: Double? { get }
     func toggleDevTools()
 
     /// Finds `text` in the page, in the given direction, or ends a find session when `text` is empty.
@@ -97,6 +101,19 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// invalid JSON, and a caller cannot tell a half-parsed report from a short page.
     func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
 
+    /// A bounded outline of the **top document** — the page's own elements, with the attributes a
+    /// caller needs to write a selector and the box it needs to aim.
+    ///
+    /// The fourth read over the same channel, and the one that makes a canvas-shaped application
+    /// drivable: an editor toolbar, a navigator tree or a properties panel is ordinary DOM, but its
+    /// controls carry no accessible name, so a caller cannot address them by role or handle. An outline
+    /// gives it class names and structure once, and then `wait_for_selector` + `click` act by selector
+    /// instead of by guessed coordinates.
+    ///
+    /// Same framing and same bound rule as ``requestDistilledDOM(maxNodes:timeout:)``: the page stops
+    /// walking at `maxNodes` and says whether it did.
+    func requestDOMOutline(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
+
     /// The page's own list of the elements an agent can act on, or `nil` if it could not be read.
     ///
     /// The **third** read that returns a value, and the first whose purpose is *acting* rather than
@@ -106,13 +123,10 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// report itself, and the report returns over a channel the engine owns — and the framing is the
     /// same ``EngineConsoleReport``.
     ///
-    /// A handle is addressed **by the page** (a `data-crab-h` attribute the script writes), so
-    /// staleness is detected by *absence*: a handle from before a navigation, or from a node a re-render
-    /// replaced, finds no element, and a caller gets a typed error rather than a click at a guessed
-    /// position. There is deliberately no generation counter and no handle registry in our model — the
-    /// DOM is the table. The consequence is worth stating plainly, because it is a limit and not a
-    /// hidden one: **handles are stable only while the DOM is**; a re-render invalidates some of them,
-    /// and the honest response is to re-read.
+    /// The CEF backend uses an opaque document-generation token and a node identity registry.
+    /// Navigating or replacing a node invalidates its handle even when a page copies the old DOM
+    /// attribute. A stale handle returns absence rather than addressing a new node at the old index.
+    /// Other backends must provide the same identity guarantee.
     ///
     /// `maxHandles` bounds the number of elements the script walks, reporting `isTruncated` honestly —
     /// a **count**, exactly as ``requestDistilledDOM(maxNodes:timeout:)``'s bound is, because the answer
@@ -127,18 +141,56 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// correctness step and not an optimisation. What comes back is therefore the page's answer *now*,
     /// not a cached position.
     ///
-    /// The handle is looked up **by equality against the page's own `data-crab-h` attribute**, the same
-    /// address the element read handed out, so a handle whose node a re-render replaced finds nothing
-    /// and this reports *absence* rather than a guessed position. Absence is a *successful read of a
-    /// fact* — it is `EngineElementBoxSlot.found == false`, not a `nil` return; the `nil` return is the
-    /// page not answering at all, which is what ``EngineElementBoxReport`` distinguishes from a handle
-    /// that no longer addresses anything.
+    /// A stale or disconnected handle returns `found == false`. An existing element reports
+    /// visibility, stability, editability and hit-testing separately, so callers can distinguish
+    /// a gone element from one that is present but unsafe to act on.
     ///
     /// The same inversion as the other reads: `evaluateJavaScript` cannot return a value across this
     /// seam, so a script makes the page report itself and the report returns over the console channel
     /// the engine owns. There is no `maxHandles` here and no bound to enforce — the answer is about one
     /// element, so there is nothing to truncate.
     func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport?
+
+    /// Reads the visible node beneath a person's viewport point without moving the page or focus.
+    /// A reported `passage` is text context, not a guessed interactive control.
+    func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport?
+
+    /// Clicks an arbitrary viewport point given in **CSS pixels**.
+    ///
+    /// Separate from ``sendClick(at:clickCount:)`` on purpose: that one takes the native space a view
+    /// reports in, and the point-addressed surface speaks the CSS pixels of the page. Conflating the
+    /// two double-converts, which is exactly how a click aimed at (200,150) once landed at (228,102).
+    ///
+    /// Returns `false` when there is no view to deliver into, so a caller can refuse instead of
+    /// reporting a click that never happened.
+    func sendClick(cssPoint: EnginePoint, clickCount: Int) -> Bool
+
+    /// What the page has beneath a **CSS-pixel** point; the read half of the same addressing.
+    func elementAtPoint(cssPoint: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport?
+
+    /// Moves the pointer over a **CSS-pixel** point without clicking.
+    ///
+    /// A real move, delivered through the same browser-owned input path as a click, and it exists for
+    /// one measured case: chrome that only becomes interactive on hover (a video player's control bar
+    /// is the demo's). An acting verb that finds an element covered can hover it, wait for the page to
+    /// reveal its controls, and re-measure — instead of refusing a button a person could click.
+    ///
+    /// Returns whether the engine accepted the move; delivery is still the page's to observe.
+    func sendPointerMove(cssPoint: EnginePoint) -> Bool
+
+    /// The same move in the view's **native** space, which is the space an element box is reported in.
+    func sendPointerMove(at point: EnginePoint) -> Bool
+
+    /// The pixels this tab is currently showing, as PNG bytes.
+    ///
+    /// This is the `EngineTab` pixel-capture verb that `.plan/design-1-surface.md` §C names as the
+    /// gating condition for region capture, and the missing half of "an agent can see the surface it
+    /// is acting on". It captures the **page viewport only** — never the app's own chrome — because
+    /// that is what the engine owns.
+    ///
+    /// `nil` means this backend cannot produce pixels (or the tab has no view), never "the page was
+    /// blank": a blank capture is an image, and the two must stay distinguishable.
+    func capturePNG(timeout: Duration) async -> Data?
 
     /// What `document.querySelector(selector)` currently matches, or `nil` if the page did not answer.
     ///
@@ -172,10 +224,22 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// input path should not have to write a method that lies.
     func sendKey(_ event: EngineKeyEvent)
 
+    /// Inserts text through the native text-input path, preserving Unicode grapheme clusters.
+    /// This does not synthesize keyboard shortcuts; use `sendKey` for control keys.
+    func insertText(_ text: String)
+
+    /// Selects the contents of the focused editable field through the native input path.
+    func selectAllText()
+
+    /// Sends a wheel event to the center of this browser. Positive deltas move right/down.
+    /// `true` means input was submitted, not that the document necessarily moved.
+    func scroll(by delta: EnginePoint) -> Bool
+
     /// Sends a left-button click at a point in the page's viewport.
     ///
-    /// `point` is in the same space `getBoundingClientRect()` reports — CSS pixels, top-left origin —
-    /// so a caller takes a box's centre and passes it straight through. A click is one **press and
+    /// `point` uses content-view points with a top-left origin, including page zoom, as returned by
+    /// this engine's geometry reads. A caller takes a box's centre and passes it straight through.
+    /// A click is one **press and
     /// release** at that point, and `clickCount` says how many clicks the pair represents: a single click
     /// is `1`, and a double-click is one call with `2` (not two calls), which is how the page's own
     /// `detail`/`dblclick` sees it. A caller that wants two separate clicks makes two calls.
@@ -184,6 +248,14 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// page sees something a person could have done rather than a scripted one. The default is a no-op;
     /// see the extension.
     func sendClick(at point: EnginePoint, clickCount: Int)
+
+    /// Waits for engine-local page activation before programmatic input. Callers must revalidate
+    /// document identity and authority after awaiting. Other backends default to immediate readiness.
+    func beginProgrammaticInput(timeout: Duration) async -> Bool
+
+    /// Ends any engine-local page activation used for programmatic input. Call at person handback
+    /// and authority revocation boundaries. It never moves native window focus; default is a no-op.
+    func endProgrammaticInput()
 
     func close()
 }
@@ -211,6 +283,8 @@ public struct EnginePageText: Sendable, Equatable {
 }
 
 extension EngineTab {
+    public var zoomFactor: Double? { nil }
+    public var documentVersion: UInt64 { 0 }
     /// Default: **this backend cannot read a page**, and says so by returning `nil`.
     ///
     /// A default rather than a requirement, for the same reason ``EngineTabDelegate``'s members have
@@ -226,6 +300,9 @@ extension EngineTab {
     /// existing conformer — including the test double — keeps compiling while being honest about what it
     /// can do. The CEF backend overrides it; see `CefEngineTab`.
     public func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? { nil }
+
+    /// Default: **this backend cannot outline a document**, and says so by returning `nil`.
+    public func requestDOMOutline(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? { nil }
 
     /// Default: **this backend cannot list a page's elements**, and says so by returning `nil`.
     ///
@@ -245,6 +322,8 @@ extension EngineTab {
     /// the distinct, successful answer described on the requirement.
     public func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? { nil }
 
+    public func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? { nil }
+
     /// Default: **this backend cannot match a selector**, and says so by returning `nil`.
     ///
     /// A default rather than a requirement, for the same reason every read above has one: a backend
@@ -262,8 +341,49 @@ extension EngineTab {
     /// that claims to have happened. The CEF backend overrides it; see `CefEngineTab`.
     public func sendKey(_ event: EngineKeyEvent) {}
 
+    public func insertText(_ text: String) {
+        for character in text {
+            sendKey(EngineKeyEvent(kind: .keyDown, character: String(character), modifiers: []))
+            sendKey(EngineKeyEvent(kind: .keyUp, character: String(character), modifiers: []))
+        }
+    }
+
+    public func selectAllText() {
+        sendKey(EngineKeyEvent(kind: .keyDown, character: "a", nativeKeyCode: 0, modifiers: [.command]))
+        sendKey(EngineKeyEvent(kind: .keyUp, character: "a", nativeKeyCode: 0, modifiers: [.command]))
+    }
+
+    public func scroll(by delta: EnginePoint) -> Bool { false }
+
     /// Default: **this backend cannot send input**, so the click is dropped. See ``sendKey(_:)``.
     public func sendClick(at point: EnginePoint, clickCount: Int) {}
+
+    /// Default: translate to the native-space verb, which is what a backend that only understands one
+    /// space should do — and report `true`, because a backend without a view has nothing to refuse
+    /// with. The CEF backend overrides both halves and answers honestly.
+    public func sendClick(cssPoint: EnginePoint, clickCount: Int) -> Bool {
+        sendClick(at: cssPoint, clickCount: clickCount)
+        return true
+    }
+    public func elementAtPoint(cssPoint: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? {
+        await requestElementAtPoint(cssPoint, timeout: timeout)
+    }
+
+    /// Default: this backend cannot move a pointer; an acting verb's hover-and-retry simply sees the
+    /// same non-actionable box again and refuses with its reason.
+    public func sendPointerMove(cssPoint: EnginePoint) -> Bool { false }
+
+    /// Default: a backend with one coordinate space treats the native point as the CSS one, exactly as
+    /// ``sendClick(at:clickCount:)`` does.
+    public func sendPointerMove(at point: EnginePoint) -> Bool { sendPointerMove(cssPoint: point) }
+
+    /// Default: **this backend has no pixels to give**, and says so with `nil` rather than returning
+    /// an empty image that a caller would have to guess about.
+    public func capturePNG(timeout: Duration) async -> Data? { nil }
+
+    public func beginProgrammaticInput(timeout: Duration) async -> Bool { true }
+
+    public func endProgrammaticInput() {}
 
     /// Default: **this backend cannot search a page**, so this does nothing.
     ///
@@ -422,11 +542,54 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
         }
     }
 
+    /// One element in a bounded outline of the top document.
+    ///
+    /// `classes` is the element's `class` attribute verbatim, not a list: it is what a caller needs to
+    /// *write a selector*, and splitting it would lose the order the page wrote. `text` is the element's
+    /// own rendered text, trimmed and short — enough to recognise a control, never a page dump.
+    public struct OutlineNode: Sendable, Equatable, Decodable {
+        public var depth: Int
+        public var tag: String
+        public var id: String?
+        public var classes: String?
+        public var role: String?
+        public var label: String?
+        public var text: String?
+        public var x: Double
+        public var y: Double
+        public var width: Double
+        public var height: Double
+
+        public init(
+            depth: Int, tag: String, id: String? = nil, classes: String? = nil,
+            role: String? = nil, label: String? = nil, text: String? = nil,
+            x: Double = 0, y: Double = 0, width: Double = 0, height: Double = 0
+        ) {
+            self.depth = depth
+            self.tag = tag
+            self.id = id
+            self.classes = classes
+            self.role = role
+            self.label = label
+            self.text = text
+            self.x = x
+            self.y = y
+            self.width = width
+            self.height = height
+        }
+    }
+
     public var title: String
     public var lang: String?
     public var url: String?
     public var headings: [Heading]
     public var links: [Link]
+    /// The document outline, present only for a read that asked for it.
+    ///
+    /// `get_distilled_dom` never populates it and `get_dom_outline` never populates `headings`/`links`:
+    /// they are two questions with two bounds, sharing one report shape so the transport, the nonce
+    /// handling and the untrusted-JSON rules stay in one place.
+    public var outline: [OutlineNode]?
     /// How many structural nodes the page considered before it stopped — at most the requested bound.
     public var nodeCount: Int
     /// Whether the page had more structure than the bound allowed, so `headings` and `links` are a
@@ -442,6 +605,7 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
         url: String?,
         headings: [Heading],
         links: [Link],
+        outline: [OutlineNode]? = nil,
         nodeCount: Int,
         isTruncated: Bool
     ) {
@@ -450,12 +614,13 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
         self.url = url
         self.headings = headings
         self.links = links
+        self.outline = outline
         self.nodeCount = nodeCount
         self.isTruncated = isTruncated
     }
 
     enum CodingKeys: String, CodingKey {
-        case title, lang, url, headings, links
+        case title, lang, url, headings, links, outline
         case nodeCount = "node_count"
         case isTruncated = "is_truncated"
     }
@@ -534,12 +699,9 @@ public struct EngineDistilledDOMReport: Sendable, Equatable {
 ///
 /// The counterpart of ``EngineDistilledDOM`` for *acting* rather than reading: where that carries the
 /// page's shape, this carries the elements a caller could click or type into, each with the handle the
-/// page assigned it. A handle is the page's own address for an element — the script writes
-/// `data-crab-h="<n>"` onto it and reports the same token — which is what makes staleness *detectable*:
-/// a handle whose node a re-render replaced finds no element, and a later `click` gets a typed error
-/// rather than acting at a guessed position. There is deliberately no generation counter and no handle
-/// registry here: the DOM is the table, so there is nothing to keep in sync and nothing to go stale on
-/// our side.
+/// page reports. A document-generation token and a node registry prevent a later document or a
+/// replacement node from reusing an old handle. A stale handle produces a typed error rather than
+/// a click at a guessed position.
 ///
 /// Handles are **stable only while the DOM is.** A re-render invalidates some of them, and the honest
 /// response is to re-read — so a caller that caches handles across a mutation is relying on something
@@ -551,8 +713,7 @@ public struct EngineDistilledDOMReport: Sendable, Equatable {
 public struct EngineElementHandles: Sendable, Equatable, Decodable {
     /// One addressable element.
     public struct Element: Sendable, Equatable, Decodable {
-        /// The page's own address for this element (`data-crab-h`), which a later `click`/`type_text`
-        /// resolves back to an element. An opaque token, not a count — hence a `String`.
+        /// An opaque, document-scoped node identity resolved by a later click or text insertion.
         public var handle: String
         /// The element's role, derived from tag/`type`/`role` by a small documented mapping.
         public var role: String
@@ -573,8 +734,8 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
         }
     }
 
-    /// A viewport rectangle, from `getBoundingClientRect()`: what a later click needs to aim a real
-    /// mouse event.
+    /// A viewport rectangle normalized from renderer geometry to content-view points, including page
+    /// zoom and using a top-left origin. Native input and overlays consume it without further scaling.
     public struct Box: Sendable, Equatable, Decodable {
         public var x: Double
         public var y: Double
@@ -667,17 +828,38 @@ public struct EngineElementHandlesReport: Sendable, Equatable {
 /// answer must be current rather than cached — the page answers in the same walk that resolves the
 /// handle, so there is no window between resolving and measuring.
 ///
-/// `box` is the `getBoundingClientRect()` rectangle, the same shape ``EngineElementHandles/Box`` is, and
+/// `box` is the renderer rectangle normalized to content-view points including page zoom, the same
+/// shape ``EngineElementHandles/Box`` is, and
 /// reuse rather than a parallel type is deliberate: a second rectangle type would be a second place for
 /// "which corner is the origin" to be answered differently.
 public struct EngineElementBox: Sendable, Equatable {
     public var role: String
     public var box: EngineElementHandles.Box
+    public var isVisible: Bool
+    public var isEnabled: Bool
+    public var isEditable: Bool
+    public var receivesEvents: Bool
+    public var isStable: Bool
 
-    public init(role: String, box: EngineElementHandles.Box) {
+    public init(role: String, box: EngineElementHandles.Box, isVisible: Bool = true,
+                isEnabled: Bool = true, isEditable: Bool? = nil,
+                receivesEvents: Bool = true, isStable: Bool = true) {
         self.role = role
         self.box = box
+        self.isVisible = isVisible
+        self.isEnabled = isEnabled
+        self.isEditable = isEditable ?? (role == "textbox")
+        self.receivesEvents = receivesEvents
+        self.isStable = isStable
     }
+
+    public var isActionable: Bool {
+        isVisible && isEnabled && receivesEvents && isStable
+            && box.x.isFinite && box.y.isFinite && box.width.isFinite && box.height.isFinite
+            && box.width > 0 && box.height > 0
+    }
+
+    public var canType: Bool { isActionable && isEditable }
 }
 
 /// The body of a box re-derivation: whether the page found the handle, and what it found.
@@ -702,11 +884,39 @@ public struct EngineElementBoxSlot: Sendable, Equatable, Decodable {
     public var role: String?
     /// The element's viewport rectangle, when it was found.
     public var box: EngineElementHandles.Box?
+    public var isVisible: Bool
+    public var isEnabled: Bool
+    public var isEditable: Bool
+    public var receivesEvents: Bool
+    public var isStable: Bool
 
-    public init(found: Bool, role: String? = nil, box: EngineElementHandles.Box? = nil) {
+    public init(found: Bool, role: String? = nil, box: EngineElementHandles.Box? = nil,
+                isVisible: Bool = true, isEnabled: Bool = true, isEditable: Bool? = nil,
+                receivesEvents: Bool = true, isStable: Bool = true) {
         self.found = found
         self.role = role
         self.box = box
+        self.isVisible = isVisible
+        self.isEnabled = isEnabled
+        self.isEditable = isEditable ?? (role == "textbox")
+        self.receivesEvents = receivesEvents
+        self.isStable = isStable
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case found, role, box, isVisible, isEnabled, isEditable, receivesEvents, isStable
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        found = try container.decode(Bool.self, forKey: .found)
+        role = try container.decodeIfPresent(String.self, forKey: .role)
+        box = try container.decodeIfPresent(EngineElementHandles.Box.self, forKey: .box)
+        isVisible = try container.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        isEditable = try container.decodeIfPresent(Bool.self, forKey: .isEditable) ?? (role == "textbox")
+        receivesEvents = try container.decodeIfPresent(Bool.self, forKey: .receivesEvents) ?? true
+        isStable = try container.decodeIfPresent(Bool.self, forKey: .isStable) ?? true
     }
 
     /// The element as an addressable value, or `nil` for a handle that addresses nothing clickable.
@@ -715,7 +925,9 @@ public struct EngineElementBoxSlot: Sendable, Equatable, Decodable {
     /// two ways by two callers: it is an absence, here as it is in the script.
     public var element: EngineElementBox? {
         guard found, let box else { return nil }
-        return EngineElementBox(role: role ?? "", box: box)
+        return EngineElementBox(role: role ?? "", box: box, isVisible: isVisible,
+                                isEnabled: isEnabled, isEditable: isEditable,
+                                receivesEvents: receivesEvents, isStable: isStable)
     }
 }
 
@@ -903,6 +1115,11 @@ public protocol EngineTabDelegate: AnyObject {
     /// nonce and no waiter. The default is a no-op — a backend that never reports a selection is not
     /// claiming one exists.
     func engineTab(_ tab: any EngineTab, didChangeSelection selection: EngineSelection?)
+
+    /// Whether a person's page context menu may offer Ask agent. Default is false.
+    func engineTab(_ tab: any EngineTab, shouldOfferAskAgent request: EngineContextMenuRequest) -> Bool
+    /// The person selected Ask agent; the product decides how to collect and display that request.
+    func engineTab(_ tab: any EngineTab, didRequestAskAgent request: EngineContextMenuRequest)
 }
 
 extension EngineTabDelegate {
@@ -938,4 +1155,6 @@ extension EngineTabDelegate {
 
     public func engineTab(_ tab: any EngineTab, didUpdateDownload download: EngineDownload) {}
     public func engineTab(_ tab: any EngineTab, didChangeSelection selection: EngineSelection?) {}
+    public func engineTab(_ tab: any EngineTab, shouldOfferAskAgent request: EngineContextMenuRequest) -> Bool { false }
+    public func engineTab(_ tab: any EngineTab, didRequestAskAgent request: EngineContextMenuRequest) {}
 }

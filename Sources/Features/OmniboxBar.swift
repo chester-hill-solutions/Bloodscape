@@ -1,6 +1,7 @@
 import AppKit
 import BaseKit
 import SwiftUI
+import UI
 
 /// The address bar.
 ///
@@ -50,10 +51,11 @@ public struct OmniboxBar: View {
                 // `https` earns the lock (see `Omnibox.isSecure`).
                 Image(systemName: isSecure ? "lock.fill" : "globe")
                     .font(.system(size: 11))
-                    .foregroundStyle(isSecure ? .secondary : .tertiary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                     .help(isSecure ? "Secure connection" : "Not a secure connection")
 
                 TextField("Search or enter address", text: $controller.omniboxText)
+                    .accessibilityLabel("Search or enter address")
                     .textFieldStyle(.plain)
                     .focused($isOmniboxFocused)
                     .onSubmit { controller.submitOmnibox() }
@@ -91,7 +93,7 @@ public struct OmniboxBar: View {
                 Button("Settings…") { controller.perform(CommandID("cmd.preferences")) }
             } label: {
                 Image(systemName: "ellipsis")
-                    .frame(width: 22)
+                    .frame(width: 24, height: 24)
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -164,7 +166,7 @@ public struct OmniboxBar: View {
             controller.perform(CommandID(command))
         } label: {
             Image(systemName: symbol)
-                .frame(width: 22)
+                .frame(width: 24, height: 24).contentShape(Rectangle())
                 .foregroundStyle(enabled ? .primary : .tertiary)
         }
         .disabled(!enabled)
@@ -199,7 +201,7 @@ public struct OmniboxBar: View {
                         .foregroundStyle(context.hasActiveTab ? .primary : .tertiary)
                 }
             }
-            .frame(width: 18, height: 18)
+            .frame(width: 24, height: 24).contentShape(Rectangle())
         }
         .disabled(!context.hasActiveTab)
         .help(loading ? "Stop loading" : "Reload")
@@ -222,7 +224,7 @@ public struct OmniboxBar: View {
             controller.perform(CommandID(command))
         } label: {
             Image(systemName: symbol)
-                .frame(width: 22)
+                .frame(width: 24, height: 24).contentShape(Rectangle())
                 .foregroundStyle(enabled ? .primary : .tertiary)
         }
         .disabled(!enabled)

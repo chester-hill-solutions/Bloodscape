@@ -1,6 +1,7 @@
 import AppKit
 import BaseKit
 import SwiftUI
+import UI
 
 /// The sidebar: spaces, and their items in three tiers.
 ///
@@ -44,11 +45,14 @@ public struct SidebarView: View {
                 Spacer()
                 Text("No space")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                     .frame(maxWidth: .infinity)
                 Spacer()
             }
 
+            // The agent surface is pinned, not scrolled with the tabs: it is a place you return to
+            // while working, and it must not move when tabs reorder.
+            CooperationSection(controller: controller)
             Divider()
             footer
         }
@@ -102,7 +106,7 @@ public struct SidebarView: View {
 
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(ChromeColors.secondaryText)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -133,7 +137,7 @@ public struct SidebarView: View {
                         controller.select(item: item.id)
                     } label: {
                         SidebarIcon(controller: controller, item: item)
-                            .frame(width: 22, height: 22)
+                            .frame(width: 24, height: 24)
                             .background(
                                 controller.activePane?.itemID == item.id
                                     ? Color.accentColor.opacity(0.14)
@@ -159,7 +163,7 @@ public struct SidebarView: View {
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(ChromeColors.secondaryText)
                             .frame(width: 18, height: 22)
                     }
                     .menuStyle(.borderlessButton)
@@ -181,7 +185,7 @@ public struct SidebarView: View {
         if !items.isEmpty {
             Text(title.uppercased())
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(ChromeColors.secondaryText)
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
                 .padding(.bottom, 3)
@@ -218,26 +222,41 @@ public struct SidebarView: View {
     /// switches to the agent's space first — the model will not render an agent tab in the user's
     /// profile, so viewing it *is* going there.
     ///
-    /// Hidden until the agent opens something, so an unused agent surface costs no space.
+    /// **Collapsed until a person opens it** (D1/D2). The header is a content-free count — the literal
+    /// "AGENT" and a number — and the rows come from `agentSectionItems`, which is empty while the
+    /// group is closed. So an agent opening a tab adds no title to the person's screen; only the count
+    /// changes. Hidden entirely until the agent opens something, so an unused surface costs no space.
     @ViewBuilder
     private var agentSection: some View {
         if let agentSpaceID = controller.agentSpaceID,
            let agentSpace = controller.workspace.space(agentSpaceID),
            !agentSpace.allItems.isEmpty {
-            HStack(spacing: 4) {
-                Text("AGENT")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                Text("\(agentSpace.allItems.count)")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                Spacer(minLength: 0)
+            Button {
+                controller.toggleAgentSection()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: controller.isAgentSectionExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .frame(width: 8)
+                    Text("AGENT")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                    Text("\(controller.agentItemCount)")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 12)
+                .padding(.bottom, 3)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 12)
-            .padding(.bottom, 3)
+            .buttonStyle(.plain)
+            .help(controller.agentSectionLabel)
+            .accessibilityLabel(controller.agentSectionLabel)
 
-            ForEach(agentSpace.allItems) { item in
+            ForEach(controller.agentSectionItems) { item in
                 agentRow(item, spaceID: agentSpaceID)
             }
         }
@@ -245,10 +264,12 @@ public struct SidebarView: View {
 
     /// A row in the agent's group. It uses the accent tint rather than the user's neutral row, and a
     /// dot marks the tab the agent is working on — live while a tool call is **in flight**
-    /// (`isAgentActive`), and otherwise where it last acted (`agentCursor`). Those are two different
-    /// facts and both are worth the dot: "it is doing something here now" and "it did something here".
+    /// (`isAgentActive`), and otherwise where it last acted (`agentLastActedItemID`). Those are two
+    /// different facts and both are worth the dot: "it is doing something here now" and "it did something
+    /// here". The dot reads the **last-acted** mark rather than the ring, because the ring is confined to
+    /// the active agent space (D7) and this dot is the signal that has to survive the person leaving.
     private func agentRow(_ item: SidebarItem, spaceID: SpaceID) -> some View {
-        let isLive = controller.agentCursor?.itemID == item.id
+        let isLive = controller.agentLastActedItemID == item.id
             || controller.isAgentActive(itemID: item.id)
 
         return Button {
@@ -265,7 +286,7 @@ public struct SidebarView: View {
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
 
                 Spacer(minLength: 4)
 
@@ -294,10 +315,10 @@ public struct SidebarView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("No tabs yet")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                 Text("⌘T opens one")
                     .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(ChromeColors.secondaryText)
             }
             .padding(.horizontal, 10)
             .padding(.top, 14)
@@ -317,7 +338,7 @@ public struct SidebarView: View {
                     .font(.system(size: 12))
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(ChromeColors.secondaryText)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
@@ -380,7 +401,7 @@ public struct SidebarView: View {
             }
         }
         .font(.system(size: 11))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(ChromeColors.secondaryText)
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
     }
@@ -413,6 +434,9 @@ private struct SidebarRow: View {
             controller.select(item: item.id)
         } label: {
             HStack(spacing: 7) {
+                PaneDragHandle(spaceID: controller.workspace.spaceContaining(item: item.id)?.id.rawValue ?? "",
+                               itemID: item.id.rawValue, title: controller.displayTitle(for: item))
+                    .frame(width: 24, height: 24)
                 SidebarIcon(controller: controller, item: item)
 
                 Text(controller.displayTitle(for: item))
@@ -449,35 +473,27 @@ private struct SidebarRow: View {
         // reveal command has a specific row to bring into view.
         .id(item.id)
         .onHover { hovering = $0 }
-        // Drag to reorder — or to move between tiers. The destination is computed from the row the
-        // item is dropped on (insert it *above* that row), and the whole gesture becomes one edit
-        // because the move is performed once here rather than on every hovered row.
-        .draggable(item.id.rawValue)
-        .dropDestination(for: String.self) { dropped, _ in
-            guard let raw = dropped.first,
-                  let space = controller.activeSpace,
-                  let targetIndex = space.items(in: tier).firstIndex(where: { $0.id == item.id })
-            else { return false }
-
-            // Direction-aware, so a downward drag can actually land lower: dragging *down* puts the
-            // item after the hovered row, dragging *up* puts it before. Without this, "insert before
-            // the target" makes every downward drag a no-op — the item is already before it.
-            let sourceID = SidebarItemID(rawValue: raw)
-            let sourceTier = space.tier(of: sourceID)
-            let sourceIndex = sourceTier.flatMap { tier in
-                space.items(in: tier).firstIndex(where: { $0.id == sourceID })
-            }
-            let destination = (sourceTier == tier && (sourceIndex ?? 0) < targetIndex)
-                ? targetIndex + 1
-                : targetIndex
-
-            return controller.move(itemID: sourceID, to: tier, at: destination)
-        } isTargeted: { isDropTarget = $0 }
-        .overlay(alignment: .top) {
-            if isDropTarget {
-                Rectangle().fill(Color.accentColor).frame(height: 2)
-            }
+        .overlay {
+            PaneDropTarget(accepts: { payload in
+                payload.spaceID == controller.activeSpace?.id.rawValue
+                    && controller.activeSpace?.item(SidebarItemID(rawValue: payload.itemID)) != nil
+                    && payload.itemID != item.id.rawValue
+            }, onUpdate: { _, _ in isDropTarget = true }, onExit: { isDropTarget = false },
+            onDrop: { payload, _, _ in
+                guard let space = controller.activeSpace,
+                      payload.spaceID == space.id.rawValue,
+                      let targetIndex = space.items(in: tier).firstIndex(where: { $0.id == item.id }) else { return false }
+                let sourceID = SidebarItemID(rawValue: payload.itemID)
+                let sourceTier = space.tier(of: sourceID)
+                let sourceIndex = sourceTier.flatMap { tier in space.items(in: tier).firstIndex(where: { $0.id == sourceID }) }
+                let destination = sourceTier == tier && (sourceIndex ?? 0) < targetIndex ? targetIndex + 1 : targetIndex
+                return controller.move(itemID: sourceID, to: tier, at: destination)
+            })
         }
+        .overlay(alignment: .top) {
+            if isDropTarget { Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false) }
+        }
+        .onChange(of: PaneDragSession.shared.item) { _, item in if item == nil { isDropTarget = false } }
         .overlay(alignment: .trailing) {
             if showClose {
                 Button {
@@ -485,8 +501,8 @@ private struct SidebarRow: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 16)
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

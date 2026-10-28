@@ -108,6 +108,27 @@ struct CefEngineKeyEventTests {
         let built = try build(seam(.keyDown, character: "é", nativeKeyCode: 0))
         #expect(built.keyCode == 0)
     }
+
+    @Test("native key text retains every UTF-16 unit of emoji and combining graphemes")
+    func unicodeTextIsNotTruncatedToOneCodeUnit() throws {
+        for text in ["🦀", "e\u{301}", "👨‍👩‍👧‍👦", "中文"] {
+            let event = try build(seam(.keyDown, character: text, nativeKeyCode: 0))
+            #expect(event.characters == text)
+            #expect(event.characters?.utf16.count == text.utf16.count)
+        }
+    }
+
+    @Test("scroll construction preserves both pixel axes and rejects unsafe numeric values")
+    func scrollConstruction() throws {
+        let event = try #require(CefEngineTab.scrollEvent(for: EnginePoint(x: 40, y: 120)))
+        #expect(event.type == .scrollWheel)
+        let cgEvent = try #require(event.cgEvent)
+        #expect(cgEvent.getDoubleValueField(.scrollWheelEventPointDeltaAxis1) == -120)
+        #expect(cgEvent.getDoubleValueField(.scrollWheelEventPointDeltaAxis2) == -40)
+        #expect(CefEngineTab.scrollEvent(for: EnginePoint(x: .nan, y: 0)) == nil)
+        #expect(CefEngineTab.scrollEvent(for: EnginePoint(x: 0, y: .infinity)) == nil)
+        #expect(CefEngineTab.scrollEvent(for: EnginePoint(x: 0, y: 100_001)) == nil)
+    }
 }
 
 /// The **mechanism** behind the chosen path: an `NSEvent` handed to the window reaches the first

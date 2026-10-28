@@ -1,6 +1,6 @@
 import Foundation
 
-/// A point in a page's own coordinate space.
+/// A point in the browser content view's logical coordinate space, with a top-left origin.
 ///
 /// A plain pair rather than `CGPoint`, and the reason is the seam's rule rather than taste. The seam
 /// already tolerates AppKit for *views* — a real `NSView` crosses it, because an engine has to render
@@ -9,9 +9,9 @@ import Foundation
 /// seam's geometry is testable without one, and it keeps the CEF-free rule easy to state rather than
 /// needing an exception for "just this one AppKit type".
 ///
-/// The units are whatever the page reports: `getBoundingClientRect()` is CSS pixels with a top-left
-/// origin, which is also the space CEF's off-screen input takes, so a box from an element read and a
-/// click at its centre are the same space by construction rather than by conversion.
+/// Geometry returned by EngineTab is normalized to view points, including page zoom. Backends convert
+/// renderer CSS pixels at the seam; callers can send a reported box's center straight to native input
+/// or draw an overlay there. Backing-store pixels and Retina scale do not change these logical units.
 public struct EnginePoint: Sendable, Equatable {
     public var x: Double
     public var y: Double

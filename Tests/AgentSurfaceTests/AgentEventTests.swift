@@ -206,14 +206,32 @@ struct AgentEventTests {
         return (stream, descriptors[1])
     }
 
+    private static func tabClosed(profile: EngineProfileID = .mint(),
+                                  tab: String = "si_event") -> AgentEvent {
+        .tabClosed(TabClosedEvent(
+            tabID: SidebarItemID(rawValue: tab),
+            spaceID: SpaceID(rawValue: "sp_event"),
+            profileID: profile
+        ))
+    }
+
     private static func readSome(_ fd: Int32, seconds: TimeInterval = 1) -> String {
-        var timeout = timeval(tv_sec: Int(seconds), tv_usec: 0)
-        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        // `SO_RCVTIMEO` is not dependable on these AF_UNIX sockets — it can leave `read` blocked
+        // forever, and an assertion about "nothing should arrive" then hangs the whole suite while
+        // holding SwiftPM's build lock. `poll` makes the bound explicit.
         var out = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
+        let deadline = Date().addingTimeInterval(seconds)
         while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { break }
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&descriptor, 1, Int32(remaining * 1000)) > 0 else { break }
             let count = Darwin.read(fd, &chunk, chunk.count)
-            if count > 0 { out.append(contentsOf: chunk[0..<count]); continue }
+            if count > 0 {
+                out.append(contentsOf: chunk[0..<count])
+                continue
+            }
             break
         }
         return String(data: out, encoding: .utf8) ?? ""
@@ -227,10 +245,116 @@ struct AgentEventTests {
         broadcaster.subscribe(sessionID: "ms_1", stream: a.stream)
         broadcaster.subscribe(sessionID: "ms_2", stream: b.stream)
         #expect(broadcaster.openStreamCount == 2)
+        #expect(broadcaster.subscribedSessionCount == 2)
 
-        broadcaster.publish("event: message\ndata: {\"x\":1}\n\n")
-        #expect(Self.readSome(a.peer).contains("\"x\":1"))
-        #expect(Self.readSome(b.peer).contains("\"x\":1"))
+        broadcaster.publish(Self.tabClosed())
+        #expect(Self.readSome(a.peer).contains("notifications/crab/tab_closed"))
+        #expect(Self.readSome(b.peer).contains("notifications/crab/tab_closed"))
+    }
+
+    @Test("a targetless publish also reaches a stdio session, in the stdio framing")
+    func publishReachesAChannel() throws {
+        var descriptors: [Int32] = [-1, -1]
+        try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0)
+        let channel = UnixSocketChannel(fd: descriptors[0],
+                                        queue: DispatchQueue(label: "crab.test.event-channel"))
+        defer { channel.close(); Darwin.close(descriptors[1]) }
+        let broadcaster = AgentEventBroadcaster()
+        broadcaster.subscribe(sessionID: "as_1", channel: channel)
+
+        broadcaster.publish(Self.tabClosed())
+        let received = Self.readSome(descriptors[1])
+        #expect(received.contains("notifications/crab/tab_closed"), "a connected stdio session was not told")
+        #expect(!received.contains("event: message"), "stdio must not receive SSE's envelope")
+        #expect(received.hasSuffix("\n"), "the socket speaks newline-delimited JSON-RPC")
+    }
+
+    @Test("targeted delivery reaches one session and never its neighbour, on either transport")
+    func targetedDeliveryIsPerSession() throws {
+        var descriptors: [Int32] = [-1, -1]
+        try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0)
+        let channel = UnixSocketChannel(fd: descriptors[0],
+                                        queue: DispatchQueue(label: "crab.test.targeted-channel"))
+        defer { channel.close(); Darwin.close(descriptors[1]) }
+        let streamed = streamPair(); defer { Darwin.close(streamed.peer) }
+
+        let broadcaster = AgentEventBroadcaster()
+        broadcaster.subscribe(sessionID: "as_stdio", channel: channel)
+        broadcaster.subscribe(sessionID: "ms_sse", stream: streamed.stream)
+
+        broadcaster.publish(Self.tabClosed(tab: "si_only_stdio"), to: "as_stdio")
+        #expect(Self.readSome(descriptors[1]).contains("si_only_stdio"))
+        #expect(Self.readSome(streamed.peer, seconds: 0.3) == "",
+                "a targeted event must not leak to another connected session")
+
+        broadcaster.publish(Self.tabClosed(tab: "si_only_sse"), to: "ms_sse")
+        #expect(Self.readSome(streamed.peer).contains("si_only_sse"))
+        #expect(Self.readSome(descriptors[1], seconds: 0.3) == "")
+    }
+
+    @Test("ending HTTP sessions closes streams and leaves a connected stdio session subscribed")
+    func streamTeardownDoesNotReachStdio() throws {
+        var descriptors: [Int32] = [-1, -1]
+        try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0)
+        let channel = UnixSocketChannel(fd: descriptors[0],
+                                        queue: DispatchQueue(label: "crab.test.teardown-channel"))
+        defer { channel.close(); Darwin.close(descriptors[1]) }
+        let streamed = streamPair(); defer { Darwin.close(streamed.peer) }
+        let broadcaster = AgentEventBroadcaster()
+        broadcaster.subscribe(sessionID: "as_stdio", channel: channel)
+        broadcaster.subscribe(sessionID: "ms_sse", stream: streamed.stream)
+
+        broadcaster.unsubscribeAllStreams()
+
+        #expect(broadcaster.openStreamCount == 0)
+        #expect(broadcaster.subscribedSessionCount == 1, "tier 2 teardown evicted a tier-1 session")
+        broadcaster.publish(Self.tabClosed(tab: "si_after_http_stop"))
+        #expect(Self.readSome(descriptors[1]).contains("si_after_http_stop"))
+        #expect(Self.readSome(streamed.peer) == "", "the stream should have been closed")
+    }
+
+    @Test("a person-turn nudge is framed for the session's transport")
+    func notificationFramingFollowsTransport() throws {
+        var descriptors: [Int32] = [-1, -1]
+        try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0)
+        let channel = UnixSocketChannel(fd: descriptors[0],
+                                        queue: DispatchQueue(label: "crab.test.notification-channel"))
+        defer { channel.close(); Darwin.close(descriptors[1]) }
+        let streamed = streamPair(); defer { Darwin.close(streamed.peer) }
+        let broadcaster = AgentEventBroadcaster()
+        broadcaster.subscribe(sessionID: "as_stdio", channel: channel)
+        broadcaster.subscribe(sessionID: "ms_sse", stream: streamed.stream)
+        let json = PersonTurnWire.notification(turnID: "pt_1")
+
+        broadcaster.publish(notification: json, to: "as_stdio")
+        broadcaster.publish(notification: json, to: "ms_sse")
+
+        let stdioLine = Self.readSome(descriptors[1])
+        #expect(stdioLine.contains("\"method\":\"notifications/crab/person_turn\""))
+        #expect(!stdioLine.contains("event: message"))
+        let sseFrame = Self.readSome(streamed.peer)
+        #expect(sseFrame.contains("event: message") && sseFrame.contains("\"pt_1\""))
+    }
+
+    @Test("an event published before socket handoff is delivered after attachment")
+    func publishBeforeAttachmentIsBuffered() throws {
+        var descriptors: [Int32] = [-1, -1]
+        try #require(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0)
+        let stream = HTTPEventStream(queue: DispatchQueue(label: "crab.test.pending-event"),
+            heartbeat: 60, maxLifetime: 60)
+        defer { stream.close(); Darwin.close(descriptors[1]) }
+        let broadcaster = AgentEventBroadcaster()
+        broadcaster.subscribe(sessionID: "ms_pending", stream: stream)
+        let event = Self.tabClosed()
+        let frame = event.sseFrame()
+
+        // This is the exact header/descriptor-handoff window, without a scheduling assumption.
+        broadcaster.publish(event)
+        stream.attach(fd: descriptors[0])
+
+        let received = try LoopbackHTTPTransportTests.readSSEFrame(fd: descriptors[1])
+        #expect(received == frame)
+        #expect(broadcaster.openStreamCount == 1)
     }
 
     @Test("unsubscribe closes the stream and forgets it")
@@ -258,8 +382,8 @@ struct AgentEventTests {
         broadcaster.subscribe(sessionID: "ms_1", stream: fresh.stream)   // closes `old`
 
         #expect(broadcaster.openStreamCount == 1, "the replaced stream must not have taken the new one with it")
-        broadcaster.publish("event: message\ndata: {\"y\":2}\n\n")
-        #expect(Self.readSome(fresh.peer).contains("\"y\":2"), "the live stream must still receive")
+        broadcaster.publish(Self.tabClosed(tab: "si_replacement"))
+        #expect(Self.readSome(fresh.peer).contains("si_replacement"), "the live stream must still receive")
     }
 
     // MARK: Routing (the boundary on the event channel)
@@ -360,5 +484,21 @@ struct AgentEventTests {
         #expect(AgentSurfaceHost.shouldPublish(download(in: agent), state: state))
         #expect(!AgentSurfaceHost.shouldPublish(download(in: user), state: state),
                 "an agent must not be told about the user's downloads")
+    }
+
+    @Test("the audience is the sessions the registry opened for that profile, not every stream")
+    func audienceComesFromTheSessionRegistry() {
+        let registry = AgentSessionRegistry()
+        let agent = EngineProfileID.mint()
+        let other = EngineProfileID.mint()
+        _ = registry.open(id: "as_agent", name: "Agent", profileID: agent, startedAt: Date())
+        _ = registry.open(id: "as_other", name: "Other", profileID: other, startedAt: Date())
+
+        #expect(registry.openSessionIDs(matching: agent) == ["as_agent"])
+        #expect(registry.openSessionIDs(matching: other) == ["as_other"])
+        #expect(registry.openSessionIDs(matching: .mint()).isEmpty,
+                "a profile with no session must produce no delivery targets")
+        registry.close(id: "as_agent")
+        #expect(registry.openSessionIDs(matching: agent).isEmpty)
     }
 }

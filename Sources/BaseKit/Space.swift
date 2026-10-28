@@ -19,18 +19,8 @@ public struct SpaceTheme: Sendable, Codable, Equatable {
     public static let `default` = SpaceTheme()
 }
 
-/// How a space arranges its panes: side by side, or stacked.
-///
-/// A property of the **space**, not of a pane, because it describes one content area: a space is
-/// either a row or a column of its *n* panes, and there is no nesting (a pane is never itself a
-/// split). Arc models the same choice as a per-window `SplitView`; ours keeps the flat pane list
-/// (`Space.content`) and puts the single choice here, which is what keeps a split *tree* reachable
-/// later without rewriting the list every call site already depends on.
-///
-/// **Not** to be confused with `PaneWidthMode`, and the different names exist so they cannot be.
-/// That field is how wide a *page* renders — a viewport preset, per pane. This one is how the
-/// *window* is divided. Collapsing the two is the drift this model keeps deleting, so the second
-/// axis to arrive is called `arrangement` rather than anything "width"- or "orientation"-shaped.
+/// A split group's axis. Each branch of a PaneLayout can choose its own arrangement.
+/// `PaneWidthMode` separately controls a page's rendered viewport width.
 public enum PaneArrangement: String, Sendable, Codable, CaseIterable {
     /// Panes side by side, left to right. What the content area has always been, and what the
     /// v3 → v4 migration defaults to.
@@ -83,11 +73,27 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
     ///
     /// A space has *n* panes; "split view" is simply the case where n > 1. There is no two-pane
     /// assumption anywhere, and **zero is a legitimate state** — a space with nothing open.
-    public var content: [ContentPane]
+    public var content: [ContentPane] {
+        didSet {
+            // Ordinary tab creation, close, startup recovery and undo all edit this list. Keep
+            // the placement tree in step without replacing any existing pane or browser value.
+            if let paneLayout {
+                self.paneLayout = paneLayout.reconciled(with: content, arrangement: arrangement)
+                arrangement = self.paneLayout?.arrangement ?? arrangement
+            }
+        }
+    }
     public var activePaneID: PaneID?
 
     /// How the panes in `content` are laid out. See ``PaneArrangement``.
     public var arrangement: PaneArrangement
+
+    /// Optional so older flat documents retain their exact pane/share values until rearranged.
+    public private(set) var paneLayout: PaneLayout?
+
+    public var effectivePaneLayout: PaneLayout? {
+        paneLayout ?? PaneLayout.flat(panes: content, arrangement: arrangement)
+    }
 
     public init(
         id: SpaceID = .mint(),
@@ -99,7 +105,8 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         unpinned: [SidebarItem] = [],
         content: [ContentPane] = [],
         activePaneID: PaneID? = nil,
-        arrangement: PaneArrangement = .row
+        arrangement: PaneArrangement = .row,
+        paneLayout: PaneLayout? = nil
     ) {
         self.id = id
         self.title = title
@@ -111,6 +118,9 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         self.content = content
         self.activePaneID = activePaneID ?? content.first?.id
         self.arrangement = arrangement
+        self.paneLayout = paneLayout?.isValid == true
+            ? paneLayout?.reconciled(with: content, arrangement: arrangement) : nil
+        if let paneLayout = self.paneLayout { _ = setPaneLayout(paneLayout) }
     }
 
     public var isEmpty: Bool { topApps.isEmpty && pinned.isEmpty && unpinned.isEmpty }
@@ -158,6 +168,44 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         content.removeAll { $0.id == paneID }
         if activePaneID == paneID { activePaneID = content.last?.id }
         return true
+    }
+
+    /// Accepts only a complete placement of this space's existing panes, once each.
+    @discardableResult
+    public mutating func setPaneLayout(_ layout: PaneLayout?) -> Bool {
+        if let layout {
+            guard layout.isValid, layout.paneIDs.count == content.count,
+                  Set(layout.paneIDs) == Set(content.map(\.id)) else { return false }
+            let byID = Dictionary(uniqueKeysWithValues: content.map { ($0.id, $0) })
+            content = layout.paneIDs.compactMap { byID[$0] }
+            arrangement = layout.arrangement ?? arrangement
+        }
+        paneLayout = layout
+        return true
+    }
+
+    @discardableResult
+    public mutating func movePane(_ source: PaneID, relativeTo target: PaneID, position: PaneDropPosition) -> Bool {
+        guard let changed = effectivePaneLayout?.moving(source, relativeTo: target, position: position) else { return false }
+        return setPaneLayout(changed)
+    }
+
+    @discardableResult
+    public mutating func togglePaneGroup(containing paneID: PaneID) -> Bool {
+        guard let changed = effectivePaneLayout?.togglingGroup(containing: paneID) else { return false }
+        return setPaneLayout(changed)
+    }
+
+    @discardableResult
+    public mutating func resizePaneSplit(id: String, fraction: Double) -> Bool {
+        guard let changed = effectivePaneLayout?.resizing(splitID: id, fraction: fraction) else { return false }
+        return setPaneLayout(changed)
+    }
+
+    @discardableResult
+    public mutating func equalizePanes() -> Bool {
+        guard let changed = effectivePaneLayout?.equalized() else { return false }
+        return setPaneLayout(changed)
     }
 
     public func items(in tier: SidebarTier) -> [SidebarItem] {
@@ -246,11 +294,8 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
     /// build that has not yet learned a later additive field, which is the property the two
     /// hand-written decoders in this module exist to provide.
     ///
-    /// `arrangement` is the newest such field, and it is decoded the same tolerant way: a space with
-    /// no recorded arrangement reads as `.row`, because that is what the content area *was* before
-    /// the field existed. Exactly one writer produces such a space — the v3 → v4 migration, whose
-    /// input predates it by construction — so `decodeIfPresent` is the whole of the migration's work
-    /// here (see `WorkspaceMigration.migrateV3`).
+    /// Missing layout fields retain the old flat row/column and share values. A recorded nested
+    /// layout must name this space's panes exactly once; corrupt placement is not silently flattened.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(SpaceID.self, forKey: .id)
@@ -264,5 +309,16 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         activePaneID = try container.decodeIfPresent(PaneID.self, forKey: .activePaneID)
             ?? content.first?.id
         arrangement = try container.decodeIfPresent(PaneArrangement.self, forKey: .arrangement) ?? .row
+        paneLayout = try container.decodeIfPresent(PaneLayout.self, forKey: .paneLayout)
+        if let paneLayout {
+            guard paneLayout.paneIDs.count == content.count,
+                  Set(paneLayout.paneIDs) == Set(content.map(\.id)) else {
+                throw DecodingError.dataCorruptedError(forKey: .paneLayout, in: container,
+                    debugDescription: "Pane layout does not match this space's panes")
+            }
+            let byID = Dictionary(uniqueKeysWithValues: content.map { ($0.id, $0) })
+            content = paneLayout.paneIDs.compactMap { byID[$0] }
+            arrangement = paneLayout.arrangement ?? arrangement
+        }
     }
 }

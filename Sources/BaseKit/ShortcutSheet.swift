@@ -85,7 +85,11 @@ public struct ShortcutSheet: Sendable, Equatable {
             )
         }
 
-        groups = categoryOrder.map { Group(category: $0, rows: rowsByCategory[$0] ?? []) }
+        // Menu order, not first appearance: the sheet is meant to read like the menu bar, and adding a
+        // category (Agent) anywhere in the catalogue must not reshuffle it.
+        groups = categoryOrder
+            .sorted { $0.menuOrder < $1.menuOrder }
+            .map { Group(category: $0, rows: rowsByCategory[$0] ?? []) }
     }
 
     /// Every row, in sheet order — the flattened form a test or a count reads from.

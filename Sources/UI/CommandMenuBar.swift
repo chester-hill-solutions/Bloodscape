@@ -125,13 +125,16 @@ public struct CommandMenuBar: Commands {
 
     @CommandsBuilder
     private var browserMenus: some Commands {
-        browserMenu(.page)
-        browserMenu(.tab)
-        browserMenu(.space)
-        browserMenu(.sidebar)
-        browserMenu(.library)
-        browserMenu(.boosts)
-        browserMenu(.profile)
+        // A category with nothing implemented is not drawn at all: an empty "Boosts" menu is a
+        // promise the product is not keeping, and it costs a person a click to discover that.
+        if !registry.menuCommands(in: .page).isEmpty { browserMenu(.page) }
+        if !registry.menuCommands(in: .tab).isEmpty { browserMenu(.tab) }
+        if !registry.menuCommands(in: .space).isEmpty { browserMenu(.space) }
+        if !registry.menuCommands(in: .agent).isEmpty { browserMenu(.agent) }
+        if !registry.menuCommands(in: .sidebar).isEmpty { browserMenu(.sidebar) }
+        if !registry.menuCommands(in: .library).isEmpty { browserMenu(.library) }
+        if !registry.menuCommands(in: .boosts).isEmpty { browserMenu(.boosts) }
+        if !registry.menuCommands(in: .profile).isEmpty { browserMenu(.profile) }
     }
 
     /// One browser menu, containing whatever the registry says belongs to that category.
@@ -145,7 +148,7 @@ public struct CommandMenuBar: Commands {
 
     @ViewBuilder
     private func menu(_ category: CommandCategory) -> some View {
-        ForEach(registry.commands(in: category)) { command in
+        ForEach(registry.menuCommands(in: category)) { command in
             CommandButton(command: command, context: context, perform: perform)
         }
     }
@@ -153,7 +156,7 @@ public struct CommandMenuBar: Commands {
     @ViewBuilder
     private func menu(_ category: CommandCategory, only ids: [String]) -> some View {
         let wanted = Set(ids.map(CommandID.init))
-        ForEach(registry.commands(in: category).filter { wanted.contains($0.id) }) { command in
+        ForEach(registry.menuCommands(in: category).filter { wanted.contains($0.id) }) { command in
             CommandButton(command: command, context: context, perform: perform)
         }
     }
@@ -161,7 +164,7 @@ public struct CommandMenuBar: Commands {
     @ViewBuilder
     private func menu(_ category: CommandCategory, excluding ids: [String]) -> some View {
         let unwanted = Set(ids.map(CommandID.init))
-        ForEach(registry.commands(in: category).filter { !unwanted.contains($0.id) }) { command in
+        ForEach(registry.menuCommands(in: category).filter { !unwanted.contains($0.id) }) { command in
             CommandButton(command: command, context: context, perform: perform)
         }
     }

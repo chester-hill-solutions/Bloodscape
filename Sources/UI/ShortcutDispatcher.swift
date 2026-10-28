@@ -75,6 +75,13 @@ public struct ShortcutDispatcher: Sendable {
         guard let chord = KeyChord(event: event), chord.hasCommandModifier,
               let command = byChord[chord], command.isEnabled(in: context)
         else { return nil }
+        // The terminal's key set (TERMINAL-PANEL.md T2). While the shell holds the keyboard it owns
+        // the control chords — see `TerminalKeySet` for the shape and the trade it makes. Declining
+        // here is the same mechanism as an unavailable command: the press falls through, to the
+        // terminal this time instead of the page.
+        if context.hasTerminalFocus, TerminalKeySet.releases(chord, for: command.id) {
+            return nil
+        }
         return command.id
     }
 }
@@ -85,6 +92,16 @@ public extension KeyChord {
     /// legitimately want. Shift alone is not one: ⇧-letter is how a capital letter is typed.
     var hasCommandModifier: Bool {
         modifiers.contains(.command) || modifiers.contains(.option) || modifiers.contains(.control)
+    }
+
+    /// Whether ⌃ is the chord's **only** command modifier.
+    ///
+    /// The terminal's key-set rule turns on exactly this: ⌘/⌥ chords are the app's, control-only
+    /// chords are the shell's (`TerminalKeySet`).
+    var isControlOnly: Bool {
+        modifiers.contains(.control)
+            && !modifiers.contains(.command)
+            && !modifiers.contains(.option)
     }
 
     /// The chord a real key event denotes, or `nil` when it denotes none this vocabulary can express.

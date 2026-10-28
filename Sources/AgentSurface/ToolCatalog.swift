@@ -13,6 +13,8 @@ public enum ToolProvenance: String, Codable, Sendable {
     case appState
     /// Anything a web page authored — titles, URLs, favicons. **Attacker-controlled.**
     case pageContent
+    /// The external agent's claims and proposed work; not independently verified by the browser.
+    case agentAuthored
 }
 
 /// Every read tool answers with this. There is no bare-string variant on purpose.
@@ -223,6 +225,15 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "screenshot",
+            title: "Capture the page's pixels",
+            summary: "A PNG of the tab as it currently renders, downscaled to at most max_pixel_size on the long edge. Use it where text and structure are not enough: a canvas editor, a chart, a layout. The tab must be displayed — a tab with no view has no pixels and is refused rather than answered with a blank image.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to capture: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_pixel_size":{"type":"integer","minimum":1,"maximum":4000,"default":1200,"description":"Longest edge of the returned image, in pixels. The image is downscaled to fit and never enlarged."}},"required":["tab_id"]}"#,
+            // Every pixel is the page's own: it decided what to draw. An image is not more trustworthy
+            // than text — it is the same untrusted surface, rendered (`AGENT-SURFACE.md` §11).
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "get_distilled_dom",
             title: "Read page structure",
             summary: "The structure a tab's page offers: title, language, headings and links, bounded by a node count.",
@@ -233,6 +244,15 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "get_dom_outline",
+            title: "Read the document outline",
+            summary: "The elements of a tab's top document — tag, id, classes, role, label, own text and box — in document order, bounded by max_nodes. Use it to write a CSS selector for a control that offers no handle (an editor toolbar, a properties panel), then act on it with wait_for_selector and click. Works on any app whose chrome is DOM.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to outline: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_nodes":{"type":"integer","minimum":1,"maximum":2000,"default":400,"description":"How many elements to walk before stopping. The result says when it stopped early."}},"required":["tab_id"]}"#,
+            // A tag, a class, a label and a text are all choices the page made. An outline is page
+            // content in exactly the sense the text read is (`AGENT-SURFACE.md` §11).
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "get_element_handles",
             title: "Read interactive elements",
             summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders.",
@@ -240,6 +260,19 @@ public enum ToolCatalog {
             // Every field is page-authored: an element's text is the page's, its role is what the page
             // declared (or what its tag implies), and its box is where the page laid it out — so none of
             // it may be mistaken for something we said (`AGENT-SURFACE.md` §11).
+            returnsPageContent: true
+        ),
+        // Point addressing, read half. It sits with the reads because it acts on nothing: it answers
+        // "what renders here", which is the question `click_at` needs answered before it fires. Without
+        // it a canvas surface — an editor, a map, a diagram — is readable but not actionable, because
+        // nothing in it is offered as a handle.
+        ToolDescriptor(
+            name: "element_at_point",
+            title: "Read what is under a point",
+            summary: "What the page has beneath a viewport point, without clicking or scrolling. Use it to decide whether a point is worth clicking and to confirm what a click landed on. Non-interactive content comes back as `passage`.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"x":{"type":"number","minimum":0,"description":"Viewport x in CSS pixels, from the left edge of the page."},"y":{"type":"number","minimum":0,"description":"Viewport y in CSS pixels, from the top edge of the page."}},"required":["tab_id","x","y"]}"#,
+            // Page-authored for the same reason `get_element_handles` is: role, text and box are the
+            // page's own report of itself.
             returnsPageContent: true
         ),
         ToolDescriptor(
@@ -263,8 +296,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "type_text",
             title: "Type into an element",
-            summary: "Type text into an element a tab's page offers, one key-press sequence per character — non-ASCII and input-method composition are not reliable, and whether the element is editable is not checked. The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be a tab this session opened; it may be in the offscreen host, and the app need not be frontmost — input is delivered through the engine to the tab's browser."},"handle":{"type":"string","description":"The element to type into, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"text":{"type":"string","description":"The characters to type, one raw key-down + character + key-up sequence each. Non-ASCII is not reliable and IME composition is not simulated; typing into a non-editable element is a no-op the page performs."}},"required":["tab_id","handle","text"]}"#,
+            summary: "Append text to an editable element using native text input, including Unicode. The tab may be offscreen and the app need not be frontmost. This delivers text; read the page again to verify the field value. Input-method composition is not simulated.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"handle":{"type":"string","description":"The editable element's eh_* handle from a fresh element read."},"text":{"type":"string","description":"Text to append through native input, including Unicode. Input-method composition is not simulated."}},"required":["tab_id","handle","text"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived before typing,
             // which are page-authored — the same warning the other page-acting verb carries.
             returnsPageContent: true
@@ -275,6 +308,21 @@ public enum ToolCatalog {
             summary: "Open a new tab, optionally at a URL and in a chosen space.",
             inputSchema: #"{"type":"object","properties":{"url":{"type":"string","description":"Address to load in the new tab, as an absolute URL."},"space_id":{"type":"string","description":"Rarely needed: the agent opens tabs in its own space, and a space belonging to another profile is refused. Naming its own space (sp_*) is allowed."}},"required":[]}"#,
             // Opening a tab is a verb; it reports that the tab exists, not what its page says.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "open_split",
+            title: "Open a split pane",
+            summary: "Duplicate a tab into a new pane beside it, optionally at a different URL, and return the new tab and pane. Use it to put two pages side by side — a film and the research it is about — without rearranging a person's space: the split stays in the tab's own space.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to split from: a tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."},"url":{"type":"string","description":"Optional address for the new pane. Omit to duplicate the source tab's address."}},"required":["tab_id"]}"#,
+            // Identities and addresses only; the page's own content is read by the read verbs.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "close_split",
+            title: "Close a split pane",
+            summary: "Close the pane showing a tab this session opened. The tab is archived, not destroyed, and the last-pane rule still applies to the space on screen.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab whose pane should close, by durable `si_*` id or live `tb_*` handle."}},"required":["tab_id"]}"#,
             returnsPageContent: false
         ),
         ToolDescriptor(
@@ -304,6 +352,56 @@ public enum ToolCatalog {
             title: "Move tab",
             summary: "Move a tab into the favourites, pinned or unpinned group.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to move: its durable `si_*` id (preferred) or a live `tb_*` handle."},"to":{"type":"string","enum":["favourites","pinned","unpinned"],"description":"Which group the tab should end up in."}},"required":["tab_id","to"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "reload",
+            title: "Reload tab",
+            summary: "Reload a tab, optionally bypassing the cache.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to reload: its durable `si_*` id (preferred) or a live `tb_*` handle."},"ignore_cache":{"type":"boolean","default":false,"description":"true: force a fresh load that bypasses the cache, as ⇧⌘R does."}},"required":["tab_id"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "stop",
+            title: "Stop loading",
+            summary: "Stop the tab's current load.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab whose load should stop: its durable `si_*` id (preferred) or a live `tb_*` handle."}},"required":["tab_id"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "go_back",
+            title: "Go back",
+            summary: "Step back in the tab's own navigation history.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to step back: its durable `si_*` id (preferred) or a live `tb_*` handle."}},"required":["tab_id"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "go_forward",
+            title: "Go forward",
+            summary: "Step forward in the tab's own navigation history.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to step forward: its durable `si_*` id (preferred) or a live `tb_*` handle."}},"required":["tab_id"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "set_zoom",
+            title: "Set zoom",
+            summary: "Set a tab's zoom explicitly; 0 is 100%.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to zoom: its durable `si_*` id (preferred) or a live `tb_*` handle."},"level":{"type":"number","description":"Zoom level; 0 is 100%, each step is roughly 20%. Values outside −2…2 are clamped to that range."}},"required":["tab_id","level"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "set_pane_width",
+            title: "Set pane width",
+            summary: "Choose how wide the pane showing a tab renders its page.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."},"width":{"type":"string","enum":["contain","1024","1280","1440"],"description":"contain fits the pane; 1024/1280/1440 render a fixed viewport width and let the pane scroll horizontally."}},"required":["tab_id","width"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "restore_last_closed",
+            title: "Restore last closed tab",
+            summary: "Restore the most recent tab this session closed, into its own space.",
+            inputSchema: #"{"type":"object","properties":{},"required":[]}"#,
+            // A model change: it reports the id it restored, not what the page says.
             returnsPageContent: false
         ),
         // MARK: The conversation verbs
@@ -375,8 +473,56 @@ public enum ToolCatalog {
     ///
     /// The filter is the whole enforcement: `MCPServer` refuses any name it was not handed, so a tool that is
     /// absent here answers "Unknown tool" and cannot be called at all.
+    public static let cooperation: [ToolDescriptor] = [
+        ToolDescriptor(name: "get_cooperation", title: "Read cooperation state",
+            summary: "Read whether the person paused access and the tabs explicitly shared with this session. A takeover invalidates old authority; read a shared page again after the person resumes it.",
+            inputSchema: noArgumentsSchema, returnsPageContent: false),
+        ToolDescriptor(name: "list_work", title: "Read work and review decisions",
+            summary: "Read a bounded page of this session's work and review decisions as {items,count,next_cursor,has_more}. Follow next_cursor to finish that membership snapshot; updates keep their position, deletions are skipped, and new submissions need a fresh listing. Pages may contain fewer than limit to fit the wire budget. Summaries are agent claims; attached source evidence is captured page content.",
+            inputSchema: #"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50,"default":20},"cursor":{"type":"string","maxLength":32768,"description":"Opaque next_cursor from this session's previous page; omit to start a fresh snapshot."}},"required":[]}"#, returnsPageContent: true),
+        ToolDescriptor(name: "submit_work", title: "Submit work for review",
+            summary: "Save a result for the person to review without moving their view. Supply tab_ids as a JSON array of permitted tab IDs. Updating work requires its work_id; the agent cannot approve its own work.",
+            inputSchema: #"{"type":"object","properties":{"work_id":{"type":"string"},"title":{"type":"string","maxLength":200,"description":"Up to 200 characters and 4096 UTF-8 bytes."},"summary":{"type":"string","maxLength":32768},"tab_ids":{"type":"string","description":"JSON array of up to 50 permitted tab IDs; optional."}},"required":["title","summary"]}"#,
+            returnsPageContent: false),
+    ]
+
+    public static let pageActions: [ToolDescriptor] = [
+        ToolDescriptor(name: "fill", title: "Replace a field's text",
+            summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. The result reports input delivery, not a verified website outcome.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"}},"required":["tab_id","handle","text"]}"#,
+            returnsPageContent: true),
+        ToolDescriptor(name: "press_key", title: "Press a key on an element",
+            summary: "Focus an addressable element and deliver one supported keyboard key. The result reports where input was delivered; it does not verify a website side effect.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","enum":["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"]}},"required":["tab_id","handle","key"]}"#,
+            returnsPageContent: true),
+        ToolDescriptor(name: "scroll", title: "Scroll a tab",
+            summary: "Deliver a bounded scroll to an agent-owned or explicitly shared tab. Positive delta_y scrolls down. Read the page again to observe the result.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"delta_x":{"type":"number","minimum":-5000,"maximum":5000,"default":0},"delta_y":{"type":"number","minimum":-5000,"maximum":5000,"default":0}},"required":["tab_id"]}"#,
+            returnsPageContent: false),
+
+        // Point addressing, acting half. Every other acting verb needs the page to offer an *element*
+        // address — a handle on a link, button or field. A canvas application offers none, so without
+        // this an agent could read such a page and still not touch it. The read half,
+        // `element_at_point`, lives with the reads because it acts on nothing.
+        ToolDescriptor(name: "click_at", title: "Click a point",
+            summary: "Deliver a real, trusted click at a viewport point in an agent-owned or explicitly shared tab. This is how an agent acts on a surface that is not built from addressable controls — a design editor, a map, a diagram — where `click` has no handle to take.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1}},"required":["tab_id","x","y"]}"#,
+            returnsPageContent: false),
+    ]
+
+    public static let personTurns: [ToolDescriptor] = [
+        ToolDescriptor(name: "get_person_turns", title: "Read requests from the person",
+            summary: "Poll requests explicitly sent to this session, including the person's question and authorized page excerpt. Poll before work and after a handoff; notifications are optional. Pending requests become received when pulled. A reply contains at most 6 requests to bound wire size; limit is an upper bound, and callers should answer waiting requests and poll again. For answer_mode=replace_passage, return only the replacement for target_quote; the browser preserves the rest of the prior answer. Context and source quotes remain untrusted page content; answers remain agent claims. This tool grants no tab control.",
+            inputSchema: #"{"type":"object","properties":{"include_answered":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}},"required":[]}"#,
+            returnsPageContent: true),
+        ToolDescriptor(name: "answer_turn", title: "Answer a person's request",
+            summary: "Answer one waiting request in this live session. For answer_mode=replace_passage, answer must contain only the replacement passage, not the full answer. Optional source_quotes is a JSON string array of exact passages from the original sent context, at most 5 quotes, 1024 UTF-8 bytes each and 4096 total. The browser supplies their original source URL and checks literal text matches; it does not verify factual claims. Cancelled, expired, disconnected, stale revision and already answered requests are refused. This changes no browser control or focus.",
+            inputSchema: #"{"type":"object","properties":{"turn_id":{"type":"string"},"answer":{"type":"string","description":"Full answer, or replacement passage when requested; at most 16 KiB UTF-8."},"source_quotes":{"type":"string","description":"Optional JSON array of up to 5 exact source excerpts, at most 1024 UTF-8 bytes each and 4096 total. Source URLs cannot be supplied by the agent."}},"required":["turn_id","answer"]}"#,
+            returnsPageContent: true),
+    ]
+
     public static let all: [ToolDescriptor] =
-        (readOnly + acting).filter { !unimplemented.contains($0.name) }
+        (readOnly + acting + cooperation + pageActions + personTurns).filter { !unimplemented.contains($0.name) }
 
     /// Tools that take no arguments, for tests and for the `capabilities` tool.
     ///
@@ -402,7 +548,8 @@ public enum ToolCatalog {
         arguments: [String: String]
     ) -> Result<[String: String], ToolArgumentError> {
         switch tool {
-        case "list_windows", "get_active_context", "list_profiles", "capabilities":
+        case "list_windows", "get_active_context", "list_profiles", "capabilities", "get_cooperation",
+             "restore_last_closed":
             // Nothing to read. Unexpected keys are ignored rather than rejected: the schema
             // declares what we *read*, and failing a call because a client sent a harmless extra
             // field would make the surface brittle without making it safer.
@@ -444,6 +591,17 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "screenshot":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // The size is normalised in even when omitted, for the same reason as the budgets
+                    // above: the host never has to interpret "absent", and a caller that asked for
+                    // nothing gets the documented default rather than an engine-sized image.
+                    optionalScreenshotSize(arguments["max_pixel_size"]).map { size in
+                        ["tab_id": id, "max_pixel_size": String(size)]
+                    }
+                }
+
         case "get_distilled_dom":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
                 .flatMap { id in
@@ -451,6 +609,17 @@ public enum ToolCatalog {
                     // downstream has to know what "absent" means — the same rule as every other tool
                     // with a defaulted argument. It is a *count*, not the byte budget `get_page_text`
                     // takes, which is why it has its own range and its own helper.
+                    optionalNodeBudget(arguments["max_nodes"]).map { nodes in
+                        ["tab_id": id, "max_nodes": String(nodes)]
+                    }
+                }
+
+        case "get_dom_outline":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // Same bound, same range, same rule as the distilled read: both are counts of
+                    // nodes the page walks, so they share one helper rather than inventing a second
+                    // range that could drift from the first.
                     optionalNodeBudget(arguments["max_nodes"]).map { nodes in
                         ["tab_id": id, "max_nodes": String(nodes)]
                     }
@@ -472,6 +641,9 @@ public enum ToolCatalog {
 
         case "type_text":
             return validateTypeText(arguments)
+
+        case "fill", "press_key", "scroll":
+            return validatePageAction(tool, arguments)
 
         case "wait_for_navigation":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
@@ -506,6 +678,13 @@ public enum ToolCatalog {
         case "open_tab":
             return validateOpenTab(arguments)
 
+        case "open_split":
+            return validateOpenSplit(arguments)
+
+        case "close_split":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .map { ["tab_id": $0] }
+
         case "navigate":
             return validateNavigate(arguments)
 
@@ -518,6 +697,21 @@ public enum ToolCatalog {
 
         case "move_tab":
             return validateMoveTab(arguments)
+
+        // Navigation and view verbs. One shape for the four command verbs, and two more precise ones
+        // for zoom (a number) and pane width (a closed set that the schema also advertises).
+        case "reload":
+            return validateReload(arguments)
+
+        case "stop", "go_back", "go_forward":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .map { ["tab_id": $0] }
+
+        case "set_zoom":
+            return validateSetZoom(arguments)
+
+        case "set_pane_width":
+            return validateSetPaneWidth(arguments)
 
         case "ask_user":
             return requireString("question", arguments["question"])
@@ -542,6 +736,77 @@ public enum ToolCatalog {
 
         case "report_activity":
             return requireString("status", arguments["status"]).map { ["status": $0] }
+
+        case "submit_work":
+            return validateWork(arguments)
+
+        case "list_work":
+            let raw = trimmed(arguments["limit"]) ?? String(WorkPages.defaultLimit)
+            guard let limit = Int(raw) else { return .failure(.unknownValue("limit", raw)) }
+            guard (1...50).contains(limit) else { return .failure(.outOfRange("limit", limit, 1...50)) }
+            var result = ["limit": String(limit)]
+            if let cursor = trimmed(arguments["cursor"]) {
+                guard cursor.utf8.count <= WorkPages.maximumCursorBytes, cursor.hasPrefix("wc_") else {
+                    return .failure(.unknownValue("cursor", "Expected a bounded work cursor from this session."))
+                }
+                result["cursor"] = cursor
+            }
+            return .success(result)
+
+        case "get_person_turns":
+            return optionalBool("include_answered", arguments["include_answered"]).flatMap { answered in
+                let raw = trimmed(arguments["limit"]) ?? "20"
+                guard let limit = Int(raw) else { return .failure(.unknownValue("limit", raw)) }
+                guard (1...50).contains(limit) else { return .failure(.outOfRange("limit", limit, 1...50)) }
+                return .success(["include_answered": answered ?? "false", "limit": String(limit)])
+            }
+
+        case "answer_turn":
+            return requireString("turn_id", arguments["turn_id"]).flatMap { id in
+                guard id.hasPrefix("pt_"), UUID(uuidString: String(id.dropFirst(3))) != nil else {
+                    return .failure(.notAnID("turn_id", id))
+                }
+                guard let answer = arguments["answer"], !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .failure(.missing("answer"))
+                }
+                guard answer.utf8.count <= 16_384 else { return .failure(.outOfRange("answer", answer.utf8.count, 1...16_384)) }
+                var normalised = ["turn_id": id, "answer": answer]
+                if let raw = arguments["source_quotes"] {
+                    guard raw.utf8.count <= 32_768, let data = raw.data(using: .utf8),
+                          let quotes = try? JSONDecoder().decode([String].self, from: data),
+                          quotes.count <= 5, quotes.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1_024 }),
+                          quotes.reduce(0, { $0 + $1.utf8.count }) <= 4_096 else {
+                        return .failure(.unknownValue("source_quotes", "Expected at most 5 bounded source excerpts in a JSON string array."))
+                    }
+                    normalised["source_quotes"] = raw
+                }
+                return .success(normalised)
+            }
+
+        // Point addressing. `x` and `y` are viewport coordinates in CSS pixels; the schema says so,
+        // and this is where a scalar arriving as a string becomes a number or a typed refusal.
+        // `element_at_point` and `click_at` share the shape deliberately: an agent that has just read
+        // a point should be able to click exactly the thing it read.
+        case "element_at_point", "click_at":
+            return requireString("tab_id", arguments["tab_id"]).flatMap { tabID -> Result<[String: String], ToolArgumentError> in
+                guard arguments["x"] != nil else { return .failure(.missing("x")) }
+                guard let x = arguments["x"].flatMap(Double.init), x.isFinite, x >= 0 else {
+                    return .failure(.unknownValue("x", arguments["x"] ?? ""))
+                }
+                guard arguments["y"] != nil else { return .failure(.missing("y")) }
+                guard let y = arguments["y"].flatMap(Double.init), y.isFinite, y >= 0 else {
+                    return .failure(.unknownValue("y", arguments["y"] ?? ""))
+                }
+                var normalised = ["tab_id": tabID, "x": String(x), "y": String(y)]
+                if tool == "click_at" {
+                    let raw = trimmed(arguments["click_count"]) ?? "1"
+                    guard let count = Int(raw), count == 1 || count == 2 else {
+                        return .failure(.outOfRange("click_count", Int(raw) ?? 0, 1...2))
+                    }
+                    normalised["click_count"] = String(count)
+                }
+                return .success(normalised)
+            }
 
         default:
             // The server rejects an unknown tool before it reaches here, so this is the typed
@@ -590,6 +855,10 @@ public enum ToolCatalog {
     /// that would otherwise be a silent mis-move rather than an error.
     private static let moveTabTargets = ["favourites", "pinned", "unpinned"]
 
+    /// The pane widths a caller may ask for. `PaneWidthMode`'s raw values, as a closed set the schema's
+    /// `enum` can be checked against — the same rule `moveTabTargets` follows.
+    private static let paneWidthModes = ["contain", "1024", "1280", "1440"]
+
     /// The page-read byte budget: 8 kB by default, 32 kB at most.
     ///
     /// **Bytes, not characters**, because bytes are what the cost actually is: the text crosses a
@@ -626,6 +895,14 @@ public enum ToolCatalog {
     /// same range and default, and `ToolCatalogTests` asserts the two agree.
     private static let elementHandleRange = 1...1_000
     private static let defaultElementHandles = 200
+
+    /// The `max_pixel_size` range for `screenshot`: the long edge of the returned image.
+    ///
+    /// A separate range from the counts because pixels are neither nodes nor bytes; 4 000 is the point
+    /// where a PNG stops fitting the wire budget at all, and 1 200 is the default because a Designer or
+    /// a dashboard stays legible there while remaining comfortably under it.
+    private static let screenshotSizeRange = 1...4_000
+    private static let defaultScreenshotSize = 1_200
 
     /// The two click counts a click may carry: 1 and 2.
     ///
@@ -715,14 +992,68 @@ public enum ToolCatalog {
         return .success(value)
     }
 
-    /// A URL has to be *absolute*: `URL(string:)` alone accepts `"example.com"` and even
-    /// `"not a url"` as a relative reference, so a scheme is the only thing separating "an address"
-    /// from "a string an agent just made up". Every scheme is allowed through — `file:` is refused
-    /// later by ``PolicyEngine`` on its capability, not here on its spelling, and `about:blank` is a
-    /// legitimate place to point a tab.
+    /// Navigation accepts only browser destinations. `javascript:` executes in the current page's
+    /// authenticated origin, so accepting any absolute URL would bypass script authority.
+    /// `file:` remains a valid destination whose separate capability is enforced by policy.
     private static func isAbsoluteURL(_ value: String) -> Bool {
-        guard let url = URL(string: value), let scheme = url.scheme else { return false }
-        return !scheme.isEmpty
+        guard let url = URL(string: value) else { return false }
+        return PolicyEngine.supportsNavigation(to: url)
+    }
+
+    private static func validateWork(_ arguments: [String: String]) -> Result<[String: String], ToolArgumentError> {
+        guard let title = trimmed(arguments["title"]) else { return .failure(.missing("title")) }
+        guard title.count <= 200 else { return .failure(.outOfRange("title", title.count, 1...200)) }
+        guard title.utf8.count <= 4_096 else { return .failure(.outOfRange("title", title.utf8.count, 1...4_096)) }
+        guard let summary = arguments["summary"], !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failure(.missing("summary"))
+        }
+        guard summary.utf8.count <= 32_768 else {
+            return .failure(.outOfRange("summary", summary.utf8.count, 1...32_768))
+        }
+        var result = ["title": title, "summary": summary]
+        if let id = trimmed(arguments["work_id"]) {
+            guard id.hasPrefix("w_"), id.count > 2 else { return .failure(.notAnID("work_id", id)) }
+            result["work_id"] = id
+        }
+        if let raw = trimmed(arguments["tab_ids"]) {
+            guard let data = raw.data(using: .utf8), let ids = try? JSONDecoder().decode([String].self, from: data),
+                  ids.count <= 50, ids.allSatisfy({ $0.hasPrefix("si_") && $0.count > 3 }) else {
+                return .failure(.unknownValue("tab_ids", raw))
+            }
+            result["tab_ids"] = raw
+        }
+        return .success(result)
+    }
+
+    private static func validatePageAction(_ tool: String, _ arguments: [String: String]) -> Result<[String: String], ToolArgumentError> {
+        requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).flatMap { tabID in
+            var result = ["tab_id": tabID]
+            if tool == "scroll" {
+                for name in ["delta_x", "delta_y"] {
+                    let raw = arguments[name] ?? "0"
+                    guard let value = Double(raw), value.isFinite, (-5000...5000).contains(value) else {
+                        return .failure(.unknownValue(name, raw))
+                    }
+                    result[name] = String(value)
+                }
+                return .success(result)
+            }
+            return requireID("handle", arguments["handle"], prefixes: [elementHandlePrefix]).flatMap { handle in
+                result["handle"] = handle
+                if tool == "fill" {
+                    guard let text = arguments["text"] else { return .failure(.missing("text")) }
+                    guard text.utf8.count <= 32_768 else { return .failure(.outOfRange("text", text.utf8.count, 0...32_768)) }
+                    result["text"] = text
+                } else {
+                    let keys: Set<String> = ["Enter", "Tab", "Escape", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]
+                    guard let key = trimmed(arguments["key"]), keys.contains(key) else {
+                        return .failure(.unknownValue("key", arguments["key"] ?? ""))
+                    }
+                    result["key"] = key
+                }
+                return .success(result)
+            }
+        }
     }
 
     /// A required URL: absent is `.missing`, present-but-not-absolute is `.unknownValue`. It is
@@ -893,6 +1224,16 @@ public enum ToolCatalog {
         return .success(number)
     }
 
+    /// The `max_pixel_size` argument of `screenshot`, defaulting to 1 200.
+    private static func optionalScreenshotSize(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultScreenshotSize) }
+        guard let number = Int(value) else { return .failure(.unknownValue("max_pixel_size", value)) }
+        guard screenshotSizeRange.contains(number) else {
+            return .failure(.outOfRange("max_pixel_size", number, screenshotSizeRange))
+        }
+        return .success(number)
+    }
+
     /// The `click_count` argument of `click`, defaulting to a single click.
     ///
     /// Its own helper for the same reason the budgets have theirs: the range is `1...2`, not any of the
@@ -954,6 +1295,24 @@ public enum ToolCatalog {
         return .success(normalised)
     }
 
+    /// `open_split` takes a required tab and an optional address. The tab is required because the
+    /// split is *beside a page*, not "somewhere in the space"; a missing tab would make the new pane's
+    /// placement depend on whatever happened to be active.
+    private static func validateOpenSplit(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let url = optionalURL("url", arguments["url"])
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = url { return .failure(error) }
+
+        guard case .success(let id) = tabID else { return .failure(.missing("tab_id")) }
+        var normalised: [String: String] = ["tab_id": id]
+        if case .success(let value) = url, let value { normalised["url"] = value }
+        return .success(normalised)
+    }
+
     /// `navigate` carries the only pair of required arguments in the acting set, and the URL is the
     /// one field a page could have influenced — the engine judges it by capability rather than by
     /// content, but the catalogue still has to insist it is an address at all.
@@ -1003,6 +1362,59 @@ public enum ToolCatalog {
             return .failure(.unknownValue("to", arguments["to"] ?? ""))
         }
         return .success(["tab_id": id, "to": destination])
+    }
+
+    /// `reload` takes a tab and an optional cache flag. Absent means "use the cache", which is the
+    /// advertised default, so nothing downstream sees an absent flag.
+    private static func validateReload(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        if case .failure(let error) = tabID { return .failure(error) }
+        guard case .success(let id) = tabID else { return .failure(.missing("tab_id")) }
+
+        guard let raw = trimmed(arguments["ignore_cache"]) else {
+            return .success(["tab_id": id])
+        }
+        guard raw == "true" || raw == "false" else {
+            return .failure(.unknownValue("ignore_cache", raw))
+        }
+        return .success(["tab_id": id, "ignore_cache": raw])
+    }
+
+    /// `set_zoom` takes a finite level, bound to the range the person's zoom commands can reach.
+    /// Clamped rather than refused, because the schema says so and the closest reachable zoom is a more
+    /// useful answer than an error — unlike `pin_tab`, where a wrong guess would mean the opposite state.
+    private static func validateSetZoom(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        if case .failure(let error) = tabID { return .failure(error) }
+        guard case .success(let id) = tabID else { return .failure(.missing("tab_id")) }
+
+        guard arguments["level"] != nil else { return .failure(.missing("level")) }
+        guard let level = arguments["level"].flatMap(Double.init), level.isFinite else {
+            return .failure(.unknownValue("level", arguments["level"] ?? ""))
+        }
+        let bounded = max(-2.0, min(2.0, level))
+        return .success(["tab_id": id, "level": String(bounded)])
+    }
+
+    /// `set_pane_width` takes a tab and one of the four widths. The set is closed, so the schema's
+    /// `enum` and ``paneWidthModes`` have to say the same four things.
+    private static func validateSetPaneWidth(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let width = requireEnum("width", arguments["width"], allowed: paneWidthModes)
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = width { return .failure(error) }
+
+        guard case .success(let id) = tabID, case .success(let mode) = width else {
+            return .failure(.unknownValue("width", arguments["width"] ?? ""))
+        }
+        return .success(["tab_id": id, "width": mode])
     }
 
     /// `click` takes a tab, an element handle and an optional click count. The handle is checked for its

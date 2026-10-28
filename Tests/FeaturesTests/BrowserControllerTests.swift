@@ -26,6 +26,63 @@ struct BrowserControllerTests {
         return (controller, engine)
     }
 
+    /// ⌘K orders its resting list by what the person invokes, so the recording must happen at the
+    /// one choke point every surface shares — and must survive a relaunch, or the ordering resets
+    /// to catalogue order every morning.
+    @Test("performing a command teaches ⌘K, and the lesson survives a relaunch")
+    func performingACommandRecordsUsage() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("command-usage-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let engine = FakeEngine()
+        let workspace = Workspace.bootstrap(defaultProfileID: .mint())
+        let controller = BrowserController(
+            engine: engine, workspace: workspace, windowID: workspace.windows[0].id,
+            commandUsageStore: CommandUsageStore(url: url)
+        )
+
+        controller.perform(CommandID("cmd.newTab"))
+        #expect(controller.commandUsage.counts[CommandID("cmd.newTab")] == 1)
+        #expect(CommandUsageStore(url: url).load().counts[CommandID("cmd.newTab")] == 1,
+                "the ordering must be on disk, not only in memory")
+
+        // A command that cannot run must not climb the list every time someone tries it.
+        controller.perform(CommandID("cmd.print"))
+        #expect(controller.commandUsage.counts[CommandID("cmd.print")] == nil)
+    }
+
+    /// A pane move re-hosts the browser, and CEF reports the interrupted load as `ERR_ABORTED`.
+    /// Recording that as a page failure put a "stopped before it loaded" banner over a page that was
+    /// on screen and fine — on every split. An abort is our own decision, never a page fault.
+    @Test("an aborted load is not a page failure, a real error is")
+    func abortIsNotRecordedAsFailure() throws {
+        let (controller, engine) = makeController()
+        guard let item = controller.activeItem?.id else {
+            Issue.record("the bootstrap workspace has no tab")
+            return
+        }
+        _ = controller.makeTab(for: item, in: NSView(), bounds: .zero)
+        guard let tab = engine.createdTabs.last else {
+            Issue.record("no engine tab was created")
+            return
+        }
+
+        controller.engineTab(
+            tab,
+            didFail: EngineLoadFailure(code: -3, message: "ERR_ABORTED", url: "https://example.com")
+        )
+        #expect(controller.live(item).failure == nil,
+                "an abort is self-inflicted; it must not raise a failure banner")
+
+        controller.engineTab(
+            tab,
+            didFail: EngineLoadFailure(code: -2, message: "ERR_FAILED", url: "https://example.com")
+        )
+        #expect(controller.live(item).failure?.code == -2,
+                "a real load error still reaches the banner")
+    }
+
     @Test("opening a tab mutates the workspace and adds a pane")
     func openingATabChangesTheWorkspace() throws {
         let (controller, _) = makeController()

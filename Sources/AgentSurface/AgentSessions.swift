@@ -31,6 +31,7 @@ final class AgentSessionRegistry: @unchecked Sendable {
         var name: String
         var profileID: EngineProfileID
         var startedAt: Date
+        var transport: SessionGrant.Transport
     }
 
     private let lock = NSLock()
@@ -55,14 +56,16 @@ final class AgentSessionRegistry: @unchecked Sendable {
 
     /// Records a session as open. Returns `false` when it already was, so a client that re-sends
     /// `initialize` does not make the person see a second session appear for the same connection.
-    func open(id: String, name: String, profileID: EngineProfileID, startedAt: Date) -> Bool {
+    func open(id: String, name: String, profileID: EngineProfileID, startedAt: Date,
+              transport: SessionGrant.Transport = .stdio) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard records[id] == nil else { return false }
         records[id] = Session(
             id: id,
             name: name,
             profileID: profileID,
-            startedAt: startedAt
+            startedAt: startedAt,
+            transport: transport
         )
         return true
     }
@@ -91,5 +94,25 @@ final class AgentSessionRegistry: @unchecked Sendable {
     func approvedCapabilities(for id: String) -> Set<SessionGrant.Capability> {
         lock.lock(); defer { lock.unlock() }
         return approvals[id] ?? []
+    }
+
+    func isOpen(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return records[id] != nil
+    }
+
+    func session(for id: String) -> Session? {
+        lock.lock(); defer { lock.unlock() }
+        return records[id]
+    }
+
+    /// Every live session scoped to one agent profile.
+    ///
+    /// This is what turns an event into a delivery list: the profile boundary is already recorded per
+    /// session, so routing does not need a second notion of "which sessions are on which profile" —
+    /// the registry that opened them is the same table that answers.
+    func openSessionIDs(matching profileID: EngineProfileID) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return records.values.filter { $0.profileID == profileID }.map(\.id)
     }
 }

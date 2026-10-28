@@ -89,6 +89,10 @@ struct ShortcutDispatchTests {
             // requires focus, this helper must handle it explicitly rather than by accident.)
             hasEditableTextFocus: false,
             supportsSplitView: needs.contains(.supportsSplitView),
+            // "Take Over This Tab" is only available while an agent holds the tab; the helper has to
+            // say so, or the chord looks unclaimed and the test fails for the requirement rather than
+            // for the binding.
+            hasAgentDrivenTab: needs.contains(.agentDrivenTab),
             canUndo: needs.contains(.canUndo),
             canRedo: needs.contains(.canRedo)
         )

@@ -81,10 +81,9 @@ struct PaneContextMenuTests {
                 "the active pane's width is untouched")
     }
 
-    /// Orientation is the *space's*, not a pane's, so its target resolves to the space the clicked row
-    /// belongs to. In this app that is always the active space (the sidebar lists only that space's
-    /// items), but the verb is addressed by item so the subject is the clicked row by construction.
-    @Test("Toggle Split Orientation flips the space of the clicked row")
+    /// The clicked row identifies its closest split group. With two panes this is the root;
+    /// mixed layouts have additional local-group coverage in PaneWorkspaceTests.
+    @Test("Rotate Pane Group rotates the group containing the clicked row")
     func toggleTargetsTheClickedRowsSpace() throws {
         let controller = makeController()
         controller.openTab(url: nil)

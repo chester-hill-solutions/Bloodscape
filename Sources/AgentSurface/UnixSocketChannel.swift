@@ -26,6 +26,11 @@ public final class UnixSocketChannel: MCPChannel, @unchecked Sendable {
     /// roughly thirty seconds to reach the 4 MiB cap. The search resumes instead of restarting.
     private var scannedUpTo = 0
     private var closed = false
+    /// Serialises writers. The channel has two of them by design: `MCPServer` answers on this
+    /// channel's read queue, and events are delivered from whichever thread observed the change. Two
+    /// partial writes interleaving would splice one JSON line into another, and the client would drop
+    /// both — the worst failure shape, because every single message is individually well-formed code.
+    private let writeLock = NSLock()
 
     /// Upper bound on a single un-terminated message. A client that streams garbage without ever
     /// sending a newline must not be able to grow our heap until the app dies.
@@ -67,7 +72,8 @@ public final class UnixSocketChannel: MCPChannel, @unchecked Sendable {
     }
 
     public func send(_ line: String) {
-        guard !closed else { return }
+        writeLock.lock()
+        if closed { writeLock.unlock(); return }
         var bytes = Array(line.utf8)
         bytes.append(0x0A)
         var offset = 0
@@ -86,21 +92,32 @@ public final class UnixSocketChannel: MCPChannel, @unchecked Sendable {
             }
             if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                 stalls += 1
-                if stalls > 200 { close(); return }   // ~2s of no progress
+                if stalls > 200 {
+                    // Unlock before closing: `close` takes the same lock and calls `onClose`, which is
+                    // allowed to re-enter a send through the host's teardown path.
+                    writeLock.unlock()
+                    close()
+                    return
+                }
                 usleep(10_000)
                 continue
             }
             // A broken pipe means the client is gone. Tear down rather than retry.
+            writeLock.unlock()
             close()
             return
         }
+        writeLock.unlock()
     }
 
     public func close() {
-        guard !closed else { return }
+        writeLock.lock()
+        if closed { writeLock.unlock(); return }
         closed = true
-        if let source = readSource {
-            readSource = nil
+        let source = readSource
+        readSource = nil
+        writeLock.unlock()
+        if let source {
             // Cancel runs the handler that closes the descriptor. Closing it here as well would
             // double-close, which on a socket can tear down an unrelated descriptor that the kernel
             // has since reused.

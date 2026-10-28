@@ -64,6 +64,98 @@ public protocol AgentActionPerforming: AnyObject {
 
     /// Moves a tab to a tier. One edit, one undo entry.
     func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws
+
+    /// Reloads a tab, optionally bypassing the cache.
+    ///
+    /// The same engine verb the person's ⌘R and ⇧⌘R use. The result reports what the engine was asked
+    /// to do and the state observed immediately after — not that the reload finished.
+    func agentReload(itemID: SidebarItemID, ignoringCache: Bool) throws -> AgentNavigationCommand
+
+    /// Stops a tab's current load. A no-op load is answered, not refused.
+    func agentStopLoading(itemID: SidebarItemID) throws -> AgentNavigationCommand
+
+    /// Steps back in the tab's own history.
+    func agentGoBack(itemID: SidebarItemID) throws -> AgentNavigationCommand
+
+    /// Steps forward in the tab's own history.
+    func agentGoForward(itemID: SidebarItemID) throws -> AgentNavigationCommand
+
+    /// Sets a tab's zoom **explicitly** (0 = 100%), rather than stepping it.
+    ///
+    /// Explicit because a step is a toggle an agent cannot see the state of: the same call would mean a
+    /// different zoom on the next run. The level is bound to the range the person's own zoom commands
+    /// can reach, and the result carries the factor the engine actually reports.
+    func agentSetZoom(itemID: SidebarItemID, level: Double) throws -> AgentZoomResult
+
+    /// Sets how wide the pane showing this tab renders its page.
+    ///
+    /// Only a tab in the agent's **own space** may be resized: pane geometry is the person's
+    /// arrangement, and sharing a page does not delegate it. Explicit rather than a cycle, for the same
+    /// reason `pin_tab` takes a boolean.
+    func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult
+
+    /// Restores the most recent tab **this session closed**, into the agent's own space.
+    ///
+    /// Scoped to the session's own closes: the archive/undo path a person uses is not a way for an agent
+    /// to resurrect the tab the user just closed. Agent tabs close without an archive entry (their
+    /// space is private), so this is an in-memory stack, like the session attribution it belongs beside.
+    func agentRestoreLastClosed() throws -> AgentRestoredTab
+
+    /// Opens a second pane beside `itemID` — the menu's **Duplicate Tab**, addressed by tab.
+    ///
+    /// The duplicate stays in the source tab's own space, so an agent in its own space builds its own
+    /// split and a person's geometry is never rearranged. `url` replaces the duplicated address when
+    /// supplied, which is the whole point: one pane keeps the film, the new one opens the research.
+    ///
+    /// Returns the **new** tab and the pane showing it, because a caller that has to diff the sidebar
+    /// to find what it just created will eventually act on the wrong row.
+    func agentOpenSplit(itemID: SidebarItemID, url: URL?) throws -> AgentSplitResult
+
+    /// Closes the pane showing `itemID`, through the person's own close path: the tab is archived, and
+    /// the last-pane rule still applies to the space on screen.
+    func agentCloseSplit(itemID: SidebarItemID) throws -> AgentClosedSplit
+}
+
+/// A pane the agent just opened, named by both identities a caller needs.
+public struct AgentSplitResult: Sendable, Equatable {
+    /// The new tab.
+    public var itemID: SidebarItemID
+    /// The pane displaying it. Present unless the model created a tab with no pane, which is refused.
+    public var paneID: PaneID
+    /// The tab the split was made from.
+    public var sourceItemID: SidebarItemID
+    /// The address the new tab is loading, when it has one.
+    public var url: String?
+
+    public init(itemID: SidebarItemID, paneID: PaneID, sourceItemID: SidebarItemID, url: String?) {
+        self.itemID = itemID
+        self.paneID = paneID
+        self.sourceItemID = sourceItemID
+        self.url = url
+    }
+}
+
+/// A pane the agent closed, and the tab it was showing.
+public struct AgentClosedSplit: Sendable, Equatable {
+    public var itemID: SidebarItemID
+    public var paneID: PaneID
+
+    public init(itemID: SidebarItemID, paneID: PaneID) {
+        self.itemID = itemID
+        self.paneID = paneID
+    }
+}
+
+public extension AgentActionPerforming {
+    /// Default: this backend cannot rearrange panes. A test double that only needs the tab verbs says
+    /// so rather than implementing a lie.
+    func agentOpenSplit(itemID: SidebarItemID, url: URL?) throws -> AgentSplitResult {
+        throw AgentActionError.splitUnsupported
+    }
+
+    func agentCloseSplit(itemID: SidebarItemID) throws -> AgentClosedSplit {
+        throw AgentActionError.splitUnsupported
+    }
 }
 
 /// Why an action could not be performed.
@@ -98,6 +190,16 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
     case foreignItem(SidebarItemID)
     case openFailed
     case moveFailed
+    /// The item exists but has no page (an easel, a note, a document).
+    case notAPage(SidebarItemID)
+    /// The zoom level was not a finite number.
+    case invalidZoom(Double)
+    /// `restore_last_closed` with nothing this session closed.
+    case nothingToRestore
+    /// The model refused to re-place the restored item.
+    case restoreFailed
+    /// This backend cannot split or close panes (the default on the seam's test doubles).
+    case splitUnsupported
 
     public var description: String {
         switch self {
@@ -121,6 +223,16 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
             "The tab could not be opened."
         case .moveFailed:
             "The tab could not be moved."
+        case .notAPage(let id):
+            "Item \(id) has no page, so there is nothing to load, zoom or resize."
+        case .invalidZoom(let level):
+            "Zoom level \(level) is not a finite number."
+        case .nothingToRestore:
+            "This session has not closed a tab it can restore."
+        case .restoreFailed:
+            "The tab could not be placed back into this session's space."
+        case .splitUnsupported:
+            "This browser cannot split or close panes."
         }
     }
 }

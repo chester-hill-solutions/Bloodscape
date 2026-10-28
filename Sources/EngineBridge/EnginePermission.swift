@@ -8,6 +8,7 @@ import Foundation
 public enum EnginePermission: String, Sendable, CaseIterable, Codable {
     case camera
     case microphone
+    case cameraAndMicrophone
     case geolocation
     case notifications
     case clipboardRead

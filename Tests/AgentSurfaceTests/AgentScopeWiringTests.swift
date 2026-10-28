@@ -44,9 +44,40 @@ struct AgentScopeWiringTests {
         return try #require(userSpace.unpinned.first?.id, "the bootstrapped user space must have a tab")
     }
 
-    // MARK: SR-1 — the grant's profile
+    // MARK: F2 — the shared-tab page set is derived, not remembered
 
-    @Test("the session grant is bound to the agent's profile, not the user's")
+    /// The finding (`FIELD-NOTES-4.md` F2): a session could read text, click and navigate on a shared
+    /// tab, and was refused `get_dom_outline` on that same tab because the hand-written list of
+    /// "page tools that carry the person's profile" had not been updated when the outline landed.
+    /// This asserts the property rather than the one name: every catalogue verb that reaches the page
+    /// is in the set, so the next page verb cannot be born unusable on a shared tab.
+    @Test("every page read and page action carries a shared tab's profile")
+    func sharedPageToolsCoverTheCatalogue() {
+        let catalogue = ToolCatalog.readOnly + ToolCatalog.acting + ToolCatalog.pageActions
+        let pageTools = catalogue.filter {
+            let capability = PolicyEngine.capability(forTool: $0.name)
+            return capability == .readPage || capability == .actPage
+        }
+        let missing = pageTools.map(\.name).filter { !AgentSurfaceHost.sharedPageTools.contains($0) }
+        #expect(
+            missing.isEmpty,
+            "a page verb missing here is denied on a shared tab in another profile: \(missing)"
+        )
+        #expect(AgentSurfaceHost.sharedPageTools.contains("get_dom_outline"))
+        #expect(AgentSurfaceHost.sharedPageTools.contains("screenshot"))
+
+        // The named remainder: the tab's identity and load state, and navigation, are the same grant.
+        for name in ["get_tab", "wait_for_navigation", "wait_for_load_state", "navigate"] {
+            #expect(AgentSurfaceHost.sharedPageTools.contains(name), "\(name) must work on a shared tab")
+        }
+
+        // Model-changing tab verbs are a different authority and must not ride a page share.
+        for name in ["close_tab", "pin_tab", "move_tab"] {
+            #expect(!AgentSurfaceHost.sharedPageTools.contains(name), "\(name) is not a page tool")
+        }
+    }
+
+    // MARK: SR-1 — the grant's profile    @Test("the session grant is bound to the agent's profile, not the user's")
     func grantIsBoundToTheAgentProfile() throws {
         let state = makeState()
         let agent = try #require(state.workspace.agentProfileID)

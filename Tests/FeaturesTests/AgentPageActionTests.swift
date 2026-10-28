@@ -195,6 +195,23 @@ struct AgentPageActionTests {
         #expect(clickCalls(tab).map(\.clickCount) == [2])
     }
 
+    /// Point addressing is the only way to act on a surface that offers no handles — a canvas, a map, an
+    /// editor. The property worth protecting is that it consults no handle at all and still delivers a
+    /// real click through the same seam, so such a page is actionable rather than merely readable.
+    @Test("a point click needs no handle and lands exactly where it was told")
+    func pointClickNeedsNoHandle() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+
+        let click = try await harness.controller.agentClickAt(
+            itemID: harness.agentTab, point: EnginePoint(x: 240, y: 130), clickCount: 1)
+
+        #expect(click.point == EnginePoint(x: 240, y: 130))
+        #expect(clickCalls(tab).map(\.point) == [EnginePoint(x: 240, y: 130)])
+        #expect(tab.requestedElementBoxHandles.isEmpty, "no handle was consulted, so none was re-derived")
+    }
+
     /// The design working: a handle the DOM no longer has is detected by **absence**, so the action is
     /// refused with the typed error rather than resolved to a guessed position.
     @Test("a handle the DOM no longer has is refused, and nothing is clicked")
@@ -303,38 +320,18 @@ struct AgentPageActionTests {
         )
     }
 
-    // MARK: The platform key code — the one key code the seam carries
-
-    /// Each key-down carries a platform key code, taken from Apple's own ANSI/US virtual key constants — the
-    /// code a real keystroke's `NSEvent` holds, and the one Chromium derives the DOM key from. There is no DOM
-    /// code on the seam to assert beside it; that field was deleted because the delivered event has no slot for
-    /// it and nothing read it (see ``EngineKeyEvent``).
-    ///
-    /// The constants used here are the same ones the controller uses (`Carbon.HIToolbox`'s `Events.h`), so the
-    /// expected values are documented facts rather than the numbers the implementation happens to produce.
-    @Test("each key-down carries the ANSI/US platform key code for its character")
-    func platformKeyCodesAreDerivedFromTheCharacter() async throws {
+    // Printable text uses native insertion. Named controls keep native key semantics.
+    @Test("text insertion and named controls preserve their separate delivery semantics")
+    func textAndControlDelivery() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
         let tab = harness.engine.createdTabs[0]
-        tab.elementBoxSlots = [
-            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
-        ]
-
-        // h, 1, space, Return, and the left arrow — a letter, a digit, space, a named control key and an arrow.
-        _ = try await harness.controller.agentTypeText(
-            itemID: harness.agentTab, handle: "eh_2", text: "h1 \r\u{F702}"
-        )
-
-        #expect(
-            keyDownNativeCodes(tab) == [kVK_ANSI_H, kVK_ANSI_1, kVK_Space, kVK_Return, kVK_LeftArrow],
-            "platform codes: the ANSI/US positions for h, 1, space, Return and the left arrow"
-        )
+        tab.elementBoxSlots = [EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))]
+        _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_2", text: "h1 \r\u{F702}")
+        #expect(typedCharacters(tab) == ["h", "1", " ", "\r", "\u{F702}"])
+        #expect(Array(keyDownNativeCodes(tab).suffix(2)) == [kVK_Return, kVK_LeftArrow])
     }
 
-    /// A character the mapping cannot place sends **no** platform code rather than a guessed one. `é` is not an
-    /// ANSI/US key at all; `!` is the shifted form of the 1 key, and naming Shift+1 without sending Shift would
-    /// describe an event that never happened.
     @Test("a character with no ANSI/US key sends no platform code rather than a guessed one")
     func unplaceableCharactersSendNoPlatformCode() async throws {
         let harness = makeController()

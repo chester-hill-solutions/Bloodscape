@@ -25,10 +25,27 @@ public struct BrowserRootView: View {
         let dispatcher = ShortcutDispatcher(registry: controller.registry)
         return ZStack(alignment: .top) {
             VStack(spacing: 0) {
+                if let message = controller.workspaceSaveError ?? controller.workspaceRecoveryMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle")
+                        Text(message).font(.caption).textSelection(.enabled)
+                        Spacer(minLength: 8)
+                        if controller.workspaceRecoveryURL != nil {
+                            Button("Show recovery file") { controller.revealWorkspaceRecovery() }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.12))
+                    Divider()
+                }
                 HStack(spacing: 0) {
                     if controller.isSidebarVisible {
                         SidebarView(controller: controller)
-                            .frame(width: 192)
+                            // The cooperation surface needs room for a picker, a field and buttons;
+                            // 192 pt cannot hold them without clipping, so the rail widens while it
+                            // is open and gives the width back when it closes.
+                            .frame(width: controller.isCooperationPresented ? 320 : 192)
+                            .animation(.easeOut(duration: 0.14), value: controller.isCooperationPresented)
                         Divider()
                     }
                     VStack(spacing: 0) {
@@ -37,13 +54,17 @@ public struct BrowserRootView: View {
                             Divider()
                         }
                         paneRow
-                        // The agent session bar: the mockup's one slim row for everything persistent
-                        // about a connected agent, under the pages so it never takes width from them.
-                        // Shown only while there is a session or an unanswered request, so a browser
-                        // with no agent looks exactly as it did before this surface existed.
-                        if controller.hasAgentSessionBarContent {
-                            AgentSessionBar(controller: controller)
+                        // The terminal dock: the person's shell, under the page. Person-only and
+                        // session-scoped (`TERMINAL-PANEL.md`) — nothing an agent does opens it, and
+                        // toggling it closed ends the shell rather than hiding it.
+                        if controller.isTerminalPresented {
+                            TerminalDock(controller: controller)
                         }
+                    }
+                    if controller.isAgentWorkPresented {
+                        Divider()
+                        AgentWorkPanel(controller: controller)
+                            .frame(width: 380)
                     }
                 }
                 Divider()
@@ -58,10 +79,21 @@ public struct BrowserRootView: View {
                 CommandPalette(
                     registry: controller.registry,
                     context: controller.commandContext,
+                    usage: controller.commandUsage,
                     onPerform: { controller.perform($0) },
                     onDismiss: { controller.isPalettePresented = false }
                 )
                 .padding(.top, 56)
+            }
+
+            if controller.isQuickSwitchPresented {
+                Color.black.opacity(0.12).ignoresSafeArea()
+                    .onTapGesture { controller.isQuickSwitchPresented = false }
+                QuickSwitchView(query: Binding(get: { controller.quickSwitchQuery },
+                    set: { controller.quickSwitchQuery = $0 }), results: controller.quickSwitchResults,
+                    onSelect: { controller.chooseQuickSwitchResult($0) },
+                    onDismiss: { controller.isQuickSwitchPresented = false })
+                    .padding(.top, 56)
             }
 
             if controller.isHistoryPresented {
@@ -100,6 +132,17 @@ public struct BrowserRootView: View {
                     .padding(.top, 56)
             }
 
+            if controller.isUpdatePresented {
+                Color.black.opacity(0.12).ignoresSafeArea()
+                    .onTapGesture { controller.isUpdatePresented = false }
+                UpdatePanel(status: controller.updateStatus, currentVersion: controller.currentVersion,
+                    release: controller.availableRelease, isChecking: controller.isCheckingUpdates,
+                    onCheck: { controller.checkForUpdates() },
+                    onDismiss: { controller.isUpdatePresented = false },
+                    onDownload: { controller.openReleaseDownload($0) })
+                    .padding(.top, 56)
+            }
+
             // Drawn **last**, so the find bar sits above every other overlay — which is why Escape
             // closes it before anything else (`dismissTopmostOverlay` checks it first). It is
             // deliberately compact and trailing-aligned rather than a full sheet: a find bar belongs
@@ -112,14 +155,21 @@ public struct BrowserRootView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 600)
+        .tint(ChromeColors.action)
         // Escape closes an overlay even though the CEF view holds first responder, which is why
         // SwiftUI's own shortcut never fired. Only consumed while an overlay is open.
         .escapeToDismiss(
             isOverlayPresented: {
-                controller.isFindPresented
+                // Pane dragging owns Escape until the gesture ends.
+                guard PaneDragSession.shared.item == nil else { return false }
+                return controller.isFindPresented
                     || controller.isPalettePresented || controller.isSettingsPresented
                     || controller.isHistoryPresented || controller.isDownloadsPresented
                     || controller.isShortcutsPresented
+                    || controller.isCooperationPresented || controller.isWorkInboxPresented || controller.isUpdatePresented
+                    || controller.isAgentWorkPresented
+                    || controller.isQuickSwitchPresented
+                    || controller.isPaneFocusMode
             },
             dismiss: { controller.dismissTopmostOverlay() }
         )
@@ -131,6 +181,7 @@ public struct BrowserRootView: View {
         .activatePaneOnClick { point, window in
             controller.activatePane(at: point, in: window)
         }
+        .observePageTyping { controller.personTyped(in: $0) }
         // Takes full screen off this window rather than guarding the keystroke: ⌃⌘F destroys the
         // window and macOS remembers it, so the capability goes — which also covers SwiftUI's own
         // View-menu item, which we cannot edit. See `FullScreenGuard`.
@@ -153,149 +204,8 @@ public struct BrowserRootView: View {
         if controller.panes.isEmpty {
             emptySpace
         } else {
-            // The split rule needs the length the content area actually has, and only a
-            // `GeometryReader` knows it. The dividers' own thickness is taken out **first**, so the
-            // panes' lengths plus the dividers come to exactly this rectangle and the row can never
-            // be wider than the window.
-            GeometryReader { proxy in
-                let isColumn = controller.paneArrangement == .column
-                let base = PaneSizing.lengths(
-                    for: controller.panes.map(\.share),
-                    available: availableLength(of: proxy.size, isColumn: isColumn)
-                )
-                let lengths = draggedLengths(base: base)
-
-                // One `paneSequence`, two stacks. The chrome around the panes is deliberately
-                // identical in both — same zero spacing, same divider, same per-pane view — so
-                // switching arrangement moves the boundary and nothing else, and the divider, the
-                // ordering and the pane identity cannot drift between a row and a column.
-                Group {
-                    if isColumn {
-                        VStack(spacing: 0) {
-                            paneSequence(lengths: lengths, base: base, isColumn: true)
-                        }
-                    } else {
-                        HStack(spacing: 0) {
-                            paneSequence(lengths: lengths, base: base, isColumn: false)
-                        }
-                    }
-                }
-                // `paneSequence` sums to `proxy.size` except in the degenerate case below, where
-                // the minimums together overflow it. Pinning to the top-leading corner and clipping
-                // keeps that overflow from being centred — which would spill a *column* over the
-                // omnibox and the status bar, both of which must stay reachable.
-                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
-                .clipped()
-            }
+            PaneWorkspaceView(controller: controller) { pane in paneView(pane) }
         }
-    }
-
-    /// The panes in layout order, with a draggable divider between each pair.
-    ///
-    /// Extracted so the row and the column share **one** sequence: an arrangement that laid its
-    /// panes out through a second `ForEach` would be a second place for the divider, the ordering and
-    /// the pane identity to drift, which is the whole failure a second code path invites.
-    ///
-    /// `lengths` is each pane's length *along the split axis*, and `base` is the same array **before**
-    /// the dragged divider moved. The divider needs both: the write on drag end is computed from
-    /// where the boundary started, and by then `lengths` no longer holds that value.
-    @ViewBuilder
-    private func paneSequence(lengths: [Double], base: [Double], isColumn: Bool) -> some View {
-        ForEach(Array(controller.panes.enumerated()), id: \.element.id) { index, pane in
-            if index > 0 {
-                PaneDivider(
-                    isColumn: isColumn,
-                    onChanged: { translation in
-                        dividerDrag = DividerDrag(dividerIndex: index, translation: translation)
-                    },
-                    onEnded: { translation in
-                        dividerDrag = nil
-                        commitDividerDrag(dividerIndex: index, translation: translation, base: base)
-                    }
-                )
-            }
-            // Explicit length along the axis, so a drag can put the boundary where the pointer left
-            // it. The cross axis is left alone: the pane fills it, as it always has.
-            paneView(pane)
-                .frame(
-                    width: isColumn ? nil : lengths[index],
-                    height: isColumn ? lengths[index] : nil
-                )
-        }
-    }
-
-    /// A divider mid-drag: which one, and how far the pointer has moved along the split axis.
-    ///
-    /// Held in the **view**, not the model, and that is the drag's whole design. A share is written
-    /// once, on drag end, because a drag is one edit and it persists to disk; mutating the model on
-    /// every mouse-move would write the workspace file dozens of times per gesture. So what reflows
-    /// live is a translation applied to the two panes beside this divider, and the model is touched
-    /// only when the gesture finishes.
-    private struct DividerDrag {
-        /// The index of the pane **after** the divider — it sits between `dividerIndex - 1` and it.
-        var dividerIndex: Int
-        var translation: Double
-    }
-
-    @State private var dividerDrag: DividerDrag?
-
-    /// The length the panes divide: the content area minus the dividers between them.
-    private func availableLength(of size: CGSize, isColumn: Bool) -> Double {
-        let total = isColumn ? size.height : size.width
-        let dividers = Double(max(0, controller.panes.count - 1)) * PaneDivider.thickness
-        return max(0, total - dividers)
-    }
-
-    /// `base` with the two panes beside the dragged divider resized, clamped to the minimum.
-    ///
-    /// The pair keeps its **combined** length — only the boundary between them moves — so the panes
-    /// on the far side of the divider do not flicker while the near two resize.
-    private func draggedLengths(base: [Double]) -> [Double] {
-        guard let drag = dividerDrag,
-              base.indices.contains(drag.dividerIndex - 1),
-              base.indices.contains(drag.dividerIndex)
-        else { return base }
-
-        let leading = drag.dividerIndex - 1
-        let combined = base[leading] + base[drag.dividerIndex]
-        // `nil` means the pair is already too small to hold two minimums, so nothing legal moves.
-        guard let boundary = PaneSizing.boundary(
-            combined: combined,
-            requested: base[leading] + drag.translation
-        ) else { return base }
-
-        var lengths = base
-        lengths[leading] = boundary
-        lengths[drag.dividerIndex] = combined - boundary
-        return lengths
-    }
-
-    /// Turns where a drag left the boundary into the two weights the model stores, and writes them.
-    ///
-    /// Weights, not lengths, are what persist: a share is a proportion, so the split survives the
-    /// window being resized afterwards. `setPaneShares` ignores a write that changes nothing, so a
-    /// drag released where it began leaves the workspace file untouched.
-    private func commitDividerDrag(dividerIndex: Int, translation: Double, base: [Double]) {
-        guard base.indices.contains(dividerIndex - 1), base.indices.contains(dividerIndex) else { return }
-        let leading = dividerIndex - 1
-        let combined = base[leading] + base[dividerIndex]
-        guard let boundary = PaneSizing.boundary(
-            combined: combined,
-            requested: base[leading] + translation
-        ) else { return }
-
-        let panes = controller.panes
-        guard panes.indices.contains(leading), panes.indices.contains(dividerIndex) else { return }
-        let weights = PaneSizing.weights(
-            splittingLeading: boundary,
-            trailing: combined - boundary,
-            forLeading: panes[leading].share,
-            trailing: panes[dividerIndex].share
-        )
-        controller.setPaneShares([
-            panes[leading].id: weights.leading,
-            panes[dividerIndex].id: weights.trailing,
-        ])
     }
 
     /// What a space with nothing open looks like.
@@ -311,7 +221,7 @@ public struct BrowserRootView: View {
                 .foregroundStyle(.quaternary)
             Text(controller.activeSpace.map { "“\($0.title)” has nothing open" } ?? "No space yet")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ChromeColors.secondaryText)
             // Through the command, deliberately — and the reason is the bug this file would otherwise
             // re-introduce: "New Tab" is not only a tab. The command also puts the cursor in the address
             // bar, and a second implementation of the same action is how the two drift. This file used to
@@ -321,7 +231,7 @@ public struct BrowserRootView: View {
                 .controlSize(.large)
             Text("A space keeps its own tabs, so nothing here belongs to another one.")
                 .font(.caption)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(ChromeColors.secondaryText)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -344,21 +254,44 @@ public struct BrowserRootView: View {
             paneIdentityStrip(pane)
             Divider()
 
-            if let width = pane.widthMode.fixedWidth {
-                ScrollView(.horizontal) {
-                    paneContent(pane)
-                        .frame(width: width)
-                        .frame(maxHeight: .infinity)
+            GeometryReader { viewport in
+                if let width = pane.widthMode.fixedWidth {
+                    ScrollView(.horizontal) {
+                        paneContent(pane, viewportSize: viewport.size)
+                            .frame(width: width)
+                            .frame(maxHeight: .infinity)
+                    }
+                    .scrollIndicators(.visible)
+                } else {
+                    paneContent(pane, viewportSize: viewport.size)
                 }
-                .scrollIndicators(.visible)
-            } else {
-                paneContent(pane)
             }
+            .coordinateSpace(name: paneViewportCoordinateSpace(pane.id))
         }
     }
 
+    private func paneViewportCoordinateSpace(_ paneID: PaneID) -> String { "pane-viewport-" + paneID.rawValue }
+
     /// What this pane is showing, who it belongs to, where it came from, and its verbs.
     private func paneIdentityStrip(_ pane: ContentPane) -> some View {
+        GeometryReader { proxy in
+            let compact = proxy.size.width < 440
+            let item = controller.item(pane.itemID)
+            paneIdentityStripContent(pane, compact: compact)
+                .overlayPreferenceValue(PaneHeaderControlBounds.self) { anchors in
+                    GeometryReader { header in
+                        PaneHeaderDragArea(spaceID: controller.activeSpace?.id.rawValue ?? "", itemID: pane.itemID.rawValue,
+                            excludedControls: anchors.map { header[$0] }, expectedControlCount: compact ? 2 : 5,
+                            enabled: item != nil && (controller.expandedPaneID == nil || controller.expandedPaneID == pane.id),
+                            onDoubleClick: { _ = controller.togglePaneFocus(paneID: pane.id) })
+                    }
+                }
+        }
+        .frame(height: 28)
+        .clipped()
+    }
+
+    private func paneIdentityStripContent(_ pane: ContentPane, compact: Bool) -> some View {
         let item = controller.item(pane.itemID)
         let isActive = pane.id == controller.activePane?.id
         let profile = controller.workspace
@@ -367,6 +300,11 @@ public struct BrowserRootView: View {
         let host = item?.url?.host()
 
         return HStack(spacing: 6) {
+            PaneDragHandle(spaceID: controller.activeSpace?.id.rawValue ?? "", itemID: pane.itemID.rawValue,
+                           title: item.map { controller.displayTitle(for: $0) } ?? "Page",
+                           enabled: controller.expandedPaneID == nil || controller.expandedPaneID == pane.id,
+                           onDoubleClick: { _ = controller.togglePaneFocus(paneID: pane.id) })
+                .frame(width: 24, height: 24)
             paneIdentityIcon(item, isActive: isActive)
 
             Text(item.map { controller.displayTitle(for: $0) } ?? "—")
@@ -374,10 +312,17 @@ public struct BrowserRootView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
 
-            if let profile {
-                Text(profile.isAgentProfile ? "Agent" : "You")
+            if controller.expandedPaneID == pane.id {
+                Text("Focused · Esc to restore")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+            }
+
+            if !compact, profile != nil {
+                Text(controller.cooperationLabel(for: pane.itemID))
                     .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(.quaternary, in: Capsule())
@@ -385,7 +330,7 @@ public struct BrowserRootView: View {
 
             // "Where is the agent working?" answered in the pane itself: a dot while a call is in
             // flight on this tab. The bar names the tab too, but the pane is where a person's eye is.
-            if controller.isAgentActive(itemID: pane.itemID) {
+            if !compact, controller.isAgentActive(itemID: pane.itemID) {
                 Circle()
                     .fill(Color.accentColor)
                     .frame(width: 6, height: 6)
@@ -395,15 +340,49 @@ public struct BrowserRootView: View {
 
             Spacer(minLength: 4)
 
-            if let host, !host.isEmpty {
+            if !compact {
+            Button {
+                controller.openAgentWorkPanel()
+            } label: {
+                Image(systemName: controller.cooperation.sharedTabs[pane.itemID] == nil ? "person.2" : "person.2.fill")
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Ask your agent, review replies, or manage shared work")
+            .accessibilityLabel("Work with your agent")
+            .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
+
+            Button {
+                if controller.cooperation.isPaused { controller.resumeAgents() }
+                else { controller.pauseAgents() }
+            } label: {
+                Image(systemName: controller.cooperation.isPaused ? "play.fill" : "pause.fill")
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(controller.cooperation.isPaused ? "Resume agent access" : "Pause all agents immediately")
+            .accessibilityLabel(controller.cooperation.isPaused ? "Resume agents" : "Pause all agents")
+            .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
+
+            Button { controller.openWorkReview() } label: {
+                Label("\(controller.workspace.workItems.filter { $0.state == .readyForReview }.count)", systemImage: "tray")
+                    .frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("Review agent work")
+            .accessibilityLabel("Review agent work, \(controller.workspace.workItems.filter { $0.state == .readyForReview }.count) ready")
+            .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
+
+            }
+
+            if !compact, let host, !host.isEmpty {
                 Text(host)
                     .font(.system(size: 9.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
 
-            if controller.live(pane.itemID).isLoading {
+            if !compact, controller.live(pane.itemID).isLoading {
                 ProgressView()
                     .controlSize(.mini)
                     .scaleEffect(0.55)
@@ -411,6 +390,39 @@ public struct BrowserRootView: View {
 
             if let item {
                 Menu {
+                    Section("Pane layout") {
+                        Button(controller.expandedPaneID == pane.id ? "Restore Layout" : "Focus Pane") {
+                            _ = controller.togglePaneFocus(paneID: pane.id)
+                        }
+                        .disabled(controller.panes.count < 2)
+                        Button("Equalize Panes") { _ = controller.equalizePanes() }
+                            .disabled(controller.panes.count < 2)
+                        Button("Rotate this split") { _ = controller.togglePaneGroup(paneID: pane.id) }
+                            .disabled(controller.panes.count < 2)
+                        Menu("Move pane") {
+                            ForEach(controller.panes.filter { $0.id != pane.id }) { target in
+                                Menu(controller.item(target.itemID).map { controller.displayTitle(for: $0) } ?? "Page") {
+                                    Button("Place to the left") { _ = controller.placePaneItem(pane.itemID, relativeTo: target.id, position: .left) }
+                                    Button("Place to the right") { _ = controller.placePaneItem(pane.itemID, relativeTo: target.id, position: .right) }
+                                    Button("Place above") { _ = controller.placePaneItem(pane.itemID, relativeTo: target.id, position: .top) }
+                                    Button("Place below") { _ = controller.placePaneItem(pane.itemID, relativeTo: target.id, position: .bottom) }
+                                    Button("Swap positions") { _ = controller.placePaneItem(pane.itemID, relativeTo: target.id, position: .center) }
+                                }
+                            }
+                        }
+                        .disabled(controller.panes.count < 2)
+                    }
+                    if compact {
+                        Section("Agent work") {
+                            Button("Work with your agent") { controller.openAgentWorkPanel() }
+                            Button(controller.cooperation.isPaused ? "Resume agents" : "Pause all agents") {
+                                if controller.cooperation.isPaused { controller.resumeAgents() }
+                                else { controller.pauseAgents() }
+                            }
+                            Button("Review agent work") { controller.openWorkReview() }
+                        }
+                    }
+                    Divider()
                     ItemContextMenu(
                         item: item,
                         tier: { controller.activeSpace?.tier(of: item.id) ?? .unpinned },
@@ -422,13 +434,15 @@ public struct BrowserRootView: View {
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .frame(width: 24, height: 24)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
+                .frame(width: 24, height: 24)
                 .help("Tab actions")
-                .accessibilityLabel("Tab actions")
+                .accessibilityLabel("Actions for \(controller.displayTitle(for: item))")
+                .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
 
                 // The strip carries the close because a pane has no tab to hover: closing is the one
                 // per-pane verb a person reaches for constantly. The last-pane rule still applies —
@@ -438,13 +452,14 @@ public struct BrowserRootView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Close tab")
                 .accessibilityLabel("Close \(controller.displayTitle(for: item))")
+                .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
             }
         }
         .padding(.horizontal, 8)
@@ -494,13 +509,13 @@ public struct BrowserRootView: View {
         return below + 20 < size.height ? below : max(20, CGFloat(box.y) - 20)
     }
 
-    private func paneContent(_ pane: ContentPane) -> some View {
+    private func paneContent(_ pane: ContentPane, viewportSize: CGSize) -> some View {
         let live = controller.live(pane.itemID)
 
         // Keyed by item, not just pane: pointing a pane at a different item must rebuild the
         // host so the engine creates (or adopts) that item's browser. Without this the pane
         // would keep rendering the old page.
-        return EngineWebView { container, bounds in
+        return EngineWebView(isVisible: controller.expandedPaneID == nil || controller.expandedPaneID == pane.id) { container, bounds in
             controller.makeTab(for: pane.itemID, in: container, bounds: bounds)
         }
         .id(pane.itemID)
@@ -513,26 +528,28 @@ public struct BrowserRootView: View {
             }
         }
         // A failed load previously left CEF's own error page and a small red triangle in the status
-        // bar, so the reason was one glance away from where the person was looking. An abort is
-        // worded differently on purpose: a refused navigation is a *decision*, not a fault, and it
-        // already has its own line in the status bar saying what was blocked.
+        // bar, so the reason was one glance away from where the person was looking. Aborts do not
+        // reach here at all — see `headline(for:)`.
         .overlay(alignment: .bottom) {
             if let failure = live.failure { failureBanner(failure, itemID: pane.itemID) }
         }
-        // The agent cursor (§8): where an acting verb just acted, drawn by us rather than the page. It is
-        // **implicit** — recorded by `click`/`type_text`, not requested through a tool — and it **persists**
-        // until the agent acts again or the page it marked is replaced: a mark that expires before somebody
-        // looks is one nobody sees, which defeats the reason it exists. Non-interactive, so it can never
-        // intercept a click meant for the page.
+        // An app-owned target identifies the last action; it never implies current control. Keep
+        // the existing visibility/clear rules and exact point, fitting only the label to the visible
+        // page rectangle (including a fixed-width page's horizontal scroll position).
         .overlay {
-            if let point = controller.agentCursorPoint(for: pane.itemID) {
-                AgentCursorRing()
-                    .position(x: point.x, y: point.y)
-                    .allowsHitTesting(false)
+            GeometryReader { proxy in
+                if let point = controller.agentCursorPoint(for: pane.itemID),
+                   let cursor = controller.agentCursor,
+                   let visible = AgentPointerPlacement.visiblePageBounds(
+                    pageFrameInViewport: proxy.frame(in: .named(paneViewportCoordinateSpace(pane.id))),
+                    viewportSize: viewportSize) {
+                    AgentPointerView(point: point, tool: cursor.tool, visibleBounds: visible)
+                }
             }
+            .allowsHitTesting(false)
         }
-        // The person's selection, with the non-AI actions. This one **is** hit-testable — the cursor
-        // ring above is deliberately not — because it is real UI a person is meant to press.
+        // The person's selection, with the non-AI actions. This one **is** hit-testable — the
+        // action marker above is deliberately not — because it is real UI a person is meant to press.
         .overlay {
             GeometryReader { proxy in
                 if let selection = controller.selection, selection.itemID == pane.itemID {
@@ -540,7 +557,9 @@ public struct BrowserRootView: View {
                         isURL: SelectionAction.url(from: selection.text) != nil,
                         copy: { controller.copySelection() },
                         search: { controller.searchSelection() },
-                        open: { controller.openSelectedURL() }
+                        open: { controller.openSelectedURL() },
+                        canAsk: controller.canAskAgent,
+                        ask: { controller.askAboutSelection() }
                     )
                     .position(
                         x: barX(for: selection.box, in: proxy.size),
@@ -549,6 +568,15 @@ public struct BrowserRootView: View {
                 }
             }
         }
+        // Handing a driven tab back is deliberate: the first click arms this prompt over the page, the
+        // second transfers control, Escape keeps the agent working. It is inert (`TakeoverPrompt`), so
+        // the click that resolves it is the ordinary page click the person was already making.
+        .overlay(alignment: .topTrailing) {
+            if controller.pendingTakeoverItemID == pane.itemID {
+                TakeoverPrompt().padding(14).transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: controller.pendingTakeoverItemID)
         .contentShape(Rectangle())
         // This gesture does **not** catch clicks on the page, and saying so is better than
         // leaving it looking like the mechanism: the CEF view consumes those, so page clicks are
@@ -564,10 +592,10 @@ public struct BrowserRootView: View {
                 .foregroundStyle(.quaternary)
             Text("Type an address, or search")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ChromeColors.secondaryText)
             Text("⌘L puts the cursor in the address bar · ⌘K runs any command")
                 .font(.caption)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(ChromeColors.secondaryText)
         }
     }
 
@@ -580,7 +608,7 @@ public struct BrowserRootView: View {
                     .font(.callout)
                 Text(failure.url)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -594,88 +622,10 @@ public struct BrowserRootView: View {
         .padding(12)
     }
 
-    /// CEF reports a refused navigation and a broken connection with the same event, so the code is
-    /// what separates them. `ERR_ABORTED` means we stopped it or a product policy refused it, which is
-    /// not a failure to report as one.
+    /// Aborts never reach this banner: `engineTab(_:didFail:)` drops `ERR_ABORTED`, because it means
+    /// *we* stopped the load (a pane re-host, a newer navigation) rather than the page failing.
     private func headline(for failure: EngineLoadFailure) -> String {
-        if failure.code == -3 || failure.message.localizedCaseInsensitiveContains("ABORTED") {
-            return "Stopped or blocked before it loaded"
-        }
-        return failure.message.isEmpty ? "This page could not be loaded" : failure.message
-    }
-
-    /// The boundary between two panes, draggable.
-    ///
-    /// It spends `thickness` points of *space* and draws a 1 pt line inside, because a hairline is not
-    /// grabbable and the two ways to fix that are not equal. An invisible wide overlay on a 1 pt
-    /// divider would sit **on top of the neighbouring panes** and swallow page clicks within a few
-    /// points of the edge — the same interception ``AgentCursorRing`` refuses with
-    /// `allowsHitTesting(false)`. Giving the hit target its own layout instead keeps the visible line
-    /// hairline-thin and keeps the panes clear of anything the pointer can catch.
-    ///
-    /// The drag only reports a **translation**; deciding what it means is the parent's job, because the
-    /// parent is the only view that knows the other panes' lengths and the space's arrangement.
-    private struct PaneDivider: View {
-        /// The grabbable and laid-out size along the split axis. At least 6 pt is the requirement;
-        /// this is exactly that rather than more, so the boundary eats as little of the page as it can
-        /// while staying a target a person can actually hit.
-        static let thickness: Double = 6
-        /// The line a person sees — unchanged from the plain `Divider()` this replaced.
-        static let visibleThickness: Double = 1
-
-        let isColumn: Bool
-        let onChanged: (Double) -> Void
-        let onEnded: (Double) -> Void
-
-        var body: some View {
-            Rectangle()
-                .fill(.separator)
-                // The line: 1 pt across the axis, the full length of the other. Then the hit target:
-                // `thickness` across, which centres that line rather than resizing it.
-                .frame(
-                    width: isColumn ? nil : Self.visibleThickness,
-                    height: isColumn ? Self.visibleThickness : nil
-                )
-                .frame(
-                    width: isColumn ? nil : Self.thickness,
-                    height: isColumn ? Self.thickness : nil
-                )
-                .contentShape(Rectangle())
-                // The pointer reads as a resize, and the direction follows the arrangement: a column's
-                // boundary moves up and down. Push/pop is the AppKit cursor idiom; `pop` on the way out
-                // is what keeps a divider from leaving the resize cursor stuck over the page.
-                .onHover { inside in
-                    if inside {
-                        (isColumn ? NSCursor.resizeUpDown : NSCursor.resizeLeftRight).push()
-                    } else {
-                        NSCursor.pop()
-                    }
-                }
-                .gesture(
-                    // A click without a drag is not a resize, so the gesture waits for movement — and
-                    // the write on end is a no-op when the boundary did not actually move.
-                    // **`.global`, not the default `.local`, and this is a bug fix rather than a preference.**
-                    // The live reflow moves *this view*: the leading pane's frame grows by the translation, so
-                    // the divider — and with it `.local`'s origin — travels alongside the pointer. The reported
-                    // translation is then the pointer's travel *minus the view's own movement*, which converges
-                    // to a fixed point at exactly **half** (t = travel - t). Measured against a running window:
-                    // a 180 pt pointer drag reported 90, and a 400 pt one reported 200 — while a drag the clamp
-                    // refused to move, leaving the view still, reported the full 180. A coordinate space that
-                    // does not move removes the feedback instead of halving it.
-                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                        .onChanged { onChanged(translation(of: $0)) }
-                        .onEnded { onEnded(translation(of: $0)) }
-                )
-        }
-
-        /// The movement along the split axis.
-        ///
-        /// Both axes grow in the direction the panes are laid out (right, then down) and the divider's
-        /// leading pane is always the one before it, so one sign serves both arrangements — no
-        /// axis-specific flip to get backwards.
-        private func translation(of value: DragGesture.Value) -> Double {
-            isColumn ? value.translation.height : value.translation.width
-        }
+        failure.message.isEmpty ? "This page could not be loaded" : failure.message
     }
 
     /// The small action bar a selection raises — with **no AI in it**: copy, search, and (only when
@@ -687,12 +637,17 @@ public struct BrowserRootView: View {
         let copy: () -> Void
         let search: () -> Void
         let open: () -> Void
+        let canAsk: Bool
+        let ask: () -> Void
 
         var body: some View {
             HStack(spacing: 2) {
                 item("Copy", "doc.on.doc", copy)
                 item("Search", "magnifyingglass", search)
                 if isURL { item("Open", "arrow.up.right.square", open) }
+                Divider().frame(height: 14)
+                item(canAsk ? "Ask agent" : "Ask · connect agent", "text.bubble", ask)
+                    .disabled(!canAsk)
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 3)
@@ -717,47 +672,13 @@ public struct BrowserRootView: View {
         }
     }
 
-    /// The ring §8 asks for: where the agent just acted, so its actions are *visible*.
-    ///
-    /// Drawn **implicitly** by `click` and `type_text`, and that is this wave's decision rather than an
-    /// omission: an explicit `agent_cursor` tool whose only effect is a ring would be a verb with nothing
-    /// an agent could observe, and the implicit draw already satisfies §8's requirement that visibility be
-    /// present from the first acting tool.
-    ///
-    /// It **fades in and then stays** — it used to fade *out* after about a second, and a person watching six
-    /// clicks in a row missed every one. A ring that vanishes before it is looked at cannot make an agent's
-    /// activity visible; see `BrowserController.agentCursor` for what clears it instead.
-    private struct AgentCursorRing: View {
-        /// Kept in `@State` rather than driven from the controller, so the fade-in cannot be re-triggered by
-        /// an unrelated redraw of the pane.
-        @State private var visible = false
-
-        var body: some View {
-            ZStack {
-                Circle()
-                    .strokeBorder(Color.accentColor, lineWidth: 2)
-                // A centre dot, and a *persistent* ring is why it is needed: as a bare circle it reads as a
-                // control the page drew (a radio button), and the dot is what makes it a pointer.
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 4, height: 4)
-            }
-            .frame(width: 22, height: 22)
-            .opacity(visible ? 1 : 0)
-            .onAppear {
-                withAnimation(.easeIn(duration: 0.18)) { visible = true }
-            }
-            .allowsHitTesting(false)
-        }
-    }
-
     private var statusBar: some View {
         HStack(spacing: 10) {
             // With the sidebar hidden nothing else on screen names the space — and "which instance am
             // I in?" is exactly the question a person has after hiding it.
             if !controller.isSidebarVisible, let space = controller.activeSpace {
                 Text(space.title)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                     .lineLimit(1)
                 Divider().frame(height: 10)
             }
@@ -771,7 +692,7 @@ public struct BrowserRootView: View {
                     ? "empty space"
                     : "\(controller.panes.count) pane\(controller.panes.count == 1 ? "" : "s")"
             )
-            .foregroundStyle(.secondary)
+            .foregroundStyle(ChromeColors.secondaryText)
 
             // The per-pane titles now live in each pane's identity strip, so this strip names only
             // the active one — the mockup's rule that the bottom bar reports the session, not every
@@ -786,7 +707,7 @@ public struct BrowserRootView: View {
 
             if let itemID = controller.activePane?.itemID, controller.live(itemID).isLoading {
                 Text("\(Int(controller.live(itemID).progress * 100))%")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
             }
 
             Spacer()
@@ -801,12 +722,35 @@ public struct BrowserRootView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ChromeColors.secondaryText)
                 .help("Downloads in progress")
             }
 
             if let message = controller.statusMessage {
-                Text(message).foregroundStyle(.secondary).lineLimit(1)
+                Text(message).foregroundStyle(ChromeColors.secondaryText).lineLimit(1)
+            }
+
+            // The always-on agent signal: a **content-free** count dot (D2). It is deliberately
+            // non-interactive — clicking it must not open anything — and it carries no page title,
+            // session name, URL or activity line, because every one of those can be agent-authored.
+            // A blocking ask raises the count but never opens the bar; the request card is waiting
+            // for when the person opens it.
+            if controller.hasAgentAttention {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(controller.agentAttentionCount > 0
+                              ? Color.accentColor
+                              : Color.secondary.opacity(0.6))
+                        .frame(width: 7, height: 7)
+
+                    if controller.agentAttentionCount > 0 {
+                        Text("\(controller.agentAttentionCount)")
+                            .foregroundStyle(ChromeColors.secondaryText)
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(controller.agentAttentionLabel)
             }
 
             // The tier-2 listener, when it is on. §7 asks for the port to be *visible* rather than
@@ -828,19 +772,27 @@ public struct BrowserRootView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ChromeColors.secondaryText)
                 .help(controller.agentStatus.stateDescription)
             }
 
             // The status bar used to read "⌘K · engine: cef · 66 commands". The ⌘K half is a genuine
             // discovery hint; the engine name and command count are facts about the build, which
             // belong in an About surface, not in the one strip of chrome the person reads constantly.
-            Text("⌘K")
-                .foregroundStyle(.tertiary)
-                .help("Press ⌘K for the command bar")
+            Text("⌘⇧O tabs · ⌘K commands")
+                .foregroundStyle(ChromeColors.secondaryText)
+                .help("Search tabs and history with ⌘⇧O, or commands with ⌘K")
         }
         .font(.caption)
         .padding(.horizontal, 10)
         .frame(height: 36)
+    }
+}
+
+
+private struct PaneHeaderControlBounds: PreferenceKey {
+    static var defaultValue: [Anchor<CGRect>] { [] }
+    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) {
+        value.append(contentsOf: nextValue())
     }
 }

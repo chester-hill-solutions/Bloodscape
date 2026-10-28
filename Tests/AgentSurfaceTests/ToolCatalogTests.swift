@@ -39,10 +39,12 @@ final class ToolCatalogTests: XCTestCase {
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Fourteen, and six of them are page tools.** `get_page_text` was written alongside the acting verbs
+    /// **Twenty-three, and seven of them are page tools.** `get_page_text` was written alongside the acting verbs
     /// and held back while it could only fail — its engine read is asynchronous and the call path is not.
     /// It leads the list now, for two reasons: reading before acting is the order a caller should work
-    /// in, and its capability is `read:page` rather than `act:*`. `get_distilled_dom` follows it as the
+    /// in, and its capability is `read:page` rather than `act:*`. `screenshot` is next because it is the
+    /// same reach as the text read — the page's own rendering, returned rather than described — and it
+    /// exists for surfaces where text and structure are not enough. `get_distilled_dom` follows it as the
     /// second read (the page's structure) and `get_element_handles` as the third (the page's addressable
     /// elements), all on the same console channel and the same `read:page` authority. `wait_for_selector`
     /// is the fourth: the same reach, asked repeatedly until the element appears. Then `click` and
@@ -51,8 +53,11 @@ final class ToolCatalogTests: XCTestCase {
     /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
-        "get_page_text", "get_distilled_dom", "get_element_handles", "wait_for_selector",
-        "click", "type_text", "open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+        "get_page_text", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
+        "element_at_point",
+        "wait_for_selector",
+        "click", "type_text", "open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
+        "reload", "stop", "go_back", "go_forward", "set_zoom", "set_pane_width", "restore_last_closed",
         "ask_user", "request_permission", "report_activity",
     ]
 
@@ -60,16 +65,28 @@ final class ToolCatalogTests: XCTestCase {
     /// and to cross-check that the validator only normalises keys the schema declares.
     private let actingHappyPath: [String: [String: String]] = [
         "get_page_text": ["tab_id": "si_1", "limit": "1024"],
+        "screenshot": ["tab_id": "si_1", "max_pixel_size": "1200"],
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
+        "get_dom_outline": ["tab_id": "si_1", "max_nodes": "100"],
         "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
+        "element_at_point": ["tab_id": "si_1", "x": "100", "y": "100"],
         "wait_for_selector": ["tab_id": "si_1", "selector": "#go", "timeout_ms": "5000"],
         "click": ["tab_id": "si_1", "handle": "eh_1", "click_count": "1"],
         "type_text": ["tab_id": "si_1", "handle": "eh_1", "text": "hello"],
         "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
+        "open_split": ["tab_id": "si_1", "url": "https://example.com"],
+        "close_split": ["tab_id": "si_1"],
         "navigate": ["tab_id": "si_1", "url": "https://example.com"],
         "close_tab": ["tab_id": "si_1"],
         "pin_tab": ["tab_id": "si_1", "pinned": "true"],
         "move_tab": ["tab_id": "si_1", "to": "pinned"],
+        "reload": ["tab_id": "si_1", "ignore_cache": "true"],
+        "stop": ["tab_id": "si_1"],
+        "go_back": ["tab_id": "si_1"],
+        "go_forward": ["tab_id": "si_1"],
+        "set_zoom": ["tab_id": "si_1", "level": "1"],
+        "set_pane_width": ["tab_id": "si_1", "width": "1280"],
+        "restore_last_closed": [:],
         // `options` is a **string holding a JSON array**, not a JSON array: the transport passes every
         // argument as a scalar (`MCPServer`), so the tool's wire shape has to be a string and the
         // catalogue parses it once at the boundary. See `ToolCatalog.optionList`.
@@ -256,10 +273,11 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: Parameterless tools
 
-    func testParameterlessToolsAreTheFourThatDeclareNoArguments() throws {
+    func testParameterlessToolsAreThoseThatDeclareNoArguments() throws {
         XCTAssertEqual(
             ToolCatalog.parameterless.map(\.name),
-            ["list_windows", "get_active_context", "list_profiles", "capabilities"],
+            ["list_windows", "get_active_context", "list_profiles", "capabilities",
+             "restore_last_closed", "get_cooperation"],
             "parameterless is what capabilities reports and what a test can invoke with [:]"
         )
         for descriptor in ToolCatalog.parameterless {
@@ -272,10 +290,10 @@ final class ToolCatalogTests: XCTestCase {
 
     // MARK: The acting verbs (M5b)
 
-    func testTheCatalogueBeyondReadOnlyIsExactlyTheseFourteenInContractOrder() {
+    func testTheCatalogueBeyondReadOnlyIsExactlyTheseVerbsInContractOrder() {
         XCTAssertEqual(
             Set(ToolCatalog.acting.map(\.name)), Set(actingNames),
-            "an extra or renamed verb changes what an agent may do; this pass ships exactly these fourteen"
+            "an extra or renamed verb changes what an agent may do; this pass ships exactly these verbs"
         )
         XCTAssertEqual(
             ToolCatalog.acting.map(\.name), actingNames,
@@ -309,7 +327,7 @@ final class ToolCatalogTests: XCTestCase {
         )
         for name in ToolCatalog.unimplemented {
             XCTAssertTrue(
-                (ToolCatalog.readOnly + ToolCatalog.acting).contains { $0.name == name },
+                (ToolCatalog.readOnly + ToolCatalog.acting + ToolCatalog.cooperation + ToolCatalog.pageActions + ToolCatalog.personTurns).contains { $0.name == name },
                 "\(name) is in `unimplemented` but is not a declared tool — a typo would silently serve nothing"
             )
         }
@@ -320,14 +338,14 @@ final class ToolCatalogTests: XCTestCase {
     func testAllIsReadOnlyThenActingAndReadOnlyStaysReadOnly() {
         XCTAssertEqual(
             ToolCatalog.all.map(\.name),
-            (ToolCatalog.readOnly + ToolCatalog.acting)
+            (ToolCatalog.readOnly + ToolCatalog.acting + ToolCatalog.cooperation + ToolCatalog.pageActions + ToolCatalog.personTurns)
                 .map(\.name)
                 .filter { !ToolCatalog.unimplemented.contains($0) },
             "all is the concatenation the server serves, in read-only-then-acting order, minus what is declared but not served"
         )
         XCTAssertEqual(
             ToolCatalog.all.count,
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count - ToolCatalog.unimplemented.count,
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count + ToolCatalog.cooperation.count + ToolCatalog.pageActions.count + ToolCatalog.personTurns.count - ToolCatalog.unimplemented.count,
             "a duplicated name would appear twice in tools/list"
         )
         XCTAssertEqual(
@@ -347,12 +365,12 @@ final class ToolCatalogTests: XCTestCase {
     /// deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 25,
-            "25 tools are declared (11 read-only + 14 acting)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 37,
+            "37 tools are declared (11 read-only + 26 acting, including the point read, the screenshot, the outline and the navigation/layout verbs)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 25,
-            "all 25 are served: SP7 reports the arrangement and shares inside existing payloads, and the last withheld verb types now, so a change here is a new tool arriving unannounced"
+            ToolCatalog.all.count, 46,
+            "27 legacy browser tools, three cooperation/review tools, four page action tools, and two person-turn tools are served"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -396,13 +414,25 @@ final class ToolCatalogTests: XCTestCase {
     func testActingRequiredArgumentsMatchTheContract() throws {
         let expected: [String: [String]] = [
             "open_tab": [],
+            "open_split": ["tab_id"],
+            "close_split": ["tab_id"],
             "navigate": ["tab_id", "url"],
             "close_tab": ["tab_id"],
             "pin_tab": ["tab_id", "pinned"],
             "move_tab": ["tab_id", "to"],
+            "reload": ["tab_id"],
+            "stop": ["tab_id"],
+            "go_back": ["tab_id"],
+            "go_forward": ["tab_id"],
+            "set_zoom": ["tab_id", "level"],
+            "set_pane_width": ["tab_id", "width"],
+            "restore_last_closed": [],
             "get_page_text": ["tab_id"],
+            "screenshot": ["tab_id"],
             "get_distilled_dom": ["tab_id"],
+            "get_dom_outline": ["tab_id"],
             "get_element_handles": ["tab_id"],
+            "element_at_point": ["tab_id", "x", "y"],
             "wait_for_selector": ["tab_id", "selector"],
             "click": ["tab_id", "handle"],
             "type_text": ["tab_id", "handle", "text"],
@@ -434,14 +464,16 @@ final class ToolCatalogTests: XCTestCase {
             PolicyEngine.capability(forTool: descriptor.name) == .actTabsOwn
         }
         XCTAssertEqual(
-            mutating.count, 5,
-            "this filter must actually find the five tab verbs, or it proves nothing"
+            mutating.count, 14,
+            "this filter must actually find the fourteen tab-model verbs, or it proves nothing"
         )
         XCTAssertEqual(
             mutating.filter(\.returnsPageContent).map(\.name), [],
             "a verb that changes a tab reports that it did, not what the page says"
         )
-        for name in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab"] {
+        for name in ["open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
+                     "reload", "stop", "go_back", "go_forward", "set_zoom",
+                     "set_pane_width", "restore_last_closed"] {
             let descriptor = try actingDescriptor(name)
             XCTAssertFalse(
                 descriptor.returnsPageContent,
@@ -540,6 +572,60 @@ final class ToolCatalogTests: XCTestCase {
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1"]),
             .success(["tab_id": "si_1", "limit": "8192"]),
             "an absent budget normalises to the advertised default, so nothing downstream sees an absent one"
+        )
+
+        // The pane-width set is closed, and the schema's enum is exactly the validator's list.
+        let width = try actingDescriptor("set_pane_width")
+        let widthProperty = try XCTUnwrap(schemaProperties(width)["width"] as? [String: Any])
+        XCTAssertEqual(
+            widthProperty["enum"] as? [String], ["contain", "1024", "1280", "1440"],
+            "the advertised widths must be exactly the four the validator accepts"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("set_pane_width", arguments: ["tab_id": "si_1", "width": "999"]),
+            .failure(.unknownValue("width", "999"))
+        )
+
+        // Zoom is clamped to the range the person's own commands reach, and the schema says so rather
+        // than advertising a maximum the server does not enforce.
+        XCTAssertEqual(
+            ToolCatalog.validate("set_zoom", arguments: ["tab_id": "si_1", "level": "99"]),
+            .success(["tab_id": "si_1", "level": "2.0"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("set_zoom", arguments: ["tab_id": "si_1", "level": "-99"]),
+            .success(["tab_id": "si_1", "level": "-2.0"])
+        )
+        let zoom = try actingDescriptor("set_zoom")
+        let level = try XCTUnwrap(schemaProperties(zoom)["level"] as? [String: Any])
+        XCTAssertNil(level["maximum"], "a clamped value must not be advertised as a maximum the caller has to honour")
+
+        // `screenshot`'s bound is a **pixel size**, not a count or a byte budget: it is the longest edge
+        // of the image that comes back, and the schema and validator have to agree on where it stops.
+        let shot = try actingDescriptor("screenshot")
+        let pixels = try XCTUnwrap(schemaProperties(shot)["max_pixel_size"] as? [String: Any])
+        XCTAssertEqual(pixels["type"] as? String, "integer")
+        XCTAssertEqual(pixels["minimum"] as? Int, 1)
+        XCTAssertEqual(pixels["maximum"] as? Int, 4_000, "the advertised ceiling must be the enforced one")
+        XCTAssertEqual(pixels["default"] as? Int, 1_200)
+
+        XCTAssertEqual(
+            ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "1"]),
+            .success(["tab_id": "si_1", "max_pixel_size": "1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4000"]),
+            .success(["tab_id": "si_1", "max_pixel_size": "4000"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4001"]),
+            .failure(.outOfRange("max_pixel_size", 4_001, 1...4_000)),
+            "the bound must be a pixel size, not one of the count or byte ranges"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1"]),
+            .success(["tab_id": "si_1", "max_pixel_size": "1200"]),
+            "an absent size normalises to the advertised default, so the host never sees an absent one"
         )
 
         // `get_distilled_dom`'s bound, which is a **node count** and not the byte budget above — the

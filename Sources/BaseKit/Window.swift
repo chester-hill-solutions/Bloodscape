@@ -74,24 +74,10 @@ public struct ContentPane: Identifiable, Sendable, Codable, Equatable {
     /// point is to put a fixed-width pane next to a contained one.
     public var widthMode: PaneWidthMode
 
-    /// This pane's proportion of its space's content area, or `nil` to divide equally.
-    ///
-    /// How the **window** is divided — a different question from `widthMode`, which is how wide the
-    /// **page** renders. They are separate fields with separate names on purpose: folding a layout
-    /// axis into a viewport preset is exactly the drift this model keeps deleting. See
-    /// ``Space/arrangement`` for the other axis of the split.
-    ///
-    /// A **weight**, not a number of points, normalised when the space is laid out — so removing a
-    /// pane cannot leave the space half-empty, and resizing the window cannot lose the split. `nil`
-    /// is "an equal share", which is what every pane starts as: a space where nothing has been
-    /// dragged divides equally, and that is the *same* rule as a set weight rather than a second
-    /// one. The **draggable divider** between two panes is the one thing that writes this, on drag
-    /// end — a whole gesture is one edit, and it persists to disk, so a drag must not write on every
-    /// mouse-move. The rule that turns weights into lengths is ``PaneSizing``.
-    ///
-    /// Setting a share is **not undoable**, matching `setPaneWidth`, which mutates the space
-    /// directly: a resize is view state and putting it on the undo stack would make ⌘Z undo a drag
-    /// before the thing you actually did. That absence is a decision here, not an oversight.
+    /// Legacy flat-layout weight, with `nil` meaning equal weight. Retained for migration and
+    /// wire compatibility. Once a space has a nested ``Space/paneLayout``, each split's fraction
+    /// controls placement; the legacy weight does not describe a pane's area in that tree.
+    /// Page viewport width remains the separate ``widthMode`` choice.
     public var share: Double?
 
     public init(

@@ -150,8 +150,26 @@ public struct SettingsView: View {
                 )
 
                 Text("An allowed host wins over the blocklist, so a site that breaks with blocking on can be exempted without turning blocking off everywhere.")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+
+                if !controller.pendingSitePermissions.isEmpty {
+                    Divider()
+                    Text("Waiting for you").font(.caption.weight(.semibold))
+                    ForEach(controller.pendingSitePermissions) { notice in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(notice.displayPermission).fontWeight(.medium)
+                                Text(notice.origin).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Allow") { controller.decideSitePermission(notice, allowed: true) }
+                            Button("Block") { controller.decideSitePermission(notice, allowed: false) }
+                        }
+                    }
+                }
+                if !controller.settings.sitePermissions.isEmpty {
+                    Button("Reset saved site permissions") { controller.forgetSitePermissions() }
+                        .buttonStyle(.link)
+                }
             }
         }
     }
@@ -231,6 +249,15 @@ public struct SettingsView: View {
                     Button("Disconnect all clients") { controller.disconnectAgentClients() }
                         .buttonStyle(.link)
                 }
+
+                Divider()
+
+                Toggle("Remember agent sign-ins after relaunch",
+                       isOn: $controller.settings.persistAgentSessions)
+
+                Text("Uses a separate agent profile. Takes effect after relaunch. Tab sharing permissions always expire when the agent disconnects.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
 
                 Text("Binds loopback only, and requires a bearer token. Unlike the DevTools port this one **is** authenticated, and switching it off revokes the token — it lives in memory and is never written to disk.")
                     .font(.caption)

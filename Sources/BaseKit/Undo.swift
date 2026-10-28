@@ -25,6 +25,123 @@ public protocol WorkspaceEdit: AnyObject {
     @discardableResult func revert(on workspace: inout Workspace) -> Bool
 }
 
+/// A layout edit restores placement, while keeping the current item, browser and viewport values.
+private struct PanePlacementSnapshot {
+    var paneIDs: [PaneID]
+    var layout: PaneLayout?
+    var arrangement: PaneArrangement
+    var activePaneID: PaneID?
+
+    init(_ space: Space) {
+        paneIDs = space.content.map(\.id)
+        layout = space.paneLayout
+        arrangement = space.arrangement
+        activePaneID = space.activePaneID
+    }
+
+    func restore(on space: inout Space, removing insertedID: PaneID? = nil) {
+        let current = space.content.filter { $0.id != insertedID }
+        let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        let restoredIDs = Set(paneIDs)
+        // An unrelated pane opened after the edit stays present. Its browser is never discarded
+        // just to restore an older layout's array order.
+        space.content = paneIDs.compactMap { byID[$0] } + current.filter { !restoredIDs.contains($0.id) }
+        space.arrangement = arrangement
+        _ = space.setPaneLayout(layout?.reconciled(with: space.content, arrangement: arrangement))
+        if let activePaneID, space.content.contains(where: { $0.id == activePaneID }) {
+            space.activePaneID = activePaneID
+        } else if !space.content.contains(where: { $0.id == space.activePaneID }) {
+            space.activePaneID = space.content.first?.id
+        }
+    }
+}
+
+public enum PaneLayoutAction: Sendable {
+    case move(paneID: PaneID, relativeTo: PaneID, position: PaneDropPosition)
+    case place(itemID: SidebarItemID, relativeTo: PaneID, position: PaneDropPosition)
+    case toggle(paneID: PaneID)
+    case resize(splitID: String, fraction: Double)
+    case equalize
+}
+
+/// One completed drag or group command is one edit, without copying page or sidebar state.
+@MainActor
+public final class PaneLayoutEdit: WorkspaceEdit {
+    public var name: String {
+        switch action {
+        case .move, .place: "Move Pane"
+        case .toggle: "Rotate Pane Group"
+        case .resize: "Resize Panes"
+        case .equalize: "Equalize Panes"
+        }
+    }
+
+    private let spaceID: SpaceID
+    private let action: PaneLayoutAction
+    private var before: PanePlacementSnapshot?
+    private var after: PanePlacementSnapshot?
+    private var insertedPane: ContentPane?
+
+    public init(spaceID: SpaceID, action: PaneLayoutAction) {
+        self.spaceID = spaceID
+        self.action = action
+    }
+
+    @discardableResult
+    public func apply(to workspace: inout Workspace) -> Bool {
+        guard var space = workspace.space(spaceID) else { return false }
+        if let after {
+            if let insertedPane, !space.content.contains(where: { $0.id == insertedPane.id }) {
+                guard space.item(insertedPane.itemID) != nil else { return false }
+                space.insertPane(insertedPane, at: space.content.count, active: false)
+            }
+            after.restore(on: &space)
+            workspace.updateSpace(spaceID) { $0 = space }
+            return true
+        }
+
+        let original = space
+        var changed = false
+        switch action {
+        case .move(let source, let target, let position):
+            changed = space.movePane(source, relativeTo: target, position: position)
+        case .place(let itemID, let target, let position):
+            guard space.item(itemID) != nil, space.content.contains(where: { $0.id == target }) else { return false }
+            let source: PaneID
+            if let existing = space.content.first(where: { $0.itemID == itemID }) {
+                source = existing.id
+            } else {
+                let pane = ContentPane(itemID: itemID)
+                insertedPane = pane
+                space.insertPane(pane, at: space.content.count, active: false)
+                source = pane.id
+            }
+            changed = space.movePane(source, relativeTo: target, position: position) || insertedPane != nil
+        case .toggle(let paneID):
+            changed = space.togglePaneGroup(containing: paneID)
+        case .resize(let splitID, let fraction):
+            changed = space.resizePaneSplit(id: splitID, fraction: fraction)
+        case .equalize:
+            changed = space.equalizePanes()
+        }
+        guard changed else { return false }
+        before = PanePlacementSnapshot(original)
+        after = PanePlacementSnapshot(space)
+        workspace.updateSpace(spaceID) { $0 = space }
+        return true
+    }
+
+    @discardableResult
+    public func revert(on workspace: inout Workspace) -> Bool {
+        guard let before, workspace.space(spaceID) != nil else { return false }
+        if let insertedPane, let current = workspace.space(spaceID)?.content.first(where: { $0.id == insertedPane.id }) {
+            self.insertedPane = current
+        }
+        workspace.updateSpace(spaceID) { before.restore(on: &$0, removing: insertedPane?.id) }
+        return true
+    }
+}
+
 /// Moves a sidebar item — the operation a drag performs.
 ///
 /// This is the case worth getting right: a move changes **two** things (tier and index), and a
@@ -99,6 +216,7 @@ public final class OpenTabEdit: WorkspaceEdit {
     private let url: URL?
     private let tier: SidebarTier
     private var createdPaneID: PaneID?
+    private var originalPlacement: PanePlacementSnapshot?
 
     /// The item the last `apply` created, so a caller can act on the new tab.
     public private(set) var createdItemID: SidebarItemID?
@@ -111,6 +229,7 @@ public final class OpenTabEdit: WorkspaceEdit {
 
     @discardableResult
     public func apply(to workspace: inout Workspace) -> Bool {
+        if let space = workspace.space(spaceID) { originalPlacement = PanePlacementSnapshot(space) }
         guard let itemID = workspace.openTab(url: url, in: spaceID, tier: tier) else { return false }
         createdItemID = itemID
         // Read from the space, because the space is what owns the pane the open created.
@@ -121,7 +240,9 @@ public final class OpenTabEdit: WorkspaceEdit {
     @discardableResult
     public func revert(on workspace: inout Workspace) -> Bool {
         guard let paneID = createdPaneID else { return false }
-        return workspace.closePane(paneID, archiving: false)
+        guard workspace.closePane(paneID, archiving: false) else { return false }
+        if let originalPlacement { workspace.updateSpace(spaceID) { originalPlacement.restore(on: &$0) } }
+        return true
     }
 }
 
@@ -146,6 +267,8 @@ public final class ClosePaneEdit: WorkspaceEdit {
     private var itemIndex = 0
     private var paneIndex = 0
     private var paneWidth: PaneWidthMode = .contain
+    private var removedPane: ContentPane?
+    private var originalPlacement: PanePlacementSnapshot?
 
     public init(paneID: PaneID, archiving: Bool = true) {
         self.paneID = paneID
@@ -161,6 +284,8 @@ public final class ClosePaneEdit: WorkspaceEdit {
 
         paneIndex = space.content.firstIndex { $0.id == paneID } ?? 0
         paneWidth = pane.widthMode
+        removedPane = pane
+        originalPlacement = PanePlacementSnapshot(space)
         removedItem = item
         // The pane and the item live in the same space, so one lookup answers both — and it is the
         // *space* that gets recorded, because the revert has to put both of them back into it.
@@ -188,9 +313,10 @@ public final class ClosePaneEdit: WorkspaceEdit {
         workspace.updateSpace(spaceID) {
             $0.insert(item, into: tier, at: itemIndex)
             $0.insertPane(
-                ContentPane(id: paneID, itemID: item.id, widthMode: paneWidth),
+                removedPane ?? ContentPane(id: paneID, itemID: item.id, widthMode: paneWidth),
                 at: paneIndex
             )
+            originalPlacement?.restore(on: &$0)
         }
         // The close archived it; the revert un-archives it.
         workspace.removeArchived(item.id)
@@ -220,6 +346,7 @@ public final class ClearUnpinnedTabsEdit: WorkspaceEdit {
     private var removedItems: [SidebarItem] = []
     private var removedPanes: [(pane: ContentPane, index: Int)] = []
     private var activePaneID: PaneID?
+    private var originalPlacement: PanePlacementSnapshot?
 
     public init(spaceID: SpaceID, archiving: Bool = true) {
         self.spaceID = spaceID
@@ -240,6 +367,7 @@ public final class ClearUnpinnedTabsEdit: WorkspaceEdit {
             clearedIDs.contains(pane.itemID) ? (pane, index) : nil
         }
         activePaneID = space.activePaneID
+        originalPlacement = PanePlacementSnapshot(space)
 
         workspace.updateSpace(spaceID) { space in
             space.setItems([], in: .unpinned)
@@ -278,6 +406,7 @@ public final class ClearUnpinnedTabsEdit: WorkspaceEdit {
             for (pane, index) in removedPanes {
                 space.insertPane(pane, at: index, active: false)
             }
+            originalPlacement?.restore(on: &space)
             // The active pane returns last, and only if it is one of the panes that came back.
             if let activePaneID, space.content.contains(where: { $0.id == activePaneID }) {
                 space.activePaneID = activePaneID

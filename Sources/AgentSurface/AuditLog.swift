@@ -34,6 +34,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         case failed
     }
 
+    public enum Initiator: String, Codable, Sendable { case agent, person }
+
     public var timestamp: Date
     public var transport: SessionGrant.Transport
     public var tool: String
@@ -42,11 +44,9 @@ public struct AuditEntry: Codable, Sendable, Equatable {
     public var argumentsDigest: String
     /// The ids the call targeted, recorded **in the clear**.
     ///
-    /// This is the one field on the record that is not digested, and it is safe for a reason that
-    /// is structural rather than hopeful: a target id is app-assigned and prefix-validated
-    /// (`ToolCatalog` rejects anything that is not a `tb_`/`sp_`/`pf_`/`ws_` identifier), so no
-    /// page can write one. "Which tab did the agent act on" is also the single most useful thing
-    /// in a forensic record — a digest of it would answer nothing.
+    /// The broker records app IDs known before the call in the clear. An unknown supplied ID is
+    /// recorded as a field-separated digest: a valid prefix alone cannot distinguish an app ID
+    /// from page text. Known targets remain useful for forensic correlation, including after close.
     ///
     /// The residual risk lives in the caller, not here: this type cannot tell an id from a string,
     /// so if a future broker ever passed a raw page-authored value as a `targetID`, it would land
@@ -54,6 +54,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
     /// validated at the boundary before a call is ever audited.
     public var targetIDs: [String]
     public var outcome: Outcome
+    public var initiator: Initiator
 
     public init(
         timestamp: Date,
@@ -61,7 +62,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         tool: String,
         argumentsDigest: String,
         targetIDs: [String],
-        outcome: Outcome
+        outcome: Outcome,
+        initiator: Initiator = .agent
     ) {
         // Fractional seconds are truncated to the millisecond that the on-disk ISO-8601 form
         // actually carries. An entry that is *not* equal to itself after a round-trip is a
@@ -72,6 +74,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.argumentsDigest = argumentsDigest
         self.targetIDs = targetIDs
         self.outcome = outcome
+        self.initiator = initiator
     }
 
     // MARK: Digesting
@@ -110,6 +113,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         case argumentsDigest
         case targetIDs
         case outcome
+        case initiator
     }
 
     public init(from decoder: Decoder) throws {
@@ -128,6 +132,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.argumentsDigest = try container.decode(String.self, forKey: .argumentsDigest)
         self.targetIDs = try container.decode([String].self, forKey: .targetIDs)
         self.outcome = try container.decode(Outcome.self, forKey: .outcome)
+        self.initiator = try container.decodeIfPresent(Initiator.self, forKey: .initiator) ?? .agent
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -138,6 +143,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         try container.encode(argumentsDigest, forKey: .argumentsDigest)
         try container.encode(targetIDs, forKey: .targetIDs)
         try container.encode(outcome, forKey: .outcome)
+        try container.encode(initiator, forKey: .initiator)
     }
 
     private static func formatISO8601(_ date: Date) -> String {

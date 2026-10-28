@@ -60,6 +60,11 @@ struct AgentConversationTests {
         var navigations: [(itemID: SidebarItemID, url: URL)] = []
         var attributed: [(itemID: SidebarItemID, sessionID: String)] = []
         var reclaimed: [String] = []
+        var reloads: [(itemID: SidebarItemID, ignoringCache: Bool)] = []
+        var navigationActions: [AgentNavigationCommand.Action] = []
+        var zoomLevels: [(itemID: SidebarItemID, level: Double)] = []
+        var paneWidths: [(itemID: SidebarItemID, width: PaneWidthMode)] = []
+        var restores = 0
 
         @discardableResult
         func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID {
@@ -81,6 +86,39 @@ struct AgentConversationTests {
         func agentCloseTab(itemID: SidebarItemID) throws {}
         func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {}
         func agentMoveTab(itemID: SidebarItemID, to tier: SidebarTier) throws {}
+        func agentReload(itemID: SidebarItemID, ignoringCache: Bool) throws -> AgentNavigationCommand {
+            reloads.append((itemID, ignoringCache))
+            return AgentNavigationCommand(itemID: itemID,
+                                          action: ignoringCache ? .forceReload : .reload,
+                                          isLoading: false, canGoBack: true, canGoForward: false)
+        }
+        func agentStopLoading(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+            navigationActions.append(.stop)
+            return AgentNavigationCommand(itemID: itemID, action: .stop,
+                                          isLoading: false, canGoBack: true, canGoForward: true)
+        }
+        func agentGoBack(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+            navigationActions.append(.back)
+            return AgentNavigationCommand(itemID: itemID, action: .back,
+                                          isLoading: true, canGoBack: false, canGoForward: true)
+        }
+        func agentGoForward(itemID: SidebarItemID) throws -> AgentNavigationCommand {
+            navigationActions.append(.forward)
+            return AgentNavigationCommand(itemID: itemID, action: .forward,
+                                          isLoading: true, canGoBack: true, canGoForward: false)
+        }
+        func agentSetZoom(itemID: SidebarItemID, level: Double) throws -> AgentZoomResult {
+            zoomLevels.append((itemID, level))
+            return AgentZoomResult(level: level, zoomFactor: 1.2)
+        }
+        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
+            paneWidths.append((itemID, width))
+            return AgentPaneWidthResult(itemID: itemID, paneID: PaneID(rawValue: "pn_1"), widthMode: width)
+        }
+        func agentRestoreLastClosed() throws -> AgentRestoredTab {
+            restores += 1
+            return AgentRestoredTab(itemID: SidebarItemID(rawValue: "si_restored"))
+        }
     }
 
     // MARK: - Fixtures
@@ -288,7 +326,8 @@ struct AgentConversationTests {
         #expect(reporter.began.count == 1)
         #expect(reporter.ended.count == 1)
         #expect(reporter.ended.first?.outcome == .denied)
-        #expect(reporter.ended.first?.targetItemIDs ?? [] == [SidebarItemID(rawValue: "si_x")])
+        #expect(reporter.ended.first?.targetItemIDs.isEmpty == true,
+                "An unknown caller-supplied ID cannot name an app row or become cleartext activity.")
     }
 
     @Test("report_activity reaches the reporter as the agent's own claim")
@@ -468,5 +507,46 @@ struct AgentConversationTests {
 
         #expect(thrown is PolicyDenial)
         #expect(performer.navigations.isEmpty)
+    }
+
+    @Test("navigation, zoom, pane width and restore reach the performer with their arguments")
+    func navigationAndViewVerbsDispatch() async throws {
+        let reporter = FakeActivityReporter()
+        let performer = RecordingActionPerformer()
+        let host = makeHost(reporter: reporter, performer: performer)
+
+        let reload = try payload(try result(try await callOffMain(
+            host, "reload", ["tab_id": "si_agent", "ignore_cache": "true"]
+        )))
+        #expect(reload["action"] as? String == "force_reload")
+        #expect(reload["can_go_back"] as? Bool == true)
+        #expect(performer.reloads.count == 1 && performer.reloads[0].ignoringCache)
+
+        _ = try await callOffMain(host, "stop", ["tab_id": "si_agent"])
+        _ = try await callOffMain(host, "go_back", ["tab_id": "si_agent"])
+        _ = try await callOffMain(host, "go_forward", ["tab_id": "si_agent"])
+        #expect(performer.navigationActions == [.stop, .back, .forward])
+
+        let zoom = try payload(try result(try await callOffMain(
+            host, "set_zoom", ["tab_id": "si_agent", "level": "1"]
+        )))
+        #expect((zoom["level"] as? NSNumber)?.doubleValue == 1)
+        #expect((zoom["zoom_factor"] as? NSNumber)?.doubleValue == 1.2)
+        #expect(performer.zoomLevels.count == 1)
+
+        let width = try payload(try result(try await callOffMain(
+            host, "set_pane_width", ["tab_id": "si_agent", "width": "1280"]
+        )))
+        #expect(width["width_mode"] as? String == "1280")
+        #expect(width["pane_id"] as? String == "pn_1")
+        #expect(performer.paneWidths.first?.width == .wide1280)
+
+        let restored = try payload(try result(try await callOffMain(host, "restore_last_closed")))
+        #expect(restored["tab_id"] as? String == "si_restored")
+        #expect(performer.restores == 1)
+
+        // A closed set stays closed: a width the schema does not advertise never reaches the browser.
+        _ = try? await callOffMain(host, "set_pane_width", ["tab_id": "si_agent", "width": "999"])
+        #expect(performer.paneWidths.count == 1)
     }
 }

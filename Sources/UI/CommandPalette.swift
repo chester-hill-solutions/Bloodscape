@@ -27,6 +27,7 @@ extension Command {
         case .archiveNotEmpty: return "Archive is empty"
         case .noEditableTextFocus: return "Typing in a text field"
         case .supportsSplitView: return "Needs a split view"
+        case .agentDrivenTab: return "No agent is driving this tab"
         case .canUndo: return "Nothing to undo"
         case .canRedo: return "Nothing to redo"
         }
@@ -41,32 +42,36 @@ extension Command {
 public struct CommandPalette: View {
     private let registry: CommandRegistry
     private let context: CommandContext
+    private let usage: CommandUsage
     private let onPerform: (CommandID) -> Void
     private let onDismiss: () -> Void
 
     @State private var query = ""
     @State private var selection = 0
+    @State private var didFinish = false
     @FocusState private var isFocused: Bool
 
     public init(
         registry: CommandRegistry,
         context: CommandContext,
+        usage: CommandUsage = .empty,
         onPerform: @escaping (CommandID) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.registry = registry
         self.context = context
+        self.usage = usage
         self.onPerform = onPerform
         self.onDismiss = onDismiss
     }
 
-    private var results: [Command] { registry.search(query, limit: 40) }
+    private var results: [Command] { registry.paletteCommands(matching: query, usage: usage) }
 
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                 TextField("Type a command…", text: $query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 18))
@@ -82,7 +87,7 @@ public struct CommandPalette: View {
                 VStack {
                     Spacer()
                     Text("No commands match “\(query)”")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ChromeColors.secondaryText)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
@@ -90,19 +95,26 @@ public struct CommandPalette: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(results.enumerated()), id: \.element.id) { index, command in
-                                row(command, isSelected: index == selection)
-                                    .id(index)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        selection = index
-                                        runSelected()
-                                    }
+                            ForEach(results) { command in
+                                Button {
+                                    run(command)
+                                } label: {
+                                    row(command, isSelected: results.indices.contains(selection) && results[selection].id == command.id)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(!command.isEnabled(in: context))
+                                .id(command.id)
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel(command.title)
+                                .accessibilityHint(command.unavailableReason(in: context) ?? command.summary)
                             }
                         }
                     }
                     .onChange(of: selection) { _, newValue in
-                        withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(newValue, anchor: .center) }
+                        if results.indices.contains(newValue) {
+                            withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(results[newValue].id, anchor: .center) }
+                        }
                     }
                 }
             }
@@ -119,6 +131,7 @@ public struct CommandPalette: View {
         )
         .shadow(color: .black.opacity(0.25), radius: 24, y: 8)
         .onAppear { isFocused = true }
+        .onChange(of: query) { _, _ in selection = 0 }
         // Keyboard handling is deliberately explicit rather than relying on the list's own
         // selection: the palette must work before the user has clicked anything.
         .onKeyPress(.downArrow) { move(1); return .handled }
@@ -140,11 +153,11 @@ public struct CommandPalette: View {
                 if let reason = command.unavailableReason(in: context) {
                     Text(reason)
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(ChromeColors.secondaryText)
                 } else if !command.summary.isEmpty {
                     Text(command.summary)
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(ChromeColors.secondaryText)
                 }
             }
 
@@ -152,12 +165,12 @@ public struct CommandPalette: View {
 
             Text(command.category.title)
                 .font(.caption)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(ChromeColors.secondaryText)
 
             if let shortcut = command.shortcut {
                 Text(shortcut.displayString)
                     .font(.system(size: 11, design: .rounded))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChromeColors.secondaryText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
@@ -175,7 +188,7 @@ public struct CommandPalette: View {
             Text("\(results.count) of \(registry.commands.count)")
         }
         .font(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(ChromeColors.secondaryText)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
     }
@@ -188,7 +201,12 @@ public struct CommandPalette: View {
     private func runSelected() {
         guard results.indices.contains(selection) else { return }
         let command = results[selection]
-        guard command.isEnabled(in: context) else { return }
+        run(command)
+    }
+
+    private func run(_ command: Command) {
+        guard !didFinish, command.isEnabled(in: context) else { return }
+        didFinish = true
         onDismiss()
         onPerform(command.id)
     }

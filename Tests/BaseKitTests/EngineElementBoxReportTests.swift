@@ -44,6 +44,32 @@ final class EngineElementBoxReportTests: XCTestCase {
         XCTAssertNil(report.slot.element, "nothing was found, so there is no addressable element")
     }
 
+    func testActionabilityFlagsSurviveTheWireAndPreventTypingIntoAReadOnlyField() throws {
+        let json = #"{"found":true,"role":"textbox","box":{"x":1,"y":2,"width":100,"height":20},"isVisible":true,"isEnabled":true,"isEditable":false,"receivesEvents":true,"isStable":true}"#
+        let report = try XCTUnwrap(EngineElementBoxReport.parse(frame("n", json: json)))
+        let element = try XCTUnwrap(report.slot.element)
+        XCTAssertTrue(element.isActionable)
+        XCTAssertFalse(element.canType)
+    }
+
+    func testAnObscuredMovingOrDisabledTargetIsNotActionable() {
+        let box = EngineElementHandles.Box(x: 1, y: 2, width: 100, height: 20)
+        XCTAssertFalse(EngineElementBox(role: "button", box: box, isVisible: false).isActionable)
+        XCTAssertFalse(EngineElementBox(role: "button", box: box, isEnabled: false).isActionable)
+        XCTAssertFalse(EngineElementBox(role: "button", box: box, receivesEvents: false).isActionable)
+        XCTAssertFalse(EngineElementBox(role: "button", box: box, isStable: false).isActionable)
+        XCTAssertFalse(EngineElementBox(role: "button", box: .init(x: .nan, y: 0, width: 10, height: 10)).isActionable)
+        XCTAssertFalse(EngineElementBox(role: "button", box: .init(x: 0, y: 0, width: 0, height: 10)).isActionable)
+    }
+
+    func testLegacyReportsDecodeButMalformedActionabilityIsRefused() throws {
+        let legacy = #"{"found":true,"role":"textbox","box":{"x":1,"y":2,"width":100,"height":20}}"#
+        let element = try XCTUnwrap(EngineElementBoxReport.parse(frame("n", json: legacy))?.slot.element)
+        XCTAssertTrue(element.canType)
+        let malformed = #"{"found":true,"role":"textbox","isEditable":"yes"}"#
+        XCTAssertNil(EngineElementBoxReport.parse(frame("n", json: malformed)))
+    }
+
     /// A handle that resolves to an element with no box is an absence too — the same rule the element-list
     /// script applies when it excludes zero-area elements, because a click needs a point.
     func testAFoundElementWithNoBoxIsAnAbsence() throws {

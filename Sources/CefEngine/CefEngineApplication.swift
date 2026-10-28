@@ -28,25 +28,13 @@ public final class CefEngineApplication: EngineApplication {
 
     public func makeProfile(name: String, incognito: Bool) -> EngineProfileID {
         let id = EngineProfileID.mint()
-        // Two contexts, and the choice between them is forced by measurement rather than taste
-        // (`ARCHITECTURE.md` §1 has the record):
-        //
-        //   * **`incognito` → an in-memory context** (`CefProfile.incognito()`, an empty `cache_path`).
-        //     This is the configuration that *works*: it is a genuine `cef_request_context_t`, created
-        //     cleanly, isolated from every other context, and leaving no trace on disk. It is what an
-        //     agent profile is made of — isolation is decision 4's whole point, and "leaves nothing
-        //     behind" is the right reading of an agent's browsing as well as the only one that works.
-        //   * **otherwise → the global context** (`CefProfile.default`), deliberately. A *persistent*
-        //     per-profile context cannot be created in this configuration — CEF logs `Cannot create
-        //     profile at path …/Profiles/<name>` and the browser silently falls back here anyway — so
-        //     asking for one would be asking for a failure we have already measured. The global context
-        //     is also what the user's tabs have always effectively used, so their cookies and sessions
-        //     persist exactly as before.
-        //
-        // What this means for a profile named `Default` or anything else: the name is not consulted for
-        // the on-disk path any more, because no on-disk path is used. Per-profile *persistence* is a
-        // capability this build does not have; per-profile *isolation* is one it now does.
-        profiles[id] = incognito ? CefProfile.incognito() : CefProfile.default
+        if incognito {
+            profiles[id] = CefProfile.incognito()
+        } else if name == "Agent" {
+            profiles[id] = CefProfile.persistent(name: "crab-agent")
+        } else {
+            profiles[id] = CefProfile.default
+        }
         return id
     }
 

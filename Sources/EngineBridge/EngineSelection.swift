@@ -9,8 +9,8 @@ import Foundation
 public struct EngineSelection: Sendable, Equatable, Decodable {
     /// The selected text, exactly as the page's own `toString()` produced it.
     public var text: String
-    /// The selection's viewport rectangle, in the same space as `getBoundingClientRect` — which is
-    /// where an overlay that points at the selection has to draw.
+    /// The selection's viewport rectangle, normalized by the engine to content-view points including
+    /// page zoom, so an overlay can draw there directly.
     public var box: EngineElementHandles.Box
 
     public init(text: String, box: EngineElementHandles.Box) {

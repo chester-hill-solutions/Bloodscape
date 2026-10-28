@@ -101,9 +101,19 @@ struct CrabMain: CefSwiftApp {
             store: WorkspaceStore(url: support.appendingPathComponent("workspace.json")),
             history: HistoryStore.load(from: support.appendingPathComponent("history.json")),
             downloads: DownloadStore.load(from: support.appendingPathComponent("downloads.json")),
-            settings: SettingsStore.load(from: support.appendingPathComponent("settings.json"))
+            settings: SettingsStore.load(from: support.appendingPathComponent("settings.json")),
+            conversationStore: ConversationStore(url: support.appendingPathComponent("conversations.json")),
+            commandUsageStore: CommandUsageStore(url: support.appendingPathComponent("command-usage.json"))
         )
         controller = built
+        #if DEBUG
+        // Demo scaffolding: no effect unless CRAB_DEMO_SCENE is set. Deferred until the window is on
+        // screen — splitting panes before the first layout re-hosts browsers that have not been sized.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            await built.prepareDemoScene()
+        }
+        #endif
 
         // The read-only tools answer from the same state the UI shows, so they come up after the
         // controller exists. `built` is captured rather than `self`, because `self` is not fully
@@ -126,7 +136,8 @@ struct CrabMain: CefSwiftApp {
                     workspace: built.workspace,
                     history: built.history,
                     downloads: built.downloads,
-                    activeWindowID: built.windowID
+                    activeWindowID: built.windowID,
+                    expandedPaneID: built.expandedPaneID
                 )
             },
             // The controller is the agent's hands as well as its eyes. Passing it here is what makes
@@ -140,9 +151,12 @@ struct CrabMain: CefSwiftApp {
             // no browser state and so is not a controller mutation: it reaches the engine tab directly,
             // behind the same per-profile scope the reads enforce.
             pageActor: built,
-            // And the navigation observer, the third seam — the one that gives a **stdio** client the
-            // act loop, since the loopback port can be told an event and stdio cannot be told anything.
-            navigationObserver: built
+            // And the navigation observer — still the way to wait inside one call, now that a
+            // connected stdio session receives events on its own socket.
+            navigationObserver: built,
+            // The live-engine half of `get_tab`: loading, history availability, zoom and mute are
+            // knowable only from the engine, and only for a tab that has a browser.
+            tabObserver: built
         )
         agentSurface = host
 
@@ -165,11 +179,20 @@ struct CrabMain: CefSwiftApp {
         // before the run loop is draining could block a fast client on a main thread still inside
         // `init`. One turn of the queue removes that window entirely.
         DispatchQueue.main.async { host.start() }
+        #if DEBUG
+        CooperationSmoke.startIfRequested(controller: built, supportDirectory: support)
+        PaneWorkspaceSmoke.startIfRequested(controller: built, supportDirectory: support)
+        HillClimbCapture.startIfRequested(controller: built, supportDirectory: support)
+        #endif
     }
 
     var body: some Scene {
         WindowGroup("CrabScape") {
             BrowserRootView(controller: controller)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    controller.personTurns.flushSavedConversations()
+                }
+                .onDisappear { controller.personTurns.flushSavedConversations() }
         }
         // Explicit: a stack of CEF views reports no intrinsic size, so `.frame(minWidth:)` alone
         // leaves the window at macOS's tiny default (observed: 320×144).
@@ -182,6 +205,10 @@ struct CrabMain: CefSwiftApp {
                 perform: { controller.perform($0) }
             )
         }
+
+        // The agent's presence outside the window. A second scene rather than a floating panel, so
+        // macOS owns its placement and it survives the window being closed or minimised.
+        AgentMenuBarExtra(controller: controller)
     }
 }
 
@@ -200,6 +227,24 @@ extension CrabMain {
 }
 
 extension EngineConfiguration {
+    /// Whether this is a distribution build. Only `release.sh` sets the flag; it is what enables
+    /// CEF's renderer sandbox.
+    private static var isDistributionBuild: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "CrabDistribution") as? Bool == true
+    }
+
+    /// Whether the engine should use the system keychain instead of CEF's mock one.
+    ///
+    /// Read from an explicit `CrabSystemKeychain` key — written by `bundle.sh` when it signs with a
+    /// real identity — and falling back to the distribution flag so release builds keep the
+    /// behaviour they had before the two concerns were separated.
+    private static var usesSystemKeychain: Bool {
+        if let explicit = Bundle.main.object(forInfoDictionaryKey: "CrabSystemKeychain") as? Bool {
+            return explicit
+        }
+        return isDistributionBuild
+    }
+
     /// Development defaults for the M0–M3 build.
     ///
     /// `remoteDebugging` is a parameter with no default rather than a hard-coded `.ephemeral`: the
@@ -220,15 +265,31 @@ extension EngineConfiguration {
             // On by default: a daily browser has to remember logins. The private space uses an
             // in-memory profile regardless, so this only governs the ordinary profile.
             persistSessionCookies: persistSessionCookies,
-            // Ad-hoc signed development builds cannot use the sandbox, and cannot use the real
-            // keychain without a modal prompt blocking launch. Both are consequences of the
-            // missing signing identity — see SIGNING.md.
-            sandboxEnabled: false,
-            credentialStorage: .ephemeral,
-            // What servers see. The app is **CrabScape**; the repository, the SwiftPM targets, the
-            // support directory and the `CRAB_*` environment variables keep their original names on
-            // purpose, so this string is the one place the product name leaves the machine.
-            userAgentProduct: "CrabScape/0.1"
+            // Ad-hoc signed development builds cannot use the renderer sandbox. That is a property of
+            // distribution, and only `release.sh` sets `CrabDistribution` — see SIGNING.md.
+            sandboxEnabled: isDistributionBuild,
+            // Keychain use is a *separate* question from distribution, and conflating the two kept
+            // the real keychain off long after a stable identity existed. A development bundle signed
+            // with a valid certificate can use the system keychain perfectly well; it simply is not
+            // a distribution build. `bundle.sh` writes `CrabSystemKeychain` when it signs with an
+            // identity, and leaves it unset for ad-hoc builds, where CEF's mock keychain is the only
+            // thing that does not block launch behind a modal prompt.
+            credentialStorage: usesSystemKeychain ? .systemKeychain : .ephemeral,
+            // What servers see.
+            //
+            // CEF's `user_agent_product` does not *append* to Chromium's product token — it
+            // **replaces** it (`cef_types.h`, `user_agent_product`). Setting it to "CrabScape/0.1"
+            // therefore drops `Chrome/<version>` from the User-Agent entirely, so the browser
+            // announces itself as an unknown engine: UA-sniffing sites misfire and bot defenses
+            // challenge a perfectly human session. Measured: the header read
+            //   ... AppleWebKit/537.36 (KHTML, like Gecko) CrabScape/0.1 Safari/537.36
+            // with no Chrome version anywhere.
+            //
+            // So the default is Chromium's own token — the exact UA a real Chrome sends. The
+            // product name leaves the machine only when explicitly asked for, which is still the
+            // honest option for anyone who wants it:
+            //   CRAB_USER_AGENT_PRODUCT=CrabScape/0.1
+            userAgentProduct: ProcessInfo.processInfo.environment["CRAB_USER_AGENT_PRODUCT"]
         )
     }
 }

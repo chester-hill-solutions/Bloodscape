@@ -146,7 +146,7 @@ public protocol EngineApplication: AnyObject {
 /// Note there is deliberately **no `bootstrap`**: engine *initialisation* cannot live behind
 /// this protocol. CEF requires its own `NSApplication` subclass installed before anything
 /// touches `NSApp`, which forces the ordering into the process entry point. So the composition
-/// root initialises the engine and then calls ``makeApplication()`` — see `CrabApp/main.swift`.
+/// root initialises the engine and then calls ``makeApplication()`` — see `CrabApp/CrabMain.swift`.
 @MainActor
 public protocol EngineBackend {
     static var identifier: String { get }
@@ -174,7 +174,7 @@ public enum Engine {
             fatalError(
                 """
                 Engine used before bootstrap. The composition root must install a backend \
-                before any view requests a tab. See CrabApp/main.swift.
+                before any view requests a tab. See CrabApp/CrabMain.swift.
                 """
             )
         }

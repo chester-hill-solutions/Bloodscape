@@ -112,6 +112,9 @@ public enum CommandRequirement: String, Sendable, Codable, CaseIterable {
     /// unused.
     case noEditableTextFocus
     case supportsSplitView
+    /// A tab an agent currently holds. "Take over" is meaningless otherwise, and a menu item that
+    /// looks available but does nothing is worse than one that explains itself.
+    case agentDrivenTab
     case canUndo
     case canRedo
 }
@@ -127,7 +130,14 @@ public struct CommandContext: Sendable, Equatable {
     public var isLoading: Bool
     public var archiveCount: Int
     public var hasEditableTextFocus: Bool
+    /// Whether the **terminal** holds the keyboard (`TERMINAL-PANEL.md` T2). A sibling of
+    /// ``hasEditableTextFocus`` and for the same reason: the shortcut layer must stand aside for a
+    /// surface that owns the keys it is about to claim — a text field for an editing chord, the shell
+    /// for a control chord.
+    public var hasTerminalFocus: Bool
     public var supportsSplitView: Bool
+    /// Whether the active tab is one an agent is driving right now.
+    public var hasAgentDrivenTab: Bool
     public var isIncognito: Bool
     public var canUndo: Bool
     public var canRedo: Bool
@@ -139,7 +149,9 @@ public struct CommandContext: Sendable, Equatable {
         isLoading: Bool = false,
         archiveCount: Int = 0,
         hasEditableTextFocus: Bool = false,
+        hasTerminalFocus: Bool = false,
         supportsSplitView: Bool = false,
+        hasAgentDrivenTab: Bool = false,
         isIncognito: Bool = false,
         canUndo: Bool = false,
         canRedo: Bool = false
@@ -150,7 +162,9 @@ public struct CommandContext: Sendable, Equatable {
         self.isLoading = isLoading
         self.archiveCount = archiveCount
         self.hasEditableTextFocus = hasEditableTextFocus
+        self.hasTerminalFocus = hasTerminalFocus
         self.supportsSplitView = supportsSplitView
+        self.hasAgentDrivenTab = hasAgentDrivenTab
         self.isIncognito = isIncognito
         self.canUndo = canUndo
         self.canRedo = canRedo
@@ -168,6 +182,7 @@ public struct CommandContext: Sendable, Equatable {
         case .archiveNotEmpty: archiveCount > 0
         case .noEditableTextFocus: !hasEditableTextFocus
         case .supportsSplitView: supportsSplitView
+        case .agentDrivenTab: hasAgentDrivenTab
         case .canUndo: canUndo
         case .canRedo: canRedo
         }
@@ -181,6 +196,7 @@ public enum CommandCategory: String, Sendable, Codable, CaseIterable, Identifiab
     case page
     case tab
     case space
+    case agent
     case sidebar
     case library
     case boosts
@@ -203,6 +219,7 @@ public enum CommandCategory: String, Sendable, Codable, CaseIterable, Identifiab
         case .page: "Page"
         case .tab: "Tab"
         case .space: "Space"
+        case .agent: "Agent"
         case .sidebar: "Sidebar"
         case .library: "Library"
         case .boosts: "Boosts"
@@ -219,6 +236,7 @@ public enum CommandCategory: String, Sendable, Codable, CaseIterable, Identifiab
         case .page: 30
         case .tab: 40
         case .space: 50
+        case .agent: 55
         case .sidebar: 60
         case .library: 70
         case .boosts: 80

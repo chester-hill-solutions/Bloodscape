@@ -17,20 +17,25 @@ public struct EngineWebView: NSViewRepresentable {
 
     private let factory: Factory
     private let onReady: (@MainActor (any EngineTab) -> Void)?
+    private let isVisible: Bool
 
     public init(
+        isVisible: Bool = true,
         onReady: (@MainActor (any EngineTab) -> Void)? = nil,
         factory: @escaping Factory
     ) {
         self.factory = factory
         self.onReady = onReady
+        self.isVisible = isVisible
     }
 
     public func makeNSView(context: Context) -> EngineTabHostView {
-        EngineTabHostView(factory: factory, onReady: onReady)
+        let host = EngineTabHostView(factory: factory, onReady: onReady)
+        host.setPaneVisible(isVisible)
+        return host
     }
 
-    public func updateNSView(_ nsView: EngineTabHostView, context: Context) {}
+    public func updateNSView(_ nsView: EngineTabHostView, context: Context) { nsView.setPaneVisible(isVisible) }
 }
 
 /// The `NSView` that hosts an engine-created browser.
@@ -69,7 +74,7 @@ public final class EngineTabHostView: NSView {
         // The engine normally parents its own view into us (CEF does). Only adopt it if it
         // didn't — re-parenting a view the engine already placed would break it.
         let view = created.view
-        if view.superview !== self {
+        if view !== self && view.superview !== self {
             view.frame = bounds
             view.autoresizingMask = [.width, .height]
             addSubview(view)
@@ -83,6 +88,22 @@ public final class EngineTabHostView: NSView {
         super.layout()
         guard let view = tab?.view, view.superview === self else { return }
         if view.frame != bounds { view.frame = bounds }
+    }
+
+    /// Hide the native browser itself; SwiftUI opacity alone leaves native page input reachable.
+    public func setPaneVisible(_ visible: Bool) {
+        let hidden = !visible
+        guard isHidden != hidden else { return }
+        if !visible, let window, let responder = window.firstResponder as? NSView,
+           responder === self || responder.isDescendant(of: self) {
+            window.makeFirstResponder(nil)
+        }
+        isHidden = hidden
+    }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHiddenOrHasHiddenAncestor else { return nil }
+        return super.hitTest(point)
     }
 
     private func installPlaceholder() {

@@ -130,6 +130,12 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
     /// The page was asked and did not answer in time. The most likely causes are a page that has not
     /// finished loading, a page whose own script is blocking, and a tab whose browser is gone.
     case timedOut(SidebarItemID)
+    /// The tab has a live browser but nothing renders it, so there are no pixels to capture.
+    ///
+    /// Distinct from ``noBrowser(_:)``: that tab has never been displayed, while this one has a browser
+    /// whose view is not in a window. The fix belongs to a person — display the tab — because pixels
+    /// only exist where the app is actually drawing.
+    case noPixels(SidebarItemID)
 
     public var description: String {
         switch self {
@@ -143,7 +149,70 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
             "Tab \(id) has no live browser yet — nothing has displayed it, and a page read will not create one. Navigate it first, then read it."
         case .timedOut(let id):
             "Tab \(id) did not report its text in time. It may still be loading; try again, or reload it."
+        case .noPixels(let id):
+            "Tab \(id) is not currently rendered, so it has no pixels to capture. Display the tab and try again."
         }
+    }
+}
+
+/// A bounded outline of a page's top document.
+///
+/// Every field is page-authored — a tag, a class, a label and a text are all choices the page made —
+/// so a result built from this carries `provenance: pageContent`, exactly like the text read. The
+/// `nodeCount` and `isTruncated` are the read's own facts, not the page's.
+public struct AgentDOMOutline: Sendable, Equatable {
+    /// The elements, in document order, at most the requested bound.
+    public var nodes: [EngineDistilledDOM.OutlineNode]
+    /// How many elements the page considered before it stopped.
+    public var nodeCount: Int
+    /// Whether the page had more elements than the bound allowed, so `nodes` is a prefix.
+    public var isTruncated: Bool
+    /// The page's own title.
+    public var title: String
+    /// The address the page reported for itself.
+    public var url: String?
+
+    public init(
+        nodes: [EngineDistilledDOM.OutlineNode],
+        nodeCount: Int,
+        isTruncated: Bool,
+        title: String,
+        url: String?
+    ) {
+        self.nodes = nodes
+        self.nodeCount = nodeCount
+        self.isTruncated = isTruncated
+        self.title = title
+        self.url = url
+    }
+}
+
+/// What a screenshot of a page came back with.
+///
+/// The image is page-authored in its entirety: the page decided every pixel. That is why the tool
+/// result built from this carries `provenance: pageContent`, and why an image is not more trustworthy
+/// than text — it is the same untrusted surface, rendered.
+///
+/// The dimensions describe the PNG as returned (after any downscale), not the viewport's device
+/// pixels, so a caller can reason about what it received without decoding the image first.
+public struct AgentPageScreenshot: Sendable, Equatable {
+    /// PNG bytes, already bounded by the requested long edge.
+    public var png: Data
+    /// Width of the returned image in pixels.
+    public var pixelWidth: Int
+    /// Height of the returned image in pixels.
+    public var pixelHeight: Int
+    /// The page's own title, as the engine last reported it.
+    public var title: String
+    /// The address the engine last reported for the tab.
+    public var url: String?
+
+    public init(png: Data, pixelWidth: Int, pixelHeight: Int, title: String, url: String?) {
+        self.png = png
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.title = title
+        self.url = url
     }
 }
 
@@ -202,4 +271,37 @@ public protocol AgentPageReading: AnyObject {
         maxHandles: Int,
         timeout: Duration
     ) async throws -> AgentPageElements
+
+    /// A bounded outline of a tab's **top document**: tag, id, classes, role, label, own text and box
+    /// for each element, in document order.
+    ///
+    /// The counterpart of `screenshot` for structure. Where an image shows where a control *is*, an
+    /// outline says what it *is* — enough to write a CSS selector and then act with
+    /// `wait_for_selector` + `click`, instead of guessing coordinates at a surface whose controls carry
+    /// no accessible name. Both are `read:page`, and both are page content.
+    ///
+    /// Bounded by a **node count** like ``agentDistilledPage(itemID:maxNodes:timeout:)``, and it must
+    /// honour `timeout` itself.
+    func agentDOMOutline(
+        itemID: SidebarItemID,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDOMOutline
+
+    /// The pixels a tab is showing, as a PNG the caller can look at.
+    ///
+    /// The same rules as ``agentPageText(itemID:maxBytes:timeout:)`` apply — the same typed errors, the
+    /// same scope rule, and the timeout is the implementation's to honour — with one addition that is
+    /// the whole point of the verb: a tab that is not rendered has **no pixels**, and that is refused
+    /// (``AgentPageReadError/noPixels(_:)``) rather than answered with a blank image. A blank image is
+    /// a picture of a white page, and a caller cannot tell it from a page that is actually blank.
+    ///
+    /// Every pixel is page-authored — the page decided what to draw — so a result built from this
+    /// carries `provenance: pageContent` exactly as the text read does. `maxPixelSize` bounds the long
+    /// edge of the returned image; the implementation may downscale, and must never upscale.
+    func agentPageScreenshot(
+        itemID: SidebarItemID,
+        maxPixelSize: Int,
+        timeout: Duration
+    ) async throws -> AgentPageScreenshot
 }

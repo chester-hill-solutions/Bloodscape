@@ -79,7 +79,7 @@ struct LoopbackHTTPTransportTests {
         return try parse(received)
     }
 
-    enum Failure: Error { case socket, connect(Int32), malformedResponse }
+    enum Failure: Error { case socket, connect(Int32), malformedResponse, incompleteSSE(String) }
 
     static func parse(_ data: Data) throws -> (status: Int, headers: [String: String], body: String) {
         // The header block is CRLF-framed and we only ever accept that, so a bare-LF search here
@@ -534,6 +534,40 @@ struct LoopbackHTTPTransportTests {
         return String(data: out, encoding: .utf8) ?? ""
     }
 
+    /// Wait for one complete frame rather than treating a one-second scheduling delay as EOF.
+    /// A monotonic total deadline bounds even a peer that keeps sending an incomplete frame.
+    static func readSSEFrame(fd: Int32) throws -> String {
+        let deadline = (DispatchTime.now() + .seconds(5)).uptimeNanoseconds
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else {
+                throw Failure.incompleteSSE("five-second deadline; received \(out.count) bytes")
+            }
+            let remainingMilliseconds = Int32((deadline - now + 999_999) / 1_000_000)
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, remainingMilliseconds)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                throw Failure.incompleteSSE("poll errno \(errno); received \(out.count) bytes")
+            }
+            if ready == 0 { continue }
+            // poll readiness is advisory; do not start a second blocking timeout after it.
+            let count = Darwin.recv(fd, &chunk, chunk.count, MSG_DONTWAIT)
+            if count > 0 {
+                out.append(contentsOf: chunk[0..<count])
+                if out.range(of: Data("\n\n".utf8)) != nil {
+                    return String(data: out, encoding: .utf8) ?? ""
+                }
+                continue
+            }
+            if count == 0 { throw Failure.incompleteSSE("EOF; received \(out.count) bytes") }
+            if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            throw Failure.incompleteSSE("recv errno \(errno); received \(out.count) bytes")
+        }
+    }
+
     @Test("GET /mcp opens a stream — 200, text/event-stream, and no CORS header either")
     func getMCPOpensAStream() throws {
         let server = try Self.makeServer()
@@ -559,14 +593,14 @@ struct LoopbackHTTPTransportTests {
         let stream = try Self.openStream(port: server.port, sessionID: sessionID)
         defer { Darwin.close(stream.fd) }
 
-        let frame = AgentEvent.spaceChanged(SpaceChangedEvent(
+        let event = AgentEvent.spaceChanged(SpaceChangedEvent(
             windowID: WindowID(rawValue: "ws_a"),
             spaceID: SpaceID(rawValue: "sp_a"),
             profileID: EngineProfileID(rawValue: "pf_a")
-        )).sseFrame()
-        events.publish(frame)
+        ))
+        events.publish(event)
 
-        let received = Self.readSome(fd: stream.fd)
+        let received = try Self.readSSEFrame(fd: stream.fd)
         #expect(received.contains("data:"), "not an SSE frame: \(received)")
         #expect(received.contains("notifications/crab/space_changed"), "wrong method: \(received)")
         #expect(received.contains("\"provenance\":\"appState\""), "provenance missing: \(received)")

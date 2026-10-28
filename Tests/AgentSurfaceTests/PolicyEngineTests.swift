@@ -235,6 +235,26 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(missing, .readPage)
     }
 
+    /// A screenshot is the same reach as the text read: the page's own rendering, handed back instead of
+    /// described. Pixels are not a lesser authority — they are the same untrusted surface — so the verb
+    /// is `read:page`, and a session that may not read a page may not photograph it either.
+    func testScreenshotMapsToReadPage() {
+        XCTAssertEqual(
+            PolicyEngine.capability(forTool: "screenshot"), .readPage,
+            "a screenshot is page content, so it is gated by read:page exactly as the text read is"
+        )
+        XCTAssertEqual(
+            engine.evaluate(request("screenshot", .readPage), grant: grant(.readPage)),
+            .allow,
+            "read:page is a normal capability: held means allowed"
+        )
+        let decision = engine.evaluate(request("screenshot", .readPage), grant: grant(.readSidebar))
+        guard case .deny(let missing, _) = decision else {
+            return XCTFail("a screenshot must be refused without read:page: \(decision)")
+        }
+        XCTAssertEqual(missing, .readPage)
+    }
+
     /// `get_element_handles` is the page's own *elements* — their text, roles and layout — which is the
     /// same reach as the other two page reads and needs the same authority, `read:page`. Mapping it to a
     /// tab capability would let a session that may *act on* its tabs read page contents; mapping it to
@@ -268,13 +288,27 @@ final class PolicyEngineTests: XCTestCase {
     /// this list.
     private let expectedActingToolCapabilities: [String: SessionGrant.Capability] = [
         "open_tab": .actTabsOwn,
+        "open_split": .actTabsOwn,
+        "close_split": .actTabsOwn,
         "navigate": .actTabsOwn,
         "close_tab": .actTabsOwn,
         "pin_tab": .actTabsOwn,
         "move_tab": .actTabsOwn,
+        "reload": .actTabsOwn,
+        "stop": .actTabsOwn,
+        "go_back": .actTabsOwn,
+        "go_forward": .actTabsOwn,
+        "set_zoom": .actTabsOwn,
+        "set_pane_width": .actTabsOwn,
+        "restore_last_closed": .actTabsOwn,
         "get_page_text": .readPage,
+        // Pixels are the same reach as text: the page's own rendering, handed back instead of
+        // described. Not a lesser authority, and not an acting one.
+        "screenshot": .readPage,
         "get_distilled_dom": .readPage,
+        "get_dom_outline": .readPage,
         "get_element_handles": .readPage,
+        "element_at_point": .readPage,
         "wait_for_selector": .readPage,
         "click": .actPage,
         "type_text": .actPage,
@@ -312,7 +346,9 @@ final class PolicyEngineTests: XCTestCase {
     /// The five tab verbs all need `act:tabs(own)`, and `navigate`'s *base* mapping is that too — its
     /// `file:` exception is a property of a call, not of the tool row (see ``requiredCapability``).
     func testTheTabVerbsAllRequireTheOwnTabCapability() {
-        for tool in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab"] {
+        for tool in ["open_tab", "navigate", "close_tab", "pin_tab", "move_tab",
+                     "reload", "stop", "go_back", "go_forward", "set_zoom",
+                     "set_pane_width", "restore_last_closed"] {
             XCTAssertEqual(PolicyEngine.capability(forTool: tool), .actTabsOwn)
         }
     }

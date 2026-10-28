@@ -107,6 +107,8 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
     /// and shown once — so turning it on is a smaller decision than turning CDP on, but it is still
     /// a decision rather than a default.
     public var agentHTTPEnabled: Bool = false
+    public var persistAgentSessions: Bool = false
+    public var sitePermissions: [String: Bool] = [:]
 
     public static let `default` = BrowserSettings()
 
@@ -121,7 +123,9 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         restoreSessionOnLaunch: Bool = true,
         persistSessionCookies: Bool = true,
         remoteDebuggingEnabled: Bool = false,
-        agentHTTPEnabled: Bool = false
+        agentHTTPEnabled: Bool = false,
+        persistAgentSessions: Bool = false,
+        sitePermissions: [String: Bool] = [:]
     ) {
         self.homepage = homepage
         self.newTabURL = newTabURL
@@ -139,6 +143,8 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         // already dug out once: a signature that promises something the body does not do.
         self.remoteDebuggingEnabled = remoteDebuggingEnabled
         self.agentHTTPEnabled = agentHTTPEnabled
+        self.persistAgentSessions = persistAgentSessions
+        self.sitePermissions = sitePermissions
     }
 
     // MARK: Decoding
@@ -166,6 +172,8 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         // user's "on" would silently revert to "off" on the next save.
         remoteDebuggingEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteDebuggingEnabled) ?? false
         agentHTTPEnabled = try container.decodeIfPresent(Bool.self, forKey: .agentHTTPEnabled) ?? false
+        persistAgentSessions = try container.decodeIfPresent(Bool.self, forKey: .persistAgentSessions) ?? false
+        sitePermissions = try container.decodeIfPresent([String: Bool].self, forKey: .sitePermissions) ?? [:]
     }
 
     // MARK: Host bookkeeping

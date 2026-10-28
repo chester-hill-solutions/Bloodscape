@@ -103,7 +103,7 @@ struct AgentCursorAndActionTests {
     func typingAnnouncesCompletion() async throws {
         let harness = makeController()
         giveTheTabABrowser(harness)
-        linkBox(harness.engine.createdTabs[0])
+        harness.engine.createdTabs[0].elementBoxSlots = [.init(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))]
 
         _ = try await harness.controller.agentTypeText(itemID: harness.agentTab, handle: "eh_1", text: "abc")
 
@@ -177,6 +177,12 @@ struct AgentCursorAndActionTests {
             harness.controller.agentCursorPoint(for: harness.agentTab) == nil,
             "a mark that outlives its DOM points at nothing, which is worse than having none"
         )
+        // The sidebar's mark describes the same DOM, so it goes on the same edge — this is the only event
+        // that invalidates the *fact* as well as the point.
+        #expect(
+            harness.controller.agentLastActedItemID == nil,
+            "the last-acted mark describes a page that no longer exists, so it must go too"
+        )
     }
 
     @Test("a click on a different tab draws no ring for this pane")
@@ -188,6 +194,73 @@ struct AgentCursorAndActionTests {
         _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
 
         #expect(harness.controller.agentCursorPoint(for: SidebarItemID(rawValue: "si_other")) == nil)
+    }
+
+    // MARK: Confinement (D7)
+
+    /// The ring is a mark on a page the person is looking at *in the agent's space*. When they leave for
+    /// their own space the ring must not follow them — but the sidebar's "the agent acted here" mark must
+    /// survive, or background work becomes invisible the moment somebody looks away.
+    @Test("the ring is hidden outside the active agent space, and the last-acted mark survives")
+    func theRingIsConfinedToTheActiveAgentSpace() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        #expect(harness.controller.agentCursorPoint(for: harness.agentTab) != nil)
+        #expect(harness.controller.agentLastActedItemID == harness.agentTab)
+
+        // A person creates and switches to their own space — the ordinary way out of the agent space.
+        harness.controller.perform(CommandID("cmd.newSpace"))
+
+        let agentSpace = try #require(harness.controller.workspace.spaceContaining(item: harness.agentTab))
+        #expect(
+            harness.controller.activeSpace?.id != agentSpace.id,
+            "the switch has to have happened, or this test proves nothing"
+        )
+        #expect(
+            harness.controller.agentCursorPoint(for: harness.agentTab) == nil,
+            "the ring must not draw on a page the person did not summon (D7)"
+        )
+        #expect(
+            harness.controller.agentLastActedItemID == harness.agentTab,
+            "the sidebar's mark is the persistent signal; leaving the space must not erase it"
+        )
+    }
+
+    @Test("a person selecting a row clears the ring and keeps the last-acted mark")
+    func selectingARowClearsTheRing() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        #expect(harness.controller.agentCursor != nil)
+
+        harness.controller.select(item: harness.agentTab)
+
+        #expect(harness.controller.agentCursor == nil, "a person choosing the row dismisses the ring")
+        #expect(
+            harness.controller.agentLastActedItemID == harness.agentTab,
+            "the row's dot is what says the agent worked here; it must not be cleared with the ring"
+        )
+    }
+
+    @Test("clearAgentCursor clears the ring and nothing else")
+    func clearAgentCursorLeavesTheMark() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        linkBox(harness.engine.createdTabs[0])
+
+        _ = try await harness.controller.agentClick(itemID: harness.agentTab, handle: "eh_1", clickCount: 1)
+        #expect(harness.controller.agentCursor != nil)
+
+        harness.controller.clearAgentCursor()
+
+        #expect(harness.controller.agentCursor == nil)
+        #expect(harness.controller.agentCursorPoint(for: harness.agentTab) == nil)
+        #expect(harness.controller.agentLastActedItemID == harness.agentTab)
     }
 
     /// With no reporter attached, an action still records its cursor and announces nothing, and nothing

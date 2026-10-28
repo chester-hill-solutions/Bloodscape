@@ -68,6 +68,13 @@ public struct AgentPageTyping: Sendable, Equatable {
 /// input API is addressed to the browser rather than the OS window, so the person's focus is not a
 /// precondition for driving a page (measured: click and type both land with the app in the background).
 public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConvertible {
+    case notActionable
+    /// The element was found but is not actionable, with the failed preconditions named. A caller can
+    /// retry the right thing — a covered control needs the page to reveal it, a moving one needs a
+    /// settle — instead of re-reading the whole page on a guess.
+    case notActionableDetail(String)
+    case notEditable
+    case unsupported
     case noSuchItem(SidebarItemID)
     /// The item exists but is in **someone else's** space — in practice, the user's. The action
     /// counterpart of `AgentPageReadError.foreignItem` and `AgentActionError.foreignItem`: acting on a
@@ -75,6 +82,14 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
     case foreignItem(SidebarItemID)
     /// The item exists but is not a page — an easel, a note, a document. Nothing to act on.
     case notAPage(SidebarItemID)
+    /// A browser exists but has no on-screen view, so a pointer event has no coordinate space to be
+    /// delivered in.
+    ///
+    /// Distinct from ``noBrowser(_:)``: the page can still be *read*, because reads go through the
+    /// page's own JavaScript. Input is different — CEF delivers it against a view, and without one the
+    /// engine has nothing to convert CSS pixels into. Reporting this is the whole point: a click that
+    /// silently did nothing is worse than one that explains why it could not.
+    case notDisplayed(SidebarItemID)
     /// A tab exists but has no live browser — nothing has displayed it yet.
     ///
     /// Distinct from ``timedOut(_:)`` because the response differs: this one is *refused*, not waited
@@ -93,12 +108,19 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
 
     public var description: String {
         switch self {
+        case .notActionable: "The element is hidden, moving, disabled, or covered. Read the page again before retrying."
+        case .notActionableDetail(let detail):
+            "The element cannot be clicked right now: \(detail). Read the page again before retrying."
+        case .notEditable: "The element is not an editable text field."
+        case .unsupported: "This browser cannot perform that page action."
         case .noSuchItem(let id):
             "No tab with id \(id). Call list_tabs to see the ids that exist."
         case .foreignItem(let id):
             "Tab \(id) is not in this session's own space, so its page cannot be acted on. This session may only act on tabs it opened."
         case .notAPage(let id):
             "Tab \(id) is not a web page, so it has no elements to act on."
+        case .notDisplayed(let id):
+            "Tab \(id) has a browser but no on-screen view, so a pointer event has nowhere to land. Show the tab in a pane first — reads still work without one."
         case .noBrowser(let id):
             "Tab \(id) has no live browser yet — nothing has displayed it, and acting on a page will not create one. Navigate it first, then act on it."
         case .timedOut(let id):
@@ -128,6 +150,9 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
 /// knowable by *asking the page*, and the answer arrives later.
 @MainActor
 public protocol AgentPageActing: AnyObject {
+    func agentFill(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping
+    func agentPressKey(itemID: SidebarItemID, handle: String, key: String) async throws -> AgentPageClick
+    func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll
     /// Clicks the element a handle addresses, re-deriving its box immediately before the click.
     ///
     /// The re-derivation is the correctness step, not an optimisation: the box the read reported may be
@@ -143,22 +168,57 @@ public protocol AgentPageActing: AnyObject {
     /// the tab in the offscreen host.
     func agentClick(itemID: SidebarItemID, handle: String, clickCount: Int) async throws -> AgentPageClick
 
-    /// Types `text` into the element a handle addresses, one character at a time.
-    ///
-    /// Focus is taken by clicking the element's re-derived box, and then, **per character**, one key-down
-    /// carrying that character and one key-up are sent — the shape of a real keystroke. A key press and the
-    /// text it inserts are a single event on the platform this seam serves, so there is no separate
-    /// character event to send; the backend that delivers the press is what inserts the text.
-    ///
-    /// Throws ``AgentPageActionError`` exactly as ``agentClick(itemID:handle:clickCount:)`` does. Like the
-    /// click, the key events reach the tab's browser rather than the OS window, so the app need not be
-    /// frontmost.
-    ///
-    /// **Two limits, stated rather than implied.** Non-ASCII input is not reliable — the character field is
-    /// a single UTF-16 code unit, so a character outside the Basic Multilingual Plane cannot fit it, and
-    /// input-method (IME) composition is not simulated at all. And **editability is deliberately not
-    /// checked**: `contenteditable` and custom widgets make "is this editable" undecidable from the outside,
-    /// so typing into a non-editable element is a **no-op the page performs**, not an error this seam
-    /// invents. A caller gets a character count of what was *sent*, not a promise about what arrived.
+    /// Inserts printable Unicode text through the browser-owned text input path. Named control
+    /// characters retain native key semantics. Refuses non-editable or obstructed targets and
+    /// rechecks authority between characters so a person can interrupt typing. The returned count
+    /// describes submitted input; it does not verify the website's resulting state.
     func agentTypeText(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping
+
+    /// Clicks an arbitrary viewport point.
+    ///
+    /// The handle-addressed ``agentClick(itemID:handle:clickCount:)`` is only as general as the set of
+    /// elements a page offers as handles — links, buttons and form fields. A **canvas application** (a
+    /// design editor, a map, a diagram, a spreadsheet) is built from generic boxes, so nothing in it is
+    /// addressable that way and an agent cannot act on it at all, however well it understands the page.
+    /// A point is the one address every rendered surface has.
+    ///
+    /// This is a real, trusted click through the same host path as the handle-addressed one; it is not
+    /// a `element.click()` shim, so pages that check `isTrusted` still behave.
+    func agentClickAt(itemID: SidebarItemID, point: EnginePoint, clickCount: Int) async throws -> AgentPageClick
+
+    /// What the page has beneath a point, without clicking or scrolling.
+    ///
+    /// The read half of point addressing: it lets a client look before it acts, and lets it confirm
+    /// what a click landed on afterwards. `nil` means the page answered and found no visible element —
+    /// distinct from a backend that cannot answer, which returns `nil` from the default below.
+    func agentElementAtPoint(itemID: SidebarItemID, point: EnginePoint) async throws -> EngineElementAtPoint?
+}
+
+public struct AgentPageScroll: Sendable, Equatable {
+    public var deltaX: Double
+    public var deltaY: Double
+    public init(deltaX: Double, deltaY: Double) { self.deltaX = deltaX; self.deltaY = deltaY }
+}
+
+public extension AgentPageActing {
+    func agentFill(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
+        throw AgentPageActionError.unsupported
+    }
+    func agentPressKey(itemID: SidebarItemID, handle: String, key: String) async throws -> AgentPageClick {
+        throw AgentPageActionError.unsupported
+    }
+    func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll {
+        throw AgentPageActionError.unsupported
+    }
+    /// Default: **this backend cannot send input at a point**, and says so.
+    func agentClickAt(itemID: SidebarItemID, point: EnginePoint, clickCount: Int) async throws -> AgentPageClick {
+        throw AgentPageActionError.unsupported
+    }
+    /// Default: **this backend cannot answer a point read**, and returns `nil` rather than pretending
+    /// the point was empty. `nil` from a conformer that *can* answer means "no visible element here",
+    /// so the two are only distinguishable by knowing the backend — which is why the CEF backend
+    /// overrides this and the test double does not.
+    func agentElementAtPoint(itemID: SidebarItemID, point: EnginePoint) async throws -> EngineElementAtPoint? {
+        nil
+    }
 }
