@@ -72,6 +72,20 @@ final class CefEngineTab: EngineTab {
     func toggleDevTools() { browser.toggleDevTools() }
     func evaluateJavaScript(_ script: String) { browser.executeJavaScript(script) }
 
+    func printPage() {
+        endProgrammaticInput()
+        browser.printPage()
+    }
+
+    func printToPDF(to url: URL) async -> Bool {
+        endProgrammaticInput()
+        return await withCheckedContinuation { continuation in
+            browser.printToPDF(to: url) { ok in
+                continuation.resume(returning: ok)
+            }
+        }
+    }
+
     /// Finds in the page through the kit's own find verb, which is fire-and-forget: the kit exposes no
     /// match callback, so this can only *ask* and never answer — see
     /// ``EngineTab/find(_:forward:matchCase:)`` for what that means for the UI.

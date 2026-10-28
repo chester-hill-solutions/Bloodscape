@@ -59,8 +59,7 @@ public enum CommandCatalog {
             CommandID("cmd.newLittleWindow"), CommandID("cmd.newNote"),
             CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
             CommandID("cmd.openLibrary"),
-            CommandID("cmd.print"), CommandID("cmd.renameSpace"),
-            CommandID("cmd.savePageAs"),
+            CommandID("cmd.renameSpace"),
             CommandID("cmd.toggleFullScreen"),
             CommandID("cmd.viewArchive"),
             CommandID("cmd.viewBoosts")
@@ -156,21 +155,22 @@ public enum CommandCatalog {
         ),
         Command(
             id: CommandID("cmd.savePageAs"),
-            title: "Save Page As",
+            title: "Save Page as PDF…",
             category: .file,
             symbol: "square.and.arrow.down",
-            keywords: ["save", "download", "file", "page"],
-            // No `shortcut:` — the kit exposes no page-save API, so ⌘S could only ever be a key that
-            // does nothing. The command stays (disabled) so the roadmap remains visible.
+            keywords: ["save", "download", "file", "page", "pdf"],
+            // CEF exposes PrintToPDF rather than Chromium's "webpage, complete" save. The title says
+            // PDF because that is the file the command actually writes.
+            shortcut: KeyChord("s", .command),
             requirements: [.activeTab]
         ),
         Command(
             id: CommandID("cmd.print"),
-            title: "Print",
+            title: "Print…",
             category: .file,
             symbol: "printer",
             keywords: ["print", "paper", "pdf"],
-            // No `shortcut:` — there is no print API in the kit, so ⌘P could only ever do nothing.
+            shortcut: KeyChord("p", .command),
             requirements: [.activeTab]
         ),
         Command(

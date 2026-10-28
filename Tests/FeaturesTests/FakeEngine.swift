@@ -76,6 +76,8 @@ final class FakeEngineTab: EngineTab {
         case goForward
         case setZoom(Double)
         case toggleDevTools
+        case printPage
+        case printToPDF(URL)
         case evaluateJavaScript(String)
         case find(String, forward: Bool, matchCase: Bool)
         case setMuted(Bool)
@@ -250,6 +252,17 @@ final class FakeEngineTab: EngineTab {
     func goForward() { calls.append(.goForward) }
     func setZoom(_ level: Double) { calls.append(.setZoom(level)) }
     func toggleDevTools() { calls.append(.toggleDevTools) }
+    func printPage() { calls.append(.printPage) }
+
+    /// What the fake reports for a PDF write. A test sets it to `false` to exercise the failure
+    /// message; the default is success so the happy path stays one line.
+    var printToPDFResult = true
+
+    func printToPDF(to url: URL) async -> Bool {
+        calls.append(.printToPDF(url))
+        return printToPDFResult
+    }
+
     func evaluateJavaScript(_ script: String) { calls.append(.evaluateJavaScript(script)) }
     func find(_ text: String, forward: Bool, matchCase: Bool) {
         calls.append(.find(text, forward: forward, matchCase: matchCase))

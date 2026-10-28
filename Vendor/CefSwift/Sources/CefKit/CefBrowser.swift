@@ -24,6 +24,16 @@ public enum CefMouseButton: Sendable {
 ///
 /// All members are main-actor isolated; CEF's UI thread is the main thread
 /// when using the external message pump.
+/// Retains a PDF completion across CEF's callback struct until CEF releases it.
+@MainActor
+private final class PDFPrintOwner {
+    let completion: @MainActor (Bool) -> Void
+
+    init(completion: @escaping @MainActor (Bool) -> Void) {
+        self.completion = completion
+    }
+}
+
 @MainActor
 public final class CefBrowser: Identifiable {
     /// CEF's browser identifier (unique per process; `-1` if creation failed
@@ -115,6 +125,55 @@ public final class CefBrowser: Identifiable {
                     frame.pointee.execute_java_script?(frame, code, scriptURL, 0)
                 }
             }
+        }
+    }
+
+    // MARK: Printing
+
+    /// Opens the platform print dialog for the current page.
+    ///
+    /// On macOS CEF owns the dialog; `CefPrintHandler` is a Linux concern. The call is
+    /// fire-and-forget, so a caller cannot learn whether a person cancelled or a printer failed.
+    public func printPage() {
+        _ = withHost { host in host.pointee.print?(host) }
+    }
+
+    /// Writes the current page to `url` as a PDF.
+    ///
+    /// The completion runs on the main actor with CEF's own result. The caller owns `url`; CEF does
+    /// not delete it. A closed browser or a missing host completes `false` rather than hanging.
+    public func printToPDF(to url: URL, completion: @escaping @MainActor (Bool) -> Void) {
+        var settings = cef_pdf_print_settings_t()
+        settings.size = MemoryLayout<cef_pdf_print_settings_t>.stride
+        settings.scale = 1
+        settings.print_background = 1
+
+        let owner = PDFPrintOwner(completion: completion)
+        let callback = cefAllocate(cef_pdf_print_callback_t.self, owner: owner)
+        callback.pointee.on_pdf_print_finished = { callbackSelf, _, ok in
+            guard let owner = cefOwner(
+                PDFPrintOwner.self,
+                callbackSelf.map(UnsafeMutableRawPointer.init)
+            ) else { return }
+            // CEF invokes this on the browser-process UI thread, which is the main thread with the
+            // external message pump. The assertion is the same one every other CEF callback makes.
+            MainActor.assumeIsolated { owner.completion(ok != 0) }
+        }
+
+        let started = withHost { host -> Bool in
+            // A CEF build without PDF printing must report failure rather than leaving the caller
+            // waiting for a callback that can never arrive.
+            guard let printToPDF = host.pointee.print_to_pdf else { return false }
+            CefStringUtil.withCefString(url.path) { path in
+                printToPDF(host, path, &settings, callback)
+            }
+            return true
+        } ?? false
+
+        if !started {
+            // The reference `cefAllocate` returned is still ours: CEF never saw the callback.
+            cefRelease(UnsafeMutableRawPointer(callback))
+            completion(false)
         }
     }
 

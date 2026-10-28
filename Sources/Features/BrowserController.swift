@@ -5,6 +5,7 @@ import EngineBridge
 import Foundation
 import TerminalKit
 import UI
+import UniformTypeIdentifiers
 
 /// Who caused a write to the address bar.
 ///
@@ -1233,6 +1234,18 @@ public final class BrowserController {
         case "cmd.focusAddressBar":
             focusAddressBar()
 
+        // Print is the engine's dialog; the controller only chooses the tab. Save is a PDF because
+        // that is the artifact CEF can actually produce — a "webpage, complete" save is not on the
+        // seam, and a command whose name promised one would be lying.
+        case "cmd.print":
+            guard let target, let tab = tabsByItem[target] else { break }
+            tab.printPage()
+            note("Opening print dialog…")
+
+        case "cmd.savePageAs":
+            guard let target, tabsByItem[target] != nil else { break }
+            presentSavePagePanel(for: target)
+
         case "cmd.preferences":
             isSettingsPresented = true
         case "cmd.checkForUpdates":
@@ -2297,6 +2310,50 @@ public final class BrowserController {
     public func revealWorkspaceRecovery() {
         guard let workspaceRecoveryURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([workspaceRecoveryURL])
+    }
+
+    /// Opens the save panel and writes the page as a PDF.
+    ///
+    /// The panel is the person's choice of destination; CEF owns whether the write succeeds. The
+    /// work is split from ``savePageAsPDF(itemID:to:)`` so the engine path is testable without a
+    /// modal dialog.
+    private func presentSavePagePanel(for itemID: SidebarItemID) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = suggestedPDFName(for: itemID)
+        if let downloads = settings.downloadsDirectory {
+            panel.directoryURL = downloads
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        Task { @MainActor in
+            let saved = await self.savePageAsPDF(itemID: itemID, to: url)
+            self.note(saved
+                ? "Saved “\(url.lastPathComponent)” as PDF"
+                : "Could not save the page as PDF")
+        }
+    }
+
+    /// Writes one tab's page to `url` as a PDF, reporting the engine's result.
+    ///
+    /// The tab is looked up again at write time: a save panel is modal, and the tab it was opened
+    /// for may have been closed while it was up.
+    @discardableResult
+    public func savePageAsPDF(itemID: SidebarItemID, to url: URL) async -> Bool {
+        guard let tab = tabsByItem[itemID] else { return false }
+        return await tab.printToPDF(to: url)
+    }
+
+    /// A filename from the page's title. A title is page-authored, so path separators are removed
+    /// before it reaches a save panel that will accept it as a name.
+    private func suggestedPDFName(for itemID: SidebarItemID) -> String {
+        let title = live(itemID).title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = title.isEmpty ? "Page" : title
+        let safe = base
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        return String(safe.prefix(120)) + ".pdf"
     }
 
     private func note(_ message: String) {

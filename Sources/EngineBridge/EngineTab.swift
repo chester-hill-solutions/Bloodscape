@@ -32,6 +32,19 @@ public protocol EngineTab: AnyObject, Identifiable {
     var zoomFactor: Double? { get }
     func toggleDevTools()
 
+    /// Opens the engine's print dialog for the current page.
+    ///
+    /// Fire-and-forget by construction: the dialog is the engine's, and no backend can report
+    /// whether a person cancelled it or a printer failed. A backend with no print support does
+    /// nothing.
+    func printPage()
+
+    /// Writes the current page to `url` as a PDF, reporting the engine's own success.
+    ///
+    /// `false` covers both "this backend cannot print" and "the write failed" — the seam has one
+    /// honest answer, and a caller must not turn either into a claim that a file exists.
+    func printToPDF(to url: URL) async -> Bool
+
     /// Finds `text` in the page, in the given direction, or ends a find session when `text` is empty.
     ///
     /// **There is no result callback**, and that is the whole shape of this verb: a caller cannot
@@ -285,6 +298,13 @@ public struct EnginePageText: Sendable, Equatable {
 extension EngineTab {
     public var zoomFactor: Double? { nil }
     public var documentVersion: UInt64 { 0 }
+
+    /// Default: **this backend cannot print**, and says so by doing nothing.
+    public func printPage() {}
+
+    /// Default: **this backend cannot write a PDF**, and says so with `false` rather than an empty
+    /// file. The CEF backend overrides both.
+    public func printToPDF(to url: URL) async -> Bool { false }
     /// Default: **this backend cannot read a page**, and says so by returning `nil`.
     ///
     /// A default rather than a requirement, for the same reason ``EngineTabDelegate``'s members have
