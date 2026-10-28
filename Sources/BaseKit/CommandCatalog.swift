@@ -38,14 +38,10 @@ public enum CommandCatalog {
     /// so `cmd.closeWindow` is disabled like everything else that can only fail. That the exception was
     /// ever needed is the real finding: **a dead menu item was load-bearing.**
     ///
-    /// `cmd.toggleFullScreen` is here for a *different* reason from the rest, and the distinction is
-    /// worth keeping: the others are not built yet, while this one is built and **measured to be
-    /// destructive** (`1 → 2 → 0` windows, and macOS persists that state, so the app opens windowless
-    /// from then on). A command that is unsafe to run belongs in the same set as a command that cannot
-    /// run, because the set means "the registry knows this is not available". The safety is enforced
-    /// twice over, since this window has two ways into full screen: the item is drawn disabled here,
-    /// and the window is made non-fullscreenable by `FullScreenGuard` in `UI`, so SwiftUI's own
-    /// View-menu item cannot reach the same result either.
+    /// `cmd.toggleFullScreen` left this set when the target became deterministic: the controller's
+    /// own `hostWindow` rather than `NSApp.keyWindow`, whose panel-or-status-item ambiguity is how a
+    /// window command became a lost window. `FullScreenSmoke` asserts the same window survives a
+    /// round trip before the command is offered again.
     public static let unimplemented: Set<CommandID> = [
             CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
             CommandID("cmd.clearArchive"),
@@ -60,7 +56,6 @@ public enum CommandCatalog {
             CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
             CommandID("cmd.openLibrary"),
             CommandID("cmd.renameSpace"),
-            CommandID("cmd.toggleFullScreen"),
             CommandID("cmd.viewArchive"),
             CommandID("cmd.viewBoosts")
     ]
@@ -209,18 +204,11 @@ public enum CommandCatalog {
         ),
         Command(
             id: CommandID("cmd.toggleFullScreen"),
-            title: "Enter Full Screen",
+            title: "Toggle Full Screen",
             category: .file,
             symbol: "arrow.up.left.and.arrow.down.right",
-            keywords: ["fullscreen", "full screen", "maximize"]
-            // **No shortcut**, deliberately, for the same reason `cmd.closeWindow` has none: this
-            // command cannot honour ⌃⌘F. `toggleFullScreen` on this window measured `1 → 2 → 0`
-            // windows and macOS persists that state, so the app would open windowless from then on.
-            // Leaving the key claimed would be a *dead* shortcut — the failure
-            // `testShortcutBearingUnimplementedCommandsAreKnownByName` exists to catch — and releasing
-            // it also lets AppKit disable SwiftUI's own View-menu item, because the window is made
-            // non-fullscreenable by `FullScreenGuard`. The item stays so the menu still tells the
-            // truth about what this build supports.
+            keywords: ["fullscreen", "full screen", "maximize"],
+            shortcut: KeyChord("f", [.control, .command])
         ),
     ]
 

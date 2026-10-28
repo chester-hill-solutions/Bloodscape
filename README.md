@@ -435,9 +435,11 @@ There is one command to run before believing anything:
    reproduced and each fixed by measurement: *closing a tab* tore down the window CEF was hosting
    (`CefEngineTab.close` now detaches the view before closing it), and *⌃⌘F* destroyed the window
    irrecoverably — and macOS persisted that state, so every later launch came up windowless. The
-   window is now deliberately non-fullscreenable, so neither our menu item nor SwiftUI's can reach it.
-   A **third** occurrence was seen once and is still unexplained: 35 s with no window, then it returned
-   on its own. All of it is written up in `ROADMAP.md`.
+   window was made non-fullscreenable at the time. It is full-screenable again: the command targets the
+   controller's own window instead of `NSApp.keyWindow`, and the live `FullScreenSmoke` records the same
+   window visible before, during and after the round trip. A **third** occurrence was seen once and is
+   still unexplained: 35 s with no window, then it returned on its own. All of it is written up in
+   `ROADMAP.md`.
 3. **A decision that is genuinely open:** what an agent is allowed to do to a *page*, versus to the
    browser. The policy engine and grants are in; the confirmation step for irreversible actions is
    specified but not built, and it should stay that way until there is a verb that needs it.

@@ -182,10 +182,9 @@ public struct BrowserRootView: View {
             controller.activatePane(at: point, in: window)
         }
         .observePageTyping { controller.personTyped(in: $0) }
-        // Takes full screen off this window rather than guarding the keystroke: ⌃⌘F destroys the
-        // window and macOS remembers it, so the capability goes — which also covers SwiftUI's own
-        // View-menu item, which we cannot edit. See `FullScreenGuard`.
-        .background(FullScreenGuard())
+        // The controller addresses *this* window for window-level commands. `NSApp.keyWindow` can be
+        // a panel or the status item, and toggling that window is not the command the person invoked.
+        .background(WindowAccessor { controller.attachHostWindow($0) })
         // Every shortcut the menu bar advertises is an AppKit key equivalent, and AppKit hands a
         // modifier-bearing equivalent to the key window's view hierarchy **before** the menu bar — so
         // the page's own `keydown` fired and the command fired too. This claims the app's chords

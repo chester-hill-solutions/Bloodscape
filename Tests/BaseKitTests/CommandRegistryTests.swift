@@ -233,20 +233,18 @@ final class CommandRegistryTests: XCTestCase {
                       "Close Window can only fail, so it is disabled rather than enabled-and-inert")
     }
 
-    /// ⌃⌘F must not be advertised by a command that cannot honour it.
+    /// ⌃⌘F is implemented again, and claims its key.
     ///
-    /// `toggleFullScreen` on this window destroys it — measured as `1 → 2 → 0` windows, and macOS
-    /// persists the state, so afterwards the app opens windowless. So the command is unimplemented
-    /// *and* bears no shortcut: claiming the key would add a row to the dead-shortcut set below,
-    /// which is precisely the failure that test exists to catch. Releasing the key is what lets
-    /// AppKit disable SwiftUI's own View-menu item as well, because `FullScreenGuard` takes the
-    /// full-screen capability off the window.
-    func testFullScreenDoesNotClaimAShortcutItCannotHonour() {
+    /// The command was disabled when the old implementation targeted `NSApp.keyWindow` and lost the
+    /// only window. The fix binds the command to the controller's own window and a live smoke
+    /// (`FullScreenSmoke`) asserts the round trip; the shortcut is back because it now has a
+    /// deterministic target.
+    func testFullScreenIsImplementedAndClaimsItsShortcut() {
         let command = CommandCatalog.all.first { $0.id == CommandID("cmd.toggleFullScreen") }
 
-        XCTAssertNotNil(command, "the item stays in the menu, drawn disabled, rather than vanishing")
-        XCTAssertNil(command?.shortcut, "⌃⌘F must not be claimed by a command that cannot honour it")
-        XCTAssertTrue(CommandCatalog.isUnimplemented(CommandID("cmd.toggleFullScreen")))
+        XCTAssertNotNil(command, "the item stays in the File menu")
+        XCTAssertEqual(command?.shortcut, KeyChord("f", [.control, .command]))
+        XCTAssertFalse(CommandCatalog.isUnimplemented(CommandID("cmd.toggleFullScreen")))
     }
 
     /// **No** command claims a shortcut it cannot honour — this set has now reached zero.

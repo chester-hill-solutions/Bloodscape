@@ -1,6 +1,6 @@
 # Master plan — closing the evaluation gaps
 
-Status: in progress, 2026-10-28. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF).
+Status: in progress, 2026-10-28. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled).
 Basis: code audit + runtime smoke of the 2026-10-28 tree (308 Swift files, 40,798 lines; `swift build`; 1,533 executed tests; `dist/CrabScape.app` 1.0 launched against a scratch support directory and driven through the bundled `crab` CLI).
 
 This file exists to close the gaps between **a working local build** and **a product a stranger can find, install, trust, pay for, and return to**. It is the single backlog for that work. Existing documents remain the reference for engine internals, the agent contract, and the roadmap narrative; this plan does not restate them.
@@ -19,7 +19,7 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | Operability | No CI; no structured logging; no crash reporting | P0 |
 | Revenue | No purchase, license, trial, entitlement, or account code | P0 decision, P1 build |
 | Measurement | No analytics, usage events, retention signals, or activation funnel | P1 |
-| Product | 21 of 87 commands disabled, including New Window; single-window app; archive/library/import/profile surfaces absent | P1/P2 |
+| Product | 20 of 87 commands disabled, including New Window; single-window app; archive/library/import/profile surfaces absent | P1/P2 |
 
 ### 1.1 Gap register
 
@@ -31,8 +31,8 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | G4 | No runtime observability | Zero `os_log`/`Logger` call sites in `Sources`; no crash reporter; failures surface only in UI state or stderr | Yes |
 | G5 | No monetization | No StoreKit, Stripe, license-key, trial, or entitlement path anywhere in `Sources`; Settings has no account or purchase section (`Sources/Features/SettingsView.swift:35-47`) | Decision, then P1 |
 | G6 | No usage or retention signal | No analytics/telemetry code; no activation, session, or return-use events | P1 |
-| G7 | Command surface incomplete | 21 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`), including `cmd.newWindow` and `cmd.importFromBrowser`. Print and Save Page as PDF left the set with E2/E3. | P1 for New Window; P2 for the rest |
-| G8 | Single window only | `cmd.newWindow` and `cmd.newLittleWindow` are unimplemented; `cmd.toggleFullScreen` is deliberately disabled because it was measured destructive (`1 → 2 → 0` windows) | P1 |
+| G7 | Command surface incomplete | 20 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`), including `cmd.newWindow` and `cmd.importFromBrowser`. Print, Save Page as PDF, and Toggle Full Screen left the set with E2/E3/E4. | P1 for New Window; P2 for the rest |
+| G8 | Single window only | `cmd.newWindow` and `cmd.newLittleWindow` are unimplemented. Full screen is implemented again and targets the controller's own window rather than `NSApp.keyWindow`; the multi-window ownership decision remains DEC-5. | P1 |
 | G9 | No archive or library surface | The sidebar footer restores only the last closed tab; `cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive` are unimplemented | P2 |
 | G10 | Release runtime policy unverified | App entitlements are deliberately empty and sandbox is off; distribution policy is selected by `CrabDistribution` in `Sources/CrabApp/CrabMain.swift:233`, which only `scripts/release.sh` sets. No package has exercised that path | P0 (with G1) |
 | G11 | Test-gate count drift (fixed) | A commented-out `@Test` was counted as a declaration, so the declared total ran one ahead of the suite. `scripts/check.sh` now reads the executed XCTest + swift-testing totals, and `scripts/test-count.sh` anchors `@Test` to the start of a line | Fixed |
@@ -129,10 +129,10 @@ Recommended defaults, to keep the plan moving: direct Developer ID distribution,
 | E1 | Implement `cmd.newWindow` with the window ownership model chosen in DEC-5 | Two windows open, each with its own active space and pane selection; both persist and restore; the agent surface lists both; closing one leaves the other running | DEC-5, G8 |
 | E2 | Implement Print via CEF's print path | Print opens the system panel; cancel leaves the page unchanged; a test covers the command's enabled state | None |
 | E3 | Implement Save Page As | Save writes the page (format chosen by the command) to the chosen location; failure produces a visible error, not a silent no-op | None |
-| E4 | Fix the full-screen window-count bug and re-enable `cmd.toggleFullScreen` | Entering and leaving full screen keeps exactly one window and one controller; a regression test asserts the window count; `FullScreenGuard` is removed only after the test is green | G8 |
+| E4 | Fix the full-screen window-count bug and re-enable `cmd.toggleFullScreen` | Done: entering and leaving full screen keeps one window and one controller; `FullScreenSmoke` reports `1/1/1` with the same window visible; `FullScreenGuard` is deleted | G8 |
 | E5 | Make first-run state explicit | A fresh workspace explains that the person browses in Personal and the agent works in Agent; the Agent section points at setup; no empty dead end | G12 |
 
-**Landed 2026-10-28:** E2 (`Print…`, ⌘P) and E3 (`Save Page as PDF…`, ⌘S). The engine seam gained `printPage()` and `printToPDF(to:)`; the tests record both calls against the fake tab, and a failure is reported rather than claimed as success.
+**Landed 2026-10-28:** E2 (`Print…`, ⌘P), E3 (`Save Page as PDF…`, ⌘S), and E4 (`Toggle Full Screen`, ⌃⌘F). Print and PDF are recorded against the fake tab; full screen is bound to the controller's `hostWindow` instead of `NSApp.keyWindow`, and the live `FullScreenSmoke` reports `before/during/after = 1/1/1` with the same window visible.
 
 #### P2 — after the first release
 

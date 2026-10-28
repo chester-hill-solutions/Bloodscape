@@ -3,6 +3,7 @@ import BaseKit
 import Carbon.HIToolbox
 import EngineBridge
 import Foundation
+import Observation
 import TerminalKit
 import UI
 import UniformTypeIdentifiers
@@ -63,6 +64,21 @@ public final class BrowserController {
     private var focusedPaneSpaceID: SpaceID?
     public let windowID: WindowID
     public let registry: CommandRegistry = CommandCatalog.registry
+
+    /// The AppKit window this controller draws into.
+    ///
+    /// Weak because the window owns the view hierarchy; the controller must not keep it alive.
+    /// `WindowAccessor` sets it when the view lands in a window, and every window-level command
+    /// addresses *this* window rather than `NSApp.keyWindow` — a panel or the status item can be
+    /// key while the person invokes a command, and toggling that window is a different act.
+    @ObservationIgnored public private(set) weak var hostWindow: NSWindow?
+
+    public func attachHostWindow(_ window: NSWindow?) {
+        // A view can briefly report `nil` while AppKit re-hosts it — including during a full-screen
+        // transition. Keep the last window: it is weak, so a window that really goes away releases
+        // itself, and a transition must not erase the command's target halfway through.
+        if let window { hostWindow = window }
+    }
 
     public private(set) var personEditorIntentGeneration: UInt64 = 0
     public var isPalettePresented = false { didSet { if oldValue != isPalettePresented { personEditorIntentGeneration &+= 1 } } }
@@ -1281,13 +1297,13 @@ public final class BrowserController {
         case "cmd.minimize":
             NSApp.keyWindow?.miniaturize(nil)
 
-        // ⌃⌘F is deliberately absent — and this time *not* because it is trivially reversible. The
-        // measured effect of `toggleFullScreen(nil)` on this window is `1 → 2 → 0` windows: it never
-        // comes back, and macOS persists that state, so the breakage survives a relaunch and the app
-        // opens windowless from then on. So the command is declared unimplemented (the item is drawn
-        // disabled, which is honest) **and** the window is made non-fullscreenable by `FullScreenGuard`
-        // in `UI` — that second half is what stops SwiftUI's *own* View-menu item, which we cannot
-        // edit, from doing the same thing. See ROADMAP, "⌃⌘F".
+        // Full screen is a **window** command, and the window is the one this controller draws into.
+        // The old implementation targeted `NSApp.keyWindow`; a panel or the status item can be key
+        // while the person presses ⌃⌘F, and a window command aimed at the wrong window is how the
+        // measured `1 → 2 → 0` loss happened. `WindowAccessor` binds the target once, and the live
+        // smoke (`FullScreenSmoke`) asserts the same window survives a round trip.
+        case "cmd.toggleFullScreen":
+            toggleFullScreen()
 
         // `cmd.closeWindow` is deliberately *not* implemented here — see ROADMAP (M3 gaps). It
         // claims ⌘W, it comes before SwiftUI's own Close, and closing the window would strand the
@@ -2354,6 +2370,12 @@ public final class BrowserController {
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
         return String(safe.prefix(120)) + ".pdf"
+    }
+
+    /// Toggles full screen on the content window, never on whatever happens to be key.
+    private func toggleFullScreen() {
+        guard let window = hostWindow ?? NSApp.mainWindow else { return }
+        window.toggleFullScreen(nil)
     }
 
     private func note(_ message: String) {

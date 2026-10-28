@@ -234,6 +234,12 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
      from the menu entirely**; six ⌃⌘F presses left `count of windows` at 1 with the geometry unchanged
      (`0,44,1800,1125` throughout); and a clean relaunch restores exactly one window. The door is shut,
      not merely watched.
+
+     **Reopened and fixed at the target, 2026-10-28.** The stopgap was removed when the target became
+     deterministic: `WindowAccessor` binds the controller's `hostWindow`, and `toggleFullScreen` never
+     reads `NSApp.keyWindow` (a panel or the status item can be key). `FullScreenSmoke` measures the
+     round trip: `before/during/after = 1/1/1`, the same window visible, entered and exited.
+     `FullScreenGuard` is deleted.
   2. **Closing a tab destroyed the window — root-caused and fixed.** `CefEngineTab.close()` called
      `browser.close(force: true)` → CEF's `close_browser`, which tears down the window hosting its view —
      and that window is **ours**. Localised by instrumenting the dispatch: the model was right every time
@@ -359,9 +365,9 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   key problem at all but the `tab.close()` fault recorded above. **A keystroke that did nothing, a
   plausible explanation that fit, and a real bug underneath — separated only by measurement.**
   `cmd.newWindow` is still unimplemented, and it is now the more valuable of the two: it is what would
-  make a *lost* window recoverable from inside the app, which is the one thing `FullScreenGuard` cannot do.
-  ⌘M *is* implemented (`miniaturize`); ⌃⌘F deliberately is not — see the entry above for the measurement
-  and for why the fix could not be a one-liner about a menu item.
+  make a *lost* window recoverable from inside the app. ⌘M *is* implemented (`miniaturize`); ⌃⌘F is
+  implemented again as **Toggle Full Screen**, bound to the controller's own window rather than
+  `NSApp.keyWindow`; see the entry above and `FullScreenSmoke`.
 - **Eight more shortcut-bound commands are unimplemented** — ⌘N, ⌘S, ⌘P, ⌘F, ⌘G, ⇧⌘G, ⌃Tab and
   ⌃⇧Tab (⌘W and ⌘Q are accounted for above). Clicking one says so honestly in the status bar;
   pressing the key silently does nothing. A command that cannot honour its shortcut should not
@@ -737,10 +743,8 @@ tabs and panes and a switcher, landed early with schema v3, above) · Little Arc
   panes for immersive playback.
 - Make both choices discoverable from video/fullscreen controls, and allow switching between
   them during playback. Note that video fullscreen is a *separate* thing from whole-window
-  fullscreen, and this build has no whole-window fullscreen at all: the window is deliberately
-  non-fullscreenable, because ⌃⌘F on it destroyed the window irrecoverably (see the M3 entry).
-  Video fullscreen is a web-content concern and does not need that capability, so the two do not
-  have to be unblocked together.
+  fullscreen. Whole-window full screen works again (⌃⌘F, bound to the controller's own window), but
+  video fullscreen remains a web-content concern and does not depend on it.
 - **Acceptance:** verify both scopes in a single tab and in split view; switching scopes and
   exiting with Escape or an exit control preserves playback position, the prior pane layout,
   and the window's previous fullscreen state.

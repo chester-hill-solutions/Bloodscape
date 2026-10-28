@@ -192,6 +192,7 @@ struct CrabMain: CefSwiftApp {
         // `init`. One turn of the queue removes that window entirely.
         DispatchQueue.main.async { host.start() }
         #if DEBUG
+        FullScreenSmoke.startIfRequested(controller: built, supportDirectory: support)
         CooperationSmoke.startIfRequested(controller: built, supportDirectory: support)
         PaneWorkspaceSmoke.startIfRequested(controller: built, supportDirectory: support)
         HillClimbCapture.startIfRequested(controller: built, supportDirectory: support)

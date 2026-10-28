@@ -284,12 +284,11 @@ gaps below remain the historical inventory.
 ### C. Windows
 
 - **Now:** **one window.** The model carries `windows: [Window]` and `BrowserController` is already
-  per-window; `cmd.newWindow` (⌘N) and `cmd.closeWindow` are advertised and **disabled**, and the window is
-  deliberately non-fullscreenable (see §6).
+  per-window; `cmd.newWindow` (⌘N) and `cmd.closeWindow` are advertised and **disabled**. Whole-window
+  full screen is implemented again (⌃⌘F), bound to the controller's own window (see §6).
 - **Missing:** multi-window; incognito window; a "Little"/peek window; tab tear-off between windows;
   per-window persistence and frame restore; a Window menu.
-- **Needs:** a composition root per window (mostly mechanical now), and a decision on whether
-  non-fullscreenable stays (it was a workaround for a destructive bug, not a preference).
+- **Needs:** a composition root per window (mostly mechanical now).
 
 ### D. Find, and interacting with the page
 
@@ -661,8 +660,9 @@ Every one of these was measured the hard way. They are here so they are not re-l
 - **Closing a tab once destroyed the window.** `tab.close()` tore down the `NSWindow` CEF was hosting its
   view in. The fix detaches the view first. Symptom: ⌘W "closed the window".
 - **⌃⌘F made the window unrecoverable, and macOS persisted it** — every later launch came up windowless.
-  The window is now deliberately non-fullscreenable. This is why `toggleFullScreen` is "unimplemented"
-  rather than merely broken.
+  The window was made non-fullscreenable as a stopgap. It is implemented again (2026-10-28): the command
+  targets the controller's `hostWindow` rather than `NSApp.keyWindow`, and `FullScreenSmoke` records the
+  same window visible at `1/1/1` across the round trip.
 - **Profile ids are re-minted every launch** while the workspace persists them, so from the second launch
   every persisted id named nothing and **every tab silently ran in the global context** — isolation not in
   force, nothing failing, nothing logging. Identity is re-pointed **by name** now, and the lesson is that a
@@ -717,8 +717,9 @@ Every one of these was measured the hard way. They are here so they are not re-l
 1. **History scoping — decided and shipped (SR-9).** Scoped by profile, with an incognito profile writing
    nothing. What is left open is narrower: is `read:sidebar` the right capability for history, or does the
    one piece of data that is not a property of any tab want a capability of its own?
-2. **Does the window stay non-fullscreenable?** It was a workaround for a destructive bug. Proper page
-   fullscreen (**[kit]** `didChangeFullscreen`) may make the workaround unnecessary for video.
+2. **Is whole-window full screen stable on every target Mac?** The live smoke covers one machine and
+   one display arrangement. Proper page fullscreen (**[kit]** `didChangeFullscreen`) is still a separate
+   concern for video.
 3. **Should extensions be promised?** The spike answered the *access* half: not through this kit or this CEF
    (§4.I). What is left is a product question with a cheap test — run `--load-extension` once and look. Until
    it runs, extensions stay unpromised.
