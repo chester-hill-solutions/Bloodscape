@@ -28,6 +28,13 @@ if ! ./scripts/check-engine-seam.sh; then
     failures=$((failures + 1))
 fi
 
+step "no ambush"
+# The gate and its self-test together: a gate that has never failed is a gate that has never
+# been tested, so the planted fixtures run before the build.
+if ! ./scripts/no-ambush-selftest.sh; then
+    failures=$((failures + 1))
+fi
+
 step "build"
 if ! swift build; then
     failures=$((failures + 1))
