@@ -2288,6 +2288,9 @@ public final class BrowserController {
             let message = "Changes could not be saved: \(error)"
             workspaceSaveError = message
             note(message)
+            // The UI message can carry a path; the log keeps the typed failure only.
+            let failure = error as NSError
+            AppLog.workspace.error("workspace save failed domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)")
         }
     }
 
@@ -2715,6 +2718,8 @@ extension BrowserController: EngineTabDelegate {
             return
         }
         liveState[itemID, default: LiveTabState()].failure = failure
+        // The code, never the URL or the engine's message: both are page-derived.
+        AppLog.engine.error("load failed code=\(failure.code, privacy: .public)")
         if let host = profileHosting(itemID) {
             report(.loadFailed(LoadFailedEvent(
                 tabID: itemID,
@@ -2958,6 +2963,9 @@ extension BrowserController {
             controller.statusMessage = startup.notice
             controller.workspaceRecoveryMessage = startup.recoveryURL == nil ? nil : startup.notice
             controller.workspaceRecoveryURL = startup.recoveryURL
+            if startup.recoveryURL != nil {
+                AppLog.workspace.notice("workspace recovered from backup")
+            }
             let scopedPermissions = controller.settings.sitePermissions.filter { $0.key.hasPrefix("profile:") }
             if scopedPermissions != controller.settings.sitePermissions {
                 controller.settings.sitePermissions = scopedPermissions

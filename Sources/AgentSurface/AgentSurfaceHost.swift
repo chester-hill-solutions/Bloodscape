@@ -310,6 +310,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
             listener.start()
             self.listener = listener
+            AppLog.agent.notice("stdio listener ready")
         } catch {
             // Not fatal, and deliberately not an early `return`: tier 2 does not depend on tier 1,
             // and a socket that failed to bind must not silently take the port down with it. A
@@ -390,6 +391,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             agentHTTPPort = server.port
             isAgentHTTPListening = true
             log("agent HTTP listening on 127.0.0.1:\(server.port), bearer token required")
+            AppLog.agent.notice("http listener ready port=\(server.port, privacy: .public)")
         } catch {
             log("agent HTTP listener unavailable: \(error)")
             httpServer = nil
@@ -428,6 +430,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         isAgentHTTPListening = false
         agentHTTPPort = 0
         log("agent HTTP stopped; \(ended) session(s) ended")
+        AppLog.agent.notice("http listener stopped sessions=\(ended, privacy: .public)")
         republishDiscovery()
         onStatusChange?()
         return ended
@@ -868,6 +871,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     private func recordAudit(_ entry: AuditEntry) {
+        // A denial is the line a support engineer looks for first: the boundary refused something.
+        // The tool and transport are catalogue/transport names, never page content.
+        if entry.outcome == .denied {
+            AppLog.policy.notice("denied tool=\(entry.tool, privacy: .public) transport=\(entry.transport.rawValue, privacy: .public)")
+        }
         auditLock.lock(); defer { auditLock.unlock() }
         do {
             try auditLog.record(entry)
@@ -1826,6 +1834,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let info = AgentSessionInfo(
             id: id, name: resolvedName, profileID: profileID, startedAt: startedAt
         )
+        AppLog.agent.notice("session opened id=\(id, privacy: .public) transport=\(transport.rawValue, privacy: .public)")
         report { $0.agentDidOpenSession(info) }
 
         // History is replayed once, at connect, from the durable log, so a surface opened mid-life is
@@ -1841,6 +1850,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// A session ended, however it ended: a disconnect, `DELETE`, the idle reap, or the kill switch.
     private func sessionDidEnd(id: String) {
         guard sessions.close(id: id) != nil else { return }
+        AppLog.agent.notice("session ended id=\(id, privacy: .public)")
         try? performAction { performer in
             (performer as? any AgentCooperationAuthorizing)?.agentCooperationSessionEnded(sessionID: id)
         }
@@ -2128,6 +2138,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     private func log(_ message: String) {
+        // Private by default: these messages carry error descriptions and socket paths. The
+        // structured events above carry the parts a stranger's support report needs.
+        AppLog.agent.error("\(message, privacy: .private)")
         FileHandle.standardError.write(Data("crab agent surface: \(message)\n".utf8))
     }
 }

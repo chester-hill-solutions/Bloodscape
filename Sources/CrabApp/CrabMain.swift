@@ -74,6 +74,12 @@ struct CrabMain: CefSwiftApp {
             .settings.agentHTTPEnabled
     }
 
+    /// The bundle's version, for the launch line. A log that cannot say which build produced it is
+    /// not a log a support engineer can act on.
+    @MainActor private static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+    }
+
     /// Built in `init()`, *not* as a property default.
     ///
     /// The controller reaches the engine, which traps if no backend is installed. A
@@ -106,6 +112,12 @@ struct CrabMain: CefSwiftApp {
             commandUsageStore: CommandUsageStore(url: support.appendingPathComponent("command-usage.json"))
         )
         controller = built
+
+        // The launch line says what the app is and which optional surfaces came up. Counts and
+        // booleans only: the workspace also holds page-authored titles and URLs, and none of them
+        // belong in a log.
+        AppLog.launch.notice("launch version=\(Self.appVersion, privacy: .public) cdp=\(Self.resolvedRemoteDebugging != .disabled, privacy: .public) agentHTTP=\(Self.resolvedAgentHTTP, privacy: .public) windows=\(built.workspace.windows.count, privacy: .public) profiles=\(built.workspace.profiles.count, privacy: .public)")
+
         #if DEBUG
         // Demo scaffolding: no effect unless CRAB_DEMO_SCENE is set. Deferred until the window is on
         // screen — splitting panes before the first layout re-hosts browsers that have not been sized.
