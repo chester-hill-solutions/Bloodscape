@@ -35,7 +35,7 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | G8 | Single window only | `cmd.newWindow` and `cmd.newLittleWindow` are unimplemented; `cmd.toggleFullScreen` is deliberately disabled because it was measured destructive (`1 → 2 → 0` windows) | P1 |
 | G9 | No archive or library surface | The sidebar footer restores only the last closed tab; `cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive` are unimplemented | P2 |
 | G10 | Release runtime policy unverified | App entitlements are deliberately empty and sandbox is off; distribution policy is selected by `CrabDistribution` in `Sources/CrabApp/CrabMain.swift:233`, which only `scripts/release.sh` sets. No package has exercised that path | P0 (with G1) |
-| G11 | Test-gate count drift | `scripts/test-count.sh` reports 1,534 declared cases; the suite executes 1,533 (735 XCTest + 798 swift-testing). The README-count gate compares the declared number, not the executed number | P2 |
+| G11 | Test-gate count drift (fixed) | A commented-out `@Test` was counted as a declaration, so the declared total ran one ahead of the suite. `scripts/check.sh` now reads the executed XCTest + swift-testing totals, and `scripts/test-count.sh` anchors `@Test` to the start of a line | Fixed |
 | G12 | Zero-friction install path for a stranger | Agent setup, MCP configuration copy, and connection checks are built (`Sources/Features/AgentSetupClient.swift:5`, `Sources/Features/AgentMCPConfiguration.swift:39`), but the app has no first-run statement of what it is and the repository contains no install or trust surface | P1 (follows G1) |
 
 Severity meaning: **P0** blocks any public release; **P1** blocks a paid or repeatable release; **P2** is product depth that can follow a first release.

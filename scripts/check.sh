@@ -28,6 +28,12 @@ if ! ./scripts/check-engine-seam.sh; then
     failures=$((failures + 1))
 fi
 
+step "log hygiene"
+# The planted fixture runs first: a gate that has never failed is a gate that has never been tested.
+if ! ./scripts/check-log-hygiene.sh --self-test || ! ./scripts/check-log-hygiene.sh; then
+    failures=$((failures + 1))
+fi
+
 step "no ambush"
 # The gate and its self-test together: a gate that has never failed is a gate that has never
 # been tested, so the planted fixtures run before the build.
@@ -44,22 +50,38 @@ step "tests"
 # No `--skip-build` here on purpose: `swift build` does *not* build test targets, so
 # `swift test --skip-build` would run whatever test binary happened to exist and report
 # failures from stale code. A gate that lies is worse than no gate.
-if ! swift test; then
+#
+# The output is kept because the next step reads the **executed** count from it. Counting
+# declarations is not the same fact: a commented-out `@Test` made the declared count one higher
+# than the suite that actually ran, which is exactly the kind of gate that teaches people to
+# ignore it.
+test_log=$(mktemp "${TMPDIR:-/tmp}/crab-tests.XXXXXX")
+if ! swift test 2>&1 | tee "$test_log"; then
     failures=$((failures + 1))
 fi
 
 step "documented test count"
 # The count in README.md was hand-written and went stale (593 and 568 in two places, against the
 # 598 that ran). A number a reader trusts and a runner disagrees with is a gate that lies, so the
-# number is derived from the sources here and compared against the one README states.
-derived=$(./scripts/test-count.sh)
+# executed total is compared against the one README states.
+#
+# XCTest prints a per-suite line and then the total, so the largest `Executed N tests` is the
+# XCTest total. swift-testing prints one `Test run with N tests` line.
+xctest=$(grep -oE 'Executed [0-9]+ tests' "$test_log" | grep -oE '[0-9]+' | sort -n | tail -1)
+swifttesting=$(grep -oE 'Test run with [0-9]+ tests' "$test_log" | grep -oE '[0-9]+' | tail -1)
 documented=$(grep -oE 'engine seam \+ build \+ [0-9]+ tests' README.md | grep -oE '[0-9]+' | head -1)
-if [ "$derived" = "$documented" ]; then
-    printf 'README says %s, the sources say %s\n' "$documented" "$derived"
+if [ -z "$xctest" ] || [ -z "$swifttesting" ]; then
+    printf 'no test summary in the run output — the count gate cannot report a number\n' >&2
+    failures=$((failures + 1))
+elif [ "$((xctest + swifttesting))" = "$documented" ]; then
+    printf 'README says %s, the run executed %s (%s XCTest + %s swift-testing)\n' \
+        "$documented" "$((xctest + swifttesting))" "$xctest" "$swifttesting"
 else
-    printf 'README says %s, the sources say %s — update README.md\n' "${documented:-<none>}" "$derived" >&2
+    printf 'README says %s, the run executed %s (%s XCTest + %s swift-testing) — update README.md\n' \
+        "${documented:-<none>}" "$((xctest + swifttesting))" "$xctest" "$swifttesting" >&2
     failures=$((failures + 1))
 fi
+rm -f "$test_log"
 
 printf '\n'
 if [ "$failures" -gt 0 ]; then
