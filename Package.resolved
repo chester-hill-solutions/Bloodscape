@@ -1,13 +1,22 @@
 {
-  "originHash" : "6d6cdafbad9f1c54f52b3317002d0e165e1d65337f09a11c437b7a3dfdc68386",
+  "originHash" : "83ef94a3aa0c44343c8d862f63072f76c718b4f9648fd9deba86d84121539928",
   "pins" : [
     {
-      "identity" : "cefswift",
+      "identity" : "swift-argument-parser",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Rajaniraiyn/CefSwift.git",
+      "location" : "https://github.com/apple/swift-argument-parser",
       "state" : {
-        "revision" : "2dca11e38e5cf12309bb867cb727362d7fb080e8",
-        "version" : "0.1.0"
+        "revision" : "6a52f3251125d74daf04fcbd5e6f08a75d074382",
+        "version" : "1.8.2"
+      }
+    },
+    {
+      "identity" : "swiftterm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/migueldeicaza/SwiftTerm.git",
+      "state" : {
+        "revision" : "5d14406844143538cd8f8851d2d8a67c1fe443e5",
+        "version" : "1.20.0"
       }
     }
   ],

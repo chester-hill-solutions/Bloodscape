@@ -29,7 +29,13 @@ let package = Package(
         .executable(name: "crab", targets: ["CrabCLI"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/Rajaniraiyn/CefSwift.git", from: "0.1.0")
+        .package(path: "Vendor/CefSwift"),
+        // The terminal component (TERMINAL-PANEL.md §2). Pinned **exactly** to the newest release
+        // whose manifest is `swift-tools-version:6.0`: a `from:` range resolves to v1.99.x, whose
+        // manifest is tools-version 6.2 and *cannot be built* by this machine's Swift 6.0.3. T0
+        // proved the pinned build here, clean. Kept to one module (`TerminalKit`) exactly as CEF is
+        // kept to `CefEngine`, so swapping the terminal component is a change in one place.
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.20.0")
     ],
     targets: [
         .target(name: "EngineBridge"),
@@ -38,7 +44,16 @@ let package = Package(
 
         .target(name: "UI", dependencies: ["EngineBridge", "BaseKit"]),
 
-        .target(name: "Features", dependencies: ["EngineBridge", "BaseKit", "UI"]),
+        // The terminal dock's provider (TERMINAL-PANEL.md). Like `CefEngine`, this is the ONE module
+        // that may import its risky dependency (SwiftTerm); `scripts/check-engine-seam.sh` fails the
+        // build if anything else imports it. It exposes SwiftUI/AppKit types only — never a SwiftTerm
+        // type — so the seam survives.
+        .target(
+            name: "TerminalKit",
+            dependencies: [.product(name: "SwiftTerm", package: "SwiftTerm")]
+        ),
+
+        .target(name: "Features", dependencies: ["EngineBridge", "BaseKit", "UI", "TerminalKit"]),
 
         // Nothing depends on AgentSurface: it is removable, and that is the point
         // (AGENT-SURFACE.md §9).
