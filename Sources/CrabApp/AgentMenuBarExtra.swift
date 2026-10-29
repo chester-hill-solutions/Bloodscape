@@ -15,32 +15,33 @@ import UI
 /// — never a page title, a URL, a prompt or an activity line. The detail stays behind the menu, which is
 /// a deliberate click. That rule is why this is a `MenuBarExtra` with a numeric label rather than a
 /// notification or a floating panel.
+///
+/// **The registry, not a controller.** The menu outlives any one window, so it reads the shared
+/// activity model and resolves every action to the live key controller. Handing it the first window's
+/// controller meant closing that window left the menu pointing at a controller with no window.
 struct AgentMenuBarExtra: Scene {
-    let controller: BrowserController
+    let registry: WindowRegistry
 
     var body: some Scene {
         MenuBarExtra {
             // Every item dispatches through the command registry rather than calling the controller
             // directly: one path means this menu cannot drift from the ⌘K palette or the menu bar.
-            Button("Open Agent Work") { controller.perform(CommandID("cmd.agentWork")) }
-            Button("Ask About This Page") { controller.perform(CommandID("cmd.askAgent")) }
-                .disabled(!controller.commandContext.hasActiveTab)
-            Button("Share This Tab With Agent") { controller.perform(CommandID("cmd.shareTabWithAgent")) }
-                .disabled(!controller.commandContext.hasActiveTab)
+            Button("Open Agent Work") { registry.perform(CommandID("cmd.agentWork")) }
+            Button("Ask About This Page") { registry.perform(CommandID("cmd.askAgent")) }
+                .disabled(!registry.commandContext.hasActiveTab)
+            Button("Share This Tab With Agent") { registry.perform(CommandID("cmd.shareTabWithAgent")) }
+                .disabled(!registry.commandContext.hasActiveTab)
             Divider()
-            Button("Take Over This Tab") { controller.perform(CommandID("cmd.takeOverTab")) }
-                .disabled(!(controller.activeItem.map { controller.isAgentDriven($0.id) } ?? false))
-            Button(controller.cooperation.isPaused ? "Resume Agent" : "Pause Agent") {
-                controller.perform(CommandID("cmd.toggleAgentPause"))
+            Button("Take Over This Tab") { registry.perform(CommandID("cmd.takeOverTab")) }
+                .disabled(!(registry.activeItem.map { registry.isAgentDriven($0.id) } ?? false))
+            Button(registry.isAgentPaused ? "Resume Agent" : "Pause Agent") {
+                registry.perform(CommandID("cmd.toggleAgentPause"))
             }
             Divider()
-            Button("Show CrabScape") {
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.windows.first { $0.isVisible }?.makeKeyAndOrderFront(nil)
-            }
-            Button("Quit CrabScape") { controller.perform(CommandID("cmd.quit")) }
+            Button("Show CrabScape") { registry.showKeyWindow() }
+            Button("Quit CrabScape") { registry.perform(CommandID("cmd.quit")) }
         } label: {
-            AgentMenuBarLabel(controller: controller)
+            AgentMenuBarLabel(activity: registry.agentActivity)
         }
     }
 }
@@ -50,17 +51,17 @@ struct AgentMenuBarExtra: Scene {
 /// Deliberately a number and never a name. `agentAttentionLabel` already produces exactly this
 /// ("1 agent request waiting"), so the accessibility label and the visible label cannot disagree.
 private struct AgentMenuBarLabel: View {
-    let controller: BrowserController
+    let activity: AgentActivityModel
 
     var body: some View {
-        let count = controller.agentActivity.agentAttentionCount
+        let count = activity.agentAttentionCount
         if count > 0 {
             Label("\(count)", systemImage: "bubble.left.and.bubble.right.fill")
                 .labelStyle(.titleAndIcon)
-                .accessibilityLabel(controller.agentActivity.agentAttentionLabel)
+                .accessibilityLabel(activity.agentAttentionLabel)
         } else {
             Image(systemName: "bubble.left.and.bubble.right")
-                .accessibilityLabel(controller.agentActivity.agentAttentionLabel)
+                .accessibilityLabel(activity.agentAttentionLabel)
         }
     }
 }

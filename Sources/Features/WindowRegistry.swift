@@ -14,9 +14,14 @@ public final class WindowRegistry {
     public let document: WorkspaceDocument
     public let engine: any EngineApplication
     public let store: WorkspaceStore?
-    public let history: HistoryStore
-    public let downloads: DownloadStore
-    public let settings: SettingsStore?
+    /// One history, download and settings source for every window.
+    ///
+    /// The values behind them are value types, so handing the same value to each controller gave
+    /// each its own copy and a change in one window never reached the other. These boxes are the
+    /// single owner; a controller's properties read and write through them.
+    public let historyStore: SharedHistory
+    public let downloadsStore: SharedDownloads
+    public let settingsStore: SharedSettings
     public let conversationStore: ConversationStore?
     public let commandUsageStore: CommandUsageStore?
     public let pageSessionStore: PageSessionStore?
@@ -51,14 +56,17 @@ public final class WindowRegistry {
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
         diagnostics: DiagnosticsService? = nil,
-        agentActivity: AgentActivityModel
+        agentActivity: AgentActivityModel,
+        sharedHistory: SharedHistory? = nil,
+        sharedDownloads: SharedDownloads? = nil,
+        sharedSettings: SharedSettings? = nil
     ) {
         self.document = document
         self.engine = engine
         self.store = store
-        self.history = history
-        self.downloads = downloads
-        self.settings = settings
+        self.historyStore = sharedHistory ?? SharedHistory(history)
+        self.downloadsStore = sharedDownloads ?? SharedDownloads(downloads)
+        self.settingsStore = sharedSettings ?? SharedSettings(store: settings)
         self.conversationStore = conversationStore
         self.commandUsageStore = commandUsageStore
         self.pageSessionStore = pageSessionStore
@@ -68,6 +76,39 @@ public final class WindowRegistry {
 
     public var keyController: BrowserController? {
         keyWindowID.flatMap { controllers[$0] }
+    }
+
+    /// The controller the app-level surfaces (the menu bar) act on: the key window's, or the last
+    /// live one when the key window is being torn down. Never a controller that has already left.
+    public var activeController: BrowserController? {
+        keyController ?? controllers.values.first
+    }
+
+    /// The command context of the window the person is looking at, so menu enablement follows the key
+    /// window rather than whichever window happened to be built first.
+    public var commandContext: CommandContext {
+        activeController?.commandContext ?? CommandContext()
+    }
+
+    public var activeItem: SidebarItem? { activeController?.activeItem }
+
+    public func isAgentDriven(_ itemID: SidebarItemID) -> Bool {
+        activeController?.isAgentDriven(itemID) ?? false
+    }
+
+    public var isAgentPaused: Bool { activeController?.cooperation.isPaused ?? false }
+
+    /// Dispatches a menu command to the live key controller — one command path, whichever window is
+    /// in front. A menu item invoked while the last window is closing is a no-op, not a crash.
+    public func perform(_ command: CommandID) {
+        activeController?.perform(command)
+    }
+
+    /// Brings the key window forward. Used by the menu bar's "Show CrabScape", which must not pick an
+    /// arbitrary window: the person means the one they were last in.
+    public func showKeyWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        (keyController ?? activeController)?.hostWindow?.makeKeyAndOrderFront(nil)
     }
 
     public func controller(for windowID: WindowID) -> BrowserController? {
@@ -125,10 +166,10 @@ public final class WindowRegistry {
 
         let controller = BrowserController(
             engine: engine, document: document, windowID: window.id,
-            store: store, history: history, downloads: downloads, settings: settings,
-            conversationStore: conversationStore, commandUsageStore: commandUsageStore,
+            store: store, conversationStore: conversationStore, commandUsageStore: commandUsageStore,
             pageSessionStore: pageSessionStore, diagnostics: diagnostics,
-            agentActivity: agentActivity
+            agentActivity: agentActivity, sharedHistory: historyStore,
+            sharedDownloads: downloadsStore, sharedSettings: settingsStore
         )
         controllers[window.id] = controller
         keyWindowID = window.id
@@ -208,10 +249,10 @@ public final class WindowRegistry {
         for window in document.workspace.windows where controllers[window.id] == nil {
             let controller = BrowserController(
                 engine: engine, document: document, windowID: window.id,
-                store: store, history: history, downloads: downloads, settings: settings,
-                conversationStore: conversationStore, commandUsageStore: commandUsageStore,
+                store: store, conversationStore: conversationStore, commandUsageStore: commandUsageStore,
                 pageSessionStore: pageSessionStore, diagnostics: diagnostics,
-                agentActivity: agentActivity
+                agentActivity: agentActivity, sharedHistory: historyStore,
+                sharedDownloads: downloadsStore, sharedSettings: settingsStore
             )
             controllers[window.id] = controller
             wire(controller)

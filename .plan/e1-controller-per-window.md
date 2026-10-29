@@ -101,6 +101,22 @@ freed state. The close is also deferred out of `windowShouldClose` rather than r
 close query. Verified live: close one of two windows (app and the other window stay, the surviving
 window still reads a page over the agent surface), then close the last window (exit `0`).
 
+The remaining two E1 gaps are closed in the same slice:
+
+- **Menu bar.** `AgentMenuBarExtra` takes the registry, not the first controller. Its label reads the
+  shared `AgentActivityModel`; its actions go through `WindowRegistry.perform` to the live key
+  controller; enablement and the pause title read the key controller. Closing the first window
+  leaves the extra present and working — verified live by pausing/resuming from the menu after the
+  close and reading `get_cooperation` (`isPaused` flipped each way).
+- **Shared stores.** `HistoryStore`, `DownloadStore` and `SettingsStore` are value types, so passing
+  one value to each controller gave each a copy. `SharedHistory`, `SharedDownloads` and
+  `SharedSettings` (one observable box per concern, owned by the registry) are now the single
+  source; the controller's `history`, `downloads` and `settings` are computed views over them, and
+  `FilterList.compiled(for:)` is the one compiled blocklist, rebuilt once per change. A visit, a
+  download or a setting changed in the second window is read from the first; `CRAB_SHARED_STORES_SMOKE=1`
+  prints `SHARED-STORES … shared=true` live, and `WindowRegistryTests` proves the history/download
+  directions.
+
 - `list_windows` already reads the workspace; it needs no change beyond the controller being able
   to resolve every window's live state.
 - `get_active_context` reads the **key** window from the registry rather than from a controller

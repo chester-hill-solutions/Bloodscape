@@ -357,4 +357,31 @@ public struct FilterList: Codable, Sendable, Equatable {
         ]
         return FilterList(rules: suffixes.map { FilterRule(kind: .hostSuffix($0)) })
     }
+
+    /// Assembles the blocklist from a person's settings.
+    ///
+    /// The master switch short-circuits first: with blocking off the list is empty, so the
+    /// person's own host entries do not keep silently blocking after they turned the feature off.
+    /// Exceptions are carried as rules rather than as a second list the matcher consults, because
+    /// that is what lets them win *inside* the matcher — a separate check is something a later
+    /// code path can forget to make.
+    ///
+    /// Lives here rather than in the controller so the one shared settings box can compile it once
+    /// for every window: a per-window compiled copy went stale when another window changed a rule.
+    public static func compiled(for settings: BrowserSettings) -> FilterList {
+        guard settings.blocksAdsAndTrackers else { return FilterList() }
+        var rules = bundled().rules
+
+        // Every stored host is re-validated through the same function the settings field uses.
+        // The lists are ordinary JSON on disk, so a hand-edit could otherwise put `"com"` here and
+        // silently turn one line into "block the entire .com TLD" — the highest-consequence way
+        // this feature can be wrong, and the one a person is least likely to connect to the cause.
+        rules += settings.additionalBlockedHosts.compactMap(BrowserSettings.normaliseHost).map {
+            FilterRule(kind: .hostSuffix($0), isException: false)
+        }
+        rules += settings.allowedHosts.compactMap(BrowserSettings.normaliseHost).map {
+            FilterRule(kind: .hostSuffix($0), isException: true)
+        }
+        return FilterList(rules: rules)
+    }
 }

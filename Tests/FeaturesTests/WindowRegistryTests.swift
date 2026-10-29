@@ -1,3 +1,4 @@
+import AppKit
 import BaseKit
 import EngineBridge
 import Features
@@ -25,23 +26,29 @@ struct WindowRegistryTests {
         let workspace = Workspace.bootstrap(defaultProfileID: profile)
         let document = WorkspaceDocument(workspace)
         let agentActivity = AgentActivityModel()
+        let history = HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        let downloads = DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        let sharedHistory = SharedHistory(history)
+        let sharedDownloads = SharedDownloads(downloads)
+        let sharedSettings = SharedSettings(store: nil)
         let store = WorkspaceStore(
             url: FileManager.default.temporaryDirectory
                 .appendingPathComponent("crab-windows-\(UUID().uuidString).json")
         )
         let registry = WindowRegistry(
             document: document, engine: engine, store: store,
-            history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            agentActivity: agentActivity
+            history: history, downloads: downloads,
+            agentActivity: agentActivity,
+            sharedHistory: sharedHistory, sharedDownloads: sharedDownloads,
+            sharedSettings: sharedSettings
         )
         registry.windowPresenter = { _ in }
         let first = BrowserController(
             engine: engine, document: document, windowID: workspace.windows[0].id,
-            store: store,
-            history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            agentActivity: agentActivity
+            store: store, history: history, downloads: downloads,
+            agentActivity: agentActivity,
+            sharedHistory: sharedHistory, sharedDownloads: sharedDownloads,
+            sharedSettings: sharedSettings
         )
         registry.register(first)
         return Harness(registry: registry, document: document, first: first, store: store)
@@ -58,19 +65,29 @@ struct WindowRegistryTests {
     private func makeAgentHarness() -> AgentHarness {
         let engine = FakeEngine()
         let agentActivity = AgentActivityModel()
+        let history = HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        let downloads = DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        let settings = SettingsStore(
+            fileURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("crab-settings-\(UUID().uuidString).json")
+        )
+        let sharedHistory = SharedHistory(history)
+        let sharedDownloads = SharedDownloads(downloads)
+        let sharedSettings = SharedSettings(store: settings)
         let first = BrowserController.make(
             engine: engine, store: nil,
-            history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            settings: nil,
-            agentActivity: agentActivity
+            history: history, downloads: downloads, settings: settings,
+            agentActivity: agentActivity,
+            sharedHistory: sharedHistory, sharedDownloads: sharedDownloads,
+            sharedSettings: sharedSettings
         )
         let document = first.document
         let registry = WindowRegistry(
             document: document, engine: engine, store: nil,
-            history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            agentActivity: agentActivity
+            history: history, downloads: downloads, settings: settings,
+            agentActivity: agentActivity,
+            sharedHistory: sharedHistory, sharedDownloads: sharedDownloads,
+            sharedSettings: sharedSettings
         )
         registry.windowPresenter = { _ in }
         registry.register(first)
@@ -270,6 +287,93 @@ struct WindowRegistryTests {
         // (`EXC_BAD_ACCESS` from an autorelease-pool pop), so this is a regression gate, not a style
         // preference.
         #expect(window.isReleasedWhenClosed == false)
+    }
+
+    // MARK: - The menu bar is a projection of the registry
+
+    @Test("the menu bar's registry survives the first window closing")
+    func menuBarSurvivesTheFirstWindow() throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        let agentProfile = try #require(harness.document.workspace.agentProfileID)
+        let session = "as_menu_bar"
+        harness.first.agentActivity.agentDidOpenSession(
+            AgentSessionInfo(id: session, name: "Menu bar", profileID: agentProfile)
+        )
+
+        _ = harness.registry.closeWindow(harness.first.windowID)
+
+        // The label reads the shared model, which the closed window's controller also wrote to.
+        #expect(harness.registry.agentActivity.sessions.contains { $0.id == session })
+        // Every action resolves to a live controller, not the one that just went away.
+        #expect(harness.registry.activeController === second)
+        harness.registry.perform(CommandID("cmd.toggleAgentPause"))
+        #expect(second.cooperation.isPaused)
+        #expect(harness.registry.isAgentPaused)
+        // Enablement follows the key window.
+        #expect(harness.registry.commandContext.hasActiveTab == second.commandContext.hasActiveTab)
+    }
+
+    // MARK: - Shared stores (gap 4)
+
+    @Test("a visit recorded in the second window appears in the first")
+    func historyIsSharedAcrossWindows() throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        second.openTab(url: URL(string: "https://shared.example/"))
+        let itemID = try #require(second.activePane?.itemID)
+        let tab = try #require(second.makeTab(for: itemID, in: NSView(), bounds: .zero))
+
+        tab.delegate?.engineTab(
+            tab,
+            didUpdate: EngineNavigationState(
+                url: URL(string: "https://shared.example/"), title: "Shared page", isLoading: false
+            )
+        )
+
+        #expect(harness.first.history.recent().first?.title == "Shared page",
+                "the first window must read the same log the second window wrote")
+        #expect(second.historyStore === harness.first.historyStore)
+    }
+
+    @Test("a download recorded in the second window appears in the first")
+    func downloadsAreSharedAcrossWindows() throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        second.openTab(url: URL(string: "https://download.example/file"))
+        let itemID = try #require(second.activePane?.itemID)
+        let tab = try #require(second.makeTab(for: itemID, in: NSView(), bounds: .zero))
+
+        let decision = second.engineTab(
+            tab,
+            decideDownload: EngineDownload(
+                id: 7,
+                url: URL(string: "https://download.example/file.pdf"),
+                suggestedName: "file.pdf"
+            )
+        )
+
+        guard case .allow = decision else {
+            Issue.record("the download should be allowed")
+            return
+        }
+        #expect(harness.first.downloads.items.first?.fileName == "file.pdf")
+        #expect(second.downloadsStore === harness.first.downloadsStore)
+    }
+
+    @Test("a setting changed in the second window is visible in the first")
+    func settingsAreSharedAcrossWindows() throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        let homepage = URL(string: "https://home.example/")
+
+        second.settings.homepage = homepage
+        second.settings.blocksAdsAndTrackers = false
+
+        #expect(harness.first.settings.homepage == homepage)
+        #expect(harness.first.blockedRuleCount == 0,
+                "the blocklist is compiled once by the shared settings box, not per window")
+        #expect(second.settingsStore === harness.first.settingsStore)
     }
 }
 

@@ -232,12 +232,22 @@ public final class BrowserController {
     /// hidden toolbar focuses the bar it just revealed instead of silently doing nothing.
     public var appliedOmniboxFocusRequest = 0
 
-    /// Settings are a plain `var` because the settings view binds to them directly, and the
-    /// `didSet` is the single place a change becomes its side effects: persist it, and recompile
-    /// the blocklist. Routing that through one observer rather than through each call site means
-    /// a field added later cannot forget to take effect.
+    /// Settings are a computed view over the shared settings box.
+    ///
+    /// The setter is the single place a change becomes its side effects — the box recompiles the
+    /// blocklist and persists — so a field added later cannot forget to take effect, and a change
+    /// made in one window is the change every window sees. The Settings view binds to this property
+    /// directly; write-back through the setter is what makes a bound sub-field take effect.
     public var settings: BrowserSettings {
-        didSet { settingsDidChange(from: oldValue) }
+        get { settingsStore.settings }
+        set {
+            do {
+                try settingsStore.update(newValue)
+            } catch {
+                // Never silent — a preference that does not persist is worse than one that fails loudly.
+                note("Could not save settings: \(error)")
+            }
+        }
     }
 
     public var isSettingsPresented = false { didSet { if oldValue != isSettingsPresented { personEditorIntentGeneration &+= 1 } } }
@@ -417,8 +427,26 @@ public final class BrowserController {
     public private(set) var pendingTakeoverItemID: SidebarItemID?
     private var privateSitePermissions: [String: Bool] = [:]
 
-    public private(set) var history: HistoryStore
-    public private(set) var downloads: DownloadStore
+    /// The shared stores behind ``history`` and ``downloads``.
+    ///
+    /// Public because a multi-window test (and the composition root) must be able to prove that two
+    /// controllers really share one source rather than two equal copies.
+    public let historyStore: SharedHistory
+    public let downloadsStore: SharedDownloads
+
+    /// The person's visit log. A computed view over ``historyStore`` so every window writes to, and
+    /// observes, one value; the private setter is what lets `history.record(…)` write back without
+    /// widening the public API.
+    public private(set) var history: HistoryStore {
+        get { historyStore.store }
+        set { historyStore.replace(newValue) }
+    }
+
+    /// The person's download list — the same sharing rule as ``history``.
+    public private(set) var downloads: DownloadStore {
+        get { downloadsStore.store }
+        set { downloadsStore.replace(newValue) }
+    }
 
     /// Where browser-level changes are announced (`AGENT-SURFACE.md` §5).
     ///
@@ -759,18 +787,13 @@ public final class BrowserController {
 
     private let engine: any EngineApplication
     private let store: WorkspaceStore?
-    /// A `var`, because `SettingsStore.update(_:)` is mutating.
-    private var settingsStore: SettingsStore?
+    /// The shared settings value and its compiled blocklist. Shared for the same reason history is:
+    /// a change made in one window must be the change every window sees. Public so a multi-window test
+    /// can prove the two controllers share one source rather than two equal copies.
+    public let settingsStore: SharedSettings
     private let defaultProfileID: EngineProfileID
 
     private let undoStack = UndoStack()
-    /// The compiled blocklist: the bundled list plus the person's additions, minus their
-    /// exceptions, or nothing at all when blocking is switched off.
-    ///
-    /// Compiled once per settings change and then only *read*, because the read happens for every
-    /// iframe a page loads. Assembling the list on the navigation path would allocate on a hot
-    /// path for no reason.
-    private var filterList = FilterList()
 
     /// Tabs whose browser lives in the background host rather than in a pane.
     /// The offscreen window that hosts those browsers. See `ensureBackgroundHost()`.
@@ -819,18 +842,23 @@ public final class BrowserController {
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
         diagnostics: DiagnosticsService? = nil,
-        agentActivity: AgentActivityModel? = nil
+        agentActivity: AgentActivityModel? = nil,
+        sharedHistory: SharedHistory? = nil,
+        sharedDownloads: SharedDownloads? = nil,
+        sharedSettings: SharedSettings? = nil
     ) {
-        // Read before any `self` access so the blocklist can be compiled in the initialiser
-        // rather than lazily — the first navigation can arrive before the first run loop tick.
-        let loadedSettings = settings?.settings ?? .default
-
         self.engine = engine
         self.document = document
         self.windowID = windowID
         self.store = store
-        self.settingsStore = settings
-        self.settings = loadedSettings
+        // The shared boxes are the single owner. A controller built alone gets a private box, which
+        // is the single-window behaviour tests already had; the composition root passes one box per
+        // concern to every controller so a change in one window is the change the others see.
+        self.settingsStore = sharedSettings ?? SharedSettings(store: settings)
+        self.historyStore = sharedHistory
+            ?? SharedHistory(history ?? HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")))
+        self.downloadsStore = sharedDownloads
+            ?? SharedDownloads(downloads ?? DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")))
         // One model across every window: there is one agent surface, so there is one session
         // registry, one activity log and one pending-question list. A per-window copy would let a
         // session registered by the surface be invisible to the window that owns its tab.
@@ -845,11 +873,8 @@ public final class BrowserController {
         }
         self.commandUsageStore = commandUsageStore
         self.commandUsage = commandUsageStore?.load() ?? .empty
-        self.history = history ?? HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null"))
-        self.downloads = downloads ?? DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
         self.defaultProfileID = document.workspace.defaultProfileID
             ?? engine.makeProfile(name: "Default", incognito: false)
-        self.filterList = Self.compileFilter(settings: loadedSettings)
         // Both, from one value: the bar starts showing the window's tab, and that write is *ours*, so a
         // later automatic refresh is allowed to replace it. Setting only `omniboxText` would make the
         // bar look permanently dirty and freeze every automatic update (G8).
@@ -872,13 +897,18 @@ public final class BrowserController {
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
         diagnostics: DiagnosticsService? = nil,
-        agentActivity: AgentActivityModel? = nil
+        agentActivity: AgentActivityModel? = nil,
+        sharedHistory: SharedHistory? = nil,
+        sharedDownloads: SharedDownloads? = nil,
+        sharedSettings: SharedSettings? = nil
     ) {
         self.init(
             engine: engine, document: WorkspaceDocument(workspace), windowID: windowID,
             store: store, history: history, downloads: downloads, settings: settings,
             conversationStore: conversationStore, commandUsageStore: commandUsageStore,
-            pageSessionStore: pageSessionStore, diagnostics: diagnostics, agentActivity: agentActivity
+            pageSessionStore: pageSessionStore, diagnostics: diagnostics, agentActivity: agentActivity,
+            sharedHistory: sharedHistory, sharedDownloads: sharedDownloads,
+            sharedSettings: sharedSettings
         )
     }
 
@@ -2724,7 +2754,7 @@ public final class BrowserController {
     ///
     /// Zero when blocking is switched off even with hosts listed, because the toggle is a master
     /// switch. A caption that claimed otherwise would be a lie about a privacy control.
-    public var blockedRuleCount: Int { filterList.ruleCount }
+    public var blockedRuleCount: Int { settingsStore.filterList.ruleCount }
 
     public var engineIdentifier: String { Engine.backendIdentifier }
 
@@ -2770,51 +2800,6 @@ public final class BrowserController {
         settings = next
         note("No longer allowing \(host)")
         return true
-    }
-
-    /// The single observer for a settings change.
-    ///
-    /// Two side effects, in this order: recompile the blocklist so the change is live, then
-    /// persist it. `didSet` fires even when the assigned value is *equal*, so the equality guard
-    /// stops a bound text field from rewriting the file on every keystroke that changes nothing.
-    private func settingsDidChange(from previous: BrowserSettings) {
-        filterList = Self.compileFilter(settings: settings)
-        guard settings != previous else { return }
-        saveSettings()
-    }
-
-    private func saveSettings() {
-        do {
-            // `update` mutates and persists in one step; there is no separate save to call.
-            try settingsStore?.update(settings)
-        } catch {
-            // Never silent — a preference that does not persist is worse than one that fails loudly.
-            note("Could not save settings: \(error)")
-        }
-    }
-
-    /// Assembles the blocklist from settings.
-    ///
-    /// The master switch short-circuits first: with blocking off the list is empty, so the
-    /// person's own host entries do not keep silently blocking after they turned the feature off.
-    /// Exceptions are carried as rules rather than as a second list the matcher consults, because
-    /// that is what lets them win *inside* the matcher — a separate check is something a later
-    /// code path can forget to make.
-    private static func compileFilter(settings: BrowserSettings) -> FilterList {
-        guard settings.blocksAdsAndTrackers else { return FilterList() }
-        var rules = FilterList.bundled().rules
-
-        // Every stored host is re-validated through the same function the settings field uses.
-        // The lists are ordinary JSON on disk, so a hand-edit could otherwise put `"com"` here and
-        // silently turn one line into "block the entire .com TLD" — the highest-consequence way
-        // this feature can be wrong, and the one a person is least likely to connect to the cause.
-        rules += settings.additionalBlockedHosts.compactMap(BrowserSettings.normaliseHost).map {
-            FilterRule(kind: .hostSuffix($0), isException: false)
-        }
-        rules += settings.allowedHosts.compactMap(BrowserSettings.normaliseHost).map {
-            FilterRule(kind: .hostSuffix($0), isException: true)
-        }
-        return FilterList(rules: rules)
     }
 
     /// Where downloads land: the person's choice if they made one, otherwise the system folder.
@@ -3538,7 +3523,7 @@ extension BrowserController: EngineTabDelegate {
         _ tab: any EngineTab,
         decideNavigation request: EngineNavigationRequest
     ) -> EngineNavigationDecision {
-        guard filterList.shouldBlock(request.url) else { return .allow }
+        guard settingsStore.filterList.shouldBlock(request.url) else { return .allow }
 
         // Never silent. A browser that refuses to load something without saying so is
         // indistinguishable from one that is broken — and once an agent can drive navigation,
@@ -3657,7 +3642,10 @@ extension BrowserController {
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
         diagnostics: DiagnosticsService? = nil,
-        agentActivity: AgentActivityModel? = nil
+        agentActivity: AgentActivityModel? = nil,
+        sharedHistory: SharedHistory? = nil,
+        sharedDownloads: SharedDownloads? = nil,
+        sharedSettings: SharedSettings? = nil
     ) -> BrowserController {
         // A **placeholder** identity, deliberately: `bootstrap` needs *an* id, but a real engine
         // profile can only be minted from the profile's *name*, which is a property of the model. Both
@@ -3688,7 +3676,8 @@ extension BrowserController {
                 store: startup.store, history: history, downloads: downloads, settings: settings,
                 conversationStore: conversationStore, commandUsageStore: commandUsageStore,
                 pageSessionStore: pageSessionStore, diagnostics: diagnostics,
-                agentActivity: agentActivity
+                agentActivity: agentActivity, sharedHistory: sharedHistory,
+                sharedDownloads: sharedDownloads, sharedSettings: sharedSettings
             )
             controller.statusMessage = startup.notice
             controller.workspaceRecoveryMessage = startup.recoveryURL == nil ? nil : startup.notice

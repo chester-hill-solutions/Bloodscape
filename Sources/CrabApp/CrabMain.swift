@@ -105,6 +105,11 @@ struct CrabMain: CefSwiftApp {
     /// `Engine.install` had a chance to execute. Assigning in the body is the fix.
     private let controller: BrowserController
 
+    /// The one object that knows which controller is key. The menu bar is a projection of this rather
+    /// than of the first window's controller: closing the first window must not leave the menu bar
+    /// pointing at a controller that no longer owns a window.
+    private let registry: WindowRegistry
+
     /// The tier-1 agent surface. Held so it outlives `init` — a released listener stops listening.
     private let agentSurface: AgentSurfaceHost?
 
@@ -151,6 +156,11 @@ struct CrabMain: CefSwiftApp {
         // One activity model for the whole app: one surface, one session registry. The controllers
         // share it so a session is known to the window that owns its tab, not only to the first one.
         let agentActivity = AgentActivityModel()
+        // One history, download and settings source for every window. The values are structs, so
+        // passing them to each controller would give each its own copy; the boxes are the owner.
+        let sharedHistory = SharedHistory(history)
+        let sharedDownloads = SharedDownloads(downloads)
+        let sharedSettings = SharedSettings(store: settingsStore)
         let built = BrowserController.make(
             engine: Engine.application,
             store: workspaceStore,
@@ -161,7 +171,10 @@ struct CrabMain: CefSwiftApp {
             commandUsageStore: usage,
             pageSessionStore: pageSessions,
             diagnostics: diagnostics,
-            agentActivity: agentActivity
+            agentActivity: agentActivity,
+            sharedHistory: sharedHistory,
+            sharedDownloads: sharedDownloads,
+            sharedSettings: sharedSettings
         )
         // DEC-5 shape 1: one shared document, one controller per window. Every window is AppKit-owned
         // by the registry; SwiftUI provides only the menu bar and Settings.
@@ -170,10 +183,12 @@ struct CrabMain: CefSwiftApp {
             store: workspaceStore, history: history, downloads: downloads,
             settings: settingsStore, conversationStore: conversations,
             commandUsageStore: usage, pageSessionStore: pageSessions, diagnostics: diagnostics,
-            agentActivity: agentActivity
+            agentActivity: agentActivity, sharedHistory: sharedHistory,
+            sharedDownloads: sharedDownloads, sharedSettings: sharedSettings
         )
         registry.register(built)
         controller = built
+        self.registry = registry
 
         // The launch line says what the app is and which optional surfaces came up. Counts and
         // booleans only: the workspace also holds page-authored titles and URLs, and none of them
@@ -202,6 +217,27 @@ struct CrabMain: CefSwiftApp {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(2_500))
                 _ = registry.closeWindow(built.windowID)
+            }
+        }
+        // Proves the production composition root passes **one** settings source to every window: the
+        // second window changes a value, the first reads it. The unit tests cover the same rule; this
+        // is the live check that the boxes are wired, not merely constructible.
+        if ProcessInfo.processInfo.environment["CRAB_SHARED_STORES_SMOKE"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(2_000))
+                _ = registry.newWindow()
+                guard let second = registry.controllers.values.first(where: { $0.windowID != built.windowID })
+                else {
+                    FileHandle.standardError.write(Data("SHARED-STORES no second window\n".utf8))
+                    return
+                }
+                let before = second.settings.blocksAdsAndTrackers
+                second.settings.blocksAdsAndTrackers = !before
+                let observed = built.settings.blocksAdsAndTrackers
+                FileHandle.standardError.write(Data(
+                    "SHARED-STORES settings second=\(!before) first=\(observed) shared=\(observed == !before)\n".utf8
+                ))
+                second.settings.blocksAdsAndTrackers = before
             }
         }
         if ProcessInfo.processInfo.environment["CRAB_EXPORT_DIAGNOSTICS"] == "1" {
@@ -293,7 +329,7 @@ struct CrabMain: CefSwiftApp {
         // before the run loop is draining could block a fast client on a main thread still inside
         // `init`. One turn of the queue removes that window entirely.
         DispatchQueue.main.async { host.start() }
-        // Restore every model window beyond the SwiftUI first one. The workspace is the source of
+        // Restore every model window beyond the first one. The workspace is the source of
         // truth; the registry is what turns a second `Window` into a second live controller.
         DispatchQueue.main.async {
             registry.presentWindow(for: built)
@@ -315,17 +351,19 @@ struct CrabMain: CefSwiftApp {
             EmptyView()
         }
         // The menu bar is a projection of the command registry. Nothing here names a command.
+        // It resolves through the window registry for the same reason the agent menu does: the app
+        // menu outlives any one window, so its context and actions follow the live key window.
         .commands {
             CommandMenuBar(
                 registry: controller.registry,
-                context: controller.commandContext,
-                perform: { controller.perform($0) }
+                context: registry.commandContext,
+                perform: { registry.perform($0) }
             )
         }
 
         // The agent's presence outside the window. A second scene rather than a floating panel, so
         // macOS owns its placement and it survives the window being closed or minimised.
-        AgentMenuBarExtra(controller: controller)
+        AgentMenuBarExtra(registry: registry)
     }
 }
 
