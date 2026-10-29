@@ -21,11 +21,22 @@ public final class WindowRegistry {
     public let commandUsageStore: CommandUsageStore?
     public let pageSessionStore: PageSessionStore?
     public let diagnostics: DiagnosticsService?
+    /// One activity model for every window: there is one agent surface, so there is one session
+    /// registry and one pending-question list. The controllers share it rather than each holding a
+    /// copy, which is what lets a page session selected for a tab in the second window pass the
+    /// session check on the controller that owns the tab.
+    public let agentActivity: AgentActivityModel
 
     public private(set) var controllers: [WindowID: BrowserController] = [:]
     public private(set) var keyWindowID: WindowID?
     /// Test seam: a registry test supplies a no-op instead of creating AppKit windows.
     @ObservationIgnored public var windowPresenter: ((BrowserController) -> Void)?
+    /// The surface's event sink, shared by every window's controller.
+    ///
+    /// Before this, only the first controller reported navigations, so an agent waiting on a tab in a
+    /// second window saw nothing. The reporter is set once by the composition root; `wire` attaches it
+    /// to every controller the registry creates, including the ones made later.
+    @ObservationIgnored public var agentEventReporter: (any AgentEventReporting)?
     private var windows: [WindowID: NSWindow] = [:]
     private var coordinators: [WindowID: WindowCloseCoordinator] = [:]
 
@@ -39,7 +50,8 @@ public final class WindowRegistry {
         conversationStore: ConversationStore? = nil,
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
-        diagnostics: DiagnosticsService? = nil
+        diagnostics: DiagnosticsService? = nil,
+        agentActivity: AgentActivityModel
     ) {
         self.document = document
         self.engine = engine
@@ -51,6 +63,7 @@ public final class WindowRegistry {
         self.commandUsageStore = commandUsageStore
         self.pageSessionStore = pageSessionStore
         self.diagnostics = diagnostics
+        self.agentActivity = agentActivity
     }
 
     public var keyController: BrowserController? {
@@ -76,8 +89,17 @@ public final class WindowRegistry {
 
     private func wire(_ controller: BrowserController) {
         controller.windowCreator = { [weak self] in _ = self?.newWindow() }
+        controller.eventReporter = agentEventReporter
         let windowID = controller.windowID
         controller.hostWindowCloseRequest = { [weak self] in _ = self?.closeWindow(windowID) }
+    }
+
+    /// Gives the surface one event sink for **every** window, not just the first one built.
+    public func attachAgentEventReporter(_ reporter: any AgentEventReporting) {
+        agentEventReporter = reporter
+        for controller in controllers.values {
+            controller.eventReporter = reporter
+        }
     }
 
     /// Creates a window with one **empty space in the same profile** as the key window, per DEC-5.
@@ -89,7 +111,15 @@ public final class WindowRegistry {
 
         var workspace = document.workspace
         let space = Space(title: Self.newSpaceTitle(in: workspace), profileID: profileID)
-        let window = Window(spaces: [space])
+        var spaces = [space]
+        // Every window owns an agent space, so the agent's `open_tab` has somewhere of its own to go
+        // in the window it opens into. `ensureAgentSurface` runs only at launch, so a window created
+        // now has to get one here — from the profile that already exists, never a second one.
+        if let agentProfileID = workspace.agentProfileID,
+           !spaces.contains(where: { $0.profileID == agentProfileID }) {
+            spaces.append(Space(title: BrowserController.agentSpaceTitle, profileID: agentProfileID))
+        }
+        let window = Window(spaces: spaces)
         workspace.windows.append(window)
         document.workspace = workspace
 
@@ -97,7 +127,8 @@ public final class WindowRegistry {
             engine: engine, document: document, windowID: window.id,
             store: store, history: history, downloads: downloads, settings: settings,
             conversationStore: conversationStore, commandUsageStore: commandUsageStore,
-            pageSessionStore: pageSessionStore, diagnostics: diagnostics
+            pageSessionStore: pageSessionStore, diagnostics: diagnostics,
+            agentActivity: agentActivity
         )
         controllers[window.id] = controller
         keyWindowID = window.id
@@ -107,13 +138,24 @@ public final class WindowRegistry {
         return controller
     }
 
-    /// Presents a controller's window. The first window is SwiftUI's `WindowGroup`; every later
-    /// window is an AppKit window owned here so its close can remove the model window too.
+    /// Presents a controller's window. Every window is an AppKit window owned here, so its close can
+    /// remove the model window too; SwiftUI provides only the menu bar and Settings.
     public func presentWindow(for controller: BrowserController) {
         guard windows[controller.windowID] == nil else {
             windows[controller.windowID]?.makeKeyAndOrderFront(nil)
             return
         }
+        let window = makeWindow(for: controller)
+        windows[controller.windowID] = window
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Builds the window and its close coordinator **without** showing it.
+    ///
+    /// Split from `presentWindow` so a test can assert the close policy (and the crash it fixed)
+    /// without flashing a window during the suite.
+    func makeWindow(for controller: BrowserController) -> NSWindow {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -121,6 +163,11 @@ public final class WindowRegistry {
             defer: false
         )
         window.title = "CrabScape"
+        // The registry owns every window strongly and releases it when the controller goes. AppKit's
+        // historical "release on close" must not also release it: that double release crashed inside
+        // the engine's view teardown (`EXC_BAD_ACCESS` from an autorelease-pool pop) whenever a
+        // window with a live browser was closed while another window remained. Measured, not guessed.
+        window.isReleasedWhenClosed = false
         let root = BrowserRootView(controller: controller)
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                 controller.personTurns.flushSavedConversations()
@@ -130,9 +177,7 @@ public final class WindowRegistry {
         let coordinator = WindowCloseCoordinator(registry: self, windowID: controller.windowID)
         window.delegate = coordinator
         coordinators[controller.windowID] = coordinator
-        windows[controller.windowID] = window
-        window.center()
-        window.makeKeyAndOrderFront(nil)
+        return window
     }
 
     /// A person closed a window. The controller archives its tabs and removes the window from the
@@ -157,7 +202,7 @@ public final class WindowRegistry {
         return true
     }
 
-    /// Creates controllers and windows for every model window that is not the SwiftUI first window.
+    /// Creates controllers and windows for every model window that is not the first window.
     /// Called once after launch, so a two-window session restores as two windows.
     public func restoreAdditionalWindows() {
         for window in document.workspace.windows where controllers[window.id] == nil {
@@ -165,7 +210,8 @@ public final class WindowRegistry {
                 engine: engine, document: document, windowID: window.id,
                 store: store, history: history, downloads: downloads, settings: settings,
                 conversationStore: conversationStore, commandUsageStore: commandUsageStore,
-                pageSessionStore: pageSessionStore, diagnostics: diagnostics
+                pageSessionStore: pageSessionStore, diagnostics: diagnostics,
+                agentActivity: agentActivity
             )
             controllers[window.id] = controller
             wire(controller)
@@ -202,7 +248,17 @@ private final class WindowCloseCoordinator: NSObject, NSWindowDelegate {
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if allowsProgrammaticClose { return true }
-        registry?.requestClose(windowID)
+        // **Deferred, not inline.** Closing the window from inside `windowShouldClose` re-enters
+        // AppKit while it is still asking whether the close may proceed, and tears the CEF view down
+        // underneath that question — measured as a SIGSEGV inside Chromium Embedded Framework when a
+        // second window was open. Returning `false` and doing the real close on the next main-queue
+        // turn keeps AppKit's close query and the teardown in separate turns.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.registry?.requestClose(self.windowID)
+            }
+        }
         return false
     }
 }

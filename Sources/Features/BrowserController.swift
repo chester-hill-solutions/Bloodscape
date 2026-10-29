@@ -355,7 +355,7 @@ public final class BrowserController {
     /// the ordered log, the pending requests — and keeping it together is what lets this controller stay
     /// the window's driver. The controller implements `AgentActivityReporting` by **forwarding** there,
     /// so the composition root walks the seam by handing the surface *this* object, not the model.
-    public let agentActivity = AgentActivityModel()
+    public let agentActivity: AgentActivityModel
     public let personTurns: PersonTurnModel
 
     /// The redacted support export and the opt-in local crash store. Nil in tests and headless
@@ -818,7 +818,8 @@ public final class BrowserController {
         conversationStore: ConversationStore? = nil,
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
-        diagnostics: DiagnosticsService? = nil
+        diagnostics: DiagnosticsService? = nil,
+        agentActivity: AgentActivityModel? = nil
     ) {
         // Read before any `self` access so the blocklist can be compiled in the initialiser
         // rather than lazily — the first navigation can arrive before the first run loop tick.
@@ -830,6 +831,10 @@ public final class BrowserController {
         self.store = store
         self.settingsStore = settings
         self.settings = loadedSettings
+        // One model across every window: there is one agent surface, so there is one session
+        // registry, one activity log and one pending-question list. A per-window copy would let a
+        // session registered by the surface be invisible to the window that owns its tab.
+        self.agentActivity = agentActivity ?? AgentActivityModel()
         self.personTurns = PersonTurnModel(store: conversationStore)
         self.pageSessionStore = pageSessionStore
         self.diagnostics = diagnostics
@@ -866,13 +871,14 @@ public final class BrowserController {
         conversationStore: ConversationStore? = nil,
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
-        diagnostics: DiagnosticsService? = nil
+        diagnostics: DiagnosticsService? = nil,
+        agentActivity: AgentActivityModel? = nil
     ) {
         self.init(
             engine: engine, document: WorkspaceDocument(workspace), windowID: windowID,
             store: store, history: history, downloads: downloads, settings: settings,
             conversationStore: conversationStore, commandUsageStore: commandUsageStore,
-            pageSessionStore: pageSessionStore, diagnostics: diagnostics
+            pageSessionStore: pageSessionStore, diagnostics: diagnostics, agentActivity: agentActivity
         )
     }
 
@@ -1088,6 +1094,13 @@ public final class BrowserController {
 
     /// The engine tab for an item, if one exists. Does not create anything.
     public func tab(for itemID: SidebarItemID) -> (any EngineTab)? { tabsByItem[itemID] }
+
+    /// The item a live tab handle names, if this controller holds the browser.
+    ///
+    /// The inverse of ``tab(for:)``, and internal because only the window registry needs it: a
+    /// `select_page_session` naming a `tb_…` handle must reach the controller that owns the browser,
+    /// and that mapping is this controller's private `itemByTab`.
+    func item(forEngineTab tabID: EngineTabID) -> SidebarItemID? { itemByTab[tabID] }
 
     private func createTab(
         for itemID: SidebarItemID,
@@ -3280,20 +3293,42 @@ extension BrowserController: AgentWorkManaging {
 
     public func agentSubmitWork(sessionID: String, id: String?, title: String,
                                 summary: String, tabIDs: [SidebarItemID]) throws -> WorkItem {
+        try agentAuthorizeWork(sessionID: sessionID, tabIDs: tabIDs)
+        let result = try workspace.submitWork(sessionID: sessionID, id: id, title: title,
+                                              summary: summary, tabIDs: tabIDs)
+        agentDidSubmitWork(tabIDs: tabIDs)
+        return result
+    }
+
+    /// The per-tab half of `submit_work`, extracted so a multi-window caller can apply each window's
+    /// own rules to the tabs that window holds and still submit **one** result.
+    ///
+    /// These are the rules that make work evidence rather than a claim: the tab must exist, it must be
+    /// the session's own (or explicitly shared with it), and it must not belong to another session.
+    /// They are not re-implemented on `WindowRegistry`; that would be the second mutation path this
+    /// codebase keeps refusing.
+    func agentAuthorizeWork(sessionID: String, tabIDs: [SidebarItemID]) throws {
         for tabID in tabIDs {
             guard workspace.item(tabID) != nil else { throw AgentActionError.noSuchItem(tabID) }
             let shared = cooperation.sharedTabs[tabID]
-            guard (shared?.sessionID == sessionID) || isInAgentSpace(tabID) else { throw CooperationError.foreignSession }
-            if let owner = agentTabSessions[tabID], owner != sessionID { throw CooperationError.foreignSession }
+            guard (shared?.sessionID == sessionID) || isInAgentSpace(tabID) else {
+                throw CooperationError.foreignSession
+            }
+            if let owner = agentTabSessions[tabID], owner != sessionID {
+                throw CooperationError.foreignSession
+            }
         }
-        let result = try workspace.submitWork(sessionID: sessionID, id: id, title: title, summary: summary, tabIDs: tabIDs)
+    }
+
+    /// The other half: the session's claim on the submitted tabs, and the save. Paired with
+    /// ``agentAuthorizeWork(sessionID:tabIDs:)`` above so both entry points share one set of rules.
+    func agentDidSubmitWork(tabIDs: [SidebarItemID]) {
         for tabID in tabIDs {
             tabsByItem[tabID]?.endProgrammaticInput()
             cooperation.takeOver(tabID)
             keptAgentTabs.insert(tabID)
         }
         persist()
-        return result
     }
 }
 
@@ -3621,7 +3656,8 @@ extension BrowserController {
         conversationStore: ConversationStore? = nil,
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
-        diagnostics: DiagnosticsService? = nil
+        diagnostics: DiagnosticsService? = nil,
+        agentActivity: AgentActivityModel? = nil
     ) -> BrowserController {
         // A **placeholder** identity, deliberately: `bootstrap` needs *an* id, but a real engine
         // profile can only be minted from the profile's *name*, which is a property of the model. Both
@@ -3651,7 +3687,8 @@ extension BrowserController {
                 engine: engine, workspace: workspace, windowID: windowID,
                 store: startup.store, history: history, downloads: downloads, settings: settings,
                 conversationStore: conversationStore, commandUsageStore: commandUsageStore,
-                pageSessionStore: pageSessionStore, diagnostics: diagnostics
+                pageSessionStore: pageSessionStore, diagnostics: diagnostics,
+                agentActivity: agentActivity
             )
             controller.statusMessage = startup.notice
             controller.workspaceRecoveryMessage = startup.recoveryURL == nil ? nil : startup.notice

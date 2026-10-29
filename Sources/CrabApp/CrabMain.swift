@@ -148,6 +148,9 @@ struct CrabMain: CefSwiftApp {
         let conversations = ConversationStore(url: support.appendingPathComponent("conversations.json"))
         let usage = CommandUsageStore(url: support.appendingPathComponent("command-usage.json"))
         let pageSessions = PageSessionStore(url: support.appendingPathComponent("page-sessions.json"))
+        // One activity model for the whole app: one surface, one session registry. The controllers
+        // share it so a session is known to the window that owns its tab, not only to the first one.
+        let agentActivity = AgentActivityModel()
         let built = BrowserController.make(
             engine: Engine.application,
             store: workspaceStore,
@@ -157,15 +160,17 @@ struct CrabMain: CefSwiftApp {
             conversationStore: conversations,
             commandUsageStore: usage,
             pageSessionStore: pageSessions,
-            diagnostics: diagnostics
+            diagnostics: diagnostics,
+            agentActivity: agentActivity
         )
-        // DEC-5 shape 1: one shared document, one controller per window. The first controller is
-        // the SwiftUI `WindowGroup`; the registry creates AppKit windows for every later one.
+        // DEC-5 shape 1: one shared document, one controller per window. Every window is AppKit-owned
+        // by the registry; SwiftUI provides only the menu bar and Settings.
         let registry = WindowRegistry(
             document: built.document, engine: Engine.application,
             store: workspaceStore, history: history, downloads: downloads,
             settings: settingsStore, conversationStore: conversations,
-            commandUsageStore: usage, pageSessionStore: pageSessions, diagnostics: diagnostics
+            commandUsageStore: usage, pageSessionStore: pageSessions, diagnostics: diagnostics,
+            agentActivity: agentActivity
         )
         registry.register(built)
         controller = built
@@ -191,6 +196,12 @@ struct CrabMain: CefSwiftApp {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(900))
                 _ = registry.newWindow()
+            }
+        }
+        if ProcessInfo.processInfo.environment["CRAB_CLOSE_FIRST_WINDOW"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(2_500))
+                _ = registry.closeWindow(built.windowID)
             }
         }
         if ProcessInfo.processInfo.environment["CRAB_EXPORT_DIAGNOSTICS"] == "1" {
@@ -241,30 +252,32 @@ struct CrabMain: CefSwiftApp {
                     expandedPaneID: keyController.expandedPaneID
                 )
             },
-            // The controller is the agent's hands as well as its eyes. Passing it here is what makes
-            // an agent's `close_tab` the same call as the menu's ⌘W, rather than a second mutation
-            // path that would drift from it.
-            actionPerformer: built,
+            // The **registry**, not the first controller, is the agent's hands as well as its eyes.
+            // The workspace is shared, so an item the agent can see may live in any window; the
+            // registry is the only object that resolves item → window → controller, and forwarding
+            // through it keeps every call on the controller that owns the tab. Passing `built` here
+            // made a tab in the second window answer `noBrowser`/`foreignItem`.
+            actionPerformer: registry,
             // And its *page* reader, which is a separate seam because it is a separate kind of act:
             // it asks the page rather than the model, rather than reading the model's projection.
-            pageReader: built,
+            pageReader: registry,
             // And its *page actor* — clicks and typing. A second page seam because a page action changes
             // no browser state and so is not a controller mutation: it reaches the engine tab directly,
             // behind the same per-profile scope the reads enforce.
-            pageActor: built,
+            pageActor: registry,
             // And the navigation observer — still the way to wait inside one call, now that a
             // connected stdio session receives events on its own socket.
-            navigationObserver: built,
+            navigationObserver: registry,
             // The live-engine half of `get_tab`: loading, history availability, zoom and mute are
             // knowable only from the engine, and only for a tab that has a browser.
-            tabObserver: built
+            tabObserver: registry
         )
         agentSurface = host
 
         // The controller announces browser-level changes to the surface (`AGENT-SURFACE.md` §5) — the
         // other direction of the same seam, so an agent can *wait* for a navigation rather than poll.
-        // Set here, after the host exists, because the host needs the controller for its tools.
-        built.eventReporter = host
+        // Every window reports through the registry, not only the first one built.
+        registry.attachAgentEventReporter(host)
 
         // And the person's half: the surface reports what an agent is doing, and what it is asking the
         // person, into the app's activity model (`AGENT-SURFACE.md` §13). The reference is **weak** —

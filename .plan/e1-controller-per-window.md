@@ -1,6 +1,7 @@
 # E1 design note — controller-per-window over one shared workspace
 
-Status: design, 2026-10-29. **Blocked on DEC-5.** No code in this note is landed.
+Status: **landed 2026-10-29** (DEC-5 shape 1). The note below is the design that was built; the
+follow-up routing slice is recorded in §6 and in `MASTER-PLAN.md`'s E1 row.
 
 This is the design note `MASTER-PLAN.md` §8 asks for before `cmd.newWindow` is touched. It exists
 because the gap is not "the command is missing"; it is that `BrowserController` currently assumes it
@@ -81,6 +82,24 @@ AppDelegate / CrabApp
   person's close uses. Closing the last window is the app's quit path, not an empty registry.
 
 ## 6. Agent surface changes
+
+**Landed 2026-10-29.** The seams below are the `WindowRegistry` itself
+(`Sources/Features/WindowRegistryAgentSeams.swift`): every item-addressed call resolves
+item → window → controller, so a tab in the second window is read and acted on by the controller
+that owns its browser. `agentOpenTab` uses the key window (or the window owning an explicit
+`space_id`); reclaim, detach and cooperation-session-end fan out; page-session routing and person
+turns go to the controller that owns the tab's page; `agentRestoreLastClosed` tries the session's
+window first; `agentCooperationSnapshot` aggregates. A new window created at runtime now gets its
+own agent space, and one `AgentActivityModel` is shared by every controller so the session is known
+to the window that owns the tab.
+
+The live red-button re-run found and fixed a second defect: closing a window with a live browser
+while another window remained crashed (`EXC_BAD_ACCESS` inside Chromium Embedded Framework from an
+autorelease-pool pop). The registry owns each `NSWindow`, so `isReleasedWhenClosed = false` is
+required; without it AppKit released the window a second time and the engine's view teardown ran on
+freed state. The close is also deferred out of `windowShouldClose` rather than re-entering AppKit's
+close query. Verified live: close one of two windows (app and the other window stay, the surviving
+window still reads a page over the agent surface), then close the last window (exit `0`).
 
 - `list_windows` already reads the workspace; it needs no change beyond the controller being able
   to resolve every window's live state.

@@ -24,6 +24,7 @@ struct WindowRegistryTests {
         let profile = EngineProfileID.mint()
         let workspace = Workspace.bootstrap(defaultProfileID: profile)
         let document = WorkspaceDocument(workspace)
+        let agentActivity = AgentActivityModel()
         let store = WorkspaceStore(
             url: FileManager.default.temporaryDirectory
                 .appendingPathComponent("crab-windows-\(UUID().uuidString).json")
@@ -31,17 +32,49 @@ struct WindowRegistryTests {
         let registry = WindowRegistry(
             document: document, engine: engine, store: store,
             history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            agentActivity: agentActivity
         )
         registry.windowPresenter = { _ in }
         let first = BrowserController(
             engine: engine, document: document, windowID: workspace.windows[0].id,
             store: store,
             history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
-            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            agentActivity: agentActivity
         )
         registry.register(first)
         return Harness(registry: registry, document: document, first: first, store: store)
+    }
+
+    /// A harness with the agent surface's profile and space, which `BrowserController.make` creates at
+    /// launch. The plain harness above deliberately skips it: it is about window mechanics, not agents.
+    private struct AgentHarness {
+        var registry: WindowRegistry
+        var document: WorkspaceDocument
+        var first: BrowserController
+    }
+
+    private func makeAgentHarness() -> AgentHarness {
+        let engine = FakeEngine()
+        let agentActivity = AgentActivityModel()
+        let first = BrowserController.make(
+            engine: engine, store: nil,
+            history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            settings: nil,
+            agentActivity: agentActivity
+        )
+        let document = first.document
+        let registry = WindowRegistry(
+            document: document, engine: engine, store: nil,
+            history: HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            downloads: DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+            agentActivity: agentActivity
+        )
+        registry.windowPresenter = { _ in }
+        registry.register(first)
+        return AgentHarness(registry: registry, document: document, first: first)
     }
 
     @Test("a new window gets its own empty space in the same profile")
@@ -129,4 +162,119 @@ struct WindowRegistryTests {
         let restoredSecond = try #require(restored.window(second.windowID))
         #expect(restoredSecond.activeSpaceID == secondSpaceID)
     }
+
+    // MARK: - Agent routing across windows (E1 follow-up)
+
+    @Test("a window created at runtime gets its own agent space")
+    func newWindowGetsAnAgentSpace() throws {
+        let harness = makeAgentHarness()
+        let firstAgentSpace = try #require(harness.first.agentSpaceID)
+        let second = try #require(harness.registry.newWindow())
+        let secondAgentSpace = try #require(second.agentSpaceID)
+
+        #expect(secondAgentSpace != firstAgentSpace)
+        #expect(harness.document.workspace.space(secondAgentSpace)?.profileID
+            == harness.document.workspace.agentProfileID)
+        #expect(second.activeSpace?.id != secondAgentSpace,
+                "the new window shows its empty personal space, not the agent's")
+    }
+
+    @Test("an agent read reaches a tab owned by the second window")
+    func agentReadRoutesToTheOwningWindow() async throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        let space = try #require(second.agentSpaceID)
+        let tab = try harness.registry.agentOpenTab(
+            url: URL(string: "https://second.example/"), spaceID: space
+        )
+
+        #expect(harness.document.workspace.spaceContaining(item: tab)?.id == space)
+        #expect(harness.first.tab(for: tab) == nil,
+                "the first controller must not be the one holding the browser")
+        let live = try #require(second.tab(for: tab) as? FakeEngineTab)
+        live.pageText = "the second window's page"
+
+        let read = try await harness.registry.agentPageText(
+            itemID: tab, maxBytes: 1_000, timeout: .seconds(1)
+        )
+        #expect(read.text == "the second window's page")
+        #expect(harness.registry.agentTabObservation(tab) != nil,
+                "get_tab's live half must resolve to the controller that owns the browser")
+        #expect(harness.first.agentTabObservation(tab) == nil)
+    }
+
+    @Test("an item in the key window is opened there when no space is named")
+    func agentOpenTabUsesTheKeyWindow() throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        harness.registry.activate(second.windowID)
+
+        let tab = try harness.registry.agentOpenTab(url: nil, spaceID: nil)
+
+        #expect(harness.document.workspace.spaceContaining(item: tab)?.id == second.agentSpaceID)
+    }
+
+    @Test("reclaim closes a session's tab in the window that owns it")
+    func reclaimFansOutAcrossWindows() throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        let space = try #require(second.agentSpaceID)
+        let session = "as_cross_window_reclaim"
+        let tab = try harness.registry.agentOpenTab(url: nil, spaceID: space)
+        harness.registry.agentAttributeTab(tab, toSession: session)
+
+        harness.registry.agentReclaimTabs(sessionID: session)
+
+        #expect(harness.document.workspace.item(tab) == nil,
+                "the second window's reclaim must close the tab it opened")
+    }
+
+    @Test("a page session selected through the registry resolves on the session's window")
+    func pageSessionRoutingUsesTheSessionHome() throws {
+        let harness = makeAgentHarness()
+        let second = try #require(harness.registry.newWindow())
+        let agentProfile = try #require(harness.document.workspace.agentProfileID)
+        let session = "as_cross_window_page"
+        harness.first.agentActivity.agentDidOpenSession(
+            AgentSessionInfo(id: session, name: "Cross-window", profileID: agentProfile)
+        )
+        let tab = try harness.registry.agentOpenTab(url: nil, spaceID: second.agentSpaceID)
+
+        let page = try harness.registry.agentSelectPageSession(
+            sessionID: session, identifier: tab.rawValue
+        )
+
+        #expect(page.tabID == tab)
+        #expect(harness.registry.agentCurrentPageSession(sessionID: session)?.tabID == tab)
+    }
+
+    @Test("every window reports agent events through the registry's sink")
+    func eventReporterIsSharedAcrossWindows() throws {
+        let harness = makeAgentHarness()
+        let recorder = RecordingEventReporter()
+        harness.registry.attachAgentEventReporter(recorder)
+        let second = try #require(harness.registry.newWindow())
+
+        #expect(harness.first.eventReporter === recorder)
+        #expect(second.eventReporter === recorder)
+    }
+
+    @Test("a registry window is not released by AppKit when it closes")
+    func windowIsNotReleasedOnClose() {
+        let harness = makeHarness()
+
+        let window = harness.registry.makeWindow(for: harness.first)
+
+        // The registry owns the window and releases it when the controller goes. Letting AppKit also
+        // release it on close crashed inside the engine's view teardown with a second window open
+        // (`EXC_BAD_ACCESS` from an autorelease-pool pop), so this is a regression gate, not a style
+        // preference.
+        #expect(window.isReleasedWhenClosed == false)
+    }
+}
+
+/// Records what the surface is told, so the test can prove a second window reports at all.
+@MainActor
+private final class RecordingEventReporter: AgentEventReporting {
+    func agentEvent(_ event: AgentEvent) {}
 }
