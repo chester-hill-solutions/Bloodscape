@@ -54,6 +54,8 @@ final class ToolCatalogTests: XCTestCase {
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
         "get_page_text", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
+        "get_field",
+        "list_frames",
         "element_at_point",
         "wait_for_selector",
         "click", "type_text", "open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
@@ -69,6 +71,8 @@ final class ToolCatalogTests: XCTestCase {
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
         "get_dom_outline": ["tab_id": "si_1", "max_nodes": "100"],
         "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
+        "get_field": ["tab_id": "si_1", "selector": "textarea[name='model']", "max_bytes": "65536"],
+        "list_frames": ["tab_id": "si_1", "max_frames": "32"],
         "element_at_point": ["tab_id": "si_1", "x": "100", "y": "100"],
         "wait_for_selector": ["tab_id": "si_1", "selector": "#go", "timeout_ms": "5000"],
         "click": ["tab_id": "si_1", "handle": "eh_1", "click_count": "1"],
@@ -365,12 +369,12 @@ final class ToolCatalogTests: XCTestCase {
     /// deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 37,
-            "37 tools are declared (11 read-only + 26 acting, including the point read, the screenshot, the outline and the navigation/layout verbs)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 39,
+            "39 tools are declared (11 read-only + 28 acting, including the frame and field reads, the point read, the screenshot, the outline and the navigation/layout verbs)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 46,
-            "27 legacy browser tools, three cooperation/review tools, four page action tools, and two person-turn tools are served"
+            ToolCatalog.all.count, 50,
+            "27 legacy browser tools, three cooperation/review tools, five page action tools, and three person-turn tools (select, read, answer) are served"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -432,6 +436,8 @@ final class ToolCatalogTests: XCTestCase {
             "get_distilled_dom": ["tab_id"],
             "get_dom_outline": ["tab_id"],
             "get_element_handles": ["tab_id"],
+            "get_field": ["tab_id", "selector"],
+            "list_frames": ["tab_id"],
             "element_at_point": ["tab_id", "x", "y"],
             "wait_for_selector": ["tab_id", "selector"],
             "click": ["tab_id", "handle"],
@@ -534,6 +540,66 @@ final class ToolCatalogTests: XCTestCase {
         }
     }
 
+    /// `get_field` is a read with a byte budget, and `set_field` is a write with a hard ceiling.
+    /// The two limits are the same number on purpose: a value that can be read can be written back.
+    func testFieldArgumentsAreBoundedAndAnEmptyValueIsAllowed() throws {
+        guard case .success(let read) = ToolCatalog.validate(
+            "get_field", arguments: ["tab_id": "si_1", "selector": "#model"]
+        ) else { return XCTFail("get_field must accept its documented happy path") }
+        XCTAssertEqual(read["max_bytes"], "65536", "the default byte budget must be filled in")
+        guard case .success(let capped) = ToolCatalog.validate(
+            "get_field", arguments: ["tab_id": "si_1", "selector": "#model", "max_bytes": "262144"]
+        ) else { return XCTFail("the ceiling must be accepted") }
+        XCTAssertEqual(capped["max_bytes"], "262144")
+
+        guard case .failure(let tooSmall) = ToolCatalog.validate(
+            "get_field", arguments: ["tab_id": "si_1", "selector": "#model", "max_bytes": "0"]
+        ) else { return XCTFail("zero bytes must be refused") }
+        XCTAssertEqual(tooSmall, .outOfRange("max_bytes", 0, 1...262_144))
+
+        guard case .failure(let missingSelector) = ToolCatalog.validate(
+            "get_field", arguments: ["tab_id": "si_1"]
+        ) else { return XCTFail("a field read without a selector must be refused") }
+        XCTAssertEqual(missingSelector, .missing("selector"))
+
+        // An empty value clears a field, so it is a valid write rather than a missing argument.
+        guard case .success(let cleared) = ToolCatalog.validate(
+            "set_field", arguments: ["tab_id": "si_1", "selector": "#model", "value": ""]
+        ) else { return XCTFail("an empty value is how a field is cleared") }
+        XCTAssertEqual(cleared["value"], "")
+
+        guard case .failure(let missingValue) = ToolCatalog.validate(
+            "set_field", arguments: ["tab_id": "si_1", "selector": "#model"]
+        ) else { return XCTFail("a write without a value must be refused") }
+        XCTAssertEqual(missingValue, .missing("value"))
+
+        let huge = String(repeating: "x", count: 262_145)
+        guard case .failure(let tooLarge) = ToolCatalog.validate(
+            "set_field", arguments: ["tab_id": "si_1", "selector": "#model", "value": huge]
+        ) else { return XCTFail("a value over the ceiling must be refused") }
+        XCTAssertEqual(tooLarge, .outOfRange("value", 262_145, 0...262_144))
+
+        guard case .success(let frames) = ToolCatalog.validate(
+            "list_frames", arguments: ["tab_id": "si_1"]
+        ) else { return XCTFail("list_frames must accept its documented happy path") }
+        XCTAssertEqual(frames["max_frames"], "32")
+
+        guard case .success(let frameRead) = ToolCatalog.validate(
+            "get_page_text", arguments: ["tab_id": "si_1", "frame_id": "frame-1"]
+        ) else { return XCTFail("a frame-scoped read must validate") }
+        XCTAssertEqual(frameRead["frame_id"], "frame-1")
+
+        guard case .success(let shot) = ToolCatalog.validate(
+            "screenshot", arguments: ["tab_id": "si_1", "full_page": "true"]
+        ) else { return XCTFail("a full-page screenshot must validate") }
+        XCTAssertEqual(shot["full_page"], "true")
+        XCTAssertEqual(shot["max_pixel_size"], "1200")
+
+        guard case .failure = ToolCatalog.validate(
+            "screenshot", arguments: ["tab_id": "si_1", "full_page": "yes"]
+        ) else { return XCTFail("full_page must be strictly true or false") }
+    }
+
     func testActingSchemaBoundsAndEnumsMatchTheValidator() throws {
         let move = try actingDescriptor("move_tab")
         let to = try XCTUnwrap(schemaProperties(move)["to"] as? [String: Any])
@@ -611,11 +677,11 @@ final class ToolCatalogTests: XCTestCase {
 
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "1"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "1"])
+            .success(["tab_id": "si_1", "max_pixel_size": "1", "full_page": "false"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4000"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "4000"])
+            .success(["tab_id": "si_1", "max_pixel_size": "4000", "full_page": "false"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4001"]),
@@ -624,7 +690,7 @@ final class ToolCatalogTests: XCTestCase {
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "1200"]),
+            .success(["tab_id": "si_1", "max_pixel_size": "1200", "full_page": "false"]),
             "an absent size normalises to the advertised default, so the host never sees an absent one"
         )
 
@@ -1093,5 +1159,36 @@ final class ToolCatalogTests: XCTestCase {
             decoded, descriptor,
             "a descriptor that does not round-trip would make tools/list differ from the catalogue it was built from"
         )
+    }
+
+    /// `select_page_session` is the agent's way into a page's chat. It accepts exactly one of a page
+    /// session id or a tab id, and refuses an id that is neither.
+    func testSelectPageSessionAcceptsOnePageIdentifier() throws {
+        guard case .success(let page) = ToolCatalog.validate(
+            "select_page_session", arguments: ["page_session_id": "ps_abc"]
+        ) else { return XCTFail("a page session id must validate") }
+        XCTAssertEqual(page["page_session_id"], "ps_abc")
+
+        guard case .success(let tab) = ToolCatalog.validate(
+            "select_page_session", arguments: ["tab_id": "si_abc"]
+        ) else { return XCTFail("a durable tab id must validate") }
+        XCTAssertEqual(tab["tab_id"], "si_abc")
+
+        guard case .success(let handle) = ToolCatalog.validate(
+            "select_page_session", arguments: ["tab_id": "tb_abc"]
+        ) else { return XCTFail("a live tab handle must validate") }
+        XCTAssertEqual(handle["tab_id"], "tb_abc")
+
+        guard case .failure = ToolCatalog.validate(
+            "select_page_session", arguments: [:]
+        ) else { return XCTFail("selecting nothing must be refused") }
+
+        guard case .failure = ToolCatalog.validate(
+            "select_page_session", arguments: ["page_session_id": "si_not_a_page"]
+        ) else { return XCTFail("a tab id in the page_session_id field must be refused") }
+
+        guard case .failure = ToolCatalog.validate(
+            "select_page_session", arguments: ["page_session_id": "ps_one", "tab_id": "si_two"]
+        ) else { return XCTFail("two identifiers must be refused rather than one silently winning") }
     }
 }

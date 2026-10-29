@@ -116,6 +116,10 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
     public var agentHTTPEnabled: Bool = false
     public var persistAgentSessions: Bool = false
     public var sitePermissions: [String: Bool] = [:]
+    /// Whether the app may keep a local crash report after an abnormal exit. **Off by default**:
+    /// a crash report is still diagnostic data about the person's machine, so it is opt-in. It is
+    /// local-only; remote delivery is a separate decision (DEC-3).
+    public var crashReportsEnabled: Bool = false
 
     public static let `default` = BrowserSettings()
 
@@ -133,6 +137,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         agentHTTPEnabled: Bool = false,
         persistAgentSessions: Bool = false,
         sitePermissions: [String: Bool] = [:],
+        crashReportsEnabled: Bool = false,
         hasSeenWelcome: Bool = false
     ) {
         self.homepage = homepage
@@ -153,6 +158,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         self.agentHTTPEnabled = agentHTTPEnabled
         self.persistAgentSessions = persistAgentSessions
         self.sitePermissions = sitePermissions
+        self.crashReportsEnabled = crashReportsEnabled
         self.hasSeenWelcome = hasSeenWelcome
     }
 
@@ -183,6 +189,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         agentHTTPEnabled = try container.decodeIfPresent(Bool.self, forKey: .agentHTTPEnabled) ?? false
         persistAgentSessions = try container.decodeIfPresent(Bool.self, forKey: .persistAgentSessions) ?? false
         sitePermissions = try container.decodeIfPresent([String: Bool].self, forKey: .sitePermissions) ?? [:]
+        crashReportsEnabled = try container.decodeIfPresent(Bool.self, forKey: .crashReportsEnabled) ?? false
         hasSeenWelcome = try container.decodeIfPresent(Bool.self, forKey: .hasSeenWelcome) ?? false
     }
 

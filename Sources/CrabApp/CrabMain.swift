@@ -19,8 +19,20 @@ import UI
 /// Ordering in practice: `main()` installs `CEFApplication` → initialises CEF with
 /// ``cefConfiguration`` → launches SwiftUI → SwiftUI runs `init()` (where the engine is
 /// installed and the controller is built) → views are built.
+/// Multi-window needs one AppKit fact the SwiftUI default gets wrong: closing the last *scene*
+/// window must not quit while an AppKit-owned window is still open. The registry decides when the
+/// last window is really gone and calls `NSApp.terminate` itself.
+@MainActor
+final class CrabAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
 @main
 struct CrabMain: CefSwiftApp {
+    @NSApplicationDelegateAdaptor(CrabAppDelegate.self) private var appDelegate
+
     @MainActor static var cefConfiguration: CefConfiguration {
         CefBackend.makeCefConfiguration(
             .development(
@@ -80,6 +92,12 @@ struct CrabMain: CefSwiftApp {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
     }
 
+    /// The bundle's build number. A support archive names both the marketing version and the build,
+    /// because two builds can share a version during development.
+    @MainActor private static var buildVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+    }
+
     /// Built in `init()`, *not* as a property default.
     ///
     /// The controller reaches the engine, which traps if no backend is installed. A
@@ -101,16 +119,55 @@ struct CrabMain: CefSwiftApp {
         Engine.install(CefBackend.makeApplication(), identifier: CefBackend.identifier)
 
         let support = Self.supportDirectory
+        let settingsStore = SettingsStore.load(from: support.appendingPathComponent("settings.json"))
+        let diagnostics: DiagnosticsService
+        if let directory = ProcessInfo.processInfo.environment["CRAB_DIAGNOSTICS_DIR"] {
+            diagnostics = DiagnosticsService(
+                supportDirectory: support,
+                downloadsDirectory: URL(fileURLWithPath: directory, isDirectory: true)
+            )
+        } else {
+            diagnostics = DiagnosticsService(supportDirectory: support)
+        }
 
+        // Crash collection is opt-in and local. The marker must be written before the first
+        // window, so a crash during launch is still attributable to this build.
+        if settingsStore.settings.crashReportsEnabled {
+            // Collect first: the marker still names the **previous** launch, so an OS report
+            // written by that crash is newer than it. Beginning the new session before collecting
+            // would move the cutoff past the crash we are trying to find.
+            try? diagnostics.collectPendingCrashReports()
+            try? diagnostics.beginCrashSession(
+                appVersion: Self.appVersion, build: Self.buildVersion
+            )
+        }
+
+        let workspaceStore = WorkspaceStore(url: support.appendingPathComponent("workspace.json"))
+        let history = HistoryStore.load(from: support.appendingPathComponent("history.json"))
+        let downloads = DownloadStore.load(from: support.appendingPathComponent("downloads.json"))
+        let conversations = ConversationStore(url: support.appendingPathComponent("conversations.json"))
+        let usage = CommandUsageStore(url: support.appendingPathComponent("command-usage.json"))
+        let pageSessions = PageSessionStore(url: support.appendingPathComponent("page-sessions.json"))
         let built = BrowserController.make(
             engine: Engine.application,
-            store: WorkspaceStore(url: support.appendingPathComponent("workspace.json")),
-            history: HistoryStore.load(from: support.appendingPathComponent("history.json")),
-            downloads: DownloadStore.load(from: support.appendingPathComponent("downloads.json")),
-            settings: SettingsStore.load(from: support.appendingPathComponent("settings.json")),
-            conversationStore: ConversationStore(url: support.appendingPathComponent("conversations.json")),
-            commandUsageStore: CommandUsageStore(url: support.appendingPathComponent("command-usage.json"))
+            store: workspaceStore,
+            history: history,
+            downloads: downloads,
+            settings: settingsStore,
+            conversationStore: conversations,
+            commandUsageStore: usage,
+            pageSessionStore: pageSessions,
+            diagnostics: diagnostics
         )
+        // DEC-5 shape 1: one shared document, one controller per window. The first controller is
+        // the SwiftUI `WindowGroup`; the registry creates AppKit windows for every later one.
+        let registry = WindowRegistry(
+            document: built.document, engine: Engine.application,
+            store: workspaceStore, history: history, downloads: downloads,
+            settings: settingsStore, conversationStore: conversations,
+            commandUsageStore: usage, pageSessionStore: pageSessions, diagnostics: diagnostics
+        )
+        registry.register(built)
         controller = built
 
         // The launch line says what the app is and which optional surfaces came up. Counts and
@@ -119,6 +176,35 @@ struct CrabMain: CefSwiftApp {
         AppLog.launch.notice("launch version=\(Self.appVersion, privacy: .public) cdp=\(Self.resolvedRemoteDebugging != .disabled, privacy: .public) agentHTTP=\(Self.resolvedAgentHTTP, privacy: .public) windows=\(built.workspace.windows.count, privacy: .public) profiles=\(built.workspace.profiles.count, privacy: .public)")
 
         #if DEBUG
+        // Diagnostics smoke hooks: no effect unless the named variable is set. They live beside the
+        // demo scene because both are capture/test scaffolding, not product paths.
+        if ProcessInfo.processInfo.environment["CRAB_CLOSE_SECOND_WINDOW"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(2_000))
+                registry.restoreAdditionalWindows()
+                if let second = registry.controllers.keys.first(where: { $0 != built.windowID }) {
+                    _ = registry.closeWindow(second)
+                }
+            }
+        }
+        if ProcessInfo.processInfo.environment["CRAB_NEW_WINDOW"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(900))
+                _ = registry.newWindow()
+            }
+        }
+        if ProcessInfo.processInfo.environment["CRAB_EXPORT_DIAGNOSTICS"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(800))
+                await built.exportDiagnostics()
+            }
+        }
+        if ProcessInfo.processInfo.environment["CRAB_FORCE_CRASH"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(800))
+                fatalError("forced crash for diagnostics smoke")
+            }
+        }
         // Demo scaffolding: no effect unless CRAB_DEMO_SCENE is set. Deferred until the window is on
         // screen — splitting panes before the first layout re-hosts browsers that have not been sized.
         Task { @MainActor in
@@ -137,6 +223,7 @@ struct CrabMain: CefSwiftApp {
                 // delay the *socket* path by the full timeout, making the MCP surface undiscoverable
                 // for twenty seconds for no reason at all.
                 waitForCDPPort: Self.resolvedRemoteDebugging != .disabled,
+                remoteDebuggingEnabled: Self.resolvedRemoteDebugging != .disabled,
                 // Tier 2 is off unless asked for, by the environment or by the setting — the same
                 // fail-closed rule as CDP, because it is the same kind of decision (a port every
                 // local process can reach).
@@ -144,12 +231,14 @@ struct CrabMain: CefSwiftApp {
                 agentHTTPToken: Self.agentHTTPTokenOverride
             ),
             stateProvider: {
-                AgentSurfaceState(
-                    workspace: built.workspace,
-                    history: built.history,
-                    downloads: built.downloads,
-                    activeWindowID: built.windowID,
-                    expandedPaneID: built.expandedPaneID
+                let key = registry.keyWindowID ?? built.windowID
+                let keyController = registry.controller(for: key) ?? built
+                return AgentSurfaceState(
+                    workspace: registry.document.workspace,
+                    history: keyController.history,
+                    downloads: keyController.downloads,
+                    activeWindowID: key,
+                    expandedPaneID: keyController.expandedPaneID
                 )
             },
             // The controller is the agent's hands as well as its eyes. Passing it here is what makes
@@ -191,6 +280,12 @@ struct CrabMain: CefSwiftApp {
         // before the run loop is draining could block a fast client on a main thread still inside
         // `init`. One turn of the queue removes that window entirely.
         DispatchQueue.main.async { host.start() }
+        // Restore every model window beyond the SwiftUI first one. The workspace is the source of
+        // truth; the registry is what turns a second `Window` into a second live controller.
+        DispatchQueue.main.async {
+            registry.presentWindow(for: built)
+            registry.restoreAdditionalWindows()
+        }
         #if DEBUG
         FullScreenSmoke.startIfRequested(controller: built, supportDirectory: support)
         CooperationSmoke.startIfRequested(controller: built, supportDirectory: support)
@@ -200,16 +295,12 @@ struct CrabMain: CefSwiftApp {
     }
 
     var body: some Scene {
-        WindowGroup("CrabScape") {
-            BrowserRootView(controller: controller)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    controller.personTurns.flushSavedConversations()
-                }
-                .onDisappear { controller.personTurns.flushSavedConversations() }
+        // **No `WindowGroup`.** A SwiftUI scene window owns the app's lifecycle: closing it quits
+        // even when an AppKit-owned window is still open, which is exactly wrong for multi-window.
+        // The registry owns every window; SwiftUI is kept for the menu bar and Settings only.
+        Settings {
+            EmptyView()
         }
-        // Explicit: a stack of CEF views reports no intrinsic size, so `.frame(minWidth:)` alone
-        // leaves the window at macOS's tiny default (observed: 320×144).
-        .defaultSize(width: 1280, height: 800)
         // The menu bar is a projection of the command registry. Nothing here names a command.
         .commands {
             CommandMenuBar(

@@ -114,6 +114,13 @@ public protocol AgentActionPerforming: AnyObject {
     /// Closes the pane showing `itemID`, through the person's own close path: the tab is archived, and
     /// the last-pane rule still applies to the space on screen.
     func agentCloseSplit(itemID: SidebarItemID) throws -> AgentClosedSplit
+
+    /// A transport ended. Detach it from its page sessions and drop its tab attribution, but **leave
+    /// the tabs themselves**: they belong to the page session, not to the connection that opened them.
+    ///
+    /// This is the H5 reclaim change. A tab opened by one `crab exec` remains readable by the next;
+    /// closing it is the person's action (which archives it) or an explicit page-session close.
+    func agentDetachSession(sessionID: String)
 }
 
 /// A pane the agent just opened, named by both identities a caller needs.
@@ -156,6 +163,10 @@ public extension AgentActionPerforming {
     func agentCloseSplit(itemID: SidebarItemID) throws -> AgentClosedSplit {
         throw AgentActionError.splitUnsupported
     }
+
+    /// Default: a backend without page sessions has no attachments to drop. It is a no-op rather
+    /// than a refusal because the transport is already gone and there is nothing left to answer.
+    func agentDetachSession(sessionID: String) {}
 }
 
 /// Why an action could not be performed.

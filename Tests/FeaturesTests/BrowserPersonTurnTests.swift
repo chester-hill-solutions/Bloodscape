@@ -154,7 +154,7 @@ struct BrowserPersonTurnTests {
         #expect(controller.personTurns.draftContext == context)
     }
 
-    @Test("switching conversations invalidates an outstanding page preview")
+    @Test("one page keeps one thread, and a late preview cannot overwrite it")
     func selectedThreadWinsOverSlowPreview() async throws {
         let (controller, tab, _) = harness()
         controller.askAboutSelection()
@@ -163,6 +163,9 @@ struct BrowserPersonTurnTests {
         controller.engineTab(tab, didChangeSelection: .init(text: "A second excerpt",
             box: .init(x: 12, y: 20, width: 160, height: 24)))
         controller.askAboutSelection()
+        // One page owns one thread: a second ask updates the source, never the sentence typed.
+        #expect(controller.personTurns.activeConversationID == original)
+        #expect(controller.personTurns.composer == "Keep my first draft")
         controller.personTurns.composer = "Keep my second draft"
         var pending: CheckedContinuation<EnginePageText?, Never>?
         tab.pageTextRead = { await withCheckedContinuation { pending = $0 } }
@@ -173,7 +176,7 @@ struct BrowserPersonTurnTests {
         pending?.resume(returning: .init(text: "A late page preview", isTruncated: false))
         await read.value
         #expect(controller.personTurns.activeConversationID == original)
-        #expect(controller.personTurns.composer == "Keep my first draft")
+        #expect(controller.personTurns.composer == "Keep my second draft")
         #expect(controller.personTurns.composerFocusRequest == focus)
         #expect(controller.personTurns.turns.isEmpty)
     }

@@ -136,6 +136,16 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
     /// whose view is not in a window. The fix belongs to a person — display the tab — because pixels
     /// only exist where the app is actually drawing.
     case noPixels(SidebarItemID)
+    /// The selector matched no field.
+    case noSuchField(String)
+    /// The selector matched more than one field; the count is the page's own answer.
+    case ambiguousField(String, Int)
+    /// The field exists but must not be read: a password or file input, or a non-form element.
+    case fieldRefused(String)
+    /// A frame id no longer exists in this tab. Never a silent fallback to the top document.
+    case noSuchFrame(String)
+    /// This backend cannot read form fields.
+    case unsupported
 
     public var description: String {
         switch self {
@@ -151,6 +161,16 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
             "Tab \(id) did not report its text in time. It may still be loading; try again, or reload it."
         case .noPixels(let id):
             "Tab \(id) is not currently rendered, so it has no pixels to capture. Display the tab and try again."
+        case .noSuchField(let selector):
+            "No form field matches \(selector). Re-read the page and use a selector that matches one element."
+        case .ambiguousField(let selector, let count):
+            "\(selector) matches \(count) form fields. Use a selector that matches exactly one."
+        case .fieldRefused(let reason):
+            "This field cannot be read: \(reason)."
+        case .noSuchFrame(let frameID):
+            "No frame with id \(frameID) in this tab any more. Call list_frames to read the current frames; a navigation replaces ids."
+        case .unsupported:
+            "This browser cannot read form fields."
         }
     }
 }
@@ -206,13 +226,130 @@ public struct AgentPageScreenshot: Sendable, Equatable {
     public var title: String
     /// The address the engine last reported for the tab.
     public var url: String?
+    /// The document's CSS height, when a full-page capture measured it.
+    public var pageHeight: Int?
+    /// The CSS height actually captured, after the clamp.
+    public var capturedHeight: Int?
+    /// Whether the document was taller than the capture.
+    public var isTruncated: Bool
 
-    public init(png: Data, pixelWidth: Int, pixelHeight: Int, title: String, url: String?) {
+    public init(
+        png: Data,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        title: String,
+        url: String?,
+        pageHeight: Int? = nil,
+        capturedHeight: Int? = nil,
+        isTruncated: Bool = false
+    ) {
         self.png = png
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.title = title
         self.url = url
+        self.pageHeight = pageHeight
+        self.capturedHeight = capturedHeight
+        self.isTruncated = isTruncated
+    }
+}
+
+/// One form field's own state, read without acting on it.
+///
+/// `value` is page-authored — even when the caller wrote it earlier, the page has kept (or rewritten)
+/// whatever is there now — so the tool result built from this carries `provenance: pageContent`.
+/// `valueLength` is the field's **whole** UTF-8 length before the caller's cap, so `isTruncated` can
+/// say "this is a prefix" rather than implying the field is short.
+public struct AgentPageField: Sendable, Equatable {
+    public var selector: String
+    public var tag: String
+    public var type: String?
+    public var value: String
+    public var valueLength: Int
+    public var isTruncated: Bool
+    public var checked: Bool?
+    public var selected: [String]?
+
+    public init(
+        selector: String,
+        tag: String,
+        type: String?,
+        value: String,
+        valueLength: Int,
+        isTruncated: Bool,
+        checked: Bool?,
+        selected: [String]?
+    ) {
+        self.selector = selector
+        self.tag = tag
+        self.type = type
+        self.value = value
+        self.valueLength = valueLength
+        self.isTruncated = isTruncated
+        self.checked = checked
+        self.selected = selected
+    }
+}
+
+/// The result of writing one form field.
+///
+/// `verified` means the field read back the value that was written. It does **not** mean the page's
+/// framework accepted it: a framework that rewrites the field on its own listener yields
+/// `verified: false`, and the caller must report that rather than claim success.
+public struct AgentPageFieldWrite: Sendable, Equatable {
+    public var selector: String
+    public var tag: String
+    public var type: String?
+    public var valueLength: Int
+    public var events: [String]
+    public var verified: Bool
+    public var reason: String?
+
+    public init(
+        selector: String,
+        tag: String,
+        type: String?,
+        valueLength: Int,
+        events: [String],
+        verified: Bool,
+        reason: String?
+    ) {
+        self.selector = selector
+        self.tag = tag
+        self.type = type
+        self.valueLength = valueLength
+        self.events = events
+        self.verified = verified
+        self.reason = reason
+    }
+}
+
+/// One document in a tab's frame tree, as the agent surface reports it.
+///
+/// `url` and `name` are page-authored. `id` is opaque and per-document: it is replaced on navigation,
+/// so a stale id is reported as absent rather than resolving to whatever now occupies the slot.
+public struct AgentFrame: Sendable, Equatable {
+    public var id: String
+    public var parentID: String?
+    public var name: String
+    public var url: String
+    public var isMain: Bool
+    public var isSameOriginAsTop: Bool
+
+    public init(
+        id: String,
+        parentID: String?,
+        name: String,
+        url: String,
+        isMain: Bool,
+        isSameOriginAsTop: Bool
+    ) {
+        self.id = id
+        self.parentID = parentID
+        self.name = name
+        self.url = url
+        self.isMain = isMain
+        self.isSameOriginAsTop = isSameOriginAsTop
     }
 }
 
@@ -304,4 +441,155 @@ public protocol AgentPageReading: AnyObject {
         maxPixelSize: Int,
         timeout: Duration
     ) async throws -> AgentPageScreenshot
+
+    /// The full-page form. `fullPage == false` is the viewport capture above.
+    func agentPageScreenshot(
+        itemID: SidebarItemID,
+        fullPage: Bool,
+        maxPixelSize: Int,
+        timeout: Duration
+    ) async throws -> AgentPageScreenshot
+
+    /// Exactly one form field's value and state, capped at `maxBytes` UTF-8 bytes.
+    ///
+    /// The same scope rule and typed errors as the other reads, plus the field-specific ones: zero
+    /// matches is ``AgentPageReadError/noSuchField(_:)``, more than one is
+    /// ``AgentPageReadError/ambiguousField(_:_:)`` with the page's count, and a password or file
+    /// input is ``AgentPageReadError/fieldRefused(_:)``. The repair for an ambiguous selector is a
+    /// more specific selector, never "use the first".
+    func agentPageField(
+        itemID: SidebarItemID,
+        selector: String,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageField
+
+    /// Every frame in the tab's current frame tree, main frame included.
+    func agentPageFrames(
+        itemID: SidebarItemID,
+        maxFrames: Int,
+        timeout: Duration
+    ) async throws -> [AgentFrame]
+
+    /// The frame-addressed reads. `frameID == nil` is the top document, exactly as the unaddressed
+    /// methods are; a non-nil id that is no longer present throws ``AgentPageReadError/noSuchFrame(_:)``.
+    func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageText
+    func agentDistilledPage(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDistilledPage
+    func agentPageElements(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements
+    func agentDOMOutline(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDOMOutline
+    func agentPageField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageField
+}
+
+public extension AgentPageReading {
+    /// Default: **this backend cannot read form fields**, and says so rather than returning a blank
+    /// value that would look like an empty field.
+    func agentPageField(
+        itemID: SidebarItemID,
+        selector: String,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageField {
+        throw AgentPageReadError.unsupported
+    }
+
+    /// Default: **this backend cannot enumerate frames**, and says so rather than pretending the tab
+    /// has only a main frame.
+    func agentPageFrames(
+        itemID: SidebarItemID,
+        maxFrames: Int,
+        timeout: Duration
+    ) async throws -> [AgentFrame] {
+        throw AgentPageReadError.unsupported
+    }
+
+    func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageText {
+        guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
+        return try await agentPageText(itemID: itemID, maxBytes: maxBytes, timeout: timeout)
+    }
+
+    func agentDistilledPage(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDistilledPage {
+        guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
+        return try await agentDistilledPage(itemID: itemID, maxNodes: maxNodes, timeout: timeout)
+    }
+
+    func agentPageElements(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements {
+        guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
+        return try await agentPageElements(itemID: itemID, maxHandles: maxHandles, timeout: timeout)
+    }
+
+    func agentDOMOutline(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDOMOutline {
+        guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
+        return try await agentDOMOutline(itemID: itemID, maxNodes: maxNodes, timeout: timeout)
+    }
+
+    func agentPageField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageField {
+        guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
+        return try await agentPageField(
+            itemID: itemID, selector: selector, maxBytes: maxBytes, timeout: timeout
+        )
+    }
+
+    func agentPageScreenshot(
+        itemID: SidebarItemID,
+        fullPage: Bool,
+        maxPixelSize: Int,
+        timeout: Duration
+    ) async throws -> AgentPageScreenshot {
+        guard !fullPage else { throw AgentPageReadError.unsupported }
+        return try await agentPageScreenshot(
+            itemID: itemID, maxPixelSize: maxPixelSize, timeout: timeout
+        )
+    }
 }

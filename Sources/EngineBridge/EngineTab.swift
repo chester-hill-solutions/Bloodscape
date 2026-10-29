@@ -205,6 +205,14 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// blank": a blank capture is an image, and the two must stay distinguishable.
     func capturePNG(timeout: Duration) async -> Data?
 
+    /// A capture that can cover the whole document.
+    ///
+    /// `fullPage == false` is the viewport capture above, unchanged. `fullPage == true` measures the
+    /// document, overrides the device metrics to its height (clamped), captures, and restores the
+    /// override before returning. `pageHeight` is the measured document height; `capturedHeight` is
+    /// the clamped height actually captured; `isTruncated` says the document was taller.
+    func capturePNG(fullPage: Bool, timeout: Duration) async -> EnginePageCapture?
+
     /// What `document.querySelector(selector)` currently matches, or `nil` if the page did not answer.
     ///
     /// It is the one read built to be *polled*: where the other reads answer a question once, a caller
@@ -222,6 +230,50 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// thing that can judge CSS, and an invalid one comes back as ``EngineSelectorMatch/invalid`` so a
     /// caller is told immediately rather than waiting out a syntax error.
     func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
+
+    /// The value and state of exactly one form field, or `nil` if the page did not answer.
+    ///
+    /// This is the read that reaches a field a person cannot see: a hidden `textarea` carrying a
+    /// framework's model is a form field like any other, and the element-handle verbs cannot address
+    /// it because it is not editable by a person. The selector is matched with the page's own
+    /// `querySelectorAll`, so exactly-one is enforced here rather than guessed at.
+    ///
+    /// Password and file inputs are refused by the page script (`status: refused`), not by a caller
+    /// remembering to ask. The report carries the field's whole UTF-8 length before any cap, so a
+    /// truncated read can say it is a prefix.
+    func requestField(selector: String, timeout: Duration) async -> EngineFieldReport?
+
+    /// Every frame in the current frame tree, or `nil` when this backend cannot enumerate frames.
+    ///
+    /// The main frame is included. Identifiers are opaque and per-document: a navigation replaces
+    /// them, and a caller must treat an old id as absent rather than as an index into a new tree.
+    func requestFrames() -> [EngineFrame]?
+
+    /// The top-viewport offset of a frame's document, accumulated through its parent chain.
+    ///
+    /// CEF's input API addresses the top browser view, while a frame's element box is relative to
+    /// that frame. A click on a frame handle therefore needs this offset added. `nil` means the
+    /// offset could not be measured — a frame that moved or a document that would not answer.
+    func frameOffset(frameID: String, timeout: Duration) async -> EnginePoint?
+
+    /// The frame-addressed form of ``requestPageText(maxBytes:timeout:)``. `nil` frame means the top
+    /// document, exactly as the unaddressed method does.
+    func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText?
+    func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
+    func requestDOMOutline(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
+    func requestElementHandles(frameID: String?, maxHandles: Int, timeout: Duration) async -> EngineElementHandles?
+    func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport?
+    func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
+    func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport?
+    func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport?
+
+    /// Writes one form field's value and reports whether the page kept it.
+    ///
+    /// The write is the platform-level act — set the value, dispatch `input` and `change` once each,
+    /// read it back — not a framework's internal model write. `verified` is therefore about the DOM
+    /// after the events, and a framework that rewrites the field yields `verified: false` rather than
+    /// a false success.
+    func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport?
 
     /// Sends one keyboard event to the page.
     ///
@@ -279,8 +331,45 @@ public protocol EngineTab: AnyObject, Identifiable {
 /// caller that receives a bare string cannot tell "the page is 4 000 characters long" from "we
 /// stopped reading at 4 000", and an agent that believes it has the whole page when it has a prefix
 /// will draw the wrong conclusion from it.
-public struct EnginePageText: Sendable, Equatable {
-    /// The page's text, capped at the requested byte budget.
+/// One document in a tab's frame tree.
+///
+/// The identifier is CEF's opaque, per-document identity. It is stable for the frame's lifetime and
+/// replaced on navigation; it is never an index, so a stale id is reported as absent rather than
+/// silently addressing whatever now occupies that position.
+public struct EngineFrame: Sendable, Equatable {
+    public var id: String
+    public var parentID: String?
+    public var name: String
+    public var url: String
+    public var isMain: Bool
+
+    public init(id: String, parentID: String?, name: String, url: String, isMain: Bool) {
+        self.id = id
+        self.parentID = parentID
+        self.name = name
+        self.url = url
+        self.isMain = isMain
+    }
+}
+
+public struct EnginePageCapture: Sendable, Equatable {
+    public var png: Data
+    /// The document's CSS height, when a full-page capture measured it.
+    public var pageHeight: Int?
+    /// The CSS height actually captured, after the clamp.
+    public var capturedHeight: Int?
+    /// Whether the document was taller than the capture.
+    public var isTruncated: Bool
+
+    public init(png: Data, pageHeight: Int? = nil, capturedHeight: Int? = nil, isTruncated: Bool = false) {
+        self.png = png
+        self.pageHeight = pageHeight
+        self.capturedHeight = capturedHeight
+        self.isTruncated = isTruncated
+    }
+}
+
+public struct EnginePageText: Sendable, Equatable {    /// The page's text, capped at the requested byte budget.
     public var text: String
     /// Whether the page had more text than the budget allowed, so `text` is a prefix.
     ///
@@ -353,6 +442,58 @@ extension EngineTab {
     /// which its wait reports as `pageAnswered == false` rather than as "the selector matched nothing".
     public func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? { nil }
 
+    /// Default: **this backend cannot read a form field**, and says so with `nil`.
+    public func requestField(selector: String, timeout: Duration) async -> EngineFieldReport? { nil }
+
+    /// Default: **this backend cannot write a form field**, and says so with `nil`.
+    public func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? { nil }
+
+    /// Default: **this backend cannot enumerate frames**, and says so with `nil` rather than a
+    /// single fake main frame.
+    public func requestFrames() -> [EngineFrame]? { nil }
+
+    public func frameOffset(frameID: String, timeout: Duration) async -> EnginePoint? { nil }
+
+    public func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+        guard frameID == nil else { return nil }
+        return await requestPageText(maxBytes: maxBytes, timeout: timeout)
+    }
+
+    public func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        guard frameID == nil else { return nil }
+        return await requestDistilledDOM(maxNodes: maxNodes, timeout: timeout)
+    }
+
+    public func requestDOMOutline(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        guard frameID == nil else { return nil }
+        return await requestDOMOutline(maxNodes: maxNodes, timeout: timeout)
+    }
+
+    public func requestElementHandles(frameID: String?, maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
+        guard frameID == nil else { return nil }
+        return await requestElementHandles(maxHandles: maxHandles, timeout: timeout)
+    }
+
+    public func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {
+        guard frameID == nil else { return nil }
+        return await requestElementBox(handle: handle, timeout: timeout)
+    }
+
+    public func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
+        guard frameID == nil else { return nil }
+        return await requestSelectorMatch(selector: selector, timeout: timeout)
+    }
+
+    public func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport? {
+        guard frameID == nil else { return nil }
+        return await requestField(selector: selector, timeout: timeout)
+    }
+
+    public func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
+        guard frameID == nil else { return nil }
+        return await setField(selector: selector, value: value, timeout: timeout)
+    }
+
     /// Default: **this backend cannot send input**, so the event is dropped.
     ///
     /// A no-op rather than a requirement, and the honesty is the point: a backend with no input path
@@ -400,6 +541,11 @@ extension EngineTab {
     /// Default: **this backend has no pixels to give**, and says so with `nil` rather than returning
     /// an empty image that a caller would have to guess about.
     public func capturePNG(timeout: Duration) async -> Data? { nil }
+
+    public func capturePNG(fullPage: Bool, timeout: Duration) async -> EnginePageCapture? {
+        guard !fullPage, let png = await capturePNG(timeout: timeout) else { return nil }
+        return EnginePageCapture(png: png)
+    }
 
     public func beginProgrammaticInput(timeout: Duration) async -> Bool { true }
 
@@ -745,12 +891,15 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
         /// whole report over, so a missing box decodes as *absent* rather than failing the body — the
         /// same reason a page that has no language reports `null` for `lang`.
         public var box: Box?
+        /// The frame that owns this handle, stamped by the engine. `nil` means the top document.
+        public var frameID: String?
 
-        public init(handle: String, role: String, text: String, box: Box?) {
+        public init(handle: String, role: String, text: String, box: Box?, frameID: String? = nil) {
             self.handle = handle
             self.role = role
             self.text = text
             self.box = box
+            self.frameID = frameID
         }
     }
 

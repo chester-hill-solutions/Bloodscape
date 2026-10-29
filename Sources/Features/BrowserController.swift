@@ -58,8 +58,17 @@ public final class BrowserController {
     }
 
     public private(set) var workspace: Workspace {
-        didSet { reconcilePaneFocus() }
+        get { document.workspace }
+        set {
+            guard document.workspace != newValue else { return }
+            document.workspace = newValue
+            reconcilePaneFocus()
+        }
     }
+
+    /// The one workspace every window's controller reads and writes. Shared by reference so a tab
+    /// added in one window exists in the other and one save path owns the document.
+    @ObservationIgnored public let document: WorkspaceDocument
     // Presentation only: the arranged tree remains the source of truth, including while hidden.
     private var focusedPaneSpaceID: SpaceID?
     public let windowID: WindowID
@@ -72,12 +81,34 @@ public final class BrowserController {
     /// addresses *this* window rather than `NSApp.keyWindow` — a panel or the status item can be
     /// key while the person invokes a command, and toggling that window is a different act.
     @ObservationIgnored public private(set) weak var hostWindow: NSWindow?
+    /// Set by the window registry. The red close button on a SwiftUI window does not call
+    /// `cmd.closeWindow`, so the controller reports the AppKit close and the registry decides
+    /// whether it was the last window.
+    @ObservationIgnored public var hostWindowCloseRequest: (() -> Void)?
+    @ObservationIgnored private var hostWindowCloseObserver: NSObjectProtocol?
+    private var isClosingHostWindow = false
+
+    /// Supplied by the window registry. `cmd.newWindow` calls this; a single-window test leaves it
+    /// nil, and the command is then a visible no-op rather than a second controller nobody owns.
+    @ObservationIgnored public var windowCreator: (() -> Void)?
 
     public func attachHostWindow(_ window: NSWindow?) {
         // A view can briefly report `nil` while AppKit re-hosts it — including during a full-screen
         // transition. Keep the last window: it is weak, so a window that really goes away releases
         // itself, and a transition must not erase the command's target halfway through.
-        if let window { hostWindow = window }
+        guard let window, hostWindow !== window else { return }
+        if let hostWindowCloseObserver {
+            NotificationCenter.default.removeObserver(hostWindowCloseObserver)
+        }
+        hostWindow = window
+        hostWindowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isClosingHostWindow else { return }
+                self.hostWindowCloseRequest?()
+            }
+        }
     }
 
     public private(set) var personEditorIntentGeneration: UInt64 = 0
@@ -130,6 +161,28 @@ public final class BrowserController {
     /// same paths (`perform`, `dismissTopmostOverlay`, the Escape monitor) rather than a fourth way.
     public var isShortcutsPresented = false { didSet { if oldValue != isShortcutsPresented { personEditorIntentGeneration &+= 1 } } }
     public var historyQuery = ""
+    /// The import overlay and its dry run. `importProfiles` is scanned once when the overlay opens;
+    /// `importPreview` is the plan the person is looking at, never the thing already written.
+    public var isImportPresented = false { didSet { if oldValue != isImportPresented { personEditorIntentGeneration &+= 1 } } }
+    public private(set) var importProfiles: [BrowserImportProfile] = []
+    public private(set) var selectedImportProfileID: String?
+    public private(set) var importPreview: BrowserImportPreview?
+    public private(set) var importResult: BrowserImportResult?
+    public private(set) var importError: String?
+    /// The profile switcher overlay and its new-profile draft. Each profile gets its own engine
+    /// request context, so switching is a change of identity, not a rename of the current space.
+    public var isProfileSwitcherPresented = false { didSet { if oldValue != isProfileSwitcherPresented { personEditorIntentGeneration &+= 1 } } }
+    public var profileDraftName = ""
+    public private(set) var profileError: String?
+    /// Space management and folder naming. Renames are explicit drafts so an empty or duplicate
+    /// title is refused before the model is touched.
+    public var isSpaceManagerPresented = false { didSet { if oldValue != isSpaceManagerPresented { personEditorIntentGeneration &+= 1 } } }
+    public var spaceRenameDraft = ""
+    public private(set) var renamingSpaceID: SpaceID?
+    public private(set) var spaceManagerError: String?
+    public var isFolderRenamePresented = false { didSet { if oldValue != isFolderRenamePresented { personEditorIntentGeneration &+= 1 } } }
+    public var folderRenameDraft = ""
+    public private(set) var renamingFolderID: FolderID?
     public var statusMessage: String?
     public private(set) var workspaceRecoveryMessage: String?
     public private(set) var workspaceRecoveryURL: URL?
@@ -205,6 +258,19 @@ public final class BrowserController {
         isEnabled: false, isListening: false, port: 0, sessionCount: 0, tokenHex: nil
     )
 
+    /// The last measured CDP attachment state. CDP is the unmediated path, so the UI needs to know
+    /// whether it is on and whether a client is actually attached.
+    public private(set) var cdpStatus = CDPAttachmentSnapshot.off
+
+    /// The four-state honesty summary, for the cooperation panel.
+    public var cdpFallbackState: CDPFallbackState {
+        cdpStatus.fallbackState(mcpSessionCount: agentStatus.sessionCount)
+    }
+
+    public var cdpWarning: String? {
+        cdpStatus.warning(mcpSessionCount: agentStatus.sessionCount)
+    }
+
     /// The token, held only until the person acknowledges it.
     ///
     /// "Shown once" is a promise about *the browser*, not about a dialog: the token is never written
@@ -234,6 +300,17 @@ public final class BrowserController {
             revealedAgentToken = next.tokenHex
         }
         agentStatus = next
+        cdpStatus = surface.cdpStatus
+    }
+
+    /// Re-reads the kernel's CDP attachment table. Called by the cooperation panel on a timer while
+    /// CDP is on; the app's own capture path opens no TCP connection, so any count is external.
+    public func refreshCDPAttachments() {
+        guard let surface = agentSurface else {
+            cdpStatus = .off
+            return
+        }
+        cdpStatus = surface.cdpStatus
     }
 
     /// Turns the tier-2 listener on or off, persisting the choice.
@@ -280,6 +357,22 @@ public final class BrowserController {
     /// so the composition root walks the seam by handing the surface *this* object, not the model.
     public let agentActivity = AgentActivityModel()
     public let personTurns: PersonTurnModel
+
+    /// The redacted support export and the opt-in local crash store. Nil in tests and headless
+    /// builds, where there is no support directory to write to.
+    public let diagnostics: DiagnosticsService?
+    public internal(set) var diagnosticsExportMessage: String?
+    public internal(set) var diagnosticsExportURL: URL?
+    public var isExportingDiagnostics = false
+
+    /// The durable per-page chats. The router is runtime state; the store persists non-private
+    /// sessions. Selecting a tab selects that tab's thread, so the Agent work panel is per-page
+    /// without a second chat surface.
+    public internal(set) var pageSessionRouter: PageSessionRouter
+    /// The last failure while reading or writing the page-session archive, so a failed save is
+    /// visible rather than a silent loss of chats.
+    public internal(set) var pageSessionError: String?
+    let pageSessionStore: PageSessionStore?
     @ObservationIgnored var personContextRequestGeneration: UInt64 = 0
     public let agentReadiness = AgentReadinessModel()
     public var agentSetupClient: AgentSetupClient? {
@@ -291,6 +384,11 @@ public final class BrowserController {
     public private(set) var keptPersonAnswerIDs: Set<String> = []
     public let cooperation = CooperationModel()
     public var isCooperationPresented = false { didSet { if oldValue != isCooperationPresented { personEditorIntentGeneration &+= 1 } } }
+    /// The session whose activity the Agent work panel is focused on, or `nil` for every session.
+    ///
+    /// A person action sets this: clicking a connected agent in the sidebar. It is deliberately not
+    /// persisted, and clearing it is what the panel's "Show all" does.
+    public var agentActivityFocusSessionID: String?
     /// Whether the Agent section's setup form is open. Session-scoped: the first-run card opens it
     /// once, and a connection collapses it because the surface is then about work.
     public var isAgentSetupExpanded = false
@@ -543,6 +641,112 @@ public final class BrowserController {
         }
     }
 
+    // MARK: Import from another browser
+
+    /// Scans the known browser roots and opens the dry-run panel. Nothing is written here.
+    public func beginBrowserImport() {
+        importResult = nil
+        importError = nil
+        importProfiles = BrowserImportReader.profiles()
+        if let first = importProfiles.first {
+            selectedImportProfileID = first.id
+            refreshBrowserImportPreview()
+        } else {
+            selectedImportProfileID = nil
+            importPreview = nil
+            importError = "No Chrome, Chromium, Brave or Edge profile with bookmarks or history was found."
+        }
+        isImportPresented = true
+    }
+
+    public func selectImportProfile(_ id: String) {
+        selectedImportProfileID = id
+        importResult = nil
+        refreshBrowserImportPreview()
+    }
+
+    /// Recomputes the dry run against the current workspace and history. Called when the profile
+    /// changes and before an import, so the counts a person sees are the counts the write uses.
+    public func refreshBrowserImportPreview() {
+        guard let id = selectedImportProfileID,
+              let profile = importProfiles.first(where: { $0.id == id }) else {
+            importPreview = nil
+            return
+        }
+        importPreview = BrowserImportReader.preview(
+            profile: profile, workspace: workspace, history: history
+        )
+    }
+
+    /// Applies exactly the preview: only new URLs, never an overwrite of an existing bookmark or
+    /// history entry. The counts reported back include the duplicates that were skipped.
+    public func applyBrowserImport() {
+        guard let preview = importPreview else { return }
+        applyBrowserImport(preview)
+    }
+
+    /// Applies one already-computed preview. Extracted so a test can exercise the write path
+    /// without scanning the person's real browser profiles.
+    public func applyBrowserImport(_ preview: BrowserImportPreview) {
+        importError = nil
+
+        var spaceID: SpaceID?
+        var importedBookmarks = 0
+        if !preview.newBookmarks.isEmpty {
+            guard let newSpace = workspace.addSpace(
+                title: "Imported Bookmarks",
+                profileID: defaultProfileID,
+                to: windowID
+            ) else {
+                importError = "Could not create a space for the imported bookmarks."
+                return
+            }
+            spaceID = newSpace
+            workspace.updateSpace(newSpace) { space in
+                for bookmark in preview.newBookmarks {
+                    let item = SidebarItem(
+                        content: .tab(TabContent(url: bookmark.url)),
+                        customTitle: bookmark.title.isEmpty ? nil : bookmark.title
+                    )
+                    space.append(item, to: .topApp)
+                }
+            }
+            importedBookmarks = preview.newBookmarks.count
+        }
+
+        var importedHistory = 0
+        for entry in preview.newHistory {
+            if history.record(
+                entry.url,
+                title: entry.title,
+                profileID: defaultProfileID,
+                at: entry.visitedAt
+            ) {
+                importedHistory += 1
+            }
+        }
+        if importedHistory > 0 {
+            do {
+                try history.save()
+            } catch {
+                importError = "History was imported but could not be saved: \(error)"
+            }
+        }
+
+        persist()
+        importResult = BrowserImportResult(
+            importedBookmarks: importedBookmarks,
+            importedHistory: importedHistory,
+            skippedBookmarks: preview.duplicateBookmarkCount,
+            skippedHistory: preview.duplicateHistoryCount,
+            spaceID: spaceID
+        )
+        if let spaceID {
+            select(space: spaceID)
+        }
+        note("Imported \(importedBookmarks) bookmark(s) and \(importedHistory) history row(s)")
+    }
+
     /// Drops every archived entry. The view confirms first; the command opens the archive with the
     /// confirmation raised, so a stray menu click cannot erase the archive silently.
     public func clearArchive() {
@@ -573,6 +777,9 @@ public final class BrowserController {
     private var backgroundHostWindow: NSWindow?
     private var backgroundHost: NSView?
     private var tabsByItem: [SidebarItemID: any EngineTab] = [:]
+    /// The frame that owns each element handle, recorded when a frame-scoped element read returns it.
+    /// A click uses this to re-enter the same document; a top-frame handle has no entry and needs none.
+    private var handleFrames: [String: String] = [:]
     private var itemByTab: [EngineTabID: SidebarItemID] = [:]
 
     /// Which agent session opened each tab, **in memory**.
@@ -602,6 +809,54 @@ public final class BrowserController {
 
     public init(
         engine: any EngineApplication,
+        document: WorkspaceDocument,
+        windowID: WindowID,
+        store: WorkspaceStore? = nil,
+        history: HistoryStore? = nil,
+        downloads: DownloadStore? = nil,
+        settings: SettingsStore? = nil,
+        conversationStore: ConversationStore? = nil,
+        commandUsageStore: CommandUsageStore? = nil,
+        pageSessionStore: PageSessionStore? = nil,
+        diagnostics: DiagnosticsService? = nil
+    ) {
+        // Read before any `self` access so the blocklist can be compiled in the initialiser
+        // rather than lazily — the first navigation can arrive before the first run loop tick.
+        let loadedSettings = settings?.settings ?? .default
+
+        self.engine = engine
+        self.document = document
+        self.windowID = windowID
+        self.store = store
+        self.settingsStore = settings
+        self.settings = loadedSettings
+        self.personTurns = PersonTurnModel(store: conversationStore)
+        self.pageSessionStore = pageSessionStore
+        self.diagnostics = diagnostics
+        if let pageSessionStore, let archive = try? pageSessionStore.load() {
+            self.pageSessionRouter = PageSessionRouter(sessions: archive.sessions)
+        } else {
+            self.pageSessionRouter = PageSessionRouter()
+        }
+        self.commandUsageStore = commandUsageStore
+        self.commandUsage = commandUsageStore?.load() ?? .empty
+        self.history = history ?? HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        self.downloads = downloads ?? DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
+        self.defaultProfileID = document.workspace.defaultProfileID
+            ?? engine.makeProfile(name: "Default", incognito: false)
+        self.filterList = Self.compileFilter(settings: loadedSettings)
+        // Both, from one value: the bar starts showing the window's tab, and that write is *ours*, so a
+        // later automatic refresh is allowed to replace it. Setting only `omniboxText` would make the
+        // bar look permanently dirty and freeze every automatic update (G8).
+        let initialOmnibox = Omnibox.displayString(for: document.workspace.window(windowID)?.activeItem.flatMap(\.url))
+        self.omniboxText = initialOmnibox
+        self.lastProgrammaticOmniboxWrite = initialOmnibox
+    }
+
+    /// Single-window call sites and tests keep the value-shaped initializer; it creates the one
+    /// document that controller will own. Multi-window composition passes a shared `document`.
+    public convenience init(
+        engine: any EngineApplication,
         workspace: Workspace,
         windowID: WindowID,
         store: WorkspaceStore? = nil,
@@ -609,32 +864,16 @@ public final class BrowserController {
         downloads: DownloadStore? = nil,
         settings: SettingsStore? = nil,
         conversationStore: ConversationStore? = nil,
-        commandUsageStore: CommandUsageStore? = nil
+        commandUsageStore: CommandUsageStore? = nil,
+        pageSessionStore: PageSessionStore? = nil,
+        diagnostics: DiagnosticsService? = nil
     ) {
-        // Read before any `self` access so the blocklist can be compiled in the initialiser
-        // rather than lazily — the first navigation can arrive before the first run loop tick.
-        let loadedSettings = settings?.settings ?? .default
-
-        self.engine = engine
-        self.workspace = workspace
-        self.windowID = windowID
-        self.store = store
-        self.settingsStore = settings
-        self.settings = loadedSettings
-        self.personTurns = PersonTurnModel(store: conversationStore)
-        self.commandUsageStore = commandUsageStore
-        self.commandUsage = commandUsageStore?.load() ?? .empty
-        self.history = history ?? HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null"))
-        self.downloads = downloads ?? DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null"))
-        self.defaultProfileID = workspace.defaultProfileID
-            ?? engine.makeProfile(name: "Default", incognito: false)
-        self.filterList = Self.compileFilter(settings: loadedSettings)
-        // Both, from one value: the bar starts showing the window's tab, and that write is *ours*, so a
-        // later automatic refresh is allowed to replace it. Setting only `omniboxText` would make the
-        // bar look permanently dirty and freeze every automatic update (G8).
-        let initialOmnibox = Omnibox.displayString(for: workspace.window(windowID)?.activeItem.flatMap(\.url))
-        self.omniboxText = initialOmnibox
-        self.lastProgrammaticOmniboxWrite = initialOmnibox
+        self.init(
+            engine: engine, document: WorkspaceDocument(workspace), windowID: windowID,
+            store: store, history: history, downloads: downloads, settings: settings,
+            conversationStore: conversationStore, commandUsageStore: commandUsageStore,
+            pageSessionStore: pageSessionStore, diagnostics: diagnostics
+        )
     }
 
     // MARK: The omnibox write path
@@ -933,6 +1172,7 @@ public final class BrowserController {
         if let existing = panes.first(where: { $0.itemID == itemID && $0.id != target }) {
             workspace.updateSpace(spaceID) { $0.activePaneID = existing.id }
             syncOmnibox(itemID: itemID, origin: .person)
+            activatePageSession(for: itemID)
             return
         }
 
@@ -944,12 +1184,14 @@ public final class BrowserController {
             space.activePaneID = target
         }
         syncOmnibox(itemID: itemID, origin: .person)
+        activatePageSession(for: itemID)
     }
 
     public func activate(pane paneID: PaneID) {
         guard let spaceID = activeSpace?.id else { return }
         workspace.updateSpace(spaceID) { $0.activePaneID = paneID }
         syncOmnibox(itemID: activePane?.itemID, origin: .person)
+        activatePageSession(for: activePane?.itemID)
     }
 
     /// Activates the pane a click at `point` (in **window** coordinates) landed in.
@@ -1304,6 +1546,9 @@ public final class BrowserController {
             isUpdatePresented = true
             checkForUpdates()
 
+        case "cmd.exportDiagnostics":
+            Task { await exportDiagnostics() }
+
         // The cheat-sheet is opened as its own overlay rather than routed through the palette, and
         // its contents are generated (`CommandCatalog.shortcutSheet`) so this case only shows it —
         // there is nothing here to keep in step with the bindings.
@@ -1325,6 +1570,9 @@ public final class BrowserController {
         // case here, ⌘K would list Quit and claim it was not built.
         case "cmd.quit":
             NSApp.terminate(nil)
+
+        case "cmd.closeWindow":
+            _ = closeWindow()
 
         // Minimize was shadowing a *working* SwiftUI item with an inert one: SwiftUI's Window menu
         // already offers it (⌘M), and our File-menu declaration comes first, so ours won the key and
@@ -1439,12 +1687,20 @@ public final class BrowserController {
                 note("Nothing to redo")
             }
 
+        case "cmd.newWindow":
+            windowCreator?()
+
         case "cmd.newSpace":
             newSpace()
         case "cmd.newIncognitoWindow":
             newPrivateSpace()
         case "cmd.nextSpace": cycleSpace(by: 1)
         case "cmd.previousSpace": cycleSpace(by: -1)
+        case "cmd.newFolder": newFolder()
+        case "cmd.collapseAllFolders": collapseAllFolders()
+        case "cmd.expandAllFolders": expandAllFolders()
+        case "cmd.manageSpaces": openSpaceManager()
+        case "cmd.renameSpace": openSpaceManager(focusActive: true)
 
         case "cmd.toggleSidebar":
             isSidebarVisible.toggle()
@@ -1497,6 +1753,12 @@ public final class BrowserController {
         case "cmd.viewHistory":
             historyQuery = ""
             isHistoryPresented = true
+
+        case "cmd.importFromBrowser":
+            beginBrowserImport()
+
+        case "cmd.newProfile", "cmd.changeProfile":
+            openProfileSwitcher()
 
         case "cmd.viewDownloads":
             isDownloadsPresented = true
@@ -1957,7 +2219,256 @@ public final class BrowserController {
         note("Created Space \(count + 1)")
     }
 
-    /// Opens (or reuses) the private space.
+    // MARK: Window lifecycle
+
+    /// What closing this controller's window did.
+    public enum WindowCloseOutcome: Equatable {
+        /// A window was removed; another window (or the app's window registry) remains.
+        case closed(WindowID)
+        /// This was the last window, so the app was asked to quit rather than left windowless.
+        case quitRequested
+    }
+
+    /// Closes **this** window, not the active tab.
+    ///
+    /// With one window this asks the app to quit — the alternative is an app with no window and no
+    /// New Window command yet. With more than one, only this window leaves; its tabs are archived
+    /// first, so closing a window is recoverable and never looks like a tab close.
+    ///
+    /// `terminate` is injectable so the model-level test can prove the decision without quitting
+    /// the test runner.
+    @discardableResult
+    public func closeWindow(terminate: () -> Void = { NSApp.terminate(nil) }) -> WindowCloseOutcome {
+        persist()
+        guard workspace.windows.count > 1 else {
+            terminate()
+            return .quitRequested
+        }
+        guard let closing = workspace.windows.first(where: { $0.id == windowID }) else {
+            return .quitRequested
+        }
+
+        // A window's tabs leave the model with the window; archive them so the command is not a
+        // silent destroy. A private space is deliberately excluded: its URLs must not reach the
+        // persisted archive, exactly as closing a private tab does not archive it.
+        for space in closing.spaces where !isPrivateProfile(space.profileID) {
+            for item in space.allItems {
+                workspace.archive.append(ArchivedItem(item: item))
+            }
+        }
+        for itemID in closing.allItems.map(\.id) {
+            tabsByItem[itemID]?.close()
+            tabsByItem[itemID] = nil
+            itemByTab = itemByTab.filter { $0.value != itemID }
+        }
+        workspace.windows.removeAll { $0.id == windowID }
+        persist()
+        // The observer would otherwise call back into the registry from the close we initiated.
+        isClosingHostWindow = true
+        hostWindow?.close()
+        isClosingHostWindow = false
+        return .closed(windowID)
+    }
+
+    /// Profiles the person can switch to. The agent's dedicated profile is deliberately excluded:
+    /// it is a boundary, not an identity the person browses in.
+    public var switchableProfiles: [Profile] {
+        workspace.profiles.filter { !$0.isAgentProfile }
+    }
+
+    public var activeProfileID: EngineProfileID? {
+        window?.activeSpace?.profileID
+    }
+
+    public func openProfileSwitcher() {
+        profileDraftName = ""
+        profileError = nil
+        isProfileSwitcherPresented = true
+    }
+
+    /// Switches to a profile by selecting one of its spaces in this window, creating a space when the
+    /// profile has none. It never changes the current space's profile, because that would move the
+    /// tabs a person is already working in to a different identity.
+    public func switchToProfile(_ profileID: EngineProfileID) {
+        guard let profile = workspace.profile(profileID), !profile.isAgentProfile else { return }
+        if let space = window?.spaces.first(where: { $0.profileID == profileID }) {
+            select(space: space.id)
+        } else {
+            let space = Space(title: profile.name, profileID: profileID)
+            guard workspace.updateWindow(windowID, { $0.spaces.append(space) }) else { return }
+            select(space: space.id)
+            persist()
+        }
+        isProfileSwitcherPresented = false
+        note("Switched to \(profile.name)")
+    }
+
+    /// Creates a profile with its own stable storage identity and a space in this window.
+    public func createProfile() {
+        let name = profileDraftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            profileError = "A profile needs a name."
+            return
+        }
+        guard !workspace.profiles.contains(where: {
+            $0.name.caseInsensitiveCompare(name) == .orderedSame
+        }) else {
+            profileError = "A profile named \(name) already exists."
+            return
+        }
+
+        // The engine is addressed by `storageID`, not the display name: a later rename must not move
+        // the profile's cookies to a different directory.
+        let storageID = UUID().uuidString.lowercased()
+        let engineID = engine.makeProfile(name: storageID, incognito: false)
+        workspace.profiles.append(
+            Profile(id: engineID, name: name, storageID: storageID)
+        )
+        let space = Space(title: name, profileID: engineID)
+        guard workspace.updateWindow(windowID, { $0.spaces.append(space) }) else {
+            profileError = "Could not add a space for the new profile."
+            return
+        }
+        select(space: space.id)
+        persist()
+        profileDraftName = ""
+        profileError = nil
+        isProfileSwitcherPresented = false
+        note("Created profile \(name)")
+    }
+
+    /// Creates a folder in the active space. If the active tab is unpinned, it becomes the folder's
+    /// first member, so the command produces something useful rather than an empty heading.
+    public func newFolder() {
+        guard let spaceID = activeSpace?.id else { return }
+        let activeItemID = activePane?.itemID
+        var created: FolderID?
+        workspace.updateSpace(spaceID) { space in
+            let folderID = space.addFolder(title: "New Folder", tier: .unpinned)
+            created = folderID
+            if let activeItemID, space.tier(of: activeItemID) == .unpinned {
+                _ = space.move(activeItemID, toFolder: folderID)
+            }
+        }
+        guard created != nil else { return }
+        persist()
+        note("Created folder")
+    }
+
+    public func toggleFolder(_ id: FolderID) {
+        guard let spaceID = activeSpace?.id else { return }
+        workspace.updateSpace(spaceID) { $0.toggleFolder(id) }
+        persist()
+    }
+
+    public func deleteFolder(_ id: FolderID) {
+        guard let spaceID = activeSpace?.id else { return }
+        workspace.updateSpace(spaceID) { _ = $0.removeFolder(id) }
+        persist()
+        note("Removed folder")
+    }
+
+    public func collapseAllFolders() {
+        guard let spaceID = activeSpace?.id else { return }
+        workspace.updateSpace(spaceID) { $0.setAllFoldersCollapsed(true) }
+        persist()
+        note("Collapsed all folders")
+    }
+
+    public func expandAllFolders() {
+        guard let spaceID = activeSpace?.id else { return }
+        workspace.updateSpace(spaceID) { $0.setAllFoldersCollapsed(false) }
+        persist()
+        note("Expanded all folders")
+    }
+
+    public func move(itemID: SidebarItemID, toFolder folderID: FolderID) {
+        guard let spaceID = workspace.spaceContaining(item: itemID)?.id else { return }
+        workspace.updateSpace(spaceID) { _ = $0.move(itemID, toFolder: folderID) }
+        persist()
+    }
+
+    public func removeFromFolder(_ itemID: SidebarItemID) {
+        guard let spaceID = workspace.spaceContaining(item: itemID)?.id else { return }
+        workspace.updateSpace(spaceID) { $0.removeFromFolder(itemID) }
+        persist()
+    }
+
+    public func beginFolderRename(_ id: FolderID) {
+        guard let folder = activeSpace?.folder(id) else { return }
+        renamingFolderID = id
+        folderRenameDraft = folder.title
+        isFolderRenamePresented = true
+    }
+
+    public func commitFolderRename() {
+        guard let id = renamingFolderID, let spaceID = activeSpace?.id else { return }
+        let title = folderRenameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        workspace.updateSpace(spaceID) { _ = $0.renameFolder(id, to: title) }
+        persist()
+        renamingFolderID = nil
+        isFolderRenamePresented = false
+    }
+
+    // MARK: Space management
+
+    public func openSpaceManager(focusActive: Bool = false) {
+        spaceManagerError = nil
+        if focusActive, let activeSpace {
+            renamingSpaceID = activeSpace.id
+            spaceRenameDraft = activeSpace.title
+        } else {
+            renamingSpaceID = nil
+            spaceRenameDraft = ""
+        }
+        isSpaceManagerPresented = true
+    }
+
+    public func beginRenameSpace(_ id: SpaceID) {
+        guard let space = workspace.space(id) else { return }
+        renamingSpaceID = id
+        spaceRenameDraft = space.title
+        spaceManagerError = nil
+    }
+
+    public func cancelSpaceRename() {
+        renamingSpaceID = nil
+        spaceRenameDraft = ""
+        spaceManagerError = nil
+    }
+
+    public func commitSpaceRename() {
+        guard let id = renamingSpaceID else { return }
+        let title = spaceRenameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else {
+            spaceManagerError = "A space needs a name."
+            return
+        }
+        guard workspace.windows.contains(where: { $0.spaces.contains { $0.id == id } }) else {
+            spaceManagerError = "That space no longer exists."
+            return
+        }
+        guard workspace.updateSpace(id, { $0.title = title }) else {
+            spaceManagerError = "Could not rename that space."
+            return
+        }
+        persist()
+        renamingSpaceID = nil
+        spaceRenameDraft = ""
+        spaceManagerError = nil
+        note("Renamed space to \(title)")
+    }
+
+    public func moveSpace(_ id: SpaceID, by delta: Int) {
+        guard let windowIndex = workspace.windows.firstIndex(where: { $0.id == windowID }),
+              let index = workspace.windows[windowIndex].spaces.firstIndex(where: { $0.id == id }) else { return }
+        let destination = index + delta
+        guard destination >= 0, destination < workspace.windows[windowIndex].spaces.count else { return }
+        let space = workspace.windows[windowIndex].spaces.remove(at: index)
+        workspace.windows[windowIndex].spaces.insert(space, at: destination)
+        persist()
+    }
     ///
     /// A private space is a space whose profile is **incognito**: the engine gives it an in-memory
     /// request context, so its cookies, storage and history are gone at quit. This is the
@@ -2030,6 +2541,7 @@ public final class BrowserController {
         // exactly the tell that nothing switched.
         syncOmnibox(itemID: activePane?.itemID, origin: .person)
         persist()
+        activatePageSession(for: activePane?.itemID)
         if let profile = workspace.space(spaceID)?.profileID {
             report(.spaceChanged(SpaceChangedEvent(windowID: windowID, spaceID: spaceID, profileID: profile)))
         }
@@ -2355,6 +2867,9 @@ public final class BrowserController {
         copy.profiles.removeAll { privateProfileIDs.contains($0.id) }
         return copy
     }
+
+    /// The composition root's one save hook, for a window that was just created.
+    public func persistNow() { persist() }
 
     private func persist() {
         guard let store else { return }
@@ -2821,6 +3336,9 @@ extension BrowserController: EngineTabDelegate {
             if cooperation.sharedTabs[itemID] != nil {
                 cooperation.documentChanged(itemID: itemID)
             }
+            // A shared page snapshot describes one document. A navigation replaces it, so every
+            // snapshot of this tab becomes historical rather than silently claiming to be current.
+            _ = invalidateSharedContexts(forTab: itemID, currentDocumentVersion: tab.documentVersion)
             if agentCursor?.itemID == itemID { agentCursor = nil }
             if agentLastActedItemID == itemID { agentLastActedItemID = nil }
         }
@@ -2962,6 +3480,10 @@ extension BrowserController: EngineTabDelegate {
         if isSettingsPresented { isSettingsPresented = false; return true }
         if isHistoryPresented { isHistoryPresented = false; return true }
         if isDownloadsPresented { isDownloadsPresented = false; return true }
+        if isImportPresented { isImportPresented = false; return true }
+        if isProfileSwitcherPresented { isProfileSwitcherPresented = false; return true }
+        if isSpaceManagerPresented { isSpaceManagerPresented = false; return true }
+        if isFolderRenamePresented { isFolderRenamePresented = false; return true }
         if isArchivePresented { isArchivePresented = false; return true }
         if isAgentWorkPresented { closeAgentWorkPanel(); return true }
         // The agent surface is a sidebar section, not an overlay, so it is collapsed last: Escape
@@ -3097,7 +3619,9 @@ extension BrowserController {
         downloads: DownloadStore,
         settings: SettingsStore?,
         conversationStore: ConversationStore? = nil,
-        commandUsageStore: CommandUsageStore? = nil
+        commandUsageStore: CommandUsageStore? = nil,
+        pageSessionStore: PageSessionStore? = nil,
+        diagnostics: DiagnosticsService? = nil
     ) -> BrowserController {
         // A **placeholder** identity, deliberately: `bootstrap` needs *an* id, but a real engine
         // profile can only be minted from the profile's *name*, which is a property of the model. Both
@@ -3126,7 +3650,8 @@ extension BrowserController {
             let controller = BrowserController(
                 engine: engine, workspace: workspace, windowID: windowID,
                 store: startup.store, history: history, downloads: downloads, settings: settings,
-                conversationStore: conversationStore, commandUsageStore: commandUsageStore
+                conversationStore: conversationStore, commandUsageStore: commandUsageStore,
+                pageSessionStore: pageSessionStore, diagnostics: diagnostics
             )
             controller.statusMessage = startup.notice
             controller.workspaceRecoveryMessage = startup.recoveryURL == nil ? nil : startup.notice
@@ -3270,8 +3795,20 @@ extension BrowserController {
     /// launch, and a profile the engine cannot name is left exactly as it is rather than guessed at.
     static func alignProfiles(_ workspace: inout Workspace, with engine: any EngineApplication) {
         var minted: [EngineProfileID: EngineProfileID] = [:]
+        let defaultProfileID = workspace.defaultProfileID
         for profile in workspace.profiles {
-            minted[profile.id] = engine.makeProfile(name: profile.name, incognito: profile.isIncognito)
+            // The default profile keeps the engine's global storage. Every other persistent profile
+            // is addressed by its **storageID**, not its display name, so renaming it cannot move
+            // its cookies to a different directory.
+            let engineName: String
+            if profile.isAgentProfile {
+                engineName = profile.name
+            } else if profile.id == defaultProfileID {
+                engineName = "Default"
+            } else {
+                engineName = profile.storageID
+            }
+            minted[profile.id] = engine.makeProfile(name: engineName, incognito: profile.isIncognito)
         }
         guard !minted.isEmpty else { return }
 
@@ -3447,10 +3984,25 @@ extension BrowserController: AgentActionPerforming {
         agentTabSessions[itemID] = sessionID
     }
 
-    /// Closes the tabs a session opened — through the same path a person's close takes, so they are
-    /// archived rather than destroyed — **without changing what the person is looking at**.
+    /// A transport ended. Its page-session attachments end with it; the tabs it opened do not.
     ///
-    /// The rules are `agentCloseTab`'s, applied per tab: the last-pane rule binds only the space on
+    /// H5's whole point: a tab is owned by its page session, not by the shell command that opened it.
+    /// Dropping the transport attribution is what lets the next connection read the same tab —
+    /// `validateAgentOperation` would otherwise answer `foreignSession` for a session that is gone.
+    /// Nothing is closed and nothing is archived; the person's close still takes the normal path.
+    public func agentDetachSession(sessionID: String) {
+        pageSessionRouter.detach(transportID: sessionID)
+        for itemID in agentTabSessions.filter({ $0.value == sessionID }).map(\.key) {
+            agentTabSessions[itemID] = nil
+        }
+    }
+
+    /// Closes the tabs a page session opened — through the same path a person's close takes, so they
+    /// are archived rather than destroyed — **without changing what the person is looking at**.
+    ///
+    /// This is now the **explicit page-session close**, not the transport-disconnect path: a
+    /// disconnect calls ``agentDetachSession(sessionID:)`` and leaves the tabs alone (H5). The rules
+    /// here are `agentCloseTab`'s, applied per tab: the last-pane rule binds only the space on
     /// screen, and the pane the person is actually looking at is never closed at all. The second rule
     /// is stronger than the last-pane rule and exists because reclaim is *not* the person's action:
     /// emptying the agent's background space is the common case and is allowed, but closing the tab in
@@ -3573,9 +4125,82 @@ extension BrowserController: AgentActionPerforming {
         guard let agentSpace = agentSpaceID, workspace.space(agentSpace) != nil else {
             throw AgentActionError.noAgentSpace
         }
-        guard var restored = agentClosedTabs[agentClosedTabsKey]?.popLast() else {
+        guard let last = agentClosedTabs[agentClosedTabsKey]?.last else {
             throw AgentActionError.nothingToRestore
         }
+        guard let restored = restoreClosedAgentTab(last.id, sessionID: agentClosedTabsKey) else {
+            throw AgentActionError.restoreFailed
+        }
+        return restored
+    }
+
+    /// The tabs a session closed, newest first, for the person-facing Agent section.
+    ///
+    /// These are the session's in-memory undo rows, separate from `workspace.archive`: a non-private
+    /// close may also write the tab to the persisted archive, and this list keeps the restore shortcut
+    /// in one place. The section offers both actions explicitly — restore now, or keep it archived.
+    public func closedAgentTabs(for sessionID: String) -> [SidebarItem] {
+        (agentClosedTabs[sessionID] ?? []).reversed()
+    }
+
+    /// Sessions that still own at least one closed-tab row, connected or not.
+    ///
+    /// The rows are in memory, so a disconnected session can leave them behind. Keeping the list
+    /// addressable is what lets the person restore or archive them without the agent being online.
+    public var closedAgentTabSessionIDs: [String] {
+        agentClosedTabs.filter { !$0.value.isEmpty }.keys.sorted()
+    }
+
+    /// The label for a session's closed-tab group, including one that has disconnected.
+    public func agentSessionName(for sessionID: String) -> String {
+        agentActivity.sessions.first { $0.id == sessionID }?.name
+            ?? agentActivity.knownSessionNames[sessionID]
+            ?? "Disconnected agent"
+    }
+
+    /// Restores one tab a session closed, without consuming a different entry.
+    ///
+    /// The agent tool path restores the *last* closed tab; the person's section can point at any row,
+    /// so the stack is searched by identity rather than popped. Returns whether the tab came back.
+    @discardableResult
+    public func restoreAgentClosedTab(_ itemID: SidebarItemID, sessionID: String) -> Bool {
+        restoreClosedAgentTab(itemID, sessionID: sessionID) != nil
+    }
+
+    /// Keeps one agent-closed tab in the persisted archive and clears its in-memory row.
+    ///
+    /// The close path already archives a non-private close, so this action is often a *confirmation*
+    /// rather than a move: it keeps exactly one entry, clears the stale browser handle the close path
+    /// left behind, and removes the tab from this session's in-memory undo list. A private close has no
+    /// archive entry, and this is the explicit act that writes one.
+    public func archiveAgentClosedTab(_ itemID: SidebarItemID, sessionID: String) {
+        guard let index = agentClosedTabs[sessionID]?.lastIndex(where: { $0.id == itemID }) else {
+            note("That closed tab is no longer available")
+            return
+        }
+        var item = agentClosedTabs[sessionID]!.remove(at: index)
+        if case .tab(var content) = item.content {
+            content.engineTabID = nil
+            item.content = .tab(content)
+        }
+        // The close path may already have written this entry to the archive. Keep one entry and
+        // clear the stale browser handle rather than appending a duplicate.
+        if let archived = workspace.archive.firstIndex(where: { $0.id == itemID }) {
+            workspace.archive[archived].item = item
+            note("Already archived — kept one entry")
+        } else {
+            workspace.archive.append(ArchivedItem(item: item))
+            note("Archived “\(displayTitle(for: item))”")
+        }
+        persist()
+    }
+
+    private func restoreClosedAgentTab(_ itemID: SidebarItemID, sessionID: String) -> AgentRestoredTab? {
+        guard let agentSpace = agentSpaceID, workspace.space(agentSpace) != nil else { return nil }
+        guard let index = agentClosedTabs[sessionID]?.lastIndex(where: { $0.id == itemID }) else {
+            return nil
+        }
+        var restored = agentClosedTabs[sessionID]!.remove(at: index)
         // A restored tab has no live browser any more; drop the stale engine handle so nothing tries
         // to address a browser that was torn down with the pane.
         if case .tab(var content) = restored.content {
@@ -3586,14 +4211,19 @@ extension BrowserController: AgentActionPerforming {
             space.append(restored, to: .unpinned)
             space.addPane(showing: restored.id)
         }
-        guard placed else { throw AgentActionError.restoreFailed }
+        guard placed else {
+            agentClosedTabs[sessionID, default: []].insert(restored, at: index)
+            return nil
+        }
+        // A restore means the tab is open again, so it must not also sit in the archive. The close
+        // path may have written it there (a non-private close does), and leaving both would make the
+        // same page look open and archived at once.
+        workspace.archive.removeAll { $0.id == itemID }
         persist()
         // The caller may act on it immediately; give it a browser in the offscreen host exactly as
         // `open_tab` does, so restore does not hand back an id that cannot be read or driven yet.
         ensureTab(for: restored.id)
-        if let sessionID = AgentOperationContext.current?.sessionID {
-            agentAttributeTab(restored.id, toSession: sessionID)
-        }
+        if !sessionID.isEmpty { agentAttributeTab(restored.id, toSession: sessionID) }
         return AgentRestoredTab(itemID: restored.id)
     }
 
@@ -3737,6 +4367,15 @@ extension BrowserController: AgentNavigationObserving {
         selector: String,
         timeout: Duration
     ) async throws -> SelectorObservation {
+        try await agentWaitForSelector(itemID: itemID, frameID: nil, selector: selector, timeout: timeout)
+    }
+
+    public func agentWaitForSelector(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        timeout: Duration
+    ) async throws -> SelectorObservation {
         guard let item = workspace.item(itemID) else { throw AgentWaitError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         // The same scope rule as the acting verbs and the page read (SR-2): a wait is an observation of a
@@ -3747,6 +4386,10 @@ extension BrowserController: AgentNavigationObserving {
         // this capability does not include making the browser fetch anything. There is genuinely nothing to
         // ask until a person or a `navigate` has displayed it.
         guard let tab = tabsByItem[itemID] else { throw AgentWaitError.noBrowser(itemID) }
+        if let frameID, let frames = tab.requestFrames(),
+           !frames.contains(where: { $0.id == frameID }) {
+            throw AgentWaitError.noSuchFrame(frameID)
+        }
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
@@ -3759,7 +4402,7 @@ extension BrowserController: AgentNavigationObserving {
             let remaining = clock.now.duration(to: deadline)
             if remaining <= .zero { break }
             let budget = min(probeBudget, remaining)
-            if let report = await tab.requestSelectorMatch(selector: selector, timeout: budget) {
+            if let report = await tab.requestSelectorMatch(frameID: frameID, selector: selector, timeout: budget) {
                 if report.match.invalid { throw AgentWaitError.invalidSelector(selector) }
                 let at = Date()
                 last = (report.match, at)
@@ -3778,7 +4421,7 @@ extension BrowserController: AgentNavigationObserving {
 
         // One final probe, so the evidence describes the state at the deadline rather than the last state
         // seen before it. Bounded by a fraction of a second, because the caller's budget has already run.
-        let finalReport = await tab.requestSelectorMatch(selector: selector, timeout: .milliseconds(250))
+        let finalReport = await tab.requestSelectorMatch(frameID: frameID, selector: selector, timeout: .milliseconds(250))
         try Task.checkCancellation()
         try validateAgentOperation(itemID: itemID)
         if let report = finalReport {
@@ -3891,6 +4534,15 @@ extension BrowserController: AgentPageReading {
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText {
+        try await agentPageText(itemID: itemID, frameID: nil, maxBytes: maxBytes, timeout: timeout)
+    }
+
+    public func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageText {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         // Same scope rule as the acting verbs: `read:page` is bound to a profile, so the user's tab
@@ -3901,9 +4553,10 @@ extension BrowserController: AgentPageReading {
         // because it is a different fact with a different response: stop asking, versus give it one.
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        try validateReadFrame(frameID, tab: tab)
 
         let documentVersion = tab.documentVersion
-        guard let page = await tab.requestPageText(maxBytes: maxBytes, timeout: timeout) else {
+        guard let page = await tab.requestPageText(frameID: frameID, maxBytes: maxBytes, timeout: timeout) else {
             throw AgentPageReadError.timedOut(itemID)
         }
 
@@ -3936,14 +4589,24 @@ extension BrowserController: AgentPageReading {
         maxNodes: Int,
         timeout: Duration
     ) async throws -> AgentDistilledPage {
+        try await agentDistilledPage(itemID: itemID, frameID: nil, maxNodes: maxNodes, timeout: timeout)
+    }
+
+    public func agentDistilledPage(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDistilledPage {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        try validateReadFrame(frameID, tab: tab)
 
         let documentVersion = tab.documentVersion
-        guard let dom = await tab.requestDistilledDOM(maxNodes: maxNodes, timeout: timeout) else {
+        guard let dom = await tab.requestDistilledDOM(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
             throw AgentPageReadError.timedOut(itemID)
         }
 
@@ -3976,19 +4639,40 @@ extension BrowserController: AgentPageReading {
         maxHandles: Int,
         timeout: Duration
     ) async throws -> AgentPageElements {
+        try await agentPageElements(itemID: itemID, frameID: nil, maxHandles: maxHandles, timeout: timeout)
+    }
+
+    public func agentPageElements(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        try validateReadFrame(frameID, tab: tab)
 
         let documentVersion = tab.documentVersion
-        guard let handles = await tab.requestElementHandles(maxHandles: maxHandles, timeout: timeout) else {
+        guard let handles = await tab.requestElementHandles(
+            frameID: frameID, maxHandles: maxHandles, timeout: timeout
+        ) else {
             throw AgentPageReadError.timedOut(itemID)
         }
 
         guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
         try didObserveAgentPage(itemID)
+        // Remember which document each handle came from, so `click`/`type_text` can re-enter it. A
+        // top-frame handle has no entry and resolves to the main frame, exactly as before.
+        for element in handles.elements {
+            if let frame = element.frameID {
+                handleFrames[element.handle] = frame
+            } else {
+                handleFrames.removeValue(forKey: element.handle)
+            }
+        }
         return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated)
     }
 
@@ -4002,14 +4686,24 @@ extension BrowserController: AgentPageReading {
         maxNodes: Int,
         timeout: Duration
     ) async throws -> AgentDOMOutline {
+        try await agentDOMOutline(itemID: itemID, frameID: nil, maxNodes: maxNodes, timeout: timeout)
+    }
+
+    public func agentDOMOutline(
+        itemID: SidebarItemID,
+        frameID: String?,
+        maxNodes: Int,
+        timeout: Duration
+    ) async throws -> AgentDOMOutline {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        try validateReadFrame(frameID, tab: tab)
 
         let documentVersion = tab.documentVersion
-        guard let outline = await tab.requestDOMOutline(maxNodes: maxNodes, timeout: timeout) else {
+        guard let outline = await tab.requestDOMOutline(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
             throw AgentPageReadError.timedOut(itemID)
         }
         try Task.checkCancellation()
@@ -4022,6 +4716,140 @@ extension BrowserController: AgentPageReading {
             title: outline.title,
             url: outline.url
         )
+    }
+
+    /// Every frame in the tab's current tree, with the origin relation to the top document computed
+    /// here rather than asserted by the page.
+    public func agentPageFrames(
+        itemID: SidebarItemID,
+        maxFrames: Int,
+        timeout: Duration
+    ) async throws -> [AgentFrame] {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        guard let frames = tab.requestFrames() else { throw AgentPageReadError.unsupported }
+        try Task.checkCancellation()
+        let topURL = frames.first(where: { $0.isMain }).flatMap { URL(string: $0.url) }
+        let bounded = frames.prefix(max(0, maxFrames))
+        try didObserveAgentPage(itemID)
+        return bounded.map { frame in
+            AgentFrame(
+                id: frame.id,
+                parentID: frame.parentID,
+                name: frame.name,
+                url: frame.url,
+                isMain: frame.isMain,
+                isSameOriginAsTop: Self.sameOrigin(URL(string: frame.url), topURL)
+            )
+        }
+    }
+
+    /// A frame id that no longer exists is a typed refusal, never a silent read of the top document.
+    private func validateReadFrame(_ frameID: String?, tab: any EngineTab) throws {
+        guard let frameID else { return }
+        guard let frames = tab.requestFrames(), frames.contains(where: { $0.id == frameID }) else {
+            throw AgentPageReadError.noSuchFrame(frameID)
+        }
+    }
+
+    private static func sameOrigin(_ candidate: URL?, _ top: URL?) -> Bool {
+        guard let candidate, let top,
+              let candidateScheme = candidate.scheme?.lowercased(),
+              let topScheme = top.scheme?.lowercased(),
+              candidateScheme == topScheme,
+              let candidateHost = candidate.host?.lowercased(),
+              let topHost = top.host?.lowercased(),
+              candidateHost == topHost else { return false }
+        return Self.effectivePort(candidate, scheme: candidateScheme) == Self.effectivePort(top, scheme: topScheme)
+    }
+
+    private static func effectivePort(_ url: URL, scheme: String) -> Int? {
+        if let port = url.port { return port }
+        switch scheme {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    /// Reads exactly one form field, including a hidden one.
+    ///
+    /// The selector is the page's own; the engine enforces exactly-one and refuses password/file
+    /// inputs. The byte cap is applied **here**, after the page reports the whole value, so
+    /// `valueLength` is the field's real length and `isTruncated` is a fact rather than a guess.
+    public func agentPageField(
+        itemID: SidebarItemID,
+        selector: String,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageField {
+        try await agentPageField(
+            itemID: itemID, frameID: nil, selector: selector, maxBytes: maxBytes, timeout: timeout
+        )
+    }
+
+    public func agentPageField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageField {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        try validateReadFrame(frameID, tab: tab)
+
+        let documentVersion = tab.documentVersion
+        guard let report = await tab.requestField(frameID: frameID, selector: selector, timeout: timeout) else {
+            throw AgentPageReadError.timedOut(itemID)
+        }
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+
+        switch report.status {
+        case .noSuchField:
+            throw AgentPageReadError.noSuchField(selector)
+        case .ambiguousField:
+            throw AgentPageReadError.ambiguousField(selector, report.count ?? 0)
+        case .refused:
+            throw AgentPageReadError.fieldRefused(report.reason ?? "the page refused this field")
+        case .unsupported:
+            throw AgentPageReadError.unsupported
+        case .ok:
+            break
+        }
+
+        let fullValue = report.value ?? ""
+        let fullLength = report.valueLength ?? fullValue.utf8.count
+        let bounded = Self.utf8Prefix(fullValue, maxBytes: max(1, maxBytes))
+        try didObserveAgentPage(itemID)
+        return AgentPageField(
+            selector: report.selector,
+            tag: report.tag ?? "",
+            type: report.type,
+            value: bounded,
+            valueLength: fullLength,
+            isTruncated: bounded.utf8.count < fullLength,
+            checked: report.checked,
+            selected: report.selected
+        )
+    }
+
+    /// A UTF-8 prefix that never splits a grapheme cluster. The byte budget is a memory bound, not a
+    /// reason to hand a caller half a character.
+    static func utf8Prefix(_ value: String, maxBytes: Int) -> String {
+        let bytes = Array(value.utf8)
+        guard bytes.count > maxBytes else { return value }
+        var end = maxBytes
+        // Back off to a scalar boundary: UTF-8 continuation bytes are `10xxxxxx`.
+        while end > 0, (bytes[end] & 0xC0) == 0x80 { end -= 1 }
+        return String(decoding: bytes[0..<end], as: UTF8.self)
     }
 }
 
@@ -4045,6 +4873,79 @@ extension BrowserController: AgentPageActing {
     /// the action seam does not take a timeout — unlike `wait_for_navigation`, a page action has no
     /// user-facing budget a caller would know how to set, so the seam owns a sensible one.
     private static let agentPageActionTimeout: Duration = .seconds(5)
+
+    /// Writes exactly one form field and reports whether the page kept it.
+    ///
+    /// The same gate as every page action: the item must exist, be in this session's space, be a tab,
+    /// and have a live browser. The value cap is checked before the page is touched, so an oversized
+    /// write is refused rather than partially applied.
+    public func agentSetField(
+        itemID: SidebarItemID,
+        selector: String,
+        value: String,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        try await agentSetField(
+            itemID: itemID, frameID: nil, selector: selector, value: value, timeout: timeout
+        )
+    }
+
+    public func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        let tab = try agentActableTab(itemID)
+        if let frameID, let frames = tab.requestFrames(),
+           !frames.contains(where: { $0.id == frameID }) {
+            throw AgentPageActionError.noSuchFrame(frameID)
+        }
+        let byteCount = value.utf8.count
+        guard byteCount <= 256 * 1024 else {
+            throw AgentPageActionError.fieldTooLarge(256 * 1024)
+        }
+        let documentVersion = tab.documentVersion
+        guard let report = await tab.setField(
+            frameID: frameID, selector: selector, value: value, timeout: timeout
+        ) else {
+            throw AgentPageActionError.timedOut(itemID)
+        }
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+
+        switch report.status {
+        case .noSuchField:
+            throw AgentPageActionError.noSuchField(selector)
+        case .ambiguousField:
+            throw AgentPageActionError.ambiguousField(selector, report.count ?? 0)
+        case .refused:
+            throw AgentPageActionError.fieldRefused(report.reason ?? "the page refused this field")
+        case .unsupported:
+            throw AgentPageActionError.unsupported
+        case .written:
+            break
+        }
+
+        try didObserveAgentPage(itemID)
+        reportAgentAction(
+            tool: "set_field",
+            itemID: itemID,
+            summary: report.verified
+                ? "wrote a form field and read it back"
+                : "wrote a form field; the page rewrote it"
+        )
+        return AgentPageFieldWrite(
+            selector: report.selector,
+            tag: report.tag ?? "",
+            type: report.type,
+            valueLength: report.valueLength ?? byteCount,
+            events: report.events,
+            verified: report.verified,
+            reason: report.reason
+        )
+    }
 
     /// Clicks the element a handle addresses.
     ///
@@ -4317,13 +5218,33 @@ extension BrowserController: AgentPageActing {
     ) async throws -> EngineElementBox {
         try await beginAgentPageInput(tab: tab, itemID: itemID)
         let documentVersion = tab.documentVersion
-        guard let report = await tab.requestElementBox(handle: handle, timeout: Self.agentPageActionTimeout) else {
+        let frameID = handleFrames[handle]
+        if let frameID, let frames = tab.requestFrames(),
+           !frames.contains(where: { $0.id == frameID }) {
+            throw AgentPageActionError.noSuchHandle(handle)
+        }
+        guard let report = await tab.requestElementBox(
+            frameID: frameID, handle: handle, timeout: Self.agentPageActionTimeout
+        ) else {
             throw AgentPageActionError.timedOut(itemID)
         }
         try Task.checkCancellation()
         guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
         try validateAgentOperation(itemID: itemID, writing: true)
-        guard let element = report.slot.element else { throw AgentPageActionError.noSuchHandle(handle) }
+        guard var element = report.slot.element else { throw AgentPageActionError.noSuchHandle(handle) }
+        // A frame's box is relative to that frame; CEF's input API addresses the top browser view.
+        // Add the frame's measured offset so the click lands where the element actually is.
+        if let frameID {
+            guard let offset = await tab.frameOffset(frameID: frameID, timeout: Self.agentPageActionTimeout) else {
+                throw AgentPageActionError.unsupported
+            }
+            element.box = EngineElementHandles.Box(
+                x: element.box.x + offset.x,
+                y: element.box.y + offset.y,
+                width: element.box.width,
+                height: element.box.height
+            )
+        }
         return element
     }
 
@@ -4398,6 +5319,17 @@ extension BrowserController {
         maxPixelSize: Int,
         timeout: Duration
     ) async throws -> AgentPageScreenshot {
+        try await agentPageScreenshot(
+            itemID: itemID, fullPage: false, maxPixelSize: maxPixelSize, timeout: timeout
+        )
+    }
+
+    public func agentPageScreenshot(
+        itemID: SidebarItemID,
+        fullPage: Bool,
+        maxPixelSize: Int,
+        timeout: Duration
+    ) async throws -> AgentPageScreenshot {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
@@ -4405,14 +5337,14 @@ extension BrowserController {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
 
         let documentVersion = tab.documentVersion
-        guard let raw = await tab.capturePNG(timeout: timeout) else {
+        guard let capture = await tab.capturePNG(fullPage: fullPage, timeout: timeout) else {
             throw AgentPageReadError.noPixels(itemID)
         }
         try Task.checkCancellation()
         // A navigation mid-capture would blend two documents into one image, which is worse than a
         // refusal because it looks like a single coherent page.
         guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
-        guard let bounded = Self.downscaledPNG(raw, maxPixelSize: max(1, maxPixelSize)) else {
+        guard let bounded = Self.downscaledPNG(capture.png, maxPixelSize: max(1, maxPixelSize)) else {
             throw AgentPageReadError.noPixels(itemID)
         }
         try didObserveAgentPage(itemID)
@@ -4421,7 +5353,10 @@ extension BrowserController {
             pixelWidth: bounded.width,
             pixelHeight: bounded.height,
             title: live(itemID).title,
-            url: item.url?.absoluteString ?? live(itemID).url?.absoluteString
+            url: item.url?.absoluteString ?? live(itemID).url?.absoluteString,
+            pageHeight: capture.pageHeight,
+            capturedHeight: capture.capturedHeight,
+            isTruncated: capture.isTruncated
         )
     }
 
@@ -4464,5 +5399,210 @@ extension BrowserController {
         context.flushGraphics()
         guard let png = target.representation(using: .png, properties: [:]) else { return nil }
         return (png, targetWidth, targetHeight)
+    }
+}
+
+// MARK: - Agent page-session routing (WS-H H3)
+
+extension BrowserController: AgentPageSessionRouting {
+
+    /// Binds this transport to one page's chat.
+    ///
+    /// The identifier may be a page session (`ps_…`), a durable tab (`si_…`) or a live tab handle
+    /// (`tb_…`). A page the agent cannot already reach is refused: serving its chat would expose the
+    /// person's questions and excerpts for a tab the agent has no authority over.
+    public func agentSelectPageSession(
+        sessionID: String,
+        identifier: String
+    ) throws -> AgentPageSessionSummary {
+        guard agentActivity.sessions.contains(where: { $0.id == sessionID }) else {
+            throw PersonTurnError.noSession
+        }
+
+        let itemID: SidebarItemID
+        if identifier.hasPrefix("ps_") {
+            let pageID = PageSessionID(rawValue: identifier)
+            guard let page = pageSessionRouter.sessions.first(where: { $0.id == pageID }) else {
+                throw AgentPageSessionError.unknownPageSession(pageID)
+            }
+            itemID = page.tabID
+        } else if identifier.hasPrefix("si_") {
+            itemID = SidebarItemID(rawValue: identifier)
+        } else if identifier.hasPrefix("tb_") {
+            guard let mapped = itemByTab[EngineTabID(rawValue: identifier)] else {
+                throw AgentPageSessionError.unknownIdentifier(identifier)
+            }
+            itemID = mapped
+        } else {
+            throw AgentPageSessionError.unknownIdentifier(identifier)
+        }
+
+        guard let item = workspace.item(itemID), case .tab = item.content else {
+            throw AgentPageSessionError.unknownTab(itemID)
+        }
+        guard let space = workspace.spaceContaining(item: itemID),
+              let profile = workspace.profile(space.profileID) else {
+            throw AgentPageSessionError.unknownTab(itemID)
+        }
+        guard !(profile.isIncognito && !profile.isAgentProfile) else {
+            throw AgentPageSessionError.privatePage(itemID)
+        }
+        guard isAgentAccessible(itemID) || cooperation.sharedTabs[itemID]?.sessionID == sessionID else {
+            throw AgentPageSessionError.foreignTab(itemID)
+        }
+        guard let page = ensurePageSession(for: itemID) else {
+            throw AgentPageSessionError.unknownTab(itemID)
+        }
+
+        try pageSessionRouter.attach(transportID: sessionID, to: page.id)
+        return Self.agentSummary(page, item: item, controller: self)
+    }
+
+    public func agentCurrentPageSession(sessionID: String) -> AgentPageSessionSummary? {
+        guard let page = pageSessionRouter.pageSession(forTransport: sessionID),
+              let item = workspace.item(page.tabID) else { return nil }
+        return Self.agentSummary(page, item: item, controller: self)
+    }
+
+    public func agentRequirePageSession(sessionID: String) throws -> AgentPageSessionSummary {
+        guard let page = agentCurrentPageSession(sessionID: sessionID) else {
+            throw AgentPageSessionError.noPageSession
+        }
+        return page
+    }
+
+    private static func agentSummary(
+        _ page: PageSession,
+        item: SidebarItem,
+        controller: BrowserController
+    ) -> AgentPageSessionSummary {
+        AgentPageSessionSummary(
+            pageSessionID: page.id,
+            tabID: page.tabID,
+            profileID: page.profileID,
+            url: (controller.live(page.tabID).url ?? item.url)?.absoluteString ?? "",
+            title: controller.displayTitle(for: item),
+            isPrivate: page.isPrivate,
+            sharedContextCount: page.sharedContexts.count
+        )
+    }
+}
+
+// MARK: - Shared page context (WS-H H4)
+
+extension BrowserController {
+
+    /// The page session whose chat is active, if any.
+    public var activePageSessionID: PageSessionID? {
+        pageSessionRouter.session(forConversation: personTurns.activeConversationID)?.id
+    }
+
+    /// The snapshots explicitly attached to the active chat. Stale ones are kept and labelled; the
+    /// text is never presented as the page's current content.
+    public var activePageSessionSharedContexts: [SharedPageContext] {
+        guard let id = activePageSessionID,
+              let session = pageSessionRouter.sessions.first(where: { $0.id == id }) else { return [] }
+        return session.sharedContexts
+    }
+
+    /// Shares the active page's rendered text into its chat.
+    public func shareActivePageWithChat() async {
+        guard let itemID = activePane?.itemID else { return }
+        await sharePage(itemID: itemID)
+    }
+
+    /// Shares one tab's rendered text into a page chat. Explicit and person-initiated: nothing is
+    /// shared because an agent happened to read the page.
+    public func sharePage(itemID: SidebarItemID, into pageSessionID: PageSessionID? = nil) async {
+        guard let item = workspace.item(itemID), case .tab = item.content,
+              let tab = tab(for: itemID) else {
+            pageSessionError = "This tab has no page to share."
+            return
+        }
+        guard let target = pageSessionID ?? activePageSessionID
+                ?? (activePane?.itemID).flatMap({ ensurePageSession(for: $0)?.id }) else { return }
+        guard pageSessionRouter.sessions.contains(where: { $0.id == target }) else { return }
+
+        if let profileID = workspace.spaceContaining(item: itemID)?.profileID,
+           isPrivateProfile(profileID) {
+            pageSessionError = "A private page cannot be shared into a chat."
+            auditPageContext(.share, pageSessionID: target, sourceTabID: itemID, allowed: false)
+            return
+        }
+
+        let documentVersion = tab.documentVersion
+        guard let report = await tab.requestPageText(maxBytes: 8_192, timeout: .seconds(2)) else {
+            pageSessionError = "The page did not answer, so nothing was shared."
+            return
+        }
+        // A navigation mid-read would attach the old document's text under a new version.
+        guard tab.documentVersion == documentVersion else {
+            pageSessionError = "The page changed while it was being read. Share it again."
+            return
+        }
+
+        let url = live(itemID).url ?? item.url
+        let context = SharedPageContext(
+            sourceTabID: itemID,
+            documentVersion: documentVersion,
+            url: url?.absoluteString ?? "",
+            text: report.text
+        )
+        do {
+            try pageSessionRouter.share(context, into: target)
+        } catch {
+            pageSessionError = String(describing: error)
+            auditPageContext(.share, pageSessionID: target, sourceTabID: itemID, allowed: false)
+            return
+        }
+        persistPageSessions()
+        auditPageContext(.share, pageSessionID: target, sourceTabID: itemID, allowed: true)
+        note("Shared \(displayTitle(for: item)) with this chat")
+    }
+
+    /// Removes one page's snapshot from a chat. The explicit counterpart of a navigation marking it
+    /// stale.
+    public func removeSharedContext(sourceTabID: SidebarItemID, from pageSessionID: PageSessionID? = nil) {
+        guard let target = pageSessionID ?? activePageSessionID,
+              pageSessionRouter.sessions.contains(where: { $0.id == target }) else { return }
+        pageSessionRouter.removeSharedContext(sourceTabID: sourceTabID, from: target)
+        persistPageSessions()
+        auditPageContext(.remove, pageSessionID: target, sourceTabID: sourceTabID, allowed: true)
+        note("Removed shared context")
+    }
+
+    /// Marks snapshots of a tab stale after it navigates. Returns how many were newly marked.
+    @discardableResult
+    public func invalidateSharedContexts(forTab tabID: SidebarItemID, currentDocumentVersion: UInt64) -> Int {
+        let affected = pageSessionRouter.sessions.filter { session in
+            session.sharedContexts.contains {
+                $0.sourceTabID == tabID && $0.documentVersion != currentDocumentVersion && !$0.isStale
+            }
+        }
+        guard !affected.isEmpty else { return 0 }
+        pageSessionRouter.invalidateSharedContexts(forTab: tabID, currentDocumentVersion: currentDocumentVersion)
+        persistPageSessions()
+        for session in affected {
+            auditPageContext(.invalidate, pageSessionID: session.id, sourceTabID: tabID, allowed: true)
+        }
+        return affected.reduce(0) { total, session in
+            total + session.sharedContexts.filter {
+                $0.sourceTabID == tabID && $0.documentVersion != currentDocumentVersion
+            }.count
+        }
+    }
+
+    private func auditPageContext(
+        _ action: PageContextAuditAction,
+        pageSessionID: PageSessionID,
+        sourceTabID: SidebarItemID,
+        allowed: Bool
+    ) {
+        agentSurface?.recordPageContextEvent(
+            pageSessionID: pageSessionID,
+            sourceTabID: sourceTabID,
+            action: action,
+            allowed: allowed
+        )
     }
 }

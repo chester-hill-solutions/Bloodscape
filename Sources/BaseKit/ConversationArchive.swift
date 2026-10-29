@@ -41,10 +41,56 @@ public struct ConversationRecord: Codable, Sendable, Equatable, Identifiable {
     public var id: String
     public var turns: [PersonTurn]
     public var draft: ConversationDraftRecord?
-    public init(id: String, turns: [PersonTurn], draft: ConversationDraftRecord?) {
+    /// The durable page session this chat belongs to. Optional so every archive written before
+    /// page sessions existed still decodes; a legacy record simply has no page binding.
+    public var pageSessionID: PageSessionID?
+    public var tabID: SidebarItemID?
+    /// Explicitly shared page snapshots. Empty is the default and means "this page only".
+    public var sharedContexts: [SharedPageContext]
+
+    public init(
+        id: String,
+        turns: [PersonTurn],
+        draft: ConversationDraftRecord?,
+        pageSessionID: PageSessionID? = nil,
+        tabID: SidebarItemID? = nil,
+        sharedContexts: [SharedPageContext] = []
+    ) {
         self.id = id; self.turns = turns; self.draft = draft
+        self.pageSessionID = pageSessionID
+        self.tabID = tabID
+        self.sharedContexts = sharedContexts
     }
-    public var isPrivate: Bool { turns.contains { $0.context.isPrivate } || draft?.context?.isPrivate == true }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, turns, draft, pageSessionID, tabID, sharedContexts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        turns = try values.decode([PersonTurn].self, forKey: .turns)
+        draft = try values.decodeIfPresent(ConversationDraftRecord.self, forKey: .draft)
+        pageSessionID = try values.decodeIfPresent(PageSessionID.self, forKey: .pageSessionID)
+        tabID = try values.decodeIfPresent(SidebarItemID.self, forKey: .tabID)
+        sharedContexts = try values.decodeIfPresent([SharedPageContext].self, forKey: .sharedContexts) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(turns, forKey: .turns)
+        try values.encodeIfPresent(draft, forKey: .draft)
+        try values.encodeIfPresent(pageSessionID, forKey: .pageSessionID)
+        try values.encodeIfPresent(tabID, forKey: .tabID)
+        try values.encode(sharedContexts, forKey: .sharedContexts)
+    }
+
+    public var isPrivate: Bool {
+        turns.contains { $0.context.isPrivate }
+            || draft?.context?.isPrivate == true
+            || sharedContexts.contains { $0.isPrivate }
+    }
 }
 
 /// The independent, opt-in conversation document. Consent, delivery authority and UI state are absent.
@@ -58,6 +104,7 @@ public struct ConversationArchive: Codable, Sendable, Equatable {
     public func publicSnapshot(restoring: Bool = false) throws -> Self {
         let records = conversations.filter { !$0.isPrivate }.map { record in
             var record = record
+            record.sharedContexts = record.sharedContexts.filter { !$0.isPrivate }
             record.turns = record.turns.map { turn in
                 var turn = turn
                 turn.context = ConversationSource.detached(turn.context)
@@ -83,6 +130,12 @@ public struct ConversationArchive: Codable, Sendable, Equatable {
         guard Set(allTurns.map(\.id)).count == allTurns.count else { throw ConversationArchiveError.invalid("duplicate request IDs") }
         for record in conversations {
             guard Self.identifier(record.id), !record.isPrivate else { throw ConversationArchiveError.invalid("invalid or private conversation") }
+            guard record.pageSessionID.map({ $0.rawValue.utf8.count <= 512 }) ?? true,
+                  record.tabID.map({ $0.rawValue.utf8.count <= 512 }) ?? true,
+                  record.sharedContexts.count <= 20,
+                  record.sharedContexts.allSatisfy({
+                      !$0.isPrivate && $0.text.utf8.count <= 8_192 && $0.url.utf8.count <= 8_192
+                  }) else { throw ConversationArchiveError.invalid("invalid page-session metadata") }
             guard !record.turns.isEmpty || record.draft?.context != nil else { throw ConversationArchiveError.invalid("conversation has no captured source") }
             let byID = Dictionary(uniqueKeysWithValues: record.turns.map { ($0.id, $0) })
             for turn in record.turns {

@@ -275,6 +275,7 @@ extension PolicyEngine {
         "get_cooperation": .readSidebar,
         "list_work": .readSidebar,
         "submit_work": .askUser,
+        "select_page_session": .readSidebar,
         "get_person_turns": .askUser,
         "answer_turn": .askUser,
         // A blocking read of a tab's navigation state. `read:sidebar`, the same capability as the other
@@ -327,6 +328,10 @@ extension PolicyEngine {
         // raw material `click`/`type_text` will use, but this verb only *lists*; the acting comes later
         // and will carry an act capability of its own rather than borrowing this one.
         "get_element_handles": .readPage,
+        // The field read is the same reach as the other page reads — a value the page kept — and the
+        // password/file refusal is the page script's, so it needs no new capability.
+        "get_field": .readPage,
+        "list_frames": .readPage,
         // The selector wait is the same reach as `get_element_handles`, asked repeatedly until the element
         // appears: the handle, role and box it returns are the page's own, so it needs `read:page` and not
         // an acting capability — it only observes what is there, it does not act on it.
@@ -339,6 +344,9 @@ extension PolicyEngine {
         "click": .actPage,
         "type_text": .actPage,
         "fill": .actPage,
+        // The field write is a page action like fill, but by selector rather than handle: it changes
+        // the page's own state and has no undo entry, so it takes `act:page`.
+        "set_field": .actPage,
         "press_key": .actPage,
         "scroll": .actPage,
         // Point addressing. `element_at_point` is a read — it observes what the page renders at a

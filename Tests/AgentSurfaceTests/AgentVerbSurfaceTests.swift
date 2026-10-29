@@ -38,6 +38,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "agentCloseSplit",
             "agentAttributeTab",
             "agentReclaimTabs",
+            "agentDetachSession",
             "agentNavigate",
             "agentCloseTab",
             "agentSetPinned",
@@ -64,7 +65,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
         XCTAssertEqual(
             Set(try agentVerbs(in: "Sources/BaseKit/AgentPageActing.swift")),
             Set(["agentClick", "agentTypeText", "agentFill", "agentPressKey", "agentScroll",
-                 "agentClickAt", "agentElementAtPoint"]),
+                 "agentClickAt", "agentElementAtPoint", "agentSetField"]),
             "A page-acting verb was added, renamed, or removed."
         )
     }
@@ -87,6 +88,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "press_key": "agentPressKey",
             "scroll": "agentScroll",
             "click_at": "agentClickAt",
+            "set_field": "agentSetField",
             "reload": "agentReload",
             "stop": "agentStopLoading",
             "go_back": "agentGoBack",
@@ -108,6 +110,8 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "get_distilled_dom",
             "get_dom_outline",
             "get_element_handles",
+            "get_field",
+            "list_frames",
             "element_at_point",
             "wait_for_selector",
             "ask_user",

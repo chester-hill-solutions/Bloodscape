@@ -61,16 +61,21 @@ split came from. The evidence is in the repo.
 |---|---|
 | **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes, nested side-by-side and stacked groups, pane/tab drag-to-split and center swaps, undoable pane movement/rotation/resizing, saved layouts, **spaces as separate instances** with their own tabs/panes/profile, per-pane viewport width, archive ("close ≠ quit"), session restore, history, downloads, settings |
 | **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
-| **Agent surface (MCP)** | Read-only tools over stdio; the **acting** verbs (`open_tab`, `navigate`, `close_tab`, `pin_tab`, `move_tab`) and the **read** verb (`get_page_text`, the page's own rendered text) over **both** stdio and a loopback port that requires a token. Every result is tagged by provenance |
+| **Agent surface (MCP)** | Read and acting tools over stdio and a loopback port that requires a token: page text, structure, handles, screenshots, **`get_field`/`set_field`** for one form field (including a hidden model), real input (`click`, `type_text`, `fill`, `press_key`, `scroll`), and the tab verbs. Every result is tagged by provenance |
 | **Events** | `GET /mcp` opens a server-to-client **stream** (`text/event-stream`), so an agent acts and then *waits* instead of polling: `tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`, `load_failed` (which says whether it was a *refusal* or a *failure*), `title_changed`, `download_started`, `space_changed`, `agent_action_completed`. Scoped to the agent's profile and carried on the same authorization boundary as the tools |
 | **Blocking waits** | `wait_for_navigation` — waits for a tab to settle and returns **evidence** (url, title, `is_loading`, `timed_out`, a timestamp), not a bare boolean. This is what gives a **stdio** client the act loop: the loopback port can be *told* an event, stdio cannot, so for that client a blocking call is the only way to "navigate and wait" |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
-| **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour |
+| **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **1455 tests (704 XCTest + 751 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **1680 tests (787 XCTest + 893 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
-**Not built yet, and deliberately recorded rather than implied:** there is no multi-window (so `⌘N` is
-disabled). Website permissions can be saved in cooperation controls and applied when the site asks again. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
+**Not built yet, and deliberately recorded rather than implied:** multi-window is implemented (see
+**Windows** below); `cmd.newLittleWindow` remains disabled. **Close Window** is separate from ⌘W:
+with another window it closes only that window and archives its tabs; as the last window it quits
+rather than leaving a windowless app. Boosts,
+notes, easels, and space-theme editing were **removed from the command catalogue**
+rather than left as disabled menu items: none has a model/editor surface yet, so there is nothing for a
+menu row to do. Website permissions can be saved in cooperation controls and applied when the site asks again. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
 count**, because the engine kit exposes no find-result callback, and a fabricated "2 of 7" would be worse
 than none. An agent can read a page
 (`get_page_text` returns what the page renders, labelled `pageContent`), and can **wait** rather than
@@ -127,6 +132,11 @@ refuse newer workspace files rather than silently flattening the layout. Agent c
 the configured `pane_layout` and optional transient `expanded_pane_id` metadata; rearranging panes
 remains a person action.
 
+**Windows.** **⌘N** opens a new window with its own empty space in the same profile. Windows share
+one workspace, so a tab added in one exists in the other, but each window keeps its own active space
+and pane selection. Both persist and restore; closing one leaves the other running, and closing the
+last quits. The agent's `list_windows` reports every window.
+
 ## Cooperation
 
 Select page text and choose **Ask agent**, right-click an element, or press **⇧⌘A** to preview
@@ -134,6 +144,25 @@ context from the current page. The person-opened **Agent work** side panel keeps
 beside the conversation, pending questions, activity, and saved work review. Preview the excerpt
 and page address, choose the connected agent, confirm sending personal-page context, and send.
 Sending an excerpt does not share the tab or grant browser control.
+
+**One chat per page.** Every tab owns a durable page session (`ps_…`), separate from the agent's
+transport session (`as_…`). Selecting a tab makes its thread the active one, so the Agent work panel
+is always about the page beside it — asking on one tab never appends to another tab's thread, and
+switching back restores what you typed. A bubble on a sidebar row counts unread answers for that
+page and opens its chat. Page sessions are saved in `page-sessions.json`; private pages and private
+shared excerpts are never written. An agent binds to one page's chat with
+`select_page_session`, and `get_person_turns` / `answer_turn` then see only that thread — switching
+pages keeps both, and a call with no page selected is refused with `noPageSession`.
+
+**Shared context is explicit.** A chat sees only its own page. Right-click another tab and choose
+**Share with This Page's Chat**, or use the panel's **Share this page** action; the snapshot appears
+in the chat's Context strip. A navigation marks it **From the previous page** rather than silently
+replacing it, and it can be removed. The audit records the share, removal and invalidation by id —
+never the page text.
+
+**Agent tabs outlive the command that opened them.** A tab belongs to its page session, not to the
+`crab exec` connection. When that connection ends the tab stays, so a later `crab exec get_field` can
+read the same work; closing the tab is still a person action and still archives it.
 
 The connected agent is notified of each request over its own connection — the stdio socket or its
 event stream — and replies with `answer_turn`; the notification carries only an id, so
@@ -211,6 +240,21 @@ rejected. These are local reply revisions; website submissions are not rolled ba
 Press **⇧⌘O** to search tabs and history in the current profile. Arrow keys choose a result and
 Return switches to its existing tab or opens the history page. Search includes titles, addresses
 and space names; private profiles never query persisted history.
+
+**Importing from another browser.** **Library → Import from Another Browser** reads the local
+Chrome, Chromium, Brave, or Edge profile you choose. It first shows a dry run: how many bookmarks and
+history rows are new, and how many URLs are already present. Only the new rows are written, into a
+new **Imported Bookmarks** space and the current history log; existing bookmarks and history are
+never overwritten, and the skipped counts are reported.
+
+**Profiles.** **File → New Profile** creates a separate browsing identity with its own cookies,
+history, and sign-ins; **Change Profile** switches to that identity by selecting one of its spaces.
+Each profile has a stable storage ID, so renaming it cannot move its storage. Switching never
+relabels the space you are already working in.
+
+**Folders and spaces.** **New Folder** groups the active unpinned tab under a folder; folders can be
+collapsed individually or all at once, and their collapsed state and membership persist. **Manage
+Spaces** renames or reorders the spaces in the window.
 
 Open the panel's connection and tab controls to copy MCP configuration or explicitly share a tab
 when the agent needs to act on the live page. The bundled `crab-mcp` supplies the connection; your
@@ -294,6 +338,23 @@ an HTTPS JSON feed (`version`, `downloadURL`, optional `notes`); **Check for Upd
 person-initiated download and never installs software automatically. Development builds without a
 feed make no update request.
 
+**Release-artifact boundary checks.** `scripts/release-boundary-smoke.sh` runs against any bundle and
+is repeated by `scripts/release.sh` on the signed candidate and after notarization. It proves
+tier-2 and CDP are off by default, the HTTP listener is loopback-only, tokenless and bad-token
+requests get `401`, a `file:` navigation is refused, an agent session cannot read a personal-profile
+tab, the audit holds digests rather than page text or URLs, and the bearer token is absent from
+discovery, status and the audit. `RELEASE-THREAT-MODEL.md` plus `scripts/release-threat-review.sh`
+make a new tool, entitlement, route, network-capable source file or persisted product file a
+deliberate, reviewed act; the gate runs in `check.sh` and in `release.sh` preflight.
+
+**Diagnostics and crash reports.** Settings → About has **Export Diagnostics…**, which writes a zip
+to Downloads: app version and build, OS and architecture, redacted settings (counts and booleans
+only — no URLs, host lists or tokens), recent content-free `os_log` lines, the connected agent
+session summary, and any local crash reports. **Keep local crash reports** is opt-in and off by
+default: on an abnormal exit the next launch reads macOS's symbolized `.ips` report and keeps the
+version, build, OS, exception and faulting stack — never page content. Nothing is uploaded; remote
+delivery remains a separate decision.
+
 Showing a background work tab keeps the same renderer and live document, including unfinished
 forms. After a debug bundle (`CRAB_CONFIGURATION=debug ./scripts/bundle.sh`), run
 `python3 spike/tools/coop-handoff-probe.py` to verify sharing, takeover, correction, fresh-read
@@ -318,7 +379,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 1546 tests
+./scripts/check.sh                      # engine seam + build + 1680 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
@@ -361,12 +422,65 @@ crab mcp                                  # print an mcp.json fragment for your 
 crab tools                                # list the tool catalogue
 crab exec list_windows                    # one tool call
 crab exec get_tab tab_id=si_… --json
-crab repl                                 # interactive tool calls
+crab exec get_field tab_id=si_… selector='textarea#model'
+crab repl                                 # interactive tool calls (60-minute idle lease)
+crab repl --idle-timeout 10m              # or --no-idle-timeout
+crab doctor                               # who holds the socket, and how to get it back
+crab doctor --reclaim                     # SIGTERM a confirmed crab/crab-mcp holder
 ```
 
 `crab` is a client of the same socket and MCP surface an agent uses; it ships no model and makes no
 decisions. Point your own agent at `crab-mcp` (stdio) or at the tier-2 port, and use `crab` when you
 want to inspect or script a call.
+
+**When the socket is already held**, the refusal names the holder — client name, pid, executable,
+connect age, last request, and the socket path — instead of saying "another client". The browser
+publishes that fact to `agent-status.json` next to `agent-surface.json` (mode `0600`, no token, no
+page content). `crab doctor` reads both files **without connecting**, so it never takes the slot it
+is diagnosing; `crab doctor --reclaim` signals only a kernel-confirmed `crab`/`crab-mcp` holder and
+never the browser.
+
+The repeatable acceptance check for that path launches a scratch app, holds the socket with a repl,
+asserts the refusal names it, reclaims it, and proves the next call succeeds:
+
+```sh
+./scripts/doctor-smoke.sh
+```
+
+The hidden-model path has its own live check — a 15 KB textarea, a password refusal, a byte-identical
+round-trip, one `input`/`change` per event, an honest `verified: false`, and an audit file with a
+digest rather than the value:
+
+```sh
+./scripts/field-smoke.sh
+```
+
+The frame path has a live check too — same-origin and cross-origin frames, frame-scoped text and
+field writes, and a click on a button inside a cross-origin iframe:
+
+```sh
+./scripts/frame-smoke.sh
+```
+
+Full-page capture has its own check — a 3× viewport page, a 30 000 px page clamped and marked, and
+the page’s `innerHeight` restored after the override:
+
+```sh
+./scripts/fullpage-smoke.sh
+```
+
+CDP honesty has a live check — no client, an attached TCP client, and a departed client:
+
+```sh
+./scripts/cdp-honesty-smoke.sh
+```
+
+The VAN-shaped surface-only regression — create, read, write, verify and delete a hidden 15 KB
+model, a cross-origin frame, and a tall page, all without CDP:
+
+```sh
+./scripts/van-surface-smoke.sh
+```
 
 **To let an agent reach it over a port** (tier 2 — a token is required):
 
@@ -418,6 +532,13 @@ There is one command to run before believing anything:
 | [`HANDOVER.md`](HANDOVER.md) | **Handover + engineering plan**: how to run it, the invariants, the complete inventory of what is left *by area*, the risks, and the open decisions |
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | A second pair of eyes on the agent boundary: what held, and the two High findings still open (SR-1, SR-2) |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |
+| [`FIELD-NOTES-5.md`](FIELD-NOTES-5.md) | A two-hour VAN Targeted Email session over CDP: what held, the socket holder nobody could see, and the page verbs the surface lacked |
+| [`MASTER-PLAN.md`](MASTER-PLAN.md) | The gap register and ordered backlog from "works here" to "a stranger can install, trust, buy and return" |
+| [`RELEASE-THREAT-MODEL.md`](RELEASE-THREAT-MODEL.md) | The F5 release review gate: every endpoint, entitlement, network call and persisted field a release ships |
+| [`.plan/field-notes-5.md`](.plan/field-notes-5.md) | The WS-G task contracts and acceptance evidence derived from session 5 |
+| [`.plan/frames-oopif.md`](.plan/frames-oopif.md) | The S10 measurement: a cross-origin OOPIF is listed, script-reachable and clickable on the pinned CEF |
+| [`.plan/page-sessions.md`](.plan/page-sessions.md) | The per-page chat design: one durable session per page, explicit shared context, and the reclaim-policy change |
+| [`.plan/e1-controller-per-window.md`](.plan/e1-controller-per-window.md) | The E1 design note: one shared workspace, one controller per window, and the command-routing rules |
 | [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
 | [`re/REPORT.md`](re/REPORT.md) | The Arc.app reverse-engineering report |
 

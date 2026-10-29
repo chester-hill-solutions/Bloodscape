@@ -17,10 +17,10 @@ import UI
 struct CooperationSection: View {
     @Bindable var controller: BrowserController
     @State private var sessionID = ""
-    @State private var selectedSessionName = ""
     @State private var didInitialize = false
     @State private var setupPreparation: Task<Void, Never>?
     @State private var goal = ""
+    @State private var isGoalEditorPresented = false
     @State private var task = ""
     @State private var keyMessage: String?
     @FocusState private var isTaskFocused: Bool
@@ -48,8 +48,6 @@ struct CooperationSection: View {
         .onChange(of: controller.agentActivity.sessions.map(\.id)) { _, ids in
             guard sessionID.isEmpty, let first = ids.first else { return }
             sessionID = first
-            selectedSessionName = controller.agentActivity.sessions
-                .first(where: { $0.id == first }).map { sessionLabel($0.name) } ?? ""
         }
         .onDisappear { cancelSetupPreparation() }
     }
@@ -75,8 +73,41 @@ struct CooperationSection: View {
                 .help("Open the work waiting for your review")
                 .accessibilityLabel("\(reviewCount) work item\(reviewCount == 1 ? "" : "s") waiting for review")
             }
+            maintenanceMenu
         }
         .padding(.trailing, 10)
+    }
+
+    /// Maintenance, not work: pause, setup, and the one act that ends every session.
+    ///
+    /// These used to be a block at the bottom of the expanded section, which made the surface look
+    /// like it had a settings page inside it. They are a header menu now; the body is about the work.
+    private var maintenanceMenu: some View {
+        Menu {
+            Button(controller.cooperation.isPaused ? "Resume agent access" : "Pause all agents") {
+                if controller.cooperation.isPaused { controller.resumeAgents() }
+                else { controller.pauseAgents() }
+            }
+            Divider()
+            Button("Set up an agent") {
+                controller.isAgentSetupExpanded = true
+                controller.isCooperationPresented = true
+            }
+            if !controller.agentActivity.sessions.isEmpty {
+                Divider()
+                Button("Disconnect all") { _ = controller.disconnectAgentClients() }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 10))
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Agent actions")
+        .accessibilityLabel("Agent actions")
     }
 
     private var toggleHeader: some View {
@@ -87,6 +118,12 @@ struct CooperationSection: View {
                     .frame(width: 7, height: 7)
                 Text("Agent")
                     .font(.system(size: 11, weight: .semibold))
+                if controller.cdpWarning != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.orange)
+                        .help("DevTools is on and outside the agent surface")
+                }
                 Spacer(minLength: 4)
                 if !controller.cooperation.sharedTabs.isEmpty {
                     Text("\(controller.cooperation.sharedTabs.count)")
@@ -108,8 +145,10 @@ struct CooperationSection: View {
 
     private var sessionSummary: String {
         let names = controller.agentActivity.sessions.map(\.name)
-        if names.isEmpty { return "No agent connected" }
-        return names.joined(separator: ", ") + (controller.cooperation.isPaused ? " · paused" : "")
+        let base = names.isEmpty
+            ? "No agent connected"
+            : names.joined(separator: ", ") + (controller.cooperation.isPaused ? " · paused" : "")
+        return controller.cdpWarning == nil ? base : base + " · DevTools unmediated"
     }
 
     private var statusColor: Color {
@@ -123,26 +162,25 @@ struct CooperationSection: View {
     private var content: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                // The unmediated path is stated first when it is open: it is the one thing on this
+                // surface that the person cannot supervise through the agent bar.
+                devtoolsWarning
                 // First, when a tab is already shared: authority is settled, and the next question is
                 // what to do with it. Connection and setup are maintenance and can wait below.
                 if sharedTabID != nil {
                     taskRunner
                     Divider()
                 }
-                connection
-                setup
+                agents
+                if controller.agentActivity.sessions.isEmpty || controller.isAgentSetupExpanded {
+                    setup
+                }
                 Divider()
                 shareCurrentTab
-                if !controller.cooperation.sharedTabs.isEmpty {
+                if !agentTabRows.isEmpty {
                     Divider()
-                    sharedTabs
+                    agentTabs
                 }
-                if !controller.agentHeldTabs.isEmpty {
-                    Divider()
-                    heldTabs
-                }
-                Divider()
-                actions
                 if let message = controller.cooperationMessage {
                     Text(message)
                         .font(.caption2)
@@ -155,6 +193,54 @@ struct CooperationSection: View {
         }
         // Bounded so the section can never take the tab list with it: the rail is for tabs first.
         .frame(maxHeight: 340)
+        // CDP attachment is a kernel fact, not an event the browser is told about. Poll only while
+        // this surface is mounted; the table read is cheap and the app's own captures open no socket.
+        .task(id: controller.settings.remoteDebuggingEnabled) {
+            while !Task.isCancelled {
+                controller.refreshCDPAttachments()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var devtoolsWarning: some View {
+        if let warning = controller.cdpWarning {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                    Text("DevTools is unmediated")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+                Text(warning)
+                    .font(.caption2)
+                    .foregroundStyle(ChromeColors.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    if let clients = controller.cdpStatus.attachedClients, clients > 0 {
+                        Text("\(clients) client\(clients == 1 ? "" : "s") attached")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                    Button("Turn off DevTools") {
+                        controller.settings.remoteDebuggingEnabled = false
+                        controller.cooperationMessage = "DevTools will be off after the next relaunch."
+                    }
+                    .font(.caption2)
+                    .buttonStyle(.link)
+                }
+            }
+            .padding(8)
+            .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+            )
+            .accessibilityElement(children: .combine)
+        }
     }
 
     private func heading(_ text: String) -> some View {
@@ -164,19 +250,90 @@ struct CooperationSection: View {
             .textCase(.uppercase)
     }
 
-    private var connection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            heading("Connection")
-            NativeMenuPicker("Connected agent", choices: connectionChoices,
-                selection: Binding(get: { sessionID.isEmpty ? nil : sessionID }, set: { chooseSession($0 ?? "") }),
-                focusRequest: 0)
-                .frame(height: 24)
-                .disabled(controller.agentActivity.sessions.isEmpty && sessionID.isEmpty)
-            Text(sessionSummary)
-                .font(.caption2)
-                .foregroundStyle(ChromeColors.secondaryText)
-                .lineLimit(2)
+    /// Who is connected, as rows rather than a picker.
+    ///
+    /// The picker asked the person to choose a connection before doing anything, then repeated the
+    /// same names in a summary underneath. A row is one object: click the name to open that agent's
+    /// activity, or use its trailing control to jump to the last tab it touched.
+    private var agents: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            heading("Agents")
+            if controller.agentActivity.sessions.isEmpty {
+                Text("No agent connected. Set one up below.")
+                    .font(.caption2)
+                    .foregroundStyle(ChromeColors.secondaryText)
+            } else {
+                ForEach(controller.agentActivity.sessions) { session in
+                    agentRow(session)
+                }
+            }
         }
+    }
+
+    private func agentRow(_ session: AgentSessionInfo) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(controller.cooperation.isPaused ? Color.orange : Color.green)
+                .frame(width: 6, height: 6)
+
+            Button {
+                openActivity(for: session)
+            } label: {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(sessionLabel(session.name))
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                    Text(activityLine(for: session))
+                        .font(.caption2)
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open \(sessionLabel(session.name))'s activity")
+
+            Button {
+                jumpToLatestTab(for: session)
+            } label: {
+                Image(systemName: "arrow.up.forward.square")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(.plain)
+            .disabled(latestItemID(for: session.id) == nil)
+            .help("Show the last tab this agent acted on")
+            .accessibilityLabel("Show \(sessionLabel(session.name))'s latest tab")
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func activityLine(for session: AgentSessionInfo) -> String {
+        if let action = controller.agentActivity.inFlight[session.id] {
+            return "Now: " + controller.activityDescription(for: action)
+        }
+        if let status = controller.agentActivity.statuses[session.id] {
+            return "Says: " + status.text
+        }
+        if let entry = controller.agentActivity.log.last(where: { $0.sessionID == session.id }) {
+            return "Last: " + entry.tool
+        }
+        return "Connected"
+    }
+
+    private func latestItemID(for sessionID: String) -> SidebarItemID? {
+        controller.latestAgentActivityItemID(sessionID: sessionID)
+    }
+
+    private func openActivity(for session: AgentSessionInfo) {
+        cancelSetupPreparation()
+        sessionID = session.id
+        controller.openAgentActivity(for: session.id)
+    }
+
+    private func jumpToLatestTab(for session: AgentSessionInfo) {
+        guard let itemID = latestItemID(for: session.id) else { return }
+        revealAgentItem(itemID, in: controller)
     }
 
     private var setup: some View {
@@ -200,6 +357,11 @@ struct CooperationSection: View {
         }
     }
 
+    /// Sharing is one act with an optional sentence, not a form.
+    ///
+    /// The goal field used to sit open under the button, so the surface asked every person to consider
+    /// a prompt before they could hand over a tab. It is now a popover: the primary button shares
+    /// immediately, and the menu is where a goal or the copyable task prompt lives.
     private var shareCurrentTab: some View {
         VStack(alignment: .leading, spacing: 6) {
             heading("Share this tab")
@@ -207,84 +369,270 @@ struct CooperationSection: View {
                 Text(controller.displayTitle(for: item))
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(2)
-                TextField("What should the agent prepare?", text: $goal, axis: .vertical)
-                    .lineLimit(1...3)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.caption)
-                Button("Share this tab") {
-                    controller.shareTab(item.id, with: resolvedSession, goal: goal)
-                }
-                .disabled(resolvedSession.isEmpty || CooperationModel.origin(of: controller.live(item.id).url ?? item.url) == nil)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
 
-                Button("Copy task prompt") {
-                    NSPasteboard.general.clearContents()
-                    let copied = NSPasteboard.general.setString(
-                        "Use CrabScape's get_cooperation tool to pick up my shared tab. " + goal
-                        + " Read the current page first, prepare the work, then use submit_work so I can review it.",
-                        forType: .string)
-                    controller.cooperationMessage = copied
-                        ? "Task prompt copied. Send it to your connected agent."
-                        : "The task prompt could not be copied. Try again."
+                if !goal.isEmpty {
+                    HStack(spacing: 4) {
+                        Text(goal)
+                            .font(.caption2)
+                            .foregroundStyle(ChromeColors.secondaryText)
+                            .lineLimit(1)
+                        Button("Edit") { isGoalEditorPresented = true }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                    }
                 }
-                .buttonStyle(.link)
-                .font(.caption)
+
+                HStack(spacing: 6) {
+                    Button("Share this tab") { shareActiveTab() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!canShareActiveTab)
+
+                    Menu {
+                        Button(goal.isEmpty ? "Add a goal…" : "Edit goal…") {
+                            isGoalEditorPresented = true
+                        }
+                        if !goal.isEmpty {
+                            Button("Clear goal") { goal = "" }
+                        }
+                        Divider()
+                        Button("Copy task prompt") { copyTaskPrompt() }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10))
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("Share options")
+                }
             } else {
                 Text("Open a page to share it.")
                     .font(.caption2)
                     .foregroundStyle(ChromeColors.secondaryText)
             }
         }
+        .popover(isPresented: $isGoalEditorPresented, arrowEdge: .bottom) {
+            goalEditor
+        }
     }
 
-    private var sharedTabs: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            heading("Shared")
-            ForEach(controller.cooperation.sharedTabs.values.sorted { $0.itemID.rawValue < $1.itemID.rawValue },
-                    id: \.itemID) { tab in
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(controller.item(tab.itemID).map { controller.displayTitle(for: $0) } ?? "Closed tab")
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(1)
-                    Text(tab.control == .agent ? "Agent controls this tab" : "You control this tab")
-                        .font(.caption2)
-                        .foregroundStyle(ChromeColors.secondaryText)
-                    HStack(spacing: 8) {
-                        if tab.control == .agent {
-                            Button("Take over") { controller.takeOverTab(tab.itemID) }
-                        } else {
-                            Button("Let agent continue") { controller.resumeSharedTab(tab.itemID) }
-                                .disabled(controller.cooperation.isPaused)
-                        }
-                        Button("Stop sharing") { controller.stopSharingTab(tab.itemID) }
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption2)
+    private var canShareActiveTab: Bool {
+        guard let item = controller.activeItem else { return false }
+        return !resolvedSession.isEmpty
+            && CooperationModel.origin(of: controller.live(item.id).url ?? item.url) != nil
+    }
+
+    private func shareActiveTab() {
+        guard let item = controller.activeItem else { return }
+        controller.shareTab(item.id, with: resolvedSession, goal: goal)
+    }
+
+    private func copyTaskPrompt() {
+        NSPasteboard.general.clearContents()
+        let copied = NSPasteboard.general.setString(
+            "Use CrabScape's get_cooperation tool to pick up my shared tab. " + goal
+            + " Read the current page first, prepare the work, then use submit_work so I can review it.",
+            forType: .string)
+        controller.cooperationMessage = copied
+            ? "Task prompt copied. Send it to your connected agent."
+            : "The task prompt could not be copied. Try again."
+    }
+
+    private var goalEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("What should the agent prepare?")
+                .font(.caption.weight(.semibold))
+            TextField("", text: $goal, prompt: Text("e.g. find the price"), axis: .vertical)
+                .lineLimit(2...4)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+            HStack(spacing: 8) {
+                if !goal.isEmpty {
+                    Button("Clear") { goal = "" }
+                        .font(.caption)
                 }
-                .padding(7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                Spacer()
+                Button("Cancel") { isGoalEditorPresented = false }
+                Button("Share") {
+                    shareActiveTab()
+                    isGoalEditorPresented = false
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canShareActiveTab)
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+    }
+
+    /// Every tab that involves an agent, as one list.
+    ///
+    /// Shared tabs, tabs the person took over, and tabs an agent closed used to be three sections with
+    /// three different button styles. They are one object — a tab with a state — so they are one list:
+    /// the title opens the tab, the chip says who has it, and the menu holds the actions.
+    private enum AgentTabState {
+        case sharedAgent
+        case sharedPerson
+        case held
+        case closed
+
+        var label: String {
+            switch self {
+            case .sharedAgent: "Agent"
+            case .sharedPerson: "You"
+            case .held: "Yours"
+            case .closed: "Closed"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .sharedAgent: .accentColor
+            case .sharedPerson: .secondary
+            case .held: .orange
+            case .closed: .secondary
             }
         }
     }
 
-    private var heldTabs: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            heading("Agent tabs you control")
-            ForEach(controller.agentHeldTabs, id: \.self) { itemID in
-                HStack(spacing: 6) {
-                    Text(controller.item(itemID).map { controller.displayTitle(for: $0) } ?? "Closed tab")
+    private struct AgentTabRow: Identifiable {
+        let id: String
+        let itemID: SidebarItemID
+        let title: String
+        let state: AgentTabState
+        let sessionID: String?
+    }
+
+    private var agentTabRows: [AgentTabRow] {
+        var rows: [AgentTabRow] = []
+        var seen: Set<SidebarItemID> = []
+
+        for tab in controller.cooperation.sharedTabs.values.sorted(by: { $0.itemID.rawValue < $1.itemID.rawValue }) {
+            guard seen.insert(tab.itemID).inserted, let item = controller.item(tab.itemID) else { continue }
+            rows.append(AgentTabRow(
+                id: "shared-\(tab.itemID.rawValue)",
+                itemID: tab.itemID,
+                title: controller.displayTitle(for: item),
+                state: tab.control == .agent ? .sharedAgent : .sharedPerson,
+                sessionID: nil
+            ))
+        }
+        for itemID in controller.agentHeldTabs {
+            guard seen.insert(itemID).inserted, let item = controller.item(itemID) else { continue }
+            rows.append(AgentTabRow(
+                id: "held-\(itemID.rawValue)",
+                itemID: itemID,
+                title: controller.displayTitle(for: item),
+                state: .held,
+                sessionID: nil
+            ))
+        }
+        for sessionID in controller.closedAgentTabSessionIDs {
+            for item in controller.closedAgentTabs(for: sessionID) {
+                guard seen.insert(item.id).inserted else { continue }
+                rows.append(AgentTabRow(
+                    id: "closed-\(sessionID)-\(item.id.rawValue)",
+                    itemID: item.id,
+                    title: controller.displayTitle(for: item),
+                    state: .closed,
+                    sessionID: sessionID
+                ))
+            }
+        }
+        return rows
+    }
+
+    private var agentTabs: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                heading("Tabs")
+                Spacer(minLength: 4)
+                Text("\(agentTabRows.count)")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(ChromeColors.secondaryText)
+            }
+            ForEach(agentTabRows) { row in
+                tabRow(row)
+            }
+        }
+    }
+
+    private func tabRow(_ row: AgentTabRow) -> some View {
+        HStack(spacing: 6) {
+            if row.state == .closed {
+                Text(row.title)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button { revealAgentItem(row.itemID, in: controller) } label: {
+                    Text(row.title)
                         .font(.system(size: 11))
                         .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button("Hand back") { controller.handAgentTabBack(itemID) }
-                        .buttonStyle(.link)
-                        .font(.caption2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Show this tab")
+            }
+
+            Text(row.state.label)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(row.state.tint)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(row.state.tint.opacity(0.12), in: Capsule())
+
+            Spacer(minLength: 2)
+
+            tabMenu(row)
+        }
+        .padding(.vertical, 2)
+        .help(row.state == .closed ? "Closed by \(controller.agentSessionName(for: row.sessionID ?? ""))" : "")
+    }
+
+    @ViewBuilder
+    private func tabMenu(_ row: AgentTabRow) -> some View {
+        Menu {
+            if row.state == .closed, let sessionID = row.sessionID {
+                Button("Restore") {
+                    _ = controller.restoreAgentClosedTab(row.itemID, sessionID: sessionID)
+                }
+                Button("Keep in Archive") {
+                    controller.archiveAgentClosedTab(row.itemID, sessionID: sessionID)
+                }
+            } else {
+                Button("Show tab") { revealAgentItem(row.itemID, in: controller) }
+                switch row.state {
+                case .sharedAgent:
+                    Button("Take over") { controller.takeOverTab(row.itemID) }
+                case .sharedPerson:
+                    Button("Let agent continue") { controller.resumeSharedTab(row.itemID) }
                         .disabled(controller.cooperation.isPaused)
+                case .held:
+                    Button("Hand back to agent") { controller.handAgentTabBack(row.itemID) }
+                        .disabled(controller.cooperation.isPaused)
+                case .closed:
+                    EmptyView()
+                }
+                if row.state == .sharedAgent || row.state == .sharedPerson {
+                    Divider()
+                    Button("Stop sharing") { controller.stopSharingTab(row.itemID) }
                 }
             }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 10))
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
         }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Actions for \(row.title)")
     }
 
     /// The cheap tier: a bounded task the driver runs on the shared tab, in this session, right now.
@@ -423,58 +771,21 @@ struct CooperationSection: View {
         }
     }
 
-    private var actions: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button(controller.cooperation.isPaused ? "Resume agent access" : "Pause all agents") {
-                if controller.cooperation.isPaused { controller.resumeAgents() }
-                else { controller.pauseAgents() }
-            }
-            .buttonStyle(.link)
-            .font(.caption)
-
-            if !controller.agentActivity.sessions.isEmpty {
-                Button("Disconnect all") { _ = controller.disconnectAgentClients() }
-                    .buttonStyle(.link)
-                    .font(.caption)
-            }
-        }
-    }
-
     // MARK: Plumbing
 
     private var resolvedSession: String {
         controller.agentActivity.sessions.contains(where: { $0.id == sessionID }) ? sessionID : ""
     }
 
-    private var connectionChoices: [NativeMenuPicker.Choice] {
-        var choices = [NativeMenuPicker.Choice(id: nil, title: "Choose a connection")]
-        if !sessionID.isEmpty && !controller.agentActivity.sessions.contains(where: { $0.id == sessionID }) {
-            choices.append(.init(id: sessionID,
-                title: selectedSessionName.isEmpty ? "Selected agent disconnected" : selectedSessionName + " · disconnected"))
-        }
-        return choices + controller.agentActivity.sessions.map { .init(id: $0.id, title: sessionLabel($0.name)) }
-    }
-
     private func initialize() {
         guard !didInitialize else { return }
         didInitialize = true
         sessionID = controller.personTurns.draftSessionID ?? controller.agentActivity.sessions.first?.id ?? ""
-        selectedSessionName = controller.agentActivity.sessions.first(where: { $0.id == sessionID })
-            .map { sessionLabel($0.name) } ?? ""
         // Setup is a first-run surface. Once anything is connected, opening the agent surface should
-        // show the work — connection, sharing, shared tabs — not a form.
+        // show the work — agents, sharing, shared tabs — not a form.
         controller.isAgentSetupExpanded = controller.agentActivity.sessions.isEmpty
         hasJevKey = JevCredentials.resolve() != nil
         if let selection = controller.selection { goal = "Help with this selection: " + selection.text.prefix(400) }
-    }
-
-    private func chooseSession(_ selected: String) {
-        cancelSetupPreparation()
-        sessionID = selected
-        selectedSessionName = controller.agentActivity.sessions.first(where: { $0.id == selected })
-            .map { sessionLabel($0.name) } ?? ""
-        let readiness = controller.agentReadiness.status(sessionID: selected.isEmpty ? nil : selected)
-        if !readiness.isConnected || !readiness.hasAnswered { controller.isAgentSetupExpanded = true }
     }
 
     private func cancelSetupPreparation() {

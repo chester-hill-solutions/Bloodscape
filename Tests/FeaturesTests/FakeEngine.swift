@@ -198,8 +198,109 @@ final class FakeEngineTab: EngineTab {
         return elementHandles
     }
 
-    /// The slots this page returns from `requestElementBox`, in order.
-    ///
+    /// The frame tree this page reports, or `nil` when the fake models a backend that cannot
+    /// enumerate frames. The main frame is included by the caller when it matters.
+    var frames: [EngineFrame]?
+    /// Text reported by each non-main frame, keyed by frame id.
+    var frameText: [String: String] = [:]
+    /// Handles reported by each non-main frame, keyed by frame id.
+    var frameHandles: [String: EngineElementHandles] = [:]
+
+    /// What this page reports when one form field is read, or `nil` for a page that never answers.
+    var fieldReport: EngineFieldReport?
+    /// Per-selector reports, for a fixture with several fields. A selector absent here falls back to
+    /// `fieldReport`.
+    var fieldReports: [String: EngineFieldReport] = [:]
+    /// Per-selector write reports, for the same reason.
+    var fieldWriteReports: [String: EngineFieldWriteReport] = [:]
+
+    /// What this page reports after a field write, or `nil` for a page that never answers.
+    var fieldWriteReport: EngineFieldWriteReport?
+    /// The selectors the controller asked about, in order.
+    private(set) var requestedFieldSelectors: [String] = []
+    /// The `(selector, value)` pairs the controller asked to write, in order.
+    private(set) var requestedFieldWrites: [(selector: String, value: String)] = []
+
+    func requestField(selector: String, timeout: Duration) async -> EngineFieldReport? {
+        requestedFieldSelectors.append(selector)
+        if stallsReads {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        return fieldReports[selector] ?? fieldReport
+    }
+
+    func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
+        requestedFieldWrites.append((selector, value))
+        if stallsReads {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        let report = fieldWriteReports[selector] ?? fieldWriteReport
+        if report?.status == .written, var field = fieldReports[selector] {
+            field.value = value
+            field.valueLength = value.utf8.count
+            field.isTruncated = false
+            fieldReports[selector] = field
+        }
+        return report
+    }
+
+    func requestFrames() -> [EngineFrame]? { frames }
+
+    func frameOffset(frameID: String, timeout: Duration) async -> EnginePoint? {
+        guard let frames, frames.contains(where: { $0.id == frameID }) else { return nil }
+        return EnginePoint(x: 0, y: 0)
+    }
+
+    /// What this page returns for a capture. `nil` models a tab with no pixels.
+    var pageCapture: EnginePageCapture?
+    private(set) var requestedFullPageCaptures: [Bool] = []
+
+    func capturePNG(fullPage: Bool, timeout: Duration) async -> EnginePageCapture? {
+        requestedFullPageCaptures.append(fullPage)
+        return pageCapture
+    }
+
+    func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+        guard let frameID else { return await requestPageText(maxBytes: maxBytes, timeout: timeout) }
+        requestedPageTextBudgets.append(maxBytes)
+        guard let text = frameText[frameID] else { return nil }
+        let bytes = text.utf8.count
+        guard bytes > maxBytes else { return EnginePageText(text: text, isTruncated: false) }
+        return EnginePageText(
+            text: String(decoding: text.utf8.prefix(maxBytes), as: UTF8.self),
+            isTruncated: true
+        )
+    }
+
+    func requestElementHandles(frameID: String?, maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
+        guard let frameID else {
+            return await requestElementHandles(maxHandles: maxHandles, timeout: timeout)
+        }
+        requestedHandleBudgets.append(maxHandles)
+        guard let handles = frameHandles[frameID] else { return nil }
+        return EngineElementHandles(
+            elements: handles.elements.map { element in
+                var element = element
+                element.frameID = frameID
+                return element
+            },
+            isTruncated: handles.isTruncated
+        )
+    }
+
+    func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {
+        guard frameID != nil else {
+            return await requestElementBox(handle: handle, timeout: timeout)
+        }
+        requestedElementBoxHandles.append(handle)
+        guard let slot = elementBoxSlots.first else { return nil }
+        if elementBoxSlots.count > 1 { elementBoxSlots.removeFirst() }
+        return EngineElementBoxReport(nonce: "frame", slot: slot)
+    }
+
+    /// The slots this page returns from `requestElementBox`, in order.    ///
     /// An empty list is "the page never answers" — the timeout path, the same default the reads have. A slot
     /// with `found == false` models a handle the page no longer carries. When the list has more than one
     /// entry it is consumed as calls arrive and the **last one repeats**, which is what lets a test move the
@@ -272,8 +373,13 @@ final class FakeEngineTab: EngineTab {
         calls.append(.setMuted(muted))
     }
     func sendKey(_ event: EngineKeyEvent) { calls.append(.sendKey(event)) }
+    /// A click effect, for a fixture whose button changes its own fields. The point identifies the
+    /// button; the closure updates the fake's reports so a later read sees the page's result.
+    var onClick: ((EnginePoint) -> Void)?
+
     func sendClick(at point: EnginePoint, clickCount: Int) {
         calls.append(.sendClick(point, clickCount: clickCount))
+        onClick?(point)
     }
     private(set) var endedProgrammaticInputCount = 0
     var programmaticInputReadiness: (@MainActor () async -> Bool)?

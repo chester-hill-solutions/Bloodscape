@@ -32,8 +32,15 @@ public final class CefEngineApplication: EngineApplication {
             profiles[id] = CefProfile.incognito()
         } else if name == "Agent" {
             profiles[id] = CefProfile.persistent(name: "crab-agent")
-        } else {
+        } else if name == "Default" {
+            // The original profile keeps the runtime's global storage. That is deliberate: changing
+            // it would strand every existing cookie and login on upgrade.
             profiles[id] = CefProfile.default
+        } else {
+            // Every other named profile gets its own on-disk request context. The name passed here is
+            // the profile's stable `storageID`, not its display name, so a rename cannot move its
+            // cookies to a different directory.
+            profiles[id] = CefProfile.persistent(name: name)
         }
         return id
     }

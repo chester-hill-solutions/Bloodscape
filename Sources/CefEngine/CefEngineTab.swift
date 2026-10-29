@@ -27,6 +27,12 @@ final class CefEngineTab: EngineTab {
         CefViewportCoordinates(zoomLevel: browser.zoomLevel)
     }
 
+    /// Full-page captures change the device metrics, so two of them must not interleave on one tab.
+    /// This is a small async mutex; the capture itself runs on the main actor and yields while CEF
+    /// answers, which is exactly the window a second call could otherwise enter.
+    private var captureBusy = false
+    private var captureWaiters: [CheckedContinuation<Void, Never>] = []
+
     /// The whole tab subtree moves together, including a native child created after adoption.
     var view: NSView { container }
 
@@ -72,6 +78,18 @@ final class CefEngineTab: EngineTab {
     func toggleDevTools() { browser.toggleDevTools() }
     func evaluateJavaScript(_ script: String) { browser.executeJavaScript(script) }
 
+    /// Runs a fixed script in one frame, or in the top document when `frameID` is nil.
+    ///
+    /// A stale id is a refusal (`false`) rather than a fallback to the top frame: a read that silently
+    /// described the wrong document would be worse than one that said the frame is gone.
+    private func evaluateJavaScript(_ script: String, frameID: String?) {
+        guard let frameID else {
+            browser.executeJavaScript(script)
+            return
+        }
+        _ = browser.executeJavaScript(script, inFrame: frameID)
+    }
+
     func printPage() {
         endProgrammaticInput()
         browser.printPage()
@@ -108,6 +126,10 @@ final class CefEngineTab: EngineTab {
     /// through the JS bridge and then waits for it. Everything else about the read — the nonce that
     /// identifies the answer, the cap, the timeout — belongs to ``CefPageTextRelay``.
     func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+        await requestPageText(frameID: nil, maxBytes: maxBytes, timeout: timeout)
+    }
+
+    func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on.
@@ -116,7 +138,7 @@ final class CefEngineTab: EngineTab {
         let nonce = UUID().uuidString
         CefPageTextRelay.shared.expect(nonce, maxBytes: maxBytes, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the bridge.
-        evaluateJavaScript(Self.reportScript(nonce: nonce, maxBytes: maxBytes))
+        evaluateJavaScript(Self.reportScript(nonce: nonce, maxBytes: maxBytes), frameID: frameID)
         return await CefPageTextRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
@@ -167,6 +189,10 @@ final class CefEngineTab: EngineTab {
     /// script — the nonce, the timeout, the entry that a late report must not find — belongs to
     /// ``CefDistilledDOMRelay``.
     func requestDistilledDOM(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        await requestDistilledDOM(frameID: nil, maxNodes: maxNodes, timeout: timeout)
+    }
+
+    func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on. A zero bound is a caller that asked for nothing,
@@ -180,7 +206,7 @@ final class CefEngineTab: EngineTab {
         let nonce = UUID().uuidString
         CefDistilledDOMRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
-        evaluateJavaScript(Self.distilledDOMScript(nonce: nonce, maxNodes: maxNodes))
+        evaluateJavaScript(Self.distilledDOMScript(nonce: nonce, maxNodes: maxNodes), frameID: frameID)
         return await CefDistilledDOMRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
@@ -188,6 +214,10 @@ final class CefEngineTab: EngineTab {
     /// distilled read. Only the script differs: it walks elements instead of collecting headings, and it
     /// reports the attributes a caller needs to build a selector.
     func requestDOMOutline(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
+        await requestDOMOutline(frameID: nil, maxNodes: maxNodes, timeout: timeout)
+    }
+
+    func requestDOMOutline(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         guard maxNodes > 0 else {
             return EngineDistilledDOM(
@@ -197,7 +227,7 @@ final class CefEngineTab: EngineTab {
         }
         let nonce = UUID().uuidString
         CefDistilledDOMRelay.shared.expect(nonce, from: id)
-        evaluateJavaScript(Self.domOutlineScript(nonce: nonce, maxNodes: maxNodes))
+        evaluateJavaScript(Self.domOutlineScript(nonce: nonce, maxNodes: maxNodes), frameID: frameID)
         return await CefDistilledDOMRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
@@ -341,6 +371,10 @@ final class CefEngineTab: EngineTab {
     /// script — the nonce, the timeout, the entry a late report must not find — belongs to
     /// ``CefElementHandlesRelay``.
     func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
+        await requestElementHandles(frameID: nil, maxHandles: maxHandles, timeout: timeout)
+    }
+
+    func requestElementHandles(frameID: String?, maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on. A zero bound is a caller that asked for nothing,
@@ -352,8 +386,21 @@ final class CefEngineTab: EngineTab {
         let nonce = UUID().uuidString
         CefElementHandlesRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
-        evaluateJavaScript(Self.elementHandlesScript(nonce: nonce, maxHandles: maxHandles))
-        return await CefElementHandlesRelay.shared.wait(for: nonce, timeout: timeout)
+        evaluateJavaScript(Self.elementHandlesScript(nonce: nonce, maxHandles: maxHandles), frameID: frameID)
+        guard let handles = await CefElementHandlesRelay.shared.wait(for: nonce, timeout: timeout) else {
+            return nil
+        }
+        // Stamp the frame on every element so a later click can re-enter the document that owns the
+        // handle. The script cannot know CEF's frame id; the engine can.
+        guard let frameID else { return handles }
+        return EngineElementHandles(
+            elements: handles.elements.map { element in
+                var element = element
+                element.frameID = frameID
+                return element
+            },
+            isTruncated: handles.isTruncated
+        )
     }
 
     /// One element's current box, by asking the page to measure it.
@@ -364,11 +411,15 @@ final class CefEngineTab: EngineTab {
     /// `nil` here means the page never answered (the read timed out), while a report with a
     /// `found == false` slot means the page answered, and the answer was "no such element".
     func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? {
+        await requestElementBox(frameID: nil, handle: handle, timeout: timeout)
+    }
+
+    func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         let nonce = UUID().uuidString
         CefElementBoxRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
-        evaluateJavaScript(Self.elementBoxScript(nonce: nonce, handle: handle))
+        evaluateJavaScript(Self.elementBoxScript(nonce: nonce, handle: handle), frameID: frameID)
         guard let slot = await CefElementBoxRelay.shared.wait(for: nonce, timeout: timeout) else { return nil }
         return EngineElementBoxReport(nonce: nonce, slot: slot)
     }
@@ -395,12 +446,75 @@ final class CefEngineTab: EngineTab {
     /// — never as "the selector matched nothing", because the two are different facts with different
     /// repairs.
     func requestSelectorMatch(selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
+        await requestSelectorMatch(frameID: nil, selector: selector, timeout: timeout)
+    }
+
+    func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         let nonce = UUID().uuidString
         CefSelectorMatchRelay.shared.expect(nonce, from: id)
         // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
-        evaluateJavaScript(Self.selectorMatchScript(nonce: nonce, selector: selector))
+        evaluateJavaScript(Self.selectorMatchScript(nonce: nonce, selector: selector), frameID: frameID)
         return await CefSelectorMatchRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    func requestField(selector: String, timeout: Duration) async -> EngineFieldReport? {
+        await requestField(frameID: nil, selector: selector, timeout: timeout)
+    }
+
+    func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
+        let nonce = UUID().uuidString
+        CefFieldRelay.shared.expect(nonce, from: id)
+        evaluateJavaScript(Self.fieldReadScript(nonce: nonce, selector: selector), frameID: frameID)
+        return await CefFieldRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
+        await setField(frameID: nil, selector: selector, value: value, timeout: timeout)
+    }
+
+    func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
+        let nonce = UUID().uuidString
+        CefFieldWriteRelay.shared.expect(nonce, from: id)
+        evaluateJavaScript(Self.fieldWriteScript(nonce: nonce, selector: selector, value: value), frameID: frameID)
+        return await CefFieldWriteRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    func requestFrames() -> [EngineFrame]? {
+        browser.frames().map { frame in
+            EngineFrame(
+                id: frame.identifier,
+                parentID: frame.parentIdentifier,
+                name: frame.name,
+                url: frame.url,
+                isMain: frame.isMain
+            )
+        }
+    }
+
+    func frameOffset(frameID: String, timeout: Duration) async -> EnginePoint? {
+        await frameOffset(frameID: frameID, timeout: timeout, depth: 0)
+    }
+
+    private func frameOffset(frameID: String, timeout: Duration, depth: Int) async -> EnginePoint? {
+        guard depth < 16, let frames = requestFrames(),
+              let target = frames.first(where: { $0.id == frameID }) else { return nil }
+        if target.isMain { return EnginePoint(x: 0, y: 0) }
+        guard let parentID = target.parentID,
+              let parentOffset = await frameOffset(frameID: parentID, timeout: timeout, depth: depth + 1),
+              let timeout = await readyReadBudget(timeout) else { return nil }
+
+        let nonce = UUID().uuidString
+        CefFrameOffsetRelay.shared.expect(nonce, from: id)
+        evaluateJavaScript(
+            Self.frameOffsetScript(nonce: nonce, name: target.name, url: target.url),
+            frameID: parentID
+        )
+        guard let report = await CefFrameOffsetRelay.shared.wait(for: nonce, timeout: timeout),
+              report.found, report.x.isFinite, report.y.isFinite else { return nil }
+        return EnginePoint(x: parentOffset.x + report.x, y: parentOffset.y + report.y)
     }
 
     /// Spend the same caller budget on pending native creation and the subsequent page report.
@@ -583,7 +697,31 @@ final class CefEngineTab: EngineTab {
     func capturePNG(timeout: Duration) async -> Data? {
         // The view has nothing to draw: Chromium composites the page into its own layer, so an
         // `NSView` snapshot is a blank bitmap (measured). Ask the renderer for its pixels instead.
-        await CefPageCapture.png(browserID: browser.id, timeout: timeout)
+        await capturePNG(fullPage: false, timeout: timeout)?.png
+    }
+
+    func capturePNG(fullPage: Bool, timeout: Duration) async -> EnginePageCapture? {
+        await acquireCapture()
+        defer { releaseCapture() }
+        return await CefPageCapture.png(fullPage: fullPage, browserID: browser.id, timeout: timeout)
+    }
+
+    private func acquireCapture() async {
+        if !captureBusy {
+            captureBusy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            captureWaiters.append(continuation)
+        }
+    }
+
+    private func releaseCapture() {
+        if captureWaiters.isEmpty {
+            captureBusy = false
+        } else {
+            captureWaiters.removeFirst().resume()
+        }
     }
 
     /// Sends a trusted click directly through this browser's input pipeline. CEF's SetFocus and
@@ -1009,6 +1147,203 @@ final class CefEngineTab: EngineTab {
         """
     }
 
+    /// The field read. Fixed script, nonce and JSON-encoded selector only — no caller code crosses.
+    ///
+    /// `value_length` is UTF-8 bytes, computed in the page because that is where the whole value is.
+    /// The host applies the caller's byte cap afterwards and can therefore report a prefix honestly.
+    static func fieldReadScript(nonce: String, selector: String) -> String {
+        """
+        (function () {
+          try {
+            var wanted = \(jsStringLiteral(selector));
+            var byteLength = function (s) {
+              try { return new TextEncoder().encode(String(s)).length; } catch (e) { return String(s).length; }
+            };
+            var all;
+            try {
+              all = document.querySelectorAll(wanted);
+            } catch (e) {
+              console.log('\(EngineFieldReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: 'refused', selector: wanted, reason: 'invalid CSS selector'
+              }));
+              return;
+            }
+            var slot = { status: 'ok', selector: wanted, count: all.length };
+            if (all.length === 0) {
+              slot.status = 'noSuchField';
+            } else if (all.length > 1) {
+              slot.status = 'ambiguousField';
+            } else {
+              var el = all[0];
+              var tag = (el.tagName || '').toLowerCase();
+              var type = tag === 'input' ? String(el.type || 'text').toLowerCase() : null;
+              slot.tag = tag;
+              slot.type = type;
+              if (tag === 'input' && (type === 'password' || type === 'file')) {
+                slot.status = 'refused';
+                slot.reason = 'password and file inputs are never read';
+              } else if (tag === 'input' || tag === 'textarea') {
+                slot.value = el.value == null ? '' : String(el.value);
+                slot.value_length = byteLength(slot.value);
+                if (type === 'checkbox' || type === 'radio') slot.checked = !!el.checked;
+              } else if (tag === 'select') {
+                slot.value = el.value == null ? '' : String(el.value);
+                slot.value_length = byteLength(slot.value);
+                slot.selected = Array.prototype.map.call(el.selectedOptions || [], function (o) { return String(o.value); });
+              } else if (el.isContentEditable) {
+                slot.value = el.innerText == null ? '' : String(el.innerText);
+                slot.value_length = byteLength(slot.value);
+              } else {
+                slot.status = 'refused';
+                slot.reason = 'not a form field';
+              }
+            }
+            console.log('\(EngineFieldReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // A page that throws simply does not report; the read times out rather than inventing
+            // a field value.
+          }
+        })();
+        """
+    }
+
+    /// The field write. Sets the platform value, dispatches `input` and `change` once each, then reads
+    /// back and reports whether the page kept it. No framework model is touched.
+    /// Asks a parent document where its child frame sits. Runs in the **parent**, so a cross-origin
+    /// child is not a barrier: the iframe element belongs to the parent document.
+    static func frameOffsetScript(nonce: String, name: String, url: String) -> String {
+        """
+        (function () {
+          try {
+            var wantedName = \(jsStringLiteral(name));
+            var wantedURL = \(jsStringLiteral(url));
+            var frames = document.querySelectorAll('iframe, frame');
+            for (var i = 0; i < frames.length; i++) {
+              var el = frames[i];
+              var matches = (wantedName && el.name === wantedName)
+                || (wantedURL && el.src === wantedURL);
+              if (!matches) { continue; }
+              var rect = el.getBoundingClientRect();
+              console.log('\(EngineFrameOffsetReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                nonce: '\(nonce)', found: true,
+                x: rect.left + (el.clientLeft || 0),
+                y: rect.top + (el.clientTop || 0)
+              }));
+              return;
+            }
+            console.log('\(EngineFrameOffsetReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+              nonce: '\(nonce)', found: false, x: 0, y: 0
+            }));
+          } catch (e) {
+            // A document that throws simply does not report; the caller treats that as "offset
+            // unavailable" rather than guessing a point.
+          }
+        })();
+        """
+    }
+
+    static func fieldWriteScript(nonce: String, selector: String, value: String) -> String {        """
+        (function () {
+          try {
+            var wanted = \(jsStringLiteral(selector));
+            var wantedValue = \(jsStringLiteral(value));
+            var byteLength = function (s) {
+              try { return new TextEncoder().encode(String(s)).length; } catch (e) { return String(s).length; }
+            };
+            var all;
+            try {
+              all = document.querySelectorAll(wanted);
+            } catch (e) {
+              console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: 'refused', selector: wanted, events: [], verified: false,
+                reason: 'invalid CSS selector'
+              }));
+              return;
+            }
+            var slot = { status: 'written', selector: wanted, count: all.length, events: [], verified: false };
+            if (all.length === 0) {
+              slot.status = 'noSuchField';
+            } else if (all.length > 1) {
+              slot.status = 'ambiguousField';
+            } else {
+              var el = all[0];
+              var tag = (el.tagName || '').toLowerCase();
+              var type = tag === 'input' ? String(el.type || 'text').toLowerCase() : null;
+              slot.tag = tag;
+              slot.type = type;
+              var expected = wantedValue;
+              var writable = true;
+              if (tag === 'input') {
+                if (type === 'password' || type === 'file') {
+                  writable = false; slot.reason = 'password and file inputs are never written';
+                } else if (type === 'submit' || type === 'button' || type === 'image' || type === 'reset') {
+                  writable = false; slot.reason = 'button-like inputs are not writable fields';
+                } else if (type === 'checkbox' || type === 'radio') {
+                  var truthy = ['true', '1', 'on', 'checked', 'yes'];
+                  var falsy = ['false', '0', 'off', '', 'no'];
+                  var lower = String(wantedValue).toLowerCase();
+                  if (truthy.indexOf(lower) >= 0) { el.checked = true; expected = 'true'; }
+                  else if (falsy.indexOf(lower) >= 0) { el.checked = false; expected = 'false'; }
+                  else { writable = false; slot.reason = 'checkbox and radio values must be true or false'; }
+                } else {
+                  el.value = wantedValue;
+                  expected = wantedValue;
+                }
+              } else if (tag === 'textarea') {
+                el.value = wantedValue;
+                expected = wantedValue;
+              } else if (tag === 'select') {
+                if (el.multiple) {
+                  var chosen = [];
+                  try { chosen = JSON.parse(wantedValue); } catch (e) { chosen = [wantedValue]; }
+                  if (!Array.isArray(chosen)) chosen = [String(chosen)];
+                  Array.prototype.forEach.call(el.options || [], function (o) {
+                    o.selected = chosen.indexOf(String(o.value)) >= 0;
+                  });
+                  expected = JSON.stringify(Array.prototype.map.call(el.selectedOptions || [], function (o) { return String(o.value); }));
+                } else {
+                  el.value = wantedValue;
+                  expected = wantedValue;
+                }
+              } else {
+                writable = false;
+                slot.reason = 'not a writable form field (contenteditable is refused in v1)';
+              }
+
+              if (!writable) {
+                slot.status = 'refused';
+              } else {
+                var fire = function (name) {
+                  var event;
+                  try { event = new Event(name, { bubbles: true, composed: true }); }
+                  catch (e) { event = document.createEvent('Event'); event.initEvent(name, true, true); }
+                  el.dispatchEvent(event);
+                  slot.events.push(name);
+                };
+                fire('input');
+                fire('change');
+
+                var actual;
+                if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+                  actual = String(!!el.checked);
+                } else if (tag === 'select' && el.multiple) {
+                  actual = JSON.stringify(Array.prototype.map.call(el.selectedOptions || [], function (o) { return String(o.value); }));
+                } else {
+                  actual = el.value == null ? '' : String(el.value);
+                }
+                slot.value_length = byteLength(wantedValue);
+                slot.verified = actual === expected;
+                if (!slot.verified) slot.reason = 'the page rewrote the field after input/change';
+              }
+            }
+            console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // A page that throws does not report; the write times out rather than claiming success.
+          }
+        })();
+        """
+    }
+
     func close() {
         endProgrammaticInput()
         browser.delegate = nil
@@ -1159,6 +1494,9 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineElementBoxReport.sentinel,
                 EngineElementAtPointReport.sentinel,
                 EngineSelectorMatchReport.sentinel,
+                EngineFieldReport.sentinel,
+                EngineFieldWriteReport.sentinel,
+                EngineFrameOffsetReport.sentinel,
             ]
         ) else { return }
 
@@ -1182,6 +1520,18 @@ extension CefEngineTab: CefBrowserDelegate {
         case EngineSelectorMatchReport.sentinel:
             if let report = EngineSelectorMatchReport.decode(frame), let coordinates = viewportCoordinates {
                 CefSelectorMatchRelay.shared.deliver(coordinates.native(report), from: id)
+            }
+        case EngineFieldReport.sentinel:
+            if let report = EngineFieldReport.decode(frame) {
+                CefFieldRelay.shared.deliver(report, nonce: frame.nonce, from: id)
+            }
+        case EngineFieldWriteReport.sentinel:
+            if let report = EngineFieldWriteReport.decode(frame) {
+                CefFieldWriteRelay.shared.deliver(report, nonce: frame.nonce, from: id)
+            }
+        case EngineFrameOffsetReport.sentinel:
+            if let report = EngineFrameOffsetReport.decode(frame) {
+                CefFrameOffsetRelay.shared.deliver(report, from: id)
             }
         default:
             break

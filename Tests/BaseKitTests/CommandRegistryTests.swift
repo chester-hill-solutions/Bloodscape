@@ -10,7 +10,7 @@ final class CommandRegistryTests: XCTestCase {
 
     // MARK: Surface projections
 
-    /// A menu is a map of what a person can do now. The 23 unimplemented catalogue entries are the
+    /// A menu is a map of what a person can do now. The remaining unimplemented catalogue entries are the
     /// roadmap, and drawing them made the File menu two-thirds grey.
     func testMenusProjectOnlyImplementedCommands() {
         let registry = CommandCatalog.registry
@@ -23,8 +23,11 @@ final class CommandRegistryTests: XCTestCase {
         }
         XCTAssertTrue(registry.menuCommands(in: .boosts).isEmpty,
                       "Boosts has nothing implemented; its menu must not be drawn at all")
-        XCTAssertTrue(registry.menuCommands(in: .profile).isEmpty,
-                      "Profile has nothing implemented; its menu must not be drawn at all")
+        XCTAssertEqual(
+            Set(registry.menuCommands(in: .profile).map(\.id)),
+            [CommandID("cmd.newProfile"), CommandID("cmd.changeProfile")],
+            "Profile has two implemented commands and must draw exactly those"
+        )
     }
 
     /// The palette's resting list is what a person sees before typing — it must not be a roadmap,
@@ -102,11 +105,25 @@ final class CommandRegistryTests: XCTestCase {
     /// Typing is a question, and a question about a feature that does not exist deserves the truth.
     func testPaletteQueryStillRevealsUnbuiltCommands() {
         let registry = CommandCatalog.registry
-        let built = registry.paletteCommands(matching: "new boost")
-        XCTAssertTrue(built.contains { $0.id == CommandID("cmd.newBoost") },
+        let built = registry.paletteCommands(matching: "little window")
+        XCTAssertTrue(built.contains { $0.id == CommandID("cmd.newLittleWindow") },
                       "searching for an unbuilt feature must still surface it, with its reason")
         XCTAssertTrue(built.allSatisfy { CommandCatalog.isUnimplemented($0.id) },
                       "the only hits for an unbuilt feature are unbuilt commands")
+    }
+
+    /// The E10 removals are real removals: no menu row, no palette row, and no unimplemented entry
+    /// left pointing at a command the catalogue no longer declares.
+    func testRemovedLibraryExtrasAreAbsentEverywhere() {
+        let registry = CommandCatalog.registry
+        for id in ["cmd.newBoost", "cmd.boostGallery", "cmd.viewBoosts",
+                   "cmd.newNote", "cmd.newEasel", "cmd.editSpaceTheme"] {
+            let command = CommandID(id)
+            XCTAssertNil(registry.command(command), "\(id) must be removed from the catalogue")
+            XCTAssertFalse(CommandCatalog.isUnimplemented(command), "\(id) must not remain as a disabled command")
+            XCTAssertTrue(registry.paletteCommands(matching: id).isEmpty, "\(id) must not appear in the palette")
+        }
+        XCTAssertTrue(registry.menuCommands(in: .boosts).isEmpty)
     }
 
     /// The cooperation model's three real actions were panel-only until they became commands, which is
@@ -228,9 +245,9 @@ final class CommandRegistryTests: XCTestCase {
                        "the command holding ⌘W must be enabled, or the key does nothing again")
 
         XCTAssertNil(CommandCatalog.all.first { $0.id == CommandID("cmd.closeWindow") }?.shortcut,
-                     "⌘W no longer belongs to Close Window, which cannot honour it")
-        XCTAssertTrue(CommandCatalog.isUnimplemented(CommandID("cmd.closeWindow")),
-                      "Close Window can only fail, so it is disabled rather than enabled-and-inert")
+                     "⌘W no longer belongs to Close Window, which now closes the window explicitly")
+        XCTAssertFalse(CommandCatalog.isUnimplemented(CommandID("cmd.closeWindow")),
+                       "Close Window is implemented as a separate, explicit window command")
     }
 
     /// ⌃⌘F is implemented again, and claims its key.

@@ -50,6 +50,33 @@ public enum PaneArrangement: String, Sendable, Codable, CaseIterable {
     }
 }
 
+/// A named group inside one tier of a space's sidebar.
+///
+/// Folders do not own their items: `itemIDs` names items that still live in the tier's array, so
+/// there is exactly one copy of each tab and moving or removing it cannot leave a second one behind.
+/// A folder is collapsed/expanded independently, and that flag is persisted with the space.
+public struct SidebarFolder: Identifiable, Sendable, Codable, Equatable {
+    public let id: FolderID
+    public var title: String
+    public var tier: SidebarTier
+    public var itemIDs: [SidebarItemID]
+    public var isCollapsed: Bool
+
+    public init(
+        id: FolderID = .mint(),
+        title: String,
+        tier: SidebarTier = .unpinned,
+        itemIDs: [SidebarItemID] = [],
+        isCollapsed: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.tier = tier
+        self.itemIDs = itemIDs
+        self.isCollapsed = isCollapsed
+    }
+}
+
 /// A space: the container that makes Arc's sidebar a three-tier list.
 public struct Space: Identifiable, Sendable, Codable, Equatable {
     public let id: SpaceID
@@ -62,6 +89,8 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
     public var topApps: [SidebarItem]
     public var pinned: [SidebarItem]
     public var unpinned: [SidebarItem]
+    /// Optional grouping over the three tiers. Empty for a space that has never had a folder.
+    public var folders: [SidebarFolder]
 
     /// The panes showing this space's items, in layout order, and which of them is active.
     ///
@@ -103,6 +132,7 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         topApps: [SidebarItem] = [],
         pinned: [SidebarItem] = [],
         unpinned: [SidebarItem] = [],
+        folders: [SidebarFolder] = [],
         content: [ContentPane] = [],
         activePaneID: PaneID? = nil,
         arrangement: PaneArrangement = .row,
@@ -115,6 +145,7 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         self.topApps = topApps
         self.pinned = pinned
         self.unpinned = unpinned
+        self.folders = folders
         self.content = content
         self.activePaneID = activePaneID ?? content.first?.id
         self.arrangement = arrangement
@@ -123,7 +154,9 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         if let paneLayout = self.paneLayout { _ = setPaneLayout(paneLayout) }
     }
 
-    public var isEmpty: Bool { topApps.isEmpty && pinned.isEmpty && unpinned.isEmpty }
+    public var isEmpty: Bool {
+        topApps.isEmpty && pinned.isEmpty && unpinned.isEmpty && folders.isEmpty
+    }
 
     // MARK: Panes
 
@@ -229,6 +262,84 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         return nil
     }
 
+    // MARK: Folders
+
+    public func folders(in tier: SidebarTier) -> [SidebarFolder] {
+        folders.filter { $0.tier == tier }
+    }
+
+    public func folder(_ id: FolderID) -> SidebarFolder? {
+        folders.first { $0.id == id }
+    }
+
+    public func folderContaining(_ itemID: SidebarItemID) -> SidebarFolder? {
+        folders.first { $0.itemIDs.contains(itemID) }
+    }
+
+    @discardableResult
+    public mutating func addFolder(title: String, tier: SidebarTier = .unpinned) -> FolderID {
+        let folder = SidebarFolder(title: title, tier: tier)
+        folders.append(folder)
+        return folder.id
+    }
+
+    @discardableResult
+    public mutating func renameFolder(_ id: FolderID, to title: String) -> Bool {
+        guard let index = folders.firstIndex(where: { $0.id == id }) else { return false }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        folders[index].title = trimmed
+        return true
+    }
+
+    @discardableResult
+    public mutating func removeFolder(_ id: FolderID) -> Bool {
+        guard let index = folders.firstIndex(where: { $0.id == id }) else { return false }
+        folders.remove(at: index)
+        return true
+    }
+
+    public mutating func setFolderCollapsed(_ id: FolderID, _ collapsed: Bool) {
+        guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[index].isCollapsed = collapsed
+    }
+
+    public mutating func toggleFolder(_ id: FolderID) {
+        guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[index].isCollapsed.toggle()
+    }
+
+    public mutating func setAllFoldersCollapsed(_ collapsed: Bool) {
+        for index in folders.indices { folders[index].isCollapsed = collapsed }
+    }
+
+    /// Puts an item into a folder, moving it to that folder's tier first when it came from another
+    /// one. The item remains a member of the tier array; the folder stores only its id.
+    @discardableResult
+    public mutating func move(_ itemID: SidebarItemID, toFolder folderID: FolderID) -> Bool {
+        guard let folderIndex = folders.firstIndex(where: { $0.id == folderID }),
+              let originTier = tier(of: itemID) else { return false }
+        let destinationTier = folders[folderIndex].tier
+        if originTier != destinationTier {
+            guard let moved = removeItem(itemID) else { return false }
+            insert(moved, into: destinationTier, at: items(in: destinationTier).count)
+        }
+        for index in folders.indices { folders[index].itemIDs.removeAll { $0 == itemID } }
+        folders[folderIndex].itemIDs.append(itemID)
+        return true
+    }
+
+    public mutating func removeFromFolder(_ itemID: SidebarItemID) {
+        for index in folders.indices { folders[index].itemIDs.removeAll { $0 == itemID } }
+    }
+
+    /// The loose items in a tier — those not inside a folder. The sidebar renders folders first and
+    /// then these, so an item is never drawn twice.
+    public func looseItems(in tier: SidebarTier) -> [SidebarItem] {
+        let grouped = Set(folders.flatMap(\.itemIDs))
+        return items(in: tier).filter { !grouped.contains($0.id) }
+    }
+
     /// Removes an item from wherever it currently lives and returns it.
     @discardableResult
     public mutating func removeItem(_ itemID: SidebarItemID) -> SidebarItem? {
@@ -237,6 +348,7 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         guard let index = list.firstIndex(where: { $0.id == itemID }) else { return nil }
         let removed = list.remove(at: index)
         setItems(list, in: tier)
+        removeFromFolder(itemID)
         return removed
     }
 
@@ -305,6 +417,7 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         topApps = try container.decodeIfPresent([SidebarItem].self, forKey: .topApps) ?? []
         pinned = try container.decodeIfPresent([SidebarItem].self, forKey: .pinned) ?? []
         unpinned = try container.decodeIfPresent([SidebarItem].self, forKey: .unpinned) ?? []
+        folders = try container.decodeIfPresent([SidebarFolder].self, forKey: .folders) ?? []
         content = try container.decodeIfPresent([ContentPane].self, forKey: .content) ?? []
         activePaneID = try container.decodeIfPresent(PaneID.self, forKey: .activePaneID)
             ?? content.first?.id

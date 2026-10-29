@@ -47,10 +47,10 @@ struct BrowserControllerTests {
         #expect(CommandUsageStore(url: url).load().counts[CommandID("cmd.newTab")] == 1,
                 "the ordering must be on disk, not only in memory")
 
-        // A command that cannot run must not climb the list every time someone tries it. Multi-window
-        // is still unimplemented, so it is the current example of a command that cannot run.
-        controller.perform(CommandID("cmd.newWindow"))
-        #expect(controller.commandUsage.counts[CommandID("cmd.newWindow")] == nil)
+        // A command that cannot run must not climb the list every time someone tries it. The little
+        // window is still unimplemented, so it is the current example of a command that cannot run.
+        controller.perform(CommandID("cmd.newLittleWindow"))
+        #expect(controller.commandUsage.counts[CommandID("cmd.newLittleWindow")] == nil)
     }
 
     /// A pane move re-hosts the browser, and CEF reports the interrupted load as `ERR_ABORTED`.

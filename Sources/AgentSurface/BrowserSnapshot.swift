@@ -359,7 +359,7 @@ public enum BrowserSnapshot {
     /// the grant holds `act:tabs(own)` (which it requires for an ordinary address), but a `file:`
     /// destination is refused at call time because it needs `navigate:file`, which no default grant
     /// holds. Listing it is honest about the capability; the boundary still gets the last word.
-    public static func capabilities(grant: SessionGrant) -> ToolResult {
+    public static func capabilities(grant: SessionGrant, cdp: CDPAttachmentSnapshot = .off) -> ToolResult {
         let tools = ToolCatalog.all
             .filter { descriptor in
                 guard let required = PolicyEngine.capability(forTool: descriptor.name) else { return false }
@@ -371,7 +371,8 @@ public enum BrowserSnapshot {
             readOnly: grant.isReadOnly,
             capabilities: grant.capabilities.map(\.rawValue).sorted(),
             tools: tools,
-            toolCount: tools.count
+            toolCount: tools.count,
+            unmediatedDevtools: cdp.unmediatedDevtools
         )
         return ToolResult(
             tool: "capabilities",
@@ -1384,11 +1385,13 @@ private struct CapabilitiesPayload: Encodable {
     var capabilities: [String]
     var tools: [CapabilityPayload]
     var toolCount: Int
+    var unmediatedDevtools: CDPAttachmentSnapshot.UnmediatedDevtools
 
     enum CodingKeys: String, CodingKey {
         case server, capabilities, tools
         case readOnly = "read_only"
         case toolCount = "tool_count"
+        case unmediatedDevtools = "unmediated_devtools"
     }
 }
 

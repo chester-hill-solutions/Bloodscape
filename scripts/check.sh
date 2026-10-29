@@ -34,6 +34,14 @@ if ! ./scripts/check-log-hygiene.sh --self-test || ! ./scripts/check-log-hygiene
     failures=$((failures + 1))
 fi
 
+step "release threat model"
+# F5's ratchet: a new tool, entitlement, route, network-capable source file or persisted product
+# file fails until RELEASE-THREAT-MODEL.md names it. It runs on every push, not only at release,
+# so the record cannot drift for a whole cycle.
+if ! ./scripts/release-threat-review.sh; then
+    failures=$((failures + 1))
+fi
+
 step "no ambush"
 # The gate and its self-test together: a gate that has never failed is a gate that has never
 # been tested, so the planted fixtures run before the build.

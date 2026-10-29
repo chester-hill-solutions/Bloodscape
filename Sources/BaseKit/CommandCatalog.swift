@@ -43,20 +43,9 @@ public enum CommandCatalog {
     /// window command became a lost window. `FullScreenSmoke` asserts the same window survives a
     /// round trip before the command is offered again.
     public static let unimplemented: Set<CommandID> = [
-            CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
-            CommandID("cmd.closeWindow"),
-            CommandID("cmd.collapseAllFolders"),
-            CommandID("cmd.editSpaceTheme"),
-            CommandID("cmd.expandAllFolders"),
-            CommandID("cmd.importFromBrowser"), CommandID("cmd.manageSpaces"),
-            CommandID("cmd.newBoost"), CommandID("cmd.newEasel"),
-            CommandID("cmd.newFolder"),
-            CommandID("cmd.newLittleWindow"), CommandID("cmd.newNote"),
-            CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
-            CommandID("cmd.openLibrary"),
-            CommandID("cmd.renameSpace"),
-            CommandID("cmd.viewBoosts")
-    ]
+            CommandID("cmd.newLittleWindow"),
+            CommandID("cmd.openLibrary")
+        ]
 
     /// Whether a command is wired up at all.
     public static func isUnimplemented(_ id: CommandID) -> Bool { unimplemented.contains(id) }
@@ -104,6 +93,13 @@ public enum CommandCatalog {
             category: .application,
             symbol: "arrow.down.circle",
             keywords: ["update", "upgrade", "version", "download"]
+        ),
+        Command(
+            id: CommandID("cmd.exportDiagnostics"),
+            title: "Export Diagnostics…",
+            category: .application,
+            symbol: "stethoscope",
+            keywords: ["diagnostics", "support", "logs", "crash", "report", "troubleshoot"]
         ),
         Command(
             id: CommandID("cmd.quit"),
@@ -774,13 +770,6 @@ public enum CommandCatalog {
             symbol: "character.cursor.ibeam",
             keywords: ["rename", "space", "title", "name"]
         ),
-        Command(
-            id: CommandID("cmd.editSpaceTheme"),
-            title: "Edit Theme",
-            category: .space,
-            symbol: "paintbrush.pointed.fill",
-            keywords: ["theme", "color", "colour", "appearance", "style", "gradient"]
-        ),
     ]
 
     // MARK: Window
@@ -871,46 +860,13 @@ public enum CommandCatalog {
             symbol: "square.and.arrow.down.on.square",
             keywords: ["import", "bookmarks", "passwords", "history", "transfer", "migrate"]
         ),
-        Command(
-            id: CommandID("cmd.newNote"),
-            title: "New Note",
-            category: .library,
-            symbol: "note.text",
-            keywords: ["note", "new", "document", "scratch"]
-        ),
-        Command(
-            id: CommandID("cmd.newEasel"),
-            title: "New Easel",
-            category: .library,
-            symbol: "pencil.and.outline",
-            keywords: ["easel", "canvas", "whiteboard", "draw", "board"]
-        ),
     ]
 
     // MARK: Boosts
 
     public static let boosts: [Command] = [
-        Command(
-            id: CommandID("cmd.viewBoosts"),
-            title: "View Boosts",
-            category: .boosts,
-            symbol: "paintbrush",
-            keywords: ["boosts", "customize", "style", "site"]
-        ),
-        Command(
-            id: CommandID("cmd.newBoost"),
-            title: "New Boost",
-            category: .boosts,
-            symbol: "wand.and.stars",
-            keywords: ["boost", "new", "customize", "css", "javascript", "inject"]
-        ),
-        Command(
-            id: CommandID("cmd.boostGallery"),
-            title: "Boost Gallery",
-            category: .boosts,
-            symbol: "square.grid.2x2",
-            keywords: ["boost", "gallery", "store", "browse", "community"]
-        ),
+        // Removed, not disabled: this build has no boost model, editor or gallery. The category
+        // stays so an empty menu is never drawn; a future boost feature re-populates it.
     ]
 
     // MARK: Profile

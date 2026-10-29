@@ -14,7 +14,13 @@ public enum CLICommand: Equatable, Sendable {
     /// `tools/list`.
     case tools(json: Bool)
     /// Interactive `tools/call`.
-    case repl
+    ///
+    /// `idleTimeout` is the lease: `nil` means explicitly no timeout. The default is 60 minutes,
+    /// applied by the executable rather than by the parser, so the parser's value is exactly what
+    /// the command line said.
+    case repl(idleTimeout: TimeInterval?)
+    /// Read discovery and status without taking the socket slot.
+    case doctor(json: Bool, reclaim: Bool, yes: Bool)
 }
 
 /// Why a command line could not be understood. Every case is something a person can fix by
@@ -27,6 +33,7 @@ public enum CLIArgumentError: Error, Equatable, CustomStringConvertible, Sendabl
     case malformedArgument(String)
     case duplicateArgument(String)
     case unexpectedFlag(String)
+    case invalidDuration(String)
 
     public var description: String {
         switch self {
@@ -42,6 +49,8 @@ public enum CLIArgumentError: Error, Equatable, CustomStringConvertible, Sendabl
             "Argument '\(key)' was given twice."
         case .unexpectedFlag(let flag):
             "Unknown flag '\(flag)'. Run 'crab help'."
+        case .invalidDuration(let raw):
+            "Idle timeout '\(raw)' is not a duration. Use seconds or a suffix such as 30m or 1h."
         }
     }
 }
@@ -67,7 +76,9 @@ public enum CLIArguments {
         case "tools":
             return parseTools(rest)
         case "repl":
-            return rest.isEmpty ? .success(.repl) : .failure(.unexpectedFlag(rest[0]))
+            return parseRepl(rest)
+        case "doctor":
+            return parseDoctor(rest)
         default:
             return .failure(.unknownCommand(first))
         }
@@ -135,5 +146,89 @@ public enum CLIArguments {
             json = true
         }
         return .success(.tools(json: json))
+    }
+
+    /// `crab repl [--idle-timeout <duration> | --no-idle-timeout]`.
+    ///
+    /// The default is 60 minutes; the parser only reports what was asked for. `--no-idle-timeout` is
+    /// explicit because a repl that can never expire is a decision, not an omission.
+    private static func parseRepl(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
+        var timeout: TimeInterval? = 60 * 60
+        var sawTimeout = false
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            switch argument {
+            case "--no-idle-timeout":
+                guard !sawTimeout else { return .failure(.duplicateArgument("--idle-timeout")) }
+                timeout = nil
+                sawTimeout = true
+                index += 1
+            case "--idle-timeout":
+                guard !sawTimeout else { return .failure(.duplicateArgument("--idle-timeout")) }
+                guard index + 1 < arguments.count else {
+                    return .failure(.missingValue("--idle-timeout"))
+                }
+                guard let parsed = parseDuration(arguments[index + 1]) else {
+                    return .failure(.invalidDuration(arguments[index + 1]))
+                }
+                timeout = parsed
+                sawTimeout = true
+                index += 2
+            default:
+                if argument.hasPrefix("--idle-timeout=") {
+                    guard !sawTimeout else { return .failure(.duplicateArgument("--idle-timeout")) }
+                    let raw = String(argument.dropFirst("--idle-timeout=".count))
+                    guard let parsed = parseDuration(raw) else {
+                        return .failure(.invalidDuration(raw))
+                    }
+                    timeout = parsed
+                    sawTimeout = true
+                    index += 1
+                } else {
+                    return .failure(.unexpectedFlag(argument))
+                }
+            }
+        }
+        return .success(.repl(idleTimeout: timeout))
+    }
+
+    /// `crab doctor [--json] [--reclaim [--yes]]`.
+    private static func parseDoctor(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
+        var json = false
+        var reclaim = false
+        var yes = false
+        for argument in arguments {
+            switch argument {
+            case "--json": json = true
+            case "--reclaim": reclaim = true
+            case "--yes": yes = true
+            default: return .failure(.unexpectedFlag(argument))
+            }
+        }
+        if yes && !reclaim {
+            return .failure(.unexpectedFlag("--yes (only valid with --reclaim)"))
+        }
+        return .success(.doctor(json: json, reclaim: reclaim, yes: yes))
+    }
+
+    /// Seconds, or a number with an `s`, `m` or `h` suffix. Fractional values are allowed so a test
+    /// can use `0.2s` without waiting a minute.
+    public static func parseDuration(_ raw: String) -> TimeInterval? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        var number = trimmed
+        var multiplier = 1.0
+        if let suffix = trimmed.last, "smh".contains(suffix) {
+            number = String(trimmed.dropLast())
+            switch suffix {
+            case "s": multiplier = 1
+            case "m": multiplier = 60
+            case "h": multiplier = 3600
+            default: return nil
+            }
+        }
+        guard let value = Double(number), value.isFinite, value > 0 else { return nil }
+        return value * multiplier
     }
 }

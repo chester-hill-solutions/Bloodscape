@@ -367,6 +367,14 @@ screenshot shows one. The verb captures the tab's rendered viewport as PNG, down
 is at most `max_pixel_size` (1 200 by default, 4 000 at most), and returns the image as base64 beside
 its dimensions and the page's own title.
 
+`screenshot` also takes `full_page` (default `false`). A full-page capture measures the document with
+`Page.getLayoutMetrics`, overrides the device metrics to the document's CSS height (clamped at 16 000
+px), captures with `captureBeyondViewport`, and **always** clears the override before returning — on
+success, on a failed command, and on timeout. The result reports `page_height` (the measured document),
+`captured_height` (the clamped source), and `is_truncated`; `max_pixel_size` still bounds the delivered
+image, so a tall page may be downscaled while saying its source was taller. Captures are serialized per
+tab so two calls cannot interleave overrides.
+
 Three things about it are deliberate:
 
 - **Pixels are page content.** Every pixel was chosen by the page, so the envelope is
@@ -401,9 +409,52 @@ Like every other read it carries `provenance: pageContent` and is gated by `read
 `text` — the same 200-character cap a label gets — so a subject or body that was just written can be
 read back instead of guessed. A `password` field is the one exception: its value stays empty, because a
 secret has no legitimate read-back. A control the page does not render (`display:none`, `type=hidden`)
-is still absent from the list, and no verb writes one: the surface has no JavaScript execution verb, by
-design (§12). An app whose document is a hidden field is the case this deliberately does not cover
-(`FIELD-NOTES-4.md` F4).
+is still absent from that list.
+
+**Hidden fields: `get_field` and `set_field`.** A framework's model often lives in a hidden
+`textarea` — the VAN session's 15 KB `DragAndDropJson` is the measured case — and neither a handle nor
+a click can reach it. Two verbs cover exactly that shape:
+
+- `get_field` (`read:page`) takes a CSS selector and returns **exactly one** field's value, tag, type,
+  UTF-8 length, truncation, `checked` and `selected`. Zero matches is `noSuchField`; several is
+  `ambiguousField` with the page's count. `input[type=password]` and `input[type=file]` are refused by
+  the page script, not by a caller remembering to ask. `max_bytes` defaults to 64 KiB and caps at
+  256 KiB; `value_length` is always the whole field, so a capped value is a *prefix* the caller is
+  told about.
+- `set_field` (`act:page`) sets the platform value, dispatches `input` and `change` once each
+  (bubbling and composed), then reads the field back. `verified: true` means the DOM kept the value;
+  `verified: false` means the page rewrote it and the caller must not claim otherwise. Password, file,
+  button-like and `contenteditable` fields are refused. The value is capped at 256 KiB and refused
+  before the page is touched if larger.
+- The audit record for `set_field` carries the selector and a **SHA-256 of the value**, never the
+  value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
+  are interpolated, so this is not a JavaScript execution verb by another name.
+
+The remaining limit is honest: a framework whose model ignores the dispatched events yields
+`verified: false`, and the documented fallback for that page is still CDP — the surface does not
+pretend to cover it.
+
+**Frames: `list_frames` and `frame_id`.** A tab's document may be a tree. `list_frames` (`read:page`)
+reports every frame CEF exposes, with an opaque `frame_id`, `parent_frame_id`, name, url, `is_main`
+and `is_same_origin_as_top` (computed by the browser from the top document's origin, not asserted by
+the page). The page reads (`get_page_text`, `get_distilled_dom`, `get_dom_outline`,
+`get_element_handles`), `wait_for_selector`, `get_field` and `set_field` accept an optional
+`frame_id`; omitting it is the top document, exactly as before. A stale id is `noSuchFrame`, never a
+silent fallback to the top frame.
+
+Handles read with a `frame_id` carry that frame. `click`, `type_text`, `fill` and `press_key` need no
+new argument: they resolve the handle's recorded frame, re-derive the box there, and add the frame's
+measured offset through its parent chain before delivering the native input to the top browser view.
+That is why a button inside a cross-origin iframe can be clicked without coordinates.
+
+**Measured OOPIF result (pinned CEF, 2026-10-29).** A fixture with a same-origin iframe and a
+cross-origin iframe (`127.0.0.1` top, `localhost` child) produced all three frames from
+`get_frame_identifiers`; the cross-origin frame was script-reachable for `get_page_text`, `get_field`,
+`set_field`, `get_element_handles` and `click`. The click landed in the child document and its
+listener ran. The measured ids were opaque (`9-…`, `8-…`) and the parent chain resolved. This is a
+pass, not an assumption; the limit that remains is a frame whose parent document cannot be addressed
+or whose iframe element cannot be matched by name/url — reported as an unavailable offset rather than
+a guessed point.
 
 **Non-negotiables**
 - **Off by default, and loopback by default.** stdio, or HTTP bound to `127.0.0.1`. A
@@ -499,6 +550,35 @@ permissions (mode `0600`), which is the same boundary stdio already had — so t
 "no authentication needed", and not by fiat. The proxy reads the socket path from a discovery
 file the app publishes (`agent-surface.json`), and checks the recorded pid before connecting so a
 stale file reports "not running" rather than "crashed".
+
+### Who holds the socket — `agent-status.json` and `crab doctor`
+
+`agent-surface.json` is a map: it changes rarely, and clients poll it. **Who is connected is a
+different fact** and it changes on every connection, so it lives in a sidecar, `agent-status.json`,
+written beside the map (mode `0600`, atomically, no token, no page content). It records the host pid
+and start time, the listener's socket path/mode/inode, the stdio holder (session id, sanitised client
+name, kernel-reported peer pid/executable/start time, connect time, last request, granted
+capabilities, read-only flag), the tier-2 sessions, and CDP's enabled/port/detection state.
+
+The peer identity comes from the **accepted descriptor** (`getsockopt(SOL_LOCAL, LOCAL_PEERPID)`,
+`proc_pidpath`, `proc_pidinfo`), not from anything the client says about itself. That is what makes a
+reclaim decision safe.
+
+A **missing or unreadable status file is `status_unavailable`, not "no client"** — an older build
+must not be reported as healthy. When the socket is held, a second `crab` reads the record and names
+the holder (name, pid, executable, connect age, last request, socket) and the repair, instead of the
+generic "another client" message.
+
+`crab repl` has a lease: 60 minutes by default, `--idle-timeout <duration>` to change it,
+`--no-idle-timeout` to make its longevity explicit. It refuses a FIFO with no writer before
+connecting, and treats EOF as EOF rather than spinning on a dead stdin. `crab-mcp` is exempt — it is
+spawned by the host's client and exits with it.
+
+`crab doctor [--json]` reads discovery and status **without connecting**, so it never takes the slot
+it diagnoses. Exit codes: `0` healthy, `1` no live browser, `2` socket contended/unavailable, `3`
+status missing/stale but the browser live. `crab doctor --reclaim [--yes]` signals only a
+kernel-confirmed `crab`/`crab-mcp` holder, never the browser and never an unconfirmed pid; a TTY asks
+for confirmation, a non-TTY requires `--yes`.
 
 ### Why a port is *especially* dangerous for a browser
 
@@ -629,6 +709,48 @@ survives a save.
 the *authorized* path by design — granted per session and revocable (§6) — whereas CDP has no
 grant mechanism at all, and can have none. The change is that the *default* drivable path
 becomes the authorized one.
+
+### The unmediated fallback is named — S12/S13
+
+When CDP is on, the person and the agent are both told that the browser is drivable outside the
+agent surface. The browser does not pretend CDP is mediated: there is no cursor, no audit entry, no
+capability check and no approval prompt on that path.
+
+**Detection is measured, not guessed.** `CDPAttachmentSnapshot.measure` reads the kernel's TCP
+table (`sysctl` `net.inet.tcp.pcblist`, through the small `TCPProbe` C target) and counts established
+sockets whose local port is the published CDP port, across IPv4 and IPv6. The app's own screenshots
+use CEF's in-process DevTools dispatcher, which opens **no TCP connection**, so an established socket
+is an external client. A table read failure is `detection: unavailable`, never a false zero. Measured
+live on 2026-10-29: 0 attached with no client, 1 while a TCP client was connected, 0 again after it
+left.
+
+The person-facing states in the Agent section are:
+
+| State | What it says |
+|---|---|
+| CDP off | nothing |
+| CDP on, no MCP session, no client | "DevTools access is on. A local process can drive this browser outside the agent surface; those actions are not shown here and are not audited." |
+| CDP on, a client attached | "A DevTools client is driving this browser outside the agent surface. Its actions are not shown here and are not audited." |
+| CDP on, an MCP session **and** a client | "An additional DevTools client is attached. Its actions are outside the audit log." |
+| detection unavailable | the static warning only; never "none attached" |
+
+The warning cannot be permanently dismissed. It carries a **Turn off DevTools** action (the setting
+takes effect on the next relaunch, and says so).
+
+The agent-facing `capabilities` result gains one object:
+
+```json
+"unmediated_devtools": {
+  "enabled": true,
+  "attached_clients": 1,
+  "detection": "available",
+  "audited": false
+}
+```
+
+`audited` is false whenever CDP is enabled — the browser cannot audit what it does not mediate. An
+agent that is about to fall back can therefore say so in its own report instead of discovering the
+downgrade after the fact.
 
 ### What a CDP client should read, and what it must expect
 
@@ -789,18 +911,20 @@ The model, and what each part reuses rather than invents:
   pane: the existing `makeTab` / `retireBackgroundTab` pair already retires a background browser so
   the pane can create its own — a controlled reload, deliberately, because windowed CEF cannot be
   reparented across `NSWindow`s. The user watches the live tab, not a screenshot of it.
-- **Reclaim on session end.** Agent tabs are **session-scoped** and reclaimed when the transport
-  closes (§7), so "an agent used my browser" leaves a visible *and reversible* trace rather than a
-  stray tab.
+- **Page-session lifetime, not transport lifetime.** An agent tab belongs to its **page session**,
+  not to the `crab exec` connection that opened it. A transport disconnect detaches the connection
+  and leaves the tab, so a later command can read the same work; a person's close still archives the
+  tab, and an explicit page-session close reclaims it. Nothing is destroyed, and nothing is left
+  unattributable.
 
 **What is built, as of this pass, and what is not.** Built: an agent tab is created in the agent's own
 space, whose profile is the in-memory Agent profile, and it is **born in the offscreen host** — so an
 agent can read and drive what it just opened without a person displaying it, which is what makes the act
 loop possible at all. Also built: the sidebar's provenance grouping, the **activity surface** (the
 in-flight call and the ordered log, reported live by the surface and replayed from the audit log at
-connect), the **human-in-the-loop request/approval flow** (§13), and **session-scoped reclaim** — a tab
-is attributed to the session that opened it and closed (archived, so recoverable) when that session
-ends. Not built: the `Target.createTarget` enforcement point below.
+connect), the **human-in-the-loop request/approval flow** (§13), and **page-session lifetime** — a tab
+survives the transport that opened it, is archived by a person close, and is reclaimed only by an
+explicit page-session close. Not built: the `Target.createTarget` enforcement point below.
 
 **Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
 request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw
@@ -1255,6 +1379,25 @@ requests. The limit is an upper bound; responses carry at most 6 turns to stay w
 wire budget (`max_batch_size=6`). `answer_turn(turn_id, answer)` answers one waiting request with up to 16 KiB of text.
 Both tools require `ask:user` and remain available while page access is paused. They do not grant
 page access. To change a page, obtain the browser's existing sharing authority separately.
+
+**One chat per page.** A transport serves one page's chat at a time. Call
+`select_page_session(page_session_id|tab_id)` with a `ps_…` page session id, a durable `si_…` tab id,
+or a live `tb_…` handle. The tab must be in the agent's own space or explicitly shared with this
+session; a private tab is refused. Selecting a page is a routing choice, not a new authority — it
+requires `read:sidebar` and grants no page access. `get_person_turns` and `answer_turn` then read and
+answer only that page's conversation and refuse `noPageSession` until a page is selected. A turn that
+belongs to another page is `wrongConversation`, never delivered or answered. Selecting a second page
+detaches from the first but leaves both threads intact; selecting the first again restores it.
+`ask_user` is tagged with the served page, and `submit_work` with no explicit `tab_ids` defaults to
+that page's tab.
+
+**Shared context is explicit.** A chat sees only its own page by default. The person can attach
+another page's rendered text with **Share with This Page's Chat** (sidebar context menu) or the
+panel's **Share this page** action. A share is a snapshot plus the document generation it came from;
+a navigation marks it **stale** rather than silently replacing it, and the panel says "From the
+previous page". The person can remove a snapshot explicitly. The audit records `share_page_context`,
+`remove_page_context` or `invalidate_page_context` with the page-session and tab ids and the person
+as initiator — never the page text.
 
 A connected session receives `notifications/crab/person_turn` with `turn_id` only, over the channel it
 connected on — the stdio socket or its `GET /mcp` stream. **Connection is the subscription**: a client

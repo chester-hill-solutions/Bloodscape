@@ -160,6 +160,11 @@ public struct AgentRequest: Identifiable, Sendable, Equatable {
     /// Why the agent says it needs the capability — shown beside the approve/deny controls.
     public let reason: String?
     public let sessionID: String
+    /// The page chat this request belongs to, when the transport had selected one. Optional because
+    /// a general question (and every request from a backend without page sessions) has no page.
+    public let pageSessionID: PageSessionID?
+    /// The tab whose thread this request belongs to. `nil` for a page-less request.
+    public let tabID: SidebarItemID?
     public let at: Date
 
     public init(
@@ -170,6 +175,8 @@ public struct AgentRequest: Identifiable, Sendable, Equatable {
         capability: String? = nil,
         reason: String? = nil,
         sessionID: String,
+        pageSessionID: PageSessionID? = nil,
+        tabID: SidebarItemID? = nil,
         at: Date = Date()
     ) {
         self.id = id
@@ -179,6 +186,8 @@ public struct AgentRequest: Identifiable, Sendable, Equatable {
         self.capability = capability
         self.reason = reason
         self.sessionID = sessionID
+        self.pageSessionID = pageSessionID
+        self.tabID = tabID
         self.at = at
     }
 }

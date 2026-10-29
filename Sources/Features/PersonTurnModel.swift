@@ -100,11 +100,64 @@ public final class PersonTurnModel {
 
     @discardableResult
     public func prepare(context: PersonTurnContext, requiresConsent: Bool, sessionID: String?) -> Bool {
+        prepare(context: context, requiresConsent: requiresConsent, sessionID: sessionID,
+                conversationID: UUID().uuidString)
+    }
+
+    /// Prepares a blank question in a **named** conversation.
+    ///
+    /// A durable page session owns its thread, so asking about a page must not mint a new
+    /// conversation each time the panel opens. The named conversation is the page's identity; the
+    /// question, its context and every answer stay inside it.
+    public func prepare(
+        context: PersonTurnContext,
+        requiresConsent: Bool,
+        sessionID: String?,
+        conversationID: String
+    ) -> Bool {
+        // Asking about a new selection or the page updates the *source*, not the sentence someone
+        // already typed. Minting a new conversation used to provide that protection; a page-owned
+        // thread does not mint, so the draft is carried across explicitly.
+        let existing = draft(for: conversationID)
+        let next = ConversationDraft(
+            composer: existing?.composer ?? "",
+            context: context,
+            sessionID: sessionID,
+            requiresConsent: requiresConsent,
+            revision: nil,
+            revisionSourceAnswer: nil,
+            updatedAt: clock()
+        )
+        if case .success = activate(next, conversationID: conversationID) { return true }
+        return false
+    }
+
+    /// Selects a page session's thread without presenting the panel.
+    ///
+    /// An existing unsent question is restored rather than overwritten — switching tabs is not a
+    /// reason to throw away what someone typed on the other page. A thread with no draft starts
+    /// from the page context the caller captured, or from no context when the tab is blank.
+    public func selectPageConversation(
+        id: String,
+        context: PersonTurnContext?,
+        sessionID: String?,
+        requiresConsent: Bool
+    ) {
+        if let existing = draft(for: id), existing.isMeaningful {
+            _ = activate(existing, conversationID: id, present: false, requestFocus: false)
+            return
+        }
         let next = ConversationDraft(composer: "", context: context, sessionID: sessionID,
                                      requiresConsent: requiresConsent, revision: nil,
                                      revisionSourceAnswer: nil, updatedAt: clock())
-        if case .success = activate(next, conversationID: UUID().uuidString) { return true }
-        return false
+        _ = activate(next, conversationID: id, present: false, requestFocus: false)
+    }
+
+    /// Whether a conversation has any turn or draft worth showing. Used by the page bubble so an
+    /// untouched page does not look like it has a conversation waiting.
+    public func hasConversation(id: String) -> Bool {
+        turns.contains { $0.conversationID == id }
+            || (draft(for: id)?.isMeaningful == true)
     }
 
     public var activeConversationID: String { draftConversationID }
@@ -283,9 +336,26 @@ public final class PersonTurnModel {
     }
 
     public func receive(sessionID: String, includeAnswered: Bool, limit: Int) throws -> [PersonTurn] {
+        try receive(sessionID: sessionID, conversationID: nil,
+                    includeAnswered: includeAnswered, limit: limit)
+    }
+
+    /// The page-scoped read. `conversationID == nil` is the legacy session-wide read.
+    ///
+    /// The filter is applied **before** pending turns become received: marking another page's
+    /// requests as delivered would silently swallow them from the page that owns them.
+    public func receive(
+        sessionID: String,
+        conversationID: String?,
+        includeAnswered: Bool,
+        limit: Int
+    ) throws -> [PersonTurn] {
         expire(now: clock())
         guard (1...Self.limit).contains(limit) else { throw PersonTurnError.tooLarge }
-        let owned = turns.indices.filter { turns[$0].sessionID == sessionID }
+        let owned = turns.indices.filter {
+            turns[$0].sessionID == sessionID
+                && (conversationID == nil || turns[$0].conversationID == conversationID)
+        }
         let waiting = owned.filter { Self.isWaiting(turns[$0].state) }
         // Including history must never let an answered prefix hide newly queued requests.
         let indices = (includeAnswered ? waiting + owned.filter { !Self.isWaiting(turns[$0].state) } : waiting).prefix(limit)
@@ -299,14 +369,32 @@ public final class PersonTurnModel {
 
     @discardableResult
     public func answer(sessionID: String, turnID: String, answer: String) throws -> PersonTurn {
-        try self.answer(sessionID: sessionID, turnID: turnID, answer: answer, sourceQuotes: [])
+        try self.answer(sessionID: sessionID, conversationID: nil, turnID: turnID,
+                        answer: answer, sourceQuotes: [])
     }
 
     @discardableResult
     public func answer(sessionID: String, turnID: String, answer: String, sourceQuotes: [String]) throws -> PersonTurn {
+        try self.answer(sessionID: sessionID, conversationID: nil, turnID: turnID,
+                        answer: answer, sourceQuotes: sourceQuotes)
+    }
+
+    /// The page-scoped answer. `conversationID == nil` is the legacy session-wide answer; a named
+    /// conversation refuses a turn that belongs to another page.
+    @discardableResult
+    public func answer(
+        sessionID: String,
+        conversationID: String?,
+        turnID: String,
+        answer: String,
+        sourceQuotes: [String]
+    ) throws -> PersonTurn {
         expire(now: clock())
         guard let index = turns.firstIndex(where: { $0.id == turnID }) else { throw PersonTurnError.unknownTurn }
         guard turns[index].sessionID == sessionID else { throw PersonTurnError.foreignSession }
+        if let conversationID, turns[index].conversationID != conversationID {
+            throw PersonTurnError.wrongConversation
+        }
         guard Self.isWaiting(turns[index].state) else { throw PersonTurnError.notWaiting }
         guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw PersonTurnModelError.emptyAnswer }
         guard answer.utf8.count <= 16_384 else { throw PersonTurnError.tooLarge }

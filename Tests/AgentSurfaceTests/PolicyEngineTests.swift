@@ -308,10 +308,13 @@ final class PolicyEngineTests: XCTestCase {
         "get_distilled_dom": .readPage,
         "get_dom_outline": .readPage,
         "get_element_handles": .readPage,
+        "get_field": .readPage,
+        "list_frames": .readPage,
         "element_at_point": .readPage,
         "wait_for_selector": .readPage,
         "click": .actPage,
         "type_text": .actPage,
+        "set_field": .actPage,
         // The conversation verbs. One capability for all three: asking the person, asking for a
         // capability, and saying what you are doing are one reach — talking to the person — and none
         // of them touches the browser.

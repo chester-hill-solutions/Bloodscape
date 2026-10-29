@@ -60,6 +60,7 @@ struct AgentConversationTests {
         var navigations: [(itemID: SidebarItemID, url: URL)] = []
         var attributed: [(itemID: SidebarItemID, sessionID: String)] = []
         var reclaimed: [String] = []
+        var detached: [String] = []
         var reloads: [(itemID: SidebarItemID, ignoringCache: Bool)] = []
         var navigationActions: [AgentNavigationCommand.Action] = []
         var zoomLevels: [(itemID: SidebarItemID, level: Double)] = []
@@ -77,6 +78,10 @@ struct AgentConversationTests {
 
         func agentReclaimTabs(sessionID: String) {
             reclaimed.append(sessionID)
+        }
+
+        func agentDetachSession(sessionID: String) {
+            detached.append(sessionID)
         }
 
         func agentNavigate(itemID: SidebarItemID, to url: URL) throws {
@@ -235,11 +240,10 @@ struct AgentConversationTests {
         #expect(reporter.closed.first == opened.id, "the close names the session that opened")
     }
 
-    /// §8's reclaim, driven through the real socket: the tab is attributed at birth and closed when
-    /// the connection that opened it goes away. This is the wiring test the roadmap's "agent tabs
-    /// outlive their session" gap was waiting for.
-    @Test("a tab opened by a session is reclaimed when that session disconnects")
-    func openTabIsReclaimedOnDisconnect() async throws {
+    /// H5, driven through the real socket: the tab is attributed at birth and **survives** the
+    /// connection that opened it. The disconnect detaches the session; it does not close the tab.
+    @Test("a tab opened by a session survives that session's disconnect")
+    func openTabSurvivesDisconnect() async throws {
         let reporter = FakeActivityReporter()
         let performer = RecordingActionPerformer()
         let host = makeHost(reporter: reporter, performer: performer)
@@ -264,8 +268,9 @@ struct AgentConversationTests {
         #expect(performer.attributed.first?.sessionID == session.id, "attributed to the session that opened it")
 
         client.close()
-        try await waitUntil { !performer.reclaimed.isEmpty }
-        #expect(performer.reclaimed == [session.id], "the disconnect reclaims that session's tabs")
+        try await waitUntil { !performer.detached.isEmpty }
+        #expect(performer.detached == [session.id], "the disconnect detaches the session; it does not close its tab")
+        #expect(performer.reclaimed.isEmpty, "reclaim is the explicit page-session close, not the transport disconnect")
     }
 
     @Test("a client that never names itself still gets a neutral session name")

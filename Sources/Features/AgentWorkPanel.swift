@@ -62,6 +62,10 @@ public struct AgentWorkPanel: View {
             .buttonStyle(.plain)
             .padding(12)
             sectionSwitcher.padding(.horizontal, 12).padding(.bottom, 10)
+            if let tabID = controller.activePageSessionTabID {
+                pageChip(tabID)
+                pageContextStrip
+            }
             Divider()
             // A blocked agent is the one thing this surface is *waiting on the person* for, so in the
             // Conversation section its card is pinned above the scroll instead of appended to the end of
@@ -95,12 +99,103 @@ public struct AgentWorkPanel: View {
         .onAppear {
             model.isPresented = true
             model.acknowledgeAnswers()
+            if controller.agentActivityFocusSessionID != nil { isActivityExpanded = true }
             if !controller.isWorkInboxPresented { focusComposerIfRequested() }
         }
         .onChange(of: model.composerFocusRequest) { _, _ in
             if !controller.isWorkInboxPresented { focusComposerIfRequested() }
         }
+        .onChange(of: controller.agentActivityFocusSessionID) { _, sessionID in
+            // A click in the sidebar means "show me what that agent has been doing".
+            if sessionID != nil { isActivityExpanded = true }
+        }
         .onChange(of: model.activeConversationID) { _, _ in saveError = nil }
+    }
+
+    /// The page this thread belongs to. One chat per page means the panel must say *which* page,
+    /// otherwise two tabs with similar titles look like one conversation that lost its history.
+    @ViewBuilder
+    private func pageChip(_ tabID: SidebarItemID) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "rectangle.on.rectangle")
+                .font(.system(size: 9))
+                .foregroundStyle(ChromeColors.secondaryText)
+            Text(controller.workspace.item(tabID).map { controller.displayTitle(for: $0) } ?? "This page")
+                .font(.caption2)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+            Text("This page")
+                .font(.system(size: 9))
+                .foregroundStyle(ChromeColors.secondaryText)
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .help("This chat belongs to this page only")
+    }
+
+    /// The explicit context attached to this chat. Only a person adds or removes a snapshot; a page
+    /// that navigated keeps its text as history and says so rather than pretending to be current.
+    @ViewBuilder
+    private var pageContextStrip: some View {
+        let contexts = controller.activePageSessionSharedContexts
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Text("Context")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(ChromeColors.secondaryText)
+                    .textCase(.uppercase)
+                Spacer(minLength: 0)
+                Button("Share this page") {
+                    Task { await controller.shareActivePageWithChat() }
+                }
+                .font(.caption2)
+                .buttonStyle(.link)
+                .help("Attach this page's rendered text to this chat")
+            }
+            if contexts.isEmpty {
+                Text("Only this page. Share a page to add its text here.")
+                    .font(.caption2)
+                    .foregroundStyle(ChromeColors.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(contexts) { context in
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: context.isStale ? "clock.badge.exclamationmark" : "doc.text")
+                            .font(.system(size: 9))
+                            .foregroundStyle(context.isStale ? Color.orange : ChromeColors.secondaryText)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(URL(string: context.url)?.host() ?? (context.url.isEmpty ? "Shared page" : context.url))
+                                .font(.caption2)
+                                .lineLimit(1)
+                            if context.isStale {
+                                Text("From the previous page")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Button {
+                            controller.removeSharedContext(sourceTabID: context.sourceTabID)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove this shared context")
+                        .accessibilityLabel("Remove shared context")
+                    }
+                }
+            }
+            if let error = controller.pageSessionError {
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(ChromeColors.errorText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 
     /// The Conversation / Review switch.
@@ -605,16 +700,35 @@ public struct AgentWorkPanel: View {
     private var activity: some View {
         DisclosureGroup("Activity", isExpanded: activityExpansion) {
             VStack(alignment: .leading, spacing: 8) {
+                if let sessionID = controller.agentActivityFocusSessionID {
+                    HStack(spacing: 6) {
+                        Text("Showing \(sessionName(sessionID))")
+                            .font(.caption2)
+                            .foregroundStyle(ChromeColors.secondaryText)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("Show all") { controller.agentActivityFocusSessionID = nil }
+                            .buttonStyle(.link)
+                            .font(.caption2)
+                    }
+                }
                 if let observed = controller.agentActivity.mostRecentInFlight {
                     Text("Observed now: " + controller.activityDescription(for: observed)).font(.caption)
                 }
                 if let status = controller.agentActivity.latestStatus {
                     Text("Agent says: " + status.text).font(.caption).foregroundStyle(ChromeColors.secondaryText)
                 }
-                AgentActivityLogView(controller: controller)
+                AgentActivityLogView(
+                    controller: controller,
+                    sessionID: controller.agentActivityFocusSessionID
+                )
             }
             .padding(.top, 8)
         }
+    }
+
+    private func sessionName(_ id: String) -> String {
+        controller.agentActivity.sessions.first { $0.id == id }?.name ?? "this agent"
     }
 
     /// The Activity disclosure is `@State`, so the probe drives it through the capture override rather

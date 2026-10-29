@@ -1,7 +1,9 @@
 # Master plan — closing the evaluation gaps
 
-Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list).
+Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list), **E7 (Chrome-family bookmark/history import)**, **E8 (profiles with per-profile storage)**, **E9 (folders and space management)**, **E10 (removed unbuilt library extras)**, **E11 (close window)**, **WS-H H1–H5 (page-session model/store, per-page chat and unread bubble, agent page routing, explicit shared context, page-session lifetime)**, **WS-B B4–B5 (opt-in local crash reports, redacted diagnostics export)**, **WS-F F2–F5 decision-independent checks (bundle boundary smoke and threat-model gate)**, **E1 (shared workspace, controller per window, `cmd.newWindow`)**, **WS-G S1–S14** (status sidecar, holder-naming refusal, repl lease, reclaim, `crab doctor`, `get_field`, `set_field`, `list_frames`, frame-addressed reads/actions, measured OOPIF support, full-page screenshots, measured CDP attachment and honest fallback).
 Basis: code audit + runtime smoke of the 2026-10-28 tree (308 Swift files, 40,798 lines; `swift build`; 1,533 executed tests; `dist/CrabScape.app` 1.0 launched against a scratch support directory and driven through the bundled `crab` CLI).
+
+**Added 2026-10-29:** the session-5 field notes add **WS-G** (agent fallback observability and page-field completeness). Its first phase (S1–S5: a visible holder, a reclaim path, and `crab doctor`) landed on 2026-10-29 and is verified live against a scratch launch; the detail, task contracts, and acceptance evidence are in [`.plan/field-notes-5.md`](.plan/field-notes-5.md). A stale client holding the socket was the one hard blocker in that session that was the browser's fault.
 
 This file exists to close the gaps between **a working local build** and **a product a stranger can find, install, trust, pay for, and return to**. It is the single backlog for that work. Existing documents remain the reference for engine internals, the agent contract, and the roadmap narrative; this plan does not restate them.
 
@@ -19,7 +21,7 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | Operability | No CI; no structured logging; no crash reporting | P0 |
 | Revenue | No purchase, license, trial, entitlement, or account code | P0 decision, P1 build |
 | Measurement | No analytics, usage events, retention signals, or activation funnel | P1 |
-| Product | 18 of 87 commands disabled, including New Window; single-window app; library/import/profile surfaces absent | P1/P2 |
+| Product | 3 of 87 commands disabled, including New Window; single-window app; library surface absent | P1/P2 |
 
 ### 1.1 Gap register
 
@@ -31,8 +33,8 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | G4 | No runtime observability | Zero `os_log`/`Logger` call sites in `Sources`; no crash reporter; failures surface only in UI state or stderr | Yes |
 | G5 | No monetization | No StoreKit, Stripe, license-key, trial, or entitlement path anywhere in `Sources`; Settings has no account or purchase section (`Sources/Features/SettingsView.swift:35-47`) | Decision, then P1 |
 | G6 | No usage or retention signal | No analytics/telemetry code; no activation, session, or return-use events | P1 |
-| G7 | Command surface incomplete | 18 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`), including `cmd.newWindow`, `cmd.importFromBrowser`, and `cmd.openLibrary`. Print, Save Page as PDF, Toggle Full Screen, View Archive, and Clear Archive left the set with E2–E6. | P1 for New Window; P2 for the rest |
-| G8 | Single window only | `cmd.newWindow` and `cmd.newLittleWindow` are unimplemented. Full screen is implemented again and targets the controller's own window rather than `NSApp.keyWindow`; the multi-window ownership decision remains DEC-5. | P1 |
+| G7 | Command surface incomplete | 3 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`): `cmd.newWindow`, `cmd.newLittleWindow`, and `cmd.openLibrary`. The unbuilt library extras were removed with E10, and Close Window is implemented. | P1 for New Window; P2 for the rest |
+| G8 | Single window only | **Fixed:** `cmd.newWindow` opens a second AppKit-owned window over the shared workspace (DEC-5 shape 1); `cmd.newLittleWindow` remains unimplemented. Full screen still targets the controller's own window. | P1 |
 | G9 | No archive or library surface | The sidebar footer restores only the last closed tab; `cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive` are unimplemented | P2 |
 | G10 | Release runtime policy unverified | App entitlements are deliberately empty and sandbox is off; distribution policy is selected by `CrabDistribution` in `Sources/CrabApp/CrabMain.swift:233`, which only `scripts/release.sh` sets. No package has exercised that path | P0 (with G1) |
 | G11 | Test-gate count drift (fixed) | A commented-out `@Test` was counted as a declaration, so the declared total ran one ahead of the suite. `scripts/check.sh` now reads the executed XCTest + swift-testing totals, and `scripts/test-count.sh` anchors `@Test` to the start of a line | Fixed |
@@ -52,7 +54,7 @@ These are product decisions, not engineering tasks. Each needs a written answer,
 | DEC-2 | Price and packaging | Free, one-time license, or subscription; free tier limits | Determines whether G5 needs a license server, StoreKit, or a signed offline license file |
 | DEC-3 | Telemetry posture | None; opt-in crash only; opt-in crash + coarse usage | Determines G6 scope and the privacy copy. The product's trust story argues for opt-in, content-free events. |
 | DEC-4 | Update mechanism | Custom feed + manual download vs in-app download/install | The current code checks a feed and opens a URL. A real update path needs download, signature verification, install, and relaunch. |
-| DEC-5 | Multi-window semantics | One controller per window over one shared workspace vs one workspace per window | `Workspace` already models multiple windows (`Sources/BaseKit/Workspace.swift:26`); the gap is ownership and command routing, not schema. |
+| DEC-5 | Multi-window semantics | **Answered 2026-10-29:** one shared workspace, one controller per window; a new window starts with an empty space in the same profile. | `WorkspaceDocument` is the single owner; `WindowRegistry` owns the controllers and AppKit windows. |
 
 Recommended defaults, to keep the plan moving: direct Developer ID distribution, one-time paid license with a free trial, opt-in crash + coarse usage, in-app update download with signature verification, and one shared workspace with one controller per window.
 
@@ -70,7 +72,7 @@ The plan failed its own M0 criterion — "every decision has a written answer an
 | D1–D5 | Coding agent, after DEC-3 | Event schema, opt-in telemetry, funnel, retention, privacy statement |
 | DEC-1–DEC-5 | Repo owner | Answer the five decisions; the recommended defaults are above |
 
-Anything in the table without a named person is still unowned. With E6 landed, the next unblocked code items are E7 (import) and E8 (profiles); E1 remains gated on DEC-5, and A1 remains gated on the certificate and notary profile.
+Anything in the table without a named person is still unowned. With E6–E11 landed and DEC-5 answered, WS-E is complete; A1 remains gated on the certificate and notary profile.
 
 ---
 
@@ -100,8 +102,8 @@ Anything in the table without a named person is still unowned. With E6 landed, t
 | B1 | Add CI that runs `scripts/check.sh` on every push and pull request | A failing test, seam violation, or ambush fixture fails the pipeline; green run is required to merge | None |
 | B2 | Add the release pipeline to CI (manual dispatch, signed artifacts) | CI can produce the same notarized artifact as A1 from a tagged commit | A1 |
 | B3 | Add structured logging behind one facade (`Logger`/`os_log` categories), no page text or URLs by default | Logs cover launch, engine lifecycle, agent session lifecycle, policy denials, workspace save/recovery, and update flow; a test asserts page-derived fields are absent | None |
-| B4 | Add opt-in crash reporting with symbolication | A forced crash produces a report containing app version, build, OS, and stack trace; no page content | DEC-3 |
-| B5 | Add a diagnostics export for support | One action writes a redacted archive: versions, settings (secrets removed), recent log lines, agent session summary | B3 |
+| B4 | Add opt-in crash reporting with symbolication | **Done locally, opt-in:** the next launch reads the OS `.ips` report and keeps only app version, build, OS, exception/signal and the faulting thread's symbolized frames. Nothing is uploaded; remote delivery remains DEC-3. Tests: `CrashReportTests`. |
+| B5 | Add a diagnostics export for support | **Done:** `Export Diagnostics…` writes a zip with versions, redacted settings (counts/booleans only), recent `os_log` lines, agent-session summary and local crash reports. Tests: `DiagnosticsExportTests`. |
 | B6 | Reconcile the test-count gate with executed tests | The gate reads the executed count or the declared count matches execution; the mismatch is impossible to reintroduce | G11 |
 
 **Out of scope:** hosted log aggregation unless DEC-3 selects it; performance tracing.
@@ -142,7 +144,7 @@ Anything in the table without a named person is still unowned. With E6 landed, t
 
 | ID | Task | Acceptance | Depends |
 |---|---|---|---|
-| E1 | Implement `cmd.newWindow` with the window ownership model chosen in DEC-5 | Two windows open, each with its own active space and pane selection; both persist and restore; the agent surface lists both; closing one leaves the other running | DEC-5, G8 |
+| E1 | Implement `cmd.newWindow` with the window ownership model chosen in DEC-5 | **Done (DEC-5 shape 1):** one shared `WorkspaceDocument`, one `BrowserController` per window, AppKit-owned windows. A new window gets an empty space in the same profile; each window keeps its own active space/pane; both persist and restore; `list_windows` reports both; closing one leaves the other. Tests: `WindowRegistryTests`. The notarized-artifact pass remains A1. | DEC-5, G8 |
 | E2 | Implement Print via CEF's print path | Print opens the system panel; cancel leaves the page unchanged; a test covers the command's enabled state | None |
 | E3 | Implement Save Page As | Save writes the page (format chosen by the command) to the chosen location; failure produces a visible error, not a silent no-op | None |
 | E4 | Fix the full-screen window-count bug and re-enable `cmd.toggleFullScreen` | Done: entering and leaving full screen keeps one window and one controller; `FullScreenSmoke` reports `1/1/1` with the same window visible; `FullScreenGuard` is deleted | G8 |
@@ -155,11 +157,11 @@ Anything in the table without a named person is still unowned. With E6 landed, t
 | ID | Task | Acceptance |
 |---|---|---|
 | E6 | Archive and library view (`cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive`) | Archive done: archived tabs are listable, searchable, restorable, and clearable. `cmd.openLibrary` stays disabled until the Library has Easels/Notes content to show. |
-| E7 | Import from another browser (`cmd.importFromBrowser`) | Bookmarks/history import from at least one source, with a dry-run summary and no silent overwrite |
-| E8 | Profiles (`cmd.newProfile`, `cmd.changeProfile`) | Profile creation and switching exist, with per-profile storage and clear separation |
-| E9 | Folders and space management (`cmd.newFolder`, `cmd.manageSpaces`, `cmd.renameSpace`, `cmd.collapseAllFolders`, `cmd.expandAllFolders`) | Sidebar organisation is editable and persists |
-| E10 | Library extras (`cmd.newBoost`, `cmd.boostGallery`, `cmd.viewBoosts`, `cmd.newNote`, `cmd.newEasel`, `cmd.editSpaceTheme`) | Either built or removed from the catalogue and the roadmap; no disabled menu item without a reason |
-| E11 | `cmd.closeWindow` | Closing a window is distinct from archiving a tab and is safe with multiple windows |
+| E7 | Import from another browser (`cmd.importFromBrowser`) | **Done:** Chrome/Chromium/Brave/Edge bookmarks + history, a dry-run preview with duplicate counts, and an apply path that only adds new URLs. Tests: `BrowserImportTests`, `BrowserImportApplyTests`. |
+| E8 | Profiles (`cmd.newProfile`, `cmd.changeProfile`) | **Done:** create/switch profiles; each new profile has a stable `storageID` and its own engine request context; switching selects a space in that profile rather than relabelling the current one. Tests: `ProfileSwitchingTests`, `alignProfiles` storage-identity test. |
+| E9 | Folders and space management (`cmd.newFolder`, `cmd.manageSpaces`, `cmd.renameSpace`, `cmd.collapseAllFolders`, `cmd.expandAllFolders`) | **Done:** folders group existing tier items without duplicating them; collapse/expand and folder membership persist; spaces can be renamed and reordered; tests in `SidebarFolderTests` and `SidebarOrganisationTests`. |
+| E10 | Library extras (`cmd.newBoost`, `cmd.boostGallery`, `cmd.viewBoosts`, `cmd.newNote`, `cmd.newEasel`, `cmd.editSpaceTheme`) | **Done by removal:** no boost model/editor/gallery and no note/easel editor exist, so all six entries left the catalogue and the roadmap. `CommandRegistryTests` proves they are absent from menus, palette and the unimplemented ledger. |
+| E11 | `cmd.closeWindow` | **Done:** closes only the controller’s window; with another window it archives that window’s tabs and leaves the rest running; as the last window it asks the app to quit rather than stranding a windowless app. Tests: `WindowCloseTests`. |
 
 **Rule:** every command in `CommandCatalog.unimplemented` must either have an owner and a milestone here, or be removed. A permanent "not built yet" menu item is debt.
 
@@ -170,10 +172,63 @@ Anything in the table without a named person is still unowned. With E6 landed, t
 | ID | Task | Acceptance | Depends |
 |---|---|---|---|
 | F1 | Decide and document sandbox posture (DEC-1) | The release artifact's entitlements and runtime policy match the decision; the decision records why | DEC-1 |
-| F2 | Verify the agent boundary on the release artifact | Tier-2 off by default; CDP off by default; a non-loopback bind is refused; a request without the bearer token is refused; a file navigation is denied without confirmation | A1 |
-| F3 | Verify per-profile isolation end to end | A session bound to the agent profile cannot read or act on a personal-profile tab; sharing is explicit and expires on disconnect | A1 |
-| F4 | Verify audit and token properties | The audit file contains digests, not page text; the token is never written to disk or a log; session caps and rate limits hold | A1, B3 |
-| F5 | Add a threat-model review gate to releases | A release cannot be published without the checklist: new endpoints, new entitlements, new network calls, new persisted fields | A1 |
+| F2 | Verify the agent boundary on the release artifact | **Decision-independent checks done on the bundle:** `scripts/release-boundary-smoke.sh` proves tier-2 and CDP off by default, the listener is loopback-only, tokenless/bad-token HTTP is 401, and `file:` navigation is refused. The same script runs again on the signed candidate and the stapled artifact; a notarized run still needs A1. | A1 |
+| F3 | Verify per-profile isolation end to end | **Partial, decision-independent:** the boundary smoke proves an agent session is refused a personal-profile tab; explicit sharing and disconnect expiry are covered by `CooperationAuthorityTests`. The full notarized-artifact pass remains A1. | A1 |
+| F4 | Verify audit and token properties | **Decision-independent checks done:** the boundary smoke proves the audit holds digests and no page text/URL, and the bearer token is absent from discovery, status and audit; session caps/rate limits are covered by `AgentHTTPBoundaryTests`. The notarized-artifact pass remains A1. | A1, B3 |
+| F5 | Add a threat-model review gate to releases | **Done:** `RELEASE-THREAT-MODEL.md` plus `scripts/release-threat-review.sh` fail on a new tool, entitlement, route, network-capable source file or persisted product file until the review names it. It runs in `check.sh` and in `release.sh` preflight. | A1 |
+
+### WS-G — Agent fallback and page-field completeness (P0/P1)
+
+**Outcome:** a client can find out who holds the agent socket and reclaim it; an agent can read and
+write a form field (including a hidden model field) and read inside a frame without leaving the
+surface; a screenshot can show the whole document; and when someone drives the browser over CDP, the
+person and the agent are both told that the actions are unmediated and unaudited.
+
+Basis: [`FIELD-NOTES-5.md`](FIELD-NOTES-5.md); detail in [`.plan/field-notes-5.md`](.plan/field-notes-5.md).
+This is the first workstream aimed at the *agent's* legibility rather than the product's distribution
+or completeness. It is ordered so the socket blocker is removed before any new page authority is added.
+
+| ID | Task | Acceptance | Depends |
+|---|---|---|---|
+| S1 | Publish `agent-status.json` with host, listener, stdio holder (peer pid/executable/start), HTTP sessions, CDP state; update on accept/initialize/disconnect | Status round-trips with and without a client; missing file reads as `status_unavailable`, not "no client"; mode `0600`; peer identity is kernel-reported | None |
+| S2 | Make the single-client refusal name the holder: client name, pid, executable, connect age, last request, socket path | A second `crab exec` against a live `crab repl` names the holder on the first attempt; an older build still gets today's message | S1 |
+| S3 | Give `crab repl` a lease and stdin liveness: refuse a FIFO with no writer, exit on EOF, idle timeout (default 60 min) | FIFO-with-no-writer refuses before connecting; a 2-second test timeout frees the slot; `crab-mcp` is exempt | None |
+| S4 | Add explicit reclaim: `crab doctor --reclaim [--yes]` | Kills only a confirmed `crab`/`crab-mcp` holder, never the browser; the next `crab exec` succeeds; a non-`crab` pid is untouched | S1, S2 |
+| S5 | Add `crab doctor [--json]` that reads discovery + status without taking the slot | Four states (no app, app/no client, app/repl, app/repl+CDP) produce correct reports and exit codes `0/1/2/3`; `crab exec` immediately after doctor succeeds | S1 |
+| S6 | Add `get_field` (`read:page`): one field's value, type, length, truncation, checked/selected; refuse password and file inputs; exact-one-match | 15 KB hidden textarea returns exact bytes; truncation reports full length; ambiguous selector names the count; password refused | None |
+| S7 | Add `set_field` (`act:page`): write value, dispatch `input`/`change`, read back and report `verified`; audit selector + SHA-256 of value, never the value | Round-trip through `get_field` is byte-identical; listeners fire once per event type; a page that rewrites the field yields `verified: false`; audit contains digest, not value | S6 |
+| S8 | Add `list_frames` (`read:page`): id, parent, name, url, `is_main`, `is_same_origin_as_top` | Same-origin and cross-origin iframe fixture lists all documents with correct parentage; navigation replaces the id | None |
+| S9 | Add optional `frame_id` to page reads and field verbs; handle records carry their frame; `noSuchFrame` on stale ids; omit = top frame | Frame text differs from top text; frame handle clicks arrive in the frame; omitting `frame_id` is byte-identical to today; frame `click_at`/`screenshot` are explicitly deferred | S8 |
+| S10 | Measure whether a cross-origin OOPIF appears in CEF's frame tree and is script-reachable; freeze frame/handle identity if it passes; document the limit if it fails | A written pass/fail against the pinned CEF; tests assert only what was observed; `AGENT-SURFACE.md` does not overclaim | S8, S9 |
+| S11 | Add `full_page` to `screenshot`: metrics override from layout metrics, restore in `defer`, clamp height, report `page_height`/`captured_height`/`is_truncated` | A 3× viewport fixture returns taller; default unchanged; 30 000 px fixture is clamped and marked; override cleared after success and timeout | None |
+| S12 | Measure CDP attachment detection (CEF observer or loopback TCP table); `detection: unavailable` is a valid answer | A connected client is seen within 10 s, or the state is `unavailable`; no guess and no all-clear | None |
+| S13 | Surface the honest fallback: person-facing warning states (CDP on, client attached, MCP also connected, detection unavailable) and `capabilities.unmediated_devtools` for agents | Four states produce four correct strings; warning is not permanently dismissible; `audited: false` whenever CDP is on; no false "none attached" | S1, S12 |
+| S14 | Update contracts and gates in the same change: `AGENT-SURFACE.md`, README document table, `ToolCatalogTests`, `PolicyEngineTests`, `AgentVerbSurfaceTests`, `AuditLogTests`, discovery/CLI/page tests, and a VAN-shaped surface-only fixture | `./scripts/check.sh` passes with the updated executed count; create/read/write/verify/delete completes without CDP except S10's measured case | All |
+
+**Landed 2026-10-29 (S1–S14):** `agent-status.json` is written `0600` and atomically, with the host pid/start, listener socket/mode/inode, the stdio holder (kernel-reported peer pid/executable/start, connect time, last request, capabilities, read-only), HTTP sessions, and CDP state. A second `crab` names the holder on the first attempt; an older build keeps the generic message. `crab repl` has a 60-minute default lease (`--idle-timeout`, `--no-idle-timeout`), refuses a FIFO with no writer before connecting, and exits on EOF. `crab doctor [--json]` reads both files without connecting and returns `0/1/2/3`; `crab doctor --reclaim [--yes]` signals only a confirmed `crab`/`crab-mcp` holder. `get_field` reads exactly one field (including a hidden 15 KB model) with password/file refusal and honest truncation; `set_field` writes it, dispatches `input`/`change`, and reports `verified` from the DOM read-back. `list_frames` enumerates the tree; the page reads, `wait_for_selector`, `get_field` and `set_field` accept `frame_id`; handles carry their frame and clicks add the measured parent-chain offset. **OOPIF measured on the pinned CEF: a cross-origin iframe appears in `get_frame_identifiers`, is script-reachable, and its field read/write and handle click all work.** `screenshot` accepts `full_page`; it measures the document, overrides the device metrics, captures, and restores the override in every exit path, reporting `page_height`, `captured_height` and `is_truncated` (clamped at 16 000 CSS px). The audit record carries the selector and a SHA-256 of the value, never the value. CDP attachment is measured from the kernel TCP table (0/1/0 across a client connect/disconnect); the Agent section states the four unmediated states and `capabilities.unmediated_devtools` carries `audited: false` whenever CDP is on. Verified live against a scratch bundle: healthy `0`, held `2`, reclaim frees the slot, the next `crab exec` succeeds, and the cross-origin frame probe passes, and the VAN-shaped surface-only fixture completes create/read/write/verify/delete without CDP. `./scripts/check.sh` passes with 1,680 executed tests (787 XCTest + 893 swift-testing).
+
+**Out of scope:** a generic `execute_javascript`; CDP enablement by default; auditing CDP actions;
+`set_field` on `contenteditable` in v1; frame screenshots; a host-side TTL for `crab-mcp`.
+
+### WS-H — Per-page sessions and shared context (P1)
+
+**Outcome:** each page has its own durable chat thread, and context from another page is shared
+explicitly through the browser — not inferred from what an agent happened to read, and not lost when
+a one-shot transport disconnects.
+
+Basis and detail: [`.plan/page-sessions.md`](.plan/page-sessions.md). The model is a `PageSession`
+(`ps_…`) bound to a tab, distinct from the transport session (`as_…`). P1–P5 are ordered so the
+store and routing exist before the UI, and the reclaim-policy change (page-session tabs persist across
+a transport disconnect) is last and explicit. Open decisions: DEC-6 (new tab starts a chat?), DEC-7
+(question with no attached transport), DEC-8 (thread survives navigation).
+
+| ID | Task | Acceptance |
+|---|---|---|
+| H1 | `PageSession` model + store migration | **Done:** `PageSession`, `SharedPageContext`, `PageSessionStore` and `PageSessionRouter`; old conversation records decode without page metadata; private sessions and private shares never persist; routing tests prove one page per transport and tab-mismatch refusal. Tests: `PageSessionTests`. |
+| H2 | Per-page chat panel and unread bubble | **Done:** selecting a tab activates its page session's conversation, so the existing Agent work panel is the page's thread; a bubble shows unread answers per tab and opens that page's chat. Tests: `PageChatTests` (two tabs, separate threads, per-page unread). |
+| H3 | Agent page-session routing | **Done:** `select_page_session` binds a transport to one page by `ps_`/`si_`/`tb_` id; `get_person_turns` and `answer_turn` refuse `noPageSession` and see only that page's conversation; a turn from another page is `wrongConversation`; `ask_user` is tagged with the served page and `submit_work` defaults to its tab. Tests: `PageSessionRoutingTests`, `PageSessionTransportTests`. |
+| H4 | Explicit share/remove context | **Done:** the panel shares the active page's rendered text into the chat and lists shared snapshots; a navigation marks them stale; removal is explicit; the audit records the action and ids, never the text. Tests: `PageContextShareTests`, `PageContextAuditTests`. |
+| H5 | Page-session reclaim policy | **Done:** a transport disconnect detaches its page sessions and drops its tab attribution without closing anything; a later session reads the same tab; a person close still archives; an explicit page-session close remains `agentReclaimTabs`. Tests: `PageSessionLifetimeTests`. |
 
 ---
 
@@ -192,6 +247,9 @@ DEC-1–DEC-5 decisions
                                     │
 WS-E: E1 after DEC-5 and A1 (it changes the release surface); E2–E6 landed; E7–E11 after first release
 WS-F: F1–F5 run alongside A1–A4; F2–F4 are release gates
+WS-G: S1–S5 first (the socket blocker and doctor belong with M1 operability);
+      S6–S11 alongside M3 (surface completeness, no release dependency);
+      S12–S14 before any release that documents CDP (honesty about the fallback)
 ```
 
 ### Milestones
@@ -221,6 +279,11 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Clean install | Fresh user account or clean Mac | Launch, render, agent connect, quit |
 | Update | Check for Updates against the feed | Detects a newer version, verifies signature, applies it |
 | Boundary | `swift test --filter PolicyEngine`, plus a live no-token request to the tier-2 listener and a file-navigation attempt | Defaults off; token required; denials are explicit; no cross-profile read |
+| Socket reclaim | Hold `agent.sock` with `crab repl`, then run `crab doctor` and `crab exec capabilities`; reclaim with `crab doctor --reclaim` | Doctor names the holder without taking the slot; the refusal names pid/age; reclaim frees it; a non-`crab` pid is untouched |
+| Field verbs | VAN-shaped fixture with a hidden 15 KB textarea and an AngularJS-style listener; inspect the audit file | `set_field` round-trips byte-identically; listeners fire once; `verified` is honest; audit has selector + SHA-256, not the value |
+| Frames | Fixture with same-origin and cross-origin iframes; `list_frames`, frame read, frame handle click | Correct parentage; frame text differs from top; stale id is `noSuchFrame`; OOPIF support matches the measured S10 result |
+| Full page | 3× viewport page and a 30 000 px page; read `window.innerHeight` after each capture | Taller image for `full_page: true`; default unchanged; clamp reported; override cleared on success and timeout |
+| CDP honesty | CDP on with no MCP, with an MCP session, with a DevTools client, and with detection unavailable | Four correct UI states; `capabilities.unmediated_devtools.audited` is false; no state claims "none attached" when detection is unavailable |
 | Logs | Force an engine failure, a policy denial, and a workspace corruption | Each is diagnosable from the log/export without page content |
 | Purchase | Fresh install, no license | Paid surface closed; purchase/restore works; offline relaunch keeps the license |
 
@@ -234,6 +297,12 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | A license server becomes a single point of failure | Prefer signed offline licenses; make validation fail closed but explain the recovery path |
 | Telemetry contradicts the product's trust story | Opt-in only, content-free schema, local buffer, visible kill switch, published schema |
 | Multi-window breaks the single-controller assumptions in `BrowserController` | Model the controller-per-window change before E1; add window-count regression tests first |
+| CEF omits a cross-origin OOPIF from the frame tree, so the Beefree-style canvas stays CDP-only | S10 is a stop-condition spike: measure on the pinned CEF, document the limit, and do not advertise OOPIF reads until it passes |
+| A framework ignores the dispatched `input`/`change`, so `set_field` does not replace a scope write | The fixture measures it; `verified: false` is the honest result; CDP remains the documented fallback for that page |
+| `get_field`/`set_field` become a credential path | Refuse password and file inputs, cap the value, keep the script fixed and non-extensible, and require security-review sign-off in S14 |
+| A full-page capture fights a responsive page or leaks a metrics override | Restore in `defer`, serialize captures per tab, clamp and report `is_truncated`, and test the restored viewport after success and timeout |
+| The status file goes stale and doctor reports a holder who is gone | Cross-check host pid, `startedAt`, and socket inode; make stale a distinct exit code; never treat a missing file as "no client" |
+| `crab doctor --reclaim` kills a process that is not the holder | Restrict to a confirmed `crab`/`crab-mcp` pid, require confirmation or `--yes`, never signal the browser, and test the refusal path |
 | The disabled command set grows faster than it shrinks | Enforce the WS-E rule: every unimplemented ID has an owner and milestone or is removed |
 | Release automation is exercised for the first time under deadline | Run A1 on a throwaway version before the first real release; keep the notarization result and installer logs |
 | Update install introduces a code-execution path | Verify Developer ID signature and version monotonicity before replacement; refuse downgrades and unsigned payloads |
@@ -253,10 +322,11 @@ The plan is done when these can be run by someone who did not write the code. Ea
 ## 8. Immediate next actions (this week)
 
 1. Write DEC-1–DEC-5 and C1; assign an owner to each.
-2. Run A1 with real credentials and record every failure; this is the longest-lead item and it validates G10.
+2. Run A1 with real credentials and record every failure; this is the longest-lead item and it validates the distribution runtime policy.
 3. Land B1 (CI running `scripts/check.sh`) so the rest of the work cannot regress silently.
 4. Land B3's logging facade and the first five categories before adding monetization, so purchase and update failures are diagnosable.
-5. Cut the E1 design note (controller-per-window) before touching `cmd.newWindow`.
+5. Before the next external agent session, land WS-G's S1–S5: a published holder, a refusal that names it, a repl lease, an explicit reclaim, and `crab doctor`. The session-5 socket blocker cost more than every page gap combined.
+6. Cut the E1 design note (controller-per-window) before touching `cmd.newWindow`. Done 2026-10-29: [`.plan/e1-controller-per-window.md`](.plan/e1-controller-per-window.md) designs one shared workspace with one controller per window and is blocked on DEC-5.
 
 ---
 

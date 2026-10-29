@@ -18,6 +18,12 @@ public final class AgentActivityModel: AgentActivityReporting {
     /// Connected sessions, oldest first, so "who is connected" is one array rather than a set to sort.
     public private(set) var sessions: [AgentSessionInfo] = []
 
+    /// Names a session announced while it was connected, retained after it leaves.
+    ///
+    /// A disconnected session can still own closed-tab undo rows. Dropping the name would make those
+    /// rows unattributable, so the label outlives the connection even though the live session does not.
+    public private(set) var knownSessionNames: [String: String] = [:]
+
     /// The call each session is running **right now**, keyed by session id.
     ///
     /// One per session, because a session runs one tool call at a time — the surface blocks on each —
@@ -78,6 +84,7 @@ public final class AgentActivityModel: AgentActivityReporting {
     public func agentDidOpenSession(_ session: AgentSessionInfo) {
         // Replace rather than append when the id is already known, so a re-announced session (a
         // reconnecting client) does not appear twice in the bar.
+        knownSessionNames[session.id] = session.name
         if let index = sessions.firstIndex(where: { $0.id == session.id }) {
             sessions[index] = session
         } else {

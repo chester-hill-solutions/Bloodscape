@@ -37,19 +37,24 @@ public struct ItemContextMenu: View {
     /// that rather than a stale snapshot.
     private let context: () -> CommandContext
     private let perform: (CommandID) -> Void
+    /// The person's explicit "attach this page to the current chat" action. Optional because the
+    /// menu is also usable where no chat surface exists (tests, other hosts).
+    private let shareWithPageChat: (() -> Void)?
 
     public init(
         item: SidebarItem,
         tier: @escaping () -> SidebarTier,
         registry: CommandRegistry,
         context: @escaping () -> CommandContext,
-        perform: @escaping (CommandID) -> Void
+        perform: @escaping (CommandID) -> Void,
+        shareWithPageChat: (() -> Void)? = nil
     ) {
         self.item = item
         self.tier = tier
         self.registry = registry
         self.context = context
         self.perform = perform
+        self.shareWithPageChat = shareWithPageChat
     }
 
     public var body: some View {
@@ -106,6 +111,15 @@ public struct ItemContextMenu: View {
             Label("Copy URL as Markdown", systemImage: "doc.on.doc")
         }
         .disabled(item.url == nil)
+
+        if let shareWithPageChat {
+            Button {
+                shareWithPageChat()
+            } label: {
+                Label("Share with This Page's Chat", systemImage: "text.bubble")
+            }
+            .disabled(item.url == nil)
+        }
 
         // Mute is engine state this menu cannot read, so the label is the catalogue's neutral "Mute Tab"
         // rather than a live "Unmute" — unlike the pin verb above, there is nothing here to ask. It is

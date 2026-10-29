@@ -15,6 +15,10 @@ public protocol AgentSurfaceControlling: AnyObject, Sendable {
     /// The current tier-2 state, for an indicator that is a fact rather than a guess.
     var agentHTTPStatus: AgentHTTPStatusSnapshot { get }
 
+    /// The current CDP attachment state. Measured from the kernel TCP table; `detection` is
+    /// `unavailable` rather than a false zero when it cannot be read.
+    var cdpStatus: CDPAttachmentSnapshot { get }
+
     /// Called whenever that state changes — up, down, a token minted or revoked, a session opened or
     /// closed. Set by whoever renders it.
     var onStatusChange: (@Sendable () -> Void)? { get set }
@@ -30,6 +34,15 @@ public protocol AgentSurfaceControlling: AnyObject, Sendable {
     /// Ends every live session without stopping the listener.
     @discardableResult
     func disconnectAllAgentClients() -> Int
+
+    /// Records a person-initiated share, removal or navigation invalidation of a page snapshot.
+    /// Implementations must keep the ids and the action, never the page text.
+    func recordPageContextEvent(
+        pageSessionID: PageSessionID,
+        sourceTabID: SidebarItemID,
+        action: PageContextAuditAction,
+        allowed: Bool
+    )
 }
 
 /// A snapshot of the tier-2 listener's state.

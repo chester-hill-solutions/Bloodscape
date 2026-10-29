@@ -772,6 +772,28 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(tools.compactMap { $0["returns_page_content"] as? Bool }, expected.map(\.returnsPageContent))
     }
 
+    /// CDP is outside the surface, so `capabilities` must say so rather than letting an agent discover
+    /// the downgrade after it has already fallen back.
+    func testCapabilitiesCarriesTheUnmediatedDevtoolsObject() throws {
+        let grant = SessionGrant.acting(profileID: defaultProfileID, transport: .stdio)
+        let cdp = CDPAttachmentSnapshot(
+            enabled: true, address: "127.0.0.1", port: 9222,
+            attachedClients: 1, detection: .available
+        )
+        let payload = try object(from: BrowserSnapshot.capabilities(grant: grant, cdp: cdp))
+        let devtools = try XCTUnwrap(payload["unmediated_devtools"] as? [String: Any])
+        XCTAssertEqual(devtools["enabled"] as? Bool, true)
+        XCTAssertEqual(devtools["attached_clients"] as? Int, 1)
+        XCTAssertEqual(devtools["detection"] as? String, "available")
+        XCTAssertEqual(devtools["audited"] as? Bool, false,
+                       "CDP actions are not audited, and the agent must be told")
+
+        let off = try object(from: BrowserSnapshot.capabilities(grant: grant, cdp: .off))
+        let offDevtools = try XCTUnwrap(off["unmediated_devtools"] as? [String: Any])
+        XCTAssertEqual(offDevtools["enabled"] as? Bool, false)
+        XCTAssertEqual(offDevtools["audited"] as? Bool, true)
+    }
+
     // MARK: bootstrap
 
     /// The shape `Workspace.bootstrap` produces is the first thing a fresh install's agent sees, so

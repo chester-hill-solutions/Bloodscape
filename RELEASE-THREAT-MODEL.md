@@ -1,0 +1,114 @@
+# Release threat-model review
+
+This is the F5 release gate. `scripts/release-threat-review.sh` fails when the shipped surface
+changes and this record is not updated. It is a review record, not a proof: it makes a new endpoint,
+entitlement, network call or persisted field a deliberate act rather than an accident.
+
+Reviewed: 2026-10-29
+
+## Endpoints
+
+- `/mcp` — the agent HTTP listener. Binds **127.0.0.1 only**, requires
+  `Authorization: Bearer <token>`, and is off unless `CRAB_AGENT_HTTP` or the setting asks for it.
+- `agent.sock` — the stdio MCP socket. Mode `0600`, one client at a time, with a visible holder and
+  `crab doctor --reclaim` for a stale client.
+- CDP — loopback only, **off by default**, unauthenticated. When on, the Agent section and
+  `capabilities.unmediated_devtools` say the path is unmediated and unaudited.
+- Update feed — an HTTPS JSON document configured by `CRAB_UPDATE_FEED_URL`; fetched only after the
+  person chooses **Check for Updates**, and never installed automatically.
+
+## Entitlements
+
+- `com.apple.security.cs.allow-jit` — carried by the CEF JIT helper only. The app and the other
+  helpers carry no entitlements. Sandbox and Keychain policy are selected by the signed
+  `CrabDistribution` metadata, not by a broader entitlement set.
+
+## Network calls
+
+- `BrowserUpdate.swift` — the configured HTTPS update feed, only after a person-initiated check.
+- `JevHTTPTransport.swift` — the configured Jev endpoint, only when Jev is used.
+- `DiagnosticsExport.swift` — local `log show` and `ditto` subprocesses; no network.
+- `TerminalPanelView.swift` — the local shell; the app does not drive its network.
+- Search templates in `Settings.swift` — only when a person submits a search.
+- No analytics, telemetry, advertising identifiers or crash upload. Crash reports are local and
+  opt-in.
+
+## Persisted fields
+
+- `workspace.json` — spaces, tabs, profiles, archive and work. Private-profile tabs are excluded.
+- `history.json`, `downloads.json`, `settings.json`, `command-usage.json`.
+- `conversations.json`, `page-sessions.json` — private threads and private shared excerpts are
+  excluded; runtime transport attachments are cleared on save.
+- `audit.jsonl` — tool, argument digest, target ids, outcome and initiator; **never** page text,
+  URLs, a field value or the bearer token.
+- `agent-status.json`, `agent-surface.json` — endpoints and session metadata; the token is absent.
+- `crash-reports/` (`session.json`, `collected.json`, `crash-*.json`) — opt-in and local; app
+  version, build, OS, exception and symbolized stack only, never page content.
+
+## Tool count
+
+Tool count: 50
+
+## Tool names
+
+- `answer_turn`
+- `ask_user`
+- `capabilities`
+- `click`
+- `click_at`
+- `close_split`
+- `close_tab`
+- `element_at_point`
+- `fill`
+- `get_active_context`
+- `get_cooperation`
+- `get_distilled_dom`
+- `get_dom_outline`
+- `get_element_handles`
+- `get_field`
+- `get_page_text`
+- `get_person_turns`
+- `get_tab`
+- `go_back`
+- `go_forward`
+- `list_downloads`
+- `list_frames`
+- `list_profiles`
+- `list_spaces`
+- `list_tabs`
+- `list_windows`
+- `list_work`
+- `move_tab`
+- `navigate`
+- `open_split`
+- `open_tab`
+- `pin_tab`
+- `press_key`
+- `reload`
+- `report_activity`
+- `request_permission`
+- `restore_last_closed`
+- `screenshot`
+- `scroll`
+- `search_history`
+- `select_page_session`
+- `set_field`
+- `set_pane_width`
+- `set_zoom`
+- `stop`
+- `submit_work`
+- `type_text`
+- `wait_for_load_state`
+- `wait_for_navigation`
+- `wait_for_selector`
+
+## Review checklist
+
+- [x] New endpoints are named above, with their bind address and authentication.
+- [x] New entitlements are named above, with the binary that carries them.
+- [x] New network calls are named above, with when they happen.
+- [x] New persisted fields are named above, with what is excluded.
+- [x] No page content, URL, search query, field value or token reaches the audit, logs or crash
+      reports.
+- [x] Tier-2, CDP and the update feed remain off or person-initiated by default.
+- [x] A release candidate is verified with `scripts/release-boundary-smoke.sh` before publishing.

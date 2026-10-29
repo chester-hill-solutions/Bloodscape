@@ -73,6 +73,7 @@ xcrun notarytool history --keychain-profile "$CRAB_NOTARY_PROFILE" --output-form
 for entitlement in scripts/entitlements/*.plist; do
     plutil -lint "$entitlement" >/dev/null || fail "invalid entitlement file: $entitlement"
 done
+./scripts/release-threat-review.sh || fail "the release threat-model review is not current"
 python3 - <<'PY' || exit 1
 from pathlib import Path
 source = Path('Sources/CrabApp/CrabMain.swift').read_text()
@@ -153,6 +154,9 @@ codesign --force --sign "$CRAB_SIGNING_IDENTITY" --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
+step "release boundary smoke"
+CRAB_BUNDLE="$APP" ./scripts/release-boundary-smoke.sh
+
 CANDIDATE="$PWD/dist/CrabScape-$CRAB_VERSION-candidate.zip"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$CANDIDATE"
 if [ "$MODE" = "--package" ]; then
@@ -173,6 +177,9 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 spctl --assess --type execute --verbose=2 "$APP"
+
+step "notarized boundary smoke"
+CRAB_BUNDLE="$APP" ./scripts/release-boundary-smoke.sh
 
 FINAL="$PWD/dist/CrabScape-$CRAB_VERSION.zip"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$FINAL"

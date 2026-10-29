@@ -182,7 +182,9 @@ public struct SidebarView: View {
 
     @ViewBuilder
     private func section(_ title: String, _ items: [SidebarItem], _ tier: SidebarTier) -> some View {
-        if !items.isEmpty {
+        let folders = controller.activeSpace?.folders(in: tier) ?? []
+        let loose = controller.activeSpace?.looseItems(in: tier) ?? items
+        if !items.isEmpty || !folders.isEmpty {
             Text(title.uppercased())
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(ChromeColors.secondaryText)
@@ -190,12 +192,59 @@ public struct SidebarView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 3)
 
-            ForEach(items) { item in
+            ForEach(folders) { folder in
+                folderSection(folder)
+            }
+
+            ForEach(loose) { item in
                 SidebarRow(controller: controller, item: item, tier: tier)
             }
         }
     }
 
+    private func folderSection(_ folder: SidebarFolder) -> some View {
+        let space = controller.activeSpace
+        let items = folder.itemIDs.compactMap { space?.item($0) }
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                controller.toggleFolder(folder.id)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: folder.isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .frame(width: 8)
+                    Image(systemName: "folder")
+                        .font(.system(size: 10))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                    Text(folder.title)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                    Text("\(items.count)")
+                        .font(.system(size: 9))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button("Rename Folder…") { controller.beginFolderRename(folder.id) }
+                Button("Delete Folder", role: .destructive) { controller.deleteFolder(folder.id) }
+            }
+
+            if !folder.isCollapsed {
+                ForEach(items) { item in
+                    SidebarRow(controller: controller, item: item, tier: folder.tier)
+                        .padding(.leading, 10)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func contextMenu(for item: SidebarItem, tier: SidebarTier) -> some View {
         ItemContextMenu(
             item: item,
@@ -204,11 +253,33 @@ public struct SidebarView: View {
             // The one registry and the live context, so a pane verb's availability is the same
             // answer ⌘K gives rather than a second copy of the rule.
             registry: controller.registry,
-            context: { controller.commandContext }
-        ) { command in
-            // The target travels with the closure, so a menu opened on a background tab acts on
-            // *that* tab rather than on whichever pane happens to be active.
-            controller.perform(command, target: item.id)
+            context: { controller.commandContext },
+            perform: { command in
+                // The target travels with the closure, so a menu opened on a background tab acts
+                // on *that* tab rather than on whichever pane happens to be active.
+                controller.perform(command, target: item.id)
+            },
+            shareWithPageChat: {
+                Task { await controller.sharePage(itemID: item.id) }
+            }
+        )
+
+        if let space = controller.activeSpace {
+            let folders = space.folders(in: tier)
+            if !folders.isEmpty {
+                Menu("Move to Folder") {
+                    ForEach(folders) { folder in
+                        Button(folder.title) {
+                            controller.move(itemID: item.id, toFolder: folder.id)
+                        }
+                    }
+                }
+            }
+            if space.folderContaining(item.id) != nil {
+                Button("Remove from Folder") {
+                    controller.removeFromFolder(item.id)
+                }
+            }
         }
     }
 
@@ -429,6 +500,7 @@ private struct SidebarRow: View {
         let isShown = controller.panes.contains { $0.itemID == item.id }
         let isActive = controller.activePane?.itemID == item.id
         let showClose = hovering || isActive
+        let unread = controller.pageSessionUnreadCount(for: item.id)
 
         Button {
             controller.select(item: item.id)
@@ -494,6 +566,26 @@ private struct SidebarRow: View {
             if isDropTarget { Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false) }
         }
         .onChange(of: PaneDragSession.shared.item) { _, item in if item == nil { isDropTarget = false } }
+        // A page's unread answers are the one thing a person must not have to hunt for. The bubble
+        // is outside the row button so it can be its own target; hovering reveals Close instead.
+        .overlay(alignment: .trailing) {
+            if unread > 0 && !showClose {
+                Button {
+                    controller.openPageChat(for: item.id)
+                } label: {
+                    Text("\(unread)")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 14, minHeight: 14)
+                        .padding(.horizontal, 3)
+                        .background(Color.accentColor, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 8)
+                .help("Open this page's chat")
+                .accessibilityLabel("\(unread) unread answer\(unread == 1 ? "" : "s") for \(controller.displayTitle(for: item))")
+            }
+        }
         .overlay(alignment: .trailing) {
             if showClose {
                 Button {
@@ -516,10 +608,14 @@ private struct SidebarRow: View {
                 item: item,
                 tier: { controller.activeSpace?.tier(of: item.id) ?? tier },
                 registry: controller.registry,
-                context: { controller.commandContext }
-            ) { command in
-                controller.perform(command, target: item.id)
-            }
+                context: { controller.commandContext },
+                perform: { command in
+                    controller.perform(command, target: item.id)
+                },
+                shareWithPageChat: {
+                    Task { await controller.sharePage(itemID: item.id) }
+                }
+            )
         }
         // Reordering is a drag, which a keyboard or VoiceOver user cannot perform — so the same
         // move is offered as two accessibility actions. Cheaper than a second UI, and it is the

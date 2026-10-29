@@ -13,16 +13,23 @@ import SwiftUI
 /// The ordered list of completed calls, newest first, shown when the bar's Activity disclosure is open.
 struct AgentActivityLogView: View {
     let controller: BrowserController
+    /// A session to show, or `nil` for every connected agent.
+    var sessionID: String? = nil
 
     /// How tall the log may grow before it scrolls. A run can be long, and an unbounded list would push
     /// the pages off the screen for the sake of history.
     private static let maxHeight: CGFloat = 220
 
+    private var visibleEntries: [AgentActivityEntry] {
+        guard let sessionID else { return controller.agentActivity.log }
+        return controller.agentActivity.log.filter { $0.sessionID == sessionID }
+    }
+
     var body: some View {
-        let entries = controller.agentActivity.log
+        let entries = visibleEntries
 
         if entries.isEmpty {
-            Text("No agent activity yet")
+            Text(sessionID == nil ? "No agent activity yet" : "No activity from this agent yet")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -237,7 +244,7 @@ struct AgentRequestCard: View {
 /// displays; the alternative would be a tab that cannot be revealed without the person finding the space
 /// switcher themselves.
 @MainActor
-private func revealAgentItem(_ itemID: SidebarItemID, in controller: BrowserController) {
+func revealAgentItem(_ itemID: SidebarItemID, in controller: BrowserController) {
     if let space = controller.workspace.spaceContaining(item: itemID),
        space.id != controller.activeSpace?.id {
         controller.select(space: space.id)

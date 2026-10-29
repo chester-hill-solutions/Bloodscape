@@ -105,6 +105,17 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
     /// found — and is never resolved to a guessed position. The repair is to re-read the handles, not to
     /// retry the same one.
     case noSuchHandle(String)
+    /// The selector matched no field.
+    case noSuchField(String)
+    /// The selector matched more than one field; the count is the page's own answer.
+    case ambiguousField(String, Int)
+    /// The field exists but must not be written: a password, file, button-like input, or a
+    /// `contenteditable` (refused in v1).
+    case fieldRefused(String)
+    /// The value is over the write cap, named so the caller can see the limit.
+    case fieldTooLarge(Int)
+    /// A frame id no longer exists in this tab. Never a silent fallback to the top document.
+    case noSuchFrame(String)
 
     public var description: String {
         switch self {
@@ -127,6 +138,16 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
             "Tab \(id) did not report the element's position in time. It may still be loading; try again, or reload it."
         case .noSuchHandle(let handle):
             "No element with handle \(handle) on this page any more. Handles are stable only while the DOM is unchanged — call get_element_handles to read the current handles."
+        case .noSuchField(let selector):
+            "No form field matches \(selector). Re-read the page and use a selector that matches one element."
+        case .ambiguousField(let selector, let count):
+            "\(selector) matches \(count) form fields. Use a selector that matches exactly one."
+        case .fieldRefused(let reason):
+            "This field cannot be written: \(reason)."
+        case .fieldTooLarge(let limit):
+            "The value is over the \(limit)-byte write limit."
+        case .noSuchFrame(let frameID):
+            "No frame with id \(frameID) in this tab any more. Call list_frames to read the current frames; a navigation replaces ids."
         }
     }
 }
@@ -192,6 +213,28 @@ public protocol AgentPageActing: AnyObject {
     /// what a click landed on afterwards. `nil` means the page answered and found no visible element —
     /// distinct from a backend that cannot answer, which returns `nil` from the default below.
     func agentElementAtPoint(itemID: SidebarItemID, point: EnginePoint) async throws -> EngineElementAtPoint?
+
+    /// Writes exactly one form field's value, dispatches `input`/`change`, and reports whether the
+    /// page kept it.
+    ///
+    /// This is the one page action that is not a native input event: a hidden field has nowhere to
+    /// click, so the platform-level write is the honest analogue. `verified` is the DOM read-back,
+    /// not a framework's model; a page that rewrites the field yields `verified: false`.
+    func agentSetField(
+        itemID: SidebarItemID,
+        selector: String,
+        value: String,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite
+
+    /// The frame-addressed write. `frameID == nil` is the top document.
+    func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite
 }
 
 public struct AgentPageScroll: Sendable, Equatable {
@@ -220,5 +263,27 @@ public extension AgentPageActing {
     /// overrides this and the test double does not.
     func agentElementAtPoint(itemID: SidebarItemID, point: EnginePoint) async throws -> EngineElementAtPoint? {
         nil
+    }
+    /// Default: **this backend cannot write a form field**, and says so.
+    func agentSetField(
+        itemID: SidebarItemID,
+        selector: String,
+        value: String,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        throw AgentPageActionError.unsupported
+    }
+
+    func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        guard frameID == nil else { throw AgentPageActionError.noSuchFrame(frameID ?? "") }
+        return try await agentSetField(
+            itemID: itemID, selector: selector, value: value, timeout: timeout
+        )
     }
 }

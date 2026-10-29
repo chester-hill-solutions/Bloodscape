@@ -40,7 +40,12 @@ let package = Package(
     targets: [
         .target(name: "EngineBridge"),
 
-        .target(name: "BaseKit", dependencies: ["EngineBridge"]),
+        // A tiny C shim for the macOS TCP table. The CDP attachment detector must count established
+        // sockets without a subprocess, and the kernel's `xtcpcb64` layout is not reliably imported
+        // into Swift; C is the honest place to read it.
+        .target(name: "TCPProbe", path: "Sources/TCPProbe"),
+
+        .target(name: "BaseKit", dependencies: ["EngineBridge", "TCPProbe"]),
 
         .target(name: "UI", dependencies: ["EngineBridge", "BaseKit"]),
 

@@ -18,6 +18,7 @@ extension BrowserController {
     }
 
     public func openAgentWorkPanel() {
+        agentActivityFocusSessionID = nil
         isWorkInboxPresented = false
         if personTurns.draftSessionID == nil && !personTurns.isActiveConversationSaved {
             personTurns.draftSessionID = agentActivity.sessions.first?.id
@@ -26,8 +27,19 @@ extension BrowserController {
         personTurns.isPresented = true
     }
 
+    /// Opens the work panel already filtered to one connected agent's activity.
+    ///
+    /// The sidebar's agent rows call this. It is one function rather than the view setting three
+    /// separate flags, so "click an agent" cannot leave the panel open on a different filter.
+    public func openAgentActivity(for sessionID: String) {
+        openAgentWorkPanel()
+        personTurns.draftSessionID = sessionID
+        agentActivityFocusSessionID = sessionID
+    }
+
     /// Only the person's review entry selects/reveals a result. Incoming work never calls this.
     public func openWorkReview() {
+        agentActivityFocusSessionID = nil
         workReviewRequest &+= 1
         isWorkInboxPresented = true
         personTurns.isPresented = true
@@ -35,8 +47,20 @@ extension BrowserController {
 
     public func closeAgentWorkPanel() {
         personContextRequestGeneration &+= 1
+        agentActivityFocusSessionID = nil
         personTurns.isPresented = false
         isWorkInboxPresented = false
+    }
+
+    /// The tab a session most recently acted on, for the sidebar's "show latest tab" control.
+    ///
+    /// The activity log is the only place that knows this: entries carry the target ids, and the
+    /// app deliberately never stores a title or URL for them. `nil` means the session has not acted
+    /// on a tab yet, which is why the control is disabled rather than guessing at its first tab.
+    public func latestAgentActivityItemID(sessionID: String) -> SidebarItemID? {
+        agentActivity.log.last { entry in
+            entry.sessionID == sessionID && !entry.targetItemIDs.isEmpty
+        }?.targetItemIDs.first
     }
 
     public func openCooperationControls() { isCooperationPresented = true }
@@ -131,8 +155,12 @@ extension BrowserController {
             documentVersion: tab.documentVersion, url: url.absoluteString,
             text: Self.personContextExcerpt(text), elementHandle: handle, role: role,
             isPrivate: profile?.isIncognito == true && profile?.isAgentProfile != true)
+        // The page session owns the conversation: asking about a page appends to that page's
+        // thread rather than minting a new one the panel would then have to find again.
+        let conversationID = ensurePageSession(for: itemID)?.conversationID ?? UUID().uuidString
         return personTurns.prepare(context: context, requiresConsent: requireConsent || profile?.isAgentProfile != true,
-                            sessionID: recipientID ?? personTurns.draftSessionID ?? agentActivity.sessions.first?.id)
+                            sessionID: recipientID ?? personTurns.draftSessionID ?? agentActivity.sessions.first?.id,
+                            conversationID: conversationID)
     }
 
     private static func personContextExcerpt(_ text: String) -> String {
@@ -149,6 +177,96 @@ extension BrowserController {
             let turn = try personTurns.submit(connectedSessionIDs: Set(agentActivity.sessions.map(\.id)))
             (agentSurface as? any AgentPersonTurnSending)?.personTurnQueued(turn)
         } catch { personTurns.errorMessage = String(describing: error) }
+    }
+
+    // MARK: Page sessions
+
+    /// The durable chat for a tab, created on first use.
+    ///
+    /// A page session is not a transport session: it owns the conversation, while `as_…` is only a
+    /// connection that may serve it. Private pages get an in-memory session; the store drops it.
+    @discardableResult
+    public func ensurePageSession(for itemID: SidebarItemID) -> PageSession? {
+        guard let item = item(itemID), case .tab = item.content,
+              let space = workspace.spaceContaining(item: itemID),
+              let profile = workspace.profile(space.profileID) else { return nil }
+        let isPrivate = profile.isIncognito && !profile.isAgentProfile
+        if var existing = pageSessionRouter.session(forTab: itemID) {
+            let changed = existing.profileID != profile.id || existing.isPrivate != isPrivate
+            existing.profileID = profile.id
+            existing.isPrivate = isPrivate
+            existing.lastActiveAt = Date()
+            pageSessionRouter.upsert(existing)
+            if changed { persistPageSessions() }
+            return existing
+        }
+        let session = PageSession(
+            tabID: itemID,
+            profileID: profile.id,
+            conversationID: UUID().uuidString,
+            isPrivate: isPrivate
+        )
+        pageSessionRouter.upsert(session)
+        persistPageSessions()
+        return session
+    }
+
+    /// Makes a tab's page session the active conversation, without opening the panel.
+    ///
+    /// This is what makes the existing Agent work panel per-page: the panel renders
+    /// `personTurns.displayedTurns`, and that is filtered by the active conversation ID.
+    public func activatePageSession(for itemID: SidebarItemID?) {
+        guard let itemID, let session = ensurePageSession(for: itemID) else { return }
+        let profile = workspace.spaceContaining(item: itemID).flatMap { workspace.profile($0.profileID) }
+        personTurns.selectPageConversation(
+            id: session.conversationID,
+            context: pageTurnContext(for: itemID),
+            sessionID: personTurns.draftSessionID ?? agentActivity.sessions.first?.id,
+            requiresConsent: profile?.isAgentProfile != true
+        )
+    }
+
+    /// Unread answers in one tab's thread. Zero for a tab that has no page session yet.
+    public func pageSessionUnreadCount(for itemID: SidebarItemID) -> Int {
+        guard let session = pageSessionRouter.session(forTab: itemID) else { return 0 }
+        return personTurns.conversationSummaries.first { $0.id == session.conversationID }?.unreadCount ?? 0
+    }
+
+    /// The tab whose thread is active, if the active conversation belongs to a page session.
+    public var activePageSessionTabID: SidebarItemID? {
+        pageSessionRouter.session(forConversation: personTurns.activeConversationID)?.tabID
+    }
+
+    /// Opens the Agent work panel on one tab's thread. The bubble calls this.
+    public func openPageChat(for itemID: SidebarItemID) {
+        select(item: itemID)
+        activatePageSession(for: itemID)
+        openAgentWorkPanel()
+    }
+
+    private func pageTurnContext(for itemID: SidebarItemID) -> PersonTurnContext? {
+        guard let item = item(itemID), case .tab = item.content else { return nil }
+        let space = workspace.spaceContaining(item: itemID)
+        let profile = space.flatMap { workspace.profile($0.profileID) }
+        let url = live(itemID).url ?? item.url
+        return PersonTurnContext(
+            kind: .page,
+            tabID: itemID,
+            documentVersion: tab(for: itemID)?.documentVersion ?? 0,
+            url: url?.absoluteString ?? "",
+            text: "",
+            isPrivate: profile?.isIncognito == true && profile?.isAgentProfile != true
+        )
+    }
+
+    func persistPageSessions() {
+        guard let pageSessionStore else { return }
+        do {
+            try pageSessionStore.save(PageSessionArchive(sessions: pageSessionRouter.sessions))
+            pageSessionError = nil
+        } catch {
+            pageSessionError = String(describing: error)
+        }
     }
 
     public func personContextIsCurrent(_ context: PersonTurnContext) -> Bool {
@@ -281,6 +399,58 @@ extension BrowserController: AgentPersonTurnHandling {
     public func agentAnswerPersonTurn(sessionID: String, turnID: String, answer: String, sourceQuotes: [String]) throws -> PersonTurn {
         guard agentActivity.sessions.contains(where: { $0.id == sessionID }) else { throw PersonTurnError.noSession }
         let result = try personTurns.answer(sessionID: sessionID, turnID: turnID, answer: answer, sourceQuotes: sourceQuotes)
+        agentReadiness.didAnswer(sessionID: sessionID)
+        return result
+    }
+
+    // MARK: Page-scoped person turns (WS-H H3)
+
+    /// Reads only the thread of the page session this transport serves.
+    public func agentGetPersonTurns(
+        sessionID: String,
+        pageSessionID: PageSessionID,
+        includeAnswered: Bool,
+        limit: Int
+    ) throws -> [PersonTurn] {
+        guard agentActivity.sessions.contains(where: { $0.id == sessionID }) else { throw PersonTurnError.noSession }
+        guard let page = pageSessionRouter.sessions.first(where: { $0.id == pageSessionID }) else {
+            throw PersonTurnError.noPageSession
+        }
+        guard pageSessionRouter.canRead(pageSessionID, transportID: sessionID) else {
+            throw PersonTurnError.foreignSession
+        }
+        let result = try personTurns.receive(
+            sessionID: sessionID,
+            conversationID: page.conversationID,
+            includeAnswered: includeAnswered,
+            limit: limit
+        )
+        agentReadiness.didPoll(sessionID: sessionID)
+        return result
+    }
+
+    /// Answers a turn only when it belongs to the page this transport serves.
+    public func agentAnswerPersonTurn(
+        sessionID: String,
+        pageSessionID: PageSessionID,
+        turnID: String,
+        answer: String,
+        sourceQuotes: [String]
+    ) throws -> PersonTurn {
+        guard agentActivity.sessions.contains(where: { $0.id == sessionID }) else { throw PersonTurnError.noSession }
+        guard let page = pageSessionRouter.sessions.first(where: { $0.id == pageSessionID }) else {
+            throw PersonTurnError.noPageSession
+        }
+        guard pageSessionRouter.canRead(pageSessionID, transportID: sessionID) else {
+            throw PersonTurnError.foreignSession
+        }
+        let result = try personTurns.answer(
+            sessionID: sessionID,
+            conversationID: page.conversationID,
+            turnID: turnID,
+            answer: answer,
+            sourceQuotes: sourceQuotes
+        )
         agentReadiness.didAnswer(sessionID: sessionID)
         return result
     }

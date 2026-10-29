@@ -40,6 +40,54 @@ final class AuditLogTests: XCTestCase {
         try String(contentsOf: url, encoding: .utf8)
     }
 
+    // MARK: Field writes
+
+    /// The `set_field` record keeps the selector and a digest, never the value. The value is page
+    /// content the caller wrote back, and an audit log is not a place to accumulate it.
+    func testAFieldWriteKeepsTheSelectorAndDigestButNotTheValue() throws {
+        let file = tempURL()
+        var log = AuditLog(fileURL: file)
+        let value = #"{"template":"secret model bytes"}"#
+        let entry = AuditEntry(
+            timestamp: Date(timeIntervalSince1970: 10),
+            transport: .stdio,
+            tool: "set_field",
+            argumentsDigest: AuditEntry.digest(tool: "set_field", arguments: ["selector": "#model", "value": value]),
+            targetIDs: ["si_1"],
+            outcome: .allowed,
+            targetSelector: "#model",
+            valueDigest: AuditEntry.digest(value: value)
+        )
+        try log.record(entry)
+
+        let text = try fileText(file)
+        XCTAssertTrue(text.contains("#model"))
+        XCTAssertTrue(text.contains(AuditEntry.digest(value: value)))
+        XCTAssertFalse(text.contains("secret model bytes"), "the value must never be written")
+        XCTAssertEqual(log.entries.last?.targetSelector, "#model")
+        XCTAssertEqual(log.entries.last?.valueDigest, AuditEntry.digest(value: value))
+    }
+
+    /// An older record has neither field; it must decode with both absent rather than fail.
+    func testAnOlderRecordWithoutFieldMetadataStillDecodes() throws {
+        let json = """
+            {"timestamp":"2026-10-29T10:00:00.000Z","transport":"stdio","tool":"get_tab",
+             "argumentsDigest":"abc","targetIDs":["tb_1"],"outcome":"allowed","initiator":"agent"}
+            """
+        let decoded = try JSONDecoder().decode(AuditEntry.self, from: Data(json.utf8))
+        XCTAssertNil(decoded.targetSelector)
+        XCTAssertNil(decoded.valueDigest)
+    }
+
+    /// A selector is caller-authored text. A newline in it must not forge a second log line.
+    func testASelectorIsSanitisedAndCapped() {
+        XCTAssertEqual(AuditEntry.sanitisedSelector("textarea[name=\"x\"]\nsecond line"),
+                       "textarea[name=\"x\"] second line")
+        let long = String(repeating: "x", count: 400)
+        XCTAssertEqual(AuditEntry.sanitisedSelector(long)?.count, 256)
+        XCTAssertNil(AuditEntry.sanitisedSelector("   \n  "))
+    }
+
     // MARK: Recording and order
 
     func testRecentReturnsEntriesNewestFirst() throws {

@@ -55,6 +55,13 @@ public struct AuditEntry: Codable, Sendable, Equatable {
     public var targetIDs: [String]
     public var outcome: Outcome
     public var initiator: Initiator
+    /// The selector a `set_field` call named, capped and stripped of control characters.
+    ///
+    /// A selector is caller-authored, not page-authored, so it is safe to keep verbatim within a
+    /// bound — and it is the one fact that makes a field write diagnosable without the value.
+    public var targetSelector: String?
+    /// SHA-256 of the UTF-8 value a `set_field` call wrote. **Never the value.**
+    public var valueDigest: String?
 
     public init(
         timestamp: Date,
@@ -63,7 +70,9 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         argumentsDigest: String,
         targetIDs: [String],
         outcome: Outcome,
-        initiator: Initiator = .agent
+        initiator: Initiator = .agent,
+        targetSelector: String? = nil,
+        valueDigest: String? = nil
     ) {
         // Fractional seconds are truncated to the millisecond that the on-disk ISO-8601 form
         // actually carries. An entry that is *not* equal to itself after a round-trip is a
@@ -75,6 +84,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.targetIDs = targetIDs
         self.outcome = outcome
         self.initiator = initiator
+        self.targetSelector = targetSelector
+        self.valueDigest = valueDigest
     }
 
     // MARK: Digesting
@@ -101,6 +112,29 @@ public struct AuditEntry: Codable, Sendable, Equatable {
             .joined()
     }
 
+    /// A domain-separated digest of one written value. Same contract as ``digest(tool:arguments:)``:
+    /// a correlation id, not a MAC, and **never** a substitute for storing the value.
+    public static func digest(value: String) -> String {
+        let message = "crab-audit-value-v1\u{0}" + value
+        return SHA256.hash(data: Data(message.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    /// A selector is caller-authored display text. Cap it and strip control characters so a newline
+    /// in a selector cannot forge a second log line.
+    public static func sanitisedSelector(_ raw: String?, limit: Int = 256) -> String? {
+        guard let raw else { return nil }
+        let scalars = raw.unicodeScalars.map { scalar -> Character? in
+            CharacterSet.controlCharacters.contains(scalar) ? " " : Character(scalar)
+        }
+        let collapsed = String(scalars.compactMap { $0 })
+            .split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        return collapsed.count <= limit ? collapsed : String(collapsed.prefix(limit))
+    }
+
     // MARK: ISO-8601, baked in
 
     /// The timestamp is encoded as an ISO-8601 string by this type rather than by whichever
@@ -114,6 +148,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         case targetIDs
         case outcome
         case initiator
+        case targetSelector
+        case valueDigest
     }
 
     public init(from decoder: Decoder) throws {
@@ -133,6 +169,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.targetIDs = try container.decode([String].self, forKey: .targetIDs)
         self.outcome = try container.decode(Outcome.self, forKey: .outcome)
         self.initiator = try container.decodeIfPresent(Initiator.self, forKey: .initiator) ?? .agent
+        self.targetSelector = try container.decodeIfPresent(String.self, forKey: .targetSelector)
+        self.valueDigest = try container.decodeIfPresent(String.self, forKey: .valueDigest)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -144,6 +182,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         try container.encode(targetIDs, forKey: .targetIDs)
         try container.encode(outcome, forKey: .outcome)
         try container.encode(initiator, forKey: .initiator)
+        if let targetSelector { try container.encode(targetSelector, forKey: .targetSelector) }
+        if let valueDigest { try container.encode(valueDigest, forKey: .valueDigest) }
     }
 
     private static func formatISO8601(_ date: Date) -> String {

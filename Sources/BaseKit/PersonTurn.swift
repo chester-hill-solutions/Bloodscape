@@ -96,6 +96,10 @@ public struct PersonTurn: Identifiable, Sendable, Equatable, Codable {
 public enum PersonTurnError: Error, Equatable, Sendable, CustomStringConvertible {
     case noSession, missingContext, consentRequired, tooLarge, unknownTurn, foreignSession, notWaiting
     case invalidSourceQuote, unsupportedSourceQuotes, invalidRevision, staleRevision
+    /// The agent has not selected a page session, so there is no page thread to read or answer.
+    case noPageSession
+    /// The turn belongs to another page's conversation, never to the one this transport serves.
+    case wrongConversation
     public var description: String {
         switch self {
         case .noSession: "Connect an agent before sending a request."
@@ -109,6 +113,8 @@ public enum PersonTurnError: Error, Equatable, Sendable, CustomStringConvertible
         case .unsupportedSourceQuotes: "This connected handler does not support source quotes."
         case .invalidRevision: "Select a complete passage from the answer before requesting a local revision."
         case .staleRevision: "That answer is no longer the latest answer in this conversation. Select a passage from the latest answer."
+        case .noPageSession: "No page session is selected. Call select_page_session with a tab_id or page_session_id first."
+        case .wrongConversation: "This request belongs to another page's chat, not the page session this transport serves."
         }
     }
 }
@@ -118,12 +124,51 @@ public protocol AgentPersonTurnHandling: AnyObject {
     func agentGetPersonTurns(sessionID: String, includeAnswered: Bool, limit: Int) throws -> [PersonTurn]
     func agentAnswerPersonTurn(sessionID: String, turnID: String, answer: String) throws -> PersonTurn
     func agentAnswerPersonTurn(sessionID: String, turnID: String, answer: String, sourceQuotes: [String]) throws -> PersonTurn
+
+    /// The page-scoped reads. A transport attached to a page session sees only that page's thread;
+    /// a turn from another page is never delivered to it.
+    func agentGetPersonTurns(
+        sessionID: String,
+        pageSessionID: PageSessionID,
+        includeAnswered: Bool,
+        limit: Int
+    ) throws -> [PersonTurn]
+    func agentAnswerPersonTurn(
+        sessionID: String,
+        pageSessionID: PageSessionID,
+        turnID: String,
+        answer: String,
+        sourceQuotes: [String]
+    ) throws -> PersonTurn
 }
 
 public extension AgentPersonTurnHandling {
     func agentAnswerPersonTurn(sessionID: String, turnID: String, answer: String, sourceQuotes: [String]) throws -> PersonTurn {
         guard sourceQuotes.isEmpty else { throw PersonTurnError.unsupportedSourceQuotes }
         return try agentAnswerPersonTurn(sessionID: sessionID, turnID: turnID, answer: answer)
+    }
+
+    /// A backend that has no page sessions keeps the legacy, session-wide behaviour. A backend that
+    /// *does* have them overrides this and filters by the page's conversation.
+    func agentGetPersonTurns(
+        sessionID: String,
+        pageSessionID: PageSessionID,
+        includeAnswered: Bool,
+        limit: Int
+    ) throws -> [PersonTurn] {
+        try agentGetPersonTurns(sessionID: sessionID, includeAnswered: includeAnswered, limit: limit)
+    }
+
+    func agentAnswerPersonTurn(
+        sessionID: String,
+        pageSessionID: PageSessionID,
+        turnID: String,
+        answer: String,
+        sourceQuotes: [String]
+    ) throws -> PersonTurn {
+        try agentAnswerPersonTurn(
+            sessionID: sessionID, turnID: turnID, answer: answer, sourceQuotes: sourceQuotes
+        )
     }
 }
 

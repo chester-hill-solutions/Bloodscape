@@ -234,14 +234,14 @@ target" note was accurate about the code and wrong about the conclusion; saying 
 
 | # | Slice | Ledger row | Size |
 |---|---|---|---|
-| S19 | **Archive view** (`cmd.viewArchive`) and `cmd.clearArchive`. Archive is *stored* and has no view — a surface that is one closure away. | 2 commands | M |
-| S20 | **Library view** (`cmd.openLibrary`). Documents and easels exist as item kinds; nothing lists them. | 1 command + `newNote` | M |
-| S21 | **Space management**: `renameSpace`, `manageSpaces`, `editSpaceTheme`. Spaces exist; nothing edits them. | 3 commands | M |
-| S22 | **Profiles UI**: `changeProfile`, `newProfile`. The model has profiles; the surface does not. | 2 commands | M |
+| S19 | **Archive view** (`cmd.viewArchive`) and `cmd.clearArchive`. | **Done** (E6) | — |
+| S20 | **Library view** (`cmd.openLibrary`). Documents and easels exist as item kinds; nothing lists them. | 1 command | M |
+| S21 | **Space management**: `renameSpace`, `manageSpaces`. | **Done** (E9); `editSpaceTheme` removed | — |
+| S22 | **Profiles UI**: `changeProfile`, `newProfile`. | **Done** (E8) | — |
 | S23 | **Permission prompts.** `EnginePermissionDecision` is plumbed and the controller answers `.prompt` with a note; the prompt is the missing half. | README "permission prompts" | M |
-| S24 | **Boosts.** No `Boost` type exists at all — this starts at the model, not the UI. | 3 commands | L |
+| S24 | **Boosts.** No `Boost` type exists at all; the three catalogue entries were removed rather than left disabled (E10). | removed | — |
 | S25 | **Multi-window.** The model already carries `windows` plural; the composition root and the chrome assume one. | 4 commands + README "multi-window" | L |
-| S26 | **Import from another browser**, `newFolder`/`collapseAllFolders`/`expandAllFolders` (folders are not a concept yet), `newEasel`. Grouped because each is small *once its concept exists*. | 6 commands | M |
+| S26 | **Import from another browser**, `newFolder`/`collapseAllFolders`/`expandAllFolders`. | **Done** (E7/E9); `newEasel` removed | — |
 
 ### P4 — blocked, and standing
 

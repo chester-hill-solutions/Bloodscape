@@ -128,6 +128,91 @@ public final class CefBrowser: Identifiable {
         }
     }
 
+    /// One frame in this browser's current frame tree.
+    public struct Frame: Sendable, Equatable {
+        /// The globally unique identifier CEF assigns to this document.
+        public var identifier: String
+        public var parentIdentifier: String?
+        public var name: String
+        public var url: String
+        public var isMain: Bool
+
+        public init(identifier: String, parentIdentifier: String?, name: String, url: String, isMain: Bool) {
+            self.identifier = identifier
+            self.parentIdentifier = parentIdentifier
+            self.name = name
+            self.url = url
+            self.isMain = isMain
+        }
+    }
+
+    /// Every frame in the current frame tree, main frame first if CEF reports it first.
+    ///
+    /// CEF's identifiers are opaque strings and are replaced when a frame navigates. Callers must not
+    /// treat them as indices or assume they survive a reload. A frame that is gone between the list
+    /// and the lookup is simply omitted, which is the honest answer for a page that changed while it
+    /// was being read.
+    public func frames() -> [Frame] {
+        guard let raw, let list = cef_string_list_alloc() else { return [] }
+        defer { cef_string_list_free(list) }
+        raw.pointee.get_frame_identifiers?(raw, list)
+
+        var identifiers: [String] = []
+        for index in 0..<cef_string_list_size(list) {
+            var value = cef_string_t()
+            if cef_string_list_value(list, index, &value) != 0 {
+                let identifier = CefStringUtil.string(from: value)
+                if !identifier.isEmpty { identifiers.append(identifier) }
+                cef_string_utf16_clear(&value)
+            }
+        }
+
+        var result: [Frame] = []
+        for identifier in identifiers {
+            guard let frame = CefStringUtil.withCefString(identifier, { pointer in
+                raw.pointee.get_frame_by_identifier?(raw, pointer)
+            }) else { continue }
+            defer { cefRelease(UnsafeMutableRawPointer(frame)) }
+            let resolved = CefStringUtil.takingUserFree(frame.pointee.get_identifier?(frame)) ?? identifier
+            let name = CefStringUtil.takingUserFree(frame.pointee.get_name?(frame)) ?? ""
+            let frameURL = CefStringUtil.takingUserFree(frame.pointee.get_url?(frame)) ?? ""
+            let isMain = frame.pointee.is_main?(frame) != 0
+            var parentIdentifier: String?
+            if let parent = frame.pointee.get_parent?(frame) {
+                parentIdentifier = CefStringUtil.takingUserFree(parent.pointee.get_identifier?(parent))
+                cefRelease(UnsafeMutableRawPointer(parent))
+            }
+            result.append(Frame(
+                identifier: resolved,
+                parentIdentifier: parentIdentifier,
+                name: name,
+                url: frameURL,
+                isMain: isMain
+            ))
+        }
+        return result
+    }
+
+    /// Executes JavaScript in one frame, or returns `false` when that frame no longer exists.
+    ///
+    /// The frame identifier is resolved at execution time, not remembered: a navigation replaces it,
+    /// and a stale id must be a refusal rather than a script run in whatever document inherited the
+    /// slot.
+    @discardableResult
+    public func executeJavaScript(_ script: String, inFrame identifier: String) -> Bool {
+        guard let raw else { return false }
+        return CefStringUtil.withCefString(identifier) { pointer -> Bool in
+            guard let frame = raw.pointee.get_frame_by_identifier?(raw, pointer) else { return false }
+            defer { cefRelease(UnsafeMutableRawPointer(frame)) }
+            CefStringUtil.withCefString(script) { code in
+                CefStringUtil.withCefString(url?.absoluteString ?? "about:blank") { scriptURL in
+                    frame.pointee.execute_java_script?(frame, code, scriptURL, 0)
+                }
+            }
+            return true
+        }
+    }
+
     // MARK: Printing
 
     /// Opens the platform print dialog for the current page.

@@ -218,6 +218,8 @@ public enum AgentWaitError: Error, Equatable, Sendable, CustomStringConvertible 
     /// immediate repair, and reporting it as "matched nothing" would send the caller into a full wait for
     /// something no amount of waiting can fix.
     case invalidSelector(String)
+    /// A frame id no longer exists in this tab.
+    case noSuchFrame(String)
 
     public var description: String {
         switch self {
@@ -231,6 +233,8 @@ public enum AgentWaitError: Error, Equatable, Sendable, CustomStringConvertible 
             "Tab \(id) has no live browser yet — nothing has displayed it, and waiting will not create one. Navigate it first, then wait."
         case .invalidSelector(let selector):
             "'\(selector)' is not a valid CSS selector, so the page cannot match anything with it. Fix the selector rather than waiting."
+        case .noSuchFrame(let frameID):
+            "No frame with id \(frameID) in this tab any more. Call list_frames to read the current frames."
         }
     }
 }
@@ -268,6 +272,14 @@ public protocol AgentNavigationObserving: AnyObject {
     /// the budget). A budget running out is an observation, never an error.
     func agentWaitForSelector(itemID: SidebarItemID, selector: String, timeout: Duration) async throws -> SelectorObservation
 
+    /// The frame-addressed selector wait. `frameID == nil` is the top document.
+    func agentWaitForSelector(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        timeout: Duration
+    ) async throws -> SelectorObservation
+
     /// Waits until the tab's load state is `state`, or until `timeout` elapses, and reports the state it
     /// observed (`AGENT-SURFACE.md` §5).
     ///
@@ -281,4 +293,16 @@ public protocol AgentNavigationObserving: AnyObject {
     /// no navigation in mind at all — it waits for the tab to *be* in a state and reports the state it
     /// observed. Throws only when the wait cannot be attempted, never on a timeout.
     func agentWaitForLoadState(itemID: SidebarItemID, state: AgentLoadState, timeout: Duration) async throws -> LoadStateObservation
+}
+
+public extension AgentNavigationObserving {
+    func agentWaitForSelector(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        timeout: Duration
+    ) async throws -> SelectorObservation {
+        guard frameID == nil else { throw AgentWaitError.noSuchFrame(frameID ?? "") }
+        return try await agentWaitForSelector(itemID: itemID, selector: selector, timeout: timeout)
+    }
 }

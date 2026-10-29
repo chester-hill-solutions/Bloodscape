@@ -118,6 +118,42 @@ public struct BrowserRootView: View {
                     .padding(.top, 56)
             }
 
+            if controller.isImportPresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isImportPresented = false }
+
+                ImportFromBrowserView(controller: controller)
+                    .padding(.top, 56)
+            }
+
+            if controller.isProfileSwitcherPresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isProfileSwitcherPresented = false }
+
+                ProfileSwitcherView(controller: controller)
+                    .padding(.top, 56)
+            }
+
+            if controller.isSpaceManagerPresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isSpaceManagerPresented = false }
+
+                SpaceManagerView(controller: controller)
+                    .padding(.top, 56)
+            }
+
+            if controller.isFolderRenamePresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isFolderRenamePresented = false }
+
+                FolderRenameView(controller: controller)
+                    .padding(.top, 120)
+            }
+
             if controller.isArchivePresented {
                 Color.black.opacity(0.12)
                     .ignoresSafeArea()
@@ -178,6 +214,10 @@ public struct BrowserRootView: View {
                 return controller.isFindPresented
                     || controller.isPalettePresented || controller.isSettingsPresented
                     || controller.isHistoryPresented || controller.isDownloadsPresented
+                    || controller.isImportPresented
+                    || controller.isProfileSwitcherPresented
+                    || controller.isSpaceManagerPresented
+                    || controller.isFolderRenamePresented
                     || controller.isArchivePresented
                     || controller.isShortcutsPresented
                     || controller.isCooperationPresented || controller.isWorkInboxPresented || controller.isUpdatePresented

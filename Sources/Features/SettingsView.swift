@@ -1,6 +1,7 @@
 import BaseKit
 import Foundation
 import SwiftUI
+import UI
 
 /// The settings panel — an overlay, like history and downloads, because `⌘,` should not open a
 /// second window for a handful of switches.
@@ -290,6 +291,14 @@ public struct SettingsView: View {
                 Text("Only turn it on if a tool you run needs it. Agents usually want the MCP surface instead, which is granted per session and can be revoked.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+
+                Divider()
+
+                Toggle("Keep local crash reports", isOn: $controller.settings.crashReportsEnabled)
+
+                Text("Takes effect after a relaunch. Reports stay on this Mac and are never uploaded. They contain the app version, build, OS and a stack trace — never page content.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
         }
     }
@@ -309,6 +318,28 @@ public struct SettingsView: View {
                 Text("Rendering sits behind the EngineBridge seam: the app talks to an engine interface, never to a browser framework directly.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Divider().padding(.vertical, 2)
+
+                HStack(spacing: 8) {
+                    Button("Export Diagnostics…") {
+                        Task { await controller.exportDiagnostics() }
+                    }
+                    .disabled(controller.isExportingDiagnostics)
+                    if controller.isExportingDiagnostics {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                if let message = controller.diagnosticsExportMessage {
+                    Text(message)
+                        .font(.caption2)
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("A redacted archive for support: versions, settings without URLs or secrets, recent logs, and an agent session summary.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
         }
     }

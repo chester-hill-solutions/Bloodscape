@@ -3,6 +3,10 @@ import BaseKit
 import CrabCLIKit
 import Foundation
 
+#if canImport(Darwin)
+import Darwin
+#endif
+
 // crab — the developer front for a running crab-browser.
 //
 // It is deliberately a client of the same MCP surface an agent uses: the socket, the policy
@@ -66,12 +70,14 @@ final class MCPClient {
     }
 
     private let channel: UnixSocketChannel
+    private let clientName: String
     private let lock = NSLock()
     private var nextID = 0
     private var pendingID: Int?
     private var pending: Pending?
 
-    init(socketPath: String) throws {
+    init(socketPath: String, clientName: String = "crab-cli") throws {
+        self.clientName = clientName
         let queue = DispatchQueue(label: "crab-cli.socket")
         channel = try UnixSocketListener.connect(path: socketPath, queue: queue)
         channel.onLine = { [weak self] line in self?.receive(line) }
@@ -81,11 +87,15 @@ final class MCPClient {
     /// MCP handshake. The server answers `initialize` and ignores the notification, which is the
     /// shape every MCP client uses. The handshake gets a short budget: the round trip is local, and a
     /// server that accepts the socket but does not answer is not something a retry can fix.
+    ///
+    /// The name is the verb that opened the connection (`crab repl`, `crab exec`, …), not a generic
+    /// "crab-cli": it is what the status record and a refusal show the person, and "crab repl" is a
+    /// different thing to reclaim than a one-shot `crab exec`.
     func initialize() throws {
         _ = try request("initialize", params: [
             "protocolVersion": MCPServer.protocolVersion,
             "capabilities": [:],
-            "clientInfo": ["name": "crab-cli", "version": "0.1"],
+            "clientInfo": ["name": clientName, "version": "0.1"],
         ], timeout: 5)
         notify("notifications/initialized")
     }
@@ -188,7 +198,7 @@ final class MCPClient {
     }
 }
 
-func connect(attempts: Int = 5) -> MCPClient {
+func connect(attempts: Int = 5, clientName: String = "crab-cli") -> MCPClient {
     let discovery = loadDiscovery()
     if kill(discovery.pid, 0) != 0 {
         fail("""
@@ -205,11 +215,21 @@ func connect(attempts: Int = 5) -> MCPClient {
     var lastError: Error?
     for attempt in 1...attempts {
         do {
-            let client = try MCPClient(socketPath: discovery.mcpSocketPath)
+            let client = try MCPClient(socketPath: discovery.mcpSocketPath, clientName: clientName)
             try client.initialize()
             return client
         } catch {
             if let clientError = error as? MCPClient.ClientError, case .closed = clientError {
+                // Name the holder when this build publishes status. A stale record must not accuse
+                // a process that is not holding *this* socket, so the host pid is cross-checked;
+                // when there is no trustworthy record, the older message is kept unchanged.
+                if let status = AgentStatus.load(from: AgentStatus.defaultURL()),
+                   let holder = status.holderRefusalMessage(
+                       socketPath: discovery.mcpSocketPath,
+                       expectedHostPID: discovery.pid
+                   ) {
+                    fail(holder)
+                }
                 fail("""
                     the browser is already serving another client — it accepts one connection at a time.
                       That is almost always a `crab-mcp` bridge (or another `crab`) holding the socket.
@@ -245,7 +265,11 @@ Usage:
   crab mcp [--write <path>]              Print or write an mcp.json fragment
   crab tools [--json]                    List the tool catalogue
   crab exec <tool> [key=value ...] [--json]
-  crab repl                              Interactive tool calls
+  crab repl [--idle-timeout <duration> | --no-idle-timeout]
+                                         Interactive tool calls (default lease 60m)
+  crab doctor [--json] [--reclaim [--yes]]
+                                         Diagnose the socket without taking it;
+                                         --reclaim signals a confirmed crab holder
 
 The browser must be running. crab talks to the same Unix socket and MCP surface an agent uses.
 It ships no model: the agent is the one you already have.
@@ -271,6 +295,76 @@ func printToolResult(_ text: String, isError: Bool, json: Bool) {
             FileHandle.standardError.write(Data((note + "\n").utf8))
         }
     }
+}
+
+/// `crab doctor` — read discovery and status without taking the socket slot.
+///
+/// The report is built before anything is printed so the exit code and the text describe the same
+/// observation. Reclaim re-inspects after the signal rather than assuming the kill worked.
+func runDoctor(json: Bool, reclaim: Bool, yes: Bool) -> Never {
+    let discoveryURL = AgentSurfaceDiscovery.defaultURL()
+    let statusURL = AgentStatus.defaultURL()
+    var report = AgentDoctorReport.inspect(discoveryURL: discoveryURL, statusURL: statusURL)
+
+    guard reclaim else {
+        print(json ? report.jsonString() : report.text())
+        exit(report.exitCode)
+    }
+
+    guard report.health == .contended,
+          let status = report.status,
+          let target = status.reclaimTarget()
+    else {
+        print(json ? report.jsonString() : report.text())
+        FileHandle.standardError.write(Data(
+            ("crab: nothing to reclaim — " + report.repair + "\n").utf8
+        ))
+        exit(report.exitCode == 0 ? 2 : report.exitCode)
+    }
+
+    guard target.isReclaimable else {
+        fail("refusing to reclaim pid \(target.pid): \(target.refusal ?? "not confirmed")", code: 2)
+    }
+
+    if !yes {
+        guard isatty(STDIN_FILENO) != 0 else {
+            fail("""
+                refusing to signal \(target.name) (pid \(target.pid)) without confirmation.
+                  Re-run with --yes, or disconnect it in the browser's Agent panel.
+                """, code: 2)
+        }
+        FileHandle.standardError.write(Data(
+            ("Reclaim \(target.name) (pid \(target.pid))? [y/N] ").utf8
+        ))
+        guard let answer = readLine(strippingNewline: true),
+              answer.lowercased().hasPrefix("y") else {
+            fail("reclaim cancelled; nothing was signalled.", code: 2)
+        }
+    }
+
+    #if canImport(Darwin)
+    guard kill(target.pid, SIGTERM) == 0 else {
+        fail("could not signal pid \(target.pid): \(String(cString: strerror(errno)))", code: 2)
+    }
+    #else
+    fail("reclaim is only implemented on macOS", code: 2)
+    #endif
+
+    // Up to five seconds for the holder to leave. The browser is never signalled: the target was
+    // validated as a crab/crab-mcp process that is not the host and not this caller.
+    let deadline = Date().addingTimeInterval(5)
+    while Date() < deadline {
+        if kill(target.pid, 0) != 0 { break }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+
+    report = AgentDoctorReport.inspect(discoveryURL: discoveryURL, statusURL: statusURL)
+    FileHandle.standardError.write(Data(
+        ("reclaimed \(target.name) (pid \(target.pid)); socket is "
+            + (report.health == .healthy ? "free" : "still unavailable") + "\n").utf8
+    ))
+    print(json ? report.jsonString() : report.text())
+    exit(report.health == .healthy ? 0 : (report.exitCode == 0 ? 2 : report.exitCode))
 }
 
 // MARK: - Dispatch
@@ -304,7 +398,7 @@ case .mcp(let writePath):
     }
 
 case .tools(let json):
-    let client = connect()
+    let client = connect(clientName: "crab tools")
     do {
         let tools = try client.listTools()
         if json {
@@ -325,7 +419,7 @@ case .tools(let json):
     }
 
 case .exec(let tool, let arguments, let json):
-    let client = connect()
+    let client = connect(clientName: "crab exec")
     do {
         let result = try client.callTool(tool, arguments: arguments)
         printToolResult(result.text, isError: result.isError, json: json)
@@ -333,53 +427,77 @@ case .exec(let tool, let arguments, let json):
         fail("\(error)", code: 1)
     }
 
-case .repl:
-    let client = connect()
+case .repl(let idleTimeout):
+    // A FIFO nobody writes can never produce a line, and would hold the single client slot until
+    // killed. Refuse before connecting, so the socket remains free.
+    if let reason = ReplInput.refuseReason() {
+        fail(reason)
+    }
+    let client = connect(clientName: "crab repl")
     FileHandle.standardError.write(Data("crab repl — type 'help', 'tools', or 'quit'.\n".utf8))
+    if let idleTimeout {
+        FileHandle.standardError.write(Data(
+            ("crab repl: idle lease \(Int(idleTimeout))s; no input for that long closes the connection.\n").utf8
+        ))
+    }
+    var reader = ReplInputReader()
     while true {
         FileHandle.standardError.write(Data("crab> ".utf8))
-        guard let line = readLine(strippingNewline: true) else { break }
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { continue }
-
-        switch trimmed {
-        case "quit", "exit", "q":
+        let input = reader.nextLine(timeout: idleTimeout)
+        switch input {
+        case .eof:
             exit(0)
-        case "help":
-            print(replHelp)
-            continue
-        case "tools":
-            do {
-                for tool in try client.listTools() {
-                    print(tool["name"] as? String ?? "?")
-                }
-            } catch {
-                FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
-            }
-            continue
-        default:
-            break
-        }
+        case .idleTimeout:
+            FileHandle.standardError.write(Data(
+                ("crab repl: no input for \(Int(idleTimeout ?? 0))s; closing the connection.\n").utf8
+            ))
+            exit(0)
+        case .line(let line):
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
 
-        let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard let tool = parts.first else { continue }
-        switch CLIArguments.parsePairs(Array(parts.dropFirst())) {
-        case .failure(let error):
-            FileHandle.standardError.write(Data(("crab: \(error.description)\n").utf8))
-        case .success(let arguments):
-            do {
-                let result = try client.callTool(tool, arguments: arguments)
-                if result.isError {
-                    FileHandle.standardError.write(Data(("crab: " + result.text + "\n").utf8))
-                } else {
-                    print(ToolOutput.payload(from: result.text))
-                    if let note = ToolOutput.note(from: result.text) {
-                        FileHandle.standardError.write(Data((note + "\n").utf8))
+            switch trimmed {
+            case "quit", "exit", "q":
+                exit(0)
+            case "help":
+                print(replHelp)
+                continue
+            case "tools":
+                do {
+                    for tool in try client.listTools() {
+                        print(tool["name"] as? String ?? "?")
                     }
+                } catch {
+                    FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
                 }
-            } catch {
-                FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
+                continue
+            default:
+                break
+            }
+
+            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard let tool = parts.first else { continue }
+            switch CLIArguments.parsePairs(Array(parts.dropFirst())) {
+            case .failure(let error):
+                FileHandle.standardError.write(Data(("crab: \(error.description)\n").utf8))
+            case .success(let arguments):
+                do {
+                    let result = try client.callTool(tool, arguments: arguments)
+                    if result.isError {
+                        FileHandle.standardError.write(Data(("crab: " + result.text + "\n").utf8))
+                    } else {
+                        print(ToolOutput.payload(from: result.text))
+                        if let note = ToolOutput.note(from: result.text) {
+                            FileHandle.standardError.write(Data((note + "\n").utf8))
+                        }
+                    }
+                } catch {
+                    FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
+                }
             }
         }
     }
+
+case .doctor(let json, let reclaim, let yes):
+    runDoctor(json: json, reclaim: reclaim, yes: yes)
 }

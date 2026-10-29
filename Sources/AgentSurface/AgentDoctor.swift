@@ -1,0 +1,330 @@
+import BaseKit
+import Foundation
+
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// What `crab doctor` found, without connecting to the socket.
+///
+/// **Not connecting is the design.** A doctor that opened the socket would take the single client
+/// slot, or contend for it, and would reproduce the exact failure it exists to diagnose. It reads the
+/// discovery file and the status sidecar, cross-checks them, and reports.
+public struct AgentDoctorReport: Sendable, Equatable {
+
+    /// The four states `crab doctor` distinguishes. Each maps to one exit code.
+    public enum Health: String, Sendable, Equatable {
+        /// Browser live, socket free, status readable and current.
+        case healthy
+        /// No discovery file, or the pid it names is not running.
+        case noBrowser = "no_browser"
+        /// Browser live, but the socket is held or unavailable.
+        case contended
+        /// Browser live, but the status sidecar is missing, unreadable, or from another launch.
+        case stale
+    }
+
+    public var health: Health
+    public var discoveryPath: String
+    public var statusPath: String
+    public var discovery: AgentSurfaceDiscovery?
+    public var status: AgentStatus?
+    public var discoveryProblem: String?
+    public var statusProblem: String?
+    public var socketPath: String?
+    public var socketExists: Bool
+    public var socketMode: String?
+    public var socketInode: UInt64?
+    public var repair: String
+
+    /// `0` healthy, `1` no live browser, `2` contended/unavailable, `3` stale status.
+    public var exitCode: Int32 {
+        switch health {
+        case .healthy: 0
+        case .noBrowser: 1
+        case .contended: 2
+        case .stale: 3
+        }
+    }
+
+    /// Reads both files and classifies the state. Pure apart from two file reads and a `kill(pid, 0)`
+    /// liveness probe; no socket is opened.
+    public static func inspect(
+        discoveryURL: URL,
+        statusURL: URL,
+        now: Date = Date()
+    ) -> AgentDoctorReport {
+        let discovery = AgentSurfaceDiscovery.load(from: discoveryURL)
+        let statusResult = AgentStatus.loadResult(from: statusURL)
+
+        guard let discovery else {
+            let problem = FileManager.default.fileExists(atPath: discoveryURL.path)
+                ? "the discovery file exists but could not be decoded"
+                : "no discovery file"
+            return AgentDoctorReport(
+                health: .noBrowser,
+                discoveryPath: discoveryURL.path,
+                statusPath: statusURL.path,
+                discovery: nil,
+                status: statusResult.status,
+                discoveryProblem: problem,
+                statusProblem: statusResult.problem,
+                socketPath: nil,
+                socketExists: false,
+                socketMode: nil,
+                socketInode: nil,
+                repair: "Start crab-browser, then run `crab doctor` again."
+            )
+        }
+
+        // `kill(pid, 0)` performs the permission and existence check without sending a signal.
+        let hostAlive = kill(discovery.pid, 0) == 0
+        let facts = socketFacts(path: discovery.mcpSocketPath)
+
+        guard hostAlive else {
+            return AgentDoctorReport(
+                health: .noBrowser,
+                discoveryPath: discoveryURL.path,
+                statusPath: statusURL.path,
+                discovery: discovery,
+                status: statusResult.status,
+                discoveryProblem: "the discovery file names pid \(discovery.pid), which is not running",
+                statusProblem: statusResult.problem,
+                socketPath: discovery.mcpSocketPath,
+                socketExists: facts.exists,
+                socketMode: facts.mode,
+                socketInode: facts.inode,
+                repair: "The discovery file is stale. Relaunch crab-browser."
+            )
+        }
+
+        guard let status = statusResult.status else {
+            return AgentDoctorReport(
+                health: .stale,
+                discoveryPath: discoveryURL.path,
+                statusPath: statusURL.path,
+                discovery: discovery,
+                status: nil,
+                discoveryProblem: nil,
+                statusProblem: statusResult.problem,
+                socketPath: discovery.mcpSocketPath,
+                socketExists: facts.exists,
+                socketMode: facts.mode,
+                socketInode: facts.inode,
+                repair: "The browser is running but its status record is unavailable. "
+                    + "Relaunch crab-browser to publish it."
+            )
+        }
+
+        // A status file from a previous launch can name a holder that is long gone. Cross-check the
+        // host identity before saying anything about the client.
+        let hostMismatch = status.host.pid != discovery.pid
+            || abs(status.host.startedAt.timeIntervalSince(discovery.startedAt)) > 2
+        let socketMismatch = status.listener.socketPath != discovery.mcpSocketPath
+        if hostMismatch || socketMismatch {
+            return AgentDoctorReport(
+                health: .stale,
+                discoveryPath: discoveryURL.path,
+                statusPath: statusURL.path,
+                discovery: discovery,
+                status: status,
+                discoveryProblem: nil,
+                statusProblem: "the status record belongs to another launch",
+                socketPath: discovery.mcpSocketPath,
+                socketExists: facts.exists,
+                socketMode: facts.mode,
+                socketInode: facts.inode,
+                repair: "Relaunch crab-browser so the discovery and status files agree."
+            )
+        }
+
+        if status.listener.state != "listening" || !facts.exists {
+            return AgentDoctorReport(
+                health: .contended,
+                discoveryPath: discoveryURL.path,
+                statusPath: statusURL.path,
+                discovery: discovery,
+                status: status,
+                discoveryProblem: nil,
+                statusProblem: statusResult.problem,
+                socketPath: discovery.mcpSocketPath,
+                socketExists: facts.exists,
+                socketMode: facts.mode,
+                socketInode: facts.inode,
+                repair: "The browser is running but its agent socket is unavailable. "
+                    + "Relaunch crab-browser."
+            )
+        }
+
+        if status.stdioClient != nil {
+            return AgentDoctorReport(
+                health: .contended,
+                discoveryPath: discoveryURL.path,
+                statusPath: statusURL.path,
+                discovery: discovery,
+                status: status,
+                discoveryProblem: nil,
+                statusProblem: nil,
+                socketPath: discovery.mcpSocketPath,
+                socketExists: true,
+                socketMode: facts.mode,
+                socketInode: facts.inode,
+                repair: "Another client holds the socket. Reclaim it with `crab doctor --reclaim`, "
+                    + "or disconnect it in the browser's Agent panel."
+            )
+        }
+
+        return AgentDoctorReport(
+            health: .healthy,
+            discoveryPath: discoveryURL.path,
+            statusPath: statusURL.path,
+            discovery: discovery,
+            status: status,
+            discoveryProblem: nil,
+            statusProblem: nil,
+            socketPath: discovery.mcpSocketPath,
+            socketExists: true,
+            socketMode: facts.mode,
+            socketInode: facts.inode,
+            repair: "none — the browser is healthy."
+        )
+    }
+
+    // MARK: Rendering
+
+    /// A terminal report. Deliberately ordered from the outermost fact inward: support directory,
+    /// discovery, browser, socket, status, client, HTTP, CDP, then the one-line repair.
+    public func text(now: Date = Date()) -> String {
+        var lines: [String] = []
+        lines.append("crab doctor")
+        lines.append("support:   \(URL(fileURLWithPath: discoveryPath).deletingLastPathComponent().path)")
+        lines.append("discovery: \(discoveryPath) — \(discoveryProblem ?? "ok")")
+
+        if let discovery {
+            lines.append("browser:   pid \(discovery.pid), started "
+                + "\(AgentStatus.displayDate(discovery.startedAt)) "
+                + "(\(AgentStatus.ageDescription(from: discovery.startedAt, to: now)))")
+        }
+
+        if let socketPath {
+            let mode = socketMode ?? "unknown"
+            let inode = socketInode.map { String($0) } ?? "unknown"
+            lines.append("socket:    \(socketPath) — "
+                + (socketExists ? "mode \(mode), inode \(inode)" : "missing"))
+        }
+
+        if let statusProblem {
+            lines.append("status:    \(statusProblem)")
+        } else if let status {
+            lines.append("status:    schema \(status.schemaVersion), listener \(status.listener.state)")
+        }
+
+        if let client = status?.stdioClient {
+            lines.append("client:    \(client.name.map { AgentStatus.displayName($0) } ?? "unnamed")"
+                + (client.peerPid.map { ", pid \($0)" } ?? ", pid unknown"))
+            if let executable = client.peerExecutable, !executable.isEmpty {
+                lines.append("           executable \(executable)")
+            }
+            lines.append("           connected \(AgentStatus.displayDate(client.connectedAt)) "
+                + "(\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
+                + (client.lastRequestAt.map {
+                    "; last request \(AgentStatus.displayDate($0))"
+                } ?? ""))
+            lines.append("           transport \(client.transport); session \(client.sessionID)")
+            lines.append("           capabilities "
+                + (client.capabilities.isEmpty ? "none" : client.capabilities.joined(separator: ", ")))
+            lines.append("           read-only \(client.readOnly)")
+        } else if status != nil, statusProblem == nil {
+            lines.append("client:    none")
+        }
+
+        if let http = status?.http {
+            if http.listening {
+                lines.append("http:      listening on 127.0.0.1:\(http.port), "
+                    + "\(http.sessions.count) session(s)")
+                for session in http.sessions {
+                    lines.append("           \(session.name ?? "unnamed") — \(session.sessionID)")
+                }
+            } else {
+                lines.append("http:      off")
+            }
+        }
+
+        if let cdp = status?.cdp {
+            if cdp.enabled {
+                let attached = cdp.attachedClients.map { "\($0) attached" } ?? "attachment not measured"
+                lines.append("cdp:       enabled on \(cdp.address):\(cdp.port) — \(attached), "
+                    + "detection \(cdp.detection)")
+            } else {
+                lines.append("cdp:       off")
+            }
+        }
+
+        lines.append("repair:    \(repair)")
+        return lines.joined(separator: "\n")
+    }
+
+    /// One JSON object for scripts and agents. The same facts as ``text(now:)``, with dates as
+    /// ISO-8601 strings and the status/discovery records embedded rather than flattened.
+    public func jsonString() -> String {
+        var object: [String: Any] = [
+            "health": health.rawValue,
+            "exit_code": Int(exitCode),
+            "discovery_path": discoveryPath,
+            "status_path": statusPath,
+            "socket_exists": socketExists,
+            "repair": repair,
+        ]
+        if let discoveryProblem { object["discovery_problem"] = discoveryProblem }
+        if let statusProblem { object["status_problem"] = statusProblem }
+        if let discovery, let encoded = Self.encode(discovery) { object["discovery"] = encoded }
+        if let status, let encoded = Self.encode(status) { object["status"] = encoded }
+        var socket: [String: Any] = ["exists": socketExists]
+        if let socketPath { socket["path"] = socketPath }
+        if let socketMode { socket["mode"] = socketMode }
+        if let socketInode { socket["inode"] = socketInode }
+        object["socket"] = socket
+        if let client = status?.stdioClient {
+            object["client"] = [
+                "name": client.name ?? NSNull(),
+                "pid": client.peerPid ?? NSNull(),
+                "executable": client.peerExecutable ?? NSNull(),
+                "connected_at": Self.iso(client.connectedAt),
+                "last_request_at": client.lastRequestAt.map(Self.iso) ?? NSNull(),
+                "transport": client.transport,
+                "session_id": client.sessionID,
+                "capabilities": client.capabilities,
+                "read_only": client.readOnly,
+            ] as [String: Any]
+        }
+        if let data = try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ) {
+            return String(decoding: data, as: UTF8.self)
+        }
+        return "{}"
+    }
+
+    private static func encode<T: Encodable>(_ value: T) -> Any? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private static func iso(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        return formatter.string(from: date)
+    }
+
+    private static func socketFacts(path: String) -> (exists: Bool, mode: String?, inode: UInt64?) {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path) else {
+            return (false, nil, nil)
+        }
+        let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+        return (true, String(format: "%04o", permissions & 0o777), inode)
+    }
+}

@@ -106,6 +106,13 @@ final class AgentSessionRegistry: @unchecked Sendable {
         return records[id]
     }
 
+    /// Every live session, in no particular order. The status sidecar sorts its own copy by connect
+    /// time; the registry does not promise an order because nothing else needs one.
+    func allSessions() -> [Session] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(records.values)
+    }
+
     /// Every live session scoped to one agent profile.
     ///
     /// This is what turns an event into a delivery list: the profile boundary is already recorded per

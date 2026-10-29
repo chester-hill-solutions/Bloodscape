@@ -61,8 +61,62 @@ final class CLIArgumentsTests: XCTestCase {
     func testToolsAndRepl() {
         XCTAssertEqual(CLIArguments.parse(["tools"]), .success(.tools(json: false)))
         XCTAssertEqual(CLIArguments.parse(["tools", "--json"]), .success(.tools(json: true)))
-        XCTAssertEqual(CLIArguments.parse(["repl"]), .success(.repl))
+        XCTAssertEqual(CLIArguments.parse(["repl"]), .success(.repl(idleTimeout: 3600)))
         XCTAssertEqual(CLIArguments.parse(["repl", "--json"]), .failure(.unexpectedFlag("--json")))
+    }
+
+    // MARK: Repl lease
+
+    func testReplAcceptsAnIdleTimeoutInSecondsMinutesOrHours() {
+        XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "90"]),
+                       .success(.repl(idleTimeout: 90)))
+        XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "5m"]),
+                       .success(.repl(idleTimeout: 300)))
+        XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout=1h"]),
+                       .success(.repl(idleTimeout: 3600)))
+        XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "0.2s"]),
+                       .success(.repl(idleTimeout: 0.2)))
+    }
+
+    func testReplCanExplicitlyDisableTheLease() {
+        XCTAssertEqual(CLIArguments.parse(["repl", "--no-idle-timeout"]),
+                       .success(.repl(idleTimeout: nil)))
+    }
+
+    func testReplRefusesAMalformedOrRepeatedTimeout() {
+        XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout"]),
+                       .failure(.missingValue("--idle-timeout")))
+        XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "soon"]),
+                       .failure(.invalidDuration("soon")))
+        XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "-5"]),
+                       .failure(.invalidDuration("-5")))
+        XCTAssertEqual(
+            CLIArguments.parse(["repl", "--idle-timeout", "5m", "--no-idle-timeout"]),
+            .failure(.duplicateArgument("--idle-timeout"))
+        )
+    }
+
+    // MARK: Doctor
+
+    func testDoctorDefaultsToAPlainReport() {
+        XCTAssertEqual(
+            CLIArguments.parse(["doctor"]),
+            .success(.doctor(json: false, reclaim: false, yes: false))
+        )
+    }
+
+    func testDoctorAcceptsJSONAndReclaim() {
+        XCTAssertEqual(
+            CLIArguments.parse(["doctor", "--json", "--reclaim", "--yes"]),
+            .success(.doctor(json: true, reclaim: true, yes: true))
+        )
+    }
+
+    func testDoctorRefusesYesWithoutReclaimAndUnknownFlags() {
+        XCTAssertEqual(CLIArguments.parse(["doctor", "--yes"]),
+                       .failure(.unexpectedFlag("--yes (only valid with --reclaim)")))
+        XCTAssertEqual(CLIArguments.parse(["doctor", "--force"]),
+                       .failure(.unexpectedFlag("--force")))
     }
 
     func testUnknownCommandIsNamed() {

@@ -19,6 +19,9 @@ public final class UnixSocketChannel: MCPChannel, @unchecked Sendable {
 
     private let fd: Int32
     private let queue: DispatchQueue
+    /// Kernel-reported identity of the peer, captured while the descriptor is still the one just
+    /// accepted. Nil on a non-Darwin build, or when the kernel cannot answer.
+    public let peerIdentity: PeerIdentity?
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     /// How far `emitCompleteLines` has already searched for a newline. Rescanning from zero on every
@@ -39,6 +42,9 @@ public final class UnixSocketChannel: MCPChannel, @unchecked Sendable {
     public init(fd: Int32, queue: DispatchQueue) {
         self.fd = fd
         self.queue = queue
+        // Read before anything can close or hand the descriptor on. The status record needs to name
+        // the holder, and only the accepted fd can answer who that is without trusting the client.
+        self.peerIdentity = PeerIdentity.read(fd: fd)
 
         // Non-blocking so a read source can never park the queue waiting for bytes that a peer
         // promised but did not send.

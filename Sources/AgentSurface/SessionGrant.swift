@@ -50,7 +50,7 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         case netLocal = "net:local"
     }
 
-    public enum Transport: String, Codable, Sendable { case stdio, http }
+    public enum Transport: String, Codable, Sendable { case stdio, http, person }
 
     public var capabilities: Set<Capability>
     /// Per-profile scoping (§6): an agent is bound to one profile and cannot see another's tabs.

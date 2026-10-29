@@ -219,7 +219,7 @@ public enum ToolCatalog {
             name: "get_page_text",
             title: "Read page text",
             summary: "The text a tab's page renders, as a person would read it.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"limit":{"type":"integer","minimum":1,"maximum":32768,"default":8192,"description":"Byte budget for the returned text. The result says when it was cut."}},"required":["tab_id"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"limit":{"type":"integer","minimum":1,"maximum":32768,"default":8192,"description":"Byte budget for the returned text. The result says when it was cut."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // The entire purpose of the verb: every character of it is the page's own, and a page
             // writes its own title too.
             returnsPageContent: true
@@ -228,7 +228,7 @@ public enum ToolCatalog {
             name: "screenshot",
             title: "Capture the page's pixels",
             summary: "A PNG of the tab as it currently renders, downscaled to at most max_pixel_size on the long edge. Use it where text and structure are not enough: a canvas editor, a chart, a layout. The tab must be displayed — a tab with no view has no pixels and is refused rather than answered with a blank image.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to capture: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_pixel_size":{"type":"integer","minimum":1,"maximum":4000,"default":1200,"description":"Longest edge of the returned image, in pixels. The image is downscaled to fit and never enlarged."}},"required":["tab_id"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to capture: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_pixel_size":{"type":"integer","minimum":1,"maximum":4000,"default":1200,"description":"Longest edge of the returned image, in pixels. The image is downscaled to fit and never enlarged."},"full_page":{"type":"boolean","default":false,"description":"Capture the whole document instead of the viewport. The result reports page_height, captured_height and is_truncated; the source is clamped at 20000 CSS pixels."}},"required":["tab_id"]}"#,
             // Every pixel is the page's own: it decided what to draw. An image is not more trustworthy
             // than text — it is the same untrusted surface, rendered (`AGENT-SURFACE.md` §11).
             returnsPageContent: true
@@ -237,7 +237,7 @@ public enum ToolCatalog {
             name: "get_distilled_dom",
             title: "Read page structure",
             summary: "The structure a tab's page offers: title, language, headings and links, bounded by a node count.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_nodes":{"type":"integer","minimum":1,"maximum":2000,"default":400,"description":"How many structural nodes (headings and links) to read before stopping. The result says when it stopped early."}},"required":["tab_id"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_nodes":{"type":"integer","minimum":1,"maximum":2000,"default":400,"description":"How many structural nodes (headings and links) to read before stopping. The result says when it stopped early."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // The whole payload is the page's own structure: a title and language it wrote, headings it
             // declared, and links it offers — every one of them page-authored, and every one of them a
             // candidate for an instruction a caller must read rather than follow (`AGENT-SURFACE.md` §11).
@@ -247,7 +247,7 @@ public enum ToolCatalog {
             name: "get_dom_outline",
             title: "Read the document outline",
             summary: "The elements of a tab's top document — tag, id, classes, role, label, own text and box — in document order, bounded by max_nodes. Use it to write a CSS selector for a control that offers no handle (an editor toolbar, a properties panel), then act on it with wait_for_selector and click. Works on any app whose chrome is DOM.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to outline: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_nodes":{"type":"integer","minimum":1,"maximum":2000,"default":400,"description":"How many elements to walk before stopping. The result says when it stopped early."}},"required":["tab_id"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to outline: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_nodes":{"type":"integer","minimum":1,"maximum":2000,"default":400,"description":"How many elements to walk before stopping. The result says when it stopped early."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // A tag, a class, a label and a text are all choices the page made. An outline is page
             // content in exactly the sense the text read is (`AGENT-SURFACE.md` §11).
             returnsPageContent: true
@@ -256,10 +256,27 @@ public enum ToolCatalog {
             name: "get_element_handles",
             title: "Read interactive elements",
             summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."}},"required":["tab_id"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // Every field is page-authored: an element's text is the page's, its role is what the page
             // declared (or what its tag implies), and its box is where the page laid it out — so none of
             // it may be mistaken for something we said (`AGENT-SURFACE.md` §11).
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "get_field",
+            title: "Read one form field",
+            summary: "Exactly one form field's value and state by CSS selector, including a hidden textarea a framework uses as its model. Refuses password and file inputs, and refuses a selector that matches zero or several fields. Use max_bytes to bound a large value; the result says when it is a prefix.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"selector":{"type":"string","description":"A CSS selector that must match exactly one input, textarea, select or contenteditable. Password and file inputs are refused."},"max_bytes":{"type":"integer","minimum":1,"maximum":262144,"default":65536,"description":"Byte budget for the returned value. The result reports the field's whole length and whether the value is a prefix."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector"]}"#,
+            // The value, tag, type and selected options are all page-authored — even when the caller
+            // wrote the value earlier, the page is what kept or rewrote it.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "list_frames",
+            title: "List frames",
+            summary: "Every document in a tab's frame tree — the main document, same-origin iframes and cross-origin frames CEF exposes — with an opaque frame_id, parentage, name, url and origin relation. Use the id with the frame-scoped reads and field verbs; a navigation replaces ids.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_frames":{"type":"integer","minimum":1,"maximum":128,"default":32,"description":"How many frames to report before stopping."}},"required":["tab_id"]}"#,
+            // Names and URLs are page-authored; the frame tree's shape is the page's too.
             returnsPageContent: true
         ),
         // Point addressing, read half. It sits with the reads because it acts on nothing: it answers
@@ -279,7 +296,7 @@ public enum ToolCatalog {
             name: "wait_for_selector",
             title: "Wait for a selector",
             summary: "Wait until a CSS selector matches an addressable element, or a budget elapses, and report what was observed.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to wait on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"selector":{"type":"string","description":"A CSS selector, matched with the page's own `document.querySelector`. An element with no positive-area box is matched but not addressable, and the result says which."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":30000,"description":"How long to wait before reporting the state anyway. The result says when the budget ran out."}},"required":["tab_id","selector"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to wait on: its durable `si_*` id (preferred) or a live `tb_*` handle."},"selector":{"type":"string","description":"A CSS selector, matched with the page's own `document.querySelector`. An element with no positive-area box is matched but not addressable, and the result says which."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":30000,"description":"How long to wait before reporting the state anyway. The result says when the budget ran out."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector"]}"#,
             // The matched element's handle, role and box are the page's, exactly as the element read's are
             // — this is the same reach as `get_element_handles`, asked repeatedly until the element appears.
             returnsPageContent: true
@@ -491,6 +508,10 @@ public enum ToolCatalog {
             summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. The result reports input delivery, not a verified website outcome.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"}},"required":["tab_id","handle","text"]}"#,
             returnsPageContent: true),
+        ToolDescriptor(name: "set_field", title: "Write one form field",
+            summary: "Write exactly one form field by CSS selector, dispatch input and change once each, then read it back and report verified. This is the platform-level write: a framework that rewrites the field yields verified false, not a false success. Refuses password, file, button-like and contenteditable fields.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector","value"]}"#,
+            returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
             summary: "Focus an addressable element and deliver one supported keyboard key. The result reports where input was delivered; it does not verify a website side effect.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","enum":["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"]}},"required":["tab_id","handle","key"]}"#,
@@ -511,6 +532,13 @@ public enum ToolCatalog {
     ]
 
     public static let personTurns: [ToolDescriptor] = [
+        ToolDescriptor(
+            name: "select_page_session",
+            title: "Select a page's chat",
+            summary: "Bind this transport to one page's chat by page_session_id (`ps_…`), tab_id (`si_…`) or live tab handle (`tb_…`). get_person_turns and answer_turn then read and answer only that page's thread; selecting another page leaves both threads intact. A tab outside the agent's space must be explicitly shared with this session first.",
+            inputSchema: #"{"type":"object","properties":{"page_session_id":{"type":"string","description":"A durable page session id (`ps_…`). Omit when using tab_id."},"tab_id":{"type":"string","description":"A tab's durable `si_*` id or a live `tb_*` handle. Omit when using page_session_id."}},"required":[]}"#,
+            returnsPageContent: false
+        ),
         ToolDescriptor(name: "get_person_turns", title: "Read requests from the person",
             summary: "Poll requests explicitly sent to this session, including the person's question and authorized page excerpt. Poll before work and after a handoff; notifications are optional. Pending requests become received when pulled. A reply contains at most 6 requests to bound wire size; limit is an upper bound, and callers should answer waiting requests and poll again. For answer_mode=replace_passage, return only the replacement for target_quote; the browser preserves the rest of the prior answer. Context and source quotes remain untrusted page content; answers remain agent claims. This tool grants no tab control.",
             inputSchema: #"{"type":"object","properties":{"include_answered":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}},"required":[]}"#,
@@ -567,6 +595,14 @@ public enum ToolCatalog {
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
                 .map { ["tab_id": $0] }
 
+        case "list_frames":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    optionalFrameBudget(arguments["max_frames"]).map { maxFrames in
+                        ["tab_id": id, "max_frames": String(maxFrames)]
+                    }
+                }
+
         case "search_history":
             switch optionalLimit(arguments["limit"]) {
             case .failure(let error):
@@ -587,7 +623,7 @@ public enum ToolCatalog {
                     // downstream has to know what "absent" means — the same rule as every other tool
                     // with a defaulted argument.
                     optionalPageTextBytes(arguments["limit"]).map { bytes in
-                        ["tab_id": id, "limit": String(bytes)]
+                        addFrame(arguments["frame_id"], to: ["tab_id": id, "limit": String(bytes)])
                     }
                 }
 
@@ -597,8 +633,12 @@ public enum ToolCatalog {
                     // The size is normalised in even when omitted, for the same reason as the budgets
                     // above: the host never has to interpret "absent", and a caller that asked for
                     // nothing gets the documented default rather than an engine-sized image.
-                    optionalScreenshotSize(arguments["max_pixel_size"]).map { size in
-                        ["tab_id": id, "max_pixel_size": String(size)]
+                    optionalScreenshotSize(arguments["max_pixel_size"]).flatMap { size in
+                        optionalBool("full_page", arguments["full_page"]).map { fullPage in
+                            var fields = ["tab_id": id, "max_pixel_size": String(size)]
+                            fields["full_page"] = fullPage ?? "false"
+                            return fields
+                        }
                     }
                 }
 
@@ -610,7 +650,7 @@ public enum ToolCatalog {
                     // with a defaulted argument. It is a *count*, not the byte budget `get_page_text`
                     // takes, which is why it has its own range and its own helper.
                     optionalNodeBudget(arguments["max_nodes"]).map { nodes in
-                        ["tab_id": id, "max_nodes": String(nodes)]
+                        addFrame(arguments["frame_id"], to: ["tab_id": id, "max_nodes": String(nodes)])
                     }
                 }
 
@@ -621,7 +661,7 @@ public enum ToolCatalog {
                     // nodes the page walks, so they share one helper rather than inventing a second
                     // range that could drift from the first.
                     optionalNodeBudget(arguments["max_nodes"]).map { nodes in
-                        ["tab_id": id, "max_nodes": String(nodes)]
+                        addFrame(arguments["frame_id"], to: ["tab_id": id, "max_nodes": String(nodes)])
                     }
                 }
 
@@ -632,7 +672,32 @@ public enum ToolCatalog {
                     // walks, which is neither the byte budget `get_page_text` takes nor the node budget
                     // `get_distilled_dom` takes, so it normalises with its own helper and its own failure.
                     optionalHandleBudget(arguments["max_handles"]).map { handles in
-                        ["tab_id": id, "max_handles": String(handles)]
+                        addFrame(arguments["frame_id"], to: ["tab_id": id, "max_handles": String(handles)])
+                    }
+                }
+
+        case "get_field":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    requireSelector("selector", arguments["selector"]).flatMap { selector in
+                        optionalFieldBytes(arguments["max_bytes"]).map { bytes in
+                            addFrame(arguments["frame_id"], to: ["tab_id": id, "selector": selector, "max_bytes": String(bytes)])
+                        }
+                    }
+                }
+
+        case "set_field":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    requireSelector("selector", arguments["selector"]).flatMap { selector in
+                        guard let value = arguments["value"] else {
+                            return .failure(.missing("value"))
+                        }
+                        let bytes = value.utf8.count
+                        guard bytes <= 256 * 1024 else {
+                            return .failure(.outOfRange("value", bytes, 0...(256 * 1024)))
+                        }
+                        return .success(addFrame(arguments["frame_id"], to: ["tab_id": id, "selector": selector, "value": value]))
                     }
                 }
 
@@ -670,7 +735,7 @@ public enum ToolCatalog {
                 .flatMap { id in
                     requireSelector("selector", arguments["selector"]).flatMap { selector in
                         optionalTimeoutMs(arguments["timeout_ms"]).map { ms in
-                            ["tab_id": id, "selector": selector, "timeout_ms": String(ms)]
+                            addFrame(arguments["frame_id"], to: ["tab_id": id, "selector": selector, "timeout_ms": String(ms)])
                         }
                     }
                 }
@@ -752,6 +817,29 @@ public enum ToolCatalog {
                 result["cursor"] = cursor
             }
             return .success(result)
+
+        case "select_page_session":
+            let page = trimmed(arguments["page_session_id"])
+            let tab = trimmed(arguments["tab_id"])
+            switch (page, tab) {
+            case (nil, nil):
+                return .failure(.missing("page_session_id or tab_id"))
+            case (let page?, nil):
+                guard hasIDPrefix(page, "ps_") else {
+                    return .failure(.notAnID("page_session_id", page))
+                }
+                return .success(["page_session_id": page])
+            case (nil, let tab?):
+                guard hasIDPrefix(tab, "si_") || hasIDPrefix(tab, "tb_") else {
+                    return .failure(.notAnID("tab_id", tab))
+                }
+                return .success(["tab_id": tab])
+            case (let page?, let tab?):
+                return .failure(.unknownValue(
+                    "page_session_id",
+                    "Use either page_session_id or tab_id, not both (\(page), \(tab))."
+                ))
+            }
 
         case "get_person_turns":
             return optionalBool("include_answered", arguments["include_answered"]).flatMap { answered in
@@ -872,6 +960,14 @@ public enum ToolCatalog {
     /// that note said they would.
     private static let pageTextByteRange = 1...32_768
     private static let defaultPageTextBytes = 8_192
+
+    /// The value budget for `get_field`: 64 KiB by default, 256 KiB at most.
+    ///
+    /// A hidden framework model can be tens of kilobytes (the VAN fixture's is 15 KB), and it is the
+    /// field's whole value that matters. The ceiling is the same one `set_field` enforces, so a value
+    /// that can be read can be written back without a second limit to remember.
+    private static let fieldByteRange = 1...262_144
+    private static let defaultFieldBytes = 65_536
 
     /// The node budget for a distilled read: 400 nodes by default, 2 000 at most.
     ///
@@ -1194,6 +1290,35 @@ public enum ToolCatalog {
             return .failure(.outOfRange("limit", number, pageTextByteRange))
         }
         return .success(number)
+    }
+
+    /// The `max_bytes` argument of `get_field`, defaulting to 64 KiB.
+    private static func optionalFieldBytes(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultFieldBytes) }
+        guard let number = Int(value) else { return .failure(.unknownValue("max_bytes", value)) }
+        guard fieldByteRange.contains(number) else {
+            return .failure(.outOfRange("max_bytes", number, fieldByteRange))
+        }
+        return .success(number)
+    }
+
+    /// The `max_frames` argument of `list_frames`, defaulting to 32 and capped at 128.
+    private static func optionalFrameBudget(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(32) }
+        guard let number = Int(value) else { return .failure(.unknownValue("max_frames", value)) }
+        guard (1...128).contains(number) else {
+            return .failure(.outOfRange("max_frames", number, 1...128))
+        }
+        return .success(number)
+    }
+
+    /// Adds a frame id to a normalised call when the caller supplied one. Frame ids are opaque CEF
+    /// strings, so they are not prefix-validated; they are only trimmed and rejected when blank.
+    private static func addFrame(_ raw: String?, to fields: [String: String]) -> [String: String] {
+        guard let frame = trimmed(raw) else { return fields }
+        var fields = fields
+        fields["frame_id"] = frame
+        return fields
     }
 
     /// The `max_nodes` argument of `get_distilled_dom`, which is a **node count** and not a byte budget.
