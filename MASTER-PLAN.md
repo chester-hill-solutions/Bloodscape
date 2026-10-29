@@ -1,6 +1,6 @@
 # Master plan — closing the evaluation gaps
 
-Status: in progress, 2026-10-28. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation).
+Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list).
 Basis: code audit + runtime smoke of the 2026-10-28 tree (308 Swift files, 40,798 lines; `swift build`; 1,533 executed tests; `dist/CrabScape.app` 1.0 launched against a scratch support directory and driven through the bundled `crab` CLI).
 
 This file exists to close the gaps between **a working local build** and **a product a stranger can find, install, trust, pay for, and return to**. It is the single backlog for that work. Existing documents remain the reference for engine internals, the agent contract, and the roadmap narrative; this plan does not restate them.
@@ -19,7 +19,7 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | Operability | No CI; no structured logging; no crash reporting | P0 |
 | Revenue | No purchase, license, trial, entitlement, or account code | P0 decision, P1 build |
 | Measurement | No analytics, usage events, retention signals, or activation funnel | P1 |
-| Product | 20 of 87 commands disabled, including New Window; single-window app; archive/library/import/profile surfaces absent | P1/P2 |
+| Product | 18 of 87 commands disabled, including New Window; single-window app; library/import/profile surfaces absent | P1/P2 |
 
 ### 1.1 Gap register
 
@@ -31,7 +31,7 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | G4 | No runtime observability | Zero `os_log`/`Logger` call sites in `Sources`; no crash reporter; failures surface only in UI state or stderr | Yes |
 | G5 | No monetization | No StoreKit, Stripe, license-key, trial, or entitlement path anywhere in `Sources`; Settings has no account or purchase section (`Sources/Features/SettingsView.swift:35-47`) | Decision, then P1 |
 | G6 | No usage or retention signal | No analytics/telemetry code; no activation, session, or return-use events | P1 |
-| G7 | Command surface incomplete | 20 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`), including `cmd.newWindow` and `cmd.importFromBrowser`. Print, Save Page as PDF, and Toggle Full Screen left the set with E2/E3/E4; the first-run surface is E5. | P1 for New Window; P2 for the rest |
+| G7 | Command surface incomplete | 18 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`), including `cmd.newWindow`, `cmd.importFromBrowser`, and `cmd.openLibrary`. Print, Save Page as PDF, Toggle Full Screen, View Archive, and Clear Archive left the set with E2–E6. | P1 for New Window; P2 for the rest |
 | G8 | Single window only | `cmd.newWindow` and `cmd.newLittleWindow` are unimplemented. Full screen is implemented again and targets the controller's own window rather than `NSApp.keyWindow`; the multi-window ownership decision remains DEC-5. | P1 |
 | G9 | No archive or library surface | The sidebar footer restores only the last closed tab; `cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive` are unimplemented | P2 |
 | G10 | Release runtime policy unverified | App entitlements are deliberately empty and sandbox is off; distribution policy is selected by `CrabDistribution` in `Sources/CrabApp/CrabMain.swift:233`, which only `scripts/release.sh` sets. No package has exercised that path | P0 (with G1) |
@@ -55,6 +55,22 @@ These are product decisions, not engineering tasks. Each needs a written answer,
 | DEC-5 | Multi-window semantics | One controller per window over one shared workspace vs one workspace per window | `Workspace` already models multiple windows (`Sources/BaseKit/Workspace.swift:26`); the gap is ownership and command routing, not schema. |
 
 Recommended defaults, to keep the plan moving: direct Developer ID distribution, one-time paid license with a free trial, opt-in crash + coarse usage, in-app update download with signature verification, and one shared workspace with one controller per window.
+
+### 2.1 Ownership
+
+The plan failed its own M0 criterion — "every decision has a written answer and an owner" — because it named dependencies but no people. The split below is the default; change a row if the role is wrong.
+
+| Work | Owner | What that owner must do |
+|---|---|---|
+| Code: B, E, F | Coding agent | Land and verify the workstream; no human gate except the decisions below |
+| A1, A2, A5 | Repo owner / release engineer | Install a Developer ID Application certificate, create a `notarytool` profile, and publish the first signed build |
+| A3, A4, A6 | Coding agent, after A1 | Publish the feed, verify signatures, implement install and rollback |
+| C1 | Repo owner | Choose the commercial model (DEC-2) |
+| C2–C5 | Coding agent, after C1 | License activation, purchase UI, one gate, refund runbook |
+| D1–D5 | Coding agent, after DEC-3 | Event schema, opt-in telemetry, funnel, retention, privacy statement |
+| DEC-1–DEC-5 | Repo owner | Answer the five decisions; the recommended defaults are above |
+
+Anything in the table without a named person is still unowned. With E6 landed, the next unblocked code items are E7 (import) and E8 (profiles); E1 remains gated on DEC-5, and A1 remains gated on the certificate and notary profile.
 
 ---
 
@@ -132,13 +148,13 @@ Recommended defaults, to keep the plan moving: direct Developer ID distribution,
 | E4 | Fix the full-screen window-count bug and re-enable `cmd.toggleFullScreen` | Done: entering and leaving full screen keeps one window and one controller; `FullScreenSmoke` reports `1/1/1` with the same window visible; `FullScreenGuard` is deleted | G8 |
 | E5 | Make first-run state explicit | Done: a blank workspace with no history shows an inline card naming Personal and Agent; `Set up an agent` opens the section's setup; dismissal persists in settings. | G12 |
 
-**Landed 2026-10-28:** E2 (`Print…`, ⌘P), E3 (`Save Page as PDF…`, ⌘S), E4 (`Toggle Full Screen`, ⌃⌘F), and E5 (first-run explanation). Print and PDF are recorded against the fake tab; full screen is bound to the controller's `hostWindow` instead of `NSApp.keyWindow`, and the live `FullScreenSmoke` reports `before/during/after = 1/1/1` with the same window visible. The first-run card is state-driven and its dismissal is persisted in `settings.hasSeenWelcome`.
+**Landed 2026-10-28/29:** E2 (`Print…`, ⌘P), E3 (`Save Page as PDF…`, ⌘S), E4 (`Toggle Full Screen`, ⌃⌘F), E5 (first-run explanation), and E6 (archive list). Print and PDF are recorded against the fake tab; full screen is bound to the controller's `hostWindow` instead of `NSApp.keyWindow`, and the live `FullScreenSmoke` reports `before/during/after = 1/1/1` with the same window visible. The first-run card is state-driven and its dismissal is persisted in `settings.hasSeenWelcome`; the archive overlay lists, searches, restores, and clears closed tabs, with clear behind a confirmation.
 
 #### P2 — after the first release
 
 | ID | Task | Acceptance |
 |---|---|---|
-| E6 | Archive and library view (`cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive`) | Archived tabs are listable, searchable, restorable, and clearable |
+| E6 | Archive and library view (`cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive`) | Archive done: archived tabs are listable, searchable, restorable, and clearable. `cmd.openLibrary` stays disabled until the Library has Easels/Notes content to show. |
 | E7 | Import from another browser (`cmd.importFromBrowser`) | Bookmarks/history import from at least one source, with a dry-run summary and no silent overwrite |
 | E8 | Profiles (`cmd.newProfile`, `cmd.changeProfile`) | Profile creation and switching exist, with per-profile storage and clear separation |
 | E9 | Folders and space management (`cmd.newFolder`, `cmd.manageSpaces`, `cmd.renameSpace`, `cmd.collapseAllFolders`, `cmd.expandAllFolders`) | Sidebar organisation is editable and persists |
@@ -174,7 +190,7 @@ DEC-1–DEC-5 decisions
       │
       └─► WS-D: D1 → D2 → D3 → D4 → D5        (needs B4; no dependency on A)
                                     │
-WS-E: E1 after DEC-5 and A1 (it changes the release surface); E2–E5 landed; E6–E11 after first release
+WS-E: E1 after DEC-5 and A1 (it changes the release surface); E2–E6 landed; E7–E11 after first release
 WS-F: F1–F5 run alongside A1–A4; F2–F4 are release gates
 ```
 

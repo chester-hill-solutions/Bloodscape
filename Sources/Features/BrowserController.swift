@@ -115,6 +115,17 @@ public final class BrowserController {
     public private(set) var revealRequestToken = 0
     public var isHistoryPresented = false { didSet { if oldValue != isHistoryPresented { personEditorIntentGeneration &+= 1 } } }
     public var isDownloadsPresented = false { didSet { if oldValue != isDownloadsPresented { personEditorIntentGeneration &+= 1 } } }
+    /// The archive overlay: closed tabs, newest first, with restore and clear.
+    public var isArchivePresented = false {
+        didSet {
+            // A confirmation belongs to the surface that raised it; closing the archive must not
+            // leave it armed for the next open.
+            if !isArchivePresented { isClearArchiveConfirmationPresented = false }
+            if oldValue != isArchivePresented { personEditorIntentGeneration &+= 1 }
+        }
+    }
+    public var archiveQuery = ""
+    public var isClearArchiveConfirmationPresented = false
     /// The cheat-sheet's visibility — an overlay flag like the rest, so it opens and closes on the
     /// same paths (`perform`, `dismissTopmostOverlay`, the Escape monitor) rather than a fourth way.
     public var isShortcutsPresented = false { didSet { if oldValue != isShortcutsPresented { personEditorIntentGeneration &+= 1 } } }
@@ -505,6 +516,18 @@ public final class BrowserController {
         history.search(historyQuery, limit: 60)
     }
 
+    /// Archived tabs, newest first, filtered by the archive's own query. Titles and URLs are
+    /// page-authored; the view labels them as such and the agent surface never reads this list.
+    public var archiveResults: [ArchivedItem] {
+        let query = archiveQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ordered = workspace.archive.sorted { $0.archivedAt > $1.archivedAt }
+        guard !query.isEmpty else { return ordered }
+        return ordered.filter { archived in
+            displayTitle(for: archived.item).localizedCaseInsensitiveContains(query)
+                || (archived.item.url?.absoluteString.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
     public func openHistoryEntry(_ entry: HistoryEntry) {
         isHistoryPresented = false
         navigateActive(to: entry.url)
@@ -518,6 +541,16 @@ public final class BrowserController {
         } catch {
             note("Could not clear history: \(error)")
         }
+    }
+
+    /// Drops every archived entry. The view confirms first; the command opens the archive with the
+    /// confirmation raised, so a stray menu click cannot erase the archive silently.
+    public func clearArchive() {
+        let count = workspace.archive.count
+        guard count > 0 else { note("Archive is empty"); return }
+        workspace.archive.removeAll()
+        persist()
+        note("Cleared \(count) archived tab\(count == 1 ? "" : "s")")
     }
 
     private let engine: any EngineApplication
@@ -938,7 +971,7 @@ public final class BrowserController {
         // not page input, so closing the sharing panel must not immediately undo the handoff.
         guard !isPalettePresented, !isQuickSwitchPresented,
               !isSettingsPresented, !isHistoryPresented, !isDownloadsPresented,
-              !isShortcutsPresented, !isUpdatePresented else { return }
+              !isArchivePresented, !isShortcutsPresented, !isUpdatePresented else { return }
 
         for pane in panes {
             guard expandedPaneID == nil || expandedPaneID == pane.id,
@@ -1468,6 +1501,14 @@ public final class BrowserController {
         case "cmd.viewDownloads":
             isDownloadsPresented = true
 
+        case "cmd.viewArchive":
+            archiveQuery = ""
+            isArchivePresented = true
+
+        case "cmd.clearArchive":
+            isArchivePresented = true
+            isClearArchiveConfirmationPresented = true
+
         case "cmd.copyURL":
             copyURL(for: target, style: .plain)
         case "cmd.copyURLAsMarkdown":
@@ -1838,15 +1879,21 @@ public final class BrowserController {
     }
 
     private func restoreLastArchived() {
-        guard let archived = workspace.archive.last, let spaceID = activeSpace?.id else { return }
-        // A private space must not adopt a tab from the archive: the restored tab would be dropped
-        // on quit (private spaces are never persisted), so the archive entry would be consumed and
-        // the tab lost. Refuse instead of silently destroying it.
+        guard let archived = workspace.archive.last else { return }
+        restoreArchived(archived.id)
+    }
+
+    /// Restores one archived tab into the active space. The same rules as "restore last closed":
+    /// a private space must not adopt a persisted tab, because quitting would drop it and consume
+    /// the archive entry.
+    public func restoreArchived(_ id: SidebarItemID) {
+        guard let spaceID = activeSpace?.id else { return }
         guard !isPrivateProfile(workspace.space(spaceID)?.profileID ?? defaultProfileID) else {
             note("Cannot restore a tab into a private space")
             return
         }
-        if workspace.restoreArchived(archived.id, into: spaceID) {
+        guard let archived = workspace.archived(id) else { return }
+        if workspace.restoreArchived(id, into: spaceID) {
             persist()
             note("Restored “\(archived.item.title)”")
         }
@@ -2915,6 +2962,7 @@ extension BrowserController: EngineTabDelegate {
         if isSettingsPresented { isSettingsPresented = false; return true }
         if isHistoryPresented { isHistoryPresented = false; return true }
         if isDownloadsPresented { isDownloadsPresented = false; return true }
+        if isArchivePresented { isArchivePresented = false; return true }
         if isAgentWorkPresented { closeAgentWorkPanel(); return true }
         // The agent surface is a sidebar section, not an overlay, so it is collapsed last: Escape
         // must close the thing on top before it takes away the place you are working in.

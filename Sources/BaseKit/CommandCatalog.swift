@@ -44,7 +44,6 @@ public enum CommandCatalog {
     /// round trip before the command is offered again.
     public static let unimplemented: Set<CommandID> = [
             CommandID("cmd.boostGallery"), CommandID("cmd.changeProfile"),
-            CommandID("cmd.clearArchive"),
             CommandID("cmd.closeWindow"),
             CommandID("cmd.collapseAllFolders"),
             CommandID("cmd.editSpaceTheme"),
@@ -56,7 +55,6 @@ public enum CommandCatalog {
             CommandID("cmd.newProfile"), CommandID("cmd.newWindow"),
             CommandID("cmd.openLibrary"),
             CommandID("cmd.renameSpace"),
-            CommandID("cmd.viewArchive"),
             CommandID("cmd.viewBoosts")
     ]
 

@@ -118,6 +118,15 @@ public struct BrowserRootView: View {
                     .padding(.top, 56)
             }
 
+            if controller.isArchivePresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isArchivePresented = false }
+
+                ArchiveView(controller: controller)
+                    .padding(.top, 56)
+            }
+
             if controller.isSettingsPresented {
                 Color.black.opacity(0.12)
                     .ignoresSafeArea()
@@ -169,6 +178,7 @@ public struct BrowserRootView: View {
                 return controller.isFindPresented
                     || controller.isPalettePresented || controller.isSettingsPresented
                     || controller.isHistoryPresented || controller.isDownloadsPresented
+                    || controller.isArchivePresented
                     || controller.isShortcutsPresented
                     || controller.isCooperationPresented || controller.isWorkInboxPresented || controller.isUpdatePresented
                     || controller.isAgentWorkPresented

@@ -351,12 +351,12 @@ public struct SidebarView: View {
 
     /// The mockup's footer: archive count, settings, and one dot per space.
     ///
-    /// The archive button restores the last closed tab rather than opening a list, because there is
-    /// no archive view in this build; the tooltip says so instead of implying one.
+    /// The archive now has a list, so the button opens it; restoring the last closed tab remains a
+    /// command (⌘⇧T) for the reflex.
     private var footer: some View {
         HStack(spacing: 9) {
             Button {
-                controller.perform(CommandID("cmd.reopenClosedTab"))
+                controller.isArchivePresented = true
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "archivebox")
@@ -367,7 +367,7 @@ public struct SidebarView: View {
             }
             .buttonStyle(.plain)
             .disabled(controller.workspace.archive.isEmpty)
-            .help("Restore the last archived tab")
+            .help(controller.workspace.archive.isEmpty ? "Archive is empty" : "View archived tabs")
             .accessibilityLabel("Archive")
 
             Button {
