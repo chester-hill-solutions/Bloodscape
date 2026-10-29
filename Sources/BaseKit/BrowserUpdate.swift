@@ -33,13 +33,33 @@ public struct BrowserRelease: Sendable, Equatable {
     public let version: String
     public let downloadURL: URL
     public let notes: String?
+    /// Lowercase SHA-256 of the download. `nil` means the publisher did not sign off on the bytes,
+    /// and the app will only offer the download page — never an in-app install.
+    public let sha256: String?
+    /// The oldest build this feed still supports. A build below it is told to update rather than
+    /// offered an optional update, which is the rollback story: supersede, never downgrade.
+    public let minimumSupportedVersion: String?
 
-    public init(version: String, downloadURL: URL, notes: String? = nil) throws {
+    public init(
+        version: String,
+        downloadURL: URL,
+        notes: String? = nil,
+        sha256: String? = nil,
+        minimumSupportedVersion: String? = nil
+    ) throws {
         guard BrowserVersion(version) != nil else { throw BrowserUpdateError.invalidReleaseVersion }
         guard BrowserUpdateChecker.isHTTPS(downloadURL) else { throw BrowserUpdateError.invalidDownloadURL }
+        if let sha256, !BrowserUpdateChecker.isSHA256(sha256) {
+            throw BrowserUpdateError.invalidReleaseDigest
+        }
+        if let minimumSupportedVersion, BrowserVersion(minimumSupportedVersion) == nil {
+            throw BrowserUpdateError.invalidReleaseVersion
+        }
         self.version = version
         self.downloadURL = downloadURL
         self.notes = notes
+        self.sha256 = sha256?.lowercased()
+        self.minimumSupportedVersion = minimumSupportedVersion
     }
 }
 
@@ -50,8 +70,10 @@ public enum BrowserUpdateError: Error, Sendable, Equatable, CustomStringConverti
     case invalidFeedURL
     case invalidDownloadURL
     case invalidFeed
+    case invalidReleaseDigest
     case responseStatus(Int)
     case feedTooLarge
+    case unsupportedBuild(minimum: String)
 
     public var description: String {
         switch self {
@@ -61,8 +83,11 @@ public enum BrowserUpdateError: Error, Sendable, Equatable, CustomStringConverti
         case .invalidFeedURL: "The update feed must use an HTTPS address without embedded credentials."
         case .invalidDownloadURL: "The release download must use an HTTPS address without embedded credentials."
         case .invalidFeed: "The update feed could not be read. It must contain version and downloadURL strings, with optional release notes."
+        case .invalidReleaseDigest: "The update feed's SHA-256 digest is not 64 hexadecimal characters."
         case .responseStatus(let status): "The update server returned HTTP \(status). Try checking again later."
         case .feedTooLarge: "The update feed exceeds the supported size."
+        case .unsupportedBuild(let minimum):
+            "This build is older than the \(minimum) minimum this feed supports. Update to continue."
         }
     }
 }
@@ -73,6 +98,8 @@ public enum BrowserUpdateChecker {
         var version: String
         var downloadURL: String
         var notes: String?
+        var sha256: String?
+        var minimumSupportedVersion: String?
     }
 
     private static let maximumFeedBytes = 65_536
@@ -81,6 +108,12 @@ public enum BrowserUpdateChecker {
         url.scheme?.lowercased() == "https" && !(url.host() ?? "").isEmpty &&
             url.user == nil && url.password == nil && url.fragment == nil &&
             (url.port.map { (1...65_535).contains($0) } ?? true)
+    }
+
+    /// A digest is only useful if it is exactly a SHA-256: anything shorter is a typo, anything
+    /// longer is another algorithm wearing the wrong name.
+    static func isSHA256(_ value: String) -> Bool {
+        value.count == 64 && value.allSatisfy { $0.isHexDigit && $0.isASCII }
     }
 
     /// A missing feed is an offline development state; it never triggers a guessed network request.
@@ -95,7 +128,7 @@ public enum BrowserUpdateChecker {
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 20
-        let session = URLSession(configuration: configuration, delegate: HTTPSUpdateRedirects(), delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: HTTPSOnlyRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -124,13 +157,27 @@ public enum BrowserUpdateChecker {
         guard let downloadURL = URL(string: feed.downloadURL), isHTTPS(downloadURL) else {
             throw BrowserUpdateError.invalidDownloadURL
         }
-        let release = try BrowserRelease(version: feed.version, downloadURL: downloadURL, notes: feed.notes)
+        let minimum = feed.minimumSupportedVersion.flatMap(BrowserVersion.init)
+        if feed.minimumSupportedVersion != nil, minimum == nil {
+            throw BrowserUpdateError.invalidReleaseVersion
+        }
+        let release = try BrowserRelease(
+            version: feed.version, downloadURL: downloadURL, notes: feed.notes,
+            sha256: feed.sha256, minimumSupportedVersion: feed.minimumSupportedVersion
+        )
+        // Below the supported floor the update is not optional, so "up to date" would be a lie.
+        if let minimum, current < minimum {
+            throw BrowserUpdateError.unsupportedBuild(minimum: feed.minimumSupportedVersion ?? "")
+        }
         return next > current ? release : nil
     }
 }
 
 /// Refuse HTTPS-to-HTTP redirects before sending a request over the insecure connection.
-private final class HTTPSUpdateRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+///
+/// Shared with the downloader: a feed served over HTTPS that redirects the archive to HTTP would
+/// otherwise hand the installer bytes over the wire an attacker can rewrite.
+final class HTTPSOnlyRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {

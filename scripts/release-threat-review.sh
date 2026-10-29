@@ -64,7 +64,7 @@ need("/mcp", "the loopback HTTP route /mcp is not named in the review")
 
 # Every source file that can start a subprocess or make an outbound request.
 network_capable = [
-    "BrowserUpdate.swift", "JevHTTPTransport.swift",
+    "BrowserUpdate.swift", "BrowserUpdateInstall.swift", "JevHTTPTransport.swift",
     "DiagnosticsExport.swift", "TerminalPanelView.swift",
 ]
 for name in network_capable:

@@ -26,6 +26,12 @@ Reviewed: 2026-10-29
 ## Network calls
 
 - `BrowserUpdate.swift` — the configured HTTPS update feed, only after a person-initiated check.
+- `BrowserUpdateInstall.swift` — the release archive, only after the person chooses **Download &
+  Install** on an offered release. Refuses a non-HTTPS download or redirect, requires the feed's
+  SHA-256 to match the bytes, unpacks with `/usr/bin/ditto`, and installs only if the bundle is this
+  app's identifier, a newer version, and signed by the same Apple team as the running app. The
+  replacement is staged beside the installed app and swapped with `replaceItemAt`; the app relaunches
+  with `open -n`. A feed without `sha256` never installs — it offers the download page.
 - `JevHTTPTransport.swift` — the configured Jev endpoint, only when Jev is used.
 - `DiagnosticsExport.swift` — local `log show` and `ditto` subprocesses; no network.
 - `TerminalPanelView.swift` — the local shell; the app does not drive its network.
@@ -111,4 +117,6 @@ Tool count: 50
 - [x] No page content, URL, search query, field value or token reaches the audit, logs or crash
       reports.
 - [x] Tier-2, CDP and the update feed remain off or person-initiated by default.
+- [x] An update is installed only after its SHA-256 matches the feed and its signature matches this
+      app's Apple team; downgrades and unsigned bundles are refused.
 - [x] A release candidate is verified with `scripts/release-boundary-smoke.sh` before publishing.

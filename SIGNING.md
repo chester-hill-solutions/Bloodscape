@@ -128,7 +128,9 @@ For distribution, install a valid **Developer ID Application** identity and conf
 Keychain profile. Supply `CRAB_SIGNING_IDENTITY`, `CRAB_NOTARY_PROFILE`, `CRAB_VERSION`, and
 `CRAB_BUILD_NUMBER`, then run `./scripts/release.sh --preflight`. Use `--package` to build and sign,
 and `--notarize` to also submit, staple and verify. `CRAB_UPDATE_FEED_URL` optionally configures the
-HTTPS update feed. Installation remains a person action.
+HTTPS update feed, and `scripts/update-feed.sh` writes the manifest with the archive's SHA-256.
+Installation remains a person action, and it only proceeds when the digest matches and the new bundle
+is signed by the same Apple team as the running app.
 
 The release workflow verifies the nested signatures and requires the CEF sandbox library. Actual
 sandbox startup and Keychain behavior still need validation with the publisher's certificate;

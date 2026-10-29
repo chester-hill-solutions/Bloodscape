@@ -93,6 +93,17 @@ set_plist CFBundleIconFile "$ICON_NAME"
 # places a person looks at the same time.
 set_plist CFBundleName "$APP_NAME"
 
+# An update feed is a release decision, not a build default: no key means no request. `release.sh`
+# injects this too; doing it here as well lets a local build exercise the feed and install paths.
+if [ -n "${CRAB_UPDATE_FEED_URL:-}" ]; then
+    case "$CRAB_UPDATE_FEED_URL" in
+        https://*) ;;
+        *) fail "CRAB_UPDATE_FEED_URL must be an HTTPS address" ;;
+    esac
+    set_plist CrabUpdateFeedURL "$CRAB_UPDATE_FEED_URL"
+    printf '   CrabUpdateFeedURL = %s\n' "$CRAB_UPDATE_FEED_URL"
+fi
+
 # Privacy usage strings. macOS does not prompt for these: the first time Chromium touches one of
 # these capabilities, TCC **terminates the process** (SIGABRT, "attempted to access privacy-sensitive
 # data without a usage description"). Camera, microphone and location were already declared;

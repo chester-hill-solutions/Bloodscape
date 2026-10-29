@@ -7,21 +7,31 @@ public struct UpdatePanel: View {
     private let currentVersion: String
     private let release: BrowserRelease?
     private let isChecking: Bool
+    private let isInstalling: Bool
     private let onCheck: () -> Void
     private let onDismiss: () -> Void
     private let onDownload: (URL) -> Void
+    private let onInstall: (BrowserRelease) -> Void
 
-    public init(status: String, currentVersion: String, release: BrowserRelease?, isChecking: Bool,
+    public init(status: String, currentVersion: String, release: BrowserRelease?,
+                isChecking: Bool, isInstalling: Bool,
                 onCheck: @escaping () -> Void, onDismiss: @escaping () -> Void,
-                onDownload: @escaping (URL) -> Void) {
+                onDownload: @escaping (URL) -> Void,
+                onInstall: @escaping (BrowserRelease) -> Void) {
         self.status = status
         self.currentVersion = currentVersion
         self.release = release
         self.isChecking = isChecking
+        self.isInstalling = isInstalling
         self.onCheck = onCheck
         self.onDismiss = onDismiss
         self.onDownload = onDownload
+        self.onInstall = onInstall
     }
+
+    /// A feed that publishes a digest promises verifiable bytes; one that does not gets the old,
+    /// honest "download it yourself" path rather than an install the app cannot check.
+    private var isVerifiable: Bool { release?.sha256 != nil }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -35,7 +45,7 @@ public struct UpdatePanel: View {
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    if isChecking { ProgressView().controlSize(.small) }
+                    if isChecking || isInstalling { ProgressView().controlSize(.small) }
                     Text(status).fixedSize(horizontal: false, vertical: true)
                 }
                 if let release {
@@ -49,7 +59,9 @@ public struct UpdatePanel: View {
                         }
                         .frame(maxHeight: 220)
                     }
-                    Text("Download the release, then replace the app after quitting CrabScape.")
+                    Text(isVerifiable
+                         ? "The download is checked against the feed's SHA-256 and this app's signing team before it replaces this copy. CrabScape restarts when it is installed."
+                         : "Download the release, then replace the app after quitting CrabScape.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -57,13 +69,23 @@ public struct UpdatePanel: View {
             Divider()
             HStack(spacing: 10) {
                 Button(isChecking ? "Checking…" : "Check Again", action: onCheck)
-                    .disabled(isChecking)
+                    .disabled(isChecking || isInstalling)
                 Spacer()
                 if let release {
-                    Button("Download Update") { onDownload(release.downloadURL) }
+                    if isVerifiable {
+                        Button(isInstalling ? "Installing…" : "Download & Install") {
+                            onInstall(release)
+                        }
                         .buttonStyle(.borderedProminent)
+                        .disabled(isInstalling || isChecking)
+                    } else {
+                        Button("Download Update") { onDownload(release.downloadURL) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(isInstalling || isChecking)
+                    }
                 }
                 Button("Done", action: onDismiss)
+                    .disabled(isInstalling)
             }
             .padding(16)
         }

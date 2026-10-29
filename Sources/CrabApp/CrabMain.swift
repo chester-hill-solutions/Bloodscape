@@ -213,6 +213,59 @@ struct CrabMain: CefSwiftApp {
                 _ = registry.newWindow()
             }
         }
+        // Live check for the update installer: stage and (optionally) install a locally built
+        // archive, so the signature/version/replace path is exercised against a real signed bundle.
+        // It never downloads — the network half is covered by the digest tests and a real feed.
+        if let archivePath = ProcessInfo.processInfo.environment["CRAB_UPDATE_SMOKE_ARCHIVE"] {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1_500))
+                let appURL = Bundle.main.bundleURL
+                let team = UpdateSignature.teamIdentifier(ofAppAt: appURL)
+                let installer = UpdateInstaller(
+                    currentAppURL: appURL, currentVersion: Self.appVersion,
+                    expectedBundleIdentifier: Bundle.main.bundleIdentifier ?? "",
+                    expectedTeamIdentifier: team
+                )
+                do {
+                    let staged = try installer.stage(
+                        UpdateArchive(
+                            fileURL: URL(fileURLWithPath: archivePath),
+                            sha256: "", byteCount: 0
+                        )
+                    )
+                    print("UPDATE-STAGE version=\(staged.version) team=\(team ?? "none")")
+                    if ProcessInfo.processInfo.environment["CRAB_UPDATE_SMOKE_INSTALL"] == "1" {
+                        try installer.install(staged)
+                        print("UPDATE-INSTALLED version=\(staged.version) at=\(appURL.lastPathComponent)")
+                        if ProcessInfo.processInfo.environment["CRAB_UPDATE_SMOKE_RELAUNCH"] == "1" {
+                            registry.keyController?.scheduleRelaunchForUpdate()
+                        }
+                    } else {
+                        staged.discard()
+                    }
+                } catch {
+                    print("UPDATE-REFUSED \(error)")
+                }
+            }
+        }
+        // Live check for the download half: fetch a real HTTPS URL and refuse it because the bytes
+        // cannot match a deliberately wrong digest. Proves the network path and the tamper refusal
+        // without needing a feed host.
+        if let urlString = ProcessInfo.processInfo.environment["CRAB_UPDATE_DOWNLOAD_SMOKE_URL"],
+           let url = URL(string: urlString) {
+            Task { @MainActor in
+                do {
+                    let release = try BrowserRelease(
+                        version: "9.9.9", downloadURL: url,
+                        sha256: String(repeating: "0", count: 64)
+                    )
+                    _ = try await UpdateDownloader().download(release)
+                    print("DOWNLOAD-ACCEPTED (the digest check did not run)")
+                } catch {
+                    print("DOWNLOAD-REFUSED \(error)")
+                }
+            }
+        }
         // Live check for E12: a little window is visible to `list_windows` and to the person, but it
         // is not in the saved workspace. The print is the evidence; nothing reads it in production.
         if ProcessInfo.processInfo.environment["CRAB_NEW_LITTLE_WINDOW"] == "1" {

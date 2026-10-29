@@ -186,9 +186,11 @@ public struct BrowserRootView: View {
                     .onTapGesture { controller.isUpdatePresented = false }
                 UpdatePanel(status: controller.updateStatus, currentVersion: controller.currentVersion,
                     release: controller.availableRelease, isChecking: controller.isCheckingUpdates,
+                    isInstalling: controller.isInstallingUpdate,
                     onCheck: { controller.checkForUpdates() },
                     onDismiss: { controller.isUpdatePresented = false },
-                    onDownload: { controller.openReleaseDownload($0) })
+                    onDownload: { controller.openReleaseDownload($0) },
+                    onInstall: { controller.installUpdate($0) })
                     .padding(.top, 56)
             }
 

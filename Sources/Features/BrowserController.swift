@@ -414,8 +414,14 @@ public final class BrowserController {
     public internal(set) var workReviewRequest: UInt64 = 0
     public var isUpdatePresented = false { didSet { if oldValue != isUpdatePresented { personEditorIntentGeneration &+= 1 } } }
     public var isCheckingUpdates = false
+    /// True while an update is downloading, verifying or installing. The panel disables its buttons
+    /// on this rather than on a progress fraction: the steps are short and named, and a fake
+    /// percentage would be worse than a sentence.
+    public var isInstallingUpdate = false
     public var updateStatus = "Check for an available release."
     public var availableRelease: BrowserRelease?
+    /// Test seam: replaces "launch the new copy and quit". A unit test must never terminate its runner.
+    @ObservationIgnored public var relaunchApplication: ((URL) -> Void)?
     public var cooperationMessage: String?
     public private(set) var pendingSitePermissions: [SitePermissionNotice] = []
     private var keptAgentTabs: Set<SidebarItemID> = []
