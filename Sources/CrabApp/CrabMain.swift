@@ -213,6 +213,19 @@ struct CrabMain: CefSwiftApp {
                 _ = registry.newWindow()
             }
         }
+        // Live check for E12: a little window is visible to `list_windows` and to the person, but it
+        // is not in the saved workspace. The print is the evidence; nothing reads it in production.
+        if ProcessInfo.processInfo.environment["CRAB_NEW_LITTLE_WINDOW"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(900))
+                guard let little = registry.newLittleWindow() else { return }
+                let mode = little.window?.mode.rawValue ?? "none"
+                let size = little.hostWindow?.contentLayoutRect.size
+                    ?? WindowRegistry.littleWindowSize
+                print("LITTLE-WINDOW mode=\(mode) size=\(Int(size.width))x\(Int(size.height)) "
+                    + "sidebar=\(little.isSidebarVisible) windows=\(registry.controllers.count)")
+            }
+        }
         if ProcessInfo.processInfo.environment["CRAB_CLOSE_FIRST_WINDOW"] == "1" {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(2_500))

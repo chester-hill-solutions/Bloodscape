@@ -67,12 +67,14 @@ split came from. The evidence is in the repo.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **1691 tests (787 XCTest + 904 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **1696 tests (787 XCTest + 909 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
-**Not built yet, and deliberately recorded rather than implied:** multi-window is implemented (see
-**Windows** below); `cmd.newLittleWindow` remains disabled. **Close Window** is separate from ⌘W:
-with another window it closes only that window and archives its tabs; as the last window it quits
-rather than leaving a windowless app. Boosts,
+**Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
+asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
+**removed** rather than left disabled because there is no Library content to show (the Easels and
+Notes that would fill it were removed with E10). **Close Window** is separate from ⌘W: with another
+window it closes only that window and archives its tabs; as the last window it quits rather than
+leaving a windowless app. Boosts,
 notes, easels, and space-theme editing were **removed from the command catalogue**
 rather than left as disabled menu items: none has a model/editor surface yet, so there is nothing for a
 menu row to do. Website permissions can be saved in cooperation controls and applied when the site asks again. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
@@ -136,6 +138,11 @@ remains a person action.
 one workspace, so a tab added in one exists in the other, but each window keeps its own active space
 and pane selection. Both persist and restore; closing one leaves the other running, and closing the
 last quits. The agent's `list_windows` reports every window.
+
+**⌥⌘N** opens a **Little Window**: one compact, throwaway window on a single space in the profile you
+are already in, with the sidebar tucked away so the page gets the room. It is deliberately not a
+smaller ⌘N window — it is never written to the workspace, so quitting with a peek open does not bring
+it back at launch, and closing it archives its tab rather than destroying it.
 
 ## Cooperation
 
@@ -379,7 +386,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 1691 tests
+./scripts/check.sh                      # engine seam + build + 1696 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

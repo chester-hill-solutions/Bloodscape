@@ -164,6 +164,102 @@ struct WindowRegistryTests {
         #expect(CommandCatalog.isUnimplemented(CommandID("cmd.newWindow")) == false)
     }
 
+    // MARK: - Little windows
+
+    /// A little window is a peek, not a place: compact, on the profile the person is already in, and
+    /// deliberately absent from the saved workspace. The last part is the one worth pinning — a
+    /// throwaway window that comes back at launch is a surprise, not a convenience.
+    @Test("a little window is compact, one-space, and never restored")
+    func littleWindowIsThrowaway() throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.store.url) }
+        let profile = try #require(harness.first.activeSpace?.profileID)
+
+        let little = try #require(harness.registry.newLittleWindow())
+
+        #expect(little.window?.mode == .little)
+        #expect(little.window?.spaces.count == 1, "the plain harness has no agent profile to add")
+        #expect(little.activeSpace?.profileID == profile,
+                "a peek stays in the profile the person is browsing in")
+        #expect(little.isSidebarVisible == false,
+                "a 520-point window does not spend a third of itself on a one-space sidebar")
+        #expect(harness.registry.keyController === little)
+        #expect(harness.document.workspace.windows.count == 2)
+
+        let restored = try harness.store.load()
+        #expect(restored.windows.count == 1, "the little window must not be written to disk")
+        #expect(restored.windows.allSatisfy { $0.mode != .little })
+    }
+
+    @Test("a normal window still persists while a little window is open")
+    func littleWindowDoesNotHideNormalWindows() throws {
+        let harness = makeHarness()
+        defer { try? FileManager.default.removeItem(at: harness.store.url) }
+
+        let second = try #require(harness.registry.newWindow())
+        _ = try #require(harness.registry.newLittleWindow())
+
+        let restored = try harness.store.load()
+        #expect(restored.windows.count == 2, "the little window is dropped, the normal one is not")
+        #expect(restored.window(second.windowID) != nil)
+    }
+
+    @Test("a little window opens at the compact size and closes without taking the app with it")
+    func littleWindowSizeAndClose() throws {
+        let harness = makeHarness()
+        let little = try #require(harness.registry.newLittleWindow())
+
+        let window = harness.registry.makeWindow(for: little)
+        // Content, not frame: the frame includes the 28-point title bar, and asserting it would pin
+        // a chrome height that is AppKit's business.
+        #expect(window.contentLayoutRect.width == WindowRegistry.littleWindowSize.width)
+        #expect(window.contentLayoutRect.height == WindowRegistry.littleWindowSize.height)
+        #expect(window.isReleasedWhenClosed == false,
+                "the registry owns it, exactly like a normal window")
+
+        #expect(harness.registry.closeWindow(little.windowID))
+        #expect(harness.registry.controllers.count == 1)
+        #expect(harness.registry.keyController === harness.first,
+                "the surviving window takes the key back")
+        #expect(harness.document.workspace.windows.count == 1)
+    }
+
+    /// A little window in front is still a window an agent can open a tab in. Without its own agent
+    /// space, `open_tab` aimed at the key window failed with `noAgentSpace` — a person's peek broke
+    /// the agent's next action.
+    @Test("a little window carries the shared agent space so open_tab still works")
+    func littleWindowHasAnAgentSpace() throws {
+        let harness = makeAgentHarness()
+        let firstAgentSpace = try #require(harness.first.agentSpaceID)
+
+        let little = try #require(harness.registry.newLittleWindow())
+
+        let littleAgentSpace = try #require(little.agentSpaceID)
+        #expect(littleAgentSpace != firstAgentSpace)
+        #expect(harness.document.workspace.space(littleAgentSpace)?.profileID
+            == harness.document.workspace.agentProfileID)
+        #expect(little.activeSpace?.profileID != harness.document.workspace.agentProfileID,
+                "the little window shows the page the person asked for, not the agent's space")
+        let opened = try harness.registry.agentOpenTab(url: nil, spaceID: nil)
+        #expect(harness.document.workspace.spaceContaining(item: opened)?.profileID
+            == harness.document.workspace.agentProfileID,
+            "the key little window can still host an agent tab")
+    }
+
+    @Test("cmd.newLittleWindow reaches the registry's creator")
+    func littleWindowCommandIsWired() {
+        let harness = makeHarness()
+        var calls = 0
+        harness.first.littleWindowCreator = { calls += 1 }
+
+        harness.first.perform(CommandID("cmd.newLittleWindow"))
+
+        #expect(calls == 1)
+        #expect(CommandCatalog.isUnimplemented(CommandID("cmd.newLittleWindow")) == false)
+        let command = CommandCatalog.all.first { $0.id == CommandID("cmd.newLittleWindow") }
+        #expect(command?.shortcut == KeyChord("n", [.option, .command]))
+    }
+
     @Test("two windows round-trip through the workspace store with their selections")
     func twoWindowsPersist() throws {
         let harness = makeHarness()

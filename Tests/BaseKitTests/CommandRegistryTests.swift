@@ -102,14 +102,19 @@ final class CommandRegistryTests: XCTestCase {
         )
     }
 
-    /// Typing is a question, and a question about a feature that does not exist deserves the truth.
-    func testPaletteQueryStillRevealsUnbuiltCommands() {
-        let registry = CommandCatalog.registry
-        let built = registry.paletteCommands(matching: "little window")
-        XCTAssertTrue(built.contains { $0.id == CommandID("cmd.newLittleWindow") },
-                      "searching for an unbuilt feature must still surface it, with its reason")
-        XCTAssertTrue(built.allSatisfy { CommandCatalog.isUnimplemented($0.id) },
-                      "the only hits for an unbuilt feature are unbuilt commands")
+    /// The ledger is empty, and that is an assertion rather than a fact to discover later.
+    ///
+    /// It emptied one entry at a time: New Window, Little Window, then the Library row was removed
+    /// because there is no Library content to show. A new entry is allowed, but only with a written
+    /// reason — and this test makes adding one a deliberate edit instead of a silent greyed row.
+    func testUnimplementedLedgerIsEmpty() {
+        XCTAssertTrue(CommandCatalog.unimplemented.isEmpty,
+                      "every catalogued command is built or removed; a new entry needs an owner")
+        let little = CommandCatalog.registry.paletteCommands(matching: "little window")
+        XCTAssertTrue(little.contains { $0.id == CommandID("cmd.newLittleWindow") },
+                      "the built little window must still be findable by its old search words")
+        XCTAssertTrue(little.allSatisfy { !CommandCatalog.isUnimplemented($0.id) },
+                      "searching a built feature must not surface a disabled row")
     }
 
     /// The E10 removals are real removals: no menu row, no palette row, and no unimplemented entry

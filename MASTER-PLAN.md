@@ -1,6 +1,6 @@
 # Master plan — closing the evaluation gaps
 
-Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list), **E7 (Chrome-family bookmark/history import)**, **E8 (profiles with per-profile storage)**, **E9 (folders and space management)**, **E10 (removed unbuilt library extras)**, **E11 (close window)**, **WS-H H1–H5 (page-session model/store, per-page chat and unread bubble, agent page routing, explicit shared context, page-session lifetime)**, **WS-B B4–B5 (opt-in local crash reports, redacted diagnostics export)**, **WS-F F2–F5 decision-independent checks (bundle boundary smoke and threat-model gate)**, **E1 (shared workspace, controller per window, `cmd.newWindow`)**, **WS-G S1–S14** (status sidecar, holder-naming refusal, repl lease, reclaim, `crab doctor`, `get_field`, `set_field`, `list_frames`, frame-addressed reads/actions, measured OOPIF support, full-page screenshots, measured CDP attachment and honest fallback).
+Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list), **E7 (Chrome-family bookmark/history import)**, **E8 (profiles with per-profile storage)**, **E9 (folders and space management)**, **E10 (removed unbuilt library extras)**, **E11 (close window)**, **WS-H H1–H5 (page-session model/store, per-page chat and unread bubble, agent page routing, explicit shared context, page-session lifetime)**, **WS-B B4–B5 (opt-in local crash reports, redacted diagnostics export)**, **WS-F F2–F5 decision-independent checks (bundle boundary smoke and threat-model gate)**, **E1 (shared workspace, controller per window, `cmd.newWindow`)**, **E12 (Little Window, empty unimplemented ledger)**, **WS-G S1–S14** (status sidecar, holder-naming refusal, repl lease, reclaim, `crab doctor`, `get_field`, `set_field`, `list_frames`, frame-addressed reads/actions, measured OOPIF support, full-page screenshots, measured CDP attachment and honest fallback).
 Basis: code audit + runtime smoke of the 2026-10-28 tree (308 Swift files, 40,798 lines; `swift build`; 1,533 executed tests; `dist/CrabScape.app` 1.0 launched against a scratch support directory and driven through the bundled `crab` CLI).
 
 **Added 2026-10-29:** the session-5 field notes add **WS-G** (agent fallback observability and page-field completeness). Its first phase (S1–S5: a visible holder, a reclaim path, and `crab doctor`) landed on 2026-10-29 and is verified live against a scratch launch; the detail, task contracts, and acceptance evidence are in [`.plan/field-notes-5.md`](.plan/field-notes-5.md). A stale client holding the socket was the one hard blocker in that session that was the browser's fault.
@@ -21,7 +21,7 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | Operability | No CI; no structured logging; no crash reporting | P0 |
 | Revenue | No purchase, license, trial, entitlement, or account code | P0 decision, P1 build |
 | Measurement | No analytics, usage events, retention signals, or activation funnel | P1 |
-| Product | 3 of 87 commands disabled, including New Window; single-window app; library surface absent | P1/P2 |
+| Product | ~~3 of 87 commands disabled~~ — the unimplemented ledger is empty; multi-window and Little Window landed; the Library row was removed | Closed |
 
 ### 1.1 Gap register
 
@@ -33,9 +33,9 @@ Everything after "the app works on this machine" is missing or unexercised. The 
 | G4 | No runtime observability | Zero `os_log`/`Logger` call sites in `Sources`; no crash reporter; failures surface only in UI state or stderr | Yes |
 | G5 | No monetization | No StoreKit, Stripe, license-key, trial, or entitlement path anywhere in `Sources`; Settings has no account or purchase section (`Sources/Features/SettingsView.swift:35-47`) | Decision, then P1 |
 | G6 | No usage or retention signal | No analytics/telemetry code; no activation, session, or return-use events | P1 |
-| G7 | Command surface incomplete | 3 of 87 catalogued commands are in `CommandCatalog.unimplemented` (`Sources/BaseKit/CommandCatalog.swift:49`): `cmd.newWindow`, `cmd.newLittleWindow`, and `cmd.openLibrary`. The unbuilt library extras were removed with E10, and Close Window is implemented. | P1 for New Window; P2 for the rest |
-| G8 | Single window only | **Fixed:** `cmd.newWindow` opens a second AppKit-owned window over the shared workspace (DEC-5 shape 1); `cmd.newLittleWindow` remains unimplemented. Full screen still targets the controller's own window. | P1 |
-| G9 | No archive or library surface | The sidebar footer restores only the last closed tab; `cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive` are unimplemented | P2 |
+| G7 | Command surface incomplete | **Fixed:** `CommandCatalog.unimplemented` is empty and a test asserts it. `cmd.newWindow` and `cmd.newLittleWindow` landed; `cmd.openLibrary` was removed because there is no Library content to show. | Closed |
+| G8 | Single window only | **Fixed:** `cmd.newWindow` opens a second AppKit-owned window over the shared workspace (DEC-5 shape 1), and `cmd.newLittleWindow` opens a compact throwaway `.little` window that is never persisted. Full screen targets the controller's own window. | Closed |
+| G9 | No archive or library surface | **Archive fixed:** archived tabs list, search, restore and clear. The Library row was removed with E12 rather than left disabled; there is no Easel/Note content for it to show. | Closed |
 | G10 | Release runtime policy unverified | App entitlements are deliberately empty and sandbox is off; distribution policy is selected by `CrabDistribution` in `Sources/CrabApp/CrabMain.swift:233`, which only `scripts/release.sh` sets. No package has exercised that path | P0 (with G1) |
 | G11 | Test-gate count drift (fixed) | A commented-out `@Test` was counted as a declaration, so the declared total ran one ahead of the suite. `scripts/check.sh` now reads the executed XCTest + swift-testing totals, and `scripts/test-count.sh` anchors `@Test` to the start of a line | Fixed |
 | G12 | Zero-friction install path for a stranger | The app now explains the two-profile model on a blank first run (E5), and agent setup, MCP configuration copy, and connection checks are built (`Sources/Features/AgentSetupClient.swift:5`, `Sources/Features/AgentMCPConfiguration.swift:39`). The repository still has no install or trust surface | P1 (follows G1) |
@@ -156,14 +156,15 @@ Anything in the table without a named person is still unowned. With E6–E11 lan
 
 | ID | Task | Acceptance |
 |---|---|---|
-| E6 | Archive and library view (`cmd.viewArchive`, `cmd.openLibrary`, `cmd.clearArchive`) | Archive done: archived tabs are listable, searchable, restorable, and clearable. `cmd.openLibrary` stays disabled until the Library has Easels/Notes content to show. |
+| E6 | Archive and library view (`cmd.viewArchive`, `cmd.clearArchive`) | **Done:** archived tabs are listable, searchable, restorable, and clearable. `cmd.openLibrary` was removed with E12 — there is no Library content to show. |
 | E7 | Import from another browser (`cmd.importFromBrowser`) | **Done:** Chrome/Chromium/Brave/Edge bookmarks + history, a dry-run preview with duplicate counts, and an apply path that only adds new URLs. Tests: `BrowserImportTests`, `BrowserImportApplyTests`. |
 | E8 | Profiles (`cmd.newProfile`, `cmd.changeProfile`) | **Done:** create/switch profiles; each new profile has a stable `storageID` and its own engine request context; switching selects a space in that profile rather than relabelling the current one. Tests: `ProfileSwitchingTests`, `alignProfiles` storage-identity test. |
 | E9 | Folders and space management (`cmd.newFolder`, `cmd.manageSpaces`, `cmd.renameSpace`, `cmd.collapseAllFolders`, `cmd.expandAllFolders`) | **Done:** folders group existing tier items without duplicating them; collapse/expand and folder membership persist; spaces can be renamed and reordered; tests in `SidebarFolderTests` and `SidebarOrganisationTests`. |
 | E10 | Library extras (`cmd.newBoost`, `cmd.boostGallery`, `cmd.viewBoosts`, `cmd.newNote`, `cmd.newEasel`, `cmd.editSpaceTheme`) | **Done by removal:** no boost model/editor/gallery and no note/easel editor exist, so all six entries left the catalogue and the roadmap. `CommandRegistryTests` proves they are absent from menus, palette and the unimplemented ledger. |
 | E11 | `cmd.closeWindow` | **Done:** closes only the controller’s window; with another window it archives that window’s tabs and leaves the rest running; as the last window it asks the app to quit rather than stranding a windowless app. Tests: `WindowCloseTests`. |
+| E12 | `cmd.newLittleWindow` and an empty unimplemented ledger | **Done:** ⌥⌘N opens a `.little` window — one space in the current profile, 520×680, sidebar hidden, no agent space. It is never written to the workspace and never restored, so a peek cannot become a surprise window at launch; closing it archives its tab. `cmd.openLibrary` was removed (no Library content exists), leaving `CommandCatalog.unimplemented` empty with a test that keeps it honest. Tests: `WindowRegistryTests` (compact size, persistence, close), `CommandRegistryTests`. **Verified live** on a debug bundle: `LITTLE-WINDOW mode=little size=520x680 sidebar=false windows=2`; System Events reported the frame as 520×708 beside the normal 1280×828; `list_windows` showed both while `workspace.json` held only the normal window; closing the little window left the app running with one window; a relaunch restored only the normal one. |
 
-**Rule:** every command in `CommandCatalog.unimplemented` must either have an owner and a milestone here, or be removed. A permanent "not built yet" menu item is debt.
+**Rule:** every command in `CommandCatalog.unimplemented` must either have an owner and a milestone here, or be removed. A permanent "not built yet" menu item is debt. **The ledger is now empty**, and `testUnimplementedLedgerIsEmpty` fails if a new entry is added without this plan naming it.
 
 ### WS-F — Security and trust for strangers (P0/P1)
 
@@ -261,7 +262,7 @@ WS-G: S1–S5 first (the socket blocker and doctor belong with M1 operability);
 | M2 — Updatable | A3, A4, A5, A6, B2 | An installed copy detects, verifies, and applies an update |
 | M3 — Sellable | C2–C5, E1–E5 | A stranger can buy, activate, use two windows, print, and save; Settings has no dead purchase path |
 | M4 — Measurable | B4, B5, D1–D5 | Activation and retention are visible, and the privacy statement matches the payload |
-| M5 — Complete | E6–E11, B6 | No unowned disabled commands; archive/library/import are built or deleted |
+| M5 — Complete | E6–E12, B6 | No unowned disabled commands; archive/import are built and the Library row is deleted |
 
 **First release gate:** M1 + M2 + M3. M4 and M5 can follow the first paying release, but M4 should precede any paid marketing push.
 
@@ -279,6 +280,7 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Clean install | Fresh user account or clean Mac | Launch, render, agent connect, quit |
 | Two-window close | `CRAB_NEW_WINDOW=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`, red-button close one window, then the other | The first close leaves the app and the other window running; the menu-bar extra still opens and its Pause/Resume action reaches the surviving controller (`crab exec get_cooperation`); the last close quits with exit `0`; a tab in the surviving window still reads over the agent surface |
 | Shared stores | `CRAB_SHARED_STORES_SMOKE=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`; `swift test --filter WindowRegistryTests` | The smoke prints `SHARED-STORES … shared=true`; the tests prove a visit and a download recorded in the second window are read from the first |
+| Little Window | ⌥⌘N in a running build, then quit and relaunch | A 520×680 window opens with no sidebar; the peek is gone after relaunch while normal windows return; closing it archives its tab and leaves the other window running |
 | Update | Check for Updates against the feed | Detects a newer version, verifies signature, applies it |
 | Boundary | `swift test --filter PolicyEngine`, plus a live no-token request to the tier-2 listener and a file-navigation attempt | Defaults off; token required; denials are explicit; no cross-profile read |
 | Socket reclaim | Hold `agent.sock` with `crab repl`, then run `crab doctor` and `crab exec capabilities`; reclaim with `crab doctor --reclaim` | Doctor names the holder without taking the slot; the refusal names pid/age; reclaim frees it; a non-`crab` pid is untouched |

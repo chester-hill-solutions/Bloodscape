@@ -91,6 +91,10 @@ public final class BrowserController {
     /// Supplied by the window registry. `cmd.newWindow` calls this; a single-window test leaves it
     /// nil, and the command is then a visible no-op rather than a second controller nobody owns.
     @ObservationIgnored public var windowCreator: (() -> Void)?
+    /// The compact, throwaway sibling of ``windowCreator``. Separate rather than a `WindowMode`
+    /// parameter because the registry is what decides how a window is born (size, whether it is
+    /// persisted, whether it gets an agent space), and the controller should not learn that policy.
+    @ObservationIgnored public var littleWindowCreator: (() -> Void)?
 
     public func attachHostWindow(_ window: NSWindow?) {
         // A view can briefly report `nil` while AppKit re-hosts it — including during a full-screen
@@ -1733,6 +1737,9 @@ public final class BrowserController {
         case "cmd.newWindow":
             windowCreator?()
 
+        case "cmd.newLittleWindow":
+            littleWindowCreator?()
+
         case "cmd.newSpace":
             newSpace()
         case "cmd.newIncognitoWindow":
@@ -2837,22 +2844,28 @@ public final class BrowserController {
         }
     }
 
-    /// The workspace as it may be written to disk: **private spaces are dropped**.
+    /// The workspace as it may be written to disk: **little windows and private spaces are dropped**.
     ///
     /// A private space's whole promise is that its URLs do not survive the session, and the
     /// workspace file is exactly where they would survive. The agent's space is incognito too, but
     /// it is not private — it is a visible surface whose tabs are meant to be restored — so it is
     /// kept. Removing a space can leave the window's `activeSpaceID` naming it, so the persisted
     /// copy re-points at the first space that remains.
+    ///
+    /// A little window is dropped for a different reason: it is a peek, not a place. Restoring one at
+    /// launch would turn "throwaway" into "surprise window", and a person who quit with a peek open
+    /// did not ask for it back. Its tab still reaches the archive on close, so nothing is lost.
     private var persistableWorkspace: Workspace {
+        var copy = workspace
+        copy.windows.removeAll { $0.mode == .little }
+
         let privateProfileIDs = Set(
             workspace.profiles
                 .filter { $0.isIncognito && !$0.isAgentProfile }
                 .map(\.id)
         )
-        guard !privateProfileIDs.isEmpty else { return workspace }
+        guard !privateProfileIDs.isEmpty else { return copy }
 
-        var copy = workspace
         copy.windows = copy.windows.map { window in
             var window = window
             window.spaces.removeAll { privateProfileIDs.contains($0.profileID) }

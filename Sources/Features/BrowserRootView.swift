@@ -203,7 +203,13 @@ public struct BrowserRootView: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-        .frame(minWidth: 900, minHeight: 600)
+        // A little window is deliberately smaller than the workspace's 900-point minimum. Without
+        // this split the min width silently won: the window was created at 520 and AppKit resized it
+        // to 900 the moment the hosting view landed, which is a "compact" window that is not.
+        .frame(
+            minWidth: controller.window?.mode == .little ? 360 : 900,
+            minHeight: controller.window?.mode == .little ? 420 : 600
+        )
         .tint(ChromeColors.action)
         // Escape closes an overlay even though the CEF view holds first responder, which is why
         // SwiftUI's own shortcut never fired. Only consumed while an overlay is open.

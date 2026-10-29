@@ -47,10 +47,12 @@ struct BrowserControllerTests {
         #expect(CommandUsageStore(url: url).load().counts[CommandID("cmd.newTab")] == 1,
                 "the ordering must be on disk, not only in memory")
 
-        // A command that cannot run must not climb the list every time someone tries it. The little
-        // window is still unimplemented, so it is the current example of a command that cannot run.
-        controller.perform(CommandID("cmd.newLittleWindow"))
-        #expect(controller.commandUsage.counts[CommandID("cmd.newLittleWindow")] == nil)
+        // The ledger of unbuilt commands is now empty, so there is no "cannot run" command left to
+        // use as the negative example — which is the point. The invariant is kept as a fact rather
+        // than deleted: the moment something is declared unimplemented again, `recordCommandUsage`
+        // must start filtering it out again, and the assertion below is what notices.
+        #expect(CommandCatalog.unimplemented.isEmpty,
+                "every catalogued command is performed; a new ledger entry needs a usage test")
     }
 
     /// A pane move re-hosts the browser, and CEF reports the interrupted load as `ERR_ABORTED`.

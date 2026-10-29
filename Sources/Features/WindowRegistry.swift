@@ -130,9 +130,37 @@ public final class WindowRegistry {
 
     private func wire(_ controller: BrowserController) {
         controller.windowCreator = { [weak self] in _ = self?.newWindow() }
+        controller.littleWindowCreator = { [weak self] in _ = self?.newLittleWindow() }
         controller.eventReporter = agentEventReporter
         let windowID = controller.windowID
         controller.hostWindowCloseRequest = { [weak self] in _ = self?.closeWindow(windowID) }
+    }
+
+    /// One personal space plus the shared agent space, so an agent's `open_tab` has somewhere of its
+    /// own to go in the window it opens into. `ensureAgentSurface` runs only at launch, so a window
+    /// created now has to get one here — from the profile that already exists, never a second one.
+    private func spacesForNewWindow(
+        title: String, profileID: EngineProfileID, in workspace: Workspace
+    ) -> [Space] {
+        var spaces = [Space(title: title, profileID: profileID)]
+        if let agentProfileID = workspace.agentProfileID,
+           !spaces.contains(where: { $0.profileID == agentProfileID }) {
+            spaces.append(Space(title: BrowserController.agentSpaceTitle, profileID: agentProfileID))
+        }
+        return spaces
+    }
+
+    /// Every window's controller is built the same way, so the shared boxes cannot be wired to three
+    /// of four call sites. Kept in one place because a missing `sharedSettings:` here would be a
+    /// window that quietly ignores the settings the others share.
+    private func makeController(windowID: WindowID) -> BrowserController {
+        BrowserController(
+            engine: engine, document: document, windowID: windowID,
+            store: store, conversationStore: conversationStore, commandUsageStore: commandUsageStore,
+            pageSessionStore: pageSessionStore, diagnostics: diagnostics,
+            agentActivity: agentActivity, sharedHistory: historyStore,
+            sharedDownloads: downloadsStore, sharedSettings: settingsStore
+        )
     }
 
     /// Gives the surface one event sink for **every** window, not just the first one built.
@@ -151,29 +179,56 @@ public final class WindowRegistry {
         guard let profileID else { return nil }
 
         var workspace = document.workspace
-        let space = Space(title: Self.newSpaceTitle(in: workspace), profileID: profileID)
-        var spaces = [space]
-        // Every window owns an agent space, so the agent's `open_tab` has somewhere of its own to go
-        // in the window it opens into. `ensureAgentSurface` runs only at launch, so a window created
-        // now has to get one here — from the profile that already exists, never a second one.
-        if let agentProfileID = workspace.agentProfileID,
-           !spaces.contains(where: { $0.profileID == agentProfileID }) {
-            spaces.append(Space(title: BrowserController.agentSpaceTitle, profileID: agentProfileID))
-        }
+        let spaces = spacesForNewWindow(
+            title: Self.newSpaceTitle(in: workspace), profileID: profileID, in: workspace
+        )
         let window = Window(spaces: spaces)
         workspace.windows.append(window)
         document.workspace = workspace
 
-        let controller = BrowserController(
-            engine: engine, document: document, windowID: window.id,
-            store: store, conversationStore: conversationStore, commandUsageStore: commandUsageStore,
-            pageSessionStore: pageSessionStore, diagnostics: diagnostics,
-            agentActivity: agentActivity, sharedHistory: historyStore,
-            sharedDownloads: downloadsStore, sharedSettings: settingsStore
-        )
+        let controller = makeController(windowID: window.id)
         controllers[window.id] = controller
         keyWindowID = window.id
         wire(controller)
+        if let windowPresenter { windowPresenter(controller) } else { presentWindow(for: controller) }
+        controller.persistNow()
+        return controller
+    }
+
+    /// Opens a **little window**: one compact, throwaway window on a single space in the profile the
+    /// person is already browsing in.
+    ///
+    /// It is deliberately not a smaller `newWindow`. A normal window joins the workspace — it gets an
+    /// agent space, it is written to disk, and it is restored at launch. A little window is a page you
+    /// are peeking at: it is never saved, never restored, and its tabs go to the archive when it
+    /// closes, so "throwaway" is recoverable rather than a silent destroy. The mode lives on
+    /// `Window` (`.little`) so the distinction is in the model, not in a frame size only.
+    @discardableResult
+    public func newLittleWindow() -> BrowserController? {
+        let profileID = keyController?.activeSpace?.profileID
+            ?? document.workspace.defaultProfileID
+        guard let profileID else { return nil }
+
+        var workspace = document.workspace
+        // The little window gets the shared agent space too. Without it, `open_tab` aimed at the key
+        // window (which is the little one while it is in front) would fail with `noAgentSpace` —
+        // the agent would be punished for a window the person opened to read one page.
+        let window = Window(
+            mode: .little,
+            spaces: spacesForNewWindow(
+                title: Self.littleWindowSpaceTitle, profileID: profileID, in: workspace
+            )
+        )
+        workspace.windows.append(window)
+        document.workspace = workspace
+
+        let controller = makeController(windowID: window.id)
+        controllers[window.id] = controller
+        keyWindowID = window.id
+        wire(controller)
+        // The sidebar would spend a third of a 520-point window repeating a space list that has
+        // exactly one space in it. The toolbar stays, because the address bar is how you peek.
+        controller.isSidebarVisible = false
         if let windowPresenter { windowPresenter(controller) } else { presentWindow(for: controller) }
         controller.persistNow()
         return controller
@@ -197,13 +252,20 @@ public final class WindowRegistry {
     /// Split from `presentWindow` so a test can assert the close policy (and the crash it fixed)
     /// without flashing a window during the suite.
     func makeWindow(for controller: BrowserController) -> NSWindow {
+        // The little window is a peek, so it opens at a size that says so: tall enough for a page,
+        // narrow enough that it does not pretend to be a workspace.
+        let isLittle = controller.window?.mode == .little
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            contentRect: NSRect(
+                x: 0, y: 0,
+                width: isLittle ? Self.littleWindowSize.width : 1280,
+                height: isLittle ? Self.littleWindowSize.height : 800
+            ),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "CrabScape"
+        window.title = isLittle ? "CrabScape — Little Window" : "CrabScape"
         // The registry owns every window strongly and releases it when the controller goes. AppKit's
         // historical "release on close" must not also release it: that double release crashed inside
         // the engine's view teardown (`EXC_BAD_ACCESS` from an autorelease-pool pop) whenever a
@@ -246,14 +308,9 @@ public final class WindowRegistry {
     /// Creates controllers and windows for every model window that is not the first window.
     /// Called once after launch, so a two-window session restores as two windows.
     public func restoreAdditionalWindows() {
-        for window in document.workspace.windows where controllers[window.id] == nil {
-            let controller = BrowserController(
-                engine: engine, document: document, windowID: window.id,
-                store: store, conversationStore: conversationStore, commandUsageStore: commandUsageStore,
-                pageSessionStore: pageSessionStore, diagnostics: diagnostics,
-                agentActivity: agentActivity, sharedHistory: historyStore,
-                sharedDownloads: downloadsStore, sharedSettings: settingsStore
-            )
+        for window in document.workspace.windows
+        where window.mode != .little && controllers[window.id] == nil {
+            let controller = makeController(windowID: window.id)
             controllers[window.id] = controller
             wire(controller)
             presentWindow(for: controller)
@@ -264,6 +321,11 @@ public final class WindowRegistry {
     func requestClose(_ windowID: WindowID) {
         _ = closeWindow(windowID)
     }
+
+    /// The compact window's content size. Public so the launch smoke can print the size it actually
+    /// got rather than the size it asked for.
+    public static let littleWindowSize = NSSize(width: 520, height: 680)
+    public static let littleWindowSpaceTitle = "Little Window"
 
     private static func newSpaceTitle(in workspace: Workspace) -> String {
         let used = workspace.windows.flatMap { $0.spaces.map(\.title) }

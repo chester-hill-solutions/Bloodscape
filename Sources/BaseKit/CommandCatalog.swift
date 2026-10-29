@@ -42,10 +42,13 @@ public enum CommandCatalog {
     /// own `hostWindow` rather than `NSApp.keyWindow`, whose panel-or-status-item ambiguity is how a
     /// window command became a lost window. `FullScreenSmoke` asserts the same window survives a
     /// round trip before the command is offered again.
-    public static let unimplemented: Set<CommandID> = [
-            CommandID("cmd.newLittleWindow"),
-            CommandID("cmd.openLibrary")
-        ]
+    /// **Empty, and kept as a named set on purpose.** The maintenance rule above only has teeth while
+    /// there is somewhere to put a command that is not built; deleting the set would make the next
+    /// unbuilt command silently enabled instead. The last two entries left differently:
+    /// `cmd.newLittleWindow` is now built, and `cmd.openLibrary` was removed — there is no Library
+    /// content (E10 removed the Easels and Notes that would have filled it), so a "View Library" row
+    /// could only ever show an empty room. A command that cannot exist yet is not a roadmap item.
+    public static let unimplemented: Set<CommandID> = []
 
     /// Whether a command is wired up at all.
     public static func isUnimplemented(_ id: CommandID) -> Bool { unimplemented.contains(id) }
@@ -140,7 +143,11 @@ public enum CommandCatalog {
             category: .file,
             symbol: "macwindow",
             keywords: ["little", "peek", "quick", "popup", "mini", "window"],
-            summary: "A lightweight throwaway window"
+            // ⌥⌘N, the key Arc gives Little Arc. It is a *separate* key from ⌘N (which stays free
+            // until New Window takes it back) because the two windows are different promises: one
+            // joins your workspace, the other is a page you will close.
+            shortcut: KeyChord("n", [.option, .command]),
+            summary: "A compact window for a quick look"
         ),
         Command(
             id: CommandID("cmd.savePageAs"),
@@ -817,13 +824,6 @@ public enum CommandCatalog {
     // MARK: Library
 
     public static let library: [Command] = [
-        Command(
-            id: CommandID("cmd.openLibrary"),
-            title: "View Library",
-            category: .library,
-            symbol: "books.vertical",
-            keywords: ["library", "easels", "notes", "documents", "saved"]
-        ),
         Command(
             id: CommandID("cmd.viewHistory"),
             title: "View History",
