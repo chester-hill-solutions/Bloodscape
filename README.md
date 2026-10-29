@@ -546,6 +546,7 @@ There is one command to run before believing anything:
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |
 | [`FIELD-NOTES-5.md`](FIELD-NOTES-5.md) | A two-hour VAN Targeted Email session over CDP: what held, the socket holder nobody could see, and the page verbs the surface lacked |
 | [`MASTER-PLAN.md`](MASTER-PLAN.md) | The gap register and ordered backlog from "works here" to "a stranger can install, trust, buy and return" |
+| [`INSTALL.md`](INSTALL.md) | The stranger's install and first-run page: source build or release, Gatekeeper, connecting one agent, troubleshooting, uninstall |
 | [`RELEASE-THREAT-MODEL.md`](RELEASE-THREAT-MODEL.md) | The F5 release review gate: every endpoint, entitlement, network call and persisted field a release ships |
 | [`.plan/field-notes-5.md`](.plan/field-notes-5.md) | The WS-G task contracts and acceptance evidence derived from session 5 |
 | [`.plan/frames-oopif.md`](.plan/frames-oopif.md) | The S10 measurement: a cross-origin OOPIF is listed, script-reachable and clickable on the pinned CEF |

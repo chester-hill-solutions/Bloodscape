@@ -153,6 +153,24 @@ The release workflow verifies the nested signatures and requires the CEF sandbox
 sandbox startup and Keychain behavior still need validation with the publisher's certificate;
 this development machine currently has no valid signing identity.
 
+### Preflight fails closed — dry-run, 2026-10-29
+
+`scripts/release.sh --preflight` was exercised against this machine (only an Apple Development
+identity installed) to prove each gate stops before building. Every case failed with the intended
+message rather than proceeding to a partially signed artifact:
+
+| Input | Result |
+|---|---|
+| no environment | `CRAB_SIGNING_IDENTITY is required; ad-hoc signing cannot produce a release` |
+| `CRAB_SIGNING_IDENTITY=-` | `ad-hoc signing cannot produce a release` |
+| the installed Apple Development identity | `the requested valid Developer ID Application identity is not installed` |
+| `CRAB_VERSION=v0.2` | `CRAB_VERSION must contain one to three numeric components` |
+| `CRAB_BUILD_NUMBER=0` | `CRAB_BUILD_NUMBER must be a positive integer` |
+
+`--package` and `--notarize` are still unexercised: they need the Developer ID certificate and a
+real notarytool profile. That first run is A1, and `.github/workflows/release.yml` is the same path
+on CI.
+
 A **private space** always uses an in-memory profile. Its URLs, history, archive entries, download
 rows and work results are not written to disk.
 
