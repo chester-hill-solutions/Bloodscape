@@ -114,16 +114,18 @@ struct BrowserUpdateInstallTests {
         }
     }
 
-    @Test("a build below the feed's supported floor is told to update, not told it is current")
-    func unsupportedBuildIsNotUpToDate() throws {
+    @Test("a build below the feed's supported floor is still offered the release it needs")
+    func unsupportedBuildIsStillOffered() throws {
         let data = try JSONSerialization.data(withJSONObject: [
             "version": "3.0",
             "downloadURL": "https://example.test/CrabScape.zip",
             "minimumSupportedVersion": "2.0",
         ])
-        #expect(throws: BrowserUpdateError.unsupportedBuild(minimum: "2.0")) {
-            _ = try BrowserUpdateChecker.decodeRelease(data: data, currentVersion: "1.0")
-        }
+        // Offered, not thrown: a message with no button is a dead end. The floor travels with the
+        // release so the panel can say "required" instead of "available".
+        let below = try BrowserUpdateChecker.decodeRelease(data: data, currentVersion: "1.0")
+        #expect(below?.version == "3.0")
+        #expect(below?.minimumSupportedVersion == "2.0")
         let current = try BrowserUpdateChecker.decodeRelease(data: data, currentVersion: "2.1")
         #expect(current?.version == "3.0")
     }

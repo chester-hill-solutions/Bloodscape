@@ -132,6 +132,23 @@ HTTPS update feed, and `scripts/update-feed.sh` writes the manifest with the arc
 Installation remains a person action, and it only proceeds when the digest matches and the new bundle
 is signed by the same Apple team as the running app.
 
+### Rolling back a release
+
+The app never installs a version that is not **newer** than the one on disk, so rollback is
+supersession, not downgrade:
+
+1. Build and notarize the fixed version. It must be higher than the bad one; that is what makes the
+   feed offer it to people already on the bad build.
+2. Publish the archive, then the feed that names it. `scripts/release.sh --notarize` writes
+   `dist/update-feed.json` from the notarized zip when `CRAB_UPDATE_ARCHIVE_URL` is set.
+3. If the bad build must stop being used, set `minimumSupportedVersion` to the first build that
+   contains the fix. A build below the floor is told the update is **required** and is still shown
+   the install button.
+4. If the fix does not exist yet, leave the feed pointing at the last good release. Clients on the
+   bad build are not offered a downgrade (deliberately: a served old-but-validly-signed release must
+   not walk someone back to a known vulnerability), so they need the manual download from the
+   support page. Say so in the release notes and the support runbook.
+
 The release workflow verifies the nested signatures and requires the CEF sandbox library. Actual
 sandbox startup and Keychain behavior still need validation with the publisher's certificate;
 this development machine currently has no valid signing identity.

@@ -7,6 +7,15 @@ extension BrowserController {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1"
     }
 
+    /// Whether the feed says this build is below its supported floor. Pure and static so the panel
+    /// and the status line cannot disagree about "required".
+    public static func isUpdateRequired(_ release: BrowserRelease, currentVersion: String) -> Bool {
+        guard let current = BrowserVersion(currentVersion),
+              let minimum = release.minimumSupportedVersion.flatMap(BrowserVersion.init)
+        else { return false }
+        return current < minimum
+    }
+
     public func checkForUpdates() {
         guard !isCheckingUpdates else { return }
         isCheckingUpdates = true
@@ -17,7 +26,11 @@ extension BrowserController {
             defer { isCheckingUpdates = false }
             do {
                 availableRelease = try await BrowserUpdateChecker.check(currentVersion: currentVersion, feedURL: feed)
-                updateStatus = availableRelease.map { "Version \($0.version) is available." } ?? "You're up to date."
+                updateStatus = availableRelease.map { release in
+                    Self.isUpdateRequired(release, currentVersion: currentVersion)
+                        ? "Version \(release.version) is required. This build is no longer supported."
+                        : "Version \(release.version) is available."
+                } ?? "You're up to date."
                 if let release = availableRelease {
                     AppLog.update.notice("update available version=\(release.version, privacy: .public)")
                 } else {

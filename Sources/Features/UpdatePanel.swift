@@ -33,6 +33,17 @@ public struct UpdatePanel: View {
     /// honest "download it yourself" path rather than an install the app cannot check.
     private var isVerifiable: Bool { release?.sha256 != nil }
 
+    /// The feed's supported floor. A required update must still show its button: the message alone
+    /// is a dead end, and it is the reason this is computed from the release rather than thrown by
+    /// the checker.
+    private var isRequired: Bool {
+        guard let release,
+              let current = BrowserVersion(currentVersion),
+              let minimum = release.minimumSupportedVersion.flatMap(BrowserVersion.init)
+        else { return false }
+        return current < minimum
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
@@ -50,6 +61,14 @@ public struct UpdatePanel: View {
                 }
                 if let release {
                     Text("CrabScape \(release.version)").font(.headline)
+                    if isRequired {
+                        Label(
+                            "This build is no longer supported. Update to keep receiving fixes.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
                     if let notes = release.notes, !notes.isEmpty {
                         ScrollView {
                             Text(notes)

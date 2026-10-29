@@ -73,7 +73,6 @@ public enum BrowserUpdateError: Error, Sendable, Equatable, CustomStringConverti
     case invalidReleaseDigest
     case responseStatus(Int)
     case feedTooLarge
-    case unsupportedBuild(minimum: String)
 
     public var description: String {
         switch self {
@@ -86,8 +85,6 @@ public enum BrowserUpdateError: Error, Sendable, Equatable, CustomStringConverti
         case .invalidReleaseDigest: "The update feed's SHA-256 digest is not 64 hexadecimal characters."
         case .responseStatus(let status): "The update server returned HTTP \(status). Try checking again later."
         case .feedTooLarge: "The update feed exceeds the supported size."
-        case .unsupportedBuild(let minimum):
-            "This build is older than the \(minimum) minimum this feed supports. Update to continue."
         }
     }
 }
@@ -165,10 +162,9 @@ public enum BrowserUpdateChecker {
             version: feed.version, downloadURL: downloadURL, notes: feed.notes,
             sha256: feed.sha256, minimumSupportedVersion: feed.minimumSupportedVersion
         )
-        // Below the supported floor the update is not optional, so "up to date" would be a lie.
-        if let minimum, current < minimum {
-            throw BrowserUpdateError.unsupportedBuild(minimum: feed.minimumSupportedVersion ?? "")
-        }
+        // Below the supported floor the update is not optional, but it must still be **offered**:
+        // throwing here left the panel saying "this build is no longer supported" with no button to
+        // fix it. The release carries the floor, and the UI turns it into "required" copy.
         return next > current ? release : nil
     }
 }

@@ -21,6 +21,12 @@ Required environment:
   CRAB_VERSION           Release version, for example 0.2.0.
   CRAB_BUILD_NUMBER      Positive integer build number.
 
+Optional environment:
+  CRAB_UPDATE_FEED_URL   HTTPS feed address to embed in the app.
+  CRAB_UPDATE_ARCHIVE_URL HTTPS address where the notarized zip will be published. When set,
+                         dist/update-feed.json is written with the artifact's SHA-256.
+  CRAB_MINIMUM_SUPPORTED_VERSION  Oldest build the feed still supports.
+
 --preflight (default) checks credentials, tools and runtime policy without building.
 --package runs checks, bundles and signs a candidate; it does not upload it.
 --notarize also submits that candidate to Apple, staples and verifies acceptance.
@@ -184,4 +190,22 @@ CRAB_BUNDLE="$APP" ./scripts/release-boundary-smoke.sh
 FINAL="$PWD/dist/CrabScape-$CRAB_VERSION.zip"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$FINAL"
 shasum -a 256 "$FINAL"
+
+# The feed is generated from the **notarized artifact**, not from an earlier candidate: the digest
+# in the manifest is what the app checks before it will install anything, so a digest of any other
+# file would refuse the real download.
+if [ -n "${CRAB_UPDATE_ARCHIVE_URL:-}" ]; then
+    step "update manifest"
+    manifest_args=(
+        --version "$CRAB_VERSION"
+        --archive "$FINAL"
+        --url "$CRAB_UPDATE_ARCHIVE_URL"
+        --out "$PWD/dist/update-feed.json"
+    )
+    if [ -n "${CRAB_MINIMUM_SUPPORTED_VERSION:-}" ]; then
+        manifest_args+=(--minimum-supported "$CRAB_MINIMUM_SUPPORTED_VERSION")
+    fi
+    ./scripts/update-feed.sh "${manifest_args[@]}"
+fi
+
 printf '\nNotarized package: %s\nValidate installation, renderer startup, input and relaunch on a clean Mac before publishing.\n' "$FINAL"
