@@ -193,6 +193,18 @@ client”.
    history, downloads, conversations, audit log and settings).
 4. Remove the `crab-browser` entry from any MCP client configuration you added.
 
+## Verify this page against a build
+
+The walk above is also a script, so the page cannot quietly drift from the app:
+
+```sh
+CRAB_BUNDLE=dist/CrabScape.app ./scripts/install-page-smoke.sh
+```
+
+It launches a throwaway workspace, checks the two profiles, runs `doctor`, lists capabilities, opens
+and reads `example.com`, holds the socket with a `repl` to prove the refusal names the holder, reclaims
+it, and quits. It prints `INSTALL PAGE PASSED` or the first step that disagreed.
+
 ## What this page does not promise
 
 - A public download. That waits on the Developer ID certificate and notarization (A1).
