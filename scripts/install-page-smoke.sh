@@ -106,16 +106,23 @@ step "a second client is refused by name, and reclaim frees it"
 ( sleep 60 | run repl > "$SUPPORT/repl.log" 2>&1 ) &
 REPL_PID=$!
 held=1
-for _ in $(seq 1 40); do
+for _ in $(seq 1 80); do
     run doctor > "$SUPPORT/doctor-held.txt" 2>&1
-    if [ "$?" -eq 2 ]; then held=0; break; fi
+    status=$?
+    # Exit 2 alone is not enough: a browser still publishing its status can be transiently
+    # unavailable. The gate is that the holder is **named**, which is the whole point of S2.
+    if [ "$status" -eq 2 ] && grep -q "client:    crab repl" "$SUPPORT/doctor-held.txt"; then
+        held=0
+        break
+    fi
     sleep 0.25
 done
 if [ "$held" -ne 0 ]; then
     kill "$REPL_PID" 2>/dev/null
-    fail "doctor never reported the held socket as exit 2"
+    tail -6 "$SUPPORT/doctor-held.txt" >&2 || true
+    tail -3 "$SUPPORT/repl.log" >&2 || true
+    fail "doctor never reported the held socket with the repl named"
 fi
-grep -q "client:    crab repl" "$SUPPORT/doctor-held.txt" || fail "doctor did not name the holder"
 printf '   doctor exit 2, holder named\n'
 run doctor --reclaim --yes > "$SUPPORT/reclaim.txt" 2>&1 || fail "reclaim failed"
 grep -q "socket is free" "$SUPPORT/reclaim.txt" || fail "reclaim did not free the socket"

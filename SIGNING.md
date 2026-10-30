@@ -142,11 +142,14 @@ cef-helper: sandbox initialization failed: dlopen failed … different Team IDs
 ```
 
 `codesign` on the framework bundle does **not** descend into `Versions/A/Libraries`, and
-`bundle.sh`'s `--deep` leaves the sandbox library ad-hoc. `release.sh` signs every Mach-O file in
+`bundle.sh`'s `--deep` leaves those libraries ad-hoc. `release.sh` signs every Mach-O file in
 `Libraries/` before signing the framework; that order is what makes the distribution policy work.
-Measured locally on 2026-10-29: with that order and `CrabDistribution=true`, the app launched with
-**0** sandbox-init failures, no V8 OOM, read page text, and passed the full boundary smoke. The
-first attempt, signed only with `bundle.sh --deep`, failed with the message above.
+Measured locally on 2026-10-29/30: with that order and `CrabDistribution=true`, the app launched
+with **0** sandbox-init failures, no V8 OOM, **0** GL load failures, no GPU-process exits, read page
+text, passed the full boundary smoke, and passed `install-page-smoke.sh` twice. The first attempt,
+signed only with `bundle.sh --deep`, failed with the message above; signing only
+`libcef_sandbox.dylib` fixed the sandbox but left `libGLESv2.dylib` ad-hoc, so the GPU process still
+failed to initialize and rendering fell back to software. Sign **all** of `Libraries/`.
 
 `release-boundary-smoke.sh` now refuses a `CrabDistribution` bundle whose sandbox library is not
 signed by the app's team, so dropping the `Libraries/` loop from a future release script fails a
