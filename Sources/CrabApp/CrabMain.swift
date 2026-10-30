@@ -248,19 +248,36 @@ struct CrabMain: CefSwiftApp {
                 }
             }
         }
-        // Live check for the download half: fetch a real HTTPS URL and refuse it because the bytes
-        // cannot match a deliberately wrong digest. Proves the network path and the tamper refusal
-        // without needing a feed host.
+        // Live check for the feed half: run the real `checkForUpdates` against whatever feed the
+        // bundle carries (bundle.sh injects CRAB_UPDATE_FEED_URL) and print what the panel would say.
+        // No UI read is needed, which is what makes this usable while the screen is locked.
+        if ProcessInfo.processInfo.environment["CRAB_UPDATE_CHECK_SMOKE"] == "1" {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1_500))
+                guard let controller = registry.keyController else { return }
+                controller.checkForUpdates()
+                for _ in 0..<120 where controller.isCheckingUpdates {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                print("UPDATE-CHECK status=\(controller.updateStatus) "
+                    + "version=\(controller.availableRelease?.version ?? "none")")
+            }
+        }
+        // Live check for the download half: fetch a real HTTPS URL. The default digest is wrong, so
+        // the refusal path is the default; setting CRAB_UPDATE_DOWNLOAD_SMOKE_SHA256 exercises the
+        // accepting path against deterministic bytes.
         if let urlString = ProcessInfo.processInfo.environment["CRAB_UPDATE_DOWNLOAD_SMOKE_URL"],
            let url = URL(string: urlString) {
             Task { @MainActor in
+                let digest = ProcessInfo.processInfo.environment["CRAB_UPDATE_DOWNLOAD_SMOKE_SHA256"]
+                    ?? String(repeating: "0", count: 64)
                 do {
                     let release = try BrowserRelease(
-                        version: "9.9.9", downloadURL: url,
-                        sha256: String(repeating: "0", count: 64)
+                        version: "9.9.9", downloadURL: url, sha256: digest
                     )
-                    _ = try await UpdateDownloader().download(release)
-                    print("DOWNLOAD-ACCEPTED (the digest check did not run)")
+                    let archive = try await UpdateDownloader().download(release)
+                    print("DOWNLOAD-ACCEPTED bytes=\(archive.byteCount) sha256=\(archive.sha256)")
+                    archive.discard()
                 } catch {
                     print("DOWNLOAD-REFUSED \(error)")
                 }
