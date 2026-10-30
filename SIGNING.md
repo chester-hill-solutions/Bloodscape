@@ -132,6 +132,26 @@ HTTPS update feed, and `scripts/update-feed.sh` writes the manifest with the arc
 Installation remains a person action, and it only proceeds when the digest matches and the new bundle
 is signed by the same Apple team as the running app.
 
+### The CEF sandbox library is signed separately
+
+A distribution bundle turns CEF's renderer sandbox on. `libcef_sandbox.dylib` is loaded **inside
+each helper**, and macOS refuses to map it when the helper and the library have different Team IDs:
+
+```
+cef-helper: sandbox initialization failed: dlopen failed … different Team IDs
+```
+
+`codesign` on the framework bundle does **not** descend into `Versions/A/Libraries`, and
+`bundle.sh`'s `--deep` leaves the sandbox library ad-hoc. `release.sh` signs every Mach-O file in
+`Libraries/` before signing the framework; that order is what makes the distribution policy work.
+Measured locally on 2026-10-29: with that order and `CrabDistribution=true`, the app launched with
+**0** sandbox-init failures, no V8 OOM, read page text, and passed the full boundary smoke. The
+first attempt, signed only with `bundle.sh --deep`, failed with the message above.
+
+`release-boundary-smoke.sh` now refuses a `CrabDistribution` bundle whose sandbox library is not
+signed by the app's team, so dropping the `Libraries/` loop from a future release script fails a
+gate instead of shipping a browser whose renderer cannot start under sandbox.
+
 ### Rolling back a release
 
 The app never installs a version that is not **newer** than the one on disk, so rollback is

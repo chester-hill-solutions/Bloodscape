@@ -26,6 +26,25 @@ step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 [ -x "$APP_BIN" ] || fail "no app at $APP_BIN (run ./scripts/bundle.sh first)"
 [ -x "$CRAB" ] || fail "no crab at $CRAB"
 
+step "distribution signing"
+# A distribution bundle turns CEF's renderer sandbox on. The sandbox library is loaded **inside
+# the helper**, and macOS refuses to map it when the helper and the library have different Team
+# IDs: measured as `sandbox initialization failed ... different Team IDs`, followed by GPU/network
+# process churn. `codesign` on the framework bundle does not descend into `Libraries/`, so this is
+# the check that proves the release script's inside-out signing actually covered it.
+if /usr/libexec/PlistBuddy -c 'Print :CrabDistribution' "$APP/Contents/Info.plist" 2>/dev/null | grep -q true; then
+    sandbox_library="$APP/Contents/Frameworks/Chromium Embedded Framework.framework/Versions/A/Libraries/libcef_sandbox.dylib"
+    [ -f "$sandbox_library" ] || fail "the distribution bundle has no CEF sandbox library at $sandbox_library"
+    app_team=$(codesign -dv "$APP" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2; exit}')
+    library_team=$(codesign -dv "$sandbox_library" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2; exit}')
+    [ -n "$app_team" ] || fail "the distribution app is not signed with a team; the sandbox cannot be verified"
+    [ "$app_team" = "$library_team" ] \
+        || fail "the CEF sandbox library is signed by '${library_team:-none}', not the app's '$app_team'; the renderer sandbox refuses to initialize with different Team IDs"
+    printf '   CEF sandbox library and app share team %s\n' "$app_team"
+else
+    printf '   development bundle (CrabDistribution unset); sandbox signing check skipped\n'
+fi
+
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/crab-boundary.XXXXXX") || fail "could not make a scratch directory"
 FIXTURE=$(mktemp -d "${TMPDIR:-/tmp}/crab-boundary-fixture.XXXXXX") || fail "could not make a fixture directory"
 APP_PID=""

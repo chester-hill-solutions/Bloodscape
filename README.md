@@ -396,6 +396,8 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
 
+./scripts/install-page-smoke.sh         # walks INSTALL.md against the bundle you just built
+
 # A separate preview bundle for native QA and real quit/relaunch verification:
 CRAB_CONFIGURATION=debug CRAB_BUNDLE_PATH=dist/CrabScape-Preview.app ./scripts/bundle.sh
 python3 spike/tools/coop-handoff-probe.py --app dist/CrabScape-Preview.app --save-relaunch
