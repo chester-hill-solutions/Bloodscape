@@ -264,6 +264,55 @@ public struct AgentDoctorReport: Sendable, Equatable {
         return lines.joined(separator: "\n")
     }
 
+    /// A compact one-screen answer to "is the browser reachable, and who has it?".
+    ///
+    /// `doctor` is the diagnostic report; `status` is the question a person or agent asks first.
+    /// Both read the discovery and status files and **neither opens the socket**, so asking does not
+    /// disturb the session being inspected. Exit codes are the doctor's: 0 healthy, 1 no browser,
+    /// 2 contended, 3 stale.
+    public func statusText(now: Date = Date()) -> String {
+        var lines = ["crab status", "health:    \(health.rawValue)"]
+
+        if let discovery {
+            lines.append(
+                "browser:   running, pid \(discovery.pid), started "
+                + "\(AgentStatus.displayDate(discovery.startedAt)) "
+                + "(\(AgentStatus.ageDescription(from: discovery.startedAt, to: now)))"
+            )
+        } else {
+            lines.append("browser:   not running"
+                + (discoveryProblem.map { " — \($0)" } ?? ""))
+        }
+
+        if let socketPath {
+            lines.append("socket:    \(socketPath) — "
+                + (socketExists ? "mode \(socketMode ?? "unknown")" : "missing"))
+        }
+
+        if let client = status?.stdioClient {
+            let name = client.name.map { AgentStatus.displayName($0) } ?? "unnamed"
+            lines.append("client:    \(name), pid \(client.peerPid.map { String($0) } ?? "unknown")"
+                + (client.readOnly ? " (read-only)" : ""))
+        } else if let statusProblem {
+            lines.append("status:    \(statusProblem)")
+        } else if status != nil {
+            lines.append("client:    none")
+        }
+
+        if let cdp = status?.cdp {
+            lines.append(cdp.enabled
+                ? "cdp:       on \(cdp.address):\(cdp.port)"
+                : "cdp:       off")
+        }
+        if let http = status?.http, http.listening {
+            lines.append("http:      on 127.0.0.1:\(http.port)")
+        }
+        if health != .healthy {
+            lines.append("repair:    \(repair)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// One JSON object for scripts and agents. The same facts as ``text(now:)``, with dates as
     /// ISO-8601 strings and the status/discovery records embedded rather than flattened.
     public func jsonString() -> String {

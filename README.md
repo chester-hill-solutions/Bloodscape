@@ -67,7 +67,7 @@ split came from. The evidence is in the repo.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **1712 tests (787 XCTest + 925 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **1719 tests (794 XCTest + 925 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -391,7 +391,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 1712 tests
+./scripts/check.sh                      # engine seam + build + 1719 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
@@ -439,8 +439,12 @@ crab exec get_tab tab_id=si_… --json
 crab exec get_field tab_id=si_… selector='textarea#model'
 crab repl                                 # interactive tool calls (60-minute idle lease)
 crab repl --idle-timeout 10m              # or --no-idle-timeout
+crab status                               # running? who holds the socket? (never takes it)
 crab doctor                               # who holds the socket, and how to get it back
 crab doctor --reclaim                     # SIGTERM a confirmed crab/crab-mcp holder
+
+# In a repl, quote a value that contains spaces:
+#   ask_user question="May I enable DevTools?" options='["Yes","No"]'
 ```
 
 `crab` is a client of the same socket and MCP surface an agent uses; it ships no model and makes no
@@ -547,10 +551,13 @@ There is one command to run before believing anything:
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | A second pair of eyes on the agent boundary: what held, and the two High findings still open (SR-1, SR-2) |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |
 | [`FIELD-NOTES-5.md`](FIELD-NOTES-5.md) | A two-hour VAN Targeted Email session over CDP: what held, the socket holder nobody could see, and the page verbs the surface lacked |
+| [`FIELD-NOTES-6.md`](FIELD-NOTES-6.md) | Two days of VAN and HubSpot campaign work over CDP: the quoted-value gap in the repl, a compact status, and the repeat findings that became WS-I |
 | [`MASTER-PLAN.md`](MASTER-PLAN.md) | The gap register and ordered backlog from "works here" to "a stranger can install, trust, buy and return" |
 | [`INSTALL.md`](INSTALL.md) | The stranger's install and first-run page: source build or release, Gatekeeper, connecting one agent, troubleshooting, uninstall |
 | [`RELEASE-THREAT-MODEL.md`](RELEASE-THREAT-MODEL.md) | The F5 release review gate: every endpoint, entitlement, network call and persisted field a release ships |
 | [`.plan/field-notes-5.md`](.plan/field-notes-5.md) | The WS-G task contracts and acceptance evidence derived from session 5 |
+| [`.plan/field-notes-6.md`](.plan/field-notes-6.md) | The WS-I triage: what session 6 found, what was already built, and what is deliberately deferred |
+| [`.plan/read-only-client.md`](.plan/read-only-client.md) | The I3 design: a second read-only socket, the one-writer property, and the tests required before it ships |
 | [`.plan/frames-oopif.md`](.plan/frames-oopif.md) | The S10 measurement: a cross-origin OOPIF is listed, script-reachable and clickable on the pinned CEF |
 | [`.plan/page-sessions.md`](.plan/page-sessions.md) | The per-page chat design: one durable session per page, explicit shared context, and the reclaim-policy change |
 | [`.plan/e1-controller-per-window.md`](.plan/e1-controller-per-window.md) | The E1 design note: one shared workspace, one controller per window, and the command-routing rules |

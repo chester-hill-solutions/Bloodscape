@@ -1,9 +1,11 @@
 # Master plan — closing the evaluation gaps
 
-Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list), **E7 (Chrome-family bookmark/history import)**, **E8 (profiles with per-profile storage)**, **E9 (folders and space management)**, **E10 (removed unbuilt library extras)**, **E11 (close window)**, **WS-H H1–H5 (page-session model/store, per-page chat and unread bubble, agent page routing, explicit shared context, page-session lifetime)**, **WS-B B4–B5 (opt-in local crash reports, redacted diagnostics export)**, **WS-F F2–F5 decision-independent checks (bundle boundary smoke and threat-model gate)**, **E1 (shared workspace, controller per window, `cmd.newWindow`)**, **E12 (Little Window, empty unimplemented ledger)**, **A3 manifest generator and A4 verified in-app update**, **A5 install page validated locally**, **G10 sandbox-policy exercise and its signing gate**, **B2 release workflow (configured, awaiting A1)**, **WS-G S1–S14** (status sidecar, holder-naming refusal, repl lease, reclaim, `crab doctor`, `get_field`, `set_field`, `list_frames`, frame-addressed reads/actions, measured OOPIF support, full-page screenshots, measured CDP attachment and honest fallback).
+Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list), **E7 (Chrome-family bookmark/history import)**, **E8 (profiles with per-profile storage)**, **E9 (folders and space management)**, **E10 (removed unbuilt library extras)**, **E11 (close window)**, **WS-H H1–H5 (page-session model/store, per-page chat and unread bubble, agent page routing, explicit shared context, page-session lifetime)**, **WS-B B4–B5 (opt-in local crash reports, redacted diagnostics export)**, **WS-F F2–F5 decision-independent checks (bundle boundary smoke and threat-model gate)**, **E1 (shared workspace, controller per window, `cmd.newWindow`)**, **E12 (Little Window, empty unimplemented ledger)**, **A3 manifest generator and A4 verified in-app update**, **A5 install page validated locally**, **G10 sandbox-policy exercise and its signing gate**, **B2 release workflow (configured, awaiting A1)**, **WS-G S1–S14**, **WS-I I1–I2 (quoted repl values, `crab status`)** (status sidecar, holder-naming refusal, repl lease, reclaim, `crab doctor`, `get_field`, `set_field`, `list_frames`, frame-addressed reads/actions, measured OOPIF support, full-page screenshots, measured CDP attachment and honest fallback).
 Basis: code audit + runtime smoke of the 2026-10-28 tree (308 Swift files, 40,798 lines; `swift build`; 1,533 executed tests; `dist/CrabScape.app` 1.0 launched against a scratch support directory and driven through the bundled `crab` CLI).
 
 **Added 2026-10-29:** the session-5 field notes add **WS-G** (agent fallback observability and page-field completeness). Its first phase (S1–S5: a visible holder, a reclaim path, and `crab doctor`) landed on 2026-10-29 and is verified live against a scratch launch; the detail, task contracts, and acceptance evidence are in [`.plan/field-notes-5.md`](.plan/field-notes-5.md). A stale client holding the socket was the one hard blocker in that session that was the browser's fault.
+
+**Added 2026-10-31:** [`FIELD-NOTES-6.md`](FIELD-NOTES-6.md) — two days of real campaign work in NGP VAN and HubSpot, again over CDP because no client attached — adds **WS-I**. Its two reachability gaps are fixed: `crab repl` now carries quoted values, so `ask_user question="…"` works, and `crab status [--json]` answers "is it running, and who holds it?" without taking the slot. The read-only second client is designed in [`.plan/read-only-client.md`](.plan/read-only-client.md), not built.
 
 This file exists to close the gaps between **a working local build** and **a product a stranger can find, install, trust, pay for, and return to**. It is the single backlog for that work. Existing documents remain the reference for engine internals, the agent contract, and the roadmap narrative; this plan does not restate them.
 
@@ -242,6 +244,23 @@ a transport disconnect) is last and explicit. Open decisions: DEC-6 (new tab sta
 | H4 | Explicit share/remove context | **Done:** the panel shares the active page's rendered text into the chat and lists shared snapshots; a navigation marks them stale; removal is explicit; the audit records the action and ids, never the text. Tests: `PageContextShareTests`, `PageContextAuditTests`. |
 | H5 | Page-session reclaim policy | **Done:** a transport disconnect detaches its page sessions and drops its tab attribution without closing anything; a later session reads the same tab; a person close still archives; an explicit page-session close remains `agentReclaimTabs`. Tests: `PageSessionLifetimeTests`. |
 
+### WS-I — Field-session reachability (P1)
+
+**Outcome:** an agent that holds the single client slot can still ask the person a natural question
+and check whether the browser is alive — without ending the session it is diagnosing.
+
+Basis: [`FIELD-NOTES-6.md`](FIELD-NOTES-6.md); detail in [`.plan/field-notes-6.md`](.plan/field-notes-6.md).
+Session 6 repeated session 5's N1/N2/N3/N4/N5 with a second day of evidence, which is the argument
+for fixing them rather than annotating them again.
+
+| ID | Task | Acceptance |
+|---|---|---|
+| I1 | Let `crab repl` carry quoted values | **Done:** `CLIArguments.tokenize` accepts single/double quotes, escapes and empty quoted values; the repl uses it and `replHelp` shows `ask_user question="…"`. Tests: `CLIArgumentsTests`. Live: `search_history query="hello world"` returned `"query" : "hello world"` instead of `Argument 'is' is not key=value`. |
+| I2 | Add `crab status [--json]` | **Done:** one screen with health, browser pid/start age, socket path/mode, holder name/pid, CDP address/port, and a repair line only when unhealthy. Reads the same files as `doctor`, never opens the socket, same `0/1/2/3` exit codes. Tests: `AgentStatusTests`. |
+| I3 | A read-only second client | **Design only:** [`.plan/read-only-client.md`](.plan/read-only-client.md) recommends a second `agent-read.sock` with a fixed `read:*` grant; stop-condition is a policy test proving every mutating tool is refused before dispatch. Not built. |
+| I4 | Site account identity in `get_active_context` | **Deferred:** "which portal is this tab?" is site-specific, and a guessed identity is worse than none (acting in the wrong ad account). Needs a declared provider or page-declared marker, not a heuristic. |
+| I5 | Make the built frame/full-page verbs discoverable | **Done by evidence:** `frame-smoke.sh` and `fullpage-smoke.sh` pass on the current bundle (3 frames with correct parentage and a cross-origin field write; 2100 px captured at 2121, 30 000 px clamped to 16 000 and marked truncated). Session 6's N2/N6 were an older bundle, not a missing verb. |
+
 ---
 
 ## 4. Sequence
@@ -259,6 +278,7 @@ DEC-1–DEC-5 decisions
                                     │
 WS-E: E1 after DEC-5 and A1 (it changes the release surface); E2–E6 landed; E7–E11 after first release
 WS-F: F1–F5 run alongside A1–A4; F2–F4 are release gates
+WS-I: I1–I2 landed with session 6; I3 is a design and I4 is deferred (no release dependency).
 WS-G: S1–S5 first (the socket blocker and doctor belong with M1 operability);
       S6–S11 alongside M3 (surface completeness, no release dependency);
       S12–S14 before any release that documents CDP (honesty about the fallback)

@@ -574,6 +574,17 @@ generic "another client" message.
 connecting, and treats EOF as EOF rather than spinning on a dead stdin. `crab-mcp` is exempt — it is
 spawned by the host's client and exits with it.
 
+A repl line is a small shell, not `argv`: values may be quoted so a natural question survives the
+transport. `ask_user question="May I enable DevTools?" options='["Yes","No"]'` is one question and
+one options array, not six malformed arguments. Single and double quotes both work; a backslash
+escapes a quote; `key=""` is an empty value rather than a missing one.
+
+`crab status [--json]` is the compact form of the same file reads: health, browser pid and start age,
+socket path/mode, the holder's name and pid, CDP address/port, and a repair line only when
+unhealthy. It never opens the socket, so it is safe while a repl owns the session, and it uses the
+same `0/1/2/3` exit codes as `doctor`. `doctor` remains the diagnostic report; `status` is the
+question asked first.
+
 `crab doctor [--json]` reads discovery and status **without connecting**, so it never takes the slot
 it diagnoses. Exit codes: `0` healthy, `1` no live browser, `2` socket contended/unavailable, `3`
 status missing/stale but the browser live. `crab doctor --reclaim [--yes]` signals only a

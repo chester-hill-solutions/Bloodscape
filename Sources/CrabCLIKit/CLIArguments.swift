@@ -21,6 +21,8 @@ public enum CLICommand: Equatable, Sendable {
     case repl(idleTimeout: TimeInterval?)
     /// Read discovery and status without taking the socket slot.
     case doctor(json: Bool, reclaim: Bool, yes: Bool)
+    /// The compact "is it running, and who holds it?" answer. Same source as `doctor`, no slot.
+    case status(json: Bool)
 }
 
 /// Why a command line could not be understood. Every case is something a person can fix by
@@ -34,6 +36,7 @@ public enum CLIArgumentError: Error, Equatable, CustomStringConvertible, Sendabl
     case duplicateArgument(String)
     case unexpectedFlag(String)
     case invalidDuration(String)
+    case unterminatedQuote
 
     public var description: String {
         switch self {
@@ -51,6 +54,8 @@ public enum CLIArgumentError: Error, Equatable, CustomStringConvertible, Sendabl
             "Unknown flag '\(flag)'. Run 'crab help'."
         case .invalidDuration(let raw):
             "Idle timeout '\(raw)' is not a duration. Use seconds or a suffix such as 30m or 1h."
+        case .unterminatedQuote:
+            "A quoted value is missing its closing quote."
         }
     }
 }
@@ -79,9 +84,74 @@ public enum CLIArguments {
             return parseRepl(rest)
         case "doctor":
             return parseDoctor(rest)
+        case "status":
+            return parseStatus(rest)
         default:
             return .failure(.unknownCommand(first))
         }
+    }
+
+    /// Splits one **repl line** into shell-like tokens.
+    ///
+    /// The repl is a line-oriented shell, not `argv`: the process receives one string and has to
+    /// decide where the arguments end. Splitting on whitespace alone made every natural question
+    /// impossible — `ask_user question=May I enable DevTools?` became six arguments and failed with
+    /// "Argument 'I' is not key=value", so two field sessions in a row sent their login requests
+    /// through a chat window instead of the browser (FIELD-NOTES-6 N1).
+    ///
+    /// Supported, and deliberately no more than this: whitespace between tokens, single or double
+    /// quotes around a value (spaces preserved), a backslash escape inside double quotes or outside
+    /// quotes, and an empty quoted value (`key=""`). Single quotes are literal, as in a shell.
+    public static func tokenize(_ line: String) -> Result<[String], CLIArgumentError> {
+        var tokens: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaped = false
+        var started = false
+
+        for character in line {
+            if escaped {
+                current.append(character)
+                escaped = false
+                started = true
+                continue
+            }
+            if character == "\\", quote != "'" {
+                escaped = true
+                started = true
+                continue
+            }
+            if let active = quote {
+                if character == active {
+                    quote = nil
+                } else {
+                    current.append(character)
+                }
+                started = true
+                continue
+            }
+            if character == "\"" || character == "'" {
+                quote = character
+                started = true
+                continue
+            }
+            if character.isWhitespace {
+                if started {
+                    tokens.append(current)
+                    current = ""
+                    started = false
+                }
+                continue
+            }
+            current.append(character)
+            started = true
+        }
+
+        guard quote == nil else { return .failure(.unterminatedQuote) }
+        // A trailing backslash is a literal backslash, not a silent drop of the character.
+        if escaped { current.append("\\") }
+        if started { tokens.append(current) }
+        return .success(tokens)
     }
 
     /// `key=value` pairs, split on the **first** `=` so a URL with a query string is one value.
@@ -210,6 +280,19 @@ public enum CLIArguments {
             return .failure(.unexpectedFlag("--yes (only valid with --reclaim)"))
         }
         return .success(.doctor(json: json, reclaim: reclaim, yes: yes))
+    }
+
+    /// `status` is the compact form of `doctor`; it takes no repair flags, because repairing is a
+    /// deliberate act and `status` is meant to be safe to run while diagnosing a live session.
+    private static func parseStatus(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
+        var json = false
+        for argument in arguments {
+            switch argument {
+            case "--json": json = true
+            default: return .failure(.unexpectedFlag(argument))
+            }
+        }
+        return .success(.status(json: json))
     }
 
     /// Seconds, or a number with an `s`, `m` or `h` suffix. Fractional values are allowed so a test

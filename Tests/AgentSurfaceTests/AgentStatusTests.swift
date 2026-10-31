@@ -52,6 +52,79 @@ final class AgentStatusTests: XCTestCase {
         )
     }
 
+    // MARK: The compact status answer
+
+    private func report(
+        health: AgentDoctorReport.Health,
+        status: AgentStatus?,
+        discovery: AgentSurfaceDiscovery?,
+        repair: String = "none"
+    ) -> AgentDoctorReport {
+        AgentDoctorReport(
+            health: health,
+            discoveryPath: "/tmp/crab/agent-surface.json",
+            statusPath: "/tmp/crab/agent-status.json",
+            discovery: discovery,
+            status: status,
+            discoveryProblem: discovery == nil ? "no discovery file" : nil,
+            statusProblem: nil,
+            socketPath: discovery?.mcpSocketPath,
+            socketExists: discovery != nil,
+            socketMode: "0600",
+            socketInode: 42,
+            repair: repair
+        )
+    }
+
+    func testStatusTextIsTheOneScreenAnswer() {
+        let discovery = AgentSurfaceDiscovery(
+            cdpAddress: "127.0.0.1", cdpPort: 56_457,
+            mcpSocketPath: "/tmp/crab/agent.sock", pid: getpid(), startedAt: hostStart
+        )
+        let text = report(health: .healthy, status: sampleStatus(), discovery: discovery)
+            .statusText(now: hostStart.addingTimeInterval(120))
+
+        XCTAssertTrue(text.contains("crab status"))
+        XCTAssertTrue(text.contains("health:    healthy"))
+        XCTAssertTrue(text.contains("browser:   running, pid \(getpid())"))
+        XCTAssertTrue(text.contains("socket:    /tmp/crab/agent.sock — mode 0600"))
+        XCTAssertTrue(text.contains("client:    none"))
+        XCTAssertTrue(text.contains("cdp:       off"))
+        XCTAssertFalse(text.contains("repair:"), "a healthy status does not need a repair line")
+    }
+
+    func testStatusTextNamesTheHolderAndTheCDPPort() {
+        let discovery = AgentSurfaceDiscovery(
+            cdpAddress: "127.0.0.1", cdpPort: 56_457,
+            mcpSocketPath: "/tmp/crab/agent.sock", pid: getpid(), startedAt: hostStart
+        )
+        var status = sampleStatus(client: sampleClient())
+        status.cdp = .init(enabled: true, address: "127.0.0.1", port: 56_457)
+        let text = report(health: .contended, status: status, discovery: discovery)
+            .statusText(now: hostStart.addingTimeInterval(120))
+
+        XCTAssertTrue(text.contains("client:    crab repl, pid 86659"))
+        XCTAssertTrue(text.contains("cdp:       on 127.0.0.1:56457"))
+        XCTAssertTrue(text.contains("repair:"))
+    }
+
+    func testStatusTextDistinguishesNoBrowserFromStale() {
+        let missing = report(health: .noBrowser, status: nil, discovery: nil)
+            .statusText(now: hostStart)
+        XCTAssertTrue(missing.contains("browser:   not running — no discovery file"))
+
+        let discovery = AgentSurfaceDiscovery(
+            cdpAddress: "127.0.0.1", cdpPort: 0,
+            mcpSocketPath: "/tmp/crab/agent.sock", pid: getpid(), startedAt: hostStart
+        )
+        let stale = report(
+            health: .stale, status: nil, discovery: discovery,
+            repair: "The browser is running but its status record is unavailable."
+        ).statusText(now: hostStart)
+        XCTAssertTrue(stale.contains("health:    stale"))
+        XCTAssertTrue(stale.contains("repair:"))
+    }
+
     // MARK: Round trip and permissions
 
     func testStatusRoundTripsWithAndWithoutAClient() throws {

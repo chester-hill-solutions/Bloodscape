@@ -29,6 +29,50 @@ final class CLIArgumentsTests: XCTestCase {
         XCTAssertEqual(CLIArguments.parse(["mcp", "--write"]), .failure(.missingValue("--write")))
     }
 
+    func testStatusIsAReadOnlyAliasOfDoctor() {
+        XCTAssertEqual(CLIArguments.parse(["status"]), .success(.status(json: false)))
+        XCTAssertEqual(CLIArguments.parse(["status", "--json"]), .success(.status(json: true)))
+        XCTAssertEqual(
+            CLIArguments.parse(["status", "--reclaim"]),
+            .failure(.unexpectedFlag("--reclaim")),
+            "status must not be able to signal anything"
+        )
+    }
+
+    /// The repl receives one line, not argv, so it has to split it itself. Quoted values are what
+    /// makes `ask_user` usable from a shell (FIELD-NOTES-6 N1).
+    func testTokenizeKeepsQuotedValuesWhole() {
+        XCTAssertEqual(
+            CLIArguments.tokenize(#"ask_user question="May I enable DevTools?" options='["Yes","No"]'"#),
+            .success(["ask_user", "question=May I enable DevTools?", #"options=["Yes","No"]"#])
+        )
+    }
+
+    func testTokenizeSupportsEmptyValuesAndEscapes() {
+        XCTAssertEqual(
+            CLIArguments.tokenize(#"set_field selector=#note value="""#),
+            .success(["set_field", "selector=#note", "value="]),
+            "an empty quoted value is a value, not a missing one"
+        )
+        XCTAssertEqual(
+            CLIArguments.tokenize(#"ask_user question="He said \"go\"""#),
+            .success(["ask_user", #"question=He said "go""#])
+        )
+        XCTAssertEqual(
+            CLIArguments.tokenize(#"exec get_tab tab_id=si_1  --json"#),
+            .success(["exec", "get_tab", "tab_id=si_1", "--json"]),
+            "runs of whitespace do not produce empty tokens"
+        )
+    }
+
+    func testTokenizeRefusesAnUnterminatedQuote() {
+        XCTAssertEqual(
+            CLIArguments.tokenize(#"ask_user question="unfinished"#),
+            .failure(.unterminatedQuote)
+        )
+        XCTAssertEqual(CLIArguments.tokenize("   "), .success([]))
+    }
+
     func testExecParsesAToolAndItsArguments() {
         XCTAssertEqual(
             CLIArguments.parse(["exec", "get_tab", "tab_id=si_1", "--json"]),

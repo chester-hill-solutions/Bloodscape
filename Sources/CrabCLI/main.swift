@@ -267,6 +267,7 @@ Usage:
   crab exec <tool> [key=value ...] [--json]
   crab repl [--idle-timeout <duration> | --no-idle-timeout]
                                          Interactive tool calls (default lease 60m)
+  crab status [--json]                   Is the browser running, and who holds the socket?
   crab doctor [--json] [--reclaim [--yes]]
                                          Diagnose the socket without taking it;
                                          --reclaim signals a confirmed crab holder
@@ -278,8 +279,12 @@ The browser accepts one client at a time; a second client is refused by name, no
 
 let replHelp = """
   tools                 list tool names
-  <tool> key=value ...  call a tool (values may not contain spaces)
+  <tool> key=value ...  call a tool
   quit                  leave the repl
+
+  Quote a value that contains spaces:
+    ask_user question="May I enable DevTools?" options='["Yes","No"]'
+  Double or single quotes both work; a backslash escapes a quote.
 """
 
 func printToolResult(_ text: String, isError: Bool, json: Bool) {
@@ -295,6 +300,19 @@ func printToolResult(_ text: String, isError: Bool, json: Bool) {
             FileHandle.standardError.write(Data((note + "\n").utf8))
         }
     }
+}
+
+/// `crab status` — the compact "is it running, and who holds it?" answer.
+///
+/// Same source and exit codes as `doctor`, and the same rule: it reads the files and never opens the
+/// socket, so it is safe to run while a repl owns the session being diagnosed.
+func runStatus(json: Bool) -> Never {
+    let report = AgentDoctorReport.inspect(
+        discoveryURL: AgentSurfaceDiscovery.defaultURL(),
+        statusURL: AgentStatus.defaultURL()
+    )
+    print(json ? report.jsonString() : report.statusText())
+    exit(report.exitCode)
 }
 
 /// `crab doctor` — read discovery and status without taking the socket slot.
@@ -475,24 +493,31 @@ case .repl(let idleTimeout):
                 break
             }
 
-            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-            guard let tool = parts.first else { continue }
-            switch CLIArguments.parsePairs(Array(parts.dropFirst())) {
+            // Quoted values keep their spaces, so `ask_user question="May I enable DevTools?"`
+            // works from the repl. Whitespace-only splitting made every natural question fail
+            // with "Argument 'I' is not key=value" (FIELD-NOTES-6 N1).
+            switch CLIArguments.tokenize(trimmed) {
             case .failure(let error):
                 FileHandle.standardError.write(Data(("crab: \(error.description)\n").utf8))
-            case .success(let arguments):
-                do {
-                    let result = try client.callTool(tool, arguments: arguments)
-                    if result.isError {
-                        FileHandle.standardError.write(Data(("crab: " + result.text + "\n").utf8))
-                    } else {
-                        print(ToolOutput.payload(from: result.text))
-                        if let note = ToolOutput.note(from: result.text) {
-                            FileHandle.standardError.write(Data((note + "\n").utf8))
+            case .success(let parts):
+                guard let tool = parts.first else { continue }
+                switch CLIArguments.parsePairs(Array(parts.dropFirst())) {
+                case .failure(let error):
+                    FileHandle.standardError.write(Data(("crab: \(error.description)\n").utf8))
+                case .success(let arguments):
+                    do {
+                        let result = try client.callTool(tool, arguments: arguments)
+                        if result.isError {
+                            FileHandle.standardError.write(Data(("crab: " + result.text + "\n").utf8))
+                        } else {
+                            print(ToolOutput.payload(from: result.text))
+                            if let note = ToolOutput.note(from: result.text) {
+                                FileHandle.standardError.write(Data((note + "\n").utf8))
+                            }
                         }
+                    } catch {
+                        FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
                     }
-                } catch {
-                    FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
                 }
             }
         }
@@ -500,4 +525,7 @@ case .repl(let idleTimeout):
 
 case .doctor(let json, let reclaim, let yes):
     runDoctor(json: json, reclaim: reclaim, yes: yes)
+
+case .status(let json):
+    runStatus(json: json)
 }
