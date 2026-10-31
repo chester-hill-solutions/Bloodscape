@@ -67,7 +67,7 @@ split came from. The evidence is in the repo.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **1719 tests (794 XCTest + 925 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **1723 tests (798 XCTest + 925 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -391,12 +391,13 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 1719 tests
+./scripts/check.sh                      # engine seam + build + 1723 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
 
 ./scripts/install-page-smoke.sh         # walks INSTALL.md against the bundle you just built
+./scripts/read-only-smoke.sh            # writer + read-only observer, denial and reclaim path
 
 # A separate preview bundle for native QA and real quit/relaunch verification:
 CRAB_CONFIGURATION=debug CRAB_BUNDLE_PATH=dist/CrabScape-Preview.app ./scripts/bundle.sh
@@ -440,6 +441,8 @@ crab exec get_field tab_id=si_… selector='textarea#model'
 crab repl                                 # interactive tool calls (60-minute idle lease)
 crab repl --idle-timeout 10m              # or --no-idle-timeout
 crab status                               # running? who holds the socket? (never takes it)
+crab exec --read-only list_tabs           # inspect while another client owns the writer
+crab repl --read-only                     # observer session (read:sidebar + read:page)
 crab doctor                               # who holds the socket, and how to get it back
 crab doctor --reclaim                     # SIGTERM a confirmed crab/crab-mcp holder
 
@@ -557,7 +560,7 @@ There is one command to run before believing anything:
 | [`RELEASE-THREAT-MODEL.md`](RELEASE-THREAT-MODEL.md) | The F5 release review gate: every endpoint, entitlement, network call and persisted field a release ships |
 | [`.plan/field-notes-5.md`](.plan/field-notes-5.md) | The WS-G task contracts and acceptance evidence derived from session 5 |
 | [`.plan/field-notes-6.md`](.plan/field-notes-6.md) | The WS-I triage: what session 6 found, what was already built, and what is deliberately deferred |
-| [`.plan/read-only-client.md`](.plan/read-only-client.md) | The I3 design: a second read-only socket, the one-writer property, and the tests required before it ships |
+| [`.plan/read-only-client.md`](.plan/read-only-client.md) | I3 as built: the second read-only socket, the one-writer property, the policy test, and the live evidence |
 | [`.plan/frames-oopif.md`](.plan/frames-oopif.md) | The S10 measurement: a cross-origin OOPIF is listed, script-reachable and clickable on the pinned CEF |
 | [`.plan/page-sessions.md`](.plan/page-sessions.md) | The per-page chat design: one durable session per page, explicit shared context, and the reclaim-policy change |
 | [`.plan/e1-controller-per-window.md`](.plan/e1-controller-per-window.md) | The E1 design note: one shared workspace, one controller per window, and the command-routing rules |

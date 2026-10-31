@@ -19,6 +19,43 @@ final class PolicyEngineTests: XCTestCase {
         SessionGrant(capabilities: Set(capabilities), profileID: agentProfile, transport: .stdio)
     }
 
+    /// The read-only socket's grant (FIELD-NOTES-6 N5) is only useful if it is *provably* unable to
+    /// change anything. This is the stop-condition from `.plan/read-only-client.md`: every tool whose
+    /// capability is in ``SessionGrant/mutating`` must be refused before dispatch.
+    func testObserverGrantCannotCallAnyMutatingTool() throws {
+        let observer = SessionGrant.observer(profileID: agentProfile, transport: .stdio)
+        var checked = 0
+
+        for tool in ToolCatalog.all {
+            let capability = try XCTUnwrap(
+                PolicyEngine.capability(forTool: tool.name),
+                "\(tool.name) declares no capability"
+            )
+            guard SessionGrant.mutating.contains(capability) else { continue }
+            checked += 1
+            let decision = engine.evaluate(
+                request(tool.name, capability, profile: agentProfile), grant: observer
+            )
+            if case .allow = decision {
+                XCTFail("the read-only observer was allowed to call \(tool.name)")
+            }
+        }
+
+        XCTAssertGreaterThan(checked, 10, "the catalogue's mutating tools were not exercised")
+    }
+
+    func testObserverGrantStillAllowsTheReadsItExistsFor() throws {
+        let observer = SessionGrant.observer(profileID: agentProfile, transport: .stdio)
+        for name in ["list_tabs", "get_tab", "get_page_text", "list_frames", "get_field"] {
+            let capability = try XCTUnwrap(PolicyEngine.capability(forTool: name))
+            let decision = engine.evaluate(request(name, capability, profile: agentProfile), grant: observer)
+            guard case .allow = decision else {
+                XCTFail("the read-only observer was refused \(name)")
+                continue
+            }
+        }
+    }
+
     private func request(
         _ tool: String,
         _ capability: SessionGrant.Capability,

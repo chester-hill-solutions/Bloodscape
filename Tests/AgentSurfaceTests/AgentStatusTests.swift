@@ -108,6 +108,22 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertTrue(text.contains("repair:"))
     }
 
+    func testStatusTextNamesAReadOnlyObserverBesideTheWriter() {
+        let discovery = AgentSurfaceDiscovery(
+            cdpAddress: "127.0.0.1", cdpPort: 0,
+            mcpSocketPath: "/tmp/crab/agent.sock",
+            readOnlySocketPath: "/tmp/crab/agent.sock.read",
+            pid: getpid(), startedAt: hostStart
+        )
+        var status = sampleStatus(client: sampleClient())
+        status.readOnlyClient = sampleClient()
+        let text = report(health: .healthy, status: status, discovery: discovery)
+            .statusText(now: hostStart.addingTimeInterval(120))
+
+        XCTAssertTrue(text.contains("client:    crab repl, pid 86659"))
+        XCTAssertTrue(text.contains("reader:    crab repl, pid 86659"))
+    }
+
     func testStatusTextDistinguishesNoBrowserFromStale() {
         let missing = report(health: .noBrowser, status: nil, discovery: nil)
             .statusText(now: hostStart)

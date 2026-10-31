@@ -585,6 +585,19 @@ unhealthy. It never opens the socket, so it is safe while a repl owns the sessio
 same `0/1/2/3` exit codes as `doctor`. `doctor` remains the diagnostic report; `status` is the
 question asked first.
 
+### The read-only observer socket
+
+The writer socket still accepts **one** client. Beside it the host binds `agent.sock.read`, published
+as `readOnlySocketPath` in `agent-surface.json` (mode `0600`, one observer at a time). Its session is
+fixed at accept to `read:sidebar` + `read:page` and holds none of the mutating capabilities, so
+`crab exec --read-only list_tabs` and `crab repl --read-only` can inspect the browser while a writer
+owns the session. It cannot act on a tab or page, ask the person, select a page session or change
+profile; `crab status` lists it as `reader:` with the kernel-reported pid, and a reader alone is
+healthy (`doctor` exit `0`), not contended.
+
+The separation is a property of the socket, not a flag the client sends: the writer's accept path is
+unchanged, and a read-only session never merges person approvals into its grant.
+
 `crab doctor [--json]` reads discovery and status **without connecting**, so it never takes the slot
 it diagnoses. Exit codes: `0` healthy, `1` no live browser, `2` socket contended/unavailable, `3`
 status missing/stale but the browser live. `crab doctor --reclaim [--yes]` signals only a

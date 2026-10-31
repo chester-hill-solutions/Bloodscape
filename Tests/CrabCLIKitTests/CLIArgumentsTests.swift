@@ -29,6 +29,17 @@ final class CLIArgumentsTests: XCTestCase {
         XCTAssertEqual(CLIArguments.parse(["mcp", "--write"]), .failure(.missingValue("--write")))
     }
 
+    func testReadOnlyAttachesToTheObserverSocket() {
+        XCTAssertEqual(
+            CLIArguments.parse(["exec", "list_tabs", "--read-only"]),
+            .success(.exec(tool: "list_tabs", arguments: [:], json: false, readOnly: true))
+        )
+        XCTAssertEqual(
+            CLIArguments.parse(["repl", "--read-only", "--idle-timeout", "5m"]),
+            .success(.repl(idleTimeout: 300, readOnly: true))
+        )
+    }
+
     func testStatusIsAReadOnlyAliasOfDoctor() {
         XCTAssertEqual(CLIArguments.parse(["status"]), .success(.status(json: false)))
         XCTAssertEqual(CLIArguments.parse(["status", "--json"]), .success(.status(json: true)))
@@ -76,7 +87,7 @@ final class CLIArgumentsTests: XCTestCase {
     func testExecParsesAToolAndItsArguments() {
         XCTAssertEqual(
             CLIArguments.parse(["exec", "get_tab", "tab_id=si_1", "--json"]),
-            .success(.exec(tool: "get_tab", arguments: ["tab_id": "si_1"], json: true))
+            .success(.exec(tool: "get_tab", arguments: ["tab_id": "si_1"], json: true, readOnly: false))
         )
     }
 
@@ -105,7 +116,7 @@ final class CLIArgumentsTests: XCTestCase {
     func testToolsAndRepl() {
         XCTAssertEqual(CLIArguments.parse(["tools"]), .success(.tools(json: false)))
         XCTAssertEqual(CLIArguments.parse(["tools", "--json"]), .success(.tools(json: true)))
-        XCTAssertEqual(CLIArguments.parse(["repl"]), .success(.repl(idleTimeout: 3600)))
+        XCTAssertEqual(CLIArguments.parse(["repl"]), .success(.repl(idleTimeout: 3600, readOnly: false)))
         XCTAssertEqual(CLIArguments.parse(["repl", "--json"]), .failure(.unexpectedFlag("--json")))
     }
 
@@ -113,18 +124,18 @@ final class CLIArgumentsTests: XCTestCase {
 
     func testReplAcceptsAnIdleTimeoutInSecondsMinutesOrHours() {
         XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "90"]),
-                       .success(.repl(idleTimeout: 90)))
+                       .success(.repl(idleTimeout: 90, readOnly: false)))
         XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "5m"]),
-                       .success(.repl(idleTimeout: 300)))
+                       .success(.repl(idleTimeout: 300, readOnly: false)))
         XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout=1h"]),
-                       .success(.repl(idleTimeout: 3600)))
+                       .success(.repl(idleTimeout: 3600, readOnly: false)))
         XCTAssertEqual(CLIArguments.parse(["repl", "--idle-timeout", "0.2s"]),
-                       .success(.repl(idleTimeout: 0.2)))
+                       .success(.repl(idleTimeout: 0.2, readOnly: false)))
     }
 
     func testReplCanExplicitlyDisableTheLease() {
         XCTAssertEqual(CLIArguments.parse(["repl", "--no-idle-timeout"]),
-                       .success(.repl(idleTimeout: nil)))
+                       .success(.repl(idleTimeout: nil, readOnly: false)))
     }
 
     func testReplRefusesAMalformedOrRepeatedTimeout() {

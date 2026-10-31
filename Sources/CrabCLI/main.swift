@@ -198,13 +198,26 @@ final class MCPClient {
     }
 }
 
-func connect(attempts: Int = 5, clientName: String = "crab-cli") -> MCPClient {
+func connect(attempts: Int = 5, clientName: String = "crab-cli", readOnly: Bool = false) -> MCPClient {
     let discovery = loadDiscovery()
     if kill(discovery.pid, 0) != 0 {
         fail("""
             \(discoveryURL.path) names pid \(discovery.pid), which is not running.
               That file is stale. Relaunch crab-browser.
             """)
+    }
+
+    let socketPath: String
+    if readOnly {
+        guard !discovery.readOnlySocketPath.isEmpty else {
+            fail("""
+                this browser does not publish a read-only socket, so `--read-only` cannot attach.
+                  Use `crab status` (which needs no socket) or run without `--read-only` when the writer slot is free.
+                """)
+        }
+        socketPath = discovery.readOnlySocketPath
+    } else {
+        socketPath = discovery.mcpSocketPath
     }
 
     // The browser accepts one client at a time and refuses the second by closing it. A refusal is
@@ -215,7 +228,7 @@ func connect(attempts: Int = 5, clientName: String = "crab-cli") -> MCPClient {
     var lastError: Error?
     for attempt in 1...attempts {
         do {
-            let client = try MCPClient(socketPath: discovery.mcpSocketPath, clientName: clientName)
+            let client = try MCPClient(socketPath: socketPath, clientName: clientName)
             try client.initialize()
             return client
         } catch {
@@ -223,18 +236,26 @@ func connect(attempts: Int = 5, clientName: String = "crab-cli") -> MCPClient {
                 // Name the holder when this build publishes status. A stale record must not accuse
                 // a process that is not holding *this* socket, so the host pid is cross-checked;
                 // when there is no trustworthy record, the older message is kept unchanged.
-                if let status = AgentStatus.load(from: AgentStatus.defaultURL()),
+                if !readOnly,
+                   let status = AgentStatus.load(from: AgentStatus.defaultURL()),
                    let holder = status.holderRefusalMessage(
-                       socketPath: discovery.mcpSocketPath,
+                       socketPath: socketPath,
                        expectedHostPID: discovery.pid
                    ) {
                     fail(holder)
+                }
+                if readOnly {
+                    fail("""
+                        the browser is already serving a read-only client; it accepts one at a time.
+                          Close that client and retry. The writer session is unaffected.
+                          Socket: \(socketPath)
+                        """)
                 }
                 fail("""
                     the browser is already serving another client — it accepts one connection at a time.
                       That is almost always a `crab-mcp` bridge (or another `crab`) holding the socket.
                       Close that client and retry; the browser does not need to be relaunched.
-                      Socket: \(discovery.mcpSocketPath)
+                      Socket: \(socketPath)
                     """)
             }
             lastError = error
@@ -264,9 +285,12 @@ Usage:
   crab version
   crab mcp [--write <path>]              Print or write an mcp.json fragment
   crab tools [--json]                    List the tool catalogue
-  crab exec <tool> [key=value ...] [--json]
-  crab repl [--idle-timeout <duration> | --no-idle-timeout]
-                                         Interactive tool calls (default lease 60m)
+  crab exec <tool> [key=value ...] [--json] [--read-only]
+                                         One call; --read-only uses the observer socket
+                                         even while another client owns the writer
+  crab repl [--idle-timeout <duration> | --no-idle-timeout] [--read-only]
+                                         Interactive tool calls (default lease 60m);
+                                         --read-only attaches to the observer socket
   crab status [--json]                   Is the browser running, and who holds the socket?
   crab doctor [--json] [--reclaim [--yes]]
                                          Diagnose the socket without taking it;
@@ -436,8 +460,11 @@ case .tools(let json):
         fail("\(error)", code: 1)
     }
 
-case .exec(let tool, let arguments, let json):
-    let client = connect(clientName: "crab exec")
+case .exec(let tool, let arguments, let json, let readOnly):
+    let client = connect(
+        clientName: readOnly ? "crab exec (read-only)" : "crab exec",
+        readOnly: readOnly
+    )
     do {
         let result = try client.callTool(tool, arguments: arguments)
         printToolResult(result.text, isError: result.isError, json: json)
@@ -445,13 +472,16 @@ case .exec(let tool, let arguments, let json):
         fail("\(error)", code: 1)
     }
 
-case .repl(let idleTimeout):
+case .repl(let idleTimeout, let readOnly):
     // A FIFO nobody writes can never produce a line, and would hold the single client slot until
     // killed. Refuse before connecting, so the socket remains free.
     if let reason = ReplInput.refuseReason() {
         fail(reason)
     }
-    let client = connect(clientName: "crab repl")
+    let client = connect(
+        clientName: readOnly ? "crab repl (read-only)" : "crab repl",
+        readOnly: readOnly
+    )
     FileHandle.standardError.write(Data("crab repl — type 'help', 'tools', or 'quit'.\n".utf8))
     if let idleTimeout {
         FileHandle.standardError.write(Data(

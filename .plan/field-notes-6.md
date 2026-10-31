@@ -1,6 +1,6 @@
 # Field notes 6 — remediation plan
 
-Status: **I1–I2 landed 2026-10-31; I3 is a design, I4 deferred.** Source:
+Status: **I1–I3 landed 2026-10-31; I4 deferred.** Source:
 [`FIELD-NOTES-6.md`](../FIELD-NOTES-6.md) — two days of real campaign work in NGP VAN and HubSpot,
 driven over CDP because no MCP client attached and a durable `crab repl` held the single slot.
 
@@ -33,13 +33,13 @@ workstream is **WS-I** in [`MASTER-PLAN.md`](../MASTER-PLAN.md).
 | **N2** OOPIF has no verb | **Already built (S8–S10); document it.** `list_frames`, `frame_id` on `get_page_text`/`get_dom_outline`/`get_element_handles`/`get_field`/`set_field`/`wait_for_selector`, and frame handles. | `scripts/frame-smoke.sh` on the current bundle: 3 frames, correct parentage, cross-origin text differs, cross-origin field write round-trips, cross-origin handle click lands. |
 | **N3** no `crab status` | **I2 — built.** `crab status [--json]` prints health, browser pid/start age, socket path/mode, holder name/pid, CDP address/port and a repair line only when unhealthy. Same file reads and exit codes as `doctor`; it never opens the socket. | Live output below; unit tests for the healthy, held and no-browser forms. |
 | **N4** person contract degraded | **Addressed by I1 plus the existing `ask_user`.** A login request is now a quoted question from the repl. The browser still cannot know a site logged out; that is a page fact, not browser state. | No new code; the docs point at the quoted form. |
-| **N5** one writer excludes read-only diagnosis | **I3 — design only.** A second *read-only* connection is a real change to the single-client boundary, not a flag. See §3. | `.plan/read-only-client.md`. |
+| **N5** one writer excludes read-only diagnosis | **I3 — built.** A second socket `agent.sock.read` with a fixed `read:sidebar` + `read:page` grant; `crab exec --read-only` / `crab repl --read-only`; status names the reader. | Policy tests refuse every mutating tool; live writer + reader, denial, status, reader-only health and writer-kill all verified. `.plan/read-only-client.md`. |
 | **N6** full-page screenshot missing | **Already built (S11); document it.** | `scripts/fullpage-smoke.sh` on the current bundle: 2100 px page captured at 2121; 30 000 px page clamped to 16 000 and marked truncated; `innerHeight` restored to 768. |
 | **N7** no account identity | **I4 — deferred.** "Which portal is this tab?" is site-specific. A guessed identity is worse than none (acting in the wrong ad account). The surface exposes tab/profile/space identity today; site identity needs a declared provider, not a heuristic. | No build until a provider or a page-declared marker exists. |
 
 ---
 
-## 3. I3 — the read-only second client
+## 3. I3 — the read-only second client (built)
 
 The single-client rule is a **safety property**, not an implementation detail: one writer means one
 session owns the tabs, one grant, one audit trail, and no second agent racing a click. A read-only

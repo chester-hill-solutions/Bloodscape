@@ -167,6 +167,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
     private let statusLock = NSLock()
     private var stdioStatus: StdioStatus?
+    private var readOnlyStatus: StdioStatus?
     /// Last request per transport session, so `last_request_at` is a fact rather than a guess.
     private var requestTimes: [String: Date] = [:]
     /// Set by `stop()` so a queued publish cannot outlive the host and log a failure against a
@@ -236,6 +237,18 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private let identity: MCPServer.Identity
     private let queue = DispatchQueue(label: "crab.agent-surface")
     private var listener: UnixSocketListener?
+    /// The second, read-only listener (FIELD-NOTES-6 N5). Nil when it failed to bind; the writer
+    /// socket keeps working in that case, and the discovery file simply omits the path.
+    private var readListener: UnixSocketListener?
+    public private(set) var readOnlySocketPath: String?
+
+    private struct ReadOnlyClient {
+        var sessionID: String
+        var channel: UnixSocketChannel
+        var server: MCPServer
+    }
+    private let readOnlyLock = NSLock()
+    private var readOnlyClient: ReadOnlyClient?
 
     /// The socket path actually used, after the length fallback.
     public private(set) var socketPath: String = ""
@@ -354,6 +367,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             log("agent surface unavailable: \(error)")
         }
 
+        // The read-only sibling. Its failure is not the writer's failure: a browser that can serve an
+        // agent but not a second reader is still a browser, and the discovery file says so by leaving
+        // `readOnlySocketPath` empty.
+        let readPath = chooseReadOnlySocketPath(primary: path)
+        do {
+            let listener = try UnixSocketListener(path: readPath, queue: queue) { [weak self] channel in
+                self?.acceptReadOnly(channel)
+            }
+            listener.start()
+            readListener = listener
+            readOnlySocketPath = readPath
+            AppLog.agent.notice("read-only listener ready")
+        } catch {
+            log("read-only agent surface unavailable: \(error)")
+            readOnlySocketPath = nil
+        }
+
         if configuration.agentHTTPEnabled {
             startAgentHTTP()
         }
@@ -371,6 +401,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         _ = disconnectAllAgentClients()
         listener?.stop()
         listener = nil
+        readListener?.stop()
+        readListener = nil
+        readOnlySocketPath = nil
         stopAgentHTTP()
         // Let a status or discovery write already on the queue finish before the caller removes the
         // support directory. Without this, teardown races the writer and logs a spurious failure.
@@ -496,10 +529,17 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             events.unsubscribe(sessionID: client.sessionID)
             client.channel.close()
         }
-        let ended = (httpServer?.disconnectAllClients() ?? 0) + (client == nil ? 0 : 1)
-        if client != nil {
+        let reader = removeReadOnlyClient()
+        if let reader {
+            sessionDidEnd(id: reader.sessionID)
+            reader.channel.close()
+        }
+        let ended = (httpServer?.disconnectAllClients() ?? 0)
+            + (client == nil ? 0 : 1) + (reader == nil ? 0 : 1)
+        if client != nil || reader != nil {
             statusLock.lock()
             stdioStatus = nil
+            readOnlyStatus = nil
             requestTimes.removeAll()
             statusLock.unlock()
             publishStatusAsync()
@@ -509,7 +549,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     public var liveAgentSessionCount: Int {
-        (httpServer?.liveSessionIDs.count ?? 0) + (isClientConnected ? 1 : 0)
+        (httpServer?.liveSessionIDs.count ?? 0)
+            + (isClientConnected ? 1 : 0)
+            + (isReadOnlyClientConnected ? 1 : 0)
+    }
+
+    public var isReadOnlyClientConnected: Bool {
+        readOnlyLock.lock(); defer { readOnlyLock.unlock() }
+        return readOnlyClient != nil
     }
 
     // MARK: Connections
@@ -586,6 +633,100 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         onStatusChange?()
     }
 
+    /// Accepts the optional second, **read-only** connection.
+    ///
+    /// It is a separate socket, not a second connection on the writer's socket: the one-writer rule
+    /// stays a property of the socket rather than a flag a client sends. This session is fixed to
+    /// ``SessionGrant/observer`` at accept, so it can read the model and pages and can change nothing.
+    private func acceptReadOnly(_ channel: UnixSocketChannel) {
+        readOnlyLock.lock()
+        let occupied = readOnlyClient != nil
+        readOnlyLock.unlock()
+        guard !occupied else {
+            log("a read-only client is already connected; refusing the second")
+            channel.close()
+            return
+        }
+
+        let sessionID = AgentSessionRegistry.mintID()
+        let server = MCPServer(identity: identity, tools: ToolCatalog.all) { [weak self] name, arguments in
+            try self?.call(
+                name, arguments: arguments, transport: .stdio, sessionID: sessionID,
+                requiresInitializedSession: true, readOnly: true
+            ) ?? "{}"
+        }
+        server.onInitialize = { [weak self] clientName in
+            guard let self else { return }
+            self.setReadOnlyStatusName(clientName, sessionID: sessionID)
+            self.sessionDidInitialize(
+                id: sessionID, name: clientName, transport: .stdio, readOnly: true
+            ) { [weak self] in
+                self?.readOnlySessionIsConnected(sessionID) == true
+            }
+            self.publishStatusAsync()
+        }
+        server.attach(channel)
+
+        let transportClosed = channel.onClose
+        channel.onClose = { [weak self] in
+            transportClosed?()
+            self?.readOnlyClientDisconnected(sessionID: sessionID)
+        }
+
+        readOnlyLock.lock()
+        let mayRegister = readOnlyClient == nil
+        if mayRegister {
+            readOnlyClient = ReadOnlyClient(sessionID: sessionID, channel: channel, server: server)
+        }
+        readOnlyLock.unlock()
+        guard mayRegister else {
+            channel.close()
+            return
+        }
+        statusLock.lock()
+        readOnlyStatus = StdioStatus(
+            sessionID: sessionID, peer: channel.peerIdentity, connectedAt: Date(), name: nil
+        )
+        statusLock.unlock()
+        publishStatusAsync()
+        onStatusChange?()
+    }
+
+    private func readOnlySessionIsConnected(_ id: String) -> Bool {
+        readOnlyLock.lock(); defer { readOnlyLock.unlock() }
+        return readOnlyClient?.sessionID == id
+    }
+
+    private func setReadOnlyStatusName(_ name: String?, sessionID: String) {
+        statusLock.lock()
+        if readOnlyStatus?.sessionID == sessionID {
+            readOnlyStatus?.name = name.map { AgentStatus.displayName($0) }
+        }
+        statusLock.unlock()
+    }
+
+    private func removeReadOnlyClient() -> ReadOnlyClient? {
+        readOnlyLock.lock(); defer { readOnlyLock.unlock() }
+        let client = readOnlyClient
+        readOnlyClient = nil
+        return client
+    }
+
+    private func readOnlyClientDisconnected(sessionID expectedID: String) {
+        readOnlyLock.lock()
+        let removed = readOnlyClient?.sessionID == expectedID ? readOnlyClient : nil
+        if removed != nil { readOnlyClient = nil }
+        readOnlyLock.unlock()
+        guard removed != nil else { return }
+
+        sessionDidEnd(id: expectedID)
+        statusLock.lock()
+        readOnlyStatus = nil
+        statusLock.unlock()
+        publishStatusAsync()
+        onStatusChange?()
+    }
+
     /// Records the client's self-chosen name at `initialize`. The name is untrusted display text;
     /// the status record sanitises it, and the kernel-reported peer identity is the part a reclaim
     /// decision is allowed to rely on.
@@ -642,7 +783,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         arguments rawArguments: [String: String],
         transport: SessionGrant.Transport,
         sessionID: String,
-        requiresInitializedSession: Bool = false
+        requiresInitializedSession: Bool = false,
+        readOnly: Bool = false
     ) throws -> String {
         // The catalogue validates — this function must not re-implement it, and originally did.
         // `tools/list` advertises an `inputSchema`; if the server does not enforce it then the schema
@@ -692,7 +834,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 throw error
             }
             let result = try AgentOperationContext.$current.withValue(context) {
-                try perform(name, arguments: arguments, state: state, transport: transport, sessionID: sessionID)
+                try perform(
+                    name, arguments: arguments, state: state, transport: transport,
+                    sessionID: sessionID, readOnly: readOnly
+                )
             }
             let encoded = try MCPToolWire.text(result)
             reportEnd(
@@ -720,7 +865,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         arguments: [String: String],
         state: AgentSurfaceState,
         transport: SessionGrant.Transport,
-        sessionID: String
+        sessionID: String,
+        readOnly: Bool = false
     ) throws -> ToolResult {
         // --- L0: authorize before anything happens ------------------------------------------------
         guard let baseCapability = PolicyEngine.capability(forTool: name) else {
@@ -759,12 +905,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // a call naming only a `tab_id` carried no profile at all and the rule never ran. The engine
         // was correct the whole time; the *wiring* was inverted, and `PolicyEngineTests` could not
         // see it because they build the grant themselves. See `SECURITY-REVIEW.md` SR-1.
-        let baseGrant = try Self.sessionGrant(for: state, transport: transport)
+        let baseGrant = try Self.sessionGrant(
+            for: state, transport: transport, readOnly: readOnly
+        )
         // A capability the person approved **into this session** is part of its grant from then on.
         // Merged here rather than kept as a second grant: `sessionGrant` stays the one place a grant
         // is *shaped*, and an approval only adds to the capabilities it already chose.
+        //
+        // A read-only session never merges approvals: it cannot call `request_permission` (that is
+        // `ask:user`, which it does not hold), and even a stale approval from a reused id must not
+        // turn the observer into a writer.
         let grant = SessionGrant(
-            capabilities: baseGrant.capabilities.union(sessions.approvedCapabilities(for: sessionID)),
+            capabilities: readOnly
+                ? baseGrant.capabilities
+                : baseGrant.capabilities.union(sessions.approvedCapabilities(for: sessionID)),
             profileID: Self.sharedCallProfile(tool: name, arguments: arguments) ?? baseGrant.profileID,
             transport: baseGrant.transport
         )
@@ -884,12 +1038,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// reach the user's logged-in identity is the one outcome locked decision 4 forbids.
     static func sessionGrant(
         for state: AgentSurfaceState,
-        transport: SessionGrant.Transport
+        transport: SessionGrant.Transport,
+        readOnly: Bool = false
     ) throws -> SessionGrant {
         guard let agentProfileID = state.workspace.agentProfileID else {
             throw ToolCallError.noAgentProfile
         }
-        return SessionGrant.acting(profileID: agentProfileID, transport: transport)
+        return readOnly
+            ? SessionGrant.observer(profileID: agentProfileID, transport: transport)
+            : SessionGrant.acting(profileID: agentProfileID, transport: transport)
     }
 
     /// The profile a call targets, resolved from the **model** by the id it names.
@@ -2077,12 +2234,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// Opened here rather than at `accept` because this is the first moment the client has a name: a
     /// session the person cannot name is a session the activity list cannot usefully show, and the
     /// contract has no "rename" call — so the alternative would be announcing it twice for one id.
-    private func sessionDidInitialize(id: String, name: String?, transport: SessionGrant.Transport,
-                                      isConnected: @Sendable () -> Bool) {
+    private func sessionDidInitialize(
+        id: String, name: String?, transport: SessionGrant.Transport,
+        readOnly: Bool = false,
+        isConnected: @Sendable () -> Bool
+    ) {
         // Initialization and the person's disconnect control meet on the main actor. A delayed
         // initialize callback may not resurrect a connection that was stopped while it queued.
         if !Thread.isMainThread {
-            DispatchQueue.main.sync { sessionDidInitialize(id: id, name: name, transport: transport, isConnected: isConnected) }
+            DispatchQueue.main.sync {
+                sessionDidInitialize(
+                    id: id, name: name, transport: transport, readOnly: readOnly,
+                    isConnected: isConnected
+                )
+            }
             return
         }
         guard isConnected() else { return }
@@ -2093,7 +2258,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
         let resolvedName = name ?? "Agent"
         let startedAt = Date()
-        guard sessions.open(id: id, name: resolvedName, profileID: profileID, startedAt: startedAt, transport: transport) else {
+        guard sessions.open(
+            id: id, name: resolvedName, profileID: profileID, startedAt: startedAt,
+            transport: transport, readOnly: readOnly
+        ) else {
             return
         }
         let info = AgentSessionInfo(
@@ -2310,6 +2478,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     // MARK: Discovery
 
+    /// The read-only socket sits beside the writer's socket, with the same 104-byte path limit.
+    private func chooseReadOnlySocketPath(primary: String) -> String {
+        let preferred = primary + ".read"
+        if preferred.utf8.count <= 100 { return preferred }
+        return FileManager.default.temporaryDirectory
+            .appendingPathComponent("crab-\(getuid())-read.sock").path
+    }
+
     private func chooseSocketPath() -> String {
         if let override = configuration.socketPath { return override }
         let preferred = configuration.supportDirectory
@@ -2416,6 +2592,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func makeStatus() -> AgentStatus {
         statusLock.lock()
         let stdio = stdioStatus
+        let readOnly = readOnlyStatus
         let requestTimes = self.requestTimes
         statusLock.unlock()
 
@@ -2436,6 +2613,24 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 lastRequestAt: requestTimes[stdio.sessionID],
                 capabilities: granted.capabilities.map(\.rawValue).sorted(),
                 readOnly: granted.isReadOnly
+            )
+        }
+
+        var readOnlyClient: AgentStatus.StdioClient?
+        if let readOnly {
+            let session = sessions.session(for: readOnly.sessionID)
+            let granted = Self.capabilities(for: session, registry: sessions)
+            readOnlyClient = AgentStatus.StdioClient(
+                sessionID: readOnly.sessionID,
+                name: readOnly.name,
+                transport: "stdio-readonly",
+                peerPid: readOnly.peer?.pid,
+                peerExecutable: readOnly.peer?.executable,
+                peerStartedAt: readOnly.peer?.startedAt,
+                connectedAt: readOnly.connectedAt,
+                lastRequestAt: requestTimes[readOnly.sessionID],
+                capabilities: granted.capabilities.map(\.rawValue).sorted(),
+                readOnly: true
             )
         }
 
@@ -2463,6 +2658,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 inode: facts.inode
             ),
             stdioClient: stdioClient,
+            readOnlyClient: readOnlyClient,
             http: .init(
                 listening: isAgentHTTPListening,
                 port: agentHTTPPort,
@@ -2483,8 +2679,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         registry: AgentSessionRegistry
     ) -> (capabilities: Set<SessionGrant.Capability>, isReadOnly: Bool) {
         guard let session else { return ([], true) }
-        let base = SessionGrant.acting(profileID: session.profileID, transport: session.transport)
-        let capabilities = base.capabilities.union(registry.approvedCapabilities(for: session.id))
+        let base = session.readOnly
+            ? SessionGrant.observer(profileID: session.profileID, transport: session.transport)
+            : SessionGrant.acting(profileID: session.profileID, transport: session.transport)
+        // An observer never inherits approvals: it cannot ask for one, and a stale record must not
+        // be able to widen the read-only socket into a writer.
+        let capabilities = session.readOnly
+            ? base.capabilities
+            : base.capabilities.union(registry.approvedCapabilities(for: session.id))
         return (capabilities, capabilities.isDisjoint(with: SessionGrant.mutating))
     }
 
@@ -2506,6 +2708,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             // would be a worse lie than publishing none.
             cdpPort: resolvedCDPPort,
             mcpSocketPath: socketPath,
+            // Empty when the read-only listener failed to bind. A client must then use the writer
+            // socket or `crab status`, rather than guess a path.
+            readOnlySocketPath: readOnlySocketPath ?? "",
             // Only ever loopback: a non-loopback bind is refused outright (§4 S7), so the address is
             // a fact about the design rather than something to discover.
             agentHTTPAddress: isAgentHTTPListening ? "127.0.0.1" : "",

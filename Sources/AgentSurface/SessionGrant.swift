@@ -79,6 +79,16 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         SessionGrant(capabilities: [.readSidebar], profileID: profileID, transport: transport)
     }
 
+    /// A **second, read-only observer** beside the one writer (FIELD-NOTES-6 N5).
+    ///
+    /// It holds the browser-model reads and the page reads, and deliberately none of ``mutating``:
+    /// no tab verbs, no page input, no person conversation, no profile change. The read-only socket
+    /// exists so a session that already owns the writer slot can still be inspected; it is not a
+    /// second agent that happens to be quiet.
+    public static func observer(profileID: EngineProfileID, transport: Transport) -> SessionGrant {
+        SessionGrant(capabilities: [.readSidebar, .readPage], profileID: profileID, transport: transport)
+    }
+
     /// The first grant that can **change** the user's browser, rather than only read it.
     ///
     /// Every grant before this one was a read, and a session holding ``Capability/readSidebar`` could

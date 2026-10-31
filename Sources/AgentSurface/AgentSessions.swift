@@ -32,6 +32,9 @@ final class AgentSessionRegistry: @unchecked Sendable {
         var profileID: EngineProfileID
         var startedAt: Date
         var transport: SessionGrant.Transport
+        /// True for a session accepted on the read-only socket. Its grant is ``SessionGrant/observer``
+        /// and it can never become a writer: the flag is fixed at accept, not chosen by the client.
+        var readOnly: Bool = false
     }
 
     private let lock = NSLock()
@@ -57,7 +60,7 @@ final class AgentSessionRegistry: @unchecked Sendable {
     /// Records a session as open. Returns `false` when it already was, so a client that re-sends
     /// `initialize` does not make the person see a second session appear for the same connection.
     func open(id: String, name: String, profileID: EngineProfileID, startedAt: Date,
-              transport: SessionGrant.Transport = .stdio) -> Bool {
+              transport: SessionGrant.Transport = .stdio, readOnly: Bool = false) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard records[id] == nil else { return false }
         records[id] = Session(
@@ -65,7 +68,8 @@ final class AgentSessionRegistry: @unchecked Sendable {
             name: name,
             profileID: profileID,
             startedAt: startedAt,
-            transport: transport
+            transport: transport,
+            readOnly: readOnly
         )
         return true
     }

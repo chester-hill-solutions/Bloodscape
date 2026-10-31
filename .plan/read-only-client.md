@@ -1,8 +1,17 @@
 # Read-only second client — design note (I3)
 
-Status: **design, not built.** Source: FIELD-NOTES-6 N5 — a durable `crab repl` holds the single
+Status: **built 2026-10-31.** Source: FIELD-NOTES-6 N5 — a durable `crab repl` holds the single
 client slot, so `crab exec capabilities`, `list_tabs` or `get_cooperation` are refused exactly when
 someone needs them to diagnose the session, and `--reclaim` would kill the session being diagnosed.
+
+Built as the recommended second socket: `agent.sock.read`, published as `readOnlySocketPath`, one
+observer, fixed to `SessionGrant.observer` (`read:sidebar` + `read:page`). `crab exec --read-only`
+and `crab repl --read-only` attach there; `crab status` names it as `reader:`. The writer's accept
+path and one-writer rule are unchanged, and an observer never merges approvals. Live evidence:
+a reader listed tabs while a writer repl held the slot; `open_tab` was denied with
+`needs 'act:tabs(own)'`; status named both; a reader alone was healthy (`doctor` 0); killing the
+writer left the reader working. The whole walk is `scripts/read-only-smoke.sh`, which prints
+`READ-ONLY OBSERVER PASSED` against a bundle.
 
 ## The property to preserve
 
@@ -38,6 +47,10 @@ auditable. The second socket costs one path and keeps "one writer" a property of
 a flag a client sends.
 
 ## Tests that must exist before it ships
+
+**Status:** 1 is `PolicyEngineTests.testObserverGrantCannotCallAnyMutatingTool` and
+`…StillAllowsTheReadsItExistsFor`; 2–5 were exercised live against a scratch bundle on 2026-10-31
+(writer + reader, status naming both, reader-only healthy, writer killed while the reader stayed).
 
 1. A read-only session is refused every mutating tool **before dispatch** (policy test over the
    catalogue, not a UI check).

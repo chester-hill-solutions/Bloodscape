@@ -238,6 +238,12 @@ public struct AgentDoctorReport: Sendable, Equatable {
             lines.append("client:    none")
         }
 
+        if let reader = status?.readOnlyClient {
+            lines.append("reader:    \(reader.name.map { AgentStatus.displayName($0) } ?? "unnamed")"
+                + (reader.peerPid.map { ", pid \($0)" } ?? ", pid unknown")
+                + " (read-only)")
+        }
+
         if let http = status?.http {
             if http.listening {
                 lines.append("http:      listening on 127.0.0.1:\(http.port), "
@@ -299,6 +305,11 @@ public struct AgentDoctorReport: Sendable, Equatable {
             lines.append("client:    none")
         }
 
+        if let reader = status?.readOnlyClient {
+            let name = reader.name.map { AgentStatus.displayName($0) } ?? "unnamed"
+            lines.append("reader:    \(name), pid \(reader.peerPid.map { String($0) } ?? "unknown")")
+        }
+
         if let cdp = status?.cdp {
             lines.append(cdp.enabled
                 ? "cdp:       on \(cdp.address):\(cdp.port)"
@@ -344,6 +355,19 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 "session_id": client.sessionID,
                 "capabilities": client.capabilities,
                 "read_only": client.readOnly,
+            ] as [String: Any]
+        }
+        if let reader = status?.readOnlyClient {
+            object["read_only_client"] = [
+                "name": reader.name ?? NSNull(),
+                "pid": reader.peerPid ?? NSNull(),
+                "executable": reader.peerExecutable ?? NSNull(),
+                "connected_at": Self.iso(reader.connectedAt),
+                "last_request_at": reader.lastRequestAt.map(Self.iso) ?? NSNull(),
+                "transport": reader.transport,
+                "session_id": reader.sessionID,
+                "capabilities": reader.capabilities,
+                "read_only": reader.readOnly,
             ] as [String: Any]
         }
         if let data = try? JSONSerialization.data(

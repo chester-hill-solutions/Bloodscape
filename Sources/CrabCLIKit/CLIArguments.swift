@@ -10,7 +10,11 @@ public enum CLICommand: Equatable, Sendable {
     /// Print (or write) an `mcp.json` fragment pointing at `crab-mcp`.
     case mcp(writePath: String?)
     /// One `tools/call`.
-    case exec(tool: String, arguments: [String: String], json: Bool)
+    ///
+    /// `readOnly` attaches to the separate read-only socket instead of the writer's socket, so it
+    /// works while another client owns the session (FIELD-NOTES-6 N5). The host, not this flag,
+    /// decides what a read-only session may do.
+    case exec(tool: String, arguments: [String: String], json: Bool, readOnly: Bool)
     /// `tools/list`.
     case tools(json: Bool)
     /// Interactive `tools/call`.
@@ -18,7 +22,7 @@ public enum CLICommand: Equatable, Sendable {
     /// `idleTimeout` is the lease: `nil` means explicitly no timeout. The default is 60 minutes,
     /// applied by the executable rather than by the parser, so the parser's value is exactly what
     /// the command line said.
-    case repl(idleTimeout: TimeInterval?)
+    case repl(idleTimeout: TimeInterval?, readOnly: Bool)
     /// Read discovery and status without taking the socket slot.
     case doctor(json: Bool, reclaim: Bool, yes: Bool)
     /// The compact "is it running, and who holds it?" answer. Same source as `doctor`, no slot.
@@ -191,11 +195,14 @@ public enum CLIArguments {
     private static func parseExec(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
         var tool: String?
         var json = false
+        var readOnly = false
         var pairs: [String] = []
 
         for argument in arguments {
             if argument == "--json" {
                 json = true
+            } else if argument == "--read-only" {
+                readOnly = true
             } else if argument.hasPrefix("--") {
                 return .failure(.unexpectedFlag(argument))
             } else if tool == nil {
@@ -206,7 +213,9 @@ public enum CLIArguments {
         }
 
         guard let tool else { return .failure(.missingTool) }
-        return parsePairs(pairs).map { .exec(tool: tool, arguments: $0, json: json) }
+        return parsePairs(pairs).map {
+            .exec(tool: tool, arguments: $0, json: json, readOnly: readOnly)
+        }
     }
 
     private static func parseTools(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
@@ -225,10 +234,14 @@ public enum CLIArguments {
     private static func parseRepl(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
         var timeout: TimeInterval? = 60 * 60
         var sawTimeout = false
+        var readOnly = false
         var index = 0
         while index < arguments.count {
             let argument = arguments[index]
             switch argument {
+            case "--read-only":
+                readOnly = true
+                index += 1
             case "--no-idle-timeout":
                 guard !sawTimeout else { return .failure(.duplicateArgument("--idle-timeout")) }
                 timeout = nil
@@ -260,7 +273,7 @@ public enum CLIArguments {
                 }
             }
         }
-        return .success(.repl(idleTimeout: timeout))
+        return .success(.repl(idleTimeout: timeout, readOnly: readOnly))
     }
 
     /// `crab doctor [--json] [--reclaim [--yes]]`.

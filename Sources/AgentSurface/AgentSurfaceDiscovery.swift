@@ -34,6 +34,12 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
     public var cdpPort: Int
     /// Absolute path of the socket the agent surface listens on.
     public var mcpSocketPath: String
+    /// Absolute path of the **read-only** socket, or `""` when this build does not serve one.
+    ///
+    /// A second, read-only connection lets a person or agent inspect the browser while the writer
+    /// holds `mcpSocketPath` (FIELD-NOTES-6 N5). It carries `read:sidebar` and `read:page` and none of
+    /// the mutating capabilities; it is not a second writer.
+    public var readOnlySocketPath: String
     /// The address the **agent HTTP** listener bound, or `""` when it is not running. Only ever
     /// `127.0.0.1`: a non-loopback bind is refused outright (§4 S7).
     public var agentHTTPAddress: String
@@ -54,6 +60,7 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
         cdpAddress: String,
         cdpPort: Int,
         mcpSocketPath: String,
+        readOnlySocketPath: String = "",
         agentHTTPAddress: String = "",
         agentHTTPPort: Int = 0,
         agentHTTPListening: Bool = false,
@@ -63,6 +70,7 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
         self.cdpAddress = cdpAddress
         self.cdpPort = cdpPort
         self.mcpSocketPath = mcpSocketPath
+        self.readOnlySocketPath = readOnlySocketPath
         self.agentHTTPAddress = agentHTTPAddress
         self.agentHTTPPort = agentHTTPPort
         self.agentHTTPListening = agentHTTPListening
@@ -80,6 +88,7 @@ public struct AgentSurfaceDiscovery: Codable, Sendable, Equatable {
         cdpAddress = try container.decode(String.self, forKey: .cdpAddress)
         cdpPort = try container.decode(Int.self, forKey: .cdpPort)
         mcpSocketPath = try container.decode(String.self, forKey: .mcpSocketPath)
+        readOnlySocketPath = try container.decodeIfPresent(String.self, forKey: .readOnlySocketPath) ?? ""
         agentHTTPAddress = try container.decodeIfPresent(String.self, forKey: .agentHTTPAddress) ?? ""
         agentHTTPPort = try container.decodeIfPresent(Int.self, forKey: .agentHTTPPort) ?? 0
         agentHTTPListening = try container.decodeIfPresent(Bool.self, forKey: .agentHTTPListening) ?? false

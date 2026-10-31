@@ -12,6 +12,9 @@ Reviewed: 2026-10-29
   `Authorization: Bearer <token>`, and is off unless `CRAB_AGENT_HTTP` or the setting asks for it.
 - `agent.sock` — the stdio MCP socket. Mode `0600`, one client at a time, with a visible holder and
   `crab doctor --reclaim` for a stale client.
+- `agent.sock.read` — the read-only observer socket. Mode `0600`, one client, fixed to
+  `read:sidebar` + `read:page` and none of the mutating capabilities; it is a second reader, never a
+  second writer.
 - CDP — loopback only, **off by default**, unauthenticated. When on, the Agent section and
   `capabilities.unmediated_devtools` say the path is unmediated and unaudited.
 - Update feed — an HTTPS JSON document configured by `CRAB_UPDATE_FEED_URL`; fetched only after the

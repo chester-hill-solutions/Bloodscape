@@ -211,6 +211,9 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     public var host: Host
     public var listener: Listener
     public var stdioClient: StdioClient?
+    /// The optional second, read-only connection (FIELD-NOTES-6 N5). At most one, and it never holds
+    /// a mutating capability; it exists so a writer can be diagnosed without being disconnected.
+    public var readOnlyClient: StdioClient?
     public var http: HTTP
     public var cdp: CDP
 
@@ -219,6 +222,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         host: Host,
         listener: Listener,
         stdioClient: StdioClient? = nil,
+        readOnlyClient: StdioClient? = nil,
         http: HTTP,
         cdp: CDP
     ) {
@@ -226,6 +230,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         self.host = host
         self.listener = listener
         self.stdioClient = stdioClient
+        self.readOnlyClient = readOnlyClient
         self.http = http
         self.cdp = cdp
     }
@@ -235,6 +240,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         case host
         case listener
         case stdioClient = "stdio_client"
+        case readOnlyClient = "read_only_client"
         case http
         case cdp
     }
@@ -248,6 +254,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         host = try container.decode(Host.self, forKey: .host)
         listener = try container.decode(Listener.self, forKey: .listener)
         stdioClient = try container.decodeIfPresent(StdioClient.self, forKey: .stdioClient)
+        readOnlyClient = try container.decodeIfPresent(StdioClient.self, forKey: .readOnlyClient)
         http = try container.decodeIfPresent(HTTP.self, forKey: .http)
             ?? HTTP(listening: false, port: 0, sessions: [])
         cdp = try container.decodeIfPresent(CDP.self, forKey: .cdp)
