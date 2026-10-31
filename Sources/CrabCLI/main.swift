@@ -61,7 +61,7 @@ final class MCPClient {
         var description: String {
             switch self {
             case .encoding: "could not encode a request"
-            case .timeout: "the browser did not answer in time"
+            case .timeout: "the request deadline expired; its outcome is unknown. The connection is closed. Inspect the page before retrying"
             case .server(let message): message
             case .malformedResponse: "the browser sent a response this CLI could not read"
             case .closed(let reason): reason
@@ -75,13 +75,26 @@ final class MCPClient {
     private var nextID = 0
     private var pendingID: Int?
     private var pending: Pending?
+    private var closedReason: String?
+    private var disconnectHandler: (@Sendable (String) -> Void)?
 
     init(socketPath: String, clientName: String = "crab-cli") throws {
         self.clientName = clientName
         let queue = DispatchQueue(label: "crab-cli.socket")
+        queue.suspend()
+        defer { queue.resume() }
         channel = try UnixSocketListener.connect(path: socketPath, queue: queue)
         channel.onLine = { [weak self] line in self?.receive(line) }
         channel.onClose = { [weak self] in self?.closePending("the browser closed the connection") }
+    }
+
+    /// An idle repl must leave even when no request is waiting and stdin still has a live writer.
+    func onDisconnect(_ handler: @escaping @Sendable (String) -> Void) {
+        lock.lock()
+        disconnectHandler = handler
+        let reason = closedReason
+        lock.unlock()
+        if let reason { handler(reason) }
     }
 
     /// MCP handshake. The server answers `initialize` and ignores the notification, which is the
@@ -108,7 +121,8 @@ final class MCPClient {
     /// One `tools/call`. A tool-level failure is returned, not thrown: the caller needs to print
     /// the server's own explanation, and an exit code is a decision made at the edge.
     func callTool(_ name: String, arguments: [String: String]) throws -> (text: String, isError: Bool) {
-        let result = try request("tools/call", params: ["name": name, "arguments": arguments])
+        let result = try request("tools/call", params: ["name": name, "arguments": arguments],
+            timeout: ToolCallDeadline.seconds(tool: name, arguments: arguments))
         let content = result["content"] as? [[String: Any]]
         let text = content?.first?["text"] as? String ?? ""
         return (text, result["isError"] as? Bool ?? false)
@@ -119,9 +133,10 @@ final class MCPClient {
     private func request(
         _ method: String,
         params: [String: Any]? = nil,
-        timeout: TimeInterval = 130
+        timeout: TimeInterval = 30
     ) throws -> [String: Any] {
         lock.lock()
+        if let reason = closedReason { lock.unlock(); throw ClientError.closed(reason) }
         nextID += 1
         let id = nextID
         let box = Pending()
@@ -140,6 +155,8 @@ final class MCPClient {
             lock.lock()
             if pending === box { pending = nil; pendingID = nil }
             lock.unlock()
+            closePending(ClientError.timeout.description)
+            channel.close()
             throw ClientError.timeout
         }
         if let reason = box.closedReason { throw ClientError.closed(reason) }
@@ -183,12 +200,16 @@ final class MCPClient {
 
     private func closePending(_ reason: String) {
         lock.lock()
+        guard closedReason == nil else { lock.unlock(); return }
+        closedReason = reason
         let box = pending
         pending = nil
         pendingID = nil
+        let handler = disconnectHandler
         lock.unlock()
         box?.closedReason = reason
         box?.semaphore.signal()
+        handler?(reason)
     }
 
     private static func intID(_ value: Any?) -> Int? {
@@ -482,6 +503,10 @@ case .repl(let idleTimeout, let readOnly):
         clientName: readOnly ? "crab repl (read-only)" : "crab repl",
         readOnly: readOnly
     )
+    client.onDisconnect { @Sendable reason in
+        FileHandle.standardError.write(Data(("crab: connection lost — " + reason + ". Reconnect before continuing.\n").utf8))
+        exit(2)
+    }
     FileHandle.standardError.write(Data("crab repl — type 'help', 'tools', or 'quit'.\n".utf8))
     if let idleTimeout {
         FileHandle.standardError.write(Data(

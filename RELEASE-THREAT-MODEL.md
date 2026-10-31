@@ -65,6 +65,13 @@ their existing profile/sharing rules. Request notifications still contain only t
 
 ## Tool count
 
+Session-8 diagnostics add volatile per-tab authority to existing responses only. They enumerate
+Agent tabs and this session's explicitly shared tabs; unrelated personal tabs remain excluded.
+Read/write availability is capped by the transport grant. Read-only mutating calls fail before
+controller authorization can acquire tab ownership. No grant, endpoint, entitlement, or persisted
+field is added. CLI timeout closes the client connection without retrying an action whose outcome
+is unknown; it does not assert cancellation in the engine.
+
 Tool count: 50
 
 ## Tool names

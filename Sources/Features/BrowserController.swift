@@ -3267,13 +3267,15 @@ extension BrowserController: AgentCooperationAuthorizing {
         let shared = itemID.flatMap { cooperation.sharedTabs[$0] }
         let context = AgentOperationContext(sessionID: sessionID, tool: tool, itemID: itemID,
             authorizedProfileID: shared?.profileID, generation: cooperation.generation)
+        // Fresh-read checks and writer attribution must classify the same inputs.
+        let writing = ["navigate", "click", "click_at", "type_text", "fill", "set_field", "press_key",
+                       "select_option", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool)
         if let itemID {
             try cooperation.validate(context, itemID: itemID, url: live(itemID).url ?? item(itemID)?.url,
-                writing: ["navigate", "click", "type_text", "fill", "press_key", "select_option", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool))
+                writing: writing)
             if let owner = agentTabSessions[itemID], owner != sessionID { throw CooperationError.foreignSession }
             if (keptAgentTabs.contains(itemID) || personControlledAgentTabs.contains(itemID)), shared == nil { throw CooperationError.takenOver }
-            if shared == nil, isInAgentSpace(itemID), agentTabSessions[itemID] == nil,
-               ["navigate", "click", "type_text", "fill", "press_key", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool) {
+            if shared == nil, isInAgentSpace(itemID), agentTabSessions[itemID] == nil, writing {
                 agentTabSessions[itemID] = sessionID
             }
         }
@@ -3281,7 +3283,45 @@ extension BrowserController: AgentCooperationAuthorizing {
     }
 
     public func agentCooperationSnapshot(sessionID: String) -> CooperationSnapshot {
-        cooperation.snapshot(sessionID: sessionID)
+        var snapshot = cooperation.snapshot(sessionID: sessionID)
+        let candidates = workspace.window(windowID)?.allItems.filter {
+            $0.kind == .tab && (isInAgentSpace($0.id) || cooperation.sharedTabs[$0.id]?.sessionID == sessionID)
+        } ?? []
+        snapshot.tabs = Dictionary(uniqueKeysWithValues: candidates.map {
+            ($0.id.rawValue, tabAuthority($0.id, sessionID: sessionID))
+        })
+        return snapshot
+    }
+
+    private func tabAuthority(_ itemID: SidebarItemID, sessionID: String) -> TabAuthoritySnapshot {
+        var state: TabAuthoritySnapshot.State
+        var reason: String
+        var canRead = true
+        let shared = cooperation.sharedTabs[itemID]
+        let needsFreshRead = shared?.needsFreshRead ?? false
+        if let shared, shared.sessionID != sessionID {
+            state = .otherSession
+            reason = agentActivity.sessions.contains(where: { $0.id == shared.sessionID })
+                ? "shared_with_other_session" : "sharing_session_ended"
+            canRead = false
+        } else if let shared, CooperationModel.origin(of: live(itemID).url ?? item(itemID)?.url) != shared.origin {
+            state = .person; reason = "origin_changed"; canRead = false
+        } else if shared?.control == .person || personControlledAgentTabs.contains(itemID) {
+            state = .person; reason = "person_takeover"; canRead = false
+        } else if keptAgentTabs.contains(itemID), shared == nil {
+            state = .person; reason = "result_kept"; canRead = false
+        } else if shared != nil {
+            state = .shared; reason = needsFreshRead ? "fresh_read_required" : "shared_with_session"
+        } else if let owner = agentTabSessions[itemID] {
+            state = owner == sessionID ? .owned : .otherSession
+            reason = owner == sessionID ? "session_owned" : "owned_by_other_session"
+            canRead = owner == sessionID
+        } else {
+            state = .unclaimed; reason = "available_agent_tab"
+        }
+        if cooperation.isPaused { reason = "paused"; canRead = false }
+        return TabAuthoritySnapshot(state: state, reason: reason, canRead: canRead,
+            canWrite: canRead && !needsFreshRead, needsFreshRead: needsFreshRead)
     }
 
     public func agentCooperationSessionEnded(sessionID: String) {

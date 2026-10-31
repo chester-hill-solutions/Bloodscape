@@ -271,4 +271,72 @@ struct CooperationAuthorityTests {
         #expect(harness.controller.tab(for: id) === original)
     }
 
+    private func wireAuthority(_ controller: BrowserController, _ tab: SidebarItemID,
+                               session: String = "session-a") throws -> [String: Any] {
+        let encoded = try JSONEncoder().encode(controller.agentCooperationSnapshot(sessionID: session))
+        let root = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let tabs = try #require(root["tabs"] as? [String: Any])
+        return try #require(tabs[tab.rawValue] as? [String: Any])
+    }
+
+    @Test("cooperation metadata distinguishes owned, other-session and person control without granting it")
+    func authorityMetadataTracksActualControl() throws {
+        let h = makeHarness(), c = h.controller
+        #expect(try wireAuthority(c, h.agentTab)["state"] as? String == "unclaimed")
+        c.agentAttributeTab(h.agentTab, toSession: "session-a")
+        #expect(try wireAuthority(c, h.agentTab)["state"] as? String == "owned")
+        #expect(try wireAuthority(c, h.agentTab, session: "session-b")["state"] as? String == "other-session")
+        c.takeOverTab(h.agentTab)
+        #expect(try wireAuthority(c, h.agentTab)["state"] as? String == "person")
+        #expect(try wireAuthority(c, h.agentTab)["can_write"] as? Bool == false)
+        c.agentDetachSession(sessionID: "session-a")
+        #expect(try wireAuthority(c, h.agentTab, session: "session-b")["state"] as? String == "person")
+        #expect(throws: CooperationError.takenOver) {
+            _ = try c.agentAuthorizeOperation(sessionID: "session-b", tool: "set_field", itemID: h.agentTab)
+        }
+        c.handAgentTabBack(h.agentTab)
+        #expect(try wireAuthority(c, h.agentTab, session: "session-b")["state"] as? String == "unclaimed")
+    }
+
+    @Test("cooperation diagnostics expose only this recipient's personal shares and preserve fresh-read/pause rules")
+    func authorityMetadataIsScopedAndExplainsRestrictions() throws {
+        let h = makeHarness(), c = h.controller
+        c.shareTab(h.userTab, with: "session-a", goal: "A private task")
+        let own = try wireAuthority(c, h.userTab)
+        #expect(own["state"] as? String == "shared")
+        #expect(own["reason"] as? String == "fresh_read_required")
+        #expect(own["can_read"] as? Bool == true)
+        #expect(own["can_write"] as? Bool == false)
+        let other = try JSONSerialization.jsonObject(with: JSONEncoder().encode(c.agentCooperationSnapshot(sessionID: "session-b"))) as? [String: Any]
+        let tabs = try #require(other?["tabs"] as? [String: Any])
+        #expect(tabs[h.userTab.rawValue] == nil && tabs[h.otherUserTab.rawValue] == nil)
+        c.pauseAgents()
+        #expect(try wireAuthority(c, h.agentTab)["reason"] as? String == "paused")
+        #expect(try wireAuthority(c, h.agentTab)["can_read"] as? Bool == false)
+    }
+
+    @Test("a share left by a disconnected session has an explicit diagnostic reason")
+    func endedSharingSessionIsIdentifiable() throws {
+        let h = makeHarness(), c = h.controller
+        c.shareTab(h.agentTab, with: "session-a", goal: "Batch")
+        c.agentCooperationSessionEnded(sessionID: "session-a")
+        c.agentDetachSession(sessionID: "session-a")
+        c.agentDidCloseSession(id: "session-a")
+        let state = try wireAuthority(c, h.agentTab, session: "session-b")
+        #expect(state["state"] as? String == "other-session")
+        #expect(state["reason"] as? String == "sharing_session_ended")
+        #expect(state["can_write"] as? Bool == false)
+    }
+
+    @Test("coordinate clicks and field writes claim a single writer just like handle clicks")
+    func everyInputClaimsItsSession() throws {
+        for tool in ["click", "click_at", "type_text", "fill", "set_field", "press_key", "scroll"] {
+            let h = makeHarness(), c = h.controller
+            _ = try c.agentAuthorizeOperation(sessionID: "session-a", tool: tool, itemID: h.agentTab)
+            #expect(throws: CooperationError.foreignSession) {
+                _ = try c.agentAuthorizeOperation(sessionID: "session-b", tool: "get_page_text", itemID: h.agentTab)
+            }
+        }
+    }
+
 }

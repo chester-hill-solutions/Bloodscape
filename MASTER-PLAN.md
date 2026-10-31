@@ -395,3 +395,12 @@ experiment was reverted because optional diagnostics lacked a visible retrieval 
 from the remaining explicit page-reveal problem. The MCP startup-refusal gap is fixed using the
 existing holder diagnostic with stale/self protection and three real-process regressions. External
 relay ownership and multi-writer arbitration remain separate from this UI/diagnostic change.
+
+## Field notes 8 — coordination reliability — 2026-10-31
+
+The [session-8 reconciliation](.plan/field-notes-8.md) records the successful 178-contact Crab-only
+batch and all nine findings. This pass fixes dead-browser status, idle repl disconnects, bounded CLI
+waits, inspectable tab authority, missing writer attribution for field/coordinate input, and explicit
+element-only verification. Observer writes now fail before they can acquire tab ownership. Native
+select cancellation, selector-rich/scoped handles, named graceful reclaim, and external FIFO relay
+supervision remain open with concrete acceptance fixtures. No additional UI helpers are introduced.

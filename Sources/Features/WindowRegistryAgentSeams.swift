@@ -430,14 +430,16 @@ extension WindowRegistry: AgentCooperationAuthorizing {
     public func agentCooperationSnapshot(sessionID: String) -> CooperationSnapshot {
         var isPaused = false
         var sharedTabs: [CooperationTabSnapshot] = []
+        var tabs: [String: TabAuthoritySnapshot] = [:]
         for controller in controllers.values {
             let snapshot = controller.agentCooperationSnapshot(sessionID: sessionID)
             isPaused = isPaused || snapshot.isPaused
+            tabs.merge(snapshot.tabs ?? [:], uniquingKeysWith: { current, _ in current })
             for tab in snapshot.sharedTabs where !sharedTabs.contains(where: { $0.tabID == tab.tabID }) {
                 sharedTabs.append(tab)
             }
         }
-        return CooperationSnapshot(isPaused: isPaused, sharedTabs: sharedTabs)
+        return CooperationSnapshot(isPaused: isPaused, sharedTabs: sharedTabs, tabs: tabs)
     }
 
     public func agentCooperationSessionEnded(sessionID: String) {

@@ -104,7 +104,8 @@ public enum BrowserSnapshot {
         _ workspace: Workspace,
         spaceID: SpaceID?,
         pinned: Bool?,
-        profileID: EngineProfileID?
+        profileID: EngineProfileID?,
+        authorities: [String: TabAuthoritySnapshot] = [:]
     ) -> ToolResult {
         var entries: [ItemPayload] = []
         for window in workspace.windows {
@@ -114,7 +115,8 @@ public enum BrowserSnapshot {
                 for tier in SidebarTier.allCases {
                     if let pinned, (tier == .pinned) != pinned { continue }
                     for item in space.items(in: tier) {
-                        entries.append(itemPayload(item, tier: tier, window: window, space: space))
+                        entries.append(itemPayload(item, tier: tier, window: window, space: space,
+                                                   authority: authorities[item.id.rawValue]))
                     }
                 }
             }
@@ -137,13 +139,15 @@ public enum BrowserSnapshot {
     /// typed tool error rather than a panic. Archived entries are not exposed by M4.
     /// `live` is the engine's own half of the answer, when the tab has a browser.
     public static func tab(_ workspace: Workspace, itemID: SidebarItemID,
-                           live: AgentTabObservation? = nil) -> ToolResult? {
+                           live: AgentTabObservation? = nil,
+                           authorities: [String: TabAuthoritySnapshot] = [:]) -> ToolResult? {
         for window in workspace.windows {
             for space in window.spaces {
                 for tier in SidebarTier.allCases {
                     for item in space.items(in: tier) where matches(item, itemID) {
                         let payload = TabEnvelope(
-                            tab: itemPayload(item, tier: tier, window: window, space: space),
+                            tab: itemPayload(item, tier: tier, window: window, space: space,
+                                             authority: authorities[item.id.rawValue]),
                             live: live.map(LiveTabPayload.init)
                         )
                         return ToolResult(
@@ -482,7 +486,8 @@ public enum BrowserSnapshot {
         _ item: SidebarItem,
         tier: SidebarTier,
         window: Window,
-        space: Space
+        space: Space,
+        authority: TabAuthoritySnapshot? = nil
     ) -> ItemPayload {
         ItemPayload(
             id: item.id.rawValue,
@@ -494,7 +499,8 @@ public enum BrowserSnapshot {
             windowID: window.id.rawValue,
             spaceID: space.id.rawValue,
             profileID: space.profileID.rawValue,
-            isArchived: item.isArchived
+            isArchived: item.isArchived,
+            authority: authority
         )
     }
 
@@ -1267,9 +1273,10 @@ private struct ItemPayload: Encodable {
     var spaceID: String
     var profileID: String
     var isArchived: Bool
+    var authority: TabAuthoritySnapshot?
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, title, url, tier
+        case id, kind, title, url, tier, authority
         case tabID = "tab_id"
         case windowID = "window_id"
         case spaceID = "space_id"

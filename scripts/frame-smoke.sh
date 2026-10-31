@@ -145,6 +145,7 @@ field = call("get_field", tab_id=tab, frame_id=cross["id"], selector="#frameFiel
 assert field.get("value") == "frame value", field
 write = call("set_field", tab_id=tab, frame_id=cross["id"], selector="#frameField", value="changed")
 assert write.get("verified") is True, write
+assert write.get("verification_scope") == "element_value", write
 readback = call("get_field", tab_id=tab, frame_id=cross["id"], selector="#frameField", max_bytes=1000)
 assert readback.get("value") == "changed", readback
 print("   cross-origin field read/write round-trips")

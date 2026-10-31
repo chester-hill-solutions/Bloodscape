@@ -37,13 +37,36 @@ public struct CooperationTabSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+/// Read-only diagnostics, derived from the same volatile control state as authorization.
+public struct TabAuthoritySnapshot: Codable, Sendable, Equatable {
+    public enum State: String, Codable, Sendable { case owned, shared, person, unclaimed, otherSession = "other-session" }
+    public var state: State
+    public var reason: String
+    public var canRead: Bool
+    public var canWrite: Bool
+    public var needsFreshRead: Bool
+
+    public init(state: State, reason: String, canRead: Bool, canWrite: Bool, needsFreshRead: Bool = false) {
+        self.state = state; self.reason = reason; self.canRead = canRead; self.canWrite = canWrite
+        self.needsFreshRead = needsFreshRead
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case state, reason
+        case canRead = "can_read", canWrite = "can_write", needsFreshRead = "needs_fresh_read"
+    }
+}
+
 public struct CooperationSnapshot: Codable, Sendable, Equatable {
     public var isPaused: Bool
     public var sharedTabs: [CooperationTabSnapshot]
+    /// Nil means an older implementation did not report per-tab authority, not that all tabs are free.
+    public var tabs: [String: TabAuthoritySnapshot]?
 
-    public init(isPaused: Bool, sharedTabs: [CooperationTabSnapshot]) {
+    public init(isPaused: Bool, sharedTabs: [CooperationTabSnapshot], tabs: [String: TabAuthoritySnapshot]? = nil) {
         self.isPaused = isPaused
         self.sharedTabs = sharedTabs
+        self.tabs = tabs
     }
 }
 

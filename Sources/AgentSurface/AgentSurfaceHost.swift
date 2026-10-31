@@ -42,6 +42,7 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
     /// Refused rather than attempted, because the alternative is a tool call that appears to hang.
     case readOnMainThread
     case sessionEnded
+    case cooperationRefused(tabID: String, state: String, reason: String, cause: CooperationError)
 
     public var description: String {
         switch self {
@@ -56,6 +57,8 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
             "Internal error: a page read cannot be performed on the main thread."
         case .sessionEnded:
             "This agent session is not initialized or has ended. Connect and initialize a new session."
+        case .cooperationRefused(let tabID, let state, let reason, let cause):
+            "\(cause.description) Tab \(tabID): authority=\(state), reason=\(reason). Inspect get_cooperation before retrying."
         }
     }
 }
@@ -825,6 +828,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         reportBegin(tool: name, targetItemIDs: targets, sessionID: sessionID, id: activityID)
 
         do {
+            // Authorizing a write may claim its tab. An observer must fail before that side effect,
+            // even though the policy engine would also refuse the eventual dispatch.
+            if readOnly, let capability = PolicyEngine.capability(forTool: name),
+               SessionGrant.mutating.contains(capability) {
+                audit(name, arguments, outcome: .denied, transport: transport, state: state)
+                throw PolicyDenial.denied(missing: capability, reason: "a read-only connection cannot call \(name)")
+            }
             let context: AgentOperationContext
             do {
                 context = try operationContext(tool: name, arguments: arguments, sessionID: sessionID,
@@ -991,7 +1001,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             guard let authorizer = performer as? any AgentCooperationAuthorizing else {
                 return AgentOperationContext(sessionID: sessionID, tool: tool, itemID: itemID)
             }
-            return try authorizer.agentAuthorizeOperation(sessionID: sessionID, tool: tool, itemID: itemID)
+            do {
+                return try authorizer.agentAuthorizeOperation(sessionID: sessionID, tool: tool, itemID: itemID)
+            } catch let cause as CooperationError {
+                if let itemID, let authority = authorizer.agentCooperationSnapshot(sessionID: sessionID).tabs?[itemID.rawValue] {
+                    throw ToolCallError.cooperationRefused(tabID: itemID.rawValue, state: authority.state.rawValue,
+                        reason: authority.reason, cause: cause)
+                }
+                throw cause
+            }
         }
     }
 
@@ -1251,14 +1269,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 note: "The answer remains an agent claim. Source excerpts are literal matches in the originally sent context, not factual verification; their URL comes from that captured context. A local revision changes only the selected passage. The person's browser view did not move.")
 
         case "get_cooperation":
-            let snapshot = try performAction { performer in
+            var snapshot = try performAction { performer in
                 guard let authorizer = performer as? any AgentCooperationAuthorizing else {
                     return CooperationSnapshot(isPaused: false, sharedTabs: [])
                 }
                 return authorizer.agentCooperationSnapshot(sessionID: sessionID)
             }
+            snapshot.tabs = snapshot.tabs.map { Self.authorities($0, boundedBy: grant) }
             result = ToolResult(tool: name, provenance: .appState, data: Self.encode(snapshot),
-                note: "Only tabs the person explicitly shared with this session. Browser authority is rechecked before input.")
+                note: "Authority for this session's Agent tabs and explicitly shared tabs. Rechecked before input.")
 
         case "list_work":
             let work = try performAction { performer in
@@ -1308,13 +1327,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 // agent's, not merely that a filter is available. Naming another profile is refused
                 // upstream by the target-profile resolution plus L0 rule 3, so this default cannot be
                 // widened from a call; a caller can only narrow it further.
-                profileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) } ?? profile
+                profileID: arguments["profile_id"].map { EngineProfileID(rawValue: $0) } ?? profile,
+                authorities: try cooperationAuthorities(sessionID: sessionID, grant: grant)
             )
         case "get_tab":
             guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
             let itemID = SidebarItemID(rawValue: raw)
             guard let found = BrowserSnapshot.tab(state.workspace, itemID: itemID,
-                                                  live: tabObservation(itemID)) else {
+                                                  live: tabObservation(itemID),
+                                                  authorities: try cooperationAuthorities(sessionID: sessionID, grant: grant)) else {
                 throw ToolCallError.noSuchTab(raw)
             }
             result = found
@@ -1543,7 +1564,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 provenance: .pageContent,
                 data: Self.encode(FieldWritePayload(tabID: raw, write: write)),
                 note: write.verified
-                    ? "Wrote the field, dispatched input and change, and read the value back."
+                    ? "Verified the element value after input/change. Website persistence was not checked; verify it through a fresh page read."
                     : "Wrote the field and dispatched input and change, but the page did not keep the value. \(write.reason ?? "Do not claim the page accepted it.")"
             )
 
@@ -2201,6 +2222,25 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return DispatchQueue.main.sync { MainActor.assumeIsolated { read() } }
     }
 
+    private func cooperationAuthorities(sessionID: String, grant: SessionGrant) throws -> [String: TabAuthoritySnapshot] {
+        guard actionPerformer != nil else { return [:] }
+        let snapshot = try performAction { performer in
+            (performer as? any AgentCooperationAuthorizing)?.agentCooperationSnapshot(sessionID: sessionID).tabs ?? [:]
+        }
+        return Self.authorities(snapshot, boundedBy: grant)
+    }
+
+    /// Control state alone cannot promise page input to a read-only transport.
+    private static func authorities(_ snapshot: [String: TabAuthoritySnapshot], boundedBy grant: SessionGrant) -> [String: TabAuthoritySnapshot] {
+        snapshot.mapValues { control in
+            var authority = control
+            authority.canRead = control.canRead && grant.permits(.readPage)
+            authority.canWrite = control.canWrite && grant.permits(.actPage)
+            if control.canWrite && !grant.permits(.actPage) { authority.reason = "read_only_grant" }
+            return authority
+        }
+    }
+
     private func performAction<T: Sendable>(_ body: @MainActor (any AgentActionPerforming) throws -> T) throws -> T {
         guard let actionPerformer else { throw ToolCallError.stateUnavailable }
         let context = AgentOperationContext.current
@@ -2321,8 +2361,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// refused on purpose, and §5's rule that "blocked must not look like failed" applies to the
     /// person's list as much as to an agent's tool result.
     private static func outcome(for error: Error) -> AgentActivityOutcome {
-        error is PolicyDenial || error is CooperationError || error is PersonTurnError ||
-            (error as? ToolCallError) == .sessionEnded ? .denied : .failed
+        if let toolError = error as? ToolCallError {
+            switch toolError {
+            case .sessionEnded, .cooperationRefused: return .denied
+            default: break
+            }
+        }
+        return error is PolicyDenial || error is CooperationError || error is PersonTurnError ? .denied : .failed
     }
 
     private func reportBegin(tool: String, targetItemIDs: [SidebarItemID], sessionID: String, id: UUID) {
@@ -2988,6 +3033,7 @@ private struct FieldWritePayload: Encodable {
     var events: [String]
     var verified: Bool
     var reason: String?
+    var verificationScope = "element_value"
 
     init(tabID: String, write: AgentPageFieldWrite) {
         self.tabID = tabID
@@ -3003,6 +3049,7 @@ private struct FieldWritePayload: Encodable {
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id", selector, tag, type, events, verified, reason
         case valueLength = "value_length"
+        case verificationScope = "verification_scope"
     }
 }
 

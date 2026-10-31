@@ -423,16 +423,17 @@ a click can reach it. Two verbs cover exactly that shape:
   told about.
 - `set_field` (`act:page`) sets the platform value, dispatches `input` and `change` once each
   (bubbling and composed), then reads the field back. `verified: true` means the DOM kept the value;
-  `verified: false` means the page rewrote it and the caller must not claim otherwise. Password, file,
+  `verification_scope: "element_value"` makes that scope explicit. It does not verify a server save
+  or the site's framework state; use a fresh page read to check website persistence.
+  `verified: false` means the read-back did not match and the caller must not claim otherwise. Password, file,
   button-like and `contenteditable` fields are refused. The value is capped at 256 KiB and refused
   before the page is touched if larger.
 - The audit record for `set_field` carries the selector and a **SHA-256 of the value**, never the
   value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
   are interpolated, so this is not a JavaScript execution verb by another name.
 
-The remaining limit is honest: a framework whose model ignores the dispatched events yields
-`verified: false`, and the documented fallback for that page is still CDP — the surface does not
-pretend to cover it.
+A framework can ignore the events while leaving the DOM value unchanged. The field read-back alone
+cannot detect that; it is not evidence that the website saved the change.
 
 **Frames: `list_frames` and `frame_id`.** A tab's document may be a tree. `list_frames` (`read:page`)
 reports every frame CEF exposes, with an opaque `frame_id`, `parent_frame_id`, name, url, `is_main`
@@ -580,6 +581,13 @@ socket queue runs, so an immediate refusal cannot disappear before the handler i
 connecting, and treats EOF as EOF rather than spinning on a dead stdin. `crab-mcp` is exempt — it is
 spawned by the host's client and exits with it.
 
+A refused connection exits non-zero before the repl prompt. A later disconnect also exits the repl,
+including while stdin still has a writer. Ordinary CLI calls have a 30-second transport deadline;
+explicit wait verbs retain their requested wait plus five seconds, and person approvals retain their
+five-minute answer window plus five seconds. Expiry closes the connection and stops buffered commands.
+An unacknowledged action has an **unknown outcome**: inspect the page before retrying. This bounds
+the CLI wait; it does not cancel a stuck native popup or prove that the browser stopped the action.
+
 A repl line is a small shell, not `argv`: values may be quoted so a natural question survives the
 transport. `ask_user question="May I enable DevTools?" options='["Yes","No"]'` is one question and
 one options array, not six malformed arguments. Single and double quotes both work; a backslash
@@ -590,6 +598,27 @@ socket path/mode, the holder's name and pid, CDP address/port, and a repair line
 unhealthy. It never opens the socket, so it is safe while a repl owns the session, and it uses the
 same `0/1/2/3` exit codes as `doctor`. `doctor` remains the diagnostic report; `status` is the
 question asked first.
+
+`status` checks the discovery PID before calling the browser running. Dead discovery records do not
+supply current holders or endpoints. Stale status records remain embedded in JSON for diagnosis,
+but supply no flattened current-client facts; `browser_running` and `status_current` state which
+records are live. This file-based check does not prove that a blocked main actor can answer a call.
+
+### Per-tab authority
+
+`get_cooperation.tabs` is keyed by durable tab ID and covers Agent-space tabs plus personal tabs
+explicitly shared with the calling session. `list_tabs` and `get_tab` carry the same facts in
+`authority`, without widening their existing visibility rules. States are `owned`, `shared`,
+`person`, `unclaimed`, and `other-session`. Each entry includes a machine-readable `reason`,
+`can_read`, `can_write`, and `needs_fresh_read`; availability is bounded by the transport grant and
+current control, and is rechecked for every action. Observer clients always report `can_write: false`.
+
+Reasons distinguish a person takeover, kept result, pause, changed origin, another session,
+an ended sharing session, and a required fresh read. A cooperation refusal includes the tab ID and
+reason. Missing authority on an older implementation means unknown, not permission. Unshared Agent
+ownership is released on disconnect; explicit person control and personal-tab sharing are not
+silently undone by reconnecting. `set_field` and `click_at` claim the same single writer as handle
+input. A read-only write is refused before it can claim a tab.
 
 ### The read-only observer socket
 

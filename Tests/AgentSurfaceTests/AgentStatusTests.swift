@@ -6,11 +6,33 @@ import XCTest
 
 @testable import AgentSurface
 
-/// The status sidecar and the doctor that reads it.
-///
-/// The failure these pin is not a crash: it is a client that cannot tell "no holder" from "this build
-/// does not publish status", or a reclaim that signals a process it cannot identify. Both are worse
-/// than a refusal, so the tests concentrate on the distinctions rather than on the happy path alone.
+/// A real socket peer that initializes normally but deliberately never answers a tool call.
+private final class StalledCLIEndpoint: @unchecked Sendable {
+    private let lock = NSLock()
+    private var channels: [UnixSocketChannel] = []
+    private var methods: [String] = []
+
+    func accept(_ channel: UnixSocketChannel) {
+        lock.lock(); channels.append(channel); lock.unlock()
+        channel.onLine = { [weak self, weak channel] line in
+            guard let self, let data = line.data(using: .utf8),
+                  let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let method = request["method"] as? String else { return }
+            self.lock.lock(); self.methods.append(method); self.lock.unlock()
+            if method == "initialize", let id = request["id"] {
+                let response: [String: Any] = ["jsonrpc": "2.0", "id": id, "result": [:]]
+                if let bytes = try? JSONSerialization.data(withJSONObject: response),
+                   let reply = String(data: bytes, encoding: .utf8) { channel?.send(reply) }
+            }
+            // Deliberately never answer tools/call, modelling the native-popup stall.
+        }
+    }
+
+    func observedMethods() -> [String] { lock.lock(); defer { lock.unlock() }; return methods }
+    func close() { lock.lock(); let copy = channels; channels = []; lock.unlock(); copy.forEach { $0.close() } }
+}
+
+/// Pins live/stale status distinctions, safe reclaim and the CLI's socket lifecycle.
 final class AgentStatusTests: XCTestCase {
 
     private func temporaryDirectory() -> URL {
@@ -505,7 +527,8 @@ final class AgentStatusTests: XCTestCase {
 
     /// FIELD-NOTES-7 N3: the actual stdio bridge must distinguish a held writer slot from a crash.
     /// Keep stdin open throughout: EOF would make the bridge exit before observing the refusal.
-    private func refusedBridge(staleLaunch: Bool = false, bufferedHandshake: Bool = false) async throws
+    private func refusedBridge(staleLaunch: Bool = false, bufferedHandshake: Bool = false,
+                               binary: String = "crab-mcp", arguments: [String] = []) async throws
         -> (code: Int32, error: String, output: Data) {
         let directory = temporaryDirectory()
         let socketPath = "/tmp/crab-bridge-\(UUID().uuidString.prefix(8)).sock"
@@ -542,7 +565,8 @@ final class AgentStatusTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let process = Process()
-        process.executableURL = root.appendingPathComponent(".build/debug/crab-mcp")
+        process.executableURL = root.appendingPathComponent(".build/debug/" + binary)
+        process.arguments = arguments
         var environment = ProcessInfo.processInfo.environment
         environment["CRAB_SUPPORT_DIR"] = bridgeDirectory.path
         process.environment = environment
@@ -594,6 +618,125 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertTrue(result.error.contains("the browser closed the connection"), result.error)
         XCTAssertFalse(result.error.contains("crab repl"), result.error)
         XCTAssertTrue(result.output.isEmpty)
+    }
+
+    func testStatusDoesNotPresentADeadDiscoveryAsRunning() throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let socket = directory.appendingPathComponent("agent.sock").path
+        var discovery = fixtureDiscovery(socketPath: socket)
+        discovery.pid = Int32.max
+        var status = sampleStatus(socketPath: socket, client: sampleClient(), hostPID: discovery.pid)
+        status.cdp = .init(enabled: true, address: "127.0.0.1", port: 9222)
+        let urls = try writeFixture(directory: directory, discovery: discovery, status: status)
+        let inspected = AgentDoctorReport.inspect(discoveryURL: urls.discoveryURL, statusURL: urls.statusURL)
+        XCTAssertEqual(inspected.health, .noBrowser)
+        XCTAssertEqual(inspected.exitCode, 1)
+        let text = inspected.statusText()
+        XCTAssertTrue(text.contains("browser:   not running"), text)
+        XCTAssertFalse(text.contains("browser:   running"), text)
+        XCTAssertFalse(text.contains("client:    crab repl"), text)
+        XCTAssertFalse(text.contains("cdp:       on"), text)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(inspected.jsonString().utf8)) as? [String: Any])
+        XCTAssertNil(object["client"], "Historical status must not be flattened into a current holder")
+    }
+
+    func testStaleStatusDoesNotAdvertiseCurrentEndpointsOrHolders() {
+        let discovery = fixtureDiscovery(socketPath: "/tmp/current.sock")
+        var status = sampleStatus(client: sampleClient(), hostPID: 123)
+        status.cdp = .init(enabled: true, address: "127.0.0.1", port: 9222)
+        let stale = report(health: .stale, status: status, discovery: discovery)
+        var checked = stale
+        checked.statusProblem = "the status record belongs to another launch"
+        let text = checked.statusText()
+        XCTAssertTrue(text.contains("browser:   running"), text)
+        XCTAssertTrue(text.contains("status:    the status record belongs to another launch"), text)
+        XCTAssertFalse(text.contains("client:    crab repl"), text)
+        XCTAssertFalse(text.contains("cdp:       on"), text)
+    }
+
+    func testCLIReplRefusesAContendedStartupBeforePrintingAPrompt() async throws {
+        let result = try await refusedBridge(binary: "crab", arguments: ["repl", "--no-idle-timeout"])
+        XCTAssertEqual(result.code, 2, result.error)
+        XCTAssertTrue(result.error.contains("crab repl"), result.error)
+        XCTAssertFalse(result.error.contains("crab>"), result.error)
+    }
+
+    func testCLIReplExitsOnDisconnectWhileItsInputWriterStaysOpen() async throws {
+        let directory = temporaryDirectory()
+        let socket = "/tmp/crab-idle-\(UUID().uuidString.prefix(8)).sock"
+        let state = makeState(directory: directory)
+        let host = AgentSurfaceHost(configuration: .init(supportDirectory: directory,
+            socketPath: socket, waitForCDPPort: false), stateProvider: { state })
+        host.start()
+        defer { host.stop(); try? FileManager.default.removeItem(at: directory) }
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = root.appendingPathComponent(".build/debug/crab")
+        process.arguments = ["repl", "--no-idle-timeout"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CRAB_SUPPORT_DIR"] = directory.path
+        process.environment = environment
+        let input = Pipe(), errors = Pipe()
+        process.standardInput = input
+        process.standardOutput = Pipe()
+        process.standardError = errors
+        try process.run()
+        defer { try? input.fileHandleForWriting.close(); if process.isRunning { process.terminate() } }
+        let deadline = ContinuousClock.now + .seconds(5)
+        let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
+        while AgentStatus.load(from: statusURL)?.stdioClient?.name != "crab repl", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(AgentStatus.load(from: statusURL)?.stdioClient?.name, "crab repl")
+        _ = host.disconnectAllAgentClients()
+        let disconnected = ContinuousClock.now + .seconds(2)
+        while process.isRunning, ContinuousClock.now < disconnected { try await Task.sleep(for: .milliseconds(20)) }
+        guard !process.isRunning else { XCTFail("A disconnected repl still holds its stdin reader open"); return }
+        XCTAssertNotEqual(process.terminationStatus, 0)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertTrue(message.contains("connection lost"), message)
+    }
+
+    func testCLIEndsAStalledCallWithoutRunningBufferedCommands() async throws {
+        let directory = temporaryDirectory()
+        let socket = "/tmp/crab-stall-\(UUID().uuidString.prefix(8)).sock"
+        let endpoint = StalledCLIEndpoint()
+        let listener = try UnixSocketListener(path: socket, queue: DispatchQueue(label: "crab.test.stall"),
+            onConnection: { endpoint.accept($0) })
+        listener.start()
+        defer { endpoint.close(); listener.stop(); try? FileManager.default.removeItem(at: directory) }
+        let discovery = AgentSurfaceDiscovery(cdpAddress: "", cdpPort: 0, mcpSocketPath: socket,
+            pid: getpid(), startedAt: Date())
+        try discovery.save(to: directory.appendingPathComponent(AgentSurfaceDiscovery.fileName))
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = root.appendingPathComponent(".build/debug/crab")
+        process.arguments = ["repl", "--no-idle-timeout"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CRAB_SUPPORT_DIR"] = directory.path
+        process.environment = environment
+        let input = Pipe(), errors = Pipe()
+        process.standardInput = input
+        process.standardOutput = Pipe()
+        process.standardError = errors
+        try input.fileHandleForWriting.write(contentsOf:
+            Data("press_key tab_id=si_test handle=eh_1 key=ArrowDown\ntools\n".utf8))
+        let started = ContinuousClock.now
+        try process.run()
+        defer { try? input.fileHandleForWriting.close(); if process.isRunning { process.terminate() } }
+        let deadline = ContinuousClock.now + .seconds(40)
+        while process.isRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        guard !process.isRunning else { XCTFail("Stalled call did not respect its transport deadline"); return }
+        XCTAssertNotEqual(process.terminationStatus, 0)
+        XCTAssertGreaterThanOrEqual(started.duration(to: .now), .seconds(29))
+        let error = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertTrue(error.contains("deadline expired"), error)
+        XCTAssertTrue(error.contains("outcome is unknown"), error)
+        XCTAssertEqual(endpoint.observedMethods().filter { $0 == "tools/call" }.count, 1)
+        XCTAssertFalse(endpoint.observedMethods().contains("tools/list"), "A timed-out write must not release later buffered commands")
     }
 
 }

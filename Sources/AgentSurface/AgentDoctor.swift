@@ -279,7 +279,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
     public func statusText(now: Date = Date()) -> String {
         var lines = ["crab status", "health:    \(health.rawValue)"]
 
-        if let discovery {
+        if let discovery, health != .noBrowser {
             lines.append(
                 "browser:   running, pid \(discovery.pid), started "
                 + "\(AgentStatus.displayDate(discovery.startedAt)) "
@@ -290,17 +290,22 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 + (discoveryProblem.map { " — \($0)" } ?? ""))
         }
 
+        guard health != .noBrowser else {
+            lines.append("repair:    \(repair)")
+            return lines.joined(separator: "\n")
+        }
+        let status = currentStatus
         if let socketPath {
             lines.append("socket:    \(socketPath) — "
                 + (socketExists ? "mode \(socketMode ?? "unknown")" : "missing"))
         }
 
-        if let client = status?.stdioClient {
+        if let statusProblem {
+            lines.append("status:    \(statusProblem)")
+        } else if let client = status?.stdioClient {
             let name = client.name.map { AgentStatus.displayName($0) } ?? "unnamed"
             lines.append("client:    \(name), pid \(client.peerPid.map { String($0) } ?? "unknown")"
                 + (client.readOnly ? " (read-only)" : ""))
-        } else if let statusProblem {
-            lines.append("status:    \(statusProblem)")
         } else if status != nil {
             lines.append("client:    none")
         }
@@ -324,6 +329,12 @@ public struct AgentDoctorReport: Sendable, Equatable {
         return lines.joined(separator: "\n")
     }
 
+    /// Only validated live records may supply flattened current-client/endpoint facts.
+    private var currentStatus: AgentStatus? {
+        guard health == .healthy || health == .contended, statusProblem == nil else { return nil }
+        return status
+    }
+
     /// One JSON object for scripts and agents. The same facts as ``text(now:)``, with dates as
     /// ISO-8601 strings and the status/discovery records embedded rather than flattened.
     public func jsonString() -> String {
@@ -334,6 +345,8 @@ public struct AgentDoctorReport: Sendable, Equatable {
             "status_path": statusPath,
             "socket_exists": socketExists,
             "repair": repair,
+            "browser_running": health != .noBrowser,
+            "status_current": currentStatus != nil,
         ]
         if let discoveryProblem { object["discovery_problem"] = discoveryProblem }
         if let statusProblem { object["status_problem"] = statusProblem }
@@ -344,7 +357,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
         if let socketMode { socket["mode"] = socketMode }
         if let socketInode { socket["inode"] = socketInode }
         object["socket"] = socket
-        if let client = status?.stdioClient {
+        if let client = currentStatus?.stdioClient {
             object["client"] = [
                 "name": client.name ?? NSNull(),
                 "pid": client.peerPid ?? NSNull(),
@@ -357,7 +370,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 "read_only": client.readOnly,
             ] as [String: Any]
         }
-        if let reader = status?.readOnlyClient {
+        if let reader = currentStatus?.readOnlyClient {
             object["read_only_client"] = [
                 "name": reader.name ?? NSNull(),
                 "pid": reader.peerPid ?? NSNull(),

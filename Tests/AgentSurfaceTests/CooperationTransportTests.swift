@@ -8,21 +8,36 @@ import Testing
 @MainActor
 @Suite("Cooperation authority across the transport")
 struct CooperationTransportTests {
-    private final class Browser: AgentActionPerforming, AgentCooperationAuthorizing, AgentPageReading {
+    private final class Browser: AgentActionPerforming, AgentCooperationAuthorizing, AgentPageReading, AgentPageActing {
         var profile: EngineProfileID?
         var denied = false
+        var denial: CooperationError?
+        var authorizations = 0
+        var authorities: [String: TabAuthoritySnapshot]?
         var contexts: [AgentOperationContext?] = []
         var ended: [String] = []
 
         func agentAuthorizeOperation(sessionID: String, tool: String, itemID: SidebarItemID?) throws -> AgentOperationContext {
+            authorizations += 1
+            if let denial { throw denial }
             if denied { throw CooperationError.paused }
             return AgentOperationContext(sessionID: sessionID, tool: tool, itemID: itemID,
                                          authorizedProfileID: profile, generation: 42)
         }
         func agentCooperationSnapshot(sessionID: String) -> CooperationSnapshot {
-            CooperationSnapshot(isPaused: denied, sharedTabs: [])
+            CooperationSnapshot(isPaused: denied, sharedTabs: [], tabs: authorities)
         }
         func agentCooperationSessionEnded(sessionID: String) { ended.append(sessionID) }
+        func agentClick(itemID: SidebarItemID, handle: String, clickCount: Int) async throws -> AgentPageClick {
+            throw AgentPageActionError.unsupported
+        }
+        func agentTypeText(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping {
+            throw AgentPageActionError.unsupported
+        }
+        func agentSetField(itemID: SidebarItemID, selector: String, value: String, timeout: Duration) async throws -> AgentPageFieldWrite {
+            .init(selector: selector, tag: "select", type: nil, valueLength: value.utf8.count,
+                events: ["input", "change"], verified: true, reason: nil)
+        }
         func agentOpenTab(url: URL?, spaceID: SpaceID?) throws -> SidebarItemID {
             contexts.append(AgentOperationContext.current)
             return SidebarItemID(rawValue: "si_created")
@@ -98,7 +113,7 @@ struct CooperationTransportTests {
             activeWindowID: workspace.windows[0].id)
         let host = AgentSurfaceHost(configuration: .init(supportDirectory: directory,
             socketPath: directory.appendingPathComponent("agent.sock").path, waitForCDPPort: false),
-            stateProvider: { state }, actionPerformer: browser, pageReader: browser)
+            stateProvider: { state }, actionPerformer: browser, pageReader: browser, pageActor: browser)
         return (host, state, directory)
     }
 
@@ -246,6 +261,77 @@ struct CooperationTransportTests {
         #expect(host.disconnectAllAgentClients() == 1)
         #expect(!host.isClientConnected)
     }
+    private func payload(_ wire: String) throws -> [String: Any] {
+        let envelope = try #require(JSONSerialization.jsonObject(with: Data(wire.utf8)) as? [String: Any])
+        let text = try #require(envelope["data"] as? String)
+        return try #require(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+    }
+
+    @Test("cooperation, list_tabs and get_tab report the same authority and identify a blocked tab")
+    func authoritySurvivesTheWire() async throws {
+        let browser = Browser()
+        browser.authorities = ["si_agent": .init(state: .owned, reason: "session_owned", canRead: true, canWrite: true)]
+        let (host, _, directory) = try fixture(browser)
+        let reporter = AgentConversationTests.FakeActivityReporter()
+        host.activityReporter = reporter
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cooperation = try payload(try await call(host, "get_cooperation", [:]))
+        let tabs = try #require(cooperation["tabs"] as? [String: Any])
+        #expect((tabs["si_agent"] as? [String: Any])?["state"] as? String == "owned")
+        let listed = try payload(try await call(host, "list_tabs", [:]))
+        let entries = try #require(listed["tabs"] as? [[String: Any]])
+        #expect((entries.first?["authority"] as? [String: Any])?["state"] as? String == "owned")
+        let one = try payload(try await call(host, "get_tab", ["tab_id": "si_agent"]))
+        #expect(((one["tab"] as? [String: Any])?["authority"] as? [String: Any])?["can_write"] as? Bool == true)
+        browser.authorities = ["si_agent": .init(state: .person, reason: "person_takeover", canRead: false, canWrite: false)]
+        browser.denial = .takenOver
+        do {
+            _ = try await call(host, "get_tab", ["tab_id": "si_agent"])
+            Issue.record("Person control must still refuse the read")
+        } catch {
+            let message = String(describing: error)
+            #expect(message.contains("si_agent") && message.contains("person_takeover"))
+        }
+        #expect(reporter.ended.last?.outcome == .denied, "A control refusal must remain blocked in the person's activity list")
+    }
+
+    @Test("observer metadata never promises writing and denied writes never invoke authority acquisition")
+    func observerAuthorityIsReadOnly() async throws {
+        let browser = Browser()
+        browser.authorities = ["si_agent": .init(state: .unclaimed, reason: "available_agent_tab", canRead: true, canWrite: true)]
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let listed = try await Task.detached {
+            try host.call("list_tabs", arguments: [:], transport: .stdio, sessionID: "as_readonly", readOnly: true)
+        }.value
+        let entries = try #require(payload(listed)["tabs"] as? [[String: Any]])
+        #expect((entries.first?["authority"] as? [String: Any])?["can_write"] as? Bool == false)
+        let cooperation = try await Task.detached {
+            try host.call("get_cooperation", arguments: [:], transport: .stdio, sessionID: "as_readonly", readOnly: true)
+        }.value
+        let tabs = try #require(payload(cooperation)["tabs"] as? [String: [String: Any]])
+        #expect(tabs["si_agent"]?["can_write"] as? Bool == false)
+        #expect(tabs["si_agent"]?["reason"] as? String == "read_only_grant")
+        let before = browser.authorizations
+        await #expect(throws: PolicyDenial.self) {
+            _ = try await Task.detached {
+                try host.call("set_field", arguments: ["tab_id": "si_agent", "selector": "#field", "value": "x"],
+                    transport: .stdio, sessionID: "as_readonly", readOnly: true)
+            }.value
+        }
+        #expect(browser.authorizations == before)
+    }
+
+    @Test("field read-back verification explicitly excludes website persistence")
+    func fieldVerificationIsElementOnly() async throws {
+        let browser = Browser()
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let result = try payload(try await call(host, "set_field", ["tab_id": "si_agent", "selector": "#response", "value": "yes"]))
+        #expect(result["verified"] as? Bool == true)
+        #expect(result["verification_scope"] as? String == "element_value")
+    }
+
 }
 
 @Suite("Navigation cannot execute code through its URL")
@@ -320,4 +406,5 @@ struct AgentNavigationSchemeTests {
         }
         #expect(missing == .navigateFile)
     }
+
 }

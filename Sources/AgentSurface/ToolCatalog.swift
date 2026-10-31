@@ -121,7 +121,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "list_tabs",
             title: "List tabs",
-            summary: "Every tab the browser knows about, with optional space, pinned and profile filters.",
+            summary: "Tabs in this session's profile, with optional space and pinned filters. Per-tab authority reports current control, read/write availability and a reason; get_cooperation also includes explicitly shared tabs.",
             inputSchema: #"{"type":"object","properties":{"space_id":{"type":"string","description":"Limit to one space (sp_*)."},"pinned":{"type":"boolean","description":"true: pinned tabs only; false: unpinned only."},"profile_id":{"type":"string","description":"Limit to one profile (pf_*)."}},"required":[]}"#,
             // Tabs carry titles, URLs and favicon URLs, each authored by the page.
             returnsPageContent: true
@@ -129,7 +129,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "get_tab",
             title: "Get tab",
-            summary: "One tab, by its stable ID.",
+            summary: "One permitted tab by stable ID, with live state and current session authority.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."}},"required":["tab_id"]}"#,
             returnsPageContent: true
         ),
@@ -492,7 +492,7 @@ public enum ToolCatalog {
     /// absent here answers "Unknown tool" and cannot be called at all.
     public static let cooperation: [ToolDescriptor] = [
         ToolDescriptor(name: "get_cooperation", title: "Read cooperation state",
-            summary: "Read whether the person paused access and the tabs explicitly shared with this session. A takeover invalidates old authority; read a shared page again after the person resumes it.",
+            summary: "Read pause state, explicit shares and per-tab authority keyed by tab ID: owned, shared, person, unclaimed or other-session, with reason and can_read/can_write. Includes Agent tabs and this session's shared tabs only. A takeover invalidates old authority; a handback requires a fresh page read.",
             inputSchema: noArgumentsSchema, returnsPageContent: false),
         ToolDescriptor(name: "list_work", title: "Read work and review decisions",
             summary: "Read a bounded page of this session's work and review decisions as {items,count,next_cursor,has_more}. Follow next_cursor to finish that membership snapshot; updates keep their position, deletions are skipped, and new submissions need a fresh listing. Pages may contain fewer than limit to fit the wire budget. Summaries are agent claims; attached source evidence is captured page content.",
@@ -509,7 +509,7 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"}},"required":["tab_id","handle","text"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "set_field", title: "Write one form field",
-            summary: "Write exactly one form field by CSS selector, dispatch input and change once each, then read it back and report verified. This is the platform-level write: a framework that rewrites the field yields verified false, not a false success. Refuses password, file, button-like and contenteditable fields.",
+            summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read. Refuses password, file, button-like and contenteditable fields.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector","value"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
@@ -526,7 +526,7 @@ public enum ToolCatalog {
         // this an agent could read such a page and still not touch it. The read half,
         // `element_at_point`, lives with the reads because it acts on nothing.
         ToolDescriptor(name: "click_at", title: "Click a point",
-            summary: "Deliver a real, trusted click at a viewport point in an agent-owned or explicitly shared tab. This is how an agent acts on a surface that is not built from addressable controls — a design editor, a map, a diagram — where `click` has no handle to take.",
+            summary: "Deliver a trusted click at a viewport point for canvas-style surfaces. Reports delivery, not a website outcome. Prefer click by fresh element handle for buttons and fields; coordinates can become stale after layout changes.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1}},"required":["tab_id","x","y"]}"#,
             returnsPageContent: false),
     ]
