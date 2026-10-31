@@ -306,6 +306,7 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Check | Command / evidence | Pass condition |
 |---|---|---|
 | Build and gates | `./scripts/check.sh` | Seam, ambush fixtures, build, tests all pass |
+| Local acceptance | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/local-smoke.sh` | Doctor states, field verbs, VAN surface, frames, full page, install page, read-only observer, CDP honesty and the release boundary all pass against one bundle |
 | Test suite | `swift test` | 0 failures; executed count matches the gate's number |
 | Notarization | `scripts/release.sh --notarize` with real credentials | `spctl` accepted; stapler valid |
 | Clean install | Fresh user account or clean Mac | Launch, render, agent connect, quit |

@@ -398,6 +398,7 @@ open dist/CrabScape.app
 
 ./scripts/install-page-smoke.sh         # walks INSTALL.md against the bundle you just built
 ./scripts/read-only-smoke.sh            # writer + read-only observer, denial and reclaim path
+./scripts/local-smoke.sh                # all local acceptance checks against one bundle
 
 # A separate preview bundle for native QA and real quit/relaunch verification:
 CRAB_CONFIGURATION=debug CRAB_BUNDLE_PATH=dist/CrabScape-Preview.app ./scripts/bundle.sh
