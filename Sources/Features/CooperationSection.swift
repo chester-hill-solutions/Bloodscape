@@ -270,9 +270,8 @@ struct CooperationSection: View {
     /// activity, or use its trailing control to jump to the last tab it touched.
     private var agents: some View {
         VStack(alignment: .leading, spacing: 4) {
-            heading("Agents")
             if controller.agentActivity.sessions.isEmpty {
-                Text("No agent connected. Set one up below.")
+                Text("No agent connected")
                     .font(.caption2)
                     .foregroundStyle(ChromeColors.secondaryText)
             } else {
@@ -296,32 +295,37 @@ struct CooperationSection: View {
                     Text(sessionLabel(session.name))
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
-                    Text(activityLine(for: session))
-                        .font(.caption2)
-                        .foregroundStyle(ChromeColors.secondaryText)
-                        .lineLimit(1)
+                    if let detail = activityLine(for: session) {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(ChromeColors.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Open \(sessionLabel(session.name))'s activity")
+            .accessibilityLabel("\(sessionLabel(session.name)), \(controller.cooperation.isPaused ? "paused" : "connected")")
+            .accessibilityValue(activityLine(for: session) ?? "")
 
-            Button {
-                jumpToLatestTab(for: session)
-            } label: {
-                Image(systemName: "arrow.up.forward.square")
-                    .font(.system(size: 10))
+            if latestItemID(for: session.id) != nil {
+                Button {
+                    jumpToLatestTab(for: session)
+                } label: {
+                    Image(systemName: "arrow.up.forward.square")
+                        .font(.system(size: 10))
+                }
+                .buttonStyle(.plain)
+                .help("Show the last tab this agent acted on")
+                .accessibilityLabel("Show \(sessionLabel(session.name))'s latest tab")
             }
-            .buttonStyle(.plain)
-            .disabled(latestItemID(for: session.id) == nil)
-            .help("Show the last tab this agent acted on")
-            .accessibilityLabel("Show \(sessionLabel(session.name))'s latest tab")
         }
         .padding(.vertical, 2)
     }
 
-    private func activityLine(for session: AgentSessionInfo) -> String {
+    private func activityLine(for session: AgentSessionInfo) -> String? {
         if let action = controller.agentActivity.inFlight[session.id] {
             return "Now: " + controller.activityDescription(for: action)
         }
@@ -331,7 +335,7 @@ struct CooperationSection: View {
         if let entry = controller.agentActivity.log.last(where: { $0.sessionID == session.id }) {
             return "Last: " + entry.tool
         }
-        return "Connected"
+        return controller.cooperation.isPaused ? "Paused" : nil
     }
 
     private func latestItemID(for sessionID: String) -> SidebarItemID? {

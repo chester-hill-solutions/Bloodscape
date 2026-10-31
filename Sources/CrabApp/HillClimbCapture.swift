@@ -104,6 +104,9 @@ private struct Manifest: Codable {
         var windowID: Int
         var path: String
         var note: String?
+        var isKeyWindow: Bool
+        var draftUTF8Count: Int
+        var turnCount: Int
     }
 
     var version: Int
@@ -157,12 +160,25 @@ private final class Capture {
     }
 
     func run() async {
+        var inputGuard: Any?
+        defer { if let inputGuard { NSEvent.removeMonitor(inputGuard) } }
         do {
             try await until("browser window", timeout: .seconds(45)) {
                 self.controller.activeTab?.view.window != nil
             }
             guard let window = controller.activeTab?.view.window else { throw Failure("The browser has no window") }
             self.window = window
+            // A capture window is a seeded, disposable specimen, never an editor for live input.
+            // Restrict only this QA window; other apps and ordinary browser sessions are unaffected.
+            inputGuard = NSEvent.addLocalMonitorForEvents(matching: [
+                .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp,
+                .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
+                .scrollWheel, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged
+            ]) { event in
+                if event.window === window || (event.window == nil && window.isKeyWindow) { return nil }
+                return event
+            }
+            notes.append("live input blocked in the disposable capture window")
             window.makeKeyAndOrderFront(nil)
             window.setFrameOrigin(NSPoint(x: 32, y: 32))
             notes.append("backingScaleFactor=\(window.backingScaleFactor)")
@@ -423,6 +439,21 @@ private final class Capture {
     /// which is the only way the same data can be compared across viewports.
     private func capture(_ state: String, seed: () async throws -> Void) async throws {
         try await seed()
+        let turns = controller.personTurns
+        let expectedDraft = turns.composer
+        let expectedContext = turns.draftContext
+        let expectedRecipient = turns.draftSessionID
+        let expectedConversation = turns.activeConversationID
+        let expectedTurns = turns.turns
+        let expectedConsent = turns.hasConsent
+        guard state != "chat-empty" || expectedDraft.isEmpty else { throw Failure("Empty fixture has a draft") }
+        func validateFixture() throws {
+            guard turns.composer == expectedDraft, turns.draftContext == expectedContext,
+                  turns.draftSessionID == expectedRecipient, turns.activeConversationID == expectedConversation,
+                  turns.turns == expectedTurns, turns.hasConsent == expectedConsent else {
+                throw Failure("Fixture mutated during capture: \(state)")
+            }
+        }
         try await settle()
         for viewport in viewports {
             try await resize(to: viewport)
@@ -431,13 +462,11 @@ private final class Capture {
             controller.isPalettePresented = false
             controller.isQuickSwitchPresented = false
             controller.isSettingsPresented = false
-            try await makeKey()
             window?.makeFirstResponder(nil)
-            try await settle()
-            try await until("window key state", timeout: .seconds(5)) {
-                self.window?.isKeyWindow == true
-            }
+            try await makeKey()
+            try validateFixture()
             captures.append(try shoot(state: state, viewport: viewport))
+            try validateFixture()
         }
         log("captured \(state)")
     }
@@ -472,6 +501,7 @@ private final class Capture {
 
     private func shoot(state: String, viewport: Viewport) throws -> Manifest.Capture {
         guard let window else { throw Failure("No window to capture") }
+        guard window.isKeyWindow else { throw Failure("Capture window lost key state") }
         window.displayIfNeeded()
         let frame = window.frame
         let windowID = CGWindowID(window.windowNumber)
@@ -502,7 +532,10 @@ private final class Capture {
             dpr: dpr,
             windowID: Int(windowID),
             path: name,
-            note: nil
+            note: nil,
+            isKeyWindow: window.isKeyWindow,
+            draftUTF8Count: controller.personTurns.composer.utf8.count,
+            turnCount: controller.personTurns.turns.count
         )
     }
 

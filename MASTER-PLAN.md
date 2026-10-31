@@ -382,3 +382,16 @@ were fixed (live dismissal allowing another run; arbitrary shared-tab targeting)
 and fixed excerpt-only chat routing via `select_page_session(turn_id)`, preserving browser authority.
 All 1,730 tests and the real CEF cooperation/draft-relaunch check pass. Evidence, rejected capture
 incidents, limitations and next headroom: [workspace recovery ledger](hillclimb/workspace-recovery-ledger.md).
+
+
+## UI simplification and field notes 7 — 2026-10-31
+
+The next guarded hillclimb removes repeated info text, duplicate next-action helpers and connection
+furniture. Direct blind comparison:61.42→73.42 (+12.00), every viewport improves. The quieter trace
+experiment was reverted because optional diagnostics lacked a visible retrieval affordance.
+[Guarded ledger](hillclimb/workspace-guarded-ledger.md).
+
+[Session-7 reconciliation](.plan/field-notes-7.md) separates already-built status/observer features
+from the remaining explicit page-reveal problem. The MCP startup-refusal gap is fixed using the
+existing holder diagnostic with stale/self protection and three real-process regressions. External
+relay ownership and multi-writer arbitration remain separate from this UI/diagnostic change.

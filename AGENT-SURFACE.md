@@ -569,6 +569,12 @@ must not be reported as healthy. When the socket is held, a second `crab` reads 
 the holder (name, pid, executable, connect age, last request, socket) and the repair, instead of the
 generic "another client" message.
 
+`crab-mcp` also names the holder when its startup connection is refused, and exits with code 2.
+It checks the host PID/start time, socket path and a different live peer before trusting the record;
+missing/stale status retains the generic close diagnostic. Once any response has been forwarded,
+an ordinary disconnect keeps its existing behavior. Close/read callbacks are installed before the
+socket queue runs, so an immediate refusal cannot disappear before the handler is ready.
+
 `crab repl` has a lease: 60 minutes by default, `--idle-timeout <duration>` to change it,
 `--no-idle-timeout` to make its longevity explicit. It refuses a FIFO with no writer before
 connecting, and treats EOF as EOF rather than spinning on a dead stdin. `crab-mcp` is exempt — it is

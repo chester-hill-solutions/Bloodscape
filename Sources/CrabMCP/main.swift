@@ -13,7 +13,18 @@ import Foundation
 // It is deliberately not a library: it exits, prints to stderr, and lets the agent's own logs carry
 // the reason. A client that cannot attach needs to know *why* in one line.
 
+// Do not deliver an immediate refusal until both callbacks are installed.
 let queue = DispatchQueue(label: "crab-mcp")
+queue.suspend()
+
+private final class BridgeProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hasResponse = false
+
+    func receivedResponse() { lock.lock(); hasResponse = true; lock.unlock() }
+    var isStarting: Bool { lock.lock(); defer { lock.unlock() }; return !hasResponse }
+}
+private let progress = BridgeProgress()
 let discoveryURL = AgentSurfaceDiscovery.defaultURL()
 
 /// The browser publishes the discovery file shortly after launch, so an agent that spawns this
@@ -69,13 +80,27 @@ do {
 // data-race warning on every message — accurate about the mismatch, and it would be a real bug if the
 // body touched main-actor state. It only writes to a file descriptor.
 channel.onLine = { @Sendable line in
+    progress.receivedResponse()
     FileHandle.standardOutput.write(Data((line + "\n").utf8))
 }
 
 channel.onClose = { @Sendable in
+    // A second writer is closed before the handshake. Name only a different, live holder from
+    // this same browser launch/socket; an ordinary disconnect must never accuse our own session.
+    if progress.isStarting,
+       let status = AgentStatus.load(from: AgentStatus.defaultURL()),
+       status.host.startedAt == discovery.startedAt,
+       status.listener.socketPath == socketPath,
+       let holderPID = status.stdioClient?.peerPid, holderPID != getpid(),
+       kill(holderPID, 0) == 0,
+       let message = status.holderRefusalMessage(socketPath: socketPath, expectedHostPID: discovery.pid) {
+        FileHandle.standardError.write(Data(("crab-mcp: " + message + "\n").utf8))
+        exit(2)
+    }
     FileHandle.standardError.write(Data("crab-mcp: the browser closed the connection.\n".utf8))
     exit(0)
 }
+queue.resume()
 
 // stdin → socket. A blocking `readLine` on a background queue is the whole input loop: the agent may
 // write in fragments, and `readLine` already handles that, so there is nothing to hand-roll here.

@@ -108,23 +108,38 @@ def stop_owned_process(process):
 
 
 def require_graceful_exit(process, support, phase):
-    """A finished smoke report is not a successful quit: require natural process exit."""
     started = time.monotonic()
     try:
         status = process.wait(timeout=10)
     except subprocess.TimeoutExpired as error:
-        # Capture the stuck, test-owned process before finally cleans it up. Never sample
-        # or terminate a browser found by name: it could be the person's daily session.
         sample_path = support / f"{phase}-quit-sample.txt"
+        diagnostics_path = support / f"{phase}-quit-diagnostics.json"
+        diagnostics = {"pid": process.pid, "quit_deadline_seconds": 10,
+                       "status_before_sample": process.poll(), "sample_path": str(sample_path),
+                       "sample_diagnostic_bound_seconds": 30}
+        sampling_started = time.monotonic()
         try:
-            subprocess.run(["/usr/bin/sample", str(process.pid), "1", "1", "-file", str(sample_path)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        raise RuntimeError(f"{phase}: browser remained running 10 seconds after quit; diagnostic: {sample_path}") from error
+            sampled = subprocess.run(["/usr/bin/sample", str(process.pid), "1", "1", "-mayDie", "-file", str(sample_path)],
+                                     capture_output=True, text=True, timeout=30)
+            diagnostics.update({"sample_returncode": sampled.returncode,
+                                "sample_stdout": sampled.stdout[-4_096:], "sample_stderr": sampled.stderr[-4_096:]})
+        except OSError as sampling_error:
+            diagnostics["sample_error"] = str(sampling_error)
+        except subprocess.TimeoutExpired as sampling_error:
+            diagnostics["sample_error"] = "sample exceeded its thirty-second diagnostic bound"
+            for name, output in (("sample_stdout", sampling_error.stdout), ("sample_stderr", sampling_error.stderr)):
+                if output:
+                    diagnostics[name] = (output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output)[-4_096:]
+        diagnostics.update({"sampling_elapsed_seconds": round(time.monotonic() - sampling_started, 3),
+                            "sample_file_exists": sample_path.is_file(),
+                            "status_after_sample": process.poll()})
+        diagnostics_path.write_text(json.dumps(diagnostics, indent=2) + "\n", encoding="utf-8")
+        exit_note = ("still running" if diagnostics["status_after_sample"] is None
+                     else f"exited with status {diagnostics['status_after_sample']} during diagnostics")
+        raise RuntimeError(f"{phase}: browser exceeded the 10-second quit deadline ({exit_note}); diagnostic {diagnostics_path}") from error
     if status != 0:
         raise RuntimeError(f"{phase}: browser exited with status {status}")
-    print(f"PASS {phase} graceful process exit ({time.monotonic() - started:.2f}s observed wait)", flush=True)
+    print(f"PASS {phase} natural process exit ({time.monotonic() - started:.2f}s observed wait)", flush=True)
 
 
 def answer_person_turns(support, stopping, errors):

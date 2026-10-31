@@ -38,3 +38,16 @@ main-dispatch self-wait in these traces. The exact engine/subprocess cleanup cau
 
 Do not change the quit deadline, force successful process exits, or describe this issue as fixed
 because a later run passes. Keep this separate from the verified pane-placement and live-page behavior.
+
+
+## Cooperation smoke, 2026-10-31
+
+The final agent-workspace preview passed all cooperation interactions and saved the last draft,
+then missed the10-second natural-quit gate in `/private/tmp/crab-coop-handoff-77realvq`.
+The old cooperation sampler produced no file and discarded its error, so this run cannot identify
+an internal CEF waiter or establish the same cause. Its diagnostics now match the pane probe's
+bounded `-mayDie` capture and retain return code, output, elapsed time and post-sample process state.
+The quit deadline stays10 seconds.
+
+An identical retry passed actual quit/relaunch and last-edit restoration, exiting naturally in0.44s
+and0.18s (`/private/tmp/crab-coop-handoff-yg_95azp`). This does **not** close the intermittent issue.

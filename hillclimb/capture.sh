@@ -120,6 +120,10 @@ if sorted(m["viewports"]) != sorted(viewports):
 seen = set()
 for c in m["captures"]:
     seen.add((c["state"], c["viewport"]))
+    if c.get("isKeyWindow") is not True:
+        problems.append(c["path"] + " is not a key-window capture")
+    if c["state"] == "chat-empty" and c.get("draftUTF8Count") != 0:
+        problems.append(c["path"] + " has a nonempty draft in the empty fixture")
     p = os.path.join(out, c["path"])
     if not os.path.exists(p):
         problems.append("missing file " + c["path"]); continue
@@ -166,8 +170,8 @@ def git(*args):
 harness = [
     "Sources/CrabApp/HillClimbCapture.swift",
     "hillclimb/capture.sh",
-    "hillclimb/workspace-recovery-rubric.md",
-    "hillclimb/workspace-recovery-critic.md",
+    "hillclimb/workspace-guarded-rubric.md",
+    "hillclimb/workspace-guarded-critic.md",
     "hillclimb/fixture/index.html",
     "hillclimb/fixture/notes.html",
 ]

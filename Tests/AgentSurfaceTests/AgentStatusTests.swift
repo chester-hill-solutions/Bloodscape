@@ -502,4 +502,98 @@ final class AgentStatusTests: XCTestCase {
         }
         XCTAssertTrue(cleared, "a disconnect must remove the holder from the status record")
     }
+
+    /// FIELD-NOTES-7 N3: the actual stdio bridge must distinguish a held writer slot from a crash.
+    /// Keep stdin open throughout: EOF would make the bridge exit before observing the refusal.
+    private func refusedBridge(staleLaunch: Bool = false, bufferedHandshake: Bool = false) async throws
+        -> (code: Int32, error: String, output: Data) {
+        let directory = temporaryDirectory()
+        let socketPath = "/tmp/crab-bridge-\(UUID().uuidString.prefix(8)).sock"
+        let state = makeState(directory: directory)
+        let host = AgentSurfaceHost(configuration: .init(supportDirectory: directory,
+            socketPath: socketPath, waitForCDPPort: false), stateProvider: { state })
+        host.start()
+        defer {
+            host.stop()
+            try? FileManager.default.removeItem(atPath: socketPath)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let holder = try UnixSocketListener.connect(path: socketPath,
+            queue: DispatchQueue(label: "crab.test.bridge-holder"))
+        defer { holder.close() }
+        holder.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab repl"}}}"#)
+        let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while AgentStatus.load(from: statusURL)?.stdioClient?.name != "crab repl", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(AgentStatus.load(from: statusURL)?.stdioClient?.name, "crab repl")
+
+        var bridgeDirectory = directory
+        if staleLaunch {
+            bridgeDirectory = directory.appendingPathComponent("stale-reader")
+            let discovery = try XCTUnwrap(AgentSurfaceDiscovery.load(from:
+                directory.appendingPathComponent(AgentSurfaceDiscovery.fileName)))
+            try discovery.save(to: bridgeDirectory.appendingPathComponent(AgentSurfaceDiscovery.fileName))
+            var status = try XCTUnwrap(AgentStatus.load(from: statusURL))
+            status.host.startedAt = status.host.startedAt.addingTimeInterval(-60)
+            try status.save(to: bridgeDirectory.appendingPathComponent(AgentStatus.fileName))
+        }
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = root.appendingPathComponent(".build/debug/crab-mcp")
+        var environment = ProcessInfo.processInfo.environment
+        environment["CRAB_SUPPORT_DIR"] = bridgeDirectory.path
+        process.environment = environment
+        let input = Pipe(), output = Pipe(), errors = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = errors
+        if bufferedHandshake {
+            try input.fileHandleForWriting.write(contentsOf: Data(
+                #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"second host"}}}"#.utf8) + Data([10]))
+        }
+        try process.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            if process.isRunning { process.terminate() }
+        }
+        // The host refuses on accept, before an initialize request is needed.
+        let exitDeadline = ContinuousClock.now + .seconds(5)
+        while process.isRunning, ContinuousClock.now < exitDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard !process.isRunning else {
+            XCTFail("The refused bridge did not exit")
+            throw NSError(domain: "MCPBridgeTest", code: 1)
+        }
+        return (process.terminationStatus,
+            String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+            output.fileHandleForReading.readDataToEndOfFile())
+    }
+
+    func testMCPBridgeNamesTheSocketHolder() async throws {
+        let result = try await refusedBridge()
+        XCTAssertEqual(result.code, 2, result.error)
+        XCTAssertTrue(result.error.contains("already serving another client: crab repl, pid \(getpid())"), result.error)
+        XCTAssertTrue(result.error.contains("crab doctor --reclaim"), result.error)
+        XCTAssertTrue(result.output.isEmpty, "Diagnostics must not pollute the protocol stream")
+    }
+
+    func testMCPBridgeRefusalWithBufferedHandshake() async throws {
+        let result = try await refusedBridge(bufferedHandshake: true)
+        XCTAssertEqual(result.code, 2, result.error)
+        XCTAssertTrue(result.error.contains("already serving another client: crab repl"), result.error)
+        XCTAssertTrue(result.output.isEmpty)
+    }
+
+    func testMCPBridgeDoesNotNameAStaleHolder() async throws {
+        let result = try await refusedBridge(staleLaunch: true)
+        XCTAssertEqual(result.code, 0, result.error)
+        XCTAssertTrue(result.error.contains("the browser closed the connection"), result.error)
+        XCTAssertFalse(result.error.contains("crab repl"), result.error)
+        XCTAssertTrue(result.output.isEmpty)
+    }
+
 }

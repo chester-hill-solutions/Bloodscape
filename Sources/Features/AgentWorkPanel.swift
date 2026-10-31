@@ -63,8 +63,7 @@ public struct AgentWorkPanel: View {
             .padding(12)
             sectionSwitcher.padding(.horizontal, 12).padding(.bottom, 10)
             if let tabID = controller.activePageSessionTabID {
-                pageChip(tabID)
-                pageContextStrip
+                pageContextStrip(tabID)
             }
             Divider()
             // A blocked agent is the one thing this surface is *waiting on the person* for, so in the
@@ -105,53 +104,31 @@ public struct AgentWorkPanel: View {
         .onChange(of: model.activeConversationID) { _, _ in saveError = nil }
     }
 
-    /// The page this thread belongs to. One chat per page means the panel must say *which* page,
-    /// otherwise two tabs with similar titles look like one conversation that lost its history.
-    @ViewBuilder
-    private func pageChip(_ tabID: SidebarItemID) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: "rectangle.on.rectangle")
-                .font(.system(size: 9))
-                .foregroundStyle(ChromeColors.secondaryText)
-            Text(controller.workspace.item(tabID).map { controller.displayTitle(for: $0) } ?? "This page")
-                .font(.caption2)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer(minLength: 0)
-            Text("This page")
-                .font(.system(size: 9))
-                .foregroundStyle(ChromeColors.secondaryText)
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
-        .help("This chat belongs to this page only")
-    }
-
     /// The explicit context attached to this chat. Only a person adds or removes a snapshot; a page
     /// that navigated keeps its text as history and says so rather than pretending to be current.
     @ViewBuilder
-    private var pageContextStrip: some View {
+    private func pageContextStrip(_ tabID: SidebarItemID) -> some View {
         let contexts = controller.activePageSessionSharedContexts
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
-                Text("Context")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(ChromeColors.secondaryText)
-                    .textCase(.uppercase)
-                Spacer(minLength: 0)
-                Button("Share this page") {
+                Label(controller.workspace.item(tabID).map { controller.displayTitle(for: $0) } ?? "This page",
+                      systemImage: "rectangle.on.rectangle")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help("This chat belongs to this page only")
+                Spacer(minLength: 4)
+                Button {
                     Task { await controller.shareActivePageWithChat() }
+                } label: {
+                    Text("Add page text").frame(minHeight: 24)
                 }
                 .font(.caption2)
                 .buttonStyle(.link)
-                .help("Attach this page's rendered text to this chat")
+                .fixedSize()
+                .help("Attach this page's rendered text to this chat; tab access is managed separately")
             }
-            if contexts.isEmpty {
-                Text("Only this page. Share a page to add its text here.")
-                    .font(.caption2)
-                    .foregroundStyle(ChromeColors.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
+            if !contexts.isEmpty {
                 ForEach(contexts) { context in
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Image(systemName: context.isStale ? "clock.badge.exclamationmark" : "doc.text")
@@ -251,44 +228,29 @@ public struct AgentWorkPanel: View {
     }
 
     private var conversationWorkspace: some View {
-        ScrollViewReader { scroll in
-            VStack(spacing: 0) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        if let trace = resolvedTrace {
-                            BrowserTaskTraceView(trace: trace) { controller.dismissBrowserTaskTrace() }
-                        }
-                        conversation
-                        Divider()
-                        PersonTaskStatusView(status: taskStatus) { performTaskAction($0, scroll: scroll) }
-
-                        VStack(alignment: .leading, spacing: 7) {
-                            PersonConversationChooser(conversations: model.conversationSummaries,
-                                activeID: model.activeConversationID, savedIDs: model.savedConversationIDs,
-                                onSelect: { model.selectConversation(id: $0) })
-                            conversationSaving
-                        }
-
-                        Divider()
-                        activity
+        VStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if let trace = resolvedTrace {
+                        BrowserTaskTraceView(trace: trace) { controller.dismissBrowserTaskTrace() }
                     }
-                    .padding(12)
+                    conversation
+                    if !model.displayedTurns.isEmpty || resolvedTrace != nil { Divider() }
+                    VStack(alignment: .leading, spacing: 7) {
+                        PersonConversationChooser(conversations: model.conversationSummaries,
+                            activeID: model.activeConversationID, savedIDs: model.savedConversationIDs,
+                            onSelect: { model.selectConversation(id: $0) })
+                        conversationSaving
+                    }
+                    Divider()
+                    activity
                 }
-                .frame(minHeight: 0, maxHeight: .infinity)
-                Divider()
-                composer.padding(12)
+                .padding(12)
             }
+            .frame(minHeight: 0, maxHeight: .infinity)
+            Divider()
+            composer.padding(12)
         }
-    }
-
-    private var taskStatus: PersonTaskStatus {
-        .project(conversationID: model.activeConversationID, turns: model.turns,
-                 question: model.composer, context: model.draftContext, sessionID: model.draftSessionID,
-                 connectedSessionIDs: Set(controller.agentActivity.sessions.map(\.id)),
-                 requiresConsent: model.requiresConsent, hasConsent: model.hasConsent,
-                 isRevision: model.draftRevision != nil, isRevisionCurrent: model.isDraftRevisionCurrent,
-                 keptAnswerIDs: controller.keptPersonAnswerIDs,
-                 savedConversations: model.conversationSummaries, savedConversationIDs: model.savedConversationIDs)
     }
 
     private var isPrivateConversation: Bool {
@@ -319,7 +281,7 @@ public struct AgentWorkPanel: View {
                     .disabled(!model.canSaveActiveConversation)
                     .help("Save this captured source, draft and replies locally, including future updates. Reconnect explicitly to send after reopening.")
                     Spacer(minLength: 0)
-                    Text("Temporary until saved").foregroundStyle(ChromeColors.secondaryText)
+                    Text("Temporary").foregroundStyle(ChromeColors.secondaryText)
                 }
             }
             .font(.caption2).controlSize(.small)
@@ -332,34 +294,12 @@ public struct AgentWorkPanel: View {
         }
     }
 
-    private func performTaskAction(_ action: PersonTaskStatus.Action, scroll: ScrollViewProxy) {
-        switch action {
-        case .connect: controller.openCooperationControls()
-        case .chooseAgent: agentPickerFocusRequest &+= 1
-        case .writeQuestion: isComposerFocused = true
-        case .reviewContext: isContextExpanded = true
-        case .sendRequest: controller.sendPersonTurn()
-        case .choosePage:
-            Task { @MainActor in await controller.askAboutCurrentPage() }
-        case .newQuestion: model.startNewQuestion()
-        case .cancel(let id): model.cancel(id: id)
-        case .retry(let id):
-            if let turn = model.turns.first(where: { $0.id == id }) { controller.retryPersonTurn(turn) }
-        case .reviewReply(let id): scroll.scrollTo(id, anchor: .top)
-        case .reviewSavedWork:
-            controller.openWorkReview()
-        case .resumeSavedConversation(let id): model.selectConversation(id: id)
-        }
-    }
-
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if model.draftRevision != nil {
                 Text("Revise the selected passage").font(.subheadline.weight(.semibold))
             }
             if controller.agentActivity.sessions.isEmpty {
-                Text("Connect an agent to send a request. Your draft stays here.")
-                    .font(.caption).foregroundStyle(ChromeColors.secondaryText)
                 Button("Connect an agent") { controller.openCooperationControls() }
             } else {
                 HStack(spacing: 6) {
@@ -373,27 +313,26 @@ public struct AgentWorkPanel: View {
                         focusRequest: agentPickerFocusRequest, onNext: { isComposerFocused = true })
                         .frame(height: 26)
                         .disabled(model.draftRevision != nil)
-                    Button("Manage") { controller.openCooperationControls() }
-                        .buttonStyle(.link).font(.caption)
-                        .frame(minHeight: 24)
+                        .help(model.draftRevision == nil ? "Request recipient" : "Revisions use the original agent; start a new question to choose another")
                 }
             }
 
             if let revision = model.draftRevision {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Passage to replace").font(.caption.weight(.semibold))
+                    Text("Replace this passage").font(.caption.weight(.semibold))
+                        .help("Your instruction replaces only this passage; the rest of the answer stays unchanged")
                     ScrollView {
                         Text(revision.quote).font(.caption).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 70)
-                    Text("Your instruction will replace only this passage. The rest of the answer stays unchanged.")
-                        .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
-                    Text(controller.agentActivity.sessions.contains(where: { $0.id == model.draftSessionID })
-                        ? "A revision uses its original agent session. Start a blank question to use another agent."
-                        : "The original agent disconnected. This revision stays saved; a different agent needs a new question.")
-                        .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
-                    Button("New question for another agent") { model.startNewQuestion() }
+                    if !model.isDraftRevisionCurrent {
+                        Text("Reply changed. Choose a new passage.").font(.caption).foregroundStyle(ChromeColors.errorText)
+                    }
+                    if !controller.agentActivity.sessions.contains(where: { $0.id == model.draftSessionID }) {
+                        Text("Original agent disconnected.").font(.caption).foregroundStyle(ChromeColors.errorText)
+                    }
+                    Button("New question") { model.startNewQuestion() }
                         .font(.caption)
                         .help("Keep this revision draft and open a blank question with the same captured source")
                 }
@@ -420,8 +359,10 @@ public struct AgentWorkPanel: View {
                     .padding(.top, 6)
                 }
             } else {
-                Text("Select text or right-click an element on a page, then choose Ask Agent.")
-                    .font(.caption).foregroundStyle(ChromeColors.secondaryText)
+                Button("Use page excerpt") {
+                    Task { @MainActor in await controller.askAboutCurrentPage() }
+                }
+                .font(.caption)
             }
 
             TextEditor(text: Binding(get: { model.composer }, set: { model.composer = $0 }))
@@ -453,7 +394,7 @@ public struct AgentWorkPanel: View {
                     return .handled
                 }
             if model.requiresConsent {
-                Toggle("Send this excerpt and page address to the selected agent", isOn: Binding(
+                Toggle("Send excerpt and address; no tab control", isOn: Binding(
                     get: { model.hasConsent }, set: { model.hasConsent = $0 }))
                     .font(.caption)
                     .focusable(interactions: .edit)
@@ -472,8 +413,6 @@ public struct AgentWorkPanel: View {
                         return .handled
                     }
             }
-            Text("Sending context does not grant control of this tab.")
-                .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
             if let error = model.errorMessage {
                 Text(error).font(.caption).foregroundStyle(ChromeColors.errorText)
             }
@@ -481,19 +420,16 @@ public struct AgentWorkPanel: View {
                 Text("The question is too long. Shorten it before sending.").font(.caption).foregroundStyle(ChromeColors.errorText)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    if !model.composer.isEmpty || model.draftRevision != nil {
-                        Button("Clear draft") { model.clearDraft() }
-                            .font(.caption).frame(minHeight: 24)
-                            .help("Clear this question and revision target, keeping the captured page context")
-                    }
-                    Text("⌘↩ sends · Return adds a line")
-                        .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
+                if !model.composer.isEmpty || model.draftRevision != nil {
+                    Button("Clear draft") { model.clearDraft() }
+                        .font(.caption).frame(minHeight: 24)
+                        .help("Clear this question and revision target, keeping the captured page context")
                 }
                 Spacer(minLength: 0)
                 Button(model.draftRevision == nil ? "Send request" : "Send revision request") { controller.sendPersonTurn() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
+                    .help("⌘Return sends; Return adds a line")
                     .disabled(!canSend)
                     .focusable(interactions: .edit)
                     .focused($isSendFocused)
@@ -510,6 +446,7 @@ public struct AgentWorkPanel: View {
         model.draftContext != nil && !model.composer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && model.composer.utf8.count <= 4_096 && (!model.requiresConsent || model.hasConsent)
             && controller.agentActivity.sessions.contains { $0.id == model.draftSessionID }
+            && (model.draftRevision == nil || model.isDraftRevisionCurrent)
     }
 
     private var recipientChoices: [NativeMenuPicker.Choice] {
@@ -540,11 +477,6 @@ public struct AgentWorkPanel: View {
 
     private var conversation: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if model.displayedTurns.isEmpty {
-                Text(isPrivateConversation ? "Private requests and replies stay in this browser session."
-                    : "Conversations stay temporary until you choose Save on this Mac. Reconnect explicitly to send after reopening.")
-                    .font(.caption).foregroundStyle(ChromeColors.secondaryText)
-            }
             ForEach(model.displayedTurns.reversed()) { turn in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -565,7 +497,7 @@ public struct AgentWorkPanel: View {
                         SelectableReplyText(text: answer) { start, length in
                             prepareRevision(turn, start: start, length: length)
                         }
-                        Text("Select a passage and right-click to revise it.").font(.caption2).foregroundStyle(ChromeColors.secondaryText)
+                        .help("Select a passage and right-click to revise it")
                         sourceEvidence(turn)
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
@@ -608,8 +540,6 @@ public struct AgentWorkPanel: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(turn.state == .pending ? "Still waiting for a reply." : "No answer yet.")
                         .font(.caption.weight(.semibold))
-                    Text("The request was delivered over this connection. You can keep waiting, or cancel it and review a retry. A retry is sent only after your confirmation.")
-                        .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
                     if !status.isConnected {
                         Button("Connection and setup") { controller.openCooperationControls() }.font(.caption)
                     }
@@ -617,6 +547,7 @@ public struct AgentWorkPanel: View {
                         model.cancel(id: turn.id)
                         controller.retryPersonTurn(turn)
                     }.font(.caption)
+                    .help("Cancel this request and prepare a retry; send it after reviewing the draft")
                 }
             }
         }
@@ -673,7 +604,6 @@ public struct AgentWorkPanel: View {
 
     private var questions: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("The agent needs your answer").font(.subheadline.weight(.semibold))
             ForEach(controller.agentActivity.pendingRequests) { request in
                 AgentRequestCard(controller: controller, request: request)
             }
