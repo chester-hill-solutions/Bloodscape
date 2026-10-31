@@ -660,7 +660,13 @@ extension WindowRegistry {
     /// controller that holds the browser; anything unrecognised falls back to the session's window so
     /// the controller answers with its own typed refusal rather than a second rule here.
     private func pageSessionOwner(identifier: String, sessionID: String) -> BrowserController? {
-        if identifier.hasPrefix("ps_") {
+        if identifier.hasPrefix("pt_") {
+            for controller in controllers.values {
+                if let turn = controller.personTurns.turns.first(where: {
+                    $0.id == identifier && $0.sessionID == sessionID
+                }), let owner = self.controller(owningItem: turn.context.tabID) { return owner }
+            }
+        } else if identifier.hasPrefix("ps_") {
             let pageID = PageSessionID(rawValue: identifier)
             for controller in controllers.values {
                 if let page = controller.pageSessionRouter.sessions.first(where: { $0.id == pageID }),

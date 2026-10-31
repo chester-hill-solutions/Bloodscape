@@ -4,7 +4,7 @@ This is the F5 release gate. `scripts/release-threat-review.sh` fails when the s
 changes and this record is not updated. It is a review record, not a proof: it makes a new endpoint,
 entitlement, network call or persisted field a deliberate act rather than an accident.
 
-Reviewed: 2026-10-29
+Reviewed: 2026-10-31
 
 ## Endpoints
 
@@ -53,6 +53,15 @@ Reviewed: 2026-10-29
 - `agent-status.json`, `agent-surface.json` — endpoints and session metadata; the token is absent.
 - `crash-reports/` (`session.json`, `collected.json`, `crash-*.json`) — opt-in and local; app
   version, build, OS, exception and symbolized stack only, never page content.
+
+## Request-addressed chat routing
+
+`select_page_session(turn_id)` accepts only an active or answered request explicitly sent to the
+calling transport. It changes conversation routing, still requires `act:page`, and remains denied
+to the observer socket. A conversation-only recipient receives captured context/URL, not the live
+page title, later address, shared-page count, page reading or browser control. Private excerpts stay
+in memory and remain excluded from persisted conversations/page sessions. Page/tab selectors retain
+their existing profile/sharing rules. Request notifications still contain only the addressed ID.
 
 ## Tool count
 

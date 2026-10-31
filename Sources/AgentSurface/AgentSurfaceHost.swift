@@ -1184,8 +1184,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let result: ToolResult
         switch name {
         case "select_page_session":
-            guard let identifier = arguments["page_session_id"] ?? arguments["tab_id"] else {
-                throw ToolArgumentError.missing("page_session_id or tab_id")
+            guard let identifier = arguments["page_session_id"] ?? arguments["tab_id"] ?? arguments["turn_id"] else {
+                throw ToolArgumentError.missing("page_session_id, tab_id or turn_id")
             }
             let page = try performAction { performer in
                 guard sessions.isOpen(sessionID) else { throw ToolCallError.sessionEnded }

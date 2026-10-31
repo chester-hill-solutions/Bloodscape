@@ -30,6 +30,7 @@ class Browser:
         self.socket.connect(discovery["mcpSocketPath"])
         self.stream = self.socket.makefile("rwb", buffering=0)
         self.sequence = 0
+        self.notifications = []
         self.rpc("initialize", {
             "protocolVersion": "2024-11-05", "capabilities": {},
             "clientInfo": {"name": client_name, "version": "1"},
@@ -48,6 +49,8 @@ class Browser:
                 raise ToolError("browser disconnected")
             response = json.loads(line)
             if response.get("id") != self.sequence:
+                if response.get("method") == "notifications/crab/person_turn":
+                    self.notifications.append(response)
                 continue
             if "error" in response:
                 raise ToolError(json.dumps(response["error"]))

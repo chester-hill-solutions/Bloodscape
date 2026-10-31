@@ -535,8 +535,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "select_page_session",
             title: "Select a page's chat",
-            summary: "Bind this transport to one page's chat by page_session_id (`ps_…`), tab_id (`si_…`) or live tab handle (`tb_…`). get_person_turns and answer_turn then read and answer only that page's thread; selecting another page leaves both threads intact. A tab outside the agent's space must be explicitly shared with this session first.",
-            inputSchema: #"{"type":"object","properties":{"page_session_id":{"type":"string","description":"A durable page session id (`ps_…`). Omit when using tab_id."},"tab_id":{"type":"string","description":"A tab's durable `si_*` id or a live `tb_*` handle. Omit when using page_session_id."}},"required":[]}"#,
+            summary: "Bind this transport to one page's chat by page_session_id (`ps_…`), tab_id (`si_…` or `tb_…`), or an addressed turn_id (`pt_…`) from notifications/crab/person_turn. A turn selects only the conversation and captured context the person sent to this session; it grants no browser control or live page access. Other page/tab selections require existing tab access. get_person_turns and answer_turn then serve only that thread.",
+            inputSchema: #"{"type":"object","properties":{"page_session_id":{"type":"string","description":"A durable page session id (`ps_…`). Omit when using tab_id."},"tab_id":{"type":"string","description":"A tab's durable `si_*` id or a live `tb_*` handle."},"turn_id":{"type":"string","description":"An active or answered pt_* request addressed to this session. Selects its chat without granting browser access. Supply exactly one identifier."}},"required":[]}"#,
             returnsPageContent: false
         ),
         ToolDescriptor(name: "get_person_turns", title: "Read requests from the person",
@@ -819,27 +819,20 @@ public enum ToolCatalog {
             return .success(result)
 
         case "select_page_session":
-            let page = trimmed(arguments["page_session_id"])
-            let tab = trimmed(arguments["tab_id"])
-            switch (page, tab) {
-            case (nil, nil):
-                return .failure(.missing("page_session_id or tab_id"))
-            case (let page?, nil):
-                guard hasIDPrefix(page, "ps_") else {
-                    return .failure(.notAnID("page_session_id", page))
-                }
-                return .success(["page_session_id": page])
-            case (nil, let tab?):
-                guard hasIDPrefix(tab, "si_") || hasIDPrefix(tab, "tb_") else {
-                    return .failure(.notAnID("tab_id", tab))
-                }
-                return .success(["tab_id": tab])
-            case (let page?, let tab?):
-                return .failure(.unknownValue(
-                    "page_session_id",
-                    "Use either page_session_id or tab_id, not both (\(page), \(tab))."
-                ))
+            let selectors = ["page_session_id", "tab_id", "turn_id"].compactMap { key -> (String, String)? in
+                trimmed(arguments[key]).map { (key, $0) }
             }
+            guard let (key, value) = selectors.first else {
+                return .failure(.missing("page_session_id, tab_id or turn_id"))
+            }
+            guard selectors.count == 1 else {
+                return .failure(.unknownValue(key, "Supply exactly one page_session_id, tab_id or turn_id."))
+            }
+            let valid = key == "page_session_id" ? hasIDPrefix(value, "ps_")
+                : key == "turn_id" ? hasIDPrefix(value, "pt_")
+                : hasIDPrefix(value, "si_") || hasIDPrefix(value, "tb_")
+            guard valid else { return .failure(.notAnID(key, value)) }
+            return .success([key: value])
 
         case "get_person_turns":
             return optionalBool("include_answered", arguments["include_answered"]).flatMap { answered in

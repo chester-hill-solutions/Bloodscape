@@ -58,10 +58,15 @@ struct BrowserTaskPageTests {
 
     actor ScriptedTransport: JevTransport {
         private var responses: [JevResponse]
-        init(_ responses: [JevResponse]) { self.responses = responses }
+        private let duringEvaluation: (@MainActor @Sendable () async -> Void)?
+        init(_ responses: [JevResponse], duringEvaluation: (@MainActor @Sendable () async -> Void)? = nil) {
+            self.responses = responses
+            self.duringEvaluation = duringEvaluation
+        }
         func evaluate(
             state: String, questions: [String: JevQuestion], model: String
         ) async throws -> JevResponse {
+            await duringEvaluation?()
             guard !responses.isEmpty else { throw JevError.invalidResponse("script exhausted") }
             return responses.removeFirst()
         }
@@ -139,5 +144,61 @@ struct BrowserTaskPageTests {
 
         #expect(result.status == .error)
         #expect(result.detail.contains("Could not read the page"))
+    }
+
+    @Test("dismissing a task during evaluation cannot admit another run")
+    func liveTraceKeepsTheRunGuard() async throws {
+        let harness = makeController()
+        let tab = giveTheTabABrowser(harness)
+        tab.pageText = "Ready."
+        tab.elementHandles = EngineElementHandles(elements: [], isTruncated: false)
+        let controller = harness.controller
+        let itemID = harness.agentTab
+        let transport = ScriptedTransport([answer("done")]) {
+            controller.dismissBrowserTaskTrace()
+            #expect(controller.isBrowserTaskRunning)
+            #expect(controller.browserTaskTrace?.task == "first task")
+            let second = await controller.runBrowserTask(
+                "second task", on: itemID, transport: ScriptedTransport([])
+            )
+            #expect(second.status == .error)
+            #expect(second.detail == "A task is already running.")
+            #expect(controller.browserTaskTrace?.task == "first task")
+        }
+        let result = await controller.runBrowserTask("first task", on: itemID, transport: transport)
+        #expect(result.status == .done)
+        controller.dismissBrowserTaskTrace()
+        #expect(controller.browserTaskTrace == nil)
+    }
+
+    @Test("a browser task targets only the active tab with live agent control")
+    func taskTargetFollowsTheActiveTabAndAuthority() throws {
+        let controller = makeController().controller
+        let profile = try #require(controller.workspace.agentProfileID)
+        controller.agentDidOpenSession(.init(id: "task-session", name: "Task agent", profileID: profile))
+        controller.openTab(url: URL(string: "https://example.com/first"))
+        let first = try #require(controller.activeItem?.id)
+        controller.shareTab(first, with: "task-session", goal: "First page")
+        #expect(controller.browserTaskTargetID == first)
+
+        controller.openTab(url: URL(string: "https://example.com/second"))
+        let second = try #require(controller.activeItem?.id)
+        #expect(controller.browserTaskTargetID == nil, "Another shared tab is never a fallback target")
+        controller.shareTab(second, with: "task-session", goal: "Second page")
+        #expect(controller.browserTaskTargetID == second)
+        controller.select(item: first)
+        #expect(controller.browserTaskTargetID == first)
+        controller.takeOverTab(first)
+        #expect(controller.browserTaskTargetID == nil)
+        controller.resumeSharedTab(first)
+        #expect(controller.browserTaskTargetID == first)
+        controller.pauseAgents()
+        #expect(controller.browserTaskTargetID == nil)
+        controller.resumeAgents()
+        #expect(controller.browserTaskTargetID == nil, "Resuming global access does not hand a tab back")
+        controller.resumeSharedTab(first)
+        #expect(controller.browserTaskTargetID == first)
+        controller.agentDidCloseSession(id: "task-session")
+        #expect(controller.browserTaskTargetID == nil)
     }
 }

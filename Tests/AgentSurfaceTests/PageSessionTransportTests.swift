@@ -28,7 +28,13 @@ private final class PageBrowser: AgentActionPerforming, AgentPersonTurnHandling,
 
     func agentSelectPageSession(sessionID: String, identifier: String) throws -> AgentPageSessionSummary {
         let page: PageSession
-        if identifier.hasPrefix("ps_") {
+        if identifier.hasPrefix("pt_") {
+            guard let turn = turns.first(where: { $0.id == identifier && $0.sessionID == sessionID }),
+                  let found = pages.values.first(where: { $0.conversationID == turn.conversationID }) else {
+                throw AgentPageSessionError.unknownIdentifier(identifier)
+            }
+            page = found
+        } else if identifier.hasPrefix("ps_") {
             let id = PageSessionID(rawValue: identifier)
             guard let found = pages[id] else { throw AgentPageSessionError.unknownPageSession(id) }
             page = found
@@ -290,8 +296,9 @@ struct PageSessionTransportTests {
         #expect(textA.contains("Question A"))
         #expect(!textA.contains("Question B"))
 
+        let addressedB = try #require(fixture.browser.turns.first { $0.question == "Question B" })
         let selectedB = try await reply(client, inbox: inbox, id: 5, method: "tools/call", params: [
-            "name": "select_page_session", "arguments": ["page_session_id": pageB.id.rawValue],
+            "name": "select_page_session", "arguments": ["turn_id": addressedB.id],
         ])
         #expect(try toolText(selectedB).contains(pageB.id.rawValue))
 
@@ -304,7 +311,7 @@ struct PageSessionTransportTests {
 
         // Back to A: the thread is intact, and answering B's turn from A is refused.
         _ = try await reply(client, inbox: inbox, id: 7, method: "tools/call", params: [
-            "name": "select_page_session", "arguments": ["tab_id": tabA.rawValue],
+            "name": "select_page_session", "arguments": ["page_session_id": pageA.id.rawValue],
         ])
         let backA = try await reply(client, inbox: inbox, id: 8, method: "tools/call", params: [
             "name": "get_person_turns", "arguments": ["include_answered": "true"],

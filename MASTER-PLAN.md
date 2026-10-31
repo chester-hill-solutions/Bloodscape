@@ -240,7 +240,7 @@ a transport disconnect) is last and explicit. Open decisions: DEC-6 (new tab sta
 |---|---|---|
 | H1 | `PageSession` model + store migration | **Done:** `PageSession`, `SharedPageContext`, `PageSessionStore` and `PageSessionRouter`; old conversation records decode without page metadata; private sessions and private shares never persist; routing tests prove one page per transport and tab-mismatch refusal. Tests: `PageSessionTests`. |
 | H2 | Per-page chat panel and unread bubble | **Done:** selecting a tab activates its page session's conversation, so the existing Agent work panel is the page's thread; a bubble shows unread answers per tab and opens that page's chat. Tests: `PageChatTests` (two tabs, separate threads, per-page unread). |
-| H3 | Agent page-session routing | **Done:** `select_page_session` binds a transport to one page by `ps_`/`si_`/`tb_` id; `get_person_turns` and `answer_turn` refuse `noPageSession` and see only that page's conversation; a turn from another page is `wrongConversation`; `ask_user` is tagged with the served page and `submit_work` defaults to its tab. Tests: `PageSessionRoutingTests`, `PageSessionTransportTests`. |
+| H3 | Agent page-session routing | **Done:** `select_page_session` binds a transport by `ps_`/`si_`/`tb_` id, or by an addressed `pt_` request for excerpt-only chat without browser access; `get_person_turns` and `answer_turn` refuse `noPageSession` and see only that page's conversation; a turn from another page is `wrongConversation`; `ask_user` is tagged with the served page and `submit_work` defaults to its tab. Tests: `PageSessionRoutingTests`, `PageSessionTransportTests`. |
 | H4 | Explicit share/remove context | **Done:** the panel shares the active page's rendered text into the chat and lists shared snapshots; a navigation marks them stale; removal is explicit; the audit records the action and ids, never the text. Tests: `PageContextShareTests`, `PageContextAuditTests`. |
 | H5 | Page-session reclaim policy | **Done:** a transport disconnect detaches its page sessions and drops its tab attribution without closing anything; a later session reads the same tab; a person close still archives; an explicit page-session close remains `agentReclaimTabs`. Tests: `PageSessionLifetimeTests`. |
 
@@ -371,3 +371,14 @@ The plan is done when these can be run by someone who did not write the code. Ea
 ## 9. Evidence base
 
 This plan is derived from the code and runtime audit of 2026-10-28: `Package.swift`; 308 Swift files under `Sources` and `Tests`; `scripts/check.sh`, `scripts/release.sh`, `scripts/test-count.sh`, and the entitlement files; `swift build`; `swift test` (735 XCTest + 798 swift-testing, 0 failures); `spctl` on `dist/CrabScape.app`; and a launch of the bundle with a scratch support directory driven through `crab open_tab`, `wait_for_navigation`, and `get_page_text`. Markdown documents were not used as evidence for the gap findings; they are referenced only where this plan needs to point at an existing contract.
+
+
+## UI/UX continuation — 2026-10-31
+
+Agent workspace hill-climb completed: replies before administration, compact composer and speaker
+labels, bounded task history, and one stateful tab-access card with Take over. Direct blind comparison
+of eight states at three sizes: 39.17 → 75.33/100, no viewport regression. Two run-state regressions
+were fixed (live dismissal allowing another run; arbitrary shared-tab targeting). Native QA exposed
+and fixed excerpt-only chat routing via `select_page_session(turn_id)`, preserving browser authority.
+All 1,730 tests and the real CEF cooperation/draft-relaunch check pass. Evidence, rejected capture
+incidents, limitations and next headroom: [workspace recovery ledger](hillclimb/workspace-recovery-ledger.md).

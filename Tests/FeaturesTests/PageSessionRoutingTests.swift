@@ -168,4 +168,110 @@ struct PageSessionRoutingTests {
             #expect(error == .foreignTab(personal))
         }
     }
+    @Test("a consented personal excerpt opens only its addressed chat, without live page access")
+    func addressedExcerptDoesNotGrantPageAccess() async throws {
+        let harness = try makeHarness()
+        let c = harness.controller
+        let personal = try #require(c.activeItem?.id)
+        let page = try #require(c.ensurePageSession(for: personal))
+        let context = PersonTurnContext(kind: .selection, tabID: personal, documentVersion: 1,
+            url: "https://sent.example/excerpt", text: "Explicitly sent words")
+        #expect(c.personTurns.prepare(context: context, requiresConsent: true,
+            sessionID: harness.sessionID, conversationID: page.conversationID))
+        c.personTurns.composer = "Explain this excerpt"
+        c.sendPersonTurn()
+        #expect(c.personTurns.turns.isEmpty, "An unconsented draft creates no request authority")
+        #expect(throws: AgentPageSessionError.self) {
+            try c.agentSelectPageSession(sessionID: harness.sessionID, identifier: "pt_unsent")
+        }
+        c.personTurns.hasConsent = true
+        c.sendPersonTurn()
+        let turn = try #require(c.personTurns.turns.last)
+        c.navigate(itemID: personal, to: URL(string: "https://private-next.example/secret")!)
+        let selected = try c.agentSelectPageSession(sessionID: harness.sessionID, identifier: turn.id)
+        #expect(selected.pageSessionID == page.id)
+        #expect(selected.url == context.url)
+        #expect(selected.title == "Shared excerpt")
+        #expect(c.agentCurrentPageSession(sessionID: harness.sessionID)?.url == context.url)
+        #expect(throws: AgentPageSessionError.self) {
+            try c.agentSelectPageSession(sessionID: harness.sessionID, identifier: personal.rawValue)
+        }
+        do {
+            _ = try await c.agentPageText(itemID: personal, maxBytes: 100, timeout: .seconds(1))
+            Issue.record("Chat selection granted live page reading")
+        } catch let error as AgentPageReadError {
+            #expect(error == .foreignItem(personal))
+        } catch { Issue.record("Unexpected page-read refusal: \(error)") }
+        do {
+            _ = try await c.agentClick(itemID: personal, handle: "eh_1", clickCount: 1)
+            Issue.record("Chat selection granted page control")
+        } catch let error as AgentPageActionError {
+            #expect(error == .foreignItem(personal))
+        } catch { Issue.record("Unexpected page-action refusal: \(error)") }
+        let turns = try c.agentGetPersonTurns(sessionID: harness.sessionID, pageSessionID: page.id,
+            includeAnswered: false, limit: 10)
+        #expect(turns.map(\.id) == [turn.id])
+        _ = try c.agentAnswerPersonTurn(sessionID: harness.sessionID, pageSessionID: page.id,
+            turnID: turn.id, answer: "An excerpt answer", sourceQuotes: [])
+        #expect(c.cooperation.sharedTabs.isEmpty)
+    }
+
+    @Test("request selection refuses other recipients, unknown requests and cancelled requests")
+    func requestSelectionIsRecipientScopedAndRevocable() throws {
+        let harness = try makeHarness()
+        let c = harness.controller
+        let personal = try #require(c.activeItem?.id)
+        let page = try #require(c.ensurePageSession(for: personal))
+        ask(harness, tab: personal, conversation: page.conversationID, question: "Only my recipient")
+        let turn = try #require(c.personTurns.turns.last)
+        let profile = try #require(c.workspace.agentProfileID)
+        c.agentDidOpenSession(.init(id: "another-session", name: "Other", profileID: profile))
+        #expect(throws: AgentPageSessionError.self) {
+            try c.agentSelectPageSession(sessionID: "another-session", identifier: turn.id)
+        }
+        #expect(c.agentCurrentPageSession(sessionID: "another-session") == nil)
+        _ = try c.agentSelectPageSession(sessionID: harness.sessionID, identifier: turn.id)
+        c.personTurns.cancel(id: turn.id)
+        #expect(throws: AgentPageSessionError.self) {
+            try c.agentSelectPageSession(sessionID: harness.sessionID, identifier: turn.id)
+        }
+        #expect(c.agentCurrentPageSession(sessionID: harness.sessionID) == nil)
+        ask(harness, tab: personal, conversation: page.conversationID, question: "Expires before selection")
+        let expiring = try #require(c.personTurns.turns.last)
+        c.personTurns.expire(now: Date().addingTimeInterval(PersonTurnModel.timeout + 1))
+        #expect(throws: AgentPageSessionError.self) {
+            try c.agentSelectPageSession(sessionID: harness.sessionID, identifier: expiring.id)
+        }
+        #expect(c.cooperation.sharedTabs.isEmpty)
+    }
+
+    @Test("private requests grant only their sent excerpt; tab selection remains refused")
+    func privateRequestIsConversationOnly() throws {
+        let personal = Profile(name: "Private", isIncognito: true)
+        let agent = Profile(name: "Agent", isIncognito: true, isAgentProfile: true)
+        let item = SidebarItem(content: .tab(TabContent(url: URL(string: "https://private.example"))))
+        let space = Space(title: "Private", profileID: personal.id, unpinned: [item],
+            content: [ContentPane(itemID: item.id)])
+        let window = Window(spaces: [space, Space(title: "Agent", profileID: agent.id)], activeSpaceID: space.id)
+        let c = BrowserController(engine: FakeEngine(),
+            workspace: Workspace(profiles: [personal, agent], windows: [window]), windowID: window.id)
+        c.agentDidOpenSession(.init(id: "private-recipient", name: "Recipient", profileID: agent.id))
+        let page = try #require(c.ensurePageSession(for: item.id))
+        let context = PersonTurnContext(kind: .selection, tabID: item.id, documentVersion: 1,
+            url: "https://private.example", text: "Private sent excerpt", isPrivate: true)
+        #expect(c.personTurns.prepare(context: context, requiresConsent: true,
+            sessionID: "private-recipient", conversationID: page.conversationID))
+        c.personTurns.composer = "Explain the sent words"
+        c.personTurns.hasConsent = true
+        c.sendPersonTurn()
+        let turn = try #require(c.personTurns.turns.last)
+        let selected = try c.agentSelectPageSession(sessionID: "private-recipient", identifier: turn.id)
+        #expect(selected.isPrivate && selected.url == context.url)
+        #expect(throws: AgentPageSessionError.self) {
+            try c.agentSelectPageSession(sessionID: "private-recipient", identifier: item.id.rawValue)
+        }
+        #expect(c.cooperation.sharedTabs.isEmpty)
+        #expect(c.personTurns.savedConversationIDs.isEmpty)
+    }
+
 }

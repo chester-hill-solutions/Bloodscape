@@ -166,7 +166,8 @@ def git(*args):
 harness = [
     "Sources/CrabApp/HillClimbCapture.swift",
     "hillclimb/capture.sh",
-    "hillclimb/rubric.md",
+    "hillclimb/workspace-recovery-rubric.md",
+    "hillclimb/workspace-recovery-critic.md",
     "hillclimb/fixture/index.html",
     "hillclimb/fixture/notes.html",
 ]

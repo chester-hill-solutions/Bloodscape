@@ -405,9 +405,9 @@ public enum AgentPageSessionError: Error, Equatable, Sendable, CustomStringConve
         case .unknownTab(let id):
             "No tab with id \(id), or it has no page session."
         case .unknownIdentifier(let raw):
-            "Expected a page_session_id (ps_…), tab_id (si_…) or live tab handle (tb_…), not \(raw)."
+            "Expected a page_session_id (ps_…), tab_id (si_… or tb_…) or an addressed turn_id (pt_…), not \(raw)."
         case .privatePage(let id):
-            "Tab \(id) is private, so it cannot be attached to an agent page session."
+            "Tab \(id) is private. Only an explicitly sent request can select its captured conversation."
         case .foreignTab(let id):
             "Tab \(id) is not in this session's space and has not been shared with it."
         case .notAttached(let id):
@@ -423,7 +423,7 @@ public enum AgentPageSessionError: Error, Equatable, Sendable, CustomStringConve
 /// lets a transport move between pages without either one re-deciding the other's rules.
 @MainActor
 public protocol AgentPageSessionRouting: AnyObject {
-    /// Attaches this transport to the page named by a `ps_…`, `si_…` or `tb_…` identifier.
+    /// Attaches this transport by a page/tab identifier, or an explicitly addressed `pt_…` request.
     func agentSelectPageSession(sessionID: String, identifier: String) throws -> AgentPageSessionSummary
     /// The page this transport currently serves, or `nil` when it has not selected one.
     func agentCurrentPageSession(sessionID: String) -> AgentPageSessionSummary?

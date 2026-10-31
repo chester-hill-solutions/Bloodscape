@@ -72,18 +72,11 @@ public struct AgentWorkPanel: View {
             // it: at 900×650 the scroll put "Approve / Deny" below the fold, so a waiting request looked
             // like an idle panel. Review keeps its own space — the card is not part of that section's job.
             if !controller.agentActivity.pendingRequests.isEmpty, !controller.isWorkInboxPresented {
-                questions
+                ScrollView { questions }
+                    .frame(maxHeight: 180)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .background(Color.accentColor.opacity(0.06))
-                Divider()
-            }
-            // The bounded run's evidence sits above the conversation, like a blocked request: it is
-            // what just happened, and it must not scroll away behind older turns.
-            if let trace = resolvedTrace, !controller.isWorkInboxPresented {
-                BrowserTaskTraceView(trace: trace) { controller.dismissBrowserTaskTrace() }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
                 Divider()
             }
             if controller.isWorkInboxPresented {
@@ -262,41 +255,26 @@ public struct AgentWorkPanel: View {
             VStack(spacing: 0) {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        PersonTaskStatusView(status: taskStatus) { performTaskAction($0, scroll: scroll) }
-                            .padding(.horizontal, 12).padding(.vertical, 8)
-                        // Connection belongs to the sidebar's Agent surface, which owns authority:
-                        // who is connected, what is shared, pause. This panel owns content — what the
-                        // agent said and what it produced — so it points rather than duplicating.
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(controller.agentActivity.sessions.isEmpty ? Color.secondary.opacity(0.5) : Color.green)
-                                .frame(width: 6, height: 6)
-                            Text(connectionSummary)
-                                .font(.caption)
-                                .foregroundStyle(ChromeColors.secondaryText)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button("Manage") { controller.openCooperationControls() }
-                                .buttonStyle(.link)
-                                .font(.caption)
+                        if let trace = resolvedTrace {
+                            BrowserTaskTraceView(trace: trace) { controller.dismissBrowserTaskTrace() }
                         }
-                        .padding(.horizontal, 12).padding(.bottom, 8)
+                        conversation
                         Divider()
+                        PersonTaskStatusView(status: taskStatus) { performTaskAction($0, scroll: scroll) }
+
                         VStack(alignment: .leading, spacing: 7) {
                             PersonConversationChooser(conversations: model.conversationSummaries,
                                 activeID: model.activeConversationID, savedIDs: model.savedConversationIDs,
                                 onSelect: { model.selectConversation(id: $0) })
                             conversationSaving
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        Divider()
-                        conversation
+
                         Divider()
                         activity
                     }
                     .padding(12)
                 }
-                .frame(maxHeight: .infinity)
+                .frame(minHeight: 0, maxHeight: .infinity)
                 Divider()
                 composer.padding(12)
             }
@@ -311,13 +289,6 @@ public struct AgentWorkPanel: View {
                  isRevision: model.draftRevision != nil, isRevisionCurrent: model.isDraftRevisionCurrent,
                  keptAnswerIDs: controller.keptPersonAnswerIDs,
                  savedConversations: model.conversationSummaries, savedConversationIDs: model.savedConversationIDs)
-    }
-
-    /// One line for the panel's header: who is connected, or that nobody is.
-    private var connectionSummary: String {
-        let names = controller.agentActivity.sessions.map(\.name)
-        guard !names.isEmpty else { return "No agent connected" }
-        return names.joined(separator: ", ") + (controller.cooperation.isPaused ? " · paused" : " · connected")
     }
 
     private var isPrivateConversation: Bool {
@@ -382,21 +353,29 @@ public struct AgentWorkPanel: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(model.draftRevision == nil ? "Ask about this page" : "Revise the selected passage")
-                .font(.subheadline.weight(.semibold))
+        VStack(alignment: .leading, spacing: 6) {
+            if model.draftRevision != nil {
+                Text("Revise the selected passage").font(.subheadline.weight(.semibold))
+            }
             if controller.agentActivity.sessions.isEmpty {
                 Text("Connect an agent to send a request. Your draft stays here.")
                     .font(.caption).foregroundStyle(ChromeColors.secondaryText)
                 Button("Connect an agent") { controller.openCooperationControls() }
             } else {
-                HStack {
-                    Text("Agent")
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(controller.cooperation.isPaused ? Color.orange : Color.green)
+                        .frame(width: 6, height: 6)
+                        .accessibilityLabel(controller.cooperation.isPaused ? "Agent access paused" : "Agent connected")
+                    Text("To").font(.caption).foregroundStyle(ChromeColors.secondaryText)
                     NativeMenuPicker("Agent", choices: recipientChoices,
                         selection: Binding(get: { model.draftSessionID }, set: { model.draftSessionID = $0 }),
                         focusRequest: agentPickerFocusRequest, onNext: { isComposerFocused = true })
                         .frame(height: 26)
                         .disabled(model.draftRevision != nil)
+                    Button("Manage") { controller.openCooperationControls() }
+                        .buttonStyle(.link).font(.caption)
+                        .frame(minHeight: 24)
                 }
             }
 
@@ -449,7 +428,7 @@ public struct AgentWorkPanel: View {
                 .font(.body)
                 .scrollContentBackground(.hidden)
                 .focused($isComposerFocused)
-                .frame(height: 64)
+                .frame(height: 56)
                 .padding(4)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
@@ -501,13 +480,17 @@ public struct AgentWorkPanel: View {
             if model.composer.utf8.count > 4_096 {
                 Text("The question is too long. Shorten it before sending.").font(.caption).foregroundStyle(ChromeColors.errorText)
             }
-            HStack {
-                if !model.composer.isEmpty || model.draftRevision != nil {
-                    Button("Clear draft") { model.clearDraft() }
-                        .font(.caption)
-                        .help("Clear this question and revision target, keeping the captured page context")
+            HStack(alignment: .bottom, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if !model.composer.isEmpty || model.draftRevision != nil {
+                        Button("Clear draft") { model.clearDraft() }
+                            .font(.caption).frame(minHeight: 24)
+                            .help("Clear this question and revision target, keeping the captured page context")
+                    }
+                    Text("⌘↩ sends · Return adds a line")
+                        .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 Button(model.draftRevision == nil ? "Send request" : "Send revision request") { controller.sendPersonTurn() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
@@ -520,7 +503,6 @@ public struct AgentWorkPanel: View {
                         return .handled
                     }
             }
-            Text("⌘↩ sends · Return adds a line").font(.caption2).foregroundStyle(ChromeColors.secondaryText)
         }
     }
 
@@ -558,7 +540,6 @@ public struct AgentWorkPanel: View {
 
     private var conversation: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Conversation").font(.subheadline.weight(.semibold))
             if model.displayedTurns.isEmpty {
                 Text(isPrivateConversation ? "Private requests and replies stay in this browser session."
                     : "Conversations stay temporary until you choose Save on this Mac. Reconnect explicitly to send after reopening.")
@@ -567,19 +548,20 @@ public struct AgentWorkPanel: View {
             ForEach(model.displayedTurns.reversed()) { turn in
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("You → " + sessionLabel(turn.sessionID)).font(.caption.weight(.semibold))
+                        Text("You").font(.caption.weight(.semibold))
                             .lineLimit(1)
                         Spacer()
                         Text(turn.createdAt, style: .relative).font(.caption2).foregroundStyle(ChromeColors.secondaryText)
                     }
-                    sourceChip(turn.context)
                     Text(turn.question).font(.callout).textSelection(.enabled)
                     if turn.revision != nil {
                         Text("Requested a passage revision").font(.caption2).foregroundStyle(ChromeColors.secondaryText)
                     }
-                    Text(stateLabel(turn.state)).font(.caption).foregroundStyle(ChromeColors.secondaryText)
+                    if turn.answer == nil {
+                        Text(stateLabel(turn.state)).font(.caption).foregroundStyle(ChromeColors.secondaryText)
+                    }
                     if let answer = turn.answer {
-                        Text("Agent reply").font(.caption.weight(.semibold)).foregroundStyle(ChromeColors.secondaryText)
+                        Text(sessionLabel(turn.sessionID)).font(.caption.weight(.semibold)).foregroundStyle(ChromeColors.secondaryText)
                         SelectableReplyText(text: answer) { start, length in
                             prepareRevision(turn, start: start, length: length)
                         }
@@ -609,6 +591,7 @@ public struct AgentWorkPanel: View {
                             .font(.caption)
                             .help("Review the original question and excerpt, choose a connected agent, then send")
                     }
+                    sourceChip(turn.context)
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -684,8 +667,8 @@ public struct AgentWorkPanel: View {
     }
 
     private func sessionLabel(_ id: String) -> String {
-        let name = controller.agentActivity.sessions.first { $0.id == id }?.name ?? "Disconnected agent"
-        return name + " · " + String(id.suffix(6))
+        controller.agentActivity.sessions.first { $0.id == id }?.name
+            ?? controller.agentActivity.knownSessionNames[id] ?? "Disconnected agent"
     }
 
     private var questions: some View {

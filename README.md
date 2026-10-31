@@ -67,7 +67,7 @@ split came from. The evidence is in the repo.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **1725 tests (798 XCTest + 927 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **1730 tests (798 XCTest + 932 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -158,7 +158,9 @@ is always about the page beside it — asking on one tab never appends to anothe
 switching back restores what you typed. A bubble on a sidebar row counts unread answers for that
 page and opens its chat. Page sessions are saved in `page-sessions.json`; private pages and private
 shared excerpts are never written. An agent binds to one page's chat with
-`select_page_session`, and `get_person_turns` / `answer_turn` then see only that thread — switching
+`select_page_session`. For a request notification, `select_page_session(turn_id: pt_…)` selects only
+the explicitly sent conversation and captured excerpt, without granting live page access or control.
+`get_person_turns` / `answer_turn` then see only that thread — switching
 pages keeps both, and a call with no page selected is refused with `noPageSession`.
 
 **Shared context is explicit.** A chat sees only its own page. Right-click another tab and choose
@@ -391,7 +393,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 1725 tests
+./scripts/check.sh                      # engine seam + build + 1730 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

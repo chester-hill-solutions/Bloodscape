@@ -171,13 +171,17 @@ struct CooperationSection: View {
                     taskRunner
                     Divider()
                 }
-                agents
                 if controller.agentActivity.sessions.isEmpty || controller.isAgentSetupExpanded {
-                    setup
+                    connectionControls
+                    Divider()
+                    shareCurrentTab
+                } else {
+                    // Keep takeover reachable in a short window; connection maintenance follows it.
+                    shareCurrentTab
+                    Divider()
+                    connectionControls
                 }
-                Divider()
-                shareCurrentTab
-                if !agentTabRows.isEmpty {
+                if !otherAgentTabRows.isEmpty {
                     Divider()
                     agentTabs
                 }
@@ -199,6 +203,15 @@ struct CooperationSection: View {
             while !Task.isCancelled {
                 controller.refreshCDPAttachments()
                 try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private var connectionControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            agents
+            if controller.agentActivity.sessions.isEmpty || controller.isAgentSetupExpanded {
+                setup
             }
         }
     }
@@ -364,11 +377,23 @@ struct CooperationSection: View {
     /// immediately, and the menu is where a goal or the copyable task prompt lives.
     private var shareCurrentTab: some View {
         VStack(alignment: .leading, spacing: 6) {
-            heading("Share this tab")
+            heading("Tab access")
             if let item = controller.activeItem {
+                let shared = controller.cooperation.sharedTabs[item.id]
                 Text(controller.displayTitle(for: item))
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let shared {
+                    Label(shared.control == .agent
+                          ? "Shared with " + controller.agentSessionName(for: shared.sessionID)
+                          : "You control this tab",
+                          systemImage: shared.control == .agent ? "person.crop.circle.badge.checkmark" : "hand.raised")
+                        .font(.caption2)
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if !goal.isEmpty {
                     HStack(spacing: 4) {
@@ -383,12 +408,27 @@ struct CooperationSection: View {
                 }
 
                 HStack(spacing: 6) {
-                    Button("Share this tab") { shareActiveTab() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(!canShareActiveTab)
+                    if let shared {
+                        if shared.control == .agent {
+                            Button("Take over") { controller.takeOverTab(item.id) }
+                                .controlSize(.regular).frame(minHeight: 24)
+                        } else {
+                            Button("Let agent continue") { controller.resumeSharedTab(item.id) }
+                                .controlSize(.regular).frame(minHeight: 24)
+                                .disabled(controller.cooperation.isPaused)
+                        }
+                    } else {
+                        Button("Share this tab") { shareActiveTab() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular).frame(minHeight: 24)
+                            .disabled(!canShareActiveTab)
+                    }
 
                     Menu {
+                        if shared != nil {
+                            Button("Share with selected agent") { shareActiveTab() }
+                                .disabled(!canShareActiveTab)
+                        }
                         Button(goal.isEmpty ? "Add a goal…" : "Edit goal…") {
                             isGoalEditorPresented = true
                         }
@@ -397,16 +437,20 @@ struct CooperationSection: View {
                         }
                         Divider()
                         Button("Copy task prompt") { copyTaskPrompt() }
+                        if shared != nil {
+                            Divider()
+                            Button("Stop sharing") { controller.stopSharingTab(item.id) }
+                        }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 10))
-                            .frame(width: 16, height: 16)
+                            .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .accessibilityLabel("Share options")
+                    .accessibilityLabel("Tab access options")
                 }
             } else {
                 Text("Open a page to share it.")
@@ -545,16 +589,23 @@ struct CooperationSection: View {
         return rows
     }
 
+    /// The active shared tab already has its state and actions in the access card above.
+    private var otherAgentTabRows: [AgentTabRow] {
+        agentTabRows.filter { row in
+            row.itemID != controller.activeItem?.id || controller.cooperation.sharedTabs[row.itemID] == nil
+        }
+    }
+
     private var agentTabs: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                heading("Tabs")
+                heading("Other tabs")
                 Spacer(minLength: 4)
-                Text("\(agentTabRows.count)")
+                Text("\(otherAgentTabRows.count)")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(ChromeColors.secondaryText)
             }
-            ForEach(agentTabRows) { row in
+            ForEach(otherAgentTabRows) { row in
                 tabRow(row)
             }
         }
@@ -743,9 +794,9 @@ struct CooperationSection: View {
         task.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// The tab the driver works on: the first one shared with an agent.
+    /// The task entry belongs to the active shared tab, and only while an agent may control it.
     private var sharedTabID: SidebarItemID? {
-        controller.cooperation.sharedTabs.keys.first
+        controller.browserTaskTargetID
     }
 
     private func startTask() {

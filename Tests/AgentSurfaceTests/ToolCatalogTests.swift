@@ -1162,7 +1162,7 @@ final class ToolCatalogTests: XCTestCase {
     }
 
     /// `select_page_session` is the agent's way into a page's chat. It accepts exactly one of a page
-    /// session id or a tab id, and refuses an id that is neither.
+    /// session id, tab id or addressed request id, and refuses ambiguous selectors.
     func testSelectPageSessionAcceptsOnePageIdentifier() throws {
         guard case .success(let page) = ToolCatalog.validate(
             "select_page_session", arguments: ["page_session_id": "ps_abc"]
@@ -1178,6 +1178,17 @@ final class ToolCatalogTests: XCTestCase {
             "select_page_session", arguments: ["tab_id": "tb_abc"]
         ) else { return XCTFail("a live tab handle must validate") }
         XCTAssertEqual(handle["tab_id"], "tb_abc")
+
+        guard case .success(let turn) = ToolCatalog.validate(
+            "select_page_session", arguments: ["turn_id": "pt_addressed"]
+        ) else { return XCTFail("an addressed request id must validate") }
+        XCTAssertEqual(turn["turn_id"], "pt_addressed")
+        guard case .failure = ToolCatalog.validate(
+            "select_page_session", arguments: ["turn_id": "si_not_a_turn"]
+        ) else { return XCTFail("turn_id requires a request id") }
+        guard case .failure = ToolCatalog.validate(
+            "select_page_session", arguments: ["turn_id": "pt_one", "tab_id": "si_two"]
+        ) else { return XCTFail("a request and tab cannot both select a thread") }
 
         guard case .failure = ToolCatalog.validate(
             "select_page_session", arguments: [:]

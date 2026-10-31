@@ -1404,14 +1404,19 @@ wire budget (`max_batch_size=6`). `answer_turn(turn_id, answer)` answers one wai
 Both tools require `ask:user` and remain available while page access is paused. They do not grant
 page access. To change a page, obtain the browser's existing sharing authority separately.
 
-**One chat per page.** A transport serves one page's chat at a time. Call
-`select_page_session(page_session_id|tab_id)` with a `ps_…` page session id, a durable `si_…` tab id,
-or a live `tb_…` handle. The tab must be in the agent's own space or explicitly shared with this
-session; a private tab is refused. Selecting a page is a routing choice, not a new authority — it
-requires `read:sidebar` and grants no page access. `get_person_turns` and `answer_turn` then read and
-answer only that page's conversation and refuse `noPageSession` until a page is selected. A turn that
-belongs to another page is `wrongConversation`, never delivered or answered. Selecting a second page
-detaches from the first but leaves both threads intact; selecting the first again restores it.
+**One chat per page.** A transport serves one page's chat at a time.
+`select_page_session(page_session_id|tab_id|turn_id)` accepts exactly one selector. A `ps_…` page
+session id, durable `si_…` tab id or live `tb_…` handle requires a tab in the agent's own space or
+explicitly shared with this session; private tabs refuse these selectors. An addressed `pt_…` ID from
+`notifications/crab/person_turn` instead selects only that request's conversation and sent excerpt,
+including an explicitly consented private excerpt. Unknown, other-recipient, cancelled, expired and
+disconnected requests cannot establish this authority. Without browser access, the selection summary
+uses the captured address and “Shared excerpt”, never the live title or a later navigation.
+Selection requires `act:page` because it changes transport routing; the read-only observer cannot
+select by any identifier. It grants no live page reading or control. `get_person_turns` and
+`answer_turn` then serve only that page's addressed conversation and refuse `noPageSession` until
+selection. Other-page answers remain `wrongConversation`. Selecting another page leaves both threads
+intact. Sending a question does not share a tab, and request-based selection does not change that.
 `ask_user` is tagged with the served page, and `submit_work` with no explicit `tab_ids` defaults to
 that page's tab.
 

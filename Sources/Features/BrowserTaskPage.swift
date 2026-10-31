@@ -102,7 +102,19 @@ extension BrowserController {
     /// a second run, because two loops on one tab would fight over the same handles.
     public var isBrowserTaskRunning: Bool { browserTaskTrace?.isRunning ?? false }
 
-    public func dismissBrowserTaskTrace() { browserTaskTrace = nil }
+    /// A task entry always refers to the page beside it, never an arbitrary shared tab.
+    public var browserTaskTargetID: SidebarItemID? {
+        guard !cooperation.isPaused, let itemID = activeItem?.id,
+              let shared = cooperation.sharedTabs[itemID], shared.control == .agent,
+              agentActivity.sessions.contains(where: { $0.id == shared.sessionID }) else { return nil }
+        return itemID
+    }
+
+    public func dismissBrowserTaskTrace() {
+        // Clearing a live trace would clear the one-run guard while its actions were still in flight.
+        guard !isBrowserTaskRunning else { return }
+        browserTaskTrace = nil
+    }
 
     /// Runs one bounded task on a tab the agent may act on, and reports the outcome.
     ///

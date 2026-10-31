@@ -29,7 +29,7 @@ FIXTURE = b"""<!doctype html><meta charset="utf-8"><title>Cooperation handoff fi
 <p id="echo">Draft: </p>
 <button id="submit" onclick="document.querySelector('#result').textContent='Submitted: '+document.querySelector('#draft').value">Submit</button>
 <p id="result">Not submitted</p>
-<button id="popup" onclick="window.open('/notes','_blank','popup=yes,width=320,height=240')">Open notes</button>
+<button id="popup" onclick="window.open('/notes','_blank')">Open notes</button>
 """
 
 ZOOM_FIXTURE = b"""<!doctype html><meta charset="utf-8"><title>Zoom fixture</title>
@@ -137,10 +137,20 @@ def answer_person_turns(support, stopping, errors):
                 return
             if time.monotonic() >= deadline:
                 raise RuntimeError("agent socket discovery did not appear")
-        browser_type = runpy.run_path(str(Path(__file__).with_name("coop-engine-probe.py")))["Browser"]
+        driver = runpy.run_path(str(Path(__file__).with_name("coop-engine-probe.py")))
+        browser_type, tool_error = driver["Browser"], driver["ToolError"]
         browser = browser_type(support, client_name="coop-handoff-probe")
         while not stopping.is_set():
-            turns = browser.call("get_person_turns").get("turns", [])
+            while browser.notifications:
+                notice = browser.notifications.pop(0)
+                browser.call("select_page_session", turn_id=notice["params"]["turn_id"])
+            try:
+                turns = browser.call("get_person_turns").get("turns", [])
+            except tool_error as error:
+                if not str(error).startswith("No page session is selected."):
+                    raise
+                stopping.wait(0.1)
+                continue
             for turn in turns:
                 question = turn["question"]
                 if question == "Explain this excerpt":

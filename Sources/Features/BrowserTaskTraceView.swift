@@ -26,11 +26,12 @@ struct BrowserTaskTraceView: View {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
-                        .frame(width: 18, height: 18)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Hide this run")
+                .disabled(trace.isRunning)
+                .help(trace.isRunning ? "Take over the tab to stop further agent actions. Hide the run after it stops." : "Hide this run")
                 .accessibilityLabel("Hide this run")
             }
 
@@ -45,8 +46,19 @@ struct BrowserTaskTraceView: View {
                     .foregroundStyle(ChromeColors.secondaryText)
             }
 
-            ForEach(trace.steps) { step in
-                stepRow(step)
+            if !trace.steps.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(trace.steps) { step in
+                            stepRow(step)
+                        }
+                    }
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollIndicators(.visible)
+                .frame(height: min(108, CGFloat(trace.steps.count) * 36))
+                .accessibilityLabel("Task steps, \(trace.steps.count) total")
+                .help("Scroll to review earlier steps")
             }
 
             if let result = trace.result {

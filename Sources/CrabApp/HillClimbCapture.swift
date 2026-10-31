@@ -139,13 +139,14 @@ private final class Capture {
     /// Fixed order. The manifest records it so the ledger and the critic can name what was captured
     /// without reading this file, and so a later run can be compared state-for-state.
     private let stateIntents: [(String, String)] = [
-        ("task-idle", "Shared tab and an empty task field in the sidebar; the panel is closed: the entry point alone."),
-        ("task-running", "A bounded run in flight: two steps executed, no result yet, the panel open on the trace."),
-        ("task-done", "A finished run: three steps, goal judged met, token usage in the footer."),
-        ("task-stuck", "A run that stopped for no progress: four steps, stuck judgment, the reason in the footer."),
-        ("task-needs-person", "A run waiting on the person, with a parked permission request pinned above its trace."),
-        ("task-error", "A run that failed on the carrier: one step, an error reason long enough to wrap."),
-        ("task-long", "Nine steps and a two-line task: overflow, scrolling and truncation in the trace card."),
+        ("chat-empty", "Connected agent, page thread with no turns, no draft."),
+        ("chat-draft", "A personal page excerpt, an unsent question and explicit consent."),
+        ("chat-reply", "One question and an answer with a matched source quote."),
+        ("chat-long", "Three question/answer pairs, including a long answer; newest exchange first."),
+        ("chat-disconnected", "A waiting request after its agent disconnects; a draft remains available."),
+        ("task-running", "Two executed steps in an unfinished bounded run beside the conversation."),
+        ("task-long", "Nine executed steps and a two-line task; chat and composer must remain reachable."),
+        ("task-needs-person", "Permission request above a two-step run waiting on the person."),
     ]
 
     init(controller: BrowserController, fixture: URL, out: URL, viewports: [Viewport]) {
@@ -168,13 +169,41 @@ private final class Capture {
 
             try await openFixtureTabs()
 
-            try await capture("task-idle") {
-                try self.openSession(named: "Claude Code")
-                guard let item = self.formTabID else { throw Failure("no tab") }
-                self.controller.shareTab(item, with: self.session, goal: "Find the north terminal departure time")
-                self.controller.isCooperationPresented = true
-                self.controller.closeAgentWorkPanel()
+            try openSession(named: "Claude Code")
+            guard let item = formTabID, let tab = controller.activeTab else { throw Failure("no tab") }
+            controller.isCooperationPresented = true
+            controller.openAgentWorkPanel()
+            controller.activatePageSession(for: item)
+            let context = PersonTurnContext(kind: .page, tabID: item,
+                documentVersion: tab.documentVersion, url: fixture.absoluteString,
+                text: "North terminal shuttle departs at 08:30, 09:00 and 09:30. The journey takes 25 minutes.")
+            _ = controller.personTurns.prepare(context: context, requiresConsent: true, sessionID: session,
+                                               conversationID: controller.personTurns.activeConversationID)
+            guard controller.activePageSessionTabID == item else { throw Failure("Chat fixture is not bound to its page session") }
+            try await capture("chat-empty") {}
+            try await capture("chat-draft") {
+                self.controller.personTurns.composer = "Which shuttle should I take to arrive before 09:00?"
             }
+            try await capture("chat-reply") {
+                try self.answerDraft("Take the 08:30 shuttle from the north terminal. The 25-minute journey gets you there at 08:55, five minutes before 09:00.", quotes: ["The journey takes 25 minutes."])
+            }
+            try await capture("chat-long") {
+                self.controller.personTurns.composer = "What if I miss that departure?"
+                try self.answerDraft("The next shuttle leaves at 09:00 and arrives at 09:25. That misses your 09:00 arrival target. The excerpt does not list other routes, so I cannot confirm a faster alternative.")
+                self.controller.personTurns.composer = "Give me a simple plan for the morning."
+                try self.answerDraft("Aim to be at the north terminal a few minutes before 08:30. Take the 08:30 shuttle and allow 25 minutes for the journey. You should arrive at 08:55.\n\nKeep the later departures as backups: 09:00 arrives at 09:25, and 09:30 arrives at 09:55. Neither gets you there before 09:00.\n\nThe excerpt does not include fares, platform numbers, accessibility information or service updates. Check those on the booking page before travelling.")
+            }
+            try await capture("chat-disconnected") {
+                self.controller.personTurns.composer = "Can I bring a suitcase?"
+                self.controller.personTurns.hasConsent = true
+                _ = try self.controller.personTurns.submit(connectedSessionIDs: [self.session])
+                self.controller.agentDidCloseSession(id: self.session)
+                self.controller.personTurns.composer = "Please check the luggage policy too."
+            }
+            try openSession(named: "Claude Code")
+            controller.personTurns.draftSessionID = session
+            controller.personTurns.composer = ""
+            controller.shareTab(item, with: session, goal: "Find the north terminal departure time")
 
             try await capture("task-running") {
                 self.controller.openAgentWorkPanel()
@@ -185,54 +214,6 @@ private final class Capture {
                         (2, "Scroll down", 0.61, 0.48, 0.21),
                     ]),
                     result: nil
-                )
-            }
-
-            try await capture("task-done") {
-                self.trace(
-                    task: "find the departure time for the north terminal shuttle",
-                    steps: self.steps([
-                        (1, "Click “Departure times”", 0.94, 0.12, 0.08),
-                        (2, "Scroll down", 0.61, 0.48, 0.21),
-                        (3, "Click “North terminal timetable”", 0.88, 0.72, 0.09),
-                    ]),
-                    result: .init(
-                        status: .goalAchieved,
-                        detail: "Goal looks met (p = 87%).",
-                        finalURL: "https://127.0.0.1:8731/timetable.html",
-                        usage: JevUsage(inputTokens: 1_284, outputTokens: 96)
-                    )
-                )
-            }
-
-            try await capture("task-stuck") {
-                self.trace(
-                    task: "book the earliest shuttle for Avery Chen",
-                    steps: self.steps([
-                        (1, "Click “Departure times”", 0.94, 0.12, 0.08),
-                        (2, "Click “Departure times”", 0.71, 0.30, 0.44),
-                        (3, "Scroll down", 0.52, 0.33, 0.61),
-                        (4, "Scroll down", 0.49, 0.35, 0.88),
-                    ]),
-                    result: .init(
-                        status: .stuck,
-                        detail: "No progress (p = 92%).",
-                        usage: JevUsage(inputTokens: 2_011, outputTokens: 140)
-                    )
-                )
-            }
-
-            try await capture("task-error") {
-                self.trace(
-                    task: "find the price of the Pro plan",
-                    steps: self.steps([
-                        (1, "Click “Pricing”", 0.90, 0.18, 0.06),
-                    ]),
-                    result: .init(
-                        status: .error,
-                        detail: "Jev answered 401: this API key has expired. Create a new key in OpenCode Console and replace it in your client or secret store.",
-                        usage: JevUsage(inputTokens: 512, outputTokens: 40)
-                    )
                 )
             }
 
@@ -281,6 +262,12 @@ private final class Capture {
         writeManifest()
         log("results written; terminating")
         NSApp.terminate(nil)
+    }
+
+    private func answerDraft(_ answer: String, quotes: [String] = []) throws {
+        controller.personTurns.hasConsent = true
+        let turn = try controller.personTurns.submit(connectedSessionIDs: [session])
+        _ = try controller.personTurns.answer(sessionID: session, turnID: turn.id, answer: answer, sourceQuotes: quotes)
     }
 
     // MARK: Fixed fixture
@@ -441,7 +428,11 @@ private final class Capture {
             try await resize(to: viewport)
             // Defect 1 from run 1: a non-key window dims AppKit chrome while CEF pixels stay identical,
             // which made one iteration's A/B meaningless. Force key state and refuse to shoot otherwise.
+            controller.isPalettePresented = false
+            controller.isQuickSwitchPresented = false
+            controller.isSettingsPresented = false
             try await makeKey()
+            window?.makeFirstResponder(nil)
             try await settle()
             try await until("window key state", timeout: .seconds(5)) {
                 self.window?.isKeyWindow == true
@@ -456,9 +447,15 @@ private final class Capture {
     /// window against a dimmed one.
     private func makeKey() async throws {
         guard let window else { throw Failure("No window to key") }
-        NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
-        window.orderFrontRegardless()
-        window.makeKey()
+        // Activation is asynchronous and another app may win the first request. Retry the same
+        // activation, then require a settled key window; never accept a dimmed or inactive capture.
+        for _ in 0..<10 {
+            NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            window.makeKeyAndOrderFront(nil)
+            try await settle()
+            if window.isKeyWindow { return }
+        }
+        throw Failure("Could not activate the capture window after ten attempts")
     }
 
     private func resize(to viewport: Viewport) async throws {

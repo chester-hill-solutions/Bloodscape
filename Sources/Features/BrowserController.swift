@@ -5453,9 +5453,9 @@ extension BrowserController: AgentPageSessionRouting {
 
     /// Binds this transport to one page's chat.
     ///
-    /// The identifier may be a page session (`ps_…`), a durable tab (`si_…`) or a live tab handle
-    /// (`tb_…`). A page the agent cannot already reach is refused: serving its chat would expose the
-    /// person's questions and excerpts for a tab the agent has no authority over.
+    /// Page/tab identifiers require existing browser access. An addressed `pt_…` request selects
+    /// only the conversation and captured context the person explicitly sent to this recipient.
+    /// That route never shares the tab or exposes its live address/title after navigation.
     public func agentSelectPageSession(
         sessionID: String,
         identifier: String
@@ -5465,7 +5465,17 @@ extension BrowserController: AgentPageSessionRouting {
         }
 
         let itemID: SidebarItemID
-        if identifier.hasPrefix("ps_") {
+        let addressedTurn = identifier.hasPrefix("pt_") ? personTurns.turns.first {
+            $0.id == identifier && Self.chatRequestIsAvailable($0, for: sessionID)
+        } : nil
+        if identifier.hasPrefix("pt_") {
+            guard let turn = addressedTurn,
+                  let page = pageSessionRouter.session(forTab: turn.context.tabID),
+                  page.conversationID == turn.conversationID else {
+                throw AgentPageSessionError.unknownIdentifier(identifier)
+            }
+            itemID = turn.context.tabID
+        } else if identifier.hasPrefix("ps_") {
             let pageID = PageSessionID(rawValue: identifier)
             guard let page = pageSessionRouter.sessions.first(where: { $0.id == pageID }) else {
                 throw AgentPageSessionError.unknownPageSession(pageID)
@@ -5489,24 +5499,28 @@ extension BrowserController: AgentPageSessionRouting {
               let profile = workspace.profile(space.profileID) else {
             throw AgentPageSessionError.unknownTab(itemID)
         }
-        guard !(profile.isIncognito && !profile.isAgentProfile) else {
+        guard addressedTurn != nil || !(profile.isIncognito && !profile.isAgentProfile) else {
             throw AgentPageSessionError.privatePage(itemID)
         }
-        guard isAgentAccessible(itemID) || cooperation.sharedTabs[itemID]?.sessionID == sessionID else {
+        guard addressedTurn != nil || isAgentAccessible(itemID)
+                || cooperation.sharedTabs[itemID]?.sessionID == sessionID else {
             throw AgentPageSessionError.foreignTab(itemID)
         }
         guard let page = ensurePageSession(for: itemID) else {
             throw AgentPageSessionError.unknownTab(itemID)
         }
 
+        guard let summary = Self.agentSummary(page, item: item, controller: self, sessionID: sessionID) else {
+            throw AgentPageSessionError.foreignTab(itemID)
+        }
         try pageSessionRouter.attach(transportID: sessionID, to: page.id)
-        return Self.agentSummary(page, item: item, controller: self)
+        return summary
     }
 
     public func agentCurrentPageSession(sessionID: String) -> AgentPageSessionSummary? {
         guard let page = pageSessionRouter.pageSession(forTransport: sessionID),
               let item = workspace.item(page.tabID) else { return nil }
-        return Self.agentSummary(page, item: item, controller: self)
+        return Self.agentSummary(page, item: item, controller: self, sessionID: sessionID)
     }
 
     public func agentRequirePageSession(sessionID: String) throws -> AgentPageSessionSummary {
@@ -5516,19 +5530,36 @@ extension BrowserController: AgentPageSessionRouting {
         return page
     }
 
+    private static func chatRequestIsAvailable(_ turn: PersonTurn, for sessionID: String) -> Bool {
+        guard turn.sessionID == sessionID else { return false }
+        if turn.state == .answered { return true }
+        return [.pending, .received].contains(turn.state)
+            && Date().timeIntervalSince(turn.createdAt) < PersonTurnModel.timeout
+    }
+
     private static func agentSummary(
         _ page: PageSession,
         item: SidebarItem,
-        controller: BrowserController
-    ) -> AgentPageSessionSummary {
-        AgentPageSessionSummary(
+        controller: BrowserController,
+        sessionID: String
+    ) -> AgentPageSessionSummary? {
+        let canReadLivePage = controller.isAgentAccessible(page.tabID)
+            || controller.cooperation.sharedTabs[page.tabID]?.sessionID == sessionID
+        let sent = controller.personTurns.turns.last {
+            Self.chatRequestIsAvailable($0, for: sessionID) && $0.conversationID == page.conversationID
+                && $0.context.tabID == page.tabID
+        }
+        guard canReadLivePage || sent != nil else { return nil }
+        // A conversation-only recipient sees the address they were sent, never a later navigation
+        // or a live title from the person's browser. Reading/acting on the page stays separately gated.
+        return AgentPageSessionSummary(
             pageSessionID: page.id,
             tabID: page.tabID,
             profileID: page.profileID,
-            url: (controller.live(page.tabID).url ?? item.url)?.absoluteString ?? "",
-            title: controller.displayTitle(for: item),
-            isPrivate: page.isPrivate,
-            sharedContextCount: page.sharedContexts.count
+            url: canReadLivePage ? (controller.live(page.tabID).url ?? item.url)?.absoluteString ?? "" : sent?.context.url ?? "",
+            title: canReadLivePage ? controller.displayTitle(for: item) : "Shared excerpt",
+            isPrivate: canReadLivePage ? page.isPrivate : sent?.context.isPrivate ?? page.isPrivate,
+            sharedContextCount: canReadLivePage ? page.sharedContexts.count : 0
         )
     }
 }
