@@ -64,3 +64,12 @@ and proves that a buffered later command never runs. Before/after diagnostics ar
   (0.28s / 0.50s observed wait), without a retry. Retained native evidence:
   `/private/tmp/crab-coop-handoff-2q21ounz`; runner log: `/private/tmp/crab-field8-native.log`.
   This successful run does not close the separately tracked intermittent CEF shutdown issue.
+
+## Native-control follow-up
+
+The subsequent [native-controls pass](native-controls.md) implements explicit JavaScript dialog
+read/response, asynchronous tab-bound presentation, direct select-by-label/value, and native picker
+routing. It reproduces both reported modal stalls locally and tests responsive recovery through
+the Crab surface. This closes N5's semantic select route and the alert/select stall path for new
+agent input; it does not claim generic OS-dialog automation or cancellation of an already running
+page handler. Rich selector metadata and external relay supervision remain separate work.

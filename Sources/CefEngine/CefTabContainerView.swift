@@ -5,6 +5,12 @@ import AppKit
 @MainActor
 final class CefTabContainerView: NSView {
     private var isClosing = false
+    var windowChanged: (@MainActor (NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        windowChanged?(window)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -36,6 +42,7 @@ final class CefTabContainerView: NSView {
 
     override func layout() {
         super.layout()
+        windowChanged?(window)
         for child in subviews where child.frame != bounds { child.frame = bounds }
     }
 }

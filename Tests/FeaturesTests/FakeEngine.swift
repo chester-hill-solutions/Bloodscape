@@ -63,6 +63,26 @@ final class FakeEngine: EngineApplication {
 /// would otherwise report back.
 @MainActor
 final class FakeEngineTab: EngineTab {
+    var pageDialogState: EnginePageDialogState? = .init(dialog: nil)
+    private(set) var dialogResponses: [(String, Bool, String?)] = []
+    var selectReport: EngineSelectOptionReport?
+    var pointReport: EngineElementAtPointReport?
+    var beforeSelectResponse: (() -> Void)?
+    private(set) var selectRequests: [(String?, EngineSelectOptionRequest)] = []
+
+    func handlePageDialog(id: String, accept: Bool, promptText: String?) -> Bool {
+        guard pageDialogState?.dialog?.id == id else { return false }
+        pageDialogState?.dialog = nil
+        dialogResponses.append((id, accept, promptText))
+        delegate?.engineTab(self, didResolveDialog: id)
+        return true
+    }
+    func selectOption(frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async -> EngineSelectOptionReport? {
+        selectRequests.append((frameID, request))
+        beforeSelectResponse?()
+        return selectReport
+    }
+    func elementAtPoint(cssPoint: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? { pointReport }
 
     /// A recorded call.
     ///

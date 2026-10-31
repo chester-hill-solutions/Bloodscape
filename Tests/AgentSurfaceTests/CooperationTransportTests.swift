@@ -8,7 +8,19 @@ import Testing
 @MainActor
 @Suite("Cooperation authority across the transport")
 struct CooperationTransportTests {
-    private final class Browser: AgentActionPerforming, AgentCooperationAuthorizing, AgentPageReading, AgentPageActing {
+    private final class Browser: AgentActionPerforming, AgentCooperationAuthorizing, AgentPageReading, AgentPageActing, AgentNativeControlling {
+        var nativeDialog: EnginePageDialog?
+        var dialogResponses = 0
+        var selectRequests: [EngineSelectOptionRequest] = []
+        func agentPageDialog(itemID: SidebarItemID) throws -> EnginePageDialogState { .init(dialog: nativeDialog) }
+        func agentHandleDialog(itemID: SidebarItemID, dialogID: String, accept: Bool, promptText: String?) throws {
+            guard nativeDialog?.id == dialogID else { throw NativeControlError.staleDialog(dialogID) }
+            nativeDialog = nil; dialogResponses += 1
+        }
+        func agentSelectOption(itemID: SidebarItemID, frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async throws -> EngineSelectOptionReport {
+            selectRequests.append(request)
+            return .init(status: .selected, value: "b", label: "Bravo", events: ["input", "change"], verified: true)
+        }
         var profile: EngineProfileID?
         var denied = false
         var denial: CooperationError?
@@ -332,6 +344,61 @@ struct CooperationTransportTests {
         #expect(result["verification_scope"] as? String == "element_value")
     }
 
+    @Test("native tools enforce unambiguous bounded arguments and explicit consent")
+    func nativeToolContracts() {
+        #expect(PolicyEngine.capability(forTool: "get_dialog") == .readPage)
+        #expect(PolicyEngine.capability(forTool: "handle_dialog") == .actPage)
+        #expect(PolicyEngine.capability(forTool: "select_option") == .actPage)
+        #expect(ToolCatalog.validate("select_option", arguments: ["tab_id":"si_1","selector":"#s","value":""]) == .success(["tab_id":"si_1","selector":"#s","value":""]))
+        for arguments in [["tab_id":"si_1","selector":"#s","handle":"eh_1","label":"A"],
+                          ["tab_id":"si_1","selector":"#s","label":"A","value":"a"],
+                          ["tab_id":"si_1","selector":"#s"],
+                          ["tab_id":"si_1","selector":"#s","label":String(repeating:"🦀",count:1025)]] {
+            guard case .failure = ToolCatalog.validate("select_option", arguments: arguments) else { Issue.record("Invalid select request accepted"); continue }
+        }
+        for arguments in [["tab_id":"si_1","dialog_id":"dlg_1"],
+                          ["tab_id":"si_1","dialog_id":"si_1","accept":"true"],
+                          ["tab_id":"si_1","dialog_id":"dlg_1","accept":"false","prompt_text":"ignored"]] {
+            guard case .failure = ToolCatalog.validate("handle_dialog", arguments: arguments) else { Issue.record("Invalid dialog response accepted"); continue }
+        }
+    }
+
+    @Test("dialog identity and element-only selection verification survive dispatch")
+    func nativeControlsSurviveWire() async throws {
+        let browser = Browser()
+        let dialog = EnginePageDialog(kind: .prompt, message: "Page request", defaultPromptText: "Default")
+        browser.nativeDialog = dialog
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let state = try payload(try await call(host, "get_dialog", ["tab_id":"si_agent"]))
+        #expect((state["dialog"] as? [String:Any])?["id"] as? String == dialog.id)
+        _ = try await call(host, "handle_dialog", ["tab_id":"si_agent","dialog_id":dialog.id,"accept":"true","prompt_text":"café 🦀"])
+        #expect(browser.dialogResponses == 1)
+        let empty = try payload(try await call(host, "get_dialog", ["tab_id":"si_agent"]))
+        #expect(empty["dialog"] is NSNull)
+        let selected = try payload(try await call(host, "select_option", ["tab_id":"si_agent","handle":"eh_1","label":"Bravo"]))
+        #expect(selected["verification_scope"] as? String == "element_selection")
+        #expect((selected["selection"] as? [String:Any])?["verified"] as? Bool == true)
+        #expect(browser.selectRequests == [.init(target:.handle("eh_1"),choice:.label("Bravo"))])
+    }
+
+    @Test("observer native writes are refused before authorizing ownership or resolving a dialog")
+    func observerCannotUseNativeActions() async throws {
+        let browser = Browser()
+        let dialog = EnginePageDialog(kind: .confirm, message: "Continue?")
+        browser.nativeDialog = dialog
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for (tool, args) in [("handle_dialog",["tab_id":"si_agent","dialog_id":dialog.id,"accept":"true"]),
+                             ("select_option",["tab_id":"si_agent","selector":"#s","value":"b"])] {
+            await #expect(throws: PolicyDenial.self) {
+                _ = try await Task.detached { try host.call(tool, arguments: args, transport: .stdio, sessionID: "as_observer", readOnly: true) }.value
+            }
+        }
+        #expect(browser.authorizations == 0 && browser.dialogResponses == 0 && browser.selectRequests.isEmpty)
+        #expect(browser.nativeDialog == dialog)
+    }
+
 }
 
 @Suite("Navigation cannot execute code through its URL")
@@ -355,7 +422,7 @@ struct AgentNavigationSchemeTests {
     @Test("cooperation tools have explicit capabilities and work text is bounded")
     func cooperationContractsAreExplicit() {
         #expect(ToolCatalog.cooperation.map(\.name) == ["get_cooperation", "list_work", "submit_work"])
-        #expect(ToolCatalog.pageActions.map(\.name) == ["fill", "set_field", "press_key", "scroll", "click_at"])
+        #expect(ToolCatalog.pageActions.map(\.name) == ["handle_dialog", "select_option", "fill", "set_field", "press_key", "scroll", "click_at"])
         #expect(PolicyEngine.capability(forTool: "get_cooperation") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "list_work") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "submit_work") == .askUser)

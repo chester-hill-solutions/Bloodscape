@@ -409,6 +409,21 @@ extension WindowRegistry: AgentTabObservationProviding {
 
 // MARK: - Cooperation
 
+extension WindowRegistry: AgentNativeControlling {
+    public func agentPageDialog(itemID: SidebarItemID) throws -> EnginePageDialogState {
+        try requireController(for: itemID, error: AgentPageReadError.noSuchItem(itemID)).agentPageDialog(itemID: itemID)
+    }
+    public func agentHandleDialog(itemID: SidebarItemID, dialogID: String, accept: Bool, promptText: String?) throws {
+        try requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentHandleDialog(itemID: itemID, dialogID: dialogID, accept: accept, promptText: promptText)
+    }
+    public func agentSelectOption(itemID: SidebarItemID, frameID: String?, request: EngineSelectOptionRequest,
+                                  timeout: Duration) async throws -> EngineSelectOptionReport {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentSelectOption(itemID: itemID, frameID: frameID, request: request, timeout: timeout)
+    }
+}
+
 extension WindowRegistry: AgentCooperationAuthorizing {
 
     /// Authorizes against the controller that owns the tab, because that is where the person's share,

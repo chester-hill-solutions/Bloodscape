@@ -404,3 +404,13 @@ waits, inspectable tab authority, missing writer attribution for field/coordinat
 element-only verification. Observer writes now fail before they can acquire tab ownership. Native
 select cancellation, selector-rich/scoped handles, named graceful reclaim, and external FIFO relay
 supervision remain open with concrete acceptance fixtures. No additional UI helpers are introduced.
+
+## Native page controls — 2026-10-31
+
+Native JavaScript dialogs now have asynchronous tab-bound sheets and explicit read/respond actions,
+with one-shot identity, reset handling and the same tab authority as other page input. Semantic
+`select_option` chooses by label/value without opening the native menu. Element metadata identifies
+native pickers so pointer/key calls can direct the client to selection, platform field writes or
+person file selection. Custom ARIA widgets retain normal input. A field event that opens a dialog
+releases its tool with an interrupted-action error rather than parking the writer. Acceptance,
+remaining native classes and final evidence: [native controls](.plan/native-controls.md).

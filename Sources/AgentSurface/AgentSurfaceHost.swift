@@ -978,7 +978,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 name, arguments: arguments, state: state, as: grant, sessionID: sessionID
             )
         } catch {
-            audit(name, arguments, outcome: .failed, transport: transport, state: state)
+            audit(name, arguments, outcome: error is NativeControlError ? .denied : .failed, transport: transport, state: state)
             throw error
         }
         audit(name, arguments, outcome: .allowed, transport: transport, state: state)
@@ -1543,6 +1543,37 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
             result = BrowserSnapshot.typeText(tool: name, itemID: SidebarItemID(rawValue: raw), typing: typing,
                 note: "Replacement input delivered. Read the page again to verify the field value and website outcome.")
+
+        case "get_dialog":
+            let raw = arguments["tab_id"] ?? ""
+            let state = try performAction { performer in
+                guard let controls = performer as? any AgentNativeControlling else { throw AgentPageActionError.unsupported }
+                return try controls.agentPageDialog(itemID: SidebarItemID(rawValue: raw))
+            }
+            result = ToolResult(tool: name, provenance: .pageContent, data: Self.encode(DialogToolPayload(tabID: raw, dialog: state.dialog)),
+                note: "Page-authored dialog content. Respond only to this dialog ID with handle_dialog; browser and OS permissions remain separate.")
+
+        case "handle_dialog":
+            let raw = arguments["tab_id"] ?? "", id = arguments["dialog_id"] ?? ""
+            try performAction { performer in
+                guard let controls = performer as? any AgentNativeControlling else { throw AgentPageActionError.unsupported }
+                try controls.agentHandleDialog(itemID: SidebarItemID(rawValue: raw), dialogID: id,
+                    accept: arguments["accept"] == "true", promptText: arguments["prompt_text"])
+            }
+            result = ToolResult(tool: name, provenance: .appState, data: Self.encode(DialogResponsePayload(tabID: raw, dialogID: id, accepted: arguments["accept"] == "true")),
+                note: "Responded to that page dialog. Read the page again before further input.")
+
+        case "select_option":
+            let raw = arguments["tab_id"] ?? ""
+            let request = EngineSelectOptionRequest(
+                target: arguments["handle"].map(EngineSelectOptionRequest.Target.handle) ?? .selector(arguments["selector"] ?? ""),
+                choice: arguments["label"].map(EngineSelectOptionRequest.Choice.label) ?? .value(arguments["value"] ?? ""))
+            let selection = try blockingMainActorRead {
+                guard let controls = self.actionPerformer as? any AgentNativeControlling else { throw AgentPageActionError.unsupported }
+                return try await controls.agentSelectOption(itemID: SidebarItemID(rawValue: raw), frameID: arguments["frame_id"], request: request, timeout: Self.pageReadTimeout)
+            }
+            result = ToolResult(tool: name, provenance: .pageContent, data: Self.encode(SelectOptionPayload(tabID: raw, selection: selection)),
+                note: "Selection verification covers the element only. Inspect a fresh page read to verify website persistence.")
 
         case "set_field":
             guard let raw = arguments["tab_id"], let selector = arguments["selector"],
@@ -2367,7 +2398,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             default: break
             }
         }
-        return error is PolicyDenial || error is CooperationError || error is PersonTurnError ? .denied : .failed
+        return error is PolicyDenial || error is CooperationError || error is PersonTurnError || error is NativeControlError ? .denied : .failed
     }
 
     private func reportBegin(tool: String, targetItemIDs: [SidebarItemID], sessionID: String, id: UUID) {
@@ -2868,10 +2899,12 @@ private struct PointElementPayload: Encodable {
     var y: Double
     var width: Double
     var height: Double
+    var nativeControl: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case role, text, x, y, width, height
         case isEditable = "is_editable"
+        case nativeControl = "native_control"
     }
 }
 
@@ -3053,6 +3086,31 @@ private struct FieldWritePayload: Encodable {
     }
 }
 
+private struct DialogToolPayload: Encodable {
+    var tabID: String
+    var dialog: EnginePageDialog?
+    enum CodingKeys: String, CodingKey { case tabID = "tab_id", dialog }
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(tabID, forKey: .tabID)
+        if let dialog { try container.encode(dialog, forKey: .dialog) } else { try container.encodeNil(forKey: .dialog) }
+    }
+}
+
+private struct DialogResponsePayload: Encodable {
+    var tabID: String
+    var dialogID: String
+    var accepted: Bool
+    enum CodingKeys: String, CodingKey { case tabID = "tab_id", dialogID = "dialog_id", accepted }
+}
+
+private struct SelectOptionPayload: Encodable {
+    var tabID: String
+    var selection: EngineSelectOptionReport
+    var verificationScope = "element_selection"
+    enum CodingKeys: String, CodingKey { case tabID = "tab_id", selection, verificationScope = "verification_scope" }
+}
+
 /// The answer to `element_at_point`. `found: false` is an answered read with nothing visible there;
 /// the engine reports an *unanswered* read as an error rather than as an empty point.
 private struct ElementAtPointPayload: Encodable {
@@ -3069,7 +3127,7 @@ private struct ElementAtPointPayload: Encodable {
         self.found = element != nil
         self.element = element.map {
             PointElementPayload(role: $0.role, text: $0.text, isEditable: $0.isEditable,
-                                x: $0.box.x, y: $0.box.y, width: $0.box.width, height: $0.box.height)
+                                x: $0.box.x, y: $0.box.y, width: $0.box.width, height: $0.box.height, nativeControl: $0.nativeControl)
         }
     }
 

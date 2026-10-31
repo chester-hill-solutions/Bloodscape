@@ -72,7 +72,17 @@ controller authorization can acquire tab ownership. No grant, endpoint, entitlem
 field is added. CLI timeout closes the client connection without retrying an action whose outcome
 is unknown; it does not assert cancellation in the engine.
 
-Tool count: 50
+Tool count: 53
+
+Native-control additions: `get_dialog` requires `read:page`; `handle_dialog` and `select_option`
+require `act:page` and existing per-tab cooperation authority. Dialog IDs are minted by the browser,
+one-shot and reset with CEF dialog state; page messages cannot authorize an action. Observer writes
+are denied before ownership acquisition. Callback resolution and semantic selection do not grant
+filesystem, OS permission, authentication or passkey access. Select scripts are fixed and use
+JSON-encoded target/choice data; duplicate/disabled choices fail before mutation. Prompt/selection
+arguments are hashed in audit digests, never logged as raw values. No new endpoint, entitlement or
+persisted field is added. Asynchronous sheets avoid app-wide modal waits; interrupted page actions
+are not retried automatically and are not claimed cancelled in the renderer.
 
 ## Tool names
 
@@ -87,6 +97,7 @@ Tool count: 50
 - `fill`
 - `get_active_context`
 - `get_cooperation`
+- `get_dialog`
 - `get_distilled_dom`
 - `get_dom_outline`
 - `get_element_handles`
@@ -94,6 +105,7 @@ Tool count: 50
 - `get_page_text`
 - `get_person_turns`
 - `get_tab`
+- `handle_dialog`
 - `go_back`
 - `go_forward`
 - `list_downloads`
@@ -118,6 +130,7 @@ Tool count: 50
 - `search_history`
 - `select_page_session`
 - `set_field`
+- `select_option`
 - `set_pane_width`
 - `set_zoom`
 - `stop`

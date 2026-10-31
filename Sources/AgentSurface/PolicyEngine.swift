@@ -335,6 +335,9 @@ extension PolicyEngine {
         // The field read is the same reach as the other page reads — a value the page kept — and the
         // password/file refusal is the page script's, so it needs no new capability.
         "get_field": .readPage,
+        "get_dialog": .readPage,
+        "handle_dialog": .actPage,
+        "select_option": .actPage,
         "list_frames": .readPage,
         // The selector wait is the same reach as `get_element_handles`, asked repeatedly until the element
         // appears: the handle, role and box it returns are the page's own, so it needs `read:page` and not

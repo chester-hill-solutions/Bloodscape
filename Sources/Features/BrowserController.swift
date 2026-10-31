@@ -3182,7 +3182,7 @@ extension BrowserController {
         return context.itemID == itemID && context.sessionID == shared.sessionID
     }
 
-    private func validateAgentOperation(itemID: SidebarItemID? = nil, writing: Bool = false) throws {
+    private func validateAgentOperation(itemID: SidebarItemID? = nil, writing: Bool = false, allowDialog: Bool = false) throws {
         if let itemID, workspace.item(itemID) == nil { throw AgentActionError.noSuchItem(itemID) }
         if let context = AgentOperationContext.current {
             try cooperation.validate(context, itemID: itemID,
@@ -3195,6 +3195,9 @@ extension BrowserController {
                 throw CooperationError.takenOver
             }
         } else if cooperation.isPaused { throw CooperationError.paused }
+        if !allowDialog, let itemID, isAgentAccessible(itemID), let dialog = tabsByItem[itemID]?.pageDialogState?.dialog {
+            throw NativeControlError.dialogOpen(tabID: itemID, dialogID: dialog.id)
+        }
     }
 
     private func didObserveAgentPage(_ itemID: SidebarItemID) throws {
@@ -3269,7 +3272,7 @@ extension BrowserController: AgentCooperationAuthorizing {
             authorizedProfileID: shared?.profileID, generation: cooperation.generation)
         // Fresh-read checks and writer attribution must classify the same inputs.
         let writing = ["navigate", "click", "click_at", "type_text", "fill", "set_field", "press_key",
-                       "select_option", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool)
+                       "select_option", "handle_dialog", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool)
         if let itemID {
             try cooperation.validate(context, itemID: itemID, url: live(itemID).url ?? item(itemID)?.url,
                 writing: writing)
@@ -3377,6 +3380,11 @@ extension BrowserController: AgentWorkManaging {
 }
 
 extension BrowserController: EngineTabDelegate {
+    public func engineTab(_ tab: any EngineTab, didResolveDialog id: String) {
+        guard let itemID = itemByTab[tab.id] else { return }
+        tab.endProgrammaticInput()
+        cooperation.documentChanged(itemID: itemID)
+    }
     /// The page reported a selection, or its clearance. Mapped to the item the tab is showing so the
     /// overlay can be drawn in the pane that owns it; a report for a tab nothing maps to is dropped.
     public func engineTab(_ tab: any EngineTab, didChangeSelection selection: EngineSelection?) {
@@ -4642,6 +4650,7 @@ extension BrowserController: AgentPageReading {
 
         let documentVersion = tab.documentVersion
         guard let page = await tab.requestPageText(frameID: frameID, maxBytes: maxBytes, timeout: timeout) else {
+            try validateAgentOperation(itemID: itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
 
@@ -4692,6 +4701,7 @@ extension BrowserController: AgentPageReading {
 
         let documentVersion = tab.documentVersion
         guard let dom = await tab.requestDistilledDOM(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
+            try validateAgentOperation(itemID: itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
 
@@ -4744,6 +4754,7 @@ extension BrowserController: AgentPageReading {
         guard let handles = await tab.requestElementHandles(
             frameID: frameID, maxHandles: maxHandles, timeout: timeout
         ) else {
+            try validateAgentOperation(itemID: itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
 
@@ -4789,6 +4800,7 @@ extension BrowserController: AgentPageReading {
 
         let documentVersion = tab.documentVersion
         guard let outline = await tab.requestDOMOutline(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
+            try validateAgentOperation(itemID: itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
         try Task.checkCancellation()
@@ -4892,6 +4904,7 @@ extension BrowserController: AgentPageReading {
 
         let documentVersion = tab.documentVersion
         guard let report = await tab.requestField(frameID: frameID, selector: selector, timeout: timeout) else {
+            try validateAgentOperation(itemID: itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
         try Task.checkCancellation()
@@ -4995,6 +5008,7 @@ extension BrowserController: AgentPageActing {
         guard let report = await tab.setField(
             frameID: frameID, selector: selector, value: value, timeout: timeout
         ) else {
+            try validateAgentOperation(itemID: itemID, writing: true)
             throw AgentPageActionError.timedOut(itemID)
         }
         try Task.checkCancellation()
@@ -5063,6 +5077,12 @@ extension BrowserController: AgentPageActing {
         // event (`prepareProgrammaticInput()` is false) — which is why a point click used to work only
         // as a side effect of a handle click having run first in the same tab.
         try await beginAgentPageInput(tab: tab, itemID: itemID)
+        let version = tab.documentVersion
+        let hit = await tab.elementAtPoint(cssPoint: point, timeout: .seconds(2))
+        try Task.checkCancellation()
+        guard tab.documentVersion == version else { throw CooperationError.staleAuthority }
+        try validateAgentOperation(itemID: itemID, writing: true)
+        if let kind = hit?.element?.nativeControl { throw NativeControlError.picker(kind) }
         guard tab.sendClick(cssPoint: point, clickCount: clickCount) else {
             throw AgentPageActionError.notDisplayed(itemID)
         }
@@ -5277,9 +5297,9 @@ extension BrowserController: AgentPageActing {
     ///
     /// Extracted so the two verbs cannot drift apart in *which* tab they consider actable — the failure
     /// that would make typing reach somewhere clicking could not.
-    private func agentActableTab(_ itemID: SidebarItemID) throws -> any EngineTab {
+    private func agentActableTab(_ itemID: SidebarItemID, allowDialog: Bool = false) throws -> any EngineTab {
         guard let item = workspace.item(itemID) else { throw AgentPageActionError.noSuchItem(itemID) }
-        try validateAgentOperation(itemID: itemID, writing: true)
+        try validateAgentOperation(itemID: itemID, writing: true, allowDialog: allowDialog)
         guard isAgentAccessible(itemID) else { throw AgentPageActionError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageActionError.notAPage(itemID) }
         // A tab with no browser is refused, not given one — the same decision the reads make, and for the
@@ -5347,11 +5367,13 @@ extension BrowserController: AgentPageActing {
         handle: String
     ) async throws -> EngineElementBox {
         let first = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        if let kind = first.nativeControl { throw NativeControlError.picker(kind) }
         guard !first.isActionable else { return first }
         _ = tab.sendPointerMove(at: Self.centre(of: first.box))
         try await Task.sleep(for: .milliseconds(140))
         try Task.checkCancellation()
         let second = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        if let kind = second.nativeControl { throw NativeControlError.picker(kind) }
         guard second.isActionable else {
             throw AgentPageActionError.notActionableDetail(Self.actionabilityDetail(second))
         }
@@ -5383,6 +5405,57 @@ extension BrowserController: AgentPageActing {
     /// The centre of a box: the point a click is aimed at.
     private static func centre(of box: EngineElementHandles.Box) -> EnginePoint {
         EnginePoint(x: box.x + box.width / 2, y: box.y + box.height / 2)
+    }
+}
+
+// MARK: - Native page controls
+
+extension BrowserController: AgentNativeControlling {
+    public func agentPageDialog(itemID: SidebarItemID) throws -> EnginePageDialogState {
+        guard workspace.item(itemID) != nil else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID, allowDialog: true)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        guard let state = tab.pageDialogState else { throw AgentPageActionError.unsupported }
+        // Reading the pending native dialog is a fresh observation for a dialog-only handoff.
+        if state.dialog != nil { try didObserveAgentPage(itemID) }
+        return state
+    }
+
+    public func agentHandleDialog(itemID: SidebarItemID, dialogID: String, accept: Bool, promptText: String?) throws {
+        let tab = try agentActableTab(itemID, allowDialog: true)
+        guard let dialog = tab.pageDialogState?.dialog, dialog.id == dialogID else { throw NativeControlError.staleDialog(dialogID) }
+        if let promptText, (promptText.utf8.count > 4_096 || dialog.kind != .prompt || !accept) { throw NativeControlError.invalidDialogResponse }
+        guard tab.handlePageDialog(id: dialogID, accept: accept, promptText: promptText) else { throw NativeControlError.staleDialog(dialogID) }
+        cooperation.documentChanged(itemID: itemID)
+        reportAgentAction(tool: "handle_dialog", itemID: itemID, summary: accept ? "accepted a page dialog" : "dismissed a page dialog")
+    }
+
+    public func agentSelectOption(itemID: SidebarItemID, frameID: String?, request: EngineSelectOptionRequest,
+                                  timeout: Duration) async throws -> EngineSelectOptionReport {
+        let tab = try agentActableTab(itemID)
+        let frame: String?
+        if case .handle(let handle) = request.target {
+            if let known = handleFrames[handle], let frameID, known != frameID {
+                throw NativeControlError.selectionRefused("handle belongs to a different frame")
+            }
+            frame = handleFrames[handle] ?? frameID
+        } else { frame = frameID }
+        if let frame, let frames = tab.requestFrames(), !frames.contains(where: { $0.id == frame }) { throw AgentPageActionError.noSuchFrame(frame) }
+        let version = tab.documentVersion
+        guard let report = await tab.selectOption(frameID: frame, request: request, timeout: timeout) else {
+            try validateAgentOperation(itemID: itemID, writing: true)
+            throw AgentPageActionError.timedOut(itemID)
+        }
+        try Task.checkCancellation()
+        guard tab.documentVersion == version else { throw CooperationError.staleAuthority }
+        try validateAgentOperation(itemID: itemID, writing: true)
+        guard report.status == .selected else {
+            throw NativeControlError.selectionRefused(report.reason ?? "\(report.status.rawValue) (matches: \(report.count ?? 0))")
+        }
+        reportAgentAction(tool: "select_option", itemID: itemID,
+            summary: report.verified ? "selected a form option" : "attempted a selection; read-back differed")
+        return report
     }
 }
 

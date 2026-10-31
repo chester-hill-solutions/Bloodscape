@@ -756,7 +756,8 @@ public enum BrowserSnapshot {
                     text: element.text,
                     box: element.box.map {
                         ElementBoxPayload(x: $0.x, y: $0.y, width: $0.width, height: $0.height)
-                    }
+                    },
+                    native_control: element.nativeControl
                 )
             },
             truncated: page.isTruncated
@@ -778,6 +779,7 @@ public enum BrowserSnapshot {
         var text: String
         /// Omitted when the page reported none, the same shape an absent `lang` or `url` has.
         var box: ElementBoxPayload?
+        var native_control: String?
     }
 
     private struct ElementBoxPayload: Encodable {

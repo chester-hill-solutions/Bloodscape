@@ -70,6 +70,11 @@ final class AgentVerbSurfaceTests: XCTestCase {
         )
     }
 
+    func testNativeControlVerbSetIsFrozen() throws {
+        XCTAssertEqual(try agentVerbs(in: "Sources/BaseKit/AgentNativeControls.swift"),
+            Set(["agentPageDialog", "agentHandleDialog", "agentSelectOption"]))
+    }
+
     /// Every acting tool that **changes** the browser must map to a protocol verb. The reads and the
     /// conversation tools deliberately do not: they go through the page reader, the page actor, or
     /// the activity seam, and pretending otherwise would invent a verb that does not exist.
@@ -89,6 +94,8 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "scroll": "agentScroll",
             "click_at": "agentClickAt",
             "set_field": "agentSetField",
+            "select_option": "agentSelectOption",
+            "handle_dialog": "agentHandleDialog",
             "reload": "agentReload",
             "stop": "agentStopLoading",
             "go_back": "agentGoBack",
@@ -110,7 +117,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "get_distilled_dom",
             "get_dom_outline",
             "get_element_handles",
-            "get_field",
+            "get_field", "get_dialog",
             "list_frames",
             "element_at_point",
             "wait_for_selector",

@@ -435,6 +435,42 @@ a click can reach it. Two verbs cover exactly that shape:
 A framework can ignore the events while leaving the DOM value unchanged. The field read-back alone
 cannot detect that; it is not evidence that the website saved the change.
 
+**Native controls.** `select_option(tab_id, handle|selector, label|value, frame_id?)` chooses one
+native `<select>` option without opening its OS menu. Supply exactly one target and one choice.
+Labels match the displayed label with whitespace collapsed, case-sensitively; values match exactly,
+including the empty value. Duplicate matches, disabled selects/options/optgroups and stale handles
+are refused. A multi-select is replaced with the single choice. The result reports the chosen value,
+label and index, dispatched events and `verified`, with `verification_scope: "element_selection"`.
+Large label/value output is a marked prefix (`is_truncated`). Website persistence still needs a fresh
+read. Handles retain their document/frame identity; an old handle never guesses a replacement control.
+
+Element handles and point reads expose `native_control` for select, file, date/time and color inputs.
+Pointer/key input refuses those pickers with a specific route: `select_option` for selects,
+`set_field` for date/time/color platform values, and person interaction for file selection. This
+prevents `press_key`'s focus click from entering an opaque select menu. Custom ARIA comboboxes keep
+their ordinary click/key behavior. A point click checks the current hit for a known native picker;
+it still reports input delivery rather than a verified website outcome.
+
+**Page dialogs.** `get_dialog(tab_id)` reads a pending JavaScript alert, confirm, prompt or
+before-unload warning without executing page script. It returns `dialog: null` when none is pending,
+or an opaque `dlg_…` ID, kind, origin, bounded page message/default prompt and truncation flag.
+`handle_dialog(tab_id, dialog_id, accept, prompt_text?)` answers exactly that pending dialog under
+current tab authority. Prompt text is limited to 4 KiB UTF-8 and only applies to an accepted prompt;
+omitting it retains the current prompt field. Old IDs and observer writes are refused.
+
+These dialogs use asynchronous, tab-bound native sheets. Background tabs keep a pending dialog
+inspectable and present it when adopted into a visible window, without bringing a window forward.
+Other page work reports the blocking dialog ID promptly. If a field/select event opens a dialog,
+its parked tool is released with an interrupted-action error; resolving the dialog may let the
+original page handler continue. Inspect the page before retrying that action. Dialog response
+invalidates prior page assumptions and shared tabs require a fresh page read before more input.
+CEF reset/navigation/close discards stale callbacks, and person responses invalidate old input too.
+
+These tools cover page JavaScript dialogs, not browser/OS permissions, HTTP authentication, print,
+passkeys or file chooser consent. Those retain their person-owned flows. The acceptance fixture is
+`python3 scripts/native-controls-smoke.py --app dist/CrabScape-Native.app`, using a scratch profile
+and the Crab surface only, with CDP and HTTP transport disabled.
+
 **Frames: `list_frames` and `frame_id`.** A tab's document may be a tree. `list_frames` (`read:page`)
 reports every frame CEF exposes, with an opaque `frame_id`, `parent_frame_id`, name, url, `is_main`
 and `is_same_origin_as_top` (computed by the browser from the top document's origin, not asserted by

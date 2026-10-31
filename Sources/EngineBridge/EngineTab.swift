@@ -22,6 +22,11 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// Changes when a new document starts loading, independently of tab identity.
     var documentVersion: UInt64 { get }
 
+    /// Nil means unsupported; a supported state with no dialog means no dialog is pending.
+    var pageDialogState: EnginePageDialogState? { get }
+    func handlePageDialog(id: String, accept: Bool, promptText: String?) -> Bool
+    func selectOption(frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async -> EngineSelectOptionReport?
+
     func load(_ url: URL)
     func reload(ignoringCache: Bool)
     func stopLoading()
@@ -385,6 +390,9 @@ public struct EnginePageText: Sendable, Equatable {    /// The page's text, capp
 }
 
 extension EngineTab {
+    public var pageDialogState: EnginePageDialogState? { nil }
+    public func handlePageDialog(id: String, accept: Bool, promptText: String?) -> Bool { false }
+    public func selectOption(frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async -> EngineSelectOptionReport? { nil }
     public var zoomFactor: Double? { nil }
     public var documentVersion: UInt64 { 0 }
 
@@ -893,13 +901,15 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
         public var box: Box?
         /// The frame that owns this handle, stamped by the engine. `nil` means the top document.
         public var frameID: String?
+        public var nativeControl: String?
 
-        public init(handle: String, role: String, text: String, box: Box?, frameID: String? = nil) {
+        public init(handle: String, role: String, text: String, box: Box?, frameID: String? = nil, nativeControl: String? = nil) {
             self.handle = handle
             self.role = role
             self.text = text
             self.box = box
             self.frameID = frameID
+            self.nativeControl = nativeControl
         }
     }
 
@@ -1009,10 +1019,11 @@ public struct EngineElementBox: Sendable, Equatable {
     public var isEditable: Bool
     public var receivesEvents: Bool
     public var isStable: Bool
+    public var nativeControl: String?
 
     public init(role: String, box: EngineElementHandles.Box, isVisible: Bool = true,
                 isEnabled: Bool = true, isEditable: Bool? = nil,
-                receivesEvents: Bool = true, isStable: Bool = true) {
+                receivesEvents: Bool = true, isStable: Bool = true, nativeControl: String? = nil) {
         self.role = role
         self.box = box
         self.isVisible = isVisible
@@ -1020,6 +1031,7 @@ public struct EngineElementBox: Sendable, Equatable {
         self.isEditable = isEditable ?? (role == "textbox")
         self.receivesEvents = receivesEvents
         self.isStable = isStable
+        self.nativeControl = nativeControl
     }
 
     public var isActionable: Bool {
@@ -1058,10 +1070,11 @@ public struct EngineElementBoxSlot: Sendable, Equatable, Decodable {
     public var isEditable: Bool
     public var receivesEvents: Bool
     public var isStable: Bool
+    public var nativeControl: String?
 
     public init(found: Bool, role: String? = nil, box: EngineElementHandles.Box? = nil,
                 isVisible: Bool = true, isEnabled: Bool = true, isEditable: Bool? = nil,
-                receivesEvents: Bool = true, isStable: Bool = true) {
+                receivesEvents: Bool = true, isStable: Bool = true, nativeControl: String? = nil) {
         self.found = found
         self.role = role
         self.box = box
@@ -1070,10 +1083,11 @@ public struct EngineElementBoxSlot: Sendable, Equatable, Decodable {
         self.isEditable = isEditable ?? (role == "textbox")
         self.receivesEvents = receivesEvents
         self.isStable = isStable
+        self.nativeControl = nativeControl
     }
 
     private enum CodingKeys: String, CodingKey {
-        case found, role, box, isVisible, isEnabled, isEditable, receivesEvents, isStable
+        case found, role, box, isVisible, isEnabled, isEditable, receivesEvents, isStable, nativeControl
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1086,6 +1100,7 @@ public struct EngineElementBoxSlot: Sendable, Equatable, Decodable {
         isEditable = try container.decodeIfPresent(Bool.self, forKey: .isEditable) ?? (role == "textbox")
         receivesEvents = try container.decodeIfPresent(Bool.self, forKey: .receivesEvents) ?? true
         isStable = try container.decodeIfPresent(Bool.self, forKey: .isStable) ?? true
+        nativeControl = try container.decodeIfPresent(String.self, forKey: .nativeControl)
     }
 
     /// The element as an addressable value, or `nil` for a handle that addresses nothing clickable.
@@ -1096,7 +1111,7 @@ public struct EngineElementBoxSlot: Sendable, Equatable, Decodable {
         guard found, let box else { return nil }
         return EngineElementBox(role: role ?? "", box: box, isVisible: isVisible,
                                 isEnabled: isEnabled, isEditable: isEditable,
-                                receivesEvents: receivesEvents, isStable: isStable)
+                                receivesEvents: receivesEvents, isStable: isStable, nativeControl: nativeControl)
     }
 }
 
@@ -1289,6 +1304,8 @@ public protocol EngineTabDelegate: AnyObject {
     func engineTab(_ tab: any EngineTab, shouldOfferAskAgent request: EngineContextMenuRequest) -> Bool
     /// The person selected Ask agent; the product decides how to collect and display that request.
     func engineTab(_ tab: any EngineTab, didRequestAskAgent request: EngineContextMenuRequest)
+    /// Native or agent dialog response invalidates page assumptions just like a person correction.
+    func engineTab(_ tab: any EngineTab, didResolveDialog id: String)
 }
 
 extension EngineTabDelegate {
@@ -1326,4 +1343,5 @@ extension EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, didChangeSelection selection: EngineSelection?) {}
     public func engineTab(_ tab: any EngineTab, shouldOfferAskAgent request: EngineContextMenuRequest) -> Bool { false }
     public func engineTab(_ tab: any EngineTab, didRequestAskAgent request: EngineContextMenuRequest) {}
+    public func engineTab(_ tab: any EngineTab, didResolveDialog id: String) {}
 }

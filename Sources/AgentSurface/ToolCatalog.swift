@@ -263,6 +263,13 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "get_dialog",
+            title: "Read a page dialog",
+            summary: "Read a pending alert, confirm, prompt or before-unload dialog without executing page script. Returns its opaque dialog ID and page-authored content, or dialog:null. Resolving requires handle_dialog and current tab control. This does not expose OS permissions, authentication or file choosers.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"}},"required":["tab_id"]}"#,
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "get_field",
             title: "Read one form field",
             summary: "Exactly one form field's value and state by CSS selector, including a hidden textarea a framework uses as its model. Refuses password and file inputs, and refuses a selector that matches zero or several fields. Use max_bytes to bound a large value; the result says when it is a prefix.",
@@ -504,6 +511,12 @@ public enum ToolCatalog {
     ]
 
     public static let pageActions: [ToolDescriptor] = [
+        ToolDescriptor(name: "handle_dialog", title: "Respond to a page dialog",
+            summary: "Accept or dismiss the exact pending dialog ID from get_dialog. Optional prompt_text applies only to accepting a prompt; omit to retain its current text. Stale IDs, person control and read-only clients are refused. Page confirms are separate from browser/OS permission consent. Read the page again after responding.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"dialog_id":{"type":"string"},"accept":{"type":"boolean"},"prompt_text":{"type":"string","maxLength":4096}},"required":["tab_id","dialog_id","accept"]}"#, returnsPageContent: true),
+        ToolDescriptor(name: "select_option", title: "Select a form option",
+            summary: "Choose exactly one native select option by exact visible label or value, without opening its OS popup. Supply exactly one handle or selector and exactly one label or value. Duplicate matches and disabled selects/options/groups are refused without a change. Replaces a multi-select's selection with the single choice. Dispatches input/change; verified covers element selection only, not website persistence.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"selector":{"type":"string"},"label":{"type":"string","maxLength":4096},"value":{"type":"string","maxLength":4096},"frame_id":{"type":"string"}},"required":["tab_id"],"allOf":[{"oneOf":[{"required":["handle"]},{"required":["selector"]}]},{"oneOf":[{"required":["label"]},{"required":["value"]}]}]}"#, returnsPageContent: true),
         ToolDescriptor(name: "fill", title: "Replace a field's text",
             summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. The result reports input delivery, not a verified website outcome.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"}},"required":["tab_id","handle","text"]}"#,
@@ -675,6 +688,38 @@ public enum ToolCatalog {
                         addFrame(arguments["frame_id"], to: ["tab_id": id, "max_handles": String(handles)])
                     }
                 }
+
+        case "get_dialog":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).map { ["tab_id": $0] }
+
+        case "handle_dialog":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).flatMap { id in
+                requireID("dialog_id", arguments["dialog_id"], prefixes: ["dlg_"]).flatMap { dialog in
+                    requireEnum("accept", arguments["accept"], allowed: ["true", "false"]).flatMap { accept in
+                        var result = ["tab_id": id, "dialog_id": dialog, "accept": accept]
+                        if let text = arguments["prompt_text"] {
+                            guard text.utf8.count <= 4_096 else { return .failure(.outOfRange("prompt_text", text.utf8.count, 0...4_096)) }
+                            guard accept == "true" else { return .failure(.unknownValue("prompt_text", "requires accept=true")) }
+                            result["prompt_text"] = text
+                        }
+                        return .success(result)
+                    }
+                }
+            }
+
+        case "select_option":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).flatMap { id in
+                let targets = ["handle", "selector"].filter { arguments[$0] != nil }
+                let choices = ["label", "value"].filter { arguments[$0] != nil }
+                guard targets.count == 1, choices.count == 1 else { return .failure(.unknownValue("selection", "supply one handle or selector and one label or value")) }
+                let key = targets[0], choice = choices[0]
+                let target = key == "handle" ? requireHandle(key, arguments[key]) : requireSelector(key, arguments[key])
+                return target.flatMap { target in
+                    let value = arguments[choice] ?? ""
+                    guard value.utf8.count <= 4_096 else { return .failure(.outOfRange(choice, value.utf8.count, 0...4_096)) }
+                    return .success(addFrame(arguments["frame_id"], to: ["tab_id": id, key: target, choice: value]))
+                }
+            }
 
         case "get_field":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)

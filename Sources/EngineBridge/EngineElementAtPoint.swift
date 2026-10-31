@@ -9,14 +9,16 @@ public struct EngineElementAtPoint: Sendable, Equatable, Decodable {
     public var text: String
     public var box: EngineElementHandles.Box
     public var isEditable: Bool
+    public var nativeControl: String?
 
     public init(handle: String, role: String, text: String,
-                box: EngineElementHandles.Box, isEditable: Bool) {
+                box: EngineElementHandles.Box, isEditable: Bool, nativeControl: String? = nil) {
         self.handle = handle
         self.role = role
         self.text = text
         self.box = box
         self.isEditable = isEditable
+        self.nativeControl = nativeControl
     }
 }
 

@@ -533,8 +533,11 @@ extension BrowserClient {
                 return 1
             }
         }
-        handler.pointee.on_reset_dialog_state = { _, browser in
+        handler.pointee.on_reset_dialog_state = { handlerSelf, browser in
             cefRelease(browser.map(UnsafeMutableRawPointer.init))
+            BrowserClientCallbacks.run(handlerSelf, default: ()) { _, b in
+                b.delegate?.browserDidResetDialogState(b)
+            }
         }
         handler.pointee.on_dialog_closed = { _, browser in
             cefRelease(browser.map(UnsafeMutableRawPointer.init))

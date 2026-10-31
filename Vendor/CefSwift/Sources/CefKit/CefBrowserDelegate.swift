@@ -86,6 +86,8 @@ public protocol CefBrowserDelegate: AnyObject {
     /// `callback` (`success: true` = leave). Return `true` to present your own
     /// dialog; `false` for the native one.
     func browser(_ b: CefBrowser, runBeforeUnloadDialog message: String, isReload: Bool, callback: CefJSDialogCallback) -> Bool
+    /// CEF cancelled pending dialogs after navigation or teardown. Discard retained callbacks/UI.
+    func browserDidResetDialogState(_ b: CefBrowser)
 
     // MARK: Context menu
 
@@ -191,6 +193,7 @@ extension CefBrowserDelegate {
 
     public func browser(_ b: CefBrowser, runJSDialog dialog: CefJSDialog, callback: CefJSDialogCallback) -> Bool { false }
     public func browser(_ b: CefBrowser, runBeforeUnloadDialog message: String, isReload: Bool, callback: CefJSDialogCallback) -> Bool { false }
+    public func browserDidResetDialogState(_ b: CefBrowser) {}
 
     public func browser(_ b: CefBrowser, configureContextMenu menu: CefMenuModel, params: CefContextMenuParams) {}
     public func browser(_ b: CefBrowser, contextMenuCommand commandID: Int, params: CefContextMenuParams) -> Bool { false }

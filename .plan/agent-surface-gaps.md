@@ -55,12 +55,12 @@ Landed from the batch below: pane truth (B2, B3), live tab state on `get_tab` (B
 | A17 | Spaces in its own profile | `cmd.newSpace`, `nextSpace`, `previousSpace` | no tools; `act:spaces` is granted by nothing and required by nothing | `act:spaces` | M |
 | A18 | Undo / redo its own actions | `cmd.undo`, `cmd.redo` (undo stack) | no tool. `AGENT-SURFACE.md:181` already lists `undo` in the first cut | `act:tabs(own)` | S–M |
 | A19 | Batch open | — (spec `open_tabs`) | no tool (`AGENT-SURFACE.md:163`) | `act:tabs(own)` | S |
-| A20 | Select an option in a `<select>` | person click | no tool; spec lists `select_option`. Needs an engine/JS route, not just a descriptor | `act:page` | M |
+| A20 | Select an option in a `<select>` | person click | Built: `select_option` by exact label/value, handle/selector and optional frame, with duplicate/disabled refusal and element-only verification. [Native controls](native-controls.md) | `act:page` | Built |
 | A21 | Explicit agent cursor | — | no tool; spec lists `agent_cursor` as presentation. `click`/`click_at`/`type_text` draw it implicitly; there is no way to point at something *without* acting | `act:page` | S |
 
 Already in the spec's first cut and still unbuilt, beyond the table: `go_back`, `go_forward`, `reload`,
 `stop`, `archive_tab`, `create_space`, `focus_space`, `switch_profile`, `open_split`, `close_split`,
-`select_option`, `undo`, `explain_last_action`, `get_selection`, `list_bookmarks`/`add_bookmark`,
+`undo`, `explain_last_action`, `get_selection`, `list_bookmarks`/`add_bookmark`,
 `set_setting`, `list_library_items`/`read_library_item`, boosts. See `AGENT-SURFACE.md:157-180`.
 
 ---

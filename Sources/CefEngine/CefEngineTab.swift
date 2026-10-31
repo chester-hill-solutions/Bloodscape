@@ -22,6 +22,8 @@ final class CefEngineTab: EngineTab {
     private var askAgentContextMenu = CefAskAgentContextMenu()
     private var askAgentContextMenuDocument: UInt64?
     private var programmaticInput: CefProgrammaticInputSession?
+    private let pageDialogs = CefPageDialogSession()
+    private var nativeInterruptions: [String: @MainActor () -> Void] = [:]
     private var programmaticInputGeneration: UInt64 = 0
     private var viewportCoordinates: CefViewportCoordinates? {
         CefViewportCoordinates(zoomLevel: browser.zoomLevel)
@@ -64,9 +66,15 @@ final class CefEngineTab: EngineTab {
         )
         self.browser = browser
         browser.delegate = self
+        container.windowChanged = { [weak self] window in self?.pageDialogs.attach(to: window) }
     }
 
     // MARK: EngineTab
+
+    var pageDialogState: EnginePageDialogState? { .init(dialog: pageDialogs.pending) }
+    func handlePageDialog(id: String, accept: Bool, promptText: String?) -> Bool {
+        pageDialogs.resolve(id: id, accept: accept, promptText: promptText)
+    }
 
     func load(_ url: URL) { endProgrammaticInput(); browser.load(url) }
     func reload(ignoringCache: Bool) { endProgrammaticInput(); browser.reload(ignoreCache: ignoringCache) }
@@ -474,10 +482,24 @@ final class CefEngineTab: EngineTab {
         await setField(frameID: nil, selector: selector, value: value, timeout: timeout)
     }
 
+    func selectOption(frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async -> EngineSelectOptionReport? {
+        let generation = programmaticInputGeneration
+        guard let timeout = await readyReadBudget(timeout), generation == programmaticInputGeneration,
+              !Task.isCancelled, pageDialogs.pending == nil else { return nil }
+        let nonce = UUID().uuidString
+        CefSelectOptionRelay.shared.expect(nonce, from: id)
+        nativeInterruptions[nonce] = { CefSelectOptionRelay.shared.abandon(nonce) }
+        defer { nativeInterruptions[nonce] = nil }
+        evaluateJavaScript(Self.selectOptionScript(nonce: nonce, request: request), frameID: frameID)
+        return await CefSelectOptionRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
     func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         let nonce = UUID().uuidString
         CefFieldWriteRelay.shared.expect(nonce, from: id)
+        nativeInterruptions[nonce] = { CefFieldWriteRelay.shared.abandon(nonce) }
+        defer { nativeInterruptions[nonce] = nil }
         evaluateJavaScript(Self.fieldWriteScript(nonce: nonce, selector: selector, value: value), frameID: frameID)
         return await CefFieldWriteRelay.shared.wait(for: nonce, timeout: timeout)
     }
@@ -798,6 +820,13 @@ final class CefEngineTab: EngineTab {
     /// supplies one opaque document-scoped identity for each surviving node. Each rule lives once.
     static let elementHelpersJS = """
             var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
+            function nativeControlOf(el) {
+              if (String(el.tagName).toLowerCase() === 'label' && el.control) el = el.control;
+              var tag = String(el.tagName).toLowerCase();
+              if (tag === 'select') return 'select';
+              var type = tag === 'input' ? String(el.type).toLowerCase() : '';
+              return ['file','color','date','datetime-local','time','month','week'].indexOf(type) >= 0 ? type : null;
+            }
             function roleOf(el) {
               if (el.isContentEditable) return 'textbox';
               var attr = el.getAttribute ? el.getAttribute('role') : null;
@@ -878,7 +907,7 @@ final class CefEngineTab: EngineTab {
     /// it raw into a script would let a crafted handle close the literal and run. JSON's string encoding
     /// is a subset of JavaScript's literal syntax, so encoding through it is escaping that is already
     /// correct rather than a hand-rolled table.
-    private static func jsStringLiteral(_ value: String) -> String {
+    static func jsStringLiteral(_ value: String) -> String {
         let data = (try? JSONEncoder().encode(value)) ?? Data("\"\"".utf8)
         return String(decoding: data, as: UTF8.self)
     }
@@ -933,7 +962,7 @@ final class CefEngineTab: EngineTab {
                   && Math.abs(before.width - box.width) < 0.5 && Math.abs(before.height - box.height) < 0.5;
                 var x = box.x + box.width / 2, y = box.y + box.height / 2;
                 var hit = document.elementFromPoint(x, y);
-                report({ found: true, role: roleOf(el), box: box,
+                report({ found: true, role: roleOf(el), box: box, nativeControl: nativeControlOf(el),
                          isVisible: visible(el, box), isEnabled: enabled(el), isEditable: editable(el),
                          receivesEvents: !!hit && (hit === el || el.contains(hit)), isStable: stable });
               } catch (e) { report({ found: false }); }
@@ -968,7 +997,7 @@ final class CefEngineTab: EngineTab {
               var role = String((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
               return roles.indexOf(role) !== -1 || el.isContentEditable
                 || (tag === 'a' && !!el.getAttribute('href')) || tag === 'button'
-                || tag === 'select' || tag === 'textarea'
+                || tag === 'select' || tag === 'textarea' || (tag === 'label' && nativeControlOf(el))
                 || (tag === 'input' && String(el.type || 'text').toLowerCase() !== 'hidden');
             }
             var target = null, node = hit, depth = 0;
@@ -991,7 +1020,7 @@ final class CefEngineTab: EngineTab {
             var text = String(label || target.innerText || target.textContent || '').replace(/\\s+/g, ' ').trim();
             text = Array.from(text).slice(0, 2048).join('');
             report({ found: true, handle: handleFor(target), role: role, text: text, box: box,
-                     isEditable: editable(target) });
+                     isEditable: editable(target), nativeControl: nativeControlOf(target) });
           } catch (e) {}
         })();
         """
@@ -1069,7 +1098,7 @@ final class CefEngineTab: EngineTab {
               var box = boxOf(el);
               if (!visible(el, box)) continue;
               if (elements.length >= \(maxHandles)) { truncated = true; break; }
-              elements.push({ handle: handleFor(el), role: roleOf(el), text: textOf(el), box: box });
+              elements.push({ handle: handleFor(el), role: roleOf(el), text: textOf(el), box: box, nativeControl: nativeControlOf(el) });
             }
 
             var report = { elements: elements, is_truncated: truncated };
@@ -1373,6 +1402,37 @@ final class CefEngineTab: EngineTab {
 // MARK: - CefBrowserDelegate → EngineTabDelegate
 
 extension CefEngineTab: CefBrowserDelegate {
+    func browser(_ b: CefBrowser, runJSDialog dialog: CefJSDialog, callback: CefJSDialogCallback) -> Bool {
+        let kind: EnginePageDialog.Kind
+        switch dialog.kind { case .alert: kind = .alert; case .confirm: kind = .confirm; case .prompt: kind = .prompt }
+        presentDialog(kind: kind, message: dialog.message, origin: dialog.origin,
+                      defaultPromptText: dialog.defaultPromptText, callback: callback)
+        return true
+    }
+
+    func browser(_ b: CefBrowser, runBeforeUnloadDialog message: String, isReload: Bool, callback: CefJSDialogCallback) -> Bool {
+        presentDialog(kind: .beforeUnload, message: message.isEmpty ? "Changes you made may not be saved." : message,
+                      origin: state.url?.absoluteString ?? "", isReload: isReload, callback: callback)
+        return true
+    }
+
+    private func presentDialog(kind: EnginePageDialog.Kind, message: String, origin: String,
+                               defaultPromptText: String = "", isReload: Bool = false, callback: CefJSDialogCallback) {
+        pageDialogs.present(kind: kind, message: message, origin: origin, defaultPromptText: defaultPromptText,
+                            isReload: isReload, window: view.window) { [weak self] id, accept, text in
+            guard let self else { callback.cancel(); return }
+            callback.continue(success: accept, userInput: text)
+            self.delegate?.engineTab(self, didResolveDialog: id)
+        }
+        // A field event can synchronously open a dialog before reporting the write. Release the
+        // tool now with an unknown outcome, leaving the actual dialog for an explicit response.
+        let interruptions = Array(nativeInterruptions.values)
+        nativeInterruptions.removeAll()
+        interruptions.forEach { $0() }
+    }
+
+    func browserDidResetDialogState(_ b: CefBrowser) { pageDialogs.invalidate() }
+
     func browser(_ b: CefBrowser, configureContextMenu menu: CefMenuModel, params: CefContextMenuParams) {
         let request = CefAskAgentContextMenu.request(from: params)
         guard askAgentContextMenu.offer(request, allowed: delegate?.engineTab(self, shouldOfferAskAgent: request) == true)
@@ -1445,6 +1505,7 @@ extension CefEngineTab: CefBrowserDelegate {
     }
 
     func browserDidClose(_ b: CefBrowser) {
+        pageDialogs.invalidate()
         programmaticInputGeneration &+= 1
         programmaticInput?.browserClosed()
         programmaticInput = nil
@@ -1496,6 +1557,7 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineSelectorMatchReport.sentinel,
                 EngineFieldReport.sentinel,
                 EngineFieldWriteReport.sentinel,
+                EngineSelectOptionReport.sentinel,
                 EngineFrameOffsetReport.sentinel,
             ]
         ) else { return }
@@ -1528,6 +1590,11 @@ extension CefEngineTab: CefBrowserDelegate {
         case EngineFieldWriteReport.sentinel:
             if let report = EngineFieldWriteReport.decode(frame) {
                 CefFieldWriteRelay.shared.deliver(report, nonce: frame.nonce, from: id)
+            }
+        case EngineSelectOptionReport.sentinel:
+            if frame.body.utf8.count <= 32_768,
+               let report = try? JSONDecoder().decode(EngineSelectOptionReport.self, from: Data(frame.body.utf8)) {
+                CefSelectOptionRelay.shared.deliver(report, nonce: frame.nonce, from: id)
             }
         case EngineFrameOffsetReport.sentinel:
             if let report = EngineFrameOffsetReport.decode(frame) {
