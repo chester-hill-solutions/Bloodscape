@@ -177,6 +177,7 @@ offers the download page, because the app cannot verify what it would install.
 | “CrabScape is damaged and can’t be opened” | Gatekeeper saw an unsigned or quarantined development build | Build from source, or right-click → Open for a local build. Do not disable Gatekeeper globally |
 | `crab: the browser is already serving another client: …` | One-client socket, and someone holds it | Read the named pid/age; close that client, or `crab doctor --reclaim` |
 | `crab: no running crab-browser found.` | No discovery file, or the pid in it is gone | Launch CrabScape; `crab doctor` distinguishes “no browser” from “socket held” |
+| `crab status` says contended while you only want to look | A writer owns `agent.sock` | `crab status` names it; `crab exec --read-only list_tabs` attaches to the observer socket without disturbing it, or reclaim if it is stale |
 | Agent connected but a page read is refused | The tab is in the Personal profile and was not shared | Share the tab from the Agent work panel; the boundary is deliberate |
 | Nothing works after moving the app | A client config points at the old bundle path | Re-copy the configuration from the Agent section |
 | You want a clean slate | The workspace and history live in the support directory | Quit, then move `~/Library/Application Support/crab-browser` aside; relaunch creates a fresh one |
