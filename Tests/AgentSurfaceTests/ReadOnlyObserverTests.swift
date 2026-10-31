@@ -72,6 +72,14 @@ struct ReadOnlyObserverTests {
                 )
             }.value
         }
+        await #expect(throws: PolicyDenial.self) {
+            _ = try await Task.detached {
+                try host.call(
+                    "select_page_session", arguments: ["tab_id": "si_observer"],
+                    transport: .stdio, sessionID: "as_observer", readOnly: true
+                )
+            }.value
+        }
     }
 
     @Test("start publishes a separate read-only socket")

@@ -275,7 +275,11 @@ extension PolicyEngine {
         "get_cooperation": .readSidebar,
         "list_work": .readSidebar,
         "submit_work": .askUser,
-        "select_page_session": .readSidebar,
+        // Binding the transport to one page's chat is a **session-level change**, not a read: it
+        // decides which thread every later call sees. It therefore needs an acting capability, so
+        // the read-only observer socket cannot select a page (FIELD-NOTES-6 N5, I3). The acting
+        // grant already holds `act:page`; a pure read-only grant does not.
+        "select_page_session": .actPage,
         "get_person_turns": .askUser,
         "answer_turn": .askUser,
         // A blocking read of a tab's navigation state. `read:sidebar`, the same capability as the other
