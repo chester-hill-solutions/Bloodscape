@@ -1,0 +1,855 @@
+import EngineBridge
+import Foundation
+
+/// The fixed JavaScript the CEF backend injects into a page.
+///
+/// These are pure string builders. They own the **agreement** between each script and its report
+/// parser in `EngineBridge`, and they are tested with JavaScriptCore without a browser. Keeping them
+/// here leaves `CefEngineTab` to orchestrate CEF — lifecycle, relay, input, capture — instead of also
+/// being the place every script is written.
+///
+/// Nothing a page wrote is interpolated into a script: the only values are minted nonces, counts,
+/// element handles, and caller strings encoded by ``jsStringLiteral(_:)``. Page-authored text travels
+/// back inside a JSON body, which the relays treat as untrusted.
+enum CefInjectedScripts {
+    /// The script that asks the page to report itself.
+    ///
+    /// `innerText` rather than `textContent`, and that is the whole point of the verb: it is the
+    /// rendered text a person would see. `textContent` would hand an agent the contents of
+    /// `display: none` elements, of `<script>` bodies and of collapsed whitespace — a navigation
+    /// menu would read as though every item were on screen and every hidden field were visible.
+    ///
+    /// It reports through **`console.log`**, on the channel described in ``CefPageTextRelay``, and it
+    /// carries three things: the sentinel that marks a report as ours, the nonce that ties it to this
+    /// read, and the page's own count of its whole text.
+    ///
+    /// The count is what lets a caller tell "this page is 8 kB" from "we stopped reading at 8 kB", and
+    /// it is also how a report the *transport* cut short is detectable — so the text is sliced to a
+    /// byte budget **plus one character**, since a character is never fewer than a byte, and anything
+    /// longer than the budget is proof there was more.
+    ///
+    /// Nothing a page wrote is ever spliced into this string: the interpolation is a minted UUID and
+    /// two integers. The only things crossing *into* the page are identifiers we made; the only thing
+    /// crossing back is page text, which the relay treats as untrusted and caps on its own side. No tab
+    /// id travels back either — it would be a field sent and never checked, which looks like a guard
+    /// while being decoration. The browser that logged the report *is* the tab.
+    static func reportScript(nonce: String, maxBytes: Int) -> String {
+        """
+        (function () {
+          try {
+            var root = document.body || document.documentElement;
+            var text = String(root ? (root.innerText || '') : '');
+            var encoder = window.TextEncoder ? new TextEncoder() : null;
+            var total = encoder ? encoder.encode(text).length : text.length;
+            console.log('\(EnginePageTextReport.sentinel)' + '\(nonce)' + ':' + total + ':' + text.slice(0, \(maxBytes + 1)));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
+    /// The script that asks the page to report its own structure.
+    ///
+    /// Kept small and readable on purpose — it runs in whatever page is open, and a script that is hard
+    /// to read is one nobody will notice is wrong. It takes the title, the document language, the
+    /// current address, every `h1`–`h6` and every `a[href]`, and it **bounds itself by node count**: it
+    /// walks up to `maxNodes` structural nodes and reports `node_count` and `is_truncated` honestly.
+    ///
+    /// The bound lives here rather than in the relay, and that is the decision this verb turns on. The
+    /// page-text read caps *bytes* on arrival because a prefix of a string is still a string; a JSON body
+    /// cut in transit is not JSON at all, so the only safe place to stop is where the DOM is walked — and
+    /// `is_truncated` then means "there was more structure", which a caller can act on, rather than "the
+    /// transport lost the end", which it cannot.
+    ///
+    /// It reports through **`console.log`** on the channel described in ``CefDistilledDOMRelay``, carrying
+    /// the sentinel that marks a report as ours and the nonce that ties it to this read. Nothing a page
+    /// wrote is ever spliced into the *frame*: the interpolation is a minted UUID and one integer, and the
+    /// page-authored strings travel inside the JSON body, which the relay treats as untrusted.
+    static func distilledDOMScript(nonce: String, maxNodes: Int) -> String {
+        """
+        (function () {
+          try {
+            var doc = document;
+            var considered = 0;
+            var truncated = false;
+            function take() {
+              if (considered >= \(maxNodes)) { truncated = true; return false; }
+              considered++;
+              return true;
+            }
+            function textOf(el) {
+              var raw = el.innerText || el.textContent || '';
+              return String(raw).replace(/\\s+/g, ' ').trim();
+            }
+            var headings = [];
+            var hs = doc.querySelectorAll('h1,h2,h3,h4,h5,h6');
+            for (var i = 0; i < hs.length; i++) {
+              if (!take()) break;
+              var ht = textOf(hs[i]);
+              if (ht) headings.push({ level: parseInt(hs[i].tagName.substring(1), 10), text: ht });
+            }
+            var links = [];
+            var as = doc.querySelectorAll('a[href]');
+            for (var j = 0; j < as.length; j++) {
+              if (!take()) break;
+              links.push({ text: textOf(as[j]), href: String(as[j].href) });
+            }
+            var report = {
+              title: String(doc.title || ''),
+              lang: doc.documentElement && doc.documentElement.lang ? String(doc.documentElement.lang) : null,
+              url: String(location.href),
+              headings: headings,
+              links: links,
+              node_count: considered,
+              is_truncated: truncated
+            };
+            console.log('\(EngineDistilledDOMReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
+    /// The script that outlines the top document.
+    ///
+    /// It reports each element's **own** text, not `innerText`: a container's `innerText` is its whole
+    /// subtree, and an outline whose every row repeats the page's prose is useless for choosing a
+    /// control. Leaf text plus `class`, `id`, `role`, `aria-label`/`title` and the viewport box is what
+    /// a caller needs to write a selector and then aim at it.
+    ///
+    /// Same bounding rule and same channel as ``distilledDOMScript(nonce:maxNodes:)`` — a nonce minted
+    /// here, a sentinel, and the page's JSON travelling as an untrusted body.
+    static func domOutlineScript(nonce: String, maxNodes: Int) -> String {
+        """
+        (function () {
+          try {
+            var considered = 0;
+            var truncated = false;
+            var nodes = [];
+            function take() {
+              if (considered >= \(maxNodes)) { truncated = true; return false; }
+              considered++;
+              return true;
+            }
+            function ownText(el) {
+              var s = '';
+              for (var n = el.firstChild; n; n = n.nextSibling) {
+                if (n.nodeType === 3) { s += n.nodeValue; }
+              }
+              return String(s).replace(/\\s+/g, ' ').trim().slice(0, 80);
+            }
+            function walk(el, depth) {
+              if (!take()) { return; }
+              var r = el.getBoundingClientRect();
+              nodes.push({
+                depth: depth,
+                tag: String(el.tagName || '').toLowerCase(),
+                id: el.id ? String(el.id) : null,
+                classes: el.getAttribute('class') || null,
+                role: el.getAttribute('role') || null,
+                label: el.getAttribute('aria-label') || el.getAttribute('title') || null,
+                text: ownText(el) || null,
+                x: r.x, y: r.y, width: r.width, height: r.height
+              });
+              var kids = el.children;
+              for (var i = 0; i < kids.length; i++) {
+                if (considered >= \(maxNodes)) { truncated = true; break; }
+                walk(kids[i], depth + 1);
+              }
+            }
+            if (document.body) { walk(document.body, 0); }
+            var report = {
+              title: String(document.title || ''),
+              lang: document.documentElement && document.documentElement.lang
+                ? String(document.documentElement.lang) : null,
+              url: String(location.href),
+              headings: [],
+              links: [],
+              outline: nodes,
+              node_count: considered,
+              is_truncated: truncated
+            };
+            console.log('\(EngineDistilledDOMReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
+          } catch (e) {
+            // Swallowed: a page that throws here never reports, and the read times out honestly.
+          }
+        })();
+        """
+    }
+
+    /// The script that reports the page's text selection, installed on every settled load.
+    ///
+    /// It reports over the **console** channel the reads use, and it reports a **cleared** selection as
+    /// `null` rather than staying silent — without that, an action bar built on the selection would
+    /// float over text that is no longer selected after a click or a scroll.
+    ///
+    /// `mouseup` and `keyup` cover the two ways a person selects (a drag, and a keyboard range), both
+    /// deferred a tick so the selection is settled by the time it is read. `scroll` clears, because the
+    /// reported rectangle is viewport-relative and would otherwise point at the wrong place.
+    static func selectionObserverScript() -> String {
+        """
+        (function () {
+          try {
+            if (window.__crabSelectionInstalled) return;
+            window.__crabSelectionInstalled = true;
+            function report() {
+              try {
+                var sel = window.getSelection ? window.getSelection() : null;
+                var text = sel ? String(sel.toString()) : '';
+                if (!sel || sel.rangeCount === 0 || text.length === 0) {
+                  console.log('\(EngineSelectionReport.sentinel)' + 'null');
+                  return;
+                }
+                var rect = sel.getRangeAt(0).getBoundingClientRect();
+                console.log('\(EngineSelectionReport.sentinel)' + JSON.stringify({
+                  text: text,
+                  box: { x: rect.left, y: rect.top, width: rect.width, height: rect.height }
+                }));
+              } catch (e) { }
+            }
+            document.addEventListener('mouseup', function () { setTimeout(report, 0); }, true);
+            document.addEventListener('keyup', function () { setTimeout(report, 0); }, true);
+            document.addEventListener('scroll', function () {
+              try { console.log('\(EngineSelectionReport.sentinel)' + 'null'); } catch (e) { }
+            }, true);
+          } catch (e) { }
+        })();
+        """
+    }
+
+    /// The element-role vocabulary, the box rule, and the **handle table** the element scripts share.
+    ///
+    /// Extracted rather than written twice, because the list script, the box re-derivation and the
+    /// selector probe must agree about what an element *is* and about what it is *called*: a role computed
+    /// one way in the read and another way at click time would make the same element look like two
+    /// different things. `roleOf` classifies semantic roles; `boxOf` measures geometry; the registry
+    /// supplies one opaque document-scoped identity for each surviving node. Each rule lives once.
+    static let elementHelpersJS = """
+            var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
+            function nativeControlOf(el) {
+              if (String(el.tagName).toLowerCase() === 'label' && el.control) el = el.control;
+              var tag = String(el.tagName).toLowerCase();
+              if (tag === 'select') return 'select';
+              var type = tag === 'input' ? String(el.type).toLowerCase() : '';
+              return ['file','color','date','datetime-local','time','month','week'].indexOf(type) >= 0 ? type : null;
+            }
+            function roleOf(el) {
+              if (el.isContentEditable) return 'textbox';
+              var attr = el.getAttribute ? el.getAttribute('role') : null;
+              if (attr) {
+                var named = String(attr).trim().toLowerCase();
+                if (roles.indexOf(named) !== -1) return named;
+              }
+              var tag = el.tagName ? el.tagName.toLowerCase() : '';
+              if (tag === 'a' && el.getAttribute('href')) return 'link';
+              if (tag === 'button') return 'button';
+              if (tag === 'select') return 'combobox';
+              if (tag === 'textarea') return 'textbox';
+              if (tag === 'input') {
+                var type = String((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+                if (type === 'checkbox') return 'checkbox';
+                if (type === 'radio') return 'radio';
+                if (type === 'submit' || type === 'button' || type === 'reset' || type === 'image') return 'button';
+                return 'textbox';
+              }
+              return 'passage';
+            }
+            function boxOf(el) {
+              var rect = el.getBoundingClientRect();
+              if (!rect || !(rect.width > 0 && rect.height > 0)) return null;
+              return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+            }
+            // Registry identity belongs to this document. A copied attribute or a new document
+            // cannot make a stale handle address a different node.
+            var registry = window.__crabElementHandlesV2;
+            if (!registry || registry.document !== document) {
+              var generation = (window.crypto && window.crypto.randomUUID)
+                ? window.crypto.randomUUID().replace(/-/g, '')
+                : Date.now().toString(36) + Math.random().toString(36).slice(2);
+              registry = { document: document, prefix: 'eh_' + generation + '_', next: 1,
+                           byElement: new WeakMap(), byHandle: new Map() };
+              window.__crabElementHandlesV2 = registry;
+            }
+            registry.byHandle.forEach(function (node, handle) {
+              if (!node.isConnected || node.ownerDocument !== document) registry.byHandle.delete(handle);
+            });
+            function handleFor(el) {
+              var current = registry.byElement.get(el);
+              if (current) return current;
+              var minted = registry.prefix + registry.next++;
+              registry.byElement.set(el, minted);
+              registry.byHandle.set(minted, el);
+              if (el.setAttribute) el.setAttribute('data-crab-h', minted);
+              return minted;
+            }
+            function visible(el, box) {
+              if (!box || !el.isConnected) return false;
+              for (var node = el; node; node = node.parentElement) {
+                var style = window.getComputedStyle(node);
+                if (style.visibility === 'hidden' || style.visibility === 'collapse'
+                    || style.display === 'none' || parseFloat(style.opacity || '1') <= 0) return false;
+              }
+              return true;
+            }
+            function enabled(el) {
+              return !el.disabled && !(el.matches && el.matches(':disabled'))
+                && !(el.closest && el.closest('[inert],[aria-disabled="true"]'));
+            }
+            function editable(el) {
+              if (!enabled(el) || el.readOnly || (el.closest && el.closest('[aria-readonly="true"]'))) return false;
+              if (el.isContentEditable) return true;
+              var tag = String(el.tagName || '').toLowerCase();
+              if (tag === 'textarea') return true;
+              if (tag !== 'input') return false;
+              var type = String(el.type || 'text').toLowerCase();
+              return ['text','search','email','password','tel','url','number'].indexOf(type) !== -1;
+            }
+            """
+
+    /// A Swift string as a **JS string literal**.
+    ///
+    /// Used for the one value that is neither ours nor a number: a handle an agent passed in. A handle is
+    /// validated only by prefix, so it is untrusted text as far as this string is concerned, and splicing
+    /// it raw into a script would let a crafted handle close the literal and run. JSON's string encoding
+    /// is a subset of JavaScript's literal syntax, so encoding through it is escaping that is already
+    /// correct rather than a hand-rolled table.
+    static func jsStringLiteral(_ value: String) -> String {
+        let data = (try? JSONEncoder().encode(value)) ?? Data("\"\"".utf8)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The script that re-derives **one** element's current box, by the handle the read assigned it.
+    ///
+    /// ### Why re-derive rather than remember
+    ///
+    /// The read that handed out the handle also reported a box, and that box may be stale by the time a
+    /// caller acts: the page may have scrolled or re-laid-out in between. So the box is measured *here*,
+    /// in the same walk that resolves the handle, which is the only way the position and the element are
+    /// guaranteed to belong to the same moment. Re-deriving is a correctness step, not an optimisation.
+    ///
+    /// A per-document registry resolves opaque handles to node identity. Copied DOM attributes do
+    /// not transfer that identity. The script scrolls the node, checks geometry across frames, and
+    /// reports visibility, hit testing and editability before the controller decides to send input.
+    static func elementBoxScript(nonce: String, handle: String) -> String {
+        """
+        (function () {
+          try {
+        \(elementHelpersJS)
+            var wanted = \(jsStringLiteral(handle));
+            var el = registry.byHandle.get(wanted);
+            var completed = false;
+            function report(slot) {
+              if (completed) return;
+              completed = true;
+              console.log('\(EngineElementBoxReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+            }
+            if (!el || !el.isConnected || el.ownerDocument !== document) {
+              report({ found: false }); return;
+            }
+            // Scroll only when the element is **not already in view**. An unconditional
+            // `scrollIntoView` moved fixed/sticky chrome — a video player's control bar is the measured
+            // case — and the two-frame stability check then refused a button that a person could click
+            // (`FIELD-NOTES-4.md` F7's cousin). Scrolling something already visible is a side effect
+            // with no benefit.
+            var initial = boxOf(el);
+            var inView = !!initial && initial.x >= 0 && initial.y >= 0
+              && initial.x + initial.width <= window.innerWidth
+              && initial.y + initial.height <= window.innerHeight;
+            if (!inView) {
+              try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) {}
+            }
+            var before = boxOf(el);
+            function measure() {
+              try {
+                if (!el.isConnected || el.ownerDocument !== document) { report({ found: false }); return; }
+                var box = boxOf(el);
+                if (!box) { report({ found: false }); return; }
+                var stable = !!before && Math.abs(before.x - box.x) < 0.5 && Math.abs(before.y - box.y) < 0.5
+                  && Math.abs(before.width - box.width) < 0.5 && Math.abs(before.height - box.height) < 0.5;
+                var x = box.x + box.width / 2, y = box.y + box.height / 2;
+                var hit = document.elementFromPoint(x, y);
+                report({ found: true, role: roleOf(el), box: box, nativeControl: nativeControlOf(el),
+                         isVisible: visible(el, box), isEnabled: enabled(el), isEditable: editable(el),
+                         receivesEvents: !!hit && (hit === el || el.contains(hit)), isStable: stable });
+              } catch (e) { report({ found: false }); }
+            }
+            // Background tabs can throttle animation frames, so the timer also completes the read.
+            if (window.requestAnimationFrame) window.requestAnimationFrame(function () { window.requestAnimationFrame(measure); });
+            window.setTimeout(measure, 50);
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the call times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // acted on it and how.
+          }
+        })();
+        """
+    }
+
+    /// A bounded ancestor walk finds a semantic control or the nearest passage. No input event,
+    /// scrolling, field value, or guessed generic button is used to create this context.
+    static func elementAtPointScript(nonce: String, point: EnginePoint) -> String {
+        guard point.x.isFinite, point.y.isFinite, point.x >= 0, point.y >= 0 else { return "" }
+        return """
+        (function () {
+          try {
+        \(elementHelpersJS)
+            function report(value) {
+              console.log('\(EngineElementAtPointReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(value));
+            }
+            var hit = document.elementFromPoint(\(point.x), \(point.y));
+            if (!hit) { report({ found: false }); return; }
+            function interactive(el) {
+              var tag = String(el.tagName || '').toLowerCase();
+              var role = String((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase();
+              return roles.indexOf(role) !== -1 || el.isContentEditable
+                || (tag === 'a' && !!el.getAttribute('href')) || tag === 'button'
+                || tag === 'select' || tag === 'textarea' || (tag === 'label' && nativeControlOf(el))
+                || (tag === 'input' && String(el.type || 'text').toLowerCase() !== 'hidden');
+            }
+            var target = null, node = hit, depth = 0;
+            for (; node && depth <= 6; node = node.parentElement, depth++) {
+              if (interactive(node)) { target = node; break; }
+            }
+            var role;
+            if (target) { role = roleOf(target); }
+            else {
+              target = hit;
+              var passages = ['p','li','blockquote','pre','h1','h2','h3','h4','h5','h6','article','section','figure','figcaption','td','th'];
+              for (node = hit, depth = 0; node && depth <= 6; node = node.parentElement, depth++) {
+                if (passages.indexOf(String(node.tagName || '').toLowerCase()) !== -1) { target = node; break; }
+              }
+              role = 'passage';
+            }
+            var box = boxOf(target);
+            if (!visible(target, box)) { report({ found: false }); return; }
+            var label = target.getAttribute ? target.getAttribute('aria-label') : '';
+            var text = String(label || target.innerText || target.textContent || '').replace(/\\s+/g, ' ').trim();
+            text = Array.from(text).slice(0, 2048).join('');
+            report({ found: true, handle: handleFor(target), role: role, text: text, box: box,
+                     isEditable: editable(target), nativeControl: nativeControlOf(target) });
+          } catch (e) {}
+        })();
+        """
+    }
+
+    /// The script that asks the page to report the elements an agent can act on.
+    ///
+    /// ### What is addressable, in one readable list
+    ///
+    /// `a[href]`, `button`, `input` (**excluding `type=hidden`**), `select`, `textarea`, and any element
+    /// carrying an interactive `role` — `button`, `link`, `textbox`, `checkbox`, `radio`, `menuitem`,
+    /// `tab`, `combobox`, `switch`, `option`. **Only elements with a non-empty box are addressable**: a
+    /// click needs a point, so an invisible element has nothing to offer, and including it would hand the
+    /// caller a handle that cannot be used.
+    ///
+    /// A non-`nil` scope replaces that selector rather than narrowing it: the point is to reach a node
+    /// the interactive list never contains (a file listing's text row), so the page runs the caller's
+    /// selector and reports every visible match. The selector is spliced as a JS **string literal**, and
+    /// a selector the page refuses is reported as `invalid_selector` rather than swallowed.
+    ///
+    /// Each element also carries its tag and own `id`/`name` when it has them, so a repeated row can be
+    /// told apart by identity instead of by position.
+    ///
+    /// ### Identity survives only while the document and node survive
+    ///
+    /// A document registry owns a random generation and monotonically increasing node numbers.
+    /// WeakMap identity keeps surviving nodes stable; copied attributes, detached nodes and a later
+    /// document cannot reuse a previous handle.
+    ///
+    /// ### The bound lives here
+    ///
+    /// As in ``distilledDOMScript(nonce:maxNodes:)``, `maxHandles` bounds the *structure* the script
+    /// walks and `is_truncated` is reported inside the JSON, because a JSON body cut in transit is not
+    /// JSON. The last check is honest at an exact fit: the (max + 1)th addressable element trips it, so a
+    /// page with exactly `maxHandles` of them is not truncated.
+    ///
+    /// Nothing a page wrote is spliced into the *frame*: the interpolations are a minted UUID, one
+    /// integer, and — only for a scoped read — the caller's selector encoded as a **JS string literal**
+    /// by ``jsStringLiteral(_:)``. The page-authored strings travel inside the JSON body, which the relay
+    /// treats as untrusted.
+    static func elementHandlesScript(nonce: String, maxHandles: Int, scopeSelector: String? = nil) -> String {
+        let scope = scopeSelector == nil ? "null" : jsStringLiteral(scopeSelector!)
+        return """
+        (function () {
+          try {
+            var doc = document;
+        \(elementHelpersJS)
+            var roleSelector = roles.map(function (r) { return '[role=' + r + ']'; }).join(',');
+            var selector = 'a[href],button,input:not([type=hidden]),select,textarea,[contenteditable]:not([contenteditable=false]),' + roleSelector;
+            // A caller-supplied scope replaces the interactive selector rather than adding to it. That is
+            // the point: a plain-text row is not interactive by any role, so narrowing *within* the
+            // interactive set could never reach it. The scope is data, carried as a JS string literal.
+            var scope = \(scope);
+            if (scope !== null) selector = scope;
+
+            // A field's **value** is the part of it a person can see and an agent needs back. `innerText`
+            // alone reports nothing for an `<input>` and only the default text for a `<textarea>`, so a
+            // written subject could not be read back (`FIELD-NOTES-4.md` F5). A password is the one
+            // exception: its value is a secret with no legitimate read-back, so it stays a label.
+            function textOf(el) {
+              var tag = String(el.tagName || '').toLowerCase();
+              var kind = String(el.type || (el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+              var raw;
+              if ((tag === 'input' || tag === 'textarea' || tag === 'select') && kind !== 'password') {
+                raw = el.value;
+              }
+              if (raw === undefined || raw === null || raw === '') {
+                raw = el.innerText || el.textContent || '';
+              }
+              var text = String(raw).replace(/\\s+/g, ' ').trim();
+              // 200 characters is enough to name an element a person would recognise; anything longer is
+              // prose, not a label, and would make the report cost more than the page is worth reading.
+              return text.length > 200 ? text.slice(0, 200) : text;
+            }
+
+            // The handle table (minting, and why a number is never reused) is in `elementHelpersJS`,
+            // above, because the selector probe must mint the *same* token for the *same* element:
+            // two implementations of "what is this element called" would let a handle from a wait
+            // resolve to a different node than a click.
+
+            var elements = [];
+            var truncated = false;
+            function identityOf(el) {
+              function attribute(key) {
+                try { return el.getAttribute ? (el.getAttribute(key) || null) : null; }
+                catch (e) { return null; }
+              }
+              var tag = String(el.tagName || '').toLowerCase();
+              return { tag: tag || null, id: attribute('id'), name: attribute('name') };
+            }
+            var nodes;
+            try {
+              nodes = doc.querySelectorAll(selector);
+            } catch (e) {
+              // Valid JSON, not a throw: the page refused the selector and the caller must be able to
+              // tell that from "the document has no such element".
+              console.log('\(EngineElementHandlesReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                elements: [], is_truncated: false, invalid_selector: true
+              }));
+              return;
+            }
+            for (var i = 0; i < nodes.length; i++) {
+              var el = nodes[i];
+              if (el.tagName && el.tagName.toLowerCase() === 'input') {
+                var kind = String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase();
+                if (kind === 'hidden') continue;
+              }
+              var box = boxOf(el);
+              if (!visible(el, box)) continue;
+              if (elements.length >= \(maxHandles)) { truncated = true; break; }
+              var identity = identityOf(el);
+              elements.push({
+                handle: handleFor(el), role: roleOf(el), text: textOf(el), box: box,
+                nativeControl: nativeControlOf(el),
+                tag: identity.tag, id: identity.id, name: identity.name
+              });
+            }
+
+            var report = { elements: elements, is_truncated: truncated };
+            console.log('\(EngineElementHandlesReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
+    /// The script that asks the page what a CSS selector currently matches.
+    ///
+    /// ### One question, three honest answers
+    ///
+    /// The report carries `invalid`, `matched` and `found` rather than a single boolean, because "is it
+    /// there yet" has more than two truthful answers. `document.querySelector` throwing means the
+    /// selector is not valid CSS (`invalid`); finding nothing means no match (`matched === false`);
+    /// finding an element with a zero-area box means it is present but **not addressable**
+    /// (`matched === true`, `found === false`). The last is the distinction §8's acting verbs care about:
+    /// a click needs a point, so a hidden element is not "there" for the purpose of waiting to act on it,
+    /// and a caller waiting on a spinner to vanish must be able to tell that from a selector that matches
+    /// nothing.
+    ///
+    /// ### It reuses the shared helpers on purpose
+    ///
+    /// `boxOf`, `roleOf` and `handleFor` come from ``elementHelpersJS``, so an element matched here gets
+    /// the **same role and the same handle** the element read would give it — a probe that minted its own
+    /// handle would hand a caller a token `click` could not resolve. `handleFor` writes `data-crab-h` into
+    /// the DOM exactly as the list script does, which is what keeps the wait and the act on the same
+    /// element.
+    ///
+    /// ### The selector is data, never code
+    ///
+    /// It is an agent-supplied string, and it reaches `querySelector` **as a string value**
+    /// (``jsStringLiteral``), so a crafted selector cannot close the literal and run. `querySelector`
+    /// itself will still throw on invalid CSS — caught here and reported as `invalid`, never escaped.
+    ///
+    /// Nothing a page wrote is spliced into the *frame*: the interpolations are a minted UUID and the
+    /// encoded selector, and the page-authored strings travel inside the JSON body, which the relay treats
+    /// as untrusted.
+    static func selectorMatchScript(nonce: String, selector: String) -> String {
+        """
+        (function () {
+          try {
+        \(elementHelpersJS)
+            var wanted = \(jsStringLiteral(selector));
+            var el = null;
+            var invalid = false;
+            try {
+              el = document.querySelector(wanted);
+            } catch (e) {
+              invalid = true;
+            }
+            var slot = { invalid: invalid, matched: false, found: false };
+            if (el) {
+              slot.matched = true;
+              var box = boxOf(el);
+              if (box) {
+                slot.found = true;
+                slot.handle = handleFor(el);
+                slot.role = roleOf(el);
+                slot.box = box;
+              }
+            }
+            console.log('\(EngineSelectorMatchReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the probe times
+            // out, which the wait reports as "the page did not answer" — and letting it escape would
+            // tell the page that we looked at it and how.
+          }
+        })();
+        """
+    }
+
+    /// The field read. Fixed script, nonce and JSON-encoded selector only — no caller code crosses.
+    ///
+    /// `value_length` is UTF-8 bytes, computed in the page because that is where the whole value is.
+    /// The host applies the caller's byte cap afterwards and can therefore report a prefix honestly.
+    static func fieldReadScript(nonce: String, selector: String) -> String {
+        """
+        (function () {
+          try {
+            var wanted = \(jsStringLiteral(selector));
+            var byteLength = function (s) {
+              try { return new TextEncoder().encode(String(s)).length; } catch (e) { return String(s).length; }
+            };
+            var all;
+            try {
+              all = document.querySelectorAll(wanted);
+            } catch (e) {
+              console.log('\(EngineFieldReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: 'refused', selector: wanted, reason: 'invalid CSS selector'
+              }));
+              return;
+            }
+            var slot = { status: 'ok', selector: wanted, count: all.length };
+            if (all.length === 0) {
+              slot.status = 'noSuchField';
+            } else if (all.length > 1) {
+              slot.status = 'ambiguousField';
+            } else {
+              var el = all[0];
+              var tag = (el.tagName || '').toLowerCase();
+              var type = tag === 'input' ? String(el.type || 'text').toLowerCase() : null;
+              slot.tag = tag;
+              slot.type = type;
+              if (tag === 'input' && (type === 'password' || type === 'file')) {
+                slot.status = 'refused';
+                slot.reason = 'password and file inputs are never read';
+              } else if (tag === 'input' || tag === 'textarea') {
+                slot.value = el.value == null ? '' : String(el.value);
+                slot.value_length = byteLength(slot.value);
+                if (type === 'checkbox' || type === 'radio') slot.checked = !!el.checked;
+              } else if (tag === 'select') {
+                slot.value = el.value == null ? '' : String(el.value);
+                slot.value_length = byteLength(slot.value);
+                slot.selected = Array.prototype.map.call(el.selectedOptions || [], function (o) { return String(o.value); });
+              } else if (el.isContentEditable) {
+                slot.value = el.innerText == null ? '' : String(el.innerText);
+                slot.value_length = byteLength(slot.value);
+              } else {
+                slot.status = 'refused';
+                slot.reason = 'not a form field';
+              }
+            }
+            console.log('\(EngineFieldReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // A page that throws simply does not report; the read times out rather than inventing
+            // a field value.
+          }
+        })();
+        """
+    }
+
+    /// The field write. Sets the platform value, dispatches `input` and `change` once each, then reads
+    /// back and reports whether the page kept it. No framework model is touched.
+    /// Asks a parent document where its child frame sits. Runs in the **parent**, so a cross-origin
+    /// child is not a barrier: the iframe element belongs to the parent document.
+    static func frameOffsetScript(nonce: String, name: String, url: String) -> String {
+        """
+        (function () {
+          try {
+            var wantedName = \(jsStringLiteral(name));
+            var wantedURL = \(jsStringLiteral(url));
+            var frames = document.querySelectorAll('iframe, frame');
+            for (var i = 0; i < frames.length; i++) {
+              var el = frames[i];
+              var matches = (wantedName && el.name === wantedName)
+                || (wantedURL && el.src === wantedURL);
+              if (!matches) { continue; }
+              var rect = el.getBoundingClientRect();
+              console.log('\(EngineFrameOffsetReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                nonce: '\(nonce)', found: true,
+                x: rect.left + (el.clientLeft || 0),
+                y: rect.top + (el.clientTop || 0)
+              }));
+              return;
+            }
+            console.log('\(EngineFrameOffsetReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+              nonce: '\(nonce)', found: false, x: 0, y: 0
+            }));
+          } catch (e) {
+            // A document that throws simply does not report; the caller treats that as "offset
+            // unavailable" rather than guessing a point.
+          }
+        })();
+        """
+    }
+
+    static func fieldWriteScript(nonce: String, selector: String, value: String) -> String {        """
+        (function () {
+          try {
+            var wanted = \(jsStringLiteral(selector));
+            var wantedValue = \(jsStringLiteral(value));
+            var byteLength = function (s) {
+              try { return new TextEncoder().encode(String(s)).length; } catch (e) { return String(s).length; }
+            };
+            var all;
+            try {
+              all = document.querySelectorAll(wanted);
+            } catch (e) {
+              console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: 'refused', selector: wanted, events: [], verified: false,
+                reason: 'invalid CSS selector'
+              }));
+              return;
+            }
+            var slot = { status: 'written', selector: wanted, count: all.length, events: [], verified: false };
+            if (all.length === 0) {
+              slot.status = 'noSuchField';
+            } else if (all.length > 1) {
+              slot.status = 'ambiguousField';
+            } else {
+              var el = all[0];
+              var tag = (el.tagName || '').toLowerCase();
+              var type = tag === 'input' ? String(el.type || 'text').toLowerCase() : null;
+              slot.tag = tag;
+              slot.type = type;
+              var expected = wantedValue;
+              var writable = true;
+              if (tag === 'input') {
+                if (type === 'password' || type === 'file') {
+                  writable = false; slot.reason = 'password and file inputs are never written';
+                } else if (type === 'submit' || type === 'button' || type === 'image' || type === 'reset') {
+                  writable = false; slot.reason = 'button-like inputs are not writable fields';
+                } else if (type === 'checkbox' || type === 'radio') {
+                  var truthy = ['true', '1', 'on', 'checked', 'yes'];
+                  var falsy = ['false', '0', 'off', '', 'no'];
+                  var lower = String(wantedValue).toLowerCase();
+                  if (truthy.indexOf(lower) >= 0) { el.checked = true; expected = 'true'; }
+                  else if (falsy.indexOf(lower) >= 0) { el.checked = false; expected = 'false'; }
+                  else { writable = false; slot.reason = 'checkbox and radio values must be true or false'; }
+                } else {
+                  el.value = wantedValue;
+                  expected = wantedValue;
+                }
+              } else if (tag === 'textarea') {
+                el.value = wantedValue;
+                expected = wantedValue;
+              } else if (tag === 'select') {
+                var options = el.options || [];
+                function missingValues(values) {
+                  return values.filter(function (value) {
+                    return !Array.prototype.some.call(options, function (o) {
+                      return String(o.value) === String(value);
+                    });
+                  });
+                }
+                function unmatchedReason(values) {
+                  var shown = String(values.length === 1 ? values[0] : JSON.stringify(values));
+                  if (shown.length > 96) shown = shown.slice(0, 96);
+                  // The option **labels** are page-authored, so they stay out of an error message that
+                  // reads as ours; the count is our own fact. `select_option` is where a label is used.
+                  return 'no option has value ' + JSON.stringify(shown) + '; ' + options.length
+                    + ' options exist — use select_option with the visible label';
+                }
+                if (el.multiple) {
+                  var chosen = [];
+                  try { chosen = JSON.parse(wantedValue); } catch (e) { chosen = [wantedValue]; }
+                  if (!Array.isArray(chosen)) chosen = [String(chosen)];
+                  var missing = missingValues(chosen);
+                  if (missing.length > 0) {
+                    writable = false;
+                    slot.reason = unmatchedReason(missing);
+                  } else {
+                    Array.prototype.forEach.call(options, function (o) {
+                      o.selected = chosen.indexOf(String(o.value)) >= 0;
+                    });
+                    expected = JSON.stringify(Array.prototype.map.call(el.selectedOptions || [], function (o) { return String(o.value); }));
+                  }
+                } else {
+                  if (missingValues([wantedValue]).length > 0) {
+                    // Writing `el.value` here would leave the control with **no selection**, and the
+                    // page would post back an empty field — the failure in `FIELD-NOTES-9.md` §2.
+                    // Refuse before mutating instead.
+                    writable = false;
+                    slot.reason = unmatchedReason([wantedValue]);
+                  } else {
+                    el.value = wantedValue;
+                    expected = wantedValue;
+                  }
+                }
+              } else {
+                writable = false;
+                slot.reason = 'not a writable form field (contenteditable is refused in v1)';
+              }
+
+              if (!writable) {
+                slot.status = 'refused';
+              } else {
+                var fire = function (name) {
+                  var event;
+                  try { event = new Event(name, { bubbles: true, composed: true }); }
+                  catch (e) { event = document.createEvent('Event'); event.initEvent(name, true, true); }
+                  el.dispatchEvent(event);
+                  slot.events.push(name);
+                };
+                fire('input');
+                fire('change');
+
+                var actual;
+                if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+                  actual = String(!!el.checked);
+                } else if (tag === 'select' && el.multiple) {
+                  actual = JSON.stringify(Array.prototype.map.call(el.selectedOptions || [], function (o) { return String(o.value); }));
+                } else {
+                  actual = el.value == null ? '' : String(el.value);
+                }
+                slot.value_length = byteLength(wantedValue);
+                slot.verified = actual === expected;
+                if (!slot.verified) slot.reason = 'the page rewrote the field after input/change';
+              }
+            }
+            console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // A page that throws does not report; the write times out rather than claiming success.
+          }
+        })();
+        """
+    }
+}

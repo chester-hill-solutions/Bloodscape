@@ -319,6 +319,7 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Socket reclaim | Hold `agent.sock` with `crab repl`, then run `crab doctor` and `crab exec capabilities`; reclaim with `crab doctor --reclaim` | Doctor names the holder without taking the slot; the refusal names pid/age; reclaim frees it; a non-`crab` pid is untouched |
 | Read-only observer | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/read-only-smoke.sh` | Prints `READ-ONLY OBSERVER PASSED`: the read socket is published at mode `0600`, a reader lists tabs with no writer and while a writer repl holds the slot, `open_tab` on the reader is denied for `act:tabs(own)`, `status` names both, a reader alone is healthy (`doctor` 0), and the read socket still works after the writer is killed |
 | Field verbs | VAN-shaped fixture with a hidden 15 KB textarea and an AngularJS-style listener; inspect the audit file | `set_field` round-trips byte-identically; listeners fire once; `verified` is honest; audit has selector + SHA-256, not the value |
+| Rows, selects, coordinates | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/field-notes-9-10-smoke.sh` | Three plain-text rows are addressable by scope with tag/id/name; the interactive read is unchanged; a passage handle clicks the row the page saw; an invalid scope is refused as invalid CSS; an unmatched select value is refused with the selection intact; a matching value verifies; the viewport capture's CSS area matches the image and a converted screenshot point clicks the intended row at 1.2× zoom; a full-page capture reports the document's CSS size, clamp and image bound |
 | Frames | Fixture with same-origin and cross-origin iframes; `list_frames`, frame read, frame handle click | Correct parentage; frame text differs from top; stale id is `noSuchFrame`; OOPIF support matches the measured S10 result |
 | Full page | 3× viewport page and a 30 000 px page; read `window.innerHeight` after each capture | Taller image for `full_page: true`; default unchanged; clamp reported; override cleared on success and timeout |
 | CDP honesty | CDP on with no MCP, with an MCP session, with a DevTools client, and with detection unavailable | Four correct UI states; `capabilities.unmediated_devtools.audited` is false; no state claims "none attached" when detection is unavailable |
@@ -414,3 +415,39 @@ native pickers so pointer/key calls can direct the client to selection, platform
 person file selection. Custom ARIA widgets retain normal input. A field event that opens a dialog
 releases its tool with an interrupted-action error rather than parking the writer. Acceptance,
 remaining native classes and final evidence: [native controls](.plan/native-controls.md).
+
+## Field notes 9 and 10 — row addressing, select honesty, coordinates, and tab handles — 2026-11-01
+
+The [session-9/10 reconciliation](.plan/field-notes-9-10.md) turns five field findings into three
+surface changes, one pinned rule and one partly-explained result, without adding helper rows:
+
+- **A plain-text row is addressable.** `get_element_handles` takes an optional `selector`; every
+  visible match becomes addressable, including a `<strong>` row that carries no interactive role.
+  Elements report `tag`/`id`/`name` for identity, and an invalid selector is its own refusal rather
+  than an empty page. This is the batch form of `get_dom_outline` → `wait_for_selector`, and it
+  closes N7/N8's "repeated row with no handle".
+- **`set_field` cannot silently empty a `<select>`.** A value no option holds is refused before the
+  control is touched, with no events dispatched and the previous selection intact; the repair named
+  is `select_option` with the visible label. This is the VAN failure in `FIELD-NOTES-9.md` §2.
+- **A screenshot can be aimed at.** `screenshot` reports `css_width`/`css_height`, the captured area
+  in CSS pixels. For the viewport capture that covers the image, and a content point converts with
+  `css_width / width` (the content starts at the image's origin; a scrollbar gutter only occupies its
+  last pixels), so a pixel read off the image converts instead of landing on the pane's right rail
+  (`FIELD-NOTES-10.md` §2). For a full-page capture the height is the document's, and y is **not** a
+  `click_at` point.
+- **A live `tb_…` handle is pinned as canonicalised.** A live engine handle is resolved to the durable
+  `si_…` once at the tool entry, before policy and the seams; the inline rule is now a named helper
+  with a positive and a negative (foreign-profile) regression, and a stale handle still fails under
+  its own name (`FIELD-NOTES-9.md` §4). The note's separate `si_…` identity loss after a rearrange
+  remains open.
+- **An empty `list_downloads` is partly explained.** The store is profile-scoped, so a download
+  started in a person's shared tab is recorded under that person's profile and is invisible to the
+  session; an agent-controlled tab is denied outright. That explains an empty list, not the
+  Chromium-style temp filename also reported in the Drive session — that remains open with a named
+  next fixture, and no rename heuristic is added over a file the engine may still be finalising.
+
+Acceptance: `scripts/field-notes-9-10-smoke.sh` against a scratch bundle (three plain-text rows with
+identity, a passage-handle click, invalid-scope refusal, unmatched/matched select writes, the
+`css_width` ↔ outline/native check at 1.2× zoom, and a full-page document-size check). It joins
+`scripts/local-smoke.sh`. Tests and the open
+dotfile fixture: [.plan/field-notes-9-10.md](.plan/field-notes-9-10.md).

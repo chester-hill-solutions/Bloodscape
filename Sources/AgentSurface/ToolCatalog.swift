@@ -166,7 +166,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "list_downloads",
             title: "List downloads",
-            summary: "Recent downloads, with their state and origin.",
+            summary: "Recent downloads recorded for this session's own profile, with their state and origin. Scoped like history: a download started in a person's shared tab belongs to that person's profile and is not listed here, even though the click that started it came from this session.",
             inputSchema: #"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"default":50}},"required":[]}"#,
             // Also page-derived. A download row carries a source URL the page chose and the file
             // name the server suggested via `Content-Disposition` — the very value `DownloadDestination`
@@ -227,7 +227,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "screenshot",
             title: "Capture the page's pixels",
-            summary: "A PNG of the tab as it currently renders, downscaled to at most max_pixel_size on the long edge. Use it where text and structure are not enough: a canvas editor, a chart, a layout. The tab must be displayed — a tab with no view has no pixels and is refused rather than answered with a blank image.",
+            summary: "A PNG of the tab as it currently renders, downscaled to at most max_pixel_size on the long edge. Use it where text and structure are not enough: a canvas editor, a chart, a layout. For a viewport capture the result reports css_width/css_height — the captured area in the CSS points click_at takes — so a point read off the image converts with css_width / width. For a full-page capture those describe the document: x still converts, but y is document-relative and is not a click_at point. The tab must be displayed — a tab with no view has no pixels and is refused rather than answered with a blank image.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to capture: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_pixel_size":{"type":"integer","minimum":1,"maximum":4000,"default":1200,"description":"Longest edge of the returned image, in pixels. The image is downscaled to fit and never enlarged."},"full_page":{"type":"boolean","default":false,"description":"Capture the whole document instead of the viewport. The result reports page_height, captured_height and is_truncated; the source is clamped at 20000 CSS pixels."}},"required":["tab_id"]}"#,
             // Every pixel is the page's own: it decided what to draw. An image is not more trustworthy
             // than text — it is the same untrusted surface, rendered (`AGENT-SURFACE.md` §11).
@@ -246,7 +246,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "get_dom_outline",
             title: "Read the document outline",
-            summary: "The elements of a tab's top document — tag, id, classes, role, label, own text and box — in document order, bounded by max_nodes. Use it to write a CSS selector for a control that offers no handle (an editor toolbar, a properties panel), then act on it with wait_for_selector and click. Works on any app whose chrome is DOM.",
+            summary: "The elements of a tab's top document — tag, id, classes, role, label, own text and box — in document order, bounded by max_nodes. Use it to find a control or a repeated row, then address it: pass a CSS selector built from these attributes to get_element_handles(selector=…) for one handle per match, or to wait_for_selector for a single element. Works on any app whose chrome is DOM.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to outline: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_nodes":{"type":"integer","minimum":1,"maximum":2000,"default":400,"description":"How many elements to walk before stopping. The result says when it stopped early."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // A tag, a class, a label and a text are all choices the page made. An outline is page
             // content in exactly the sense the text read is (`AGENT-SURFACE.md` §11).
@@ -255,8 +255,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "get_element_handles",
             title: "Read interactive elements",
-            summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
+            summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders. Pass selector to scope the read to one CSS selector's matches, including plain-text rows that carry no interactive role (a file list or report table); each element reports its tag and own id/name where it has them.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."},"selector":{"type":"string","description":"Optional CSS selector. When present, every visible element it matches becomes addressable — even one with no interactive role — so a repeated row gets one handle per row. An invalid selector is refused, never reported as an empty page."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // Every field is page-authored: an element's text is the page's, its role is what the page
             // declared (or what its tag implies), and its box is where the page laid it out — so none of
             // it may be mistaken for something we said (`AGENT-SURFACE.md` §11).
@@ -684,8 +684,16 @@ public enum ToolCatalog {
                     // Another count, another range: the handle budget bounds how many *elements* the page
                     // walks, which is neither the byte budget `get_page_text` takes nor the node budget
                     // `get_distilled_dom` takes, so it normalises with its own helper and its own failure.
-                    optionalHandleBudget(arguments["max_handles"]).map { handles in
-                        addFrame(arguments["frame_id"], to: ["tab_id": id, "max_handles": String(handles)])
+                    optionalHandleBudget(arguments["max_handles"]).flatMap { handles in
+                        guard let rawScope = arguments["selector"] else {
+                            return .success(addFrame(arguments["frame_id"], to: ["tab_id": id, "max_handles": String(handles)]))
+                        }
+                        return requireSelector("selector", rawScope).map { selector in
+                            addFrame(
+                                arguments["frame_id"],
+                                to: ["tab_id": id, "max_handles": String(handles), "selector": selector]
+                            )
+                        }
                     }
                 }
 
@@ -1237,11 +1245,22 @@ public enum ToolCatalog {
         return .success(value)
     }
 
-    /// A required CSS selector. This layer can only insist it is *something*: CSS is not ours to parse, so
-    /// validity is the page's own `querySelector` to answer, and the wait reports an invalid selector at
-    /// once rather than spending its budget on a syntax error.
+    /// A required CSS selector. This layer can only insist it is *something* and that it is bounded:
+    /// CSS is not ours to parse, so validity is the page's own `querySelector` to answer, and the wait
+    /// reports an invalid selector at once rather than spending its budget on a syntax error.
+    ///
+    /// The cap lives here, in the **one** validator every selector tool uses (`get_field`,
+    /// `select_option`, `wait_for_selector`, `get_element_handles`). A selector is caller input that
+    /// reaches the page's parser, and a per-tool cap would make the contract disagree with itself.
+    private static let selectorByteLimit = 4_096
+
     private static func requireSelector(_ field: String, _ raw: String?) -> Result<String, ToolArgumentError> {
-        requireString(field, raw)
+        requireString(field, raw).flatMap { selector in
+            guard selector.utf8.count <= selectorByteLimit else {
+                return .failure(.outOfRange(field, selector.utf8.count, 0...selectorByteLimit))
+            }
+            return .success(selector)
+        }
     }
 
     /// A required non-empty string that is neither an identifier nor a closed-set value: a question,

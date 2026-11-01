@@ -46,15 +46,17 @@ struct CefElementActionabilityTests {
         return context
     }
 
-    private func handles(_ context: JSContext) throws -> [EngineElementHandles.Element] {
-        context.evaluateScript(CefEngineTab.elementHandlesScript(nonce: "handles", maxHandles: 10))
+    private func handles(_ context: JSContext, scope: String? = nil) throws -> [EngineElementHandles.Element] {
+        context.evaluateScript(
+            CefInjectedScripts.elementHandlesScript(nonce: "handles", maxHandles: 10, scopeSelector: scope)
+        )
         try #require(context.exception?.toString() == nil)
         let message = try #require(context.evaluateScript("reports.pop()")?.toString())
         return try #require(EngineElementHandlesReport.parse(message)).handles.elements
     }
 
     private func box(_ context: JSContext, handle: String) throws -> EngineElementBoxSlot {
-        context.evaluateScript(CefEngineTab.elementBoxScript(nonce: "box", handle: handle))
+        context.evaluateScript(CefInjectedScripts.elementBoxScript(nonce: "box", handle: handle))
         try #require(context.exception?.toString() == nil)
         let message = try #require(context.evaluateScript("reports.pop()")?.toString())
         return try #require(EngineElementBoxReport.parse(message)).slot
@@ -173,5 +175,51 @@ struct CefElementActionabilityTests {
         let context = try context()
         context.evaluateScript("document.elements[0].parentElement = { style: { opacity: '0' }, parentElement: null };")
         #expect(try handles(context).isEmpty)
+    }
+
+    // MARK: Scoped reads — the row that is text, not a control
+
+    /// The default read answers "what can I act on", and a plain-text file row is not on that list. A
+    /// scope is how a caller says "these nodes", and the report has to carry enough identity to tell
+    /// one repeated row from its neighbour (`FIELD-NOTES-10.md` §1, `FIELD-NOTES-8.md` N7/N8).
+    @Test("a scoped read makes a plain-text row addressable and reports its tag, id and name")
+    func scopedReadAddressesPlainTextRow() throws {
+        let context = try context()
+        context.evaluateScript("""
+        var row = document.elements[0];
+        row.tagName = 'STRONG';
+        row.type = '';
+        row.innerText = 'Q3 report.xlsx';
+        row.textContent = 'Q3 report.xlsx';
+        row.attrs = { id: 'row-1', name: 'q3-report' };
+        // The fixture's `querySelectorAll` is identity by default; make it answer only the scope so the
+        // test also proves the selector reached the page's own parser.
+        document.querySelectorAll = function (sel) { return sel === '.DNoYtb' ? this.elements : []; };
+        """)
+
+        #expect(try handles(context).isEmpty, "a plain row is not part of the interactive read")
+        let elements = try handles(context, scope: ".DNoYtb")
+        let row = try #require(elements.first)
+        #expect(row.role == "passage")
+        #expect(row.tag == "strong")
+        #expect(row.id == "row-1")
+        #expect(row.name == "q3-report")
+        #expect(row.text == "Q3 report.xlsx")
+    }
+
+    /// A selector the page cannot parse is reported as its own fact. An empty list would tell the
+    /// caller the document has no such row, which is the wrong repair.
+    @Test("an invalid scope is reported as invalid, not as an empty page")
+    func invalidScopeIsReported() throws {
+        let context = try context()
+        context.evaluateScript("document.querySelectorAll = function () { throw new Error('bad selector'); };")
+        context.evaluateScript(
+            CefInjectedScripts.elementHandlesScript(nonce: "bad", maxHandles: 10, scopeSelector: ".not(")
+        )
+        try #require(context.exception?.toString() == nil)
+        let message = try #require(context.evaluateScript("reports.pop()")?.toString())
+        let report = try #require(EngineElementHandlesReport.parse(message))
+        #expect(report.handles.elements.isEmpty)
+        #expect(report.handles.invalidSelector == true)
     }
 }

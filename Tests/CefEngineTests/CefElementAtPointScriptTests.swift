@@ -50,7 +50,7 @@ struct CefElementAtPointScriptTests {
     }
 
     private func read(_ context: JSContext, point: EnginePoint = .init(x: 12, y: 34)) throws -> EngineElementAtPointReport {
-        context.evaluateScript(CefEngineTab.elementAtPointScript(nonce: "point", point: point))
+        context.evaluateScript(CefInjectedScripts.elementAtPointScript(nonce: "point", point: point))
         try #require(context.exception?.toString() == nil)
         let message = try #require(context.evaluateScript("reports.pop()")?.toString())
         return try #require(EngineElementAtPointReport.parse(message))
@@ -59,7 +59,7 @@ struct CefElementAtPointScriptTests {
     @Test("an icon resolves to its semantic control with the same handle as the ordinary element read")
     func interactiveAncestorSharesHandle() throws {
         let context = try context()
-        context.evaluateScript(CefEngineTab.elementHandlesScript(nonce: "list", maxHandles: 10))
+        context.evaluateScript(CefInjectedScripts.elementHandlesScript(nonce: "list", maxHandles: 10))
         let list = try #require(context.evaluateScript("reports.pop()")?.toString())
         let existing = try #require(EngineElementHandlesReport.parse(list)?.handles.elements.first)
         let target = try #require(try read(context).element)
@@ -80,7 +80,7 @@ struct CefElementAtPointScriptTests {
         let passage = try #require(try read(context).element)
         #expect(passage.role == "passage")
         #expect(passage.text == "The nearby passage.")
-        context.evaluateScript(CefEngineTab.elementBoxScript(nonce: "box", handle: passage.handle))
+        context.evaluateScript(CefInjectedScripts.elementBoxScript(nonce: "box", handle: passage.handle))
         let box = try #require(context.evaluateScript("reports.pop()")?.toString())
         #expect(EngineElementBoxReport.parse(box)?.slot.element?.role == "passage")
     }
@@ -95,7 +95,7 @@ struct CefElementAtPointScriptTests {
         """)
         #expect(try read(context).element?.role == "passage")
         #expect(try read(context, point: .init(x: 900, y: 34)).element == nil)
-        #expect(CefEngineTab.elementAtPointScript(nonce: "invalid", point: .init(x: .nan, y: 0)).isEmpty)
+        #expect(CefInjectedScripts.elementAtPointScript(nonce: "invalid", point: .init(x: .nan, y: 0)).isEmpty)
     }
 
     @Test("point handles change with the document and Unicode context remains bounded")

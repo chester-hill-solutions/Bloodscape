@@ -81,8 +81,8 @@ public struct AgentDistilledPage: Sendable, Equatable {
 /// What a read of a page's addressable elements came back with.
 ///
 /// The acting counterpart of ``AgentDistilledPage``: where that carries the page's *shape*, this carries
-/// the elements an agent could click or type into, each with the page's own handle for it, a role, its
-/// text and its viewport box — everything `click`/`type_text` need and nothing more. Every field is
+/// the elements an agent could click or type into — and, for a scoped read, plain nodes a person could
+/// click — each with the page's own handle for it, a role, its text and its viewport box. Every field is
 /// page-authored (an element's text is the page's, and its position is where the page laid it out), so
 /// the tool result built from this carries `provenance: pageContent`.
 ///
@@ -144,6 +144,15 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
     case fieldRefused(String)
     /// A frame id no longer exists in this tab. Never a silent fallback to the top document.
     case noSuchFrame(String)
+    /// The caller's CSS selector is not valid CSS, so the page refused to match it.
+    ///
+    /// Distinct from "matched nothing": the parser never ran, and the repair is in the selector.
+    case invalidSelector(String)
+    /// This backend cannot enumerate a caller-supplied selector's matches.
+    ///
+    /// Distinct from ``unsupported`` (a whole read this backend does not implement) and from an empty
+    /// list: the unscoped read may work while a scoped one does not.
+    case scopedReadUnsupported
     /// This backend cannot read form fields.
     case unsupported
 
@@ -169,8 +178,12 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
             "This field cannot be read: \(reason)."
         case .noSuchFrame(let frameID):
             "No frame with id \(frameID) in this tab any more. Call list_frames to read the current frames; a navigation replaces ids."
+        case .invalidSelector(let selector):
+            "\(selector) is not valid CSS: the page's own parser refused it, so no element was matched. Fix the selector."
+        case .scopedReadUnsupported:
+            "This backend cannot enumerate a CSS selector's matches. Use get_dom_outline with wait_for_selector for a single element, or the unscoped element read; the page itself is fine."
         case .unsupported:
-            "This browser cannot read form fields."
+            "This backend cannot answer this read: the capability is not implemented for this browser."
         }
     }
 }
@@ -232,6 +245,14 @@ public struct AgentPageScreenshot: Sendable, Equatable {
     public var capturedHeight: Int?
     /// Whether the document was taller than the capture.
     public var isTruncated: Bool
+    /// The captured area's size in **CSS pixels**, when the engine measured it.
+    ///
+    /// `pixelWidth`/`pixelHeight` are the delivered image's pixels, after any downscale. For a
+    /// **viewport** capture, a screenshot pixel converts to the CSS point `click_at` takes with
+    /// `cssWidth / pixelWidth`. For a **full-page** capture the height is the document's, so y is
+    /// document-relative rather than a viewport point (`FIELD-NOTES-10.md` §2).
+    public var cssWidth: Int?
+    public var cssHeight: Int?
 
     public init(
         png: Data,
@@ -241,7 +262,9 @@ public struct AgentPageScreenshot: Sendable, Equatable {
         url: String?,
         pageHeight: Int? = nil,
         capturedHeight: Int? = nil,
-        isTruncated: Bool = false
+        isTruncated: Bool = false,
+        cssWidth: Int? = nil,
+        cssHeight: Int? = nil
     ) {
         self.png = png
         self.pixelWidth = pixelWidth
@@ -251,6 +274,8 @@ public struct AgentPageScreenshot: Sendable, Equatable {
         self.pageHeight = pageHeight
         self.capturedHeight = capturedHeight
         self.isTruncated = isTruncated
+        self.cssWidth = cssWidth
+        self.cssHeight = cssHeight
     }
 }
 
@@ -409,6 +434,24 @@ public protocol AgentPageReading: AnyObject {
         timeout: Duration
     ) async throws -> AgentPageElements
 
+    /// The same read, narrowed to one CSS selector's matches.
+    ///
+    /// `scopeSelector == nil` is the interactive read above, byte-identical. A non-`nil` selector asks
+    /// the page for **every visible element that matches**, including one a person could click but an
+    /// accessibility role would never advertise — the plain-text row in a file listing or report table
+    /// (`FIELD-NOTES-10.md` §1). That is the batch form of `get_dom_outline` → `wait_for_selector`:
+    /// one handle per row instead of a selector that matches every row.
+    ///
+    /// A selector the page cannot parse is ``AgentPageReadError/invalidSelector(_:)``, never an empty
+    /// list. An empty list means the selector was valid and the document has no such node.
+    func agentPageElements(
+        itemID: SidebarItemID,
+        frameID: String?,
+        scopeSelector: String?,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements
+
     /// A bounded outline of a tab's **top document**: tag, id, classes, role, label, own text and box
     /// for each element, in document order.
     ///
@@ -556,6 +599,22 @@ public extension AgentPageReading {
     ) async throws -> AgentPageElements {
         guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
         return try await agentPageElements(itemID: itemID, maxHandles: maxHandles, timeout: timeout)
+    }
+
+    /// Default: the unscoped call is the interactive read above; a scoped call is **not supported**
+    /// unless the backend says it is, and throws rather than returning an empty list that would read
+    /// as "the page has no such element".
+    func agentPageElements(
+        itemID: SidebarItemID,
+        frameID: String?,
+        scopeSelector: String?,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements {
+        guard scopeSelector == nil else { throw AgentPageReadError.scopedReadUnsupported }
+        return try await agentPageElements(
+            itemID: itemID, frameID: frameID, maxHandles: maxHandles, timeout: timeout
+        )
     }
 
     func agentDOMOutline(

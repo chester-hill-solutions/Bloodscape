@@ -945,6 +945,15 @@ final class BrowserSnapshotTests: XCTestCase {
 
     // MARK: Element handles
 
+    /// The one place the two spellings of a tab's identity are reconciled. `Workspace` owns it, the
+    /// surface canonicalises with it before policy, and `BrowserSnapshot` reuses the same predicate.
+    func testItemIDResolvesEitherSpellingAndRefusesAnUnknownOne() {
+        let workspace = makeWorkspace()
+        XCTAssertEqual(workspace.itemID(matching: "tb_a"), SidebarItemID(rawValue: "si_a"))
+        XCTAssertEqual(workspace.itemID(matching: "si_a"), SidebarItemID(rawValue: "si_a"))
+        XCTAssertNil(workspace.itemID(matching: "tb_no_such_tab"))
+    }
+
     /// The element read's payload: the page's *addressable elements*, which are page-authored exactly as
     /// its text and structure are, plus the one field that describes the read itself.
     ///
@@ -959,7 +968,10 @@ final class BrowserSnapshotTests: XCTestCase {
                     handle: "eh_1",
                     role: "button",
                     text: text,
-                    box: .init(x: 12.5, y: 40, width: 100, height: 24)
+                    box: .init(x: 12.5, y: 40, width: 100, height: 24),
+                    tag: "strong",
+                    id: "row-1",
+                    name: "q3"
                 ),
                 .init(handle: "eh_2", role: "link", text: "Docs", box: nil),
             ],
@@ -988,6 +1000,9 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(elements[0]["handle"] as? String, "eh_1")
         XCTAssertEqual(elements[0]["role"] as? String, "button")
         XCTAssertEqual(elements[0]["text"] as? String, text, "page text must come back byte-for-byte")
+        XCTAssertEqual(elements[0]["tag"] as? String, "strong")
+        XCTAssertEqual(elements[0]["id"] as? String, "row-1")
+        XCTAssertEqual(elements[0]["name"] as? String, "q3")
         let box = try XCTUnwrap(elements[0]["box"] as? [String: Any])
         XCTAssertEqual(box["x"] as? Double, 12.5)
         XCTAssertEqual(box["y"] as? Double, 40)

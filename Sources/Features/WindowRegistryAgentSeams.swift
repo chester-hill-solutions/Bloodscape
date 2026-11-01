@@ -195,6 +195,20 @@ extension WindowRegistry: AgentPageReading {
             .agentPageElements(itemID: itemID, frameID: frameID, maxHandles: maxHandles, timeout: timeout)
     }
 
+    public func agentPageElements(
+        itemID: SidebarItemID,
+        frameID: String?,
+        scopeSelector: String?,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements {
+        try await requireController(for: itemID, error: AgentPageReadError.noSuchItem(itemID))
+            .agentPageElements(
+                itemID: itemID, frameID: frameID, scopeSelector: scopeSelector,
+                maxHandles: maxHandles, timeout: timeout
+            )
+    }
+
     public func agentDOMOutline(
         itemID: SidebarItemID,
         maxNodes: Int,

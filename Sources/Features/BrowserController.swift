@@ -4743,6 +4743,18 @@ extension BrowserController: AgentPageReading {
         maxHandles: Int,
         timeout: Duration
     ) async throws -> AgentPageElements {
+        try await agentPageElements(
+            itemID: itemID, frameID: frameID, scopeSelector: nil, maxHandles: maxHandles, timeout: timeout
+        )
+    }
+
+    public func agentPageElements(
+        itemID: SidebarItemID,
+        frameID: String?,
+        scopeSelector: String?,
+        maxHandles: Int,
+        timeout: Duration
+    ) async throws -> AgentPageElements {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
@@ -4751,11 +4763,25 @@ extension BrowserController: AgentPageReading {
         try validateReadFrame(frameID, tab: tab)
 
         let documentVersion = tab.documentVersion
-        guard let handles = await tab.requestElementHandles(
-            frameID: frameID, maxHandles: maxHandles, timeout: timeout
+        let scope: EngineElementScope = scopeSelector.map { .matching($0) } ?? .interactive
+        guard let read = await tab.requestElementHandles(
+            EngineElementQuery(frameID: frameID, scope: scope, maxHandles: maxHandles),
+            timeout: timeout
         ) else {
             try validateAgentOperation(itemID: itemID)
             throw AgentPageReadError.timedOut(itemID)
+        }
+        let handles: EngineElementHandles
+        switch read {
+        case .handles(let value):
+            handles = value
+        case .unsupported:
+            throw scopeSelector == nil
+                ? AgentPageReadError.unsupported
+                : AgentPageReadError.scopedReadUnsupported
+        }
+        if let scopeSelector, handles.invalidSelector {
+            throw AgentPageReadError.invalidSelector(scopeSelector)
         }
 
         guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
@@ -5514,7 +5540,9 @@ extension BrowserController {
             url: item.url?.absoluteString ?? live(itemID).url?.absoluteString,
             pageHeight: capture.pageHeight,
             capturedHeight: capture.capturedHeight,
-            isTruncated: capture.isTruncated
+            isTruncated: capture.isTruncated,
+            cssWidth: capture.cssWidth,
+            cssHeight: capture.cssHeight
         )
     }
 

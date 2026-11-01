@@ -318,4 +318,82 @@ struct PageReadTests {
             )
         }
     }
+
+    // MARK: Scoped element reads — the handle for a row that has no interactive role
+
+    /// A scoped read is the same seam with the caller's selector, so the selector has to reach the
+    /// engine — applying it above the seam would hide a backend that cannot honour it.
+    @Test("a scoped element read reaches the engine with its selector and carries DOM identity")
+    func scopedElementReadReachesTheEngine() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.supportsScopedElementReads = true
+        tab.elementHandles = EngineElementHandles(
+            elements: [
+                .init(
+                    handle: "eh_row_1", role: "passage", text: "Q3 report.xlsx",
+                    box: .init(x: 10, y: 20, width: 300, height: 24),
+                    tag: "strong", id: "row-1", name: "q3-report"
+                ),
+            ],
+            isTruncated: false
+        )
+
+        let page = try await harness.controller.agentPageElements(
+            itemID: harness.agentTab,
+            frameID: nil,
+            scopeSelector: ".DNoYtb",
+            maxHandles: 200,
+            timeout: .seconds(1)
+        )
+
+        #expect(tab.requestedHandleScopes == [".DNoYtb"])
+        #expect(page.elements.first?.handle == "eh_row_1")
+        #expect(page.elements.first?.role == "passage")
+        #expect(page.elements.first?.tag == "strong")
+        #expect(page.elements.first?.id == "row-1")
+        #expect(page.elements.first?.name == "q3-report")
+    }
+
+    /// A selector the page refused is a caller mistake with its own error. An empty list would read as
+    /// "the page has no such row", which sends the caller looking in the wrong place.
+    @Test("an invalid scoped selector is refused, never reported as an empty page")
+    func invalidScopedSelectorIsRefused() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.supportsScopedElementReads = true
+        tab.elementHandles = EngineElementHandles(
+            elements: [], isTruncated: false, invalidSelector: true
+        )
+
+        await #expect(throws: AgentPageReadError.invalidSelector(".not(")) {
+            try await harness.controller.agentPageElements(
+                itemID: harness.agentTab,
+                frameID: nil,
+                scopeSelector: ".not(",
+                maxHandles: 200,
+                timeout: .seconds(1)
+            )
+        }
+    }
+
+    /// A backend that cannot enumerate a selector says `unsupported` up front instead of letting the
+    /// call wait out a timeout or handing back a plausible empty list.
+    @Test("a backend without selector support refuses a scoped read as unsupported")
+    func unsupportedScopedReadIsRefused() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+
+        await #expect(throws: AgentPageReadError.scopedReadUnsupported) {
+            try await harness.controller.agentPageElements(
+                itemID: harness.agentTab,
+                frameID: nil,
+                scopeSelector: ".row",
+                maxHandles: 200,
+                timeout: .seconds(1)
+            )
+        }
+    }
 }

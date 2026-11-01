@@ -149,7 +149,8 @@ struct AgentConversationTests {
 
     private func makeHost(
         reporter: FakeActivityReporter,
-        performer: RecordingActionPerformer? = nil
+        performer: RecordingActionPerformer? = nil,
+        state: AgentSurfaceState? = nil
     ) -> AgentSurfaceHost {
         // A per-host scratch directory: the audit log is written for real, and two tests must not see
         // each other's lines. The socket listener does not create its parent, so it is created here.
@@ -159,7 +160,7 @@ struct AgentConversationTests {
 
         let host = AgentSurfaceHost(
             configuration: .init(supportDirectory: supportDirectory, waitForCDPPort: false),
-            stateProvider: { [state = makeState()] in state },
+            stateProvider: { [state = state ?? makeState()] in state },
             actionPerformer: performer
         )
         host.activityReporter = reporter
@@ -553,5 +554,52 @@ struct AgentConversationTests {
         // A closed set stays closed: a width the schema does not advertise never reaches the browser.
         _ = try? await callOffMain(host, "set_pane_width", ["tab_id": "si_agent", "width": "999"])
         #expect(performer.paneWidths.count == 1)
+    }
+
+    /// Every schema offers `tb_…` as an alternative to the durable `si_…` id. Canonicalising at the
+    /// surface's entry is what makes a live handle reach an acting verb at all
+    /// (`FIELD-NOTES-9.md` §4), and the negative test below proves the alias still hits the profile rule.
+    @Test("a live tb_ handle is canonicalised to the durable si_ id before an acting verb")
+    func liveHandleIsCanonicalised() async throws {
+        let reporter = FakeActivityReporter()
+        let performer = RecordingActionPerformer()
+        var state = makeState()
+        let live = SidebarItem(
+            id: SidebarItemID(rawValue: "si_live"),
+            content: .tab(TabContent(url: nil, engineTabID: EngineTabID(rawValue: "tb_live")))
+        )
+        let agentSpace = try #require(state.workspace.windows[0].spaces.firstIndex { $0.title == "Agent" })
+        state.workspace.windows[0].spaces[agentSpace].append(live, to: .unpinned)
+        let host = makeHost(reporter: reporter, performer: performer, state: state)
+
+        _ = try await callOffMain(host, "set_zoom", ["tab_id": "tb_live", "level": "1"])
+
+        #expect(
+            performer.zoomLevels.first?.itemID == SidebarItemID(rawValue: "si_live"),
+            "the seam must receive the durable id, not the live handle it cannot resolve"
+        )
+    }
+
+    /// A `tb_…` that resolves to a tab in **another profile** must be canonicalised before policy and
+    /// then refused by rule 3 — not skipped because the caller spelled the id as an engine handle.
+    /// This is the negative half of the alias test: without it, the positive test would pass even if
+    /// the alias bypassed the target-profile check.
+    @Test("a tb_ handle for a personal tab is refused before the action seam")
+    func liveHandleCannotReachAnotherProfile() async throws {
+        let reporter = FakeActivityReporter()
+        let performer = RecordingActionPerformer()
+        var state = makeState()
+        let personalTab = SidebarItem(
+            id: SidebarItemID(rawValue: "si_private"),
+            content: .tab(TabContent(url: nil, engineTabID: EngineTabID(rawValue: "tb_private")))
+        )
+        // Space 0 is the person's; `makeState` appends the agent's space.
+        state.workspace.windows[0].spaces[0].append(personalTab, to: .unpinned)
+        let host = makeHost(reporter: reporter, performer: performer, state: state)
+
+        await #expect(throws: PolicyDenial.self) {
+            _ = try await callOffMain(host, "set_zoom", ["tab_id": "tb_private", "level": "1"])
+        }
+        #expect(performer.zoomLevels.isEmpty, "a foreign alias must not reach the acting seam")
     }
 }

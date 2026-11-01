@@ -67,7 +67,7 @@ split came from. The evidence is in the repo.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **1772 tests (810 XCTest + 962 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **1787 tests (813 XCTest + 974 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -92,7 +92,9 @@ title, language, headings and links, on the console channel `get_page_text` prov
 `get_element_handles` returns the page's addressable elements (role, text and a box) as handles that are
 stable only while the DOM is, so an agent can **find** what to act on — and `click` acts on them with **real
 input events** through Chromium's own input pipeline, which is what makes this competitive with Playwright
-rather than a script pretending to be a person. The cooperation build now delivers text, clicks, control keys and scrolling directly to the target
+rather than a script pretending to be a person. The read also takes an optional `selector`: every visible
+match becomes addressable, including a plain-text row that carries no interactive role, with `tag`/`id`/`name`
+identity — the batch form of an outline, for a file list or a report table. The cooperation build now delivers text, clicks, control keys and scrolling directly to the target
 browser's native input view. It does not change the person's window first responder. The live
 renderer regression probe is `spike/tools/coop-engine-probe.py`; earlier delivery investigations
 remain in `HANDOVER.md` §4.N.
@@ -393,7 +395,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 1772 tests
+./scripts/check.sh                      # engine seam + build + 1787 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

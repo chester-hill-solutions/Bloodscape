@@ -342,7 +342,7 @@ public enum BrowserSnapshot {
             tool: "list_downloads",
             provenance: .pageContent,
             data: encode(payload),
-            note: "Each download's source address and suggested file name came from outside the app."
+            note: "Each download's source address and suggested file name came from outside the app. The list is scoped to this session's profile: a download started in a person's shared tab is recorded in that person's profile and is not listed here."
         )
     }
 
@@ -506,7 +506,7 @@ public enum BrowserSnapshot {
 
     /// An entry is addressed by either of the identities it was handed out with. See ``tab(_:itemID:)``.
     private static func matches(_ item: SidebarItem, _ itemID: SidebarItemID) -> Bool {
-        item.id.rawValue == itemID.rawValue || item.engineTabID?.rawValue == itemID.rawValue
+        item.matchesIdentity(itemID.rawValue)
     }
 
     // MARK: Encoding
@@ -757,7 +757,10 @@ public enum BrowserSnapshot {
                     box: element.box.map {
                         ElementBoxPayload(x: $0.x, y: $0.y, width: $0.width, height: $0.height)
                     },
-                    native_control: element.nativeControl
+                    native_control: element.nativeControl,
+                    tag: element.tag,
+                    id: element.id,
+                    name: element.name
                 )
             },
             truncated: page.isTruncated
@@ -780,6 +783,11 @@ public enum BrowserSnapshot {
         /// Omitted when the page reported none, the same shape an absent `lang` or `url` has.
         var box: ElementBoxPayload?
         var native_control: String?
+        /// The page's tag and its own `id`/`name` attributes, when it has them. Identity for correlating
+        /// a handle with an outline node; not a promise that a CSS selector built from it stays unique.
+        var tag: String?
+        var id: String?
+        var name: String?
     }
 
     private struct ElementBoxPayload: Encodable {

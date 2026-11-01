@@ -209,14 +209,46 @@ final class FakeEngineTab: EngineTab {
     /// The real bound is applied by the page's script, which the fake cannot run, so the truncation a
     /// report carries is the page's own word (whatever the test set on ``elementHandles``) rather than
     /// something the fake re-derives — the same decision ``requestDistilledDOM(maxNodes:timeout:)`` made.
-    func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
-        requestedHandleBudgets.append(maxHandles)
+    /// A `.matching` query is `.unsupported` unless the test opted in, which models a backend that can
+    /// read the interactive list but not a selector's matches without adding a flag to the seam.
+    func requestElementHandles(
+        _ query: EngineElementQuery,
+        timeout: Duration
+    ) async -> EngineElementRead? {
+        requestedHandleBudgets.append(query.maxHandles)
+        switch query.scope {
+        case .interactive:
+            requestedHandleScopes.append(nil)
+        case .matching(let selector):
+            requestedHandleScopes.append(selector)
+            guard supportsScopedElementReads else { return .unsupported }
+        }
         if stallsReads {
             try? await Task.sleep(for: timeout)
             return nil
         }
-        return elementHandles
+        if let frameID = query.frameID {
+            guard let handles = frameHandles[frameID] else { return nil }
+            return .handles(EngineElementHandles(
+                elements: handles.elements.map { element in
+                    var element = element
+                    element.frameID = frameID
+                    return element
+                },
+                isTruncated: handles.isTruncated,
+                invalidSelector: handles.invalidSelector
+            ))
+        }
+        guard let elementHandles else { return nil }
+        return .handles(elementHandles)
     }
+
+    /// Whether the fake models a backend that can enumerate a caller-supplied selector. Off by
+    /// default, exactly as a real backend that has not implemented it; a test that exercises the
+    /// scoped read turns it on.
+    var supportsScopedElementReads = false
+    /// The selector scopes the controller asked for, in order.
+    private(set) var requestedHandleScopes: [String?] = []
 
     /// The frame tree this page reports, or `nil` when the fake models a backend that cannot
     /// enumerate frames. The main frame is included by the caller when it matters.
@@ -291,22 +323,6 @@ final class FakeEngineTab: EngineTab {
         return EnginePageText(
             text: String(decoding: text.utf8.prefix(maxBytes), as: UTF8.self),
             isTruncated: true
-        )
-    }
-
-    func requestElementHandles(frameID: String?, maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
-        guard let frameID else {
-            return await requestElementHandles(maxHandles: maxHandles, timeout: timeout)
-        }
-        requestedHandleBudgets.append(maxHandles)
-        guard let handles = frameHandles[frameID] else { return nil }
-        return EngineElementHandles(
-            elements: handles.elements.map { element in
-                var element = element
-                element.frameID = frameID
-                return element
-            },
-            isTruncated: handles.isTruncated
         )
     }
 

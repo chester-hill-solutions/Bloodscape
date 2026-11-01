@@ -28,11 +28,22 @@ enum CefPageCapture {
     /// The full-page path measures the document, sets the override, captures, and **always** clears
     /// the override before returning — on success, on a failed command, and on timeout. A page that
     /// resizes itself during the capture is clamped rather than retried forever.
-    static func png(fullPage: Bool, browserID: Int32, timeout: Duration) async -> EnginePageCapture? {
+    ///
+    /// `cssWidth`/`cssHeight` are the viewport capture's own CSS area, supplied by the tab because it
+    /// owns the view and the page zoom. They are **not** the delivered image's pixels: the renderer
+    /// captures the view (which may include a classic scrollbar gutter) and the image may then be
+    /// downscaled. Keeping that geometry here means the tab does not assemble a capture itself.
+    static func png(
+        fullPage: Bool,
+        browserID: Int32,
+        cssWidth: Int? = nil,
+        cssHeight: Int? = nil,
+        timeout: Duration
+    ) async -> EnginePageCapture? {
         guard browserID >= 0, timeout > .zero, !Task.isCancelled else { return nil }
         guard fullPage else {
             guard let png = await png(browserID: browserID, timeout: timeout) else { return nil }
-            return EnginePageCapture(png: png)
+            return EnginePageCapture(png: png, cssWidth: cssWidth, cssHeight: cssHeight)
         }
         return await CefFullPageCaptureBox().run(browserID: browserID, timeout: timeout)
     }
@@ -240,6 +251,7 @@ private final class CefFullPageCaptureBox {
     private var earlyResult: (id: Int32, success: Bool, data: Data?)?
     private var step: Step = .layout
     private var browserID: Int32 = -1
+    private var pageWidth = 0
     private var pageHeight = 0
     private var capturedHeight = 0
     private var isTruncated = false
@@ -324,6 +336,7 @@ private final class CefFullPageCaptureBox {
                 return
             }
             pageHeight = metrics.height
+            pageWidth = metrics.width
             capturedHeight = CefPageCapture.clampedHeight(pageHeight)
             isTruncated = pageHeight > capturedHeight
             let id = send("Emulation.setDeviceMetricsOverride", params: [
@@ -429,7 +442,9 @@ private final class CefFullPageCaptureBox {
             png: png,
             pageHeight: pageHeight,
             capturedHeight: capturedHeight,
-            isTruncated: isTruncated
+            isTruncated: isTruncated,
+            cssWidth: pageWidth > 0 ? pageWidth : nil,
+            cssHeight: capturedHeight > 0 ? capturedHeight : nil
         )
     }
 

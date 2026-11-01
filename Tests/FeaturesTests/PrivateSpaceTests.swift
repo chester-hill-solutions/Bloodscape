@@ -161,6 +161,12 @@ struct PrivateSpaceTests {
 
         #expect(controller.downloads.items.count == 1,
                 "the control: an ordinary download is still recorded")
+        // The record carries the **tab's** profile, not the session's. That is what makes the scoped
+        // read in `list_downloads` correct when the tab is the person's and shared with an agent session
+        // (`FIELD-NOTES-10.md` §4): the row exists, under the person's profile, and a session bound to
+        // another profile sees nothing.
+        let profile = try #require(controller.workspace.spaceContaining(item: itemID)?.profileID)
+        #expect(controller.downloads.items.first?.profileID == profile)
     }
 
     @Test("a private space cannot consume an archived tab")

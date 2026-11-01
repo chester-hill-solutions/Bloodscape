@@ -764,6 +764,33 @@ final class ToolCatalogTests: XCTestCase {
             "a bound that is not a number must name max_handles, not max_nodes"
         )
 
+        // The optional scope: absent means the interactive read, present reaches the engine as a
+        // selector. Schema and validator are cross-checked because `tools/list` is the contract.
+        let scope = try XCTUnwrap(schemaProperties(handles)["selector"] as? [String: Any])
+        XCTAssertEqual(scope["type"] as? String, "string")
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "get_element_handles",
+                arguments: ["tab_id": "si_1", "selector": "  .DNoYtb  "]
+            ),
+            .success(["tab_id": "si_1", "max_handles": "200", "selector": ".DNoYtb"]),
+            "a scope is trimmed, kept verbatim, and lands beside the defaulted budget"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "get_element_handles", arguments: ["tab_id": "si_1", "selector": "   "]
+            ),
+            .failure(.missing("selector")),
+            "a blank scope is refused as missing rather than treated as an empty selector"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "get_element_handles", arguments: ["tab_id": "si_1", "selector": String(repeating: "a", count: 4_097)]
+            ),
+            .failure(.outOfRange("selector", 4_097, 0...4_096)),
+            "a selector is echoed into the note, so it is bounded like other caller-authored strings"
+        )
+
         // `click`'s click count: the schema advertises 1…2 defaulting to 1, and the validator enforces
         // exactly that. A mismatch would make `tools/list` a lie, so the two are cross-checked both ways.
         let click = try actingDescriptor("click")

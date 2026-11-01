@@ -91,6 +91,16 @@ public struct Workspace: Sendable, Codable, Equatable {
 
     public var allItems: [SidebarItem] { windows.flatMap(\.allItems) }
 
+    /// The durable `si_…` id for either spelling of a tab's identity, or `nil` when nothing matches.
+    ///
+    /// Identity is the model's fact, not a projection's: the live `tb_…` alias is an engine detail
+    /// that the surface canonicalises **before** policy, so the profile rule sees the model id rather
+    /// than skipping it (`FIELD-NOTES-9.md` §4). `SidebarItem.matchesIdentity` is the one predicate;
+    /// this is the lookup built on it.
+    public func itemID(matching rawID: String) -> SidebarItemID? {
+        allItems.first(where: { $0.matchesIdentity(rawID) })?.id
+    }
+
     public func archived(_ itemID: SidebarItemID) -> ArchivedItem? {
         archive.first { $0.id == itemID }
     }

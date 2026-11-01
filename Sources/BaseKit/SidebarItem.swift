@@ -166,4 +166,14 @@ public struct SidebarItem: Identifiable, Sendable, Codable, Equatable {
         if case .tab(let content) = content { return content.engineTabID }
         return nil
     }
+
+    /// Whether either spelling of this item's identity is `rawID`.
+    ///
+    /// A tab has a durable model id (`si_…`) and, once a browser exists, a live engine handle
+    /// (`tb_…`). Every surface that accepts one or the other must share this one predicate: two
+    /// copies of an identity rule drift, and an id that resolves in one tool but not another is the
+    /// exact inconsistency `FIELD-NOTES-9.md` §4 records.
+    public func matchesIdentity(_ rawID: String) -> Bool {
+        id.rawValue == rawID || engineTabID?.rawValue == rawID
+    }
 }

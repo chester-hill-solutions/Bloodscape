@@ -17,9 +17,9 @@ extension CefEngineTab {
         let locate: String
         switch request.target {
         case .selector(let selector):
-            locate = "var matches = document.querySelectorAll(\(jsStringLiteral(selector))); if (matches.length !== 1) { report({status: matches.length ? 'ambiguousElement' : 'noSuchElement', count: matches.length}); return; } var el = matches[0];"
+            locate = "var matches = document.querySelectorAll(\(CefInjectedScripts.jsStringLiteral(selector))); if (matches.length !== 1) { report({status: matches.length ? 'ambiguousElement' : 'noSuchElement', count: matches.length}); return; } var el = matches[0];"
         case .handle(let handle):
-            locate = elementHelpersJS + "\nvar el = registry.byHandle.get(\(jsStringLiteral(handle))); if (!el || !el.isConnected || el.ownerDocument !== document) { report({status:'noSuchElement'}); return; }"
+            locate = CefInjectedScripts.elementHelpersJS + "\nvar el = registry.byHandle.get(\(CefInjectedScripts.jsStringLiteral(handle))); if (!el || !el.isConnected || el.ownerDocument !== document) { report({status:'noSuchElement'}); return; }"
         }
         let choice: String, byLabel: Bool
         switch request.choice { case .label(let label): choice = label; byLabel = true; case .value(let value): choice = value; byLabel = false }
@@ -40,7 +40,7 @@ extension CefEngineTab {
             if (String(el.tagName).toLowerCase() !== 'select') { report({status:'refused', reason:'not a native select'}); return; }
             if (el.disabled || (el.matches && el.matches(':disabled'))) { report({status:'refused', reason:'select is disabled'}); return; }
             var normalize = function (s) { return String(s).replace(/\\s+/g, ' ').trim(); };
-            var wanted = \(jsStringLiteral(choice));
+            var wanted = \(CefInjectedScripts.jsStringLiteral(choice));
             var byLabel = \(byLabel ? "true" : "false");
             if (byLabel) wanted = normalize(wanted);
             var matches = [];

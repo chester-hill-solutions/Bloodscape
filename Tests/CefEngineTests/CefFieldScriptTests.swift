@@ -36,6 +36,9 @@ struct CefFieldScriptTests {
                     type: properties.type || 'text',
                     value: properties.value === undefined ? '' : properties.value,
                     checked: !!properties.checked,
+                    multiple: !!properties.multiple,
+                    options: properties.options || [],
+                    selectedOptions: properties.selectedOptions || [],
                     isContentEditable: !!properties.isContentEditable,
                     events: [],
                     dispatchEvent: function (event) { this.events.push(event.type); }
@@ -47,6 +50,12 @@ struct CefFieldScriptTests {
                         set: function (next) { stored = properties.rewrite; }
                     });
                 }
+                // A select's selectedOptions follow the flags the script sets, as the DOM's do.
+                Object.defineProperty(field, 'selectedOptions', {
+                    get: function () {
+                        return (this.options || []).filter(function (o) { return o.selected; });
+                    }
+                });
                 return field;
             }
             var matches = {};
@@ -77,7 +86,7 @@ struct CefFieldScriptTests {
             matches['#model'] = [makeField({ tagName: 'TEXTAREA', value: hiddenValue })];
             """)
         context.evaluateScript(
-            CefEngineTab.fieldReadScript(nonce: "n1", selector: "#model")
+            CefInjectedScripts.fieldReadScript(nonce: "n1", selector: "#model")
         )
         let body = try #require(report(context, sentinel: EngineFieldReport.sentinel))
         #expect(body["status"] as? String == "ok")
@@ -92,7 +101,7 @@ struct CefFieldScriptTests {
         context.evaluateScript("""
             matches['#pw'] = [makeField({ tagName: 'INPUT', type: 'password', value: 'secret' })];
             """)
-        context.evaluateScript(CefEngineTab.fieldReadScript(nonce: "n2", selector: "#pw"))
+        context.evaluateScript(CefInjectedScripts.fieldReadScript(nonce: "n2", selector: "#pw"))
         let body = try #require(report(context, sentinel: EngineFieldReport.sentinel))
         #expect(body["status"] as? String == "refused")
         #expect(body["value"] == nil, "a refused field must not carry the value")
@@ -104,7 +113,7 @@ struct CefFieldScriptTests {
         context.evaluateScript("""
             matches['.field'] = [makeField({}), makeField({}), makeField({})];
             """)
-        context.evaluateScript(CefEngineTab.fieldReadScript(nonce: "n3", selector: ".field"))
+        context.evaluateScript(CefInjectedScripts.fieldReadScript(nonce: "n3", selector: ".field"))
         let body = try #require(report(context, sentinel: EngineFieldReport.sentinel))
         #expect(body["status"] as? String == "ambiguousField")
         #expect(body["count"] as? Int == 3)
@@ -117,7 +126,7 @@ struct CefFieldScriptTests {
             matches['#model'] = [makeField({ tagName: 'TEXTAREA', value: 'old' })];
             """)
         context.evaluateScript(
-            CefEngineTab.fieldWriteScript(nonce: "n4", selector: "#model", value: "new model")
+            CefInjectedScripts.fieldWriteScript(nonce: "n4", selector: "#model", value: "new model")
         )
         let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
         #expect(body["status"] as? String == "written")
@@ -134,7 +143,7 @@ struct CefFieldScriptTests {
             matches['#model'] = [makeField({ tagName: 'INPUT', value: 'old', rewrite: 'rewritten' })];
             """)
         context.evaluateScript(
-            CefEngineTab.fieldWriteScript(nonce: "n5", selector: "#model", value: "new")
+            CefInjectedScripts.fieldWriteScript(nonce: "n5", selector: "#model", value: "new")
         )
         let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
         #expect(body["verified"] as? Bool == false)
@@ -144,7 +153,7 @@ struct CefFieldScriptTests {
     @Test("an invalid selector is refused rather than waiting out a timeout")
     func refusesAnInvalidSelector() throws {
         let context = context()
-        context.evaluateScript(CefEngineTab.fieldReadScript(nonce: "n7", selector: "["))
+        context.evaluateScript(CefInjectedScripts.fieldReadScript(nonce: "n7", selector: "["))
         let body = try #require(report(context, sentinel: EngineFieldReport.sentinel))
         #expect(body["status"] as? String == "refused")
         #expect((body["reason"] as? String)?.contains("invalid CSS selector") == true)
@@ -157,10 +166,97 @@ struct CefFieldScriptTests {
             matches['#agree'] = [makeField({ tagName: 'INPUT', type: 'checkbox', checked: false })];
             """)
         context.evaluateScript(
-            CefEngineTab.fieldWriteScript(nonce: "n6", selector: "#agree", value: "true")
+            CefInjectedScripts.fieldWriteScript(nonce: "n6", selector: "#agree", value: "true")
         )
         let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
         #expect(body["verified"] as? Bool == true)
         #expect(context.evaluateScript("matches['#agree'][0].checked")?.toBool() == true)
+    }
+
+    /// `FIELD-NOTES-9.md` §2: writing a `<select>` value that matches no option leaves the control with
+    /// no selection, and the page posts back an empty field. That looked like a successful write. The
+    /// script must refuse **before** mutating, and the repair is `select_option` with the visible label.
+    @Test("a select write refuses a value no option holds, before mutating the control")
+    func refusesAnUnmatchedSelectValue() throws {
+        let context = context()
+        context.evaluateScript("""
+            matches['#q'] = [makeField({ tagName: 'SELECT', value: '739279', options: [
+                { value: '111', label: 'Question A' },
+                { value: '222', label: 'Question B' }
+            ] })];
+            """)
+        context.evaluateScript(
+            CefInjectedScripts.fieldWriteScript(nonce: "n8", selector: "#q", value: "999")
+        )
+        let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
+        #expect(body["status"] as? String == "refused")
+        #expect((body["reason"] as? String)?.contains("no option has value") == true)
+        #expect(body["events"] as? [String] == [], "a refused write must not dispatch input/change")
+        #expect(
+            context.evaluateScript("matches['#q'][0].value")?.toString() == "739279",
+            "the control's previous selection must survive the refusal"
+        )
+    }
+
+    @Test("a select write with a value an option holds is written and verified")
+    func writesAMatchingSelectValue() throws {
+        let context = context()
+        context.evaluateScript("""
+            matches['#q'] = [makeField({ tagName: 'SELECT', value: '111', options: [
+                { value: '111', label: 'Question A' },
+                { value: '222', label: 'Question B' }
+            ] })];
+            """)
+        context.evaluateScript(
+            CefInjectedScripts.fieldWriteScript(nonce: "n9", selector: "#q", value: "222")
+        )
+        let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
+        #expect(body["status"] as? String == "written")
+        #expect(body["verified"] as? Bool == true)
+        #expect(context.evaluateScript("matches['#q'][0].value")?.toString() == "222")
+    }
+
+    @Test("a multi-select write refuses when any value has no option, before mutating")
+    func refusesAnUnmatchedMultiSelectValue() throws {
+        let context = context()
+        context.evaluateScript("""
+            matches['#tags'] = [makeField({ tagName: 'SELECT', multiple: true, options: [
+                { value: 'a', selected: false },
+                { value: 'b', selected: false }
+            ] })];
+            """)
+        context.evaluateScript(
+            CefInjectedScripts.fieldWriteScript(nonce: "n10", selector: "#tags", value: "[\"a\",\"zzz\"]")
+        )
+        let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
+        #expect(body["status"] as? String == "refused")
+        #expect((body["reason"] as? String)?.contains("no option has value") == true)
+        #expect(body["events"] as? [String] == [])
+        #expect(
+            context.evaluateScript("matches['#tags'][0].options.some(function (o) { return o.selected; })")?.toBool() == false,
+            "a refused multi-select write must not select any option"
+        )
+    }
+
+    @Test("a multi-select write with values options hold is written and verified")
+    func writesAMatchingMultiSelectValue() throws {
+        let context = context()
+        context.evaluateScript("""
+            matches['#tags'] = [makeField({ tagName: 'SELECT', multiple: true, options: [
+                { value: 'a', selected: false },
+                { value: 'b', selected: false },
+                { value: 'c', selected: false }
+            ] })];
+            """)
+        context.evaluateScript(
+            CefInjectedScripts.fieldWriteScript(nonce: "n11", selector: "#tags", value: "[\"a\",\"c\"]")
+        )
+        let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
+        #expect(body["status"] as? String == "written")
+        #expect(body["verified"] as? Bool == true)
+        let selected = context.evaluateScript(
+            "matches['#tags'][0].options.filter(function (o) { return o.selected; }).map(function (o) { return o.value; }).join(',')"
+        )?.toString()
+        #expect(selected == "a,c")
     }
 }

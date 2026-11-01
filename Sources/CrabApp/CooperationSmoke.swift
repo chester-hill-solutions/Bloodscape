@@ -628,7 +628,10 @@ enum CooperationSmoke {
 
         private func exercisePointContext(_ tab: any EngineTab, itemID: SidebarItemID) async throws {
             currentStep = "real element point context"
-            guard let handles = await tab.requestElementHandles(maxHandles: 100, timeout: .seconds(2)),
+            guard let read = await tab.requestElementHandles(
+                      EngineElementQuery(maxHandles: 100), timeout: .seconds(2)
+                  ),
+                  case .handles(let handles) = read,
                   let button = handles.elements.first(where: { $0.role == "button" }), let box = button.box else {
                 throw Failure("No fixture button")
             }

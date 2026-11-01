@@ -85,6 +85,35 @@ final class EngineElementHandlesReportTests: XCTestCase {
         )
     }
 
+    /// Identity is optional and additive: a page with no `id` still reports the element, and a report
+    /// from the older script decodes without inventing one.
+    func testCarriesDOMIdentityOnlyWhenThePageHasIt() throws {
+        let json = #"{"elements":[{"handle":"1","role":"passage","text":"Q3.xlsx","tag":"strong","id":"row-1","name":"q3","box":{"x":1,"y":2,"width":3,"height":4}},{"handle":"2","role":"passage","text":"plain"}],"is_truncated":false}"#
+        let report = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: json)))
+        let first = report.handles.elements[0]
+        XCTAssertEqual(first.tag, "strong")
+        XCTAssertEqual(first.id, "row-1")
+        XCTAssertEqual(first.name, "q3")
+        XCTAssertNil(report.handles.elements[1].tag)
+        XCTAssertNil(report.handles.elements[1].id)
+        XCTAssertNil(report.handles.elements[1].name)
+    }
+
+    /// A selector the page refused is reported as its own fact, not as an empty page. The two call for
+    /// different fixes and must not be collapsed into the same answer.
+    func testAnInvalidScopedSelectorIsADistinctReport() throws {
+        let json = #"{"elements":[],"is_truncated":false,"invalid_selector":true}"#
+        let report = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: json)))
+        XCTAssertTrue(report.handles.elements.isEmpty)
+        XCTAssertEqual(report.handles.invalidSelector, true)
+        XCTAssertEqual(
+            EngineElementHandlesReport.parse(frame("n", json: #"{"elements":[],"is_truncated":false}"#))?
+                .handles.invalidSelector,
+            false,
+            "an older report says nothing about a scope; that is not a selector failure"
+        )
+    }
+
     // MARK: Rejecting what is not ours
 
     /// The whole reason the body is validated rather than sliced: a body that is not the JSON we expect

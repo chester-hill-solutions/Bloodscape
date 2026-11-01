@@ -146,10 +146,23 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// attribute. A stale handle returns absence rather than addressing a new node at the old index.
     /// Other backends must provide the same identity guarantee.
     ///
-    /// `maxHandles` bounds the number of elements the script walks, reporting `isTruncated` honestly —
-    /// a **count**, exactly as ``requestDistilledDOM(maxNodes:timeout:)``'s bound is, because the answer
-    /// is JSON and truncating JSON in transit yields invalid JSON.
-    func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles?
+    /// One **query** carries the three things a read can vary — the frame, whether to enumerate the
+    /// interactive list or one selector's matches, and the element bound. They travel together because
+    /// every caller sets them together; four positional overloads made a matrix out of one dimension
+    /// (`FIELD-NOTES-10.md` §1, `FIELD-NOTES-8.md` N8).
+    ///
+    /// `result.maxHandles` bounds the number of elements the script walks, reporting `isTruncated`
+    /// honestly — a **count**, exactly as ``requestDistilledDOM(maxNodes:timeout:)``'s bound is, because
+    /// the answer is JSON and truncating JSON in transit yields invalid JSON.
+    ///
+    /// `nil` means the page did not answer. `.unsupported` is a **capability** answer: the backend can
+    /// read the interactive list but cannot enumerate a selector's matches. `.handles` is the answer.
+    /// A nullable `EngineElementHandles` conflated the first two, which is why a separate capability
+    /// flag used to exist.
+    func requestElementHandles(
+        _ query: EngineElementQuery,
+        timeout: Duration
+    ) async -> EngineElementRead?
 
     /// The page's current addressable box for **one** element handle, or `nil` if it could not be read.
     ///
@@ -266,7 +279,6 @@ public protocol EngineTab: AnyObject, Identifiable {
     func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText?
     func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
     func requestDOMOutline(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
-    func requestElementHandles(frameID: String?, maxHandles: Int, timeout: Duration) async -> EngineElementHandles?
     func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport?
     func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
     func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport?
@@ -365,12 +377,30 @@ public struct EnginePageCapture: Sendable, Equatable {
     public var capturedHeight: Int?
     /// Whether the document was taller than the capture.
     public var isTruncated: Bool
+    /// The size of the captured area in **CSS pixels**, before any downscale or device scale.
+    ///
+    /// This is what maps the returned image back to the page's own coordinate space: a pixel in the
+    /// image is `cssWidth / pixelWidth` CSS points. For a **viewport** capture that is the point
+    /// `click_at` and `element_at_point` take; for a **full-page** capture the height is the
+    /// document's, so y is document-relative rather than a viewport point (`FIELD-NOTES-10.md` §2).
+    /// Optional so a backend that cannot measure it says so instead of reporting a plausible zero.
+    public var cssWidth: Int?
+    public var cssHeight: Int?
 
-    public init(png: Data, pageHeight: Int? = nil, capturedHeight: Int? = nil, isTruncated: Bool = false) {
+    public init(
+        png: Data,
+        pageHeight: Int? = nil,
+        capturedHeight: Int? = nil,
+        isTruncated: Bool = false,
+        cssWidth: Int? = nil,
+        cssHeight: Int? = nil
+    ) {
         self.png = png
         self.pageHeight = pageHeight
         self.capturedHeight = capturedHeight
         self.isTruncated = isTruncated
+        self.cssWidth = cssWidth
+        self.cssHeight = cssHeight
     }
 }
 
@@ -421,14 +451,6 @@ extension EngineTab {
     /// Default: **this backend cannot outline a document**, and says so by returning `nil`.
     public func requestDOMOutline(maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? { nil }
 
-    /// Default: **this backend cannot list a page's elements**, and says so by returning `nil`.
-    ///
-    /// A default rather than a requirement, for the same reason the two reads above have one: a backend
-    /// with no way to answer should not have to write a method that lies, and every existing conformer —
-    /// including the test double — keeps compiling while being honest about what it can do. The CEF
-    /// backend overrides it; see `CefEngineTab`.
-    public func requestElementHandles(maxHandles: Int, timeout: Duration) async -> EngineElementHandles? { nil }
-
     /// Default: **this backend cannot re-derive an element's box**, and says so by returning `nil`.
     ///
     /// A default rather than a requirement, for exactly the reason the three reads above have one: a
@@ -477,10 +499,14 @@ extension EngineTab {
         return await requestDOMOutline(maxNodes: maxNodes, timeout: timeout)
     }
 
-    public func requestElementHandles(frameID: String?, maxHandles: Int, timeout: Duration) async -> EngineElementHandles? {
-        guard frameID == nil else { return nil }
-        return await requestElementHandles(maxHandles: maxHandles, timeout: timeout)
-    }
+    /// Default: **this backend cannot read a page's addressable elements**, and says so by returning
+    /// `nil`. A backend that can read them implements the query; one that can read the interactive
+    /// list but not scope it returns `.unsupported` for a `.matching` query. Both facts are in the
+    /// return type, so no capability flag is needed.
+    public func requestElementHandles(
+        _ query: EngineElementQuery,
+        timeout: Duration
+    ) async -> EngineElementRead? { nil }
 
     public func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {
         guard frameID == nil else { return nil }
@@ -868,8 +894,50 @@ public struct EngineDistilledDOMReport: Sendable, Equatable {
     }
 }
 
+/// What an element read should enumerate.
+///
+/// `interactive` is the page's links, buttons, fields and interactive roles. `matching` replaces that
+/// selector with the caller's, so a plain-text row (a file listing's `<strong>`) becomes addressable
+/// — one handle per visible match (`FIELD-NOTES-10.md` §1, `FIELD-NOTES-8.md` N8).
+public enum EngineElementScope: Sendable, Equatable {
+    case interactive
+    case matching(String)
+}
+
+/// One element read's inputs: the frame, what to enumerate, and the element bound.
+///
+/// A value rather than four positional overloads. The three travel together at every call site, and
+/// every future axis should widen this type rather than adding another method to the seam.
+public struct EngineElementQuery: Sendable, Equatable {
+    public var frameID: String?
+    public var scope: EngineElementScope
+    public var maxHandles: Int
+
+    public init(
+        frameID: String? = nil,
+        scope: EngineElementScope = .interactive,
+        maxHandles: Int
+    ) {
+        self.frameID = frameID
+        self.scope = scope
+        self.maxHandles = maxHandles
+    }
+}
+
+/// The answer to an element read.
+///
+/// `nil` from ``EngineTab/requestElementHandles(_:timeout:)`` is "the page did not answer". This type
+/// separates the two successful-or-refused answers the old optional return conflated:
+/// `.handles` is the page's list, and `.unsupported` is a **capability** answer — the backend can read
+/// the interactive list but cannot enumerate a selector's matches. A capability boolean used to exist
+/// to make that distinction; the return type now makes it.
+public enum EngineElementRead: Sendable, Equatable {
+    case handles(EngineElementHandles)
+    case unsupported
+}
+
 /// What a page said about the elements an agent can act on, via
-/// ``EngineTab/requestElementHandles(maxHandles:timeout:)``.
+/// ``EngineTab/requestElementHandles(_:timeout:)``.
 ///
 /// The counterpart of ``EngineDistilledDOM`` for *acting* rather than reading: where that carries the
 /// page's shape, this carries the elements a caller could click or type into, each with the handle the
@@ -902,14 +970,36 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
         /// The frame that owns this handle, stamped by the engine. `nil` means the top document.
         public var frameID: String?
         public var nativeControl: String?
+        /// The element's tag and its own `id`/`name` attributes, when it has them.
+        ///
+        /// Identity rather than a promise of a stable CSS selector: a page may have no id at all, and a
+        /// selector built from a class can match a different row after a re-sort. These are what let a
+        /// caller correlate a handle with the `get_dom_outline` node it came from — and, for a repeated
+        /// table row, tell one row's handle from its neighbour's (`FIELD-NOTES-8.md` N7).
+        public var tag: String?
+        public var id: String?
+        public var name: String?
 
-        public init(handle: String, role: String, text: String, box: Box?, frameID: String? = nil, nativeControl: String? = nil) {
+        public init(
+            handle: String,
+            role: String,
+            text: String,
+            box: Box?,
+            frameID: String? = nil,
+            nativeControl: String? = nil,
+            tag: String? = nil,
+            id: String? = nil,
+            name: String? = nil
+        ) {
             self.handle = handle
             self.role = role
             self.text = text
             self.box = box
             self.frameID = frameID
             self.nativeControl = nativeControl
+            self.tag = tag
+            self.id = id
+            self.name = name
         }
     }
 
@@ -937,15 +1027,32 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
     /// Reported by the *page's own script*, which is the only place that can know: the bound is applied
     /// where the DOM is walked, and nothing above the script ever sees the elements it declined to read.
     public var isTruncated: Bool
+    /// Whether the caller's `scope` was not valid CSS, so the page matched nothing **because the
+    /// selector was wrong** rather than because nothing matched.
+    ///
+    /// A distinct fact from an empty list: one asks the caller to fix its selector and the other says
+    /// the document has no such node. Absent in an older report decodes as `false`, which is the same
+    /// answer as "reported valid" — a report that says nothing about a scope is not a selector failure.
+    public var invalidSelector: Bool
 
-    public init(elements: [Element], isTruncated: Bool) {
+    public init(elements: [Element], isTruncated: Bool, invalidSelector: Bool = false) {
         self.elements = elements
         self.isTruncated = isTruncated
+        self.invalidSelector = invalidSelector
     }
 
     enum CodingKeys: String, CodingKey {
         case elements
         case isTruncated = "is_truncated"
+        case invalidSelector = "invalid_selector"
+    }
+
+    /// Hand-written so the additive `invalid_selector` key does not make an older report fatal.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        elements = try container.decode([Element].self, forKey: .elements)
+        isTruncated = try container.decode(Bool.self, forKey: .isTruncated)
+        invalidSelector = try container.decodeIfPresent(Bool.self, forKey: .invalidSelector) ?? false
     }
 }
 

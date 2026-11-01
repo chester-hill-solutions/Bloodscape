@@ -135,6 +135,12 @@ both — because requiring `tb_` alone would make a restored tab unaddressable, 
 is exactly the one an agent most wants to inspect. (Earlier revisions of this document said
 `tab_id tb_…`; the model settled on `SidebarItem`, so the code is right and the doc was wrong.)
 
+The surface canonicalises a live `tb_…` to the matching `si_…` once, at the tool's entry, before
+any acting or reading seam resolves it. That is what makes the handle every schema advertises work
+for `set_zoom`, `set_pane_width`, `get_page_text` and the rest, rather than only for the snapshot
+reads. A handle that no longer maps is left alone and fails later under its own name — never
+guessed into a live tab (`FIELD-NOTES-9.md` §4).
+
 On top of IDs, **three ways to reach page content**, in increasing cost:
 
 1. **`distilled_dom`** — server-side readability-style extraction to clean text/markdown.
@@ -375,6 +381,15 @@ success, on a failed command, and on timeout. The result reports `page_height` (
 image, so a tall page may be downscaled while saying its source was taller. Captures are serialized per
 tab so two calls cannot interleave overrides.
 
+The result also reports `css_width`/`css_height` when the engine measured them: the captured area in
+**CSS pixels**. For a viewport capture that is the view the image covers, and a page point converts
+with `css_width / width` (and `css_height / height`) — the content starts at the image's origin, so a
+classic scrollbar gutter on the right only occupies the image's last few pixels, not a coordinate
+offset. For a full-page capture the height is the **document's**, so y is document-relative and is not
+a `click_at` point; x still converts. Treating a viewport screenshot pixel as a `click_at` point is
+wrong by exactly that ratio — measured in `FIELD-NOTES-10.md` §2, where a click derived from a
+1 200-pixel image landed on the pane's right rail instead of the row.
+
 Three things about it are deliberate:
 
 - **Pixels are page content.** Every pixel was chosen by the page, so the envelope is
@@ -403,6 +418,20 @@ selector can name — so without an outline an agent can see a control and still
 Read once, derive a selector, then act with `wait_for_selector` → `click` **by handle**: no coordinates,
 no guessing.
 
+A repeated row is the case that needs the batch form. `get_element_handles` takes an optional `selector`:
+when present, **every visible element the selector matches** becomes addressable, including a plain-text
+row with no interactive role (a file listing's `<strong>`, a report table's cell). One call returns one
+handle per row, and each element reports its `tag` and its own `id`/`name` where it has them, so a
+duplicate label can be told apart by identity rather than by position. An invalid selector is refused as
+`invalidSelector`, never reported as an empty page. Handles still hold only while the DOM does: a
+re-sort or re-render means re-read, never reuse a cached point (`FIELD-NOTES-10.md` §6).
+
+**Two box spaces, and they are not interchangeable.** `get_dom_outline` reports the page's own geometry
+in **CSS pixels**; `get_element_handles` and `element_at_point` report **native view** points after the
+page zoom, because that is the space a handle click is delivered in. At 100% they are equal; at any other
+zoom they differ by the zoom factor. Use an outline box to *build a selector*, not as a `click_at` point:
+`click_at` takes CSS pixels, while a handle read's box is already native.
+
 Like every other read it carries `provenance: pageContent` and is gated by `read:page`.
 
 **A field reports its value.** `get_element_handles` reports a form control's *current value* as its
@@ -427,7 +456,10 @@ a click can reach it. Two verbs cover exactly that shape:
   or the site's framework state; use a fresh page read to check website persistence.
   `verified: false` means the read-back did not match and the caller must not claim otherwise. Password, file,
   button-like and `contenteditable` fields are refused. The value is capped at 256 KiB and refused
-  before the page is touched if larger.
+  before the page is touched if larger. On a `<select>`, a value **no option holds** is refused before
+  the control is touched: writing it would leave the select with no selection and the page would post
+  back an empty field (`FIELD-NOTES-9.md` §2). Use `select_option` with the visible label for a choice
+  a person would recognise.
 - The audit record for `set_field` carries the selector and a **SHA-256 of the value**, never the
   value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
   are interpolated, so this is not a JavaScript execution verb by another name.
@@ -1122,6 +1154,13 @@ still a page-written title and a page-chosen URL, and a download carries a page-
 plus a `Content-Disposition` filename — the very value `DownloadDestination` exists to sanitise
 because it is attacker-controlled. Storage does not launder provenance, and the reason to ship the
 envelope with the *first* tool is that retrofitting provenance onto a bare string is impossible.
+
+`list_downloads` is **profile-scoped**, the same rule as `search_history` (SR-9): a download started
+from a person's shared tab is written under that person's profile and is not returned to the session,
+even though the session's own click started it. That is a refusal to enumerate someone else's files,
+not a failure to notice the download — the person's Downloads panel still shows it. A session that
+needs a file from a shared tab should ask the person to hand it over rather than assume an empty
+`list_downloads` means nothing was written (`FIELD-NOTES-10.md` §4).
 
 What this slice **does** include beyond the tools themselves: the **L0 policy engine and the L4 audit
 log**, enforced on the stdio path. A call naming a profile other than the session's is denied and
