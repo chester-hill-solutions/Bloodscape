@@ -651,6 +651,16 @@ struct CooperationSection: View {
                 .padding(.vertical, 1)
                 .background(row.state.tint.opacity(0.12), in: Capsule())
 
+            if controller.agentActivity.sessions.count > 1,
+               let sessionID = row.sessionID,
+               !controller.agentSessionName(for: sessionID).isEmpty {
+                Text(controller.agentSessionName(for: sessionID))
+                    .font(.system(size: 9))
+                    .foregroundStyle(ChromeColors.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
             Spacer(minLength: 2)
 
             tabMenu(row)
