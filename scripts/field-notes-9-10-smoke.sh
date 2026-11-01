@@ -55,6 +55,8 @@ cat >"$FIXTURE/index.html" <<'HTML'
     <strong class="row" id="row-3" name="gamma">Notes.docx</strong>
   </div>
   <input id="clicked" value="none">
+  <input id="shortcut" placeholder="shortcut target">
+  <input id="keymark" value="none">
   <select id="q">
     <option value="111">Question A</option>
     <option value="222" selected>Question B</option>
@@ -65,6 +67,10 @@ cat >"$FIXTURE/index.html" <<'HTML'
       row.addEventListener('click', function () {
         document.getElementById('clicked').value = row.id;
       });
+    });
+    document.getElementById('shortcut').addEventListener('keydown', function (event) {
+      document.getElementById('keymark').value =
+        String(event.key) + '|' + String(event.metaKey) + '|' + String(event.altKey);
     });
   </script>
 </body>
@@ -194,6 +200,16 @@ written = call("set_field", tab_id=tab, selector="#q", value="111")
 assert written.get("verified") is True, written
 assert call("get_field", tab_id=tab, selector="#q").get("selected") == ["111"]
 print("   a matching select value still writes and verifies")
+
+# A site shortcut: the page must see the character AND the modifiers.
+handles = call("get_element_handles", tab_id=tab, max_handles=100)
+shortcut = next(element for element in handles["elements"] if element.get("id") == "shortcut")
+pressed = call("press_key", tab_id=tab, handle=shortcut["handle"], key="e", modifiers="cmd")
+assert "__error__" not in pressed, pressed
+time.sleep(0.4)
+mark = call("get_field", tab_id=tab, selector="#keymark")
+assert mark.get("value") == "e|true|false", mark
+print("   press_key delivered e with meta to the page")
 
 # 3. The screenshot reports the CSS area, and both conversions hold at a non-default zoom.
 call("set_zoom", tab_id=tab, level=1)  # 1.2x, so CSS and native points must differ

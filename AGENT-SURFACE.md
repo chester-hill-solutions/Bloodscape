@@ -1439,12 +1439,14 @@ had already drifted: a session could read, click and type on a shared tab and wa
 `fill`, `press_key` and `scroll` complement click and typing. `press_key` takes one named key
 (`Enter`, `Tab`, `Escape`, `Backspace`, arrows, `Home`, `End`, `PageUp`, `PageDown`) or one printable
 character, plus optional `modifiers` (`cmd`, `shift`, `option`, `control`; `command`/`alt`/`ctrl`
-aliases are accepted). A site shortcut is therefore expressible: `⌥⌘E` is `key: "e"`,
-`modifiers: "option,cmd"`. An unknown modifier, or a backend that cannot send modifiers, is refused
-rather than sent unmodified. Browser-owned text insertion uses a fixed in-process `Input.insertText`
-call and never exposes arbitrary DevTools methods, JavaScript, a CDP listener, the system clipboard,
-or native window focus. A tool's acknowledgment reports input submitted, not proof that an external
-website completed a transaction.
+aliases are accepted). A site shortcut is therefore expressible: `⌘E` is `key: "e"`,
+`modifiers: "cmd"`. An Option combination that macOS treats as a dead key can reach the page as
+`key: "Dead"` — the modifiers are still on the event, so a site that checks `code`/`metaKey`/`altKey`
+works while one that checks only `key` may not. An unknown modifier, or a backend that cannot send
+modifiers, is refused rather than sent unmodified. Browser-owned text insertion uses a fixed
+in-process `Input.insertText` call and never exposes arbitrary DevTools methods, JavaScript, a CDP
+listener, the system clipboard, or native window focus. A tool's acknowledgment reports input
+submitted, not proof that an external website completed a transaction.
 
 **Point addressing is what makes an arbitrary surface reachable.** Handle addressing depends on the
 page offering elements as handles — links, buttons, fields — and a canvas application (design editor,

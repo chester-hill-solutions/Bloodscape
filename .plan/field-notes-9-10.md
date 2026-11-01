@@ -76,11 +76,13 @@ The three reachability gaps left open above are closed or measured:
 - **Identity survives a pane rearrange.** `AgentPageActionTests` now asserts that
   `set_pane_width` leaves every durable `si_…` id unchanged. The field note's lost id was therefore a
   stale client/handle, not a model re-mint; the alias canonicalisation remains the caller rule.
-- **`press_key` takes modifiers and single-character keys.** `⌥⌘E` is `key: "e"`,
-  `modifiers: "option,cmd"`; named keys accept modifiers too (`Shift+Tab`). Unknown modifiers are
-  refused by the catalogue and again by the controller; a backend that cannot send modifiers throws
-  `unsupported` rather than silently sending the unmodified key. Tests: `CooperationTransportTests`
-  (validation) and `AgentPageActionTests` (the event carries the character, native code and flags).
+- **`press_key` takes modifiers and single-character keys.** `⌘E` is `key: "e"`, `modifiers: "cmd"`;
+  named keys accept modifiers too (`Shift+Tab`). An Option combination macOS treats as a dead key can
+  reach the page as `key: "Dead"` — the modifiers are still delivered, which the live smoke checks
+  with `e|true|false` for Cmd+E. Unknown modifiers are refused by the catalogue and again by the
+  controller; a backend that cannot send modifiers throws `unsupported` rather than silently sending
+  the unmodified key. Tests: `CooperationTransportTests` (validation), `AgentPageActionTests` (the
+  event carries the character, native code and flags), and `field-notes-9-10-smoke.sh` (real CEF).
 
 
 ## Structure pass

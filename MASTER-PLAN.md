@@ -493,9 +493,11 @@ Four gaps from the session-9/10 list, plus the ordinary download path:
   `is_loading: false, progress: 1`. A later successful read clears it.
 - **Identity survives a pane rearrange.** `AgentPageActionTests` pins `set_pane_width` against every
   durable `si_…` id; the field note's lost id was a stale client, not a model re-mint.
-- **`press_key` takes modifiers and single-character keys.** `⌥⌘E` is `key: "e"`,
-  `modifiers: "option,cmd"`; named keys accept modifiers too. Unknown modifiers are refused, and a
-  backend that cannot send them throws `unsupported` rather than sending the unmodified key.
+- **`press_key` takes modifiers and single-character keys.** `⌘E` is `key: "e"`, `modifiers: "cmd"`;
+  named keys accept modifiers too. An Option combination macOS treats as a dead key can reach the page
+  as `key: "Dead"`, with the modifiers still delivered; the live smoke checks Cmd+E end to end.
+  Unknown modifiers are refused, and a backend that cannot send them throws `unsupported` rather than
+  sending the unmodified key.
 - **The ordinary download path is measured.** `scripts/download-smoke.sh` (debug bundle) proves a
   `Content-Disposition` attachment and a blob `download="photo.jpg"` both land under their chosen
   names with no Chromium temp sibling. The Drive `.com.chesterhillsolutions.crabscape.*` file is
