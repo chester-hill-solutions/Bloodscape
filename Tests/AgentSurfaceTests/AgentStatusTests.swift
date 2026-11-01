@@ -47,12 +47,14 @@ final class AgentStatusTests: XCTestCase {
     private func sampleStatus(
         socketPath: String = "/tmp/crab/agent.sock",
         client: AgentStatus.StdioClient? = nil,
+        clients: [AgentStatus.StdioClient] = [],
         hostPID: Int32 = getpid()
     ) -> AgentStatus {
         AgentStatus(
             host: .init(pid: hostPID, startedAt: hostStart),
             listener: .init(state: "listening", socketPath: socketPath, mode: "0600", inode: 42),
             stdioClient: client,
+            stdioClients: clients,
             http: .init(listening: false, port: 0, sessions: []),
             cdp: .init(enabled: false, address: "", port: 0)
         )
@@ -110,24 +112,25 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertTrue(text.contains("health:    healthy"))
         XCTAssertTrue(text.contains("browser:   running, pid \(getpid())"))
         XCTAssertTrue(text.contains("socket:    /tmp/crab/agent.sock — mode 0600"))
-        XCTAssertTrue(text.contains("client:    none"))
+        XCTAssertTrue(text.contains("clients:    none"))
         XCTAssertTrue(text.contains("cdp:       off"))
         XCTAssertFalse(text.contains("repair:"), "a healthy status does not need a repair line")
     }
 
-    func testStatusTextNamesTheHolderAndTheCDPPort() {
+    func testStatusTextNamesTheClientsAndTheCDPPort() {
         let discovery = AgentSurfaceDiscovery(
             cdpAddress: "127.0.0.1", cdpPort: 56_457,
             mcpSocketPath: "/tmp/crab/agent.sock", pid: getpid(), startedAt: hostStart
         )
         var status = sampleStatus(client: sampleClient())
         status.cdp = .init(enabled: true, address: "127.0.0.1", port: 56_457)
-        let text = report(health: .contended, status: status, discovery: discovery)
+        let text = report(health: .healthy, status: status, discovery: discovery)
             .statusText(now: hostStart.addingTimeInterval(120))
 
-        XCTAssertTrue(text.contains("client:    crab repl, pid 86659"))
+        XCTAssertTrue(text.contains("clients:    1/4"))
+        XCTAssertTrue(text.contains("crab repl, pid 86659"))
         XCTAssertTrue(text.contains("cdp:       on 127.0.0.1:56457"))
-        XCTAssertTrue(text.contains("repair:"))
+        XCTAssertFalse(text.contains("repair:"))
     }
 
     func testStatusTextNamesAReadOnlyObserverBesideTheWriter() {
@@ -138,12 +141,14 @@ final class AgentStatusTests: XCTestCase {
             pid: getpid(), startedAt: hostStart
         )
         var status = sampleStatus(client: sampleClient())
-        status.readOnlyClient = sampleClient()
+        status.readOnlyClients = [sampleClient()]
+        status.readOnlyClient = status.readOnlyClients.first
         let text = report(health: .healthy, status: status, discovery: discovery)
             .statusText(now: hostStart.addingTimeInterval(120))
 
-        XCTAssertTrue(text.contains("client:    crab repl, pid 86659"))
-        XCTAssertTrue(text.contains("reader:    crab repl, pid 86659"))
+        XCTAssertTrue(text.contains("clients:    1/4"))
+        XCTAssertTrue(text.contains("readers:    1/4"))
+        XCTAssertTrue(text.contains("crab repl, pid 86659"))
     }
 
     func testStatusTextDistinguishesNoBrowserFromStale() {
@@ -219,8 +224,42 @@ final class AgentStatusTests: XCTestCase {
         try Data(json.utf8).write(to: url)
         let loaded = try XCTUnwrap(AgentStatus.load(from: url))
         XCTAssertNil(loaded.stdioClient)
+        XCTAssertTrue(loaded.stdioClients.isEmpty)
         XCTAssertFalse(loaded.http.listening)
         XCTAssertFalse(loaded.cdp.enabled)
+    }
+
+    /// Multiple clients round-trip, and a legacy record with only the singular key projects into the
+    /// array so a newer reader sees the same client an older writer meant.
+    func testMultipleClientsRoundTripAndLegacySingularStillDecodes() throws {
+        let directory = temporaryDirectory()
+        let url = directory.appendingPathComponent(AgentStatus.fileName)
+        var second = sampleClient()
+        second.sessionID = "as_def"
+        second.name = "Claude Desktop"
+        second.peerPid = 99_001
+        try sampleStatus(clients: [sampleClient(), second]).save(to: url)
+        let loaded = try XCTUnwrap(AgentStatus.load(from: url))
+        XCTAssertEqual(loaded.stdioClients.map(\.name), ["crab repl", "Claude Desktop"])
+        XCTAssertEqual(loaded.stdioClient?.name, "crab repl")
+        XCTAssertEqual(loaded.stdioCapacity, 4)
+
+        let legacy = """
+            {
+              "schema_version": 1,
+              "host": { "pid": \(getpid()), "started_at": "2023-11-14T22:13:20Z" },
+              "listener": { "state": "listening", "socket_path": "/tmp/a.sock", "mode": "0600" },
+              "stdio_client": {
+                "session_id": "as_abc", "name": "crab repl", "transport": "stdio",
+                "peer_pid": 86659, "connected_at": "2023-11-14T22:13:20Z",
+                "capabilities": [], "read_only": false
+              }
+            }
+            """
+        try Data(legacy.utf8).write(to: url)
+        let old = try XCTUnwrap(AgentStatus.load(from: url))
+        XCTAssertEqual(old.stdioClients.map(\.sessionID), ["as_abc"])
+        XCTAssertEqual(old.stdioClient?.sessionID, "as_abc")
     }
 
     // MARK: Display rules
@@ -244,30 +283,47 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertEqual(AgentStatus.ageDescription(from: now.addingTimeInterval(-90), to: now), "1m ago")
     }
 
-    // MARK: Refusal
+    // MARK: Capacity refusal
 
-    func testHolderRefusalNamesTheHolderAndTheRepair() throws {
+    func testCapacityRefusalNamesEveryClientAndTheRepair() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let status = sampleStatus(client: sampleClient(connectedAt: now.addingTimeInterval(-18 * 3600 - 22 * 60)))
-        let message = try XCTUnwrap(
-            status.holderRefusalMessage(socketPath: "/tmp/crab/agent.sock", now: now)
+        var second = sampleClient()
+        second.sessionID = "as_def"
+        second.name = "Claude Desktop"
+        second.peerPid = 99_001
+        let status = sampleStatus(
+            clients: [
+                sampleClient(connectedAt: now.addingTimeInterval(-18 * 3600 - 22 * 60)),
+                second,
+            ]
         )
+        var atCapacity = status
+        atCapacity.stdioCapacity = 2
+        let message = try XCTUnwrap(
+            atCapacity.capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock", now: now)
+        )
+        XCTAssertTrue(message.contains("serves 2 agents (capacity 2)"), message)
         XCTAssertTrue(message.contains("crab repl"), message)
-        XCTAssertTrue(message.contains("pid 86659"), message)
+        XCTAssertTrue(message.contains("Claude Desktop"), message)
         XCTAssertTrue(message.contains("18h 22m ago"), message)
-        XCTAssertTrue(message.contains("crab doctor --reclaim"), message)
+        XCTAssertTrue(message.contains("crab doctor --reclaim --all"), message)
         XCTAssertTrue(message.contains("/tmp/crab/agent.sock"), message)
     }
 
-    func testHolderRefusalIsSilentWithoutAHolder() {
-        XCTAssertNil(sampleStatus().holderRefusalMessage(socketPath: "/tmp/crab/agent.sock"))
+    func testCapacityRefusalIsSilentWithRoom() {
+        XCTAssertNil(sampleStatus().capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock"))
+        XCTAssertNil(
+            sampleStatus(client: sampleClient()).capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock"),
+            "one client in a four-slot socket is not a refusal"
+        )
     }
 
     /// A snapshot from a previous launch must not accuse a process that is not holding this socket.
-    func testHolderRefusalRefusesAStaleSnapshot() {
-        let status = sampleStatus(client: sampleClient(), hostPID: 111)
+    func testCapacityRefusalRefusesAStaleSnapshot() {
+        var status = sampleStatus(client: sampleClient(), hostPID: 111)
+        status.stdioCapacity = 1
         XCTAssertNil(
-            status.holderRefusalMessage(socketPath: "/tmp/crab/agent.sock", expectedHostPID: 222)
+            status.capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock", expectedHostPID: 222)
         )
     }
 
@@ -279,6 +335,17 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertTrue(target.isReclaimable)
         XCTAssertEqual(target.pid, 86_659)
         XCTAssertEqual(target.name, "crab repl")
+    }
+
+    func testReclaimTargetsEveryWriter() {
+        var second = sampleClient()
+        second.sessionID = "as_def"
+        second.name = "Claude Desktop"
+        second.peerPid = 99_001
+        let status = sampleStatus(clients: [sampleClient(), second])
+        let targets = status.reclaimTargets(callerPID: 1)
+        XCTAssertEqual(targets.map(\.pid), [86_659, 99_001])
+        XCTAssertEqual(targets.map(\.name), ["crab repl", "Claude Desktop"])
     }
 
     func testReclaimRefusesAnUnconfirmedExecutable() {
@@ -358,11 +425,11 @@ final class AgentStatusTests: XCTestCase {
         )
         XCTAssertEqual(report.health, .healthy)
         XCTAssertEqual(report.exitCode, 0)
-        XCTAssertTrue(report.text().contains("client:    none"))
+        XCTAssertTrue(report.text().contains("clients:    none"))
         XCTAssertTrue(report.text().contains("repair:    none"))
     }
 
-    func testDoctorReportsContendedWithTheHolderNamed() throws {
+    func testDoctorIsHealthyWithClientsBelowCapacity() throws {
         let directory = temporaryDirectory()
         let socketPath = directory.appendingPathComponent("agent.sock").path
         let discovery = fixtureDiscovery(socketPath: socketPath)
@@ -375,12 +442,31 @@ final class AgentStatusTests: XCTestCase {
         let report = AgentDoctorReport.inspect(
             discoveryURL: urls.discoveryURL, statusURL: urls.statusURL
         )
+        XCTAssertEqual(report.health, .healthy)
+        XCTAssertEqual(report.exitCode, 0)
+        let text = report.text()
+        XCTAssertTrue(text.contains("clients:    1/4"), text)
+        XCTAssertTrue(text.contains("crab repl"), text)
+        XCTAssertTrue(text.contains("pid 86659"), text)
+    }
+
+    func testDoctorReportsContendedAtCapacity() throws {
+        let directory = temporaryDirectory()
+        let socketPath = directory.appendingPathComponent("agent.sock").path
+        let discovery = fixtureDiscovery(socketPath: socketPath)
+        var status = sampleStatus(socketPath: socketPath, client: sampleClient())
+        status.stdioCapacity = 1
+        let urls = try writeFixture(directory: directory, discovery: discovery, status: status)
+
+        let report = AgentDoctorReport.inspect(
+            discoveryURL: urls.discoveryURL, statusURL: urls.statusURL
+        )
         XCTAssertEqual(report.health, .contended)
         XCTAssertEqual(report.exitCode, 2)
         let text = report.text()
         XCTAssertTrue(text.contains("crab repl"), text)
-        XCTAssertTrue(text.contains("pid 86659"), text)
-        XCTAssertTrue(text.contains("crab doctor --reclaim"), text)
+        XCTAssertTrue(text.contains("already serves 1 agents"), text)
+        XCTAssertTrue(text.contains("--reclaim --all"), text)
     }
 
     func testDoctorReportsNoBrowserWhenDiscoveryIsMissing() {
@@ -442,9 +528,14 @@ final class AgentStatusTests: XCTestCase {
         let object = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: data) as? [String: Any]
         )
-        XCTAssertEqual(object["health"] as? String, "contended")
-        XCTAssertEqual(object["exit_code"] as? Int, 2)
-        XCTAssertEqual((object["client"] as? [String: Any])?["pid"] as? Int, 86_659)
+        XCTAssertEqual(object["health"] as? String, "healthy")
+        XCTAssertEqual(object["exit_code"] as? Int, 0)
+        let clients = try XCTUnwrap(object["clients"] as? [[String: Any]])
+        XCTAssertEqual(clients.first?["pid"] as? Int, 86_659)
+        XCTAssertEqual(
+            (object["client"] as? [String: Any])?["pid"] as? Int, 86_659,
+            "the singular key remains the v1 projection of the first client"
+        )
         XCTAssertEqual((object["socket"] as? [String: Any])?["mode"] as? String, "0600")
     }
 
@@ -525,10 +616,68 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertTrue(cleared, "a disconnect must remove the holder from the status record")
     }
 
-    /// FIELD-NOTES-7 N3: the actual stdio bridge must distinguish a held writer slot from a crash.
-    /// Keep stdin open throughout: EOF would make the bridge exit before observing the refusal.
-    private func refusedBridge(staleLaunch: Bool = false, bufferedHandshake: Bool = false,
-                               binary: String = "crab-mcp", arguments: [String] = []) async throws
+    /// Two clients coexist in the status record, and losing one leaves the other. This is the host
+    /// half of "multiple agents at the same time"; the CLI test below drives the transport half.
+    func testTheHostPublishesTwoClientsAndKeepsOneAfterTheOtherLeaves() async throws {
+        let directory = temporaryDirectory()
+        let socketPath = "/tmp/crab-multi-\(UUID().uuidString.prefix(8)).sock"
+        let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
+        let state = makeState(directory: directory)
+        let host = AgentSurfaceHost(
+            configuration: .init(
+                supportDirectory: directory,
+                socketPath: socketPath,
+                waitForCDPPort: false
+            ),
+            stateProvider: { state }
+        )
+        host.start()
+        defer {
+            host.stop()
+            try? FileManager.default.removeItem(atPath: socketPath)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        func connect(_ name: String) throws -> UnixSocketChannel {
+            let channel = try UnixSocketListener.connect(
+                path: socketPath, queue: DispatchQueue(label: "crab.test.multi-\(name)")
+            )
+            channel.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"\#(name)"}}}"#)
+            return channel
+        }
+        let first = try connect("crab repl")
+        let second = try connect("Claude Desktop")
+        defer { first.close(); second.close() }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        var names: Set<String> = []
+        while clock.now < deadline {
+            if let status = AgentStatus.load(from: statusURL), status.stdioClients.count == 2 {
+                names = Set(status.stdioClients.compactMap(\.name))
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(names, ["crab repl", "Claude Desktop"])
+
+        first.close()
+        let clearDeadline = clock.now.advanced(by: .seconds(5))
+        var survived: Set<String> = []
+        while clock.now < clearDeadline {
+            if let status = AgentStatus.load(from: statusURL), status.stdioClients.count == 1 {
+                survived = Set(status.stdioClients.compactMap(\.name))
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(survived, ["Claude Desktop"], "one client leaving must not evict the other")
+    }
+
+    /// Starts a host with every writer slot filled, then runs a real `crab-mcp` bridge against it.
+    /// With `staleLaunch`, the bridge's support directory holds a status record from another launch,
+    /// so a capacity close must fall back to the generic message rather than naming live clients.
+    private func bridgeAtCapacity(staleLaunch: Bool = false) async throws
         -> (code: Int32, error: String, output: Data) {
         let directory = temporaryDirectory()
         let socketPath = "/tmp/crab-bridge-\(UUID().uuidString.prefix(8)).sock"
@@ -541,16 +690,22 @@ final class AgentStatusTests: XCTestCase {
             try? FileManager.default.removeItem(atPath: socketPath)
             try? FileManager.default.removeItem(at: directory)
         }
-        let holder = try UnixSocketListener.connect(path: socketPath,
-            queue: DispatchQueue(label: "crab.test.bridge-holder"))
-        defer { holder.close() }
-        holder.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab repl"}}}"#)
+        var holders: [UnixSocketChannel] = []
+        defer { holders.forEach { $0.close() } }
+        for index in 0..<AgentSurfaceHost.maximumStdioClients {
+            let holder = try UnixSocketListener.connect(path: socketPath,
+                queue: DispatchQueue(label: "crab.test.bridge-holder-\(index)"))
+            holder.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab repl"}}}"#)
+            holders.append(holder)
+        }
         let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
         let deadline = ContinuousClock.now + .seconds(5)
-        while AgentStatus.load(from: statusURL)?.stdioClient?.name != "crab repl", ContinuousClock.now < deadline {
+        while (AgentStatus.load(from: statusURL)?.stdioClients.count ?? 0) < AgentSurfaceHost.maximumStdioClients,
+              ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(AgentStatus.load(from: statusURL)?.stdioClient?.name, "crab repl")
+        XCTAssertEqual(AgentStatus.load(from: statusURL)?.stdioClients.count,
+                       AgentSurfaceHost.maximumStdioClients)
 
         var bridgeDirectory = directory
         if staleLaunch {
@@ -565,8 +720,7 @@ final class AgentStatusTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let process = Process()
-        process.executableURL = root.appendingPathComponent(".build/debug/" + binary)
-        process.arguments = arguments
+        process.executableURL = root.appendingPathComponent(".build/debug/crab-mcp")
         var environment = ProcessInfo.processInfo.environment
         environment["CRAB_SUPPORT_DIR"] = bridgeDirectory.path
         process.environment = environment
@@ -574,22 +728,18 @@ final class AgentStatusTests: XCTestCase {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = errors
-        if bufferedHandshake {
-            try input.fileHandleForWriting.write(contentsOf: Data(
-                #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"second host"}}}"#.utf8) + Data([10]))
-        }
         try process.run()
         defer {
             try? input.fileHandleForWriting.close()
             if process.isRunning { process.terminate() }
         }
-        // The host refuses on accept, before an initialize request is needed.
+        // The host refuses at accept, before an initialize request is needed.
         let exitDeadline = ContinuousClock.now + .seconds(5)
         while process.isRunning, ContinuousClock.now < exitDeadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         guard !process.isRunning else {
-            XCTFail("The refused bridge did not exit")
+            XCTFail("The capacity-refused bridge did not exit")
             throw NSError(domain: "MCPBridgeTest", code: 1)
         }
         return (process.terminationStatus,
@@ -597,27 +747,71 @@ final class AgentStatusTests: XCTestCase {
             output.fileHandleForReading.readDataToEndOfFile())
     }
 
-    func testMCPBridgeNamesTheSocketHolder() async throws {
-        let result = try await refusedBridge()
+    func testMCPBridgeIsRefusedAtCapacityAndNamesTheClients() async throws {
+        let result = try await bridgeAtCapacity()
         XCTAssertEqual(result.code, 2, result.error)
-        XCTAssertTrue(result.error.contains("already serving another client: crab repl, pid \(getpid())"), result.error)
-        XCTAssertTrue(result.error.contains("crab doctor --reclaim"), result.error)
+        XCTAssertTrue(
+            result.error.contains("already serves \(AgentSurfaceHost.maximumStdioClients) agents "
+                + "(capacity \(AgentSurfaceHost.maximumStdioClients))"),
+            result.error
+        )
+        XCTAssertTrue(result.error.contains("crab repl"), result.error)
         XCTAssertTrue(result.output.isEmpty, "Diagnostics must not pollute the protocol stream")
     }
 
-    func testMCPBridgeRefusalWithBufferedHandshake() async throws {
-        let result = try await refusedBridge(bufferedHandshake: true)
-        XCTAssertEqual(result.code, 2, result.error)
-        XCTAssertTrue(result.error.contains("already serving another client: crab repl"), result.error)
-        XCTAssertTrue(result.output.isEmpty)
-    }
-
-    func testMCPBridgeDoesNotNameAStaleHolder() async throws {
-        let result = try await refusedBridge(staleLaunch: true)
+    func testMCPBridgeAtCapacityDoesNotNameAStaleHolder() async throws {
+        let result = try await bridgeAtCapacity(staleLaunch: true)
         XCTAssertEqual(result.code, 0, result.error)
         XCTAssertTrue(result.error.contains("the browser closed the connection"), result.error)
         XCTAssertFalse(result.error.contains("crab repl"), result.error)
         XCTAssertTrue(result.output.isEmpty)
+    }
+
+    // MARK: A second agent works alongside the first
+
+    /// The headline behaviour: a `crab` CLI call is accepted while another client holds a slot.
+    func testCLIExecWorksAlongsideAHolder() async throws {
+        let directory = temporaryDirectory()
+        let socketPath = "/tmp/crab-alongside-\(UUID().uuidString.prefix(8)).sock"
+        let state = makeState(directory: directory)
+        let host = AgentSurfaceHost(configuration: .init(supportDirectory: directory,
+            socketPath: socketPath, waitForCDPPort: false), stateProvider: { state })
+        host.start()
+        defer {
+            host.stop()
+            try? FileManager.default.removeItem(atPath: socketPath)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let holder = try UnixSocketListener.connect(path: socketPath,
+            queue: DispatchQueue(label: "crab.test.alongside-holder"))
+        defer { holder.close() }
+        holder.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab repl"}}}"#)
+        let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while AgentStatus.load(from: statusURL)?.stdioClients.count != 1, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = root.appendingPathComponent(".build/debug/crab")
+        process.arguments = ["exec", "list_tabs"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CRAB_SUPPORT_DIR"] = directory.path
+        process.environment = environment
+        let output = Pipe(), errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let exitDeadline = ContinuousClock.now + .seconds(5)
+        while process.isRunning, ContinuousClock.now < exitDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertEqual(process.terminationStatus, 0, stderr)
+        XCTAssertTrue(stdout.contains("\"count\""), stdout)
     }
 
     func testStatusDoesNotPresentADeadDiscoveryAsRunning() throws {
@@ -635,7 +829,7 @@ final class AgentStatusTests: XCTestCase {
         let text = inspected.statusText()
         XCTAssertTrue(text.contains("browser:   not running"), text)
         XCTAssertFalse(text.contains("browser:   running"), text)
-        XCTAssertFalse(text.contains("client:    crab repl"), text)
+        XCTAssertFalse(text.contains("crab repl"), text)
         XCTAssertFalse(text.contains("cdp:       on"), text)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(inspected.jsonString().utf8)) as? [String: Any])
         XCTAssertNil(object["client"], "Historical status must not be flattened into a current holder")
@@ -651,15 +845,8 @@ final class AgentStatusTests: XCTestCase {
         let text = checked.statusText()
         XCTAssertTrue(text.contains("browser:   running"), text)
         XCTAssertTrue(text.contains("status:    the status record belongs to another launch"), text)
-        XCTAssertFalse(text.contains("client:    crab repl"), text)
+        XCTAssertFalse(text.contains("crab repl"), text)
         XCTAssertFalse(text.contains("cdp:       on"), text)
-    }
-
-    func testCLIReplRefusesAContendedStartupBeforePrintingAPrompt() async throws {
-        let result = try await refusedBridge(binary: "crab", arguments: ["repl", "--no-idle-timeout"])
-        XCTAssertEqual(result.code, 2, result.error)
-        XCTAssertTrue(result.error.contains("crab repl"), result.error)
-        XCTAssertFalse(result.error.contains("crab>"), result.error)
     }
 
     func testCLIReplExitsOnDisconnectWhileItsInputWriterStaysOpen() async throws {

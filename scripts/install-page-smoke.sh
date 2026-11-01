@@ -83,7 +83,7 @@ grep -q "the browser is healthy" "$SUPPORT/doctor.txt" || fail "doctor did not r
 step "capabilities name the server and its tools"
 run exec capabilities > "$SUPPORT/capabilities.txt" 2>&1 || fail "capabilities failed"
 grep -q '"server" : "crab-browser"' "$SUPPORT/capabilities.txt" || fail "server is not crab-browser"
-grep -q '"tool_count" : 50' "$SUPPORT/capabilities.txt" || fail "unexpected tool count"
+grep -q '"tool_count" : 53' "$SUPPORT/capabilities.txt" || fail "unexpected tool count"
 
 step "open, wait and read one page"
 run exec open_tab url=https://example.com > "$SUPPORT/open.txt" 2>&1 || fail "open_tab failed"
@@ -102,28 +102,31 @@ grep -q '"is_loading" : false' "$SUPPORT/wait.txt" || fail "the tab is still loa
 run exec get_page_text tab_id="$TAB" > "$SUPPORT/text.txt" 2>&1 || fail "get_page_text failed"
 grep -q "Example Domain" "$SUPPORT/text.txt" || fail "the rendered page text is missing"
 
-step "a second client is refused by name, and reclaim frees it"
+step "a second client works alongside, and reclaim frees it"
 ( sleep 60 | run repl > "$SUPPORT/repl.log" 2>&1 ) &
 REPL_PID=$!
-held=1
+attached=1
 for _ in $(seq 1 80); do
     run doctor > "$SUPPORT/doctor-held.txt" 2>&1
     status=$?
-    # Exit 2 alone is not enough: a browser still publishing its status can be transiently
-    # unavailable. The gate is that the holder is **named**, which is the whole point of S2.
-    if [ "$status" -eq 2 ] && grep -q "client:    crab repl" "$SUPPORT/doctor-held.txt"; then
-        held=0
+    # With multiple clients, an attached repl is healthy and named. A transient status file is
+    # still a failure to report it, which is why the name is the gate.
+    if [ "$status" -eq 0 ] && grep -q "clients:    1/4" "$SUPPORT/doctor-held.txt" \
+       && grep -q "crab repl" "$SUPPORT/doctor-held.txt"; then
+        attached=0
         break
     fi
     sleep 0.25
 done
-if [ "$held" -ne 0 ]; then
+if [ "$attached" -ne 0 ]; then
     kill "$REPL_PID" 2>/dev/null
     tail -6 "$SUPPORT/doctor-held.txt" >&2 || true
     tail -3 "$SUPPORT/repl.log" >&2 || true
-    fail "doctor never reported the held socket with the repl named"
+    fail "doctor never reported the attached repl as a client"
 fi
-printf '   doctor exit 2, holder named\n'
+printf '   doctor exit 0, client named\n'
+run exec capabilities > /dev/null 2>&1 || fail "a second client was not accepted alongside the repl"
+printf '   a second exec worked while the repl was attached\n'
 run doctor --reclaim --yes > "$SUPPORT/reclaim.txt" 2>&1 || fail "reclaim failed"
 grep -q "socket is free" "$SUPPORT/reclaim.txt" || fail "reclaim did not free the socket"
 kill "$REPL_PID" 2>/dev/null

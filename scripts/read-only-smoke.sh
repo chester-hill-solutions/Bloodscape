@@ -108,6 +108,9 @@ printf '   writer pid %s\n' "$WRITER_PID"
 
 run exec --read-only list_tabs > "$SUPPORT/reader-held.txt" 2>&1 || fail "reader failed while the writer held the slot"
 grep -q '"count"' "$SUPPORT/reader-held.txt" || fail "reader returned no count while the writer held the slot"
+# The one-shot reader above may still be in the status snapshot; wait for the slot to clear so the
+# named reader below is the repl, not the departing exec.
+wait_for "the one-shot reader to leave" reader_gone
 
 step "a mutating call on the reader is denied before dispatch"
 DENIED_STATUS=0
@@ -123,8 +126,17 @@ wait_for "the reader to be named" reader_attached
 READER_PID=$(reader_pid)
 [ -n "$READER_PID" ] || fail "status did not name the reader"
 run status > "$SUPPORT/status-both.txt"
-grep -q "client:    crab repl" "$SUPPORT/status-both.txt" || fail "status lost the writer"
-grep -q "reader:    crab repl" "$SUPPORT/status-both.txt" || fail "status lost the reader"
+for _ in $(seq 1 40); do
+    if grep -q "clients:    1/4" "$SUPPORT/status-both.txt" \
+       && grep -q "readers:    1/4" "$SUPPORT/status-both.txt"; then
+        break
+    fi
+    sleep 0.25
+    run status > "$SUPPORT/status-both.txt"
+done
+grep -q "clients:    1/4" "$SUPPORT/status-both.txt" || { cat "$SUPPORT/status-both.txt"; fail "status lost the writer"; }
+grep -q "readers:    1/4" "$SUPPORT/status-both.txt" || { cat "$SUPPORT/status-both.txt"; fail "status lost the reader"; }
+grep -q "crab repl" "$SUPPORT/status-both.txt" || fail "status did not name the client"
 printf '   writer %s, reader %s\n' "$WRITER_PID" "$READER_PID"
 
 step "killing the writer leaves the reader healthy and working"

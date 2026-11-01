@@ -210,10 +210,20 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     public var schemaVersion: Int
     public var host: Host
     public var listener: Listener
+    /// The writer clients attached to the stdio socket, oldest first. More than one is a supported
+    /// state: each is its own session and the controller's per-tab ownership rule keeps them apart.
+    public var stdioClients: [StdioClient]
+    /// The observers attached to the read-only socket, oldest first. They never hold a mutating
+    /// capability.
+    public var readOnlyClients: [StdioClient]
+    /// The first writer, kept for readers written before multiple clients existed. New code reads
+    /// ``stdioClients``; this is a compatibility projection, not a second source of truth.
     public var stdioClient: StdioClient?
-    /// The optional second, read-only connection (FIELD-NOTES-6 N5). At most one, and it never holds
-    /// a mutating capability; it exists so a writer can be diagnosed without being disconnected.
+    /// The first read-only observer, for the same compatibility reason.
     public var readOnlyClient: StdioClient?
+    /// The caps the host enforces on each socket, so `crab status` can say `2/4` rather than guess.
+    public var stdioCapacity: Int
+    public var readOnlyCapacity: Int
     public var http: HTTP
     public var cdp: CDP
 
@@ -223,24 +233,41 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         listener: Listener,
         stdioClient: StdioClient? = nil,
         readOnlyClient: StdioClient? = nil,
+        stdioClients: [StdioClient] = [],
+        readOnlyClients: [StdioClient] = [],
+        stdioCapacity: Int = 4,
+        readOnlyCapacity: Int = 4,
         http: HTTP,
         cdp: CDP
     ) {
+        let writers = stdioClients.isEmpty ? [stdioClient].compactMap { $0 } : stdioClients
+        let readers = readOnlyClients.isEmpty ? [readOnlyClient].compactMap { $0 } : readOnlyClients
         self.schemaVersion = schemaVersion
         self.host = host
         self.listener = listener
-        self.stdioClient = stdioClient
-        self.readOnlyClient = readOnlyClient
+        self.stdioClients = writers
+        self.readOnlyClients = readers
+        self.stdioClient = writers.first
+        self.readOnlyClient = readers.first
+        self.stdioCapacity = max(1, stdioCapacity)
+        self.readOnlyCapacity = max(1, readOnlyCapacity)
         self.http = http
         self.cdp = cdp
     }
+
+    /// Whether the writer socket would refuse another client.
+    public var isAtStdioCapacity: Bool { stdioClients.count >= stdioCapacity }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case host
         case listener
+        case stdioClients = "stdio_clients"
+        case readOnlyClients = "read_only_clients"
         case stdioClient = "stdio_client"
         case readOnlyClient = "read_only_client"
+        case stdioCapacity = "stdio_capacity"
+        case readOnlyCapacity = "read_only_capacity"
         case http
         case cdp
     }
@@ -253,8 +280,16 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         host = try container.decode(Host.self, forKey: .host)
         listener = try container.decode(Listener.self, forKey: .listener)
-        stdioClient = try container.decodeIfPresent(StdioClient.self, forKey: .stdioClient)
-        readOnlyClient = try container.decodeIfPresent(StdioClient.self, forKey: .readOnlyClient)
+        let legacyWriter = try container.decodeIfPresent(StdioClient.self, forKey: .stdioClient)
+        let legacyReader = try container.decodeIfPresent(StdioClient.self, forKey: .readOnlyClient)
+        let writers = try container.decodeIfPresent([StdioClient].self, forKey: .stdioClients)
+        let readers = try container.decodeIfPresent([StdioClient].self, forKey: .readOnlyClients)
+        stdioClients = writers ?? [legacyWriter].compactMap { $0 }
+        readOnlyClients = readers ?? [legacyReader].compactMap { $0 }
+        stdioClient = stdioClients.first
+        readOnlyClient = readOnlyClients.first
+        stdioCapacity = max(1, try container.decodeIfPresent(Int.self, forKey: .stdioCapacity) ?? 4)
+        readOnlyCapacity = max(1, try container.decodeIfPresent(Int.self, forKey: .readOnlyCapacity) ?? 4)
         http = try container.decodeIfPresent(HTTP.self, forKey: .http)
             ?? HTTP(listening: false, port: 0, sessions: [])
         cdp = try container.decodeIfPresent(CDP.self, forKey: .cdp)
@@ -370,63 +405,66 @@ public struct AgentStatus: Codable, Sendable, Equatable {
 
     // MARK: Refusal and reclaim
 
-    /// The message a second client should see when the socket is held.
+    /// The message a client should see when the **writer socket is at capacity**.
     ///
-    /// Returns `nil` when there is no holder to name, or when the record does not belong to the
-    /// browser the caller found — a stale snapshot must never accuse a process that is not holding
-    /// *this* socket. In that case the caller keeps the older generic message.
-    public func holderRefusalMessage(
+    /// Returns `nil` when there is room, or when the record does not belong to the browser the caller
+    /// found — a stale snapshot must never accuse a process that is not holding *this* socket.
+    public func capacityRefusalMessage(
         socketPath: String,
         expectedHostPID: Int32? = nil,
         now: Date = Date()
     ) -> String? {
-        guard stdioClient != nil else { return nil }
+        guard isAtStdioCapacity else { return nil }
         if let expectedHostPID, host.pid != expectedHostPID { return nil }
-        guard let client = stdioClient else { return nil }
-
-        var lines: [String] = []
-        let name = client.name.map { AgentStatus.displayName($0) } ?? "an unnamed client"
-        let pidText = client.peerPid.map { "pid \($0)" } ?? "pid unknown"
-        lines.append("the browser is already serving another client: \(name), \(pidText)")
-        var detail = "  connected \(AgentStatus.displayDate(client.connectedAt))"
-            + " (\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
-        if let last = client.lastRequestAt {
-            detail += "; last request \(AgentStatus.displayDate(last))"
-        }
-        lines.append(detail)
-        if let executable = client.peerExecutable, !executable.isEmpty {
-            lines.append("  executable \(executable)")
+        var lines: [String] = [
+            "the browser already serves \(stdioClients.count) agents (capacity \(stdioCapacity)):"
+        ]
+        for client in stdioClients {
+            let name = client.name.map { AgentStatus.displayName($0) } ?? "an unnamed client"
+            let pidText = client.peerPid.map { "pid \($0)" } ?? "pid unknown"
+            var detail = "  \(name), \(pidText), connected \(AgentStatus.displayDate(client.connectedAt))"
+                + " (\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
+            if let last = client.lastRequestAt {
+                detail += "; last request \(AgentStatus.displayDate(last))"
+            }
+            lines.append(detail)
         }
         lines.append("  socket \(socketPath)")
-        lines.append("  To reclaim: `crab doctor --reclaim` "
-            + "(or Disconnect all in the browser's Agent panel).")
+        lines.append("  Close one, attach with `--read-only`, or reclaim with "
+            + "`crab doctor --reclaim --all` (or Disconnect all in the browser's Agent panel).")
         return lines.joined(separator: "\n")
     }
 
-    /// Whether `crab doctor --reclaim` may signal the holder.
-    ///
-    /// Deliberately conservative: the pid must be kernel-reported, must not be the caller, must not
-    /// be the browser, and the executable must be a confirmed `crab` or `crab-mcp`. A record written
-    /// by a build that could not read the executable is not enough to kill a process on.
-    public func reclaimTarget(callerPID: Int32 = getpid()) -> AgentReclaimTarget? {
-        guard let client = stdioClient, let pid = client.peerPid else { return nil }
-        let executable = client.peerExecutable
-        let base = executable.map { URL(fileURLWithPath: $0).lastPathComponent }
-        var refusal: String?
-        if pid == callerPID {
-            refusal = "the holder is this process"
-        } else if pid == host.pid {
-            refusal = "the holder is the browser itself"
-        } else if base != "crab" && base != "crab-mcp" {
-            refusal = "the holder is not a confirmed crab client"
-                + (base.map { " (executable \($0))" } ?? " (executable unknown)")
+    /// The clients `crab doctor --reclaim` may signal. Deliberately conservative: the pid must be
+    /// kernel-reported, must not be the caller, must not be the browser, and the executable must be a
+    /// confirmed `crab` or `crab-mcp`. A record written by a build that could not read the executable
+    /// is not enough to kill a process on.
+    public func reclaimTargets(callerPID: Int32 = getpid()) -> [AgentReclaimTarget] {
+        stdioClients.compactMap { client in
+            guard let pid = client.peerPid else { return nil }
+            let executable = client.peerExecutable
+            let base = executable.map { URL(fileURLWithPath: $0).lastPathComponent }
+            var refusal: String?
+            if pid == callerPID {
+                refusal = "the holder is this process"
+            } else if pid == host.pid {
+                refusal = "the holder is the browser itself"
+            } else if base != "crab" && base != "crab-mcp" {
+                refusal = "the holder is not a confirmed crab client"
+                    + (base.map { " (executable \($0))" } ?? " (executable unknown)")
+            }
+            return AgentReclaimTarget(
+                pid: pid,
+                name: client.name.map { AgentStatus.displayName($0) } ?? "an unnamed client",
+                executable: executable,
+                refusal: refusal
+            )
         }
-        return AgentReclaimTarget(
-            pid: pid,
-            name: client.name.map { AgentStatus.displayName($0) } ?? "an unnamed client",
-            executable: executable,
-            refusal: refusal
-        )
+    }
+
+    /// The first reclaim target, for callers that predate multiple clients.
+    public func reclaimTarget(callerPID: Int32 = getpid()) -> AgentReclaimTarget? {
+        reclaimTargets(callerPID: callerPID).first
     }
 }
 

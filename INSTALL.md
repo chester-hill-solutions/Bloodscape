@@ -156,9 +156,13 @@ and `url`. Nothing here needs a model or an API key.
 4. Fully quit and reopen the client, start a new chat, and ask it to call `capabilities`. It should
    report the server `crab-browser` and its grant.
 
-**One client at a time.** The socket is single-client by design; a second client is refused by
-name, with the holder's pid and age. Close the first client, or run `crab doctor --reclaim` to free
-a confirmed `crab`/`crab-mcp` holder. The browser is never the process that gets signalled.
+**Several agents at once.** The socket serves up to four clients concurrently; each connection is its
+own session and owns the tabs it opens. A tab another session opened is visible but reports
+`owned_by_other_session` and refuses actions, and a person-shared tab belongs to the session it was
+shared with, so two agents cannot drive one page by accident. A fifth connection is refused with the
+client count and capacity; close one, attach with `--read-only`, or run
+`crab doctor --reclaim --all` (or `--pid <pid>`) to free confirmed `crab`/`crab-mcp` clients. The
+browser is never the process that gets signalled.
 
 ## Updates
 
@@ -175,14 +179,14 @@ offers the download page, because the app cannot verify what it would install.
 | Symptom | What it means | What to do |
 |---|---|---|
 | “CrabScape is damaged and can’t be opened” | Gatekeeper saw an unsigned or quarantined development build | Build from source, or right-click → Open for a local build. Do not disable Gatekeeper globally |
-| `crab: the browser is already serving another client: …` | One-client socket, and someone holds it | Read the named pid/age; close that client, or `crab doctor --reclaim` |
-| `crab: no running crab-browser found.` | No discovery file, or the pid in it is gone | Launch CrabScape; `crab doctor` distinguishes “no browser” from “socket held” |
-| `crab status` says contended while you only want to look | A writer owns `agent.sock` | `crab status` names it; `crab exec --read-only list_tabs` attaches to the observer socket without disturbing it, or reclaim if it is stale |
+| `crab: the browser already serves 4 agents (capacity 4)` | Every writer slot is in use | Read the named clients; close one, use `crab exec --read-only`, or `crab doctor --reclaim --all` |
+| `crab: no running crab-browser found.` | No discovery file, or the pid in it is gone | Launch CrabScape; `crab doctor` distinguishes “no browser” from “socket unavailable” |
+| `crab status` says contended while you only want to look | The writer socket is at capacity or unavailable | `crab status` names the clients; `crab exec --read-only list_tabs` attaches to the observer socket without disturbing them, or reclaim if they are stale |
 | Agent connected but a page read is refused | The tab is in the Personal profile and was not shared | Share the tab from the Agent work panel; the boundary is deliberate |
 | Nothing works after moving the app | A client config points at the old bundle path | Re-copy the configuration from the Agent section |
 | You want a clean slate | The workspace and history live in the support directory | Quit, then move `~/Library/Application Support/crab-browser` aside; relaunch creates a fresh one |
 
-`crab doctor` exit codes: `0` healthy, `1` no live browser, `2` socket contended or unavailable,
+`crab doctor` exit codes: `0` healthy, `1` no live browser, `2` socket unavailable or at capacity,
 `3` status sidecar stale. A missing status file is reported as stale/unavailable, never as “no
 client”.
 
@@ -203,8 +207,8 @@ CRAB_BUNDLE=dist/CrabScape.app ./scripts/install-page-smoke.sh
 ```
 
 It launches a throwaway workspace, checks the two profiles, runs `doctor`, lists capabilities, opens
-and reads `example.com`, holds the socket with a `repl` to prove the refusal names the holder, reclaims
-it, and quits. It prints `INSTALL PAGE PASSED` or the first step that disagreed.
+and reads `example.com`, attaches a `repl` and proves a second `crab exec` works alongside it, then
+reclaims and quits. It prints `INSTALL PAGE PASSED` or the first step that disagreed.
 
 ## What this page does not promise
 

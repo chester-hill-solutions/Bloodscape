@@ -156,14 +156,22 @@ final class CLIArgumentsTests: XCTestCase {
     func testDoctorDefaultsToAPlainReport() {
         XCTAssertEqual(
             CLIArguments.parse(["doctor"]),
-            .success(.doctor(json: false, reclaim: false, yes: false))
+            .success(.doctor(json: false, reclaim: false, yes: false, all: false, pid: nil))
         )
     }
 
     func testDoctorAcceptsJSONAndReclaim() {
         XCTAssertEqual(
             CLIArguments.parse(["doctor", "--json", "--reclaim", "--yes"]),
-            .success(.doctor(json: true, reclaim: true, yes: true))
+            .success(.doctor(json: true, reclaim: true, yes: true, all: false, pid: nil))
+        )
+        XCTAssertEqual(
+            CLIArguments.parse(["doctor", "--reclaim", "--all"]),
+            .success(.doctor(json: false, reclaim: true, yes: false, all: true, pid: nil))
+        )
+        XCTAssertEqual(
+            CLIArguments.parse(["doctor", "--reclaim", "--pid", "4242"]),
+            .success(.doctor(json: false, reclaim: true, yes: false, all: false, pid: 4_242))
         )
     }
 
@@ -172,6 +180,14 @@ final class CLIArgumentsTests: XCTestCase {
                        .failure(.unexpectedFlag("--yes (only valid with --reclaim)")))
         XCTAssertEqual(CLIArguments.parse(["doctor", "--force"]),
                        .failure(.unexpectedFlag("--force")))
+        XCTAssertEqual(CLIArguments.parse(["doctor", "--all"]),
+                       .failure(.unexpectedFlag("--all (only valid with --reclaim)")))
+        XCTAssertEqual(CLIArguments.parse(["doctor", "--reclaim", "--pid"]),
+                       .failure(.missingValue("--pid")))
+        XCTAssertEqual(
+            CLIArguments.parse(["doctor", "--reclaim", "--all", "--pid", "42"]),
+            .failure(.unexpectedFlag("--all and --pid together"))
+        )
     }
 
     func testUnknownCommandIsNamed() {

@@ -310,13 +310,13 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Test suite | `swift test` | 0 failures; executed count matches the gate's number |
 | Notarization | `scripts/release.sh --notarize` with real credentials | `spctl` accepted; stapler valid |
 | Clean install | Fresh user account or clean Mac | Launch, render, agent connect, quit |
-| Install page | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/install-page-smoke.sh` | Prints `INSTALL PAGE PASSED`: a fresh workspace has Default/Agent and no settings.json, `doctor` is healthy (0), `capabilities` lists 50 tools, `open_tab` → `wait_for_navigation` → `get_page_text` returns the page, a held socket reports exit 2 with the holder named, reclaim frees it, and the app quits |
+| Install page | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/install-page-smoke.sh` | Prints `INSTALL PAGE PASSED`: a fresh workspace has Default/Agent and no settings.json, `doctor` is healthy (0), `capabilities` lists 53 tools, `open_tab` → `wait_for_navigation` → `get_page_text` returns the page, a repl attaches and a second `exec` works alongside it, `doctor` reports `clients: 1/4`, reclaim frees the slot, and the app quits |
 | Two-window close | `CRAB_NEW_WINDOW=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`, red-button close one window, then the other | The first close leaves the app and the other window running; the menu-bar extra still opens and its Pause/Resume action reaches the surviving controller (`crab exec get_cooperation`); the last close quits with exit `0`; a tab in the surviving window still reads over the agent surface |
 | Shared stores | `CRAB_SHARED_STORES_SMOKE=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`; `swift test --filter WindowRegistryTests` | The smoke prints `SHARED-STORES … shared=true`; the tests prove a visit and a download recorded in the second window are read from the first |
 | Little Window | ⌥⌘N in a running build, then quit and relaunch | A 520×680 window opens with no sidebar; the peek is gone after relaunch while normal windows return; closing it archives its tab and leaves the other window running |
 | Update | `scripts/update-feed.sh`, then `CRAB_UPDATE_CHECK_SMOKE=1` on a bundle built with `CRAB_UPDATE_FEED_URL=…`; `swift test --filter "BrowserUpdateInstallTests|UpdateStatusTests"` | `UPDATE-CHECK status=…` names the feed's version (or says required when below its floor); a newer version downloads, verifies and installs; a tampered digest or ad-hoc signature is refused with a visible message and the old app stays installed |
 | Boundary | `swift test --filter PolicyEngine`, plus a live no-token request to the tier-2 listener and a file-navigation attempt | Defaults off; token required; denials are explicit; no cross-profile read |
-| Socket reclaim | Hold `agent.sock` with `crab repl`, then run `crab doctor` and `crab exec capabilities`; reclaim with `crab doctor --reclaim` | Doctor names the holder without taking the slot; the refusal names pid/age; reclaim frees it; a non-`crab` pid is untouched |
+| Socket reclaim | Attach `crab repl`, run `crab doctor` and `crab exec capabilities`; reclaim with `crab doctor --reclaim`; with two clients try `--reclaim` (must refuse) and `--all` | Doctor lists clients without taking a slot; the second exec succeeds alongside the first; reclaim of one frees it; with several, a bare `--reclaim` names the clients and refuses, `--all` frees them; a non-`crab` pid is untouched |
 | Read-only observer | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/read-only-smoke.sh` | Prints `READ-ONLY OBSERVER PASSED`: the read socket is published at mode `0600`, a reader lists tabs with no writer and while a writer repl holds the slot, `open_tab` on the reader is denied for `act:tabs(own)`, `status` names both, a reader alone is healthy (`doctor` 0), and the read socket still works after the writer is killed |
 | Field verbs | VAN-shaped fixture with a hidden 15 KB textarea and an AngularJS-style listener; inspect the audit file | `set_field` round-trips byte-identically; listeners fire once; `verified` is honest; audit has selector + SHA-256, not the value |
 | Rows, selects, coordinates | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/field-notes-9-10-smoke.sh` | Three plain-text rows are addressable by scope with tag/id/name; the interactive read is unchanged; a passage handle clicks the row the page saw; an invalid scope is refused as invalid CSS; an unmatched select value is refused with the selection intact; a matching value verifies; the viewport capture's CSS area matches the image and a converted screenshot point clicks the intended row at 1.2× zoom; a full-page capture reports the document's CSS size, clamp and image bound |
@@ -451,3 +451,29 @@ identity, a passage-handle click, invalid-scope refusal, unmatched/matched selec
 `css_width` ↔ outline/native check at 1.2× zoom, and a full-page document-size check). It joins
 `scripts/local-smoke.sh`. Tests and the open
 dotfile fixture: [.plan/field-notes-9-10.md](.plan/field-notes-9-10.md).
+
+## Multiple agents at once — 2026-11-01
+
+The single stdio writer slot is gone. The writer socket serves up to **four** concurrent clients
+(matching the tier-2 HTTP cap), each a distinct `as_…` session with its own grant, approvals, event
+subscription, page sessions and work items. The read-only socket serves up to four observers. The
+safety model did not change: a tab opened by one session is `owned_by_other_session` to another
+(readable through the model, refused for actions), a person-shared tab belongs to the session it was
+shared with, and the controller's per-tab single-writer rule is still the only thing that decides who
+may act. There is no global mutation queue and no interleaving of two agents on one page.
+
+- `agent-status.json` now carries `stdio_clients` and `read_only_clients` arrays plus per-socket
+  capacities; the singular `stdio_client`/`read_only_client` keys remain as a v1 projection of the
+  first client. `crab status` prints `clients: N/4` and names each; `crab doctor` is **healthy with
+  clients below capacity** and `contended` (exit 2) only when the socket is unavailable or at capacity.
+- A capacity refusal names every client and the repair, instead of a generic "another client" close.
+- `crab doctor --reclaim` still works for one attached client; with several it requires `--all` or
+  `--pid <pid>` so a person cannot signal every agent by accident. Targets remain kernel-confirmed
+  `crab`/`crab-mcp` processes, never the browser and never an unconfirmed pid.
+- Acceptance: `scripts/doctor-smoke.sh` attaches a repl and proves a second `crab exec` succeeds
+  alongside it, then reclaims; `scripts/install-page-smoke.sh` does the same in the install walk;
+  `AgentStatusTests` proves two live clients in the status record, one leaving without evicting the
+  other, and a real `crab-mcp` refused at capacity by name.
+
+The multi-client change supersedes WS-G S2's single-client refusal; the status/reclaim machinery from
+S1–S5 remains the observability layer.

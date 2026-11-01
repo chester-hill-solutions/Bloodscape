@@ -625,21 +625,24 @@ stale file reports "not running" rather than "crashed".
 `agent-surface.json` is a map: it changes rarely, and clients poll it. **Who is connected is a
 different fact** and it changes on every connection, so it lives in a sidecar, `agent-status.json`,
 written beside the map (mode `0600`, atomically, no token, no page content). It records the host pid
-and start time, the listener's socket path/mode/inode, the stdio holder (session id, sanitised client
-name, kernel-reported peer pid/executable/start time, connect time, last request, granted
-capabilities, read-only flag), the tier-2 sessions, and CDP's enabled/port/detection state.
+and start time, the listener's socket path/mode/inode, the **stdio clients** (a list — each with
+session id, sanitised client name, kernel-reported peer pid/executable/start time, connect time, last
+request, granted capabilities and read-only flag), the per-socket capacity, the tier-2 sessions, and
+CDP's enabled/port/detection state. The singular `stdio_client`/`read_only_client` keys remain as a
+v1 projection of the first client; new readers use the arrays.
 
 The peer identity comes from the **accepted descriptor** (`getsockopt(SOL_LOCAL, LOCAL_PEERPID)`,
 `proc_pidpath`, `proc_pidinfo`), not from anything the client says about itself. That is what makes a
 reclaim decision safe.
 
 A **missing or unreadable status file is `status_unavailable`, not "no client"** — an older build
-must not be reported as healthy. When the socket is held, a second `crab` reads the record and names
-the holder (name, pid, executable, connect age, last request, socket) and the repair, instead of the
-generic "another client" message.
+must not be reported as healthy. The writer socket serves up to four clients at once; a client below
+that cap is normal, and `doctor` reports it as healthy with `clients: N/4`. At capacity, the next
+connection is closed immediately and the status record lets `crab` (and `crab-mcp`) name every client,
+the capacity and the repair instead of a generic "connection closed".
 
-`crab-mcp` also names the holder when its startup connection is refused, and exits with code 2.
-It checks the host PID/start time, socket path and a different live peer before trusting the record;
+`crab-mcp` also names the capacity when its startup connection is refused, and exits with code 2.
+It checks the host PID/start time, socket path and the capacity before trusting the record;
 missing/stale status retains the generic close diagnostic. Once any response has been forwarded,
 an ordinary disconnect keeps its existing behavior. Close/read callbacks are installed before the
 socket queue runs, so an immediate refusal cannot disappear before the handler is ready.
@@ -662,10 +665,10 @@ one options array, not six malformed arguments. Single and double quotes both wo
 escapes a quote; `key=""` is an empty value rather than a missing one.
 
 `crab status [--json]` is the compact form of the same file reads: health, browser pid and start age,
-socket path/mode, the holder's name and pid, CDP address/port, and a repair line only when
-unhealthy. It never opens the socket, so it is safe while a repl owns the session, and it uses the
-same `0/1/2/3` exit codes as `doctor`. `doctor` remains the diagnostic report; `status` is the
-question asked first.
+socket path/mode, the clients and readers with their counts (`clients: 2/4`), CDP address/port, and a
+repair line only when unhealthy. It never opens the socket, so it is safe while a repl owns a slot,
+and it uses the same `0/1/2/3` exit codes as `doctor`. `doctor` remains the diagnostic report;
+`status` is the question asked first.
 
 `status` checks the discovery PID before calling the browser running. Dead discovery records do not
 supply current holders or endpoints. Stale status records remain embedded in JSON for diagnosis,
@@ -690,22 +693,23 @@ input. A read-only write is refused before it can claim a tab.
 
 ### The read-only observer socket
 
-The writer socket still accepts **one** client. Beside it the host binds `agent.sock.read`, published
-as `readOnlySocketPath` in `agent-surface.json` (mode `0600`, one observer at a time). Its session is
-fixed at accept to `read:sidebar` + `read:page` and holds none of the mutating capabilities, so
-`crab exec --read-only list_tabs` and `crab repl --read-only` can inspect the browser while a writer
-owns the session. It cannot act on a tab or page, ask the person, select a page session or change
-profile; `crab status` lists it as `reader:` with the kernel-reported pid, and a reader alone is
-healthy (`doctor` exit `0`), not contended.
+The writer socket serves **up to four** clients, each its own session; beside it the host binds
+`agent.sock.read`, published as `readOnlySocketPath` in `agent-surface.json` (mode `0600`, up to four
+observers). A read-only session is fixed at accept to `read:sidebar` + `read:page` and holds none of
+the mutating capabilities, so `crab exec --read-only list_tabs` and `crab repl --read-only` can inspect
+the browser while writers are attached. It cannot act on a tab or page, ask the person, select a page
+session or change profile; `crab status` lists readers with their count, and a reader alone is healthy
+(`doctor` exit `0`), not contended.
 
-The separation is a property of the socket, not a flag the client sends: the writer's accept path is
-unchanged, and a read-only session never merges person approvals into its grant.
+The separation is a property of the socket, not a flag the client sends: the writer's accept path does
+not accept a read-only flag, and a read-only session never merges person approvals into its grant.
 
-`crab doctor [--json]` reads discovery and status **without connecting**, so it never takes the slot
-it diagnoses. Exit codes: `0` healthy, `1` no live browser, `2` socket contended/unavailable, `3`
-status missing/stale but the browser live. `crab doctor --reclaim [--yes]` signals only a
-kernel-confirmed `crab`/`crab-mcp` holder, never the browser and never an unconfirmed pid; a TTY asks
-for confirmation, a non-TTY requires `--yes`.
+`crab doctor [--json]` reads discovery and status **without connecting**, so it never takes a slot it
+diagnoses. Exit codes: `0` healthy, `1` no live browser, `2` socket unavailable **or at capacity**, `3`
+status missing/stale but the browser live. `crab doctor --reclaim [--yes] [--all | --pid <pid>]` signals
+only kernel-confirmed `crab`/`crab-mcp` clients, never the browser and never an unconfirmed pid. With one
+writer attached a bare `--reclaim` is enough; with several, `--all` or `--pid` is required so a person
+cannot signal every agent by accident. A TTY asks for confirmation, a non-TTY requires `--yes`.
 
 ### Why a port is *especially* dangerous for a browser
 

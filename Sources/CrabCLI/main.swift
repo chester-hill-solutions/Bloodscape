@@ -254,28 +254,31 @@ func connect(attempts: Int = 5, clientName: String = "crab-cli", readOnly: Bool 
             return client
         } catch {
             if let clientError = error as? MCPClient.ClientError, case .closed = clientError {
-                // Name the holder when this build publishes status. A stale record must not accuse
-                // a process that is not holding *this* socket, so the host pid is cross-checked;
-                // when there is no trustworthy record, the older message is kept unchanged.
-                if !readOnly,
-                   let status = AgentStatus.load(from: AgentStatus.defaultURL()),
-                   let holder = status.holderRefusalMessage(
-                       socketPath: socketPath,
-                       expectedHostPID: discovery.pid
-                   ) {
-                    fail(holder)
-                }
+                let status = AgentStatus.load(from: AgentStatus.defaultURL())
                 if readOnly {
+                    if let status, status.readOnlyClients.count >= status.readOnlyCapacity {
+                        fail("""
+                            the read-only socket already serves \(status.readOnlyClients.count) observers \
+                            (capacity \(status.readOnlyCapacity)).
+                              Close one and retry. The writer sessions are unaffected.
+                              Socket: \(socketPath)
+                            """)
+                    }
                     fail("""
-                        the browser is already serving a read-only client; it accepts one at a time.
-                          Close that client and retry. The writer session is unaffected.
+                        the browser closed the read-only connection before the handshake.
+                          Run `crab status`; if the browser is healthy, retry.
                           Socket: \(socketPath)
                         """)
                 }
+                if let status, status.isAtStdioCapacity,
+                   let message = status.capacityRefusalMessage(
+                       socketPath: socketPath, expectedHostPID: discovery.pid
+                   ) {
+                    fail(message)
+                }
                 fail("""
-                    the browser is already serving another client — it accepts one connection at a time.
-                      That is almost always a `crab-mcp` bridge (or another `crab`) holding the socket.
-                      Close that client and retry; the browser does not need to be relaunched.
+                    the browser closed the connection before the handshake.
+                      It may be shutting down or at capacity; run `crab status` and retry.
                       Socket: \(socketPath)
                     """)
             }
@@ -312,14 +315,17 @@ Usage:
   crab repl [--idle-timeout <duration> | --no-idle-timeout] [--read-only]
                                          Interactive tool calls (default lease 60m);
                                          --read-only attaches to the observer socket
-  crab status [--json]                   Is the browser running, and who holds the socket?
-  crab doctor [--json] [--reclaim [--yes]]
+  crab status [--json]                   Is the browser running, and who is attached?
+  crab doctor [--json] [--reclaim [--all | --pid <pid>] [--yes]]
                                          Diagnose the socket without taking it;
-                                         --reclaim signals a confirmed crab holder
+                                         --reclaim signals one confirmed crab client,
+                                         or all of them with --all
 
 The browser must be running. crab talks to the same Unix socket and MCP surface an agent uses.
 It ships no model: the agent is the one you already have.
-The browser accepts one client at a time; a second client is refused by name, not retried.
+The browser serves several agents at once, up to its published capacity; each gets its own session
+and the tabs it opens. A tab another session opened is visible but not actionable. Use --read-only
+for an observer that never holds a mutating capability.
 """
 
 let replHelp = """
@@ -363,8 +369,10 @@ func runStatus(json: Bool) -> Never {
 /// `crab doctor` — read discovery and status without taking the socket slot.
 ///
 /// The report is built before anything is printed so the exit code and the text describe the same
-/// observation. Reclaim re-inspects after the signal rather than assuming the kill worked.
-func runDoctor(json: Bool, reclaim: Bool, yes: Bool) -> Never {
+/// observation. Reclaim re-inspects after the signals rather than assuming the kill worked. With more
+/// than one writer attached, `--all` or `--pid` is required: a bare `--reclaim` must not signal every
+/// agent by accident.
+func runDoctor(json: Bool, reclaim: Bool, yes: Bool, all: Bool, pid: Int32?) -> Never {
     let discoveryURL = AgentSurfaceDiscovery.defaultURL()
     let statusURL = AgentStatus.defaultURL()
     var report = AgentDoctorReport.inspect(discoveryURL: discoveryURL, statusURL: statusURL)
@@ -374,10 +382,33 @@ func runDoctor(json: Bool, reclaim: Bool, yes: Bool) -> Never {
         exit(report.exitCode)
     }
 
-    guard report.health == .contended,
-          let status = report.status,
-          let target = status.reclaimTarget()
-    else {
+    let targets = report.status?.reclaimTargets() ?? []
+    let chosen: [AgentReclaimTarget]
+    if let pid {
+        guard let match = targets.first(where: { $0.pid == pid }) else {
+            print(json ? report.jsonString() : report.text())
+            fail("no writer client with pid \(pid).", code: 2)
+        }
+        chosen = [match]
+    } else if all {
+        chosen = targets
+    } else if targets.count == 1 {
+        chosen = targets
+    } else if targets.isEmpty {
+        print(json ? report.jsonString() : report.text())
+        FileHandle.standardError.write(Data(
+            ("crab: nothing to reclaim — " + report.repair + "\n").utf8
+        ))
+        exit(report.exitCode == 0 ? 2 : report.exitCode)
+    } else {
+        print(json ? report.jsonString() : report.text())
+        fail("""
+            the browser serves \(targets.count) writer clients; choose one with --pid <pid> or reclaim all with --all.
+              \(targets.map { "\($0.name) (pid \($0.pid))" }.joined(separator: ", "))
+            """, code: 2)
+    }
+
+    guard !chosen.isEmpty else {
         print(json ? report.jsonString() : report.text())
         FileHandle.standardError.write(Data(
             ("crab: nothing to reclaim — " + report.repair + "\n").utf8
@@ -385,20 +416,21 @@ func runDoctor(json: Bool, reclaim: Bool, yes: Bool) -> Never {
         exit(report.exitCode == 0 ? 2 : report.exitCode)
     }
 
-    guard target.isReclaimable else {
-        fail("refusing to reclaim pid \(target.pid): \(target.refusal ?? "not confirmed")", code: 2)
+    // Refuse before signalling **anything**: a partial reclaim is harder to reason about than a
+    // refusal that names the one process it would not touch.
+    if let blocked = chosen.first(where: { !$0.isReclaimable }) {
+        fail("refusing to reclaim pid \(blocked.pid): \(blocked.refusal ?? "not confirmed")", code: 2)
     }
 
     if !yes {
         guard isatty(STDIN_FILENO) != 0 else {
             fail("""
-                refusing to signal \(target.name) (pid \(target.pid)) without confirmation.
-                  Re-run with --yes, or disconnect it in the browser's Agent panel.
+                refusing to signal \(chosen.count) client(s) without confirmation.
+                  Re-run with --yes, or disconnect them in the browser's Agent panel.
                 """, code: 2)
         }
-        FileHandle.standardError.write(Data(
-            ("Reclaim \(target.name) (pid \(target.pid))? [y/N] ").utf8
-        ))
+        let names = chosen.map { "\($0.name) (pid \($0.pid))" }.joined(separator: ", ")
+        FileHandle.standardError.write(Data(("Reclaim \(names)? [y/N] ").utf8))
         guard let answer = readLine(strippingNewline: true),
               answer.lowercased().hasPrefix("y") else {
             fail("reclaim cancelled; nothing was signalled.", code: 2)
@@ -406,24 +438,26 @@ func runDoctor(json: Bool, reclaim: Bool, yes: Bool) -> Never {
     }
 
     #if canImport(Darwin)
-    guard kill(target.pid, SIGTERM) == 0 else {
-        fail("could not signal pid \(target.pid): \(String(cString: strerror(errno)))", code: 2)
+    for target in chosen {
+        // ESRCH is already the outcome we wanted; anything else is a real failure.
+        if kill(target.pid, SIGTERM) != 0 && errno != ESRCH {
+            fail("could not signal pid \(target.pid): \(String(cString: strerror(errno)))", code: 2)
+        }
     }
     #else
     fail("reclaim is only implemented on macOS", code: 2)
     #endif
 
-    // Up to five seconds for the holder to leave. The browser is never signalled: the target was
+    // Up to five seconds for the clients to leave. The browser is never signalled: every target was
     // validated as a crab/crab-mcp process that is not the host and not this caller.
     let deadline = Date().addingTimeInterval(5)
-    while Date() < deadline {
-        if kill(target.pid, 0) != 0 { break }
+    while Date() < deadline, chosen.contains(where: { kill($0.pid, 0) == 0 }) {
         Thread.sleep(forTimeInterval: 0.1)
     }
 
     report = AgentDoctorReport.inspect(discoveryURL: discoveryURL, statusURL: statusURL)
     FileHandle.standardError.write(Data(
-        ("reclaimed \(target.name) (pid \(target.pid)); socket is "
+        ("reclaimed \(chosen.count) client(s); socket is "
             + (report.health == .healthy ? "free" : "still unavailable") + "\n").utf8
     ))
     print(json ? report.jsonString() : report.text())
@@ -578,8 +612,8 @@ case .repl(let idleTimeout, let readOnly):
         }
     }
 
-case .doctor(let json, let reclaim, let yes):
-    runDoctor(json: json, reclaim: reclaim, yes: yes)
+case .doctor(let json, let reclaim, let yes, let all, let pid):
+    runDoctor(json: json, reclaim: reclaim, yes: yes, all: all, pid: pid)
 
 case .status(let json):
     runStatus(json: json)

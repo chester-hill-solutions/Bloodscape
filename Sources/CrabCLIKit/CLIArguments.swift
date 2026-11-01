@@ -24,7 +24,11 @@ public enum CLICommand: Equatable, Sendable {
     /// the command line said.
     case repl(idleTimeout: TimeInterval?, readOnly: Bool)
     /// Read discovery and status without taking the socket slot.
-    case doctor(json: Bool, reclaim: Bool, yes: Bool)
+    ///
+    /// `reclaim` targets the confirmed writer clients; `all` selects every one and `pid` selects a
+    /// single kernel-reported pid. With more than one client attached, one of those must be given —
+    /// signalling every agent because the caller typed `--reclaim` is not a safe default.
+    case doctor(json: Bool, reclaim: Bool, yes: Bool, all: Bool, pid: Int32?)
     /// The compact "is it running, and who holds it?" answer. Same source as `doctor`, no slot.
     case status(json: Bool)
 }
@@ -276,23 +280,46 @@ public enum CLIArguments {
         return .success(.repl(idleTimeout: timeout, readOnly: readOnly))
     }
 
-    /// `crab doctor [--json] [--reclaim [--yes]]`.
+    /// `crab doctor [--json] [--reclaim [--all | --pid <pid>] [--yes]]`.
     private static func parseDoctor(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
         var json = false
         var reclaim = false
         var yes = false
-        for argument in arguments {
+        var all = false
+        var pid: Int32?
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
             switch argument {
             case "--json": json = true
             case "--reclaim": reclaim = true
             case "--yes": yes = true
+            case "--all": all = true
+            case "--pid":
+                guard index + 1 < arguments.count else { return .failure(.missingValue("--pid")) }
+                let raw = arguments[index + 1]
+                guard let parsed = Int32(raw), parsed > 0 else {
+                    return .failure(.missingValue("--pid (a positive process id)"))
+                }
+                pid = parsed
+                index += 1
             default: return .failure(.unexpectedFlag(argument))
             }
+            index += 1
         }
         if yes && !reclaim {
             return .failure(.unexpectedFlag("--yes (only valid with --reclaim)"))
         }
-        return .success(.doctor(json: json, reclaim: reclaim, yes: yes))
+        if all && !reclaim {
+            return .failure(.unexpectedFlag("--all (only valid with --reclaim)"))
+        }
+        if pid != nil && !reclaim {
+            return .failure(.unexpectedFlag("--pid (only valid with --reclaim)"))
+        }
+        if all && pid != nil {
+            return .failure(.unexpectedFlag("--all and --pid together"))
+        }
+        return .success(.doctor(json: json, reclaim: reclaim, yes: yes, all: all, pid: pid))
     }
 
     /// `status` is the compact form of `doctor`; it takes no repair flags, because repairing is a

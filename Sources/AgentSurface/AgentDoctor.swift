@@ -156,7 +156,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
             )
         }
 
-        if status.stdioClient != nil {
+        if status.isAtStdioCapacity {
             return AgentDoctorReport(
                 health: .contended,
                 discoveryPath: discoveryURL.path,
@@ -169,8 +169,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 socketExists: true,
                 socketMode: facts.mode,
                 socketInode: facts.inode,
-                repair: "Another client holds the socket. Reclaim it with `crab doctor --reclaim`, "
-                    + "or disconnect it in the browser's Agent panel."
+                repair: "The writer socket already serves \(status.stdioClients.count) agents "
+                    + "(capacity \(status.stdioCapacity)). Close one, attach with `--read-only`, "
+                    + "or reclaim with `crab doctor --reclaim --all`."
             )
         }
 
@@ -219,29 +220,17 @@ public struct AgentDoctorReport: Sendable, Equatable {
             lines.append("status:    schema \(status.schemaVersion), listener \(status.listener.state)")
         }
 
-        if let client = status?.stdioClient {
-            lines.append("client:    \(client.name.map { AgentStatus.displayName($0) } ?? "unnamed")"
-                + (client.peerPid.map { ", pid \($0)" } ?? ", pid unknown"))
-            if let executable = client.peerExecutable, !executable.isEmpty {
-                lines.append("           executable \(executable)")
+        if statusProblem == nil, let status {
+            lines.append(contentsOf: clientLines(
+                status.stdioClients, label: "clients", capacity: status.stdioCapacity,
+                now: now, detailed: true
+            ))
+            if !status.readOnlyClients.isEmpty {
+                lines.append(contentsOf: clientLines(
+                    status.readOnlyClients, label: "readers", capacity: status.readOnlyCapacity,
+                    now: now, detailed: false
+                ))
             }
-            lines.append("           connected \(AgentStatus.displayDate(client.connectedAt)) "
-                + "(\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
-                + (client.lastRequestAt.map {
-                    "; last request \(AgentStatus.displayDate($0))"
-                } ?? ""))
-            lines.append("           transport \(client.transport); session \(client.sessionID)")
-            lines.append("           capabilities "
-                + (client.capabilities.isEmpty ? "none" : client.capabilities.joined(separator: ", ")))
-            lines.append("           read-only \(client.readOnly)")
-        } else if status != nil, statusProblem == nil {
-            lines.append("client:    none")
-        }
-
-        if let reader = status?.readOnlyClient {
-            lines.append("reader:    \(reader.name.map { AgentStatus.displayName($0) } ?? "unnamed")"
-                + (reader.peerPid.map { ", pid \($0)" } ?? ", pid unknown")
-                + " (read-only)")
         }
 
         if let http = status?.http {
@@ -268,6 +257,39 @@ public struct AgentDoctorReport: Sendable, Equatable {
 
         lines.append("repair:    \(repair)")
         return lines.joined(separator: "\n")
+    }
+
+    /// One block of client lines, shared by `doctor` and `status`. `status` asks for the compact form;
+    /// `doctor` carries the peer, capabilities and transport detail.
+    private func clientLines(
+        _ clients: [AgentStatus.StdioClient],
+        label: String,
+        capacity: Int,
+        now: Date,
+        detailed: Bool
+    ) -> [String] {
+        guard !clients.isEmpty else { return ["\(label):    none"] }
+        var lines = ["\(label):    \(clients.count)/\(capacity)"]
+        for client in clients {
+            let name = client.name.map { AgentStatus.displayName($0) } ?? "unnamed"
+            var line = "           \(name), pid \(client.peerPid.map(String.init) ?? "unknown")"
+            line += ", connected \(AgentStatus.displayDate(client.connectedAt))"
+            line += " (\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
+            if let last = client.lastRequestAt {
+                line += "; last request \(AgentStatus.displayDate(last))"
+            }
+            lines.append(line)
+            if detailed {
+                if let executable = client.peerExecutable, !executable.isEmpty {
+                    lines.append("           executable \(executable)")
+                }
+                lines.append("           transport \(client.transport); session \(client.sessionID)")
+                lines.append("           capabilities "
+                    + (client.capabilities.isEmpty ? "none" : client.capabilities.joined(separator: ", ")))
+                lines.append("           read-only \(client.readOnly)")
+            }
+        }
+        return lines
     }
 
     /// A compact one-screen answer to "is the browser reachable, and who has it?".
@@ -302,17 +324,17 @@ public struct AgentDoctorReport: Sendable, Equatable {
 
         if let statusProblem {
             lines.append("status:    \(statusProblem)")
-        } else if let client = status?.stdioClient {
-            let name = client.name.map { AgentStatus.displayName($0) } ?? "unnamed"
-            lines.append("client:    \(name), pid \(client.peerPid.map { String($0) } ?? "unknown")"
-                + (client.readOnly ? " (read-only)" : ""))
-        } else if status != nil {
-            lines.append("client:    none")
-        }
-
-        if let reader = status?.readOnlyClient {
-            let name = reader.name.map { AgentStatus.displayName($0) } ?? "unnamed"
-            lines.append("reader:    \(name), pid \(reader.peerPid.map { String($0) } ?? "unknown")")
+        } else if let status {
+            lines.append(contentsOf: clientLines(
+                status.stdioClients, label: "clients", capacity: status.stdioCapacity,
+                now: now, detailed: false
+            ))
+            if !status.readOnlyClients.isEmpty {
+                lines.append(contentsOf: clientLines(
+                    status.readOnlyClients, label: "readers", capacity: status.readOnlyCapacity,
+                    now: now, detailed: false
+                ))
+            }
         }
 
         if let cdp = status?.cdp {
@@ -357,31 +379,16 @@ public struct AgentDoctorReport: Sendable, Equatable {
         if let socketMode { socket["mode"] = socketMode }
         if let socketInode { socket["inode"] = socketInode }
         object["socket"] = socket
-        if let client = currentStatus?.stdioClient {
-            object["client"] = [
-                "name": client.name ?? NSNull(),
-                "pid": client.peerPid ?? NSNull(),
-                "executable": client.peerExecutable ?? NSNull(),
-                "connected_at": Self.iso(client.connectedAt),
-                "last_request_at": client.lastRequestAt.map(Self.iso) ?? NSNull(),
-                "transport": client.transport,
-                "session_id": client.sessionID,
-                "capabilities": client.capabilities,
-                "read_only": client.readOnly,
-            ] as [String: Any]
-        }
-        if let reader = currentStatus?.readOnlyClient {
-            object["read_only_client"] = [
-                "name": reader.name ?? NSNull(),
-                "pid": reader.peerPid ?? NSNull(),
-                "executable": reader.peerExecutable ?? NSNull(),
-                "connected_at": Self.iso(reader.connectedAt),
-                "last_request_at": reader.lastRequestAt.map(Self.iso) ?? NSNull(),
-                "transport": reader.transport,
-                "session_id": reader.sessionID,
-                "capabilities": reader.capabilities,
-                "read_only": reader.readOnly,
-            ] as [String: Any]
+        if let status = currentStatus {
+            object["clients"] = status.stdioClients.map(Self.clientObject)
+            object["read_only_clients"] = status.readOnlyClients.map(Self.clientObject)
+            // The singular keys are the v1 shape, kept for readers that predate multiple clients.
+            if let client = status.stdioClients.first {
+                object["client"] = Self.clientObject(client)
+            }
+            if let reader = status.readOnlyClients.first {
+                object["read_only_client"] = Self.clientObject(reader)
+            }
         }
         if let data = try? JSONSerialization.data(
             withJSONObject: object,
@@ -403,6 +410,20 @@ public struct AgentDoctorReport: Sendable, Equatable {
     private static func iso(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         return formatter.string(from: date)
+    }
+
+    private static func clientObject(_ client: AgentStatus.StdioClient) -> [String: Any] {
+        [
+            "name": client.name ?? NSNull(),
+            "pid": client.peerPid ?? NSNull(),
+            "executable": client.peerExecutable ?? NSNull(),
+            "connected_at": Self.iso(client.connectedAt),
+            "last_request_at": client.lastRequestAt.map(Self.iso) ?? NSNull(),
+            "transport": client.transport,
+            "session_id": client.sessionID,
+            "capabilities": client.capabilities,
+            "read_only": client.readOnly,
+        ]
     }
 
     private static func socketFacts(path: String) -> (exists: Bool, mode: String?, inode: UInt64?) {

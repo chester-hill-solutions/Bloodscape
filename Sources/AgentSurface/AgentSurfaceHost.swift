@@ -139,39 +139,40 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
     }
 
-    /// Only one client at a time. A second connection is refused rather than queued: two agents
-    /// interleaving on one browser is a state nobody can reason about, and the failure should be
-    /// visible to the second one immediately.
-    public var isClientConnected: Bool {
-        stdioLock.lock(); defer { stdioLock.unlock() }
-        return stdioClient != nil
-    }
+    /// How many stdio agents may work at once. Matches the tier-2 HTTP cap: four concurrent sessions
+    /// is enough for a person running several agents, and a cap keeps each connection's server and
+    /// page-read buffers bounded. Over the cap, the next connection is closed immediately rather than
+    /// queued, so the refusal is visible at once (`AGENT-SURFACE.md` §6).
+    public static let maximumStdioClients = 4
+    /// The read-only socket has its own small cap. It never holds a mutating capability, but each
+    /// observer still owns a server and a channel.
+    public static let maximumReadOnlyClients = 4
 
-    /// One atomic connection snapshot shared by the socket queue and the person's Stop control.
-    /// Never hold this lock while closing a channel, calling a delegate, or hopping to main.
-    private struct StdioClient {
+    /// Whether at least one **writer** is connected.
+    public var isClientConnected: Bool { connectionCount(readOnly: false) > 0 }
+
+    /// One stdio connection, writer or read-only.
+    ///
+    /// There is deliberately one type and one registry for both sockets. The read-only split is a
+    /// property of the **socket** (a client cannot turn the flag on by asking), not a second kind of
+    /// bookkeeping; keeping one table is what makes the cap, teardown, status and reconnect rules
+    /// apply identically to both.
+    private struct StdioConnection {
         var sessionID: String
         var channel: UnixSocketChannel
         // MCPServer.attach captures the server weakly, so the live snapshot must own it.
         var server: MCPServer
-    }
-    private let stdioLock = NSLock()
-    private var stdioClient: StdioClient?
-    private var stdioAcceptEpoch: UInt64 = 0
-
-    /// The facts the status sidecar needs about the stdio connection. Kept beside the client rather
-    /// than read from the channel on demand: the peer identity is captured at accept, before a
-    /// teardown can close the descriptor, and a status record written later must still name it.
-    private struct StdioStatus {
-        var sessionID: String
+        var readOnly: Bool
         var peer: PeerIdentity?
         var connectedAt: Date
         var name: String?
     }
-    private let statusLock = NSLock()
-    private var stdioStatus: StdioStatus?
-    private var readOnlyStatus: StdioStatus?
+    private let connectionLock = NSLock()
+    private var stdioConnections: [String: StdioConnection] = [:]
+    private var stdioAcceptEpoch: UInt64 = 0
+
     /// Last request per transport session, so `last_request_at` is a fact rather than a guess.
+    private let statusLock = NSLock()
     private var requestTimes: [String: Date] = [:]
     /// Set by `stop()` so a queued publish cannot outlive the host and log a failure against a
     /// directory a test (or a quitting app) has already removed.
@@ -244,14 +245,6 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// socket keeps working in that case, and the discovery file simply omits the path.
     private var readListener: UnixSocketListener?
     public private(set) var readOnlySocketPath: String?
-
-    private struct ReadOnlyClient {
-        var sessionID: String
-        var channel: UnixSocketChannel
-        var server: MCPServer
-    }
-    private let readOnlyLock = NSLock()
-    private var readOnlyClient: ReadOnlyClient?
 
     /// The socket path actually used, after the length fallback.
     public private(set) var socketPath: String = ""
@@ -358,7 +351,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
         do {
             let listener = try UnixSocketListener(path: path, queue: queue) { [weak self] channel in
-                self?.accept(channel)
+                self?.accept(channel, readOnly: false)
             }
             listener.start()
             self.listener = listener
@@ -376,7 +369,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let readPath = chooseReadOnlySocketPath(primary: path)
         do {
             let listener = try UnixSocketListener(path: readPath, queue: queue) { [weak self] channel in
-                self?.acceptReadOnly(channel)
+                self?.accept(channel, readOnly: true)
             }
             listener.start()
             readListener = listener
@@ -518,33 +511,27 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return ended
     }
 
-    /// Ends every live HTTP session without stopping the listener. Returns how many were ended, so a
-    /// UI can say "nothing was connected" instead of implying it disconnected something.
+    /// Ends every live stdio and HTTP session without stopping the listeners. Returns how many were
+    /// ended, so a UI can say "nothing was connected" instead of implying it disconnected something.
     @discardableResult
     public func disconnectAllAgentClients() -> Int {
-        // End authority before returning to the person's UI. Closing only HTTP left the usual
-        // stdio client alive, including any operation already waiting on the renderer.
-        let client = removeStdioClient(invalidatePendingAccepts: true)
-        if let client {
-            sessionDidEnd(id: client.sessionID)
+        // End authority before returning to the person's UI. Closing only HTTP left the stdio
+        // clients alive, including any operation already waiting on the renderer.
+        let connections = removeAllStdioConnections()
+        for connection in connections {
+            sessionDidEnd(id: connection.sessionID)
             // Forget the delivery channel before closing it, so teardown cannot race a publish into a
             // half-closed socket.
-            events.unsubscribe(sessionID: client.sessionID)
-            client.channel.close()
+            if !connection.readOnly {
+                events.unsubscribe(sessionID: connection.sessionID)
+            }
+            connection.channel.close()
         }
-        let reader = removeReadOnlyClient()
-        if let reader {
-            sessionDidEnd(id: reader.sessionID)
-            reader.channel.close()
-        }
-        let ended = (httpServer?.disconnectAllClients() ?? 0)
-            + (client == nil ? 0 : 1) + (reader == nil ? 0 : 1)
-        if client != nil || reader != nil {
-            statusLock.lock()
-            stdioStatus = nil
-            readOnlyStatus = nil
-            requestTimes.removeAll()
-            statusLock.unlock()
+        statusLock.lock()
+        requestTimes.removeAll()
+        statusLock.unlock()
+        let ended = (httpServer?.disconnectAllClients() ?? 0) + connections.count
+        if !connections.isEmpty {
             publishStatusAsync()
         }
         onStatusChange?()
@@ -552,50 +539,64 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     public var liveAgentSessionCount: Int {
-        (httpServer?.liveSessionIDs.count ?? 0)
-            + (isClientConnected ? 1 : 0)
-            + (isReadOnlyClientConnected ? 1 : 0)
+        (httpServer?.liveSessionIDs.count ?? 0) + connectionCount()
     }
 
-    public var isReadOnlyClientConnected: Bool {
-        readOnlyLock.lock(); defer { readOnlyLock.unlock() }
-        return readOnlyClient != nil
+    /// Whether at least one **read-only** observer is connected.
+    public var isReadOnlyClientConnected: Bool { connectionCount(readOnly: true) > 0 }
+
+    /// Connected stdio clients, optionally narrowed to the writer or read-only socket.
+    private func connectionCount(readOnly: Bool? = nil) -> Int {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        guard let readOnly else { return stdioConnections.count }
+        return stdioConnections.values.count { $0.readOnly == readOnly }
     }
 
     // MARK: Connections
 
-    private func accept(_ channel: UnixSocketChannel) {
-        stdioLock.lock()
+    /// Accepts one stdio connection, writer or read-only.
+    ///
+    /// More than one writer is a supported state now: each connection is its own session, and the
+    /// controller's per-tab ownership rule — not the socket — is what keeps two agents from driving
+    /// the same page. The cap is a resource bound, not a mutual-exclusion rule, and it is enforced
+    /// before the handshake so the refusal looks like a closed socket rather than a hung client.
+    private func accept(_ channel: UnixSocketChannel, readOnly: Bool) {
+        let capacity = readOnly ? Self.maximumReadOnlyClients : Self.maximumStdioClients
+        connectionLock.lock()
         let epoch = stdioAcceptEpoch
-        let occupied = stdioClient != nil
-        stdioLock.unlock()
-        guard !occupied else {
-            log("a client is already connected; refusing the second")
+        let existing = stdioConnections.values.count { $0.readOnly == readOnly }
+        connectionLock.unlock()
+        guard existing < capacity else {
+            log("the \(readOnly ? "read-only" : "writer") socket already serves \(existing) clients; refusing the next")
             channel.close()
             return
         }
+
         // One id for this connection, minted before the server exists so both the call path and the
         // handshake can carry it. It is the id every activity report and every approval is keyed by.
         let sessionID = AgentSessionRegistry.mintID()
         // A fresh server per connection: it holds no session state beyond the channel, so this
         // avoids inventing re-attach semantics for something that has nothing to re-attach.
         let server = MCPServer(identity: identity, tools: ToolCatalog.all) { [weak self] name, arguments in
-            try self?.call(name, arguments: arguments, transport: .stdio, sessionID: sessionID, requiresInitializedSession: true) ?? "{}"
+            try self?.call(
+                name, arguments: arguments, transport: .stdio, sessionID: sessionID,
+                requiresInitializedSession: true, readOnly: readOnly
+            ) ?? "{}"
         }
         // The session becomes visible to the person at `initialize`, when the client's own name is
         // known — not at accept, when it would be a bare id with a guessed label.
         server.onInitialize = { [weak self] clientName in
             guard let self else { return }
-            self.setStatusName(clientName, sessionID: sessionID)
-            self.sessionDidInitialize(id: sessionID, name: clientName, transport: .stdio) { [weak self] in
+            self.setClientName(clientName, sessionID: sessionID)
+            self.sessionDidInitialize(
+                id: sessionID, name: clientName, transport: .stdio, readOnly: readOnly
+            ) { [weak self] in
                 self?.stdioSessionIsConnected(sessionID) == true
             }
             self.publishStatusAsync()
-            // Connection **is** the subscription (§5). Once this session is visible, its socket is the
-            // event channel: no `GET /mcp` to open, no "start listening" instruction to send. The
-            // registry check keeps a session that failed to open (no agent profile) from acquiring a
-            // channel it could never legally be addressed on.
-            if self.sessions.isOpen(sessionID) {
+            // Connection **is** the subscription (§5) for a writer. The read-only socket stays a
+            // pull surface: an observer sees the model it asks for, not the person's event stream.
+            if !readOnly, self.sessions.isOpen(sessionID) {
                 self.events.subscribe(sessionID: sessionID, channel: channel)
             }
         }
@@ -608,124 +609,32 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // Composed, not replaced. `attach` installs its own `onClose` to stop delivering into a dead
         // socket; assigning ours afterwards without chaining it would quietly disable that, and
         // assigning ours *before* would mean it never ran at all — leaving the host certain that a
-        // departed client is still connected, so it refuses every future one.
+        // departed client is still connected.
         let transportClosed = channel.onClose
         channel.onClose = { [weak self] in
             transportClosed?()
             self?.clientDisconnected(sessionID: sessionID)
         }
-        stdioLock.lock()
-        let mayRegister = stdioClient == nil && stdioAcceptEpoch == epoch
+
+        connectionLock.lock()
+        let mayRegister = stdioAcceptEpoch == epoch
+            && stdioConnections.values.count { $0.readOnly == readOnly } < capacity
         if mayRegister {
-            stdioClient = StdioClient(sessionID: sessionID, channel: channel, server: server)
+            stdioConnections[sessionID] = StdioConnection(
+                sessionID: sessionID,
+                channel: channel,
+                server: server,
+                readOnly: readOnly,
+                peer: channel.peerIdentity,
+                connectedAt: Date(),
+                name: nil
+            )
         }
-        stdioLock.unlock()
+        connectionLock.unlock()
         guard mayRegister else {
             channel.close()
             return
         }
-        statusLock.lock()
-        stdioStatus = StdioStatus(
-            sessionID: sessionID,
-            peer: channel.peerIdentity,
-            connectedAt: Date(),
-            name: nil
-        )
-        statusLock.unlock()
-        publishStatusAsync()
-        onStatusChange?()
-    }
-
-    /// Accepts the optional second, **read-only** connection.
-    ///
-    /// It is a separate socket, not a second connection on the writer's socket: the one-writer rule
-    /// stays a property of the socket rather than a flag a client sends. This session is fixed to
-    /// ``SessionGrant/observer`` at accept, so it can read the model and pages and can change nothing.
-    private func acceptReadOnly(_ channel: UnixSocketChannel) {
-        readOnlyLock.lock()
-        let occupied = readOnlyClient != nil
-        readOnlyLock.unlock()
-        guard !occupied else {
-            log("a read-only client is already connected; refusing the second")
-            channel.close()
-            return
-        }
-
-        let sessionID = AgentSessionRegistry.mintID()
-        let server = MCPServer(identity: identity, tools: ToolCatalog.all) { [weak self] name, arguments in
-            try self?.call(
-                name, arguments: arguments, transport: .stdio, sessionID: sessionID,
-                requiresInitializedSession: true, readOnly: true
-            ) ?? "{}"
-        }
-        server.onInitialize = { [weak self] clientName in
-            guard let self else { return }
-            self.setReadOnlyStatusName(clientName, sessionID: sessionID)
-            self.sessionDidInitialize(
-                id: sessionID, name: clientName, transport: .stdio, readOnly: true
-            ) { [weak self] in
-                self?.readOnlySessionIsConnected(sessionID) == true
-            }
-            self.publishStatusAsync()
-        }
-        server.attach(channel)
-
-        let transportClosed = channel.onClose
-        channel.onClose = { [weak self] in
-            transportClosed?()
-            self?.readOnlyClientDisconnected(sessionID: sessionID)
-        }
-
-        readOnlyLock.lock()
-        let mayRegister = readOnlyClient == nil
-        if mayRegister {
-            readOnlyClient = ReadOnlyClient(sessionID: sessionID, channel: channel, server: server)
-        }
-        readOnlyLock.unlock()
-        guard mayRegister else {
-            channel.close()
-            return
-        }
-        statusLock.lock()
-        readOnlyStatus = StdioStatus(
-            sessionID: sessionID, peer: channel.peerIdentity, connectedAt: Date(), name: nil
-        )
-        statusLock.unlock()
-        publishStatusAsync()
-        onStatusChange?()
-    }
-
-    private func readOnlySessionIsConnected(_ id: String) -> Bool {
-        readOnlyLock.lock(); defer { readOnlyLock.unlock() }
-        return readOnlyClient?.sessionID == id
-    }
-
-    private func setReadOnlyStatusName(_ name: String?, sessionID: String) {
-        statusLock.lock()
-        if readOnlyStatus?.sessionID == sessionID {
-            readOnlyStatus?.name = name.map { AgentStatus.displayName($0) }
-        }
-        statusLock.unlock()
-    }
-
-    private func removeReadOnlyClient() -> ReadOnlyClient? {
-        readOnlyLock.lock(); defer { readOnlyLock.unlock() }
-        let client = readOnlyClient
-        readOnlyClient = nil
-        return client
-    }
-
-    private func readOnlyClientDisconnected(sessionID expectedID: String) {
-        readOnlyLock.lock()
-        let removed = readOnlyClient?.sessionID == expectedID ? readOnlyClient : nil
-        if removed != nil { readOnlyClient = nil }
-        readOnlyLock.unlock()
-        guard removed != nil else { return }
-
-        sessionDidEnd(id: expectedID)
-        statusLock.lock()
-        readOnlyStatus = nil
-        statusLock.unlock()
         publishStatusAsync()
         onStatusChange?()
     }
@@ -733,40 +642,41 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// Records the client's self-chosen name at `initialize`. The name is untrusted display text;
     /// the status record sanitises it, and the kernel-reported peer identity is the part a reclaim
     /// decision is allowed to rely on.
-    private func setStatusName(_ name: String?, sessionID: String) {
-        statusLock.lock()
-        if stdioStatus?.sessionID == sessionID {
-            stdioStatus?.name = name.map { AgentStatus.displayName($0) }
-        }
-        statusLock.unlock()
+    private func setClientName(_ name: String?, sessionID: String) {
+        connectionLock.lock()
+        stdioConnections[sessionID]?.name = name.map { AgentStatus.displayName($0) }
+        connectionLock.unlock()
     }
 
-    private func clientDisconnected(sessionID expectedID: String) {
-        // A late close from an old channel must never evict a newly connected client.
-        guard let client = removeStdioClient(matching: expectedID) else { return }
-        events.unsubscribe(sessionID: client.sessionID)
-        sessionDidEnd(id: client.sessionID)
+    /// One connection left. A late close from an old channel must never evict another session.
+    private func clientDisconnected(sessionID: String) {
+        connectionLock.lock()
+        let removed = stdioConnections.removeValue(forKey: sessionID)
+        connectionLock.unlock()
+        guard let removed else { return }
+        if !removed.readOnly {
+            events.unsubscribe(sessionID: sessionID)
+        }
+        sessionDidEnd(id: sessionID)
         statusLock.lock()
-        if stdioStatus?.sessionID == client.sessionID { stdioStatus = nil }
-        requestTimes.removeValue(forKey: client.sessionID)
+        requestTimes.removeValue(forKey: sessionID)
         statusLock.unlock()
         publishStatusAsync()
         onStatusChange?()
     }
 
     private func stdioSessionIsConnected(_ sessionID: String) -> Bool {
-        stdioLock.lock(); defer { stdioLock.unlock() }
-        return stdioClient?.sessionID == sessionID
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        return stdioConnections[sessionID] != nil
     }
 
-    private func removeStdioClient(matching sessionID: String? = nil,
-                                   invalidatePendingAccepts: Bool = false) -> StdioClient? {
-        stdioLock.lock(); defer { stdioLock.unlock() }
-        if invalidatePendingAccepts { stdioAcceptEpoch &+= 1 }
-        guard let client = stdioClient,
-              sessionID == nil || client.sessionID == sessionID else { return nil }
-        stdioClient = nil
-        return client
+    /// Removes every connection and invalidates accepts already in flight from before the teardown.
+    private func removeAllStdioConnections() -> [StdioConnection] {
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        stdioAcceptEpoch &+= 1
+        let all = Array(stdioConnections.values)
+        stdioConnections.removeAll()
+        return all
     }
 
     // MARK: Tool dispatch
@@ -2682,49 +2592,34 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// Builds the record from the facts the host already owns. Deliberately no page content, no
     /// token, and no argument values: this file is a support and reclaim surface, not a transcript.
     private func makeStatus() -> AgentStatus {
+        connectionLock.lock()
+        let connections = stdioConnections.values.sorted { $0.connectedAt < $1.connectedAt }
+        connectionLock.unlock()
         statusLock.lock()
-        let stdio = stdioStatus
-        let readOnly = readOnlyStatus
         let requestTimes = self.requestTimes
         statusLock.unlock()
 
         let listenerState = listener == nil ? "unavailable" : "listening"
         let facts = Self.socketFileFacts(path: socketPath)
 
-        var stdioClient: AgentStatus.StdioClient?
-        if let stdio {
-            let session = sessions.session(for: stdio.sessionID)
+        func payload(_ connection: StdioConnection, transport: String) -> AgentStatus.StdioClient {
+            let session = sessions.session(for: connection.sessionID)
             let granted = Self.capabilities(for: session, registry: sessions)
-            stdioClient = AgentStatus.StdioClient(
-                sessionID: stdio.sessionID,
-                name: stdio.name,
-                peerPid: stdio.peer?.pid,
-                peerExecutable: stdio.peer?.executable,
-                peerStartedAt: stdio.peer?.startedAt,
-                connectedAt: stdio.connectedAt,
-                lastRequestAt: requestTimes[stdio.sessionID],
+            return AgentStatus.StdioClient(
+                sessionID: connection.sessionID,
+                name: connection.name,
+                transport: transport,
+                peerPid: connection.peer?.pid,
+                peerExecutable: connection.peer?.executable,
+                peerStartedAt: connection.peer?.startedAt,
+                connectedAt: connection.connectedAt,
+                lastRequestAt: requestTimes[connection.sessionID],
                 capabilities: granted.capabilities.map(\.rawValue).sorted(),
                 readOnly: granted.isReadOnly
             )
         }
-
-        var readOnlyClient: AgentStatus.StdioClient?
-        if let readOnly {
-            let session = sessions.session(for: readOnly.sessionID)
-            let granted = Self.capabilities(for: session, registry: sessions)
-            readOnlyClient = AgentStatus.StdioClient(
-                sessionID: readOnly.sessionID,
-                name: readOnly.name,
-                transport: "stdio-readonly",
-                peerPid: readOnly.peer?.pid,
-                peerExecutable: readOnly.peer?.executable,
-                peerStartedAt: readOnly.peer?.startedAt,
-                connectedAt: readOnly.connectedAt,
-                lastRequestAt: requestTimes[readOnly.sessionID],
-                capabilities: granted.capabilities.map(\.rawValue).sorted(),
-                readOnly: true
-            )
-        }
+        let writers = connections.filter { !$0.readOnly }.map { payload($0, transport: "stdio") }
+        let readers = connections.filter { $0.readOnly }.map { payload($0, transport: "stdio-readonly") }
 
         let httpSessions = sessions.allSessions()
             .filter { $0.transport == .http }
@@ -2749,8 +2644,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 mode: facts.mode,
                 inode: facts.inode
             ),
-            stdioClient: stdioClient,
-            readOnlyClient: readOnlyClient,
+            stdioClients: writers,
+            readOnlyClients: readers,
+            stdioCapacity: Self.maximumStdioClients,
+            readOnlyCapacity: Self.maximumReadOnlyClients,
             http: .init(
                 listening: isAgentHTTPListening,
                 port: agentHTTPPort,

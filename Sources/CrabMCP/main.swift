@@ -85,15 +85,14 @@ channel.onLine = { @Sendable line in
 }
 
 channel.onClose = { @Sendable in
-    // A second writer is closed before the handshake. Name only a different, live holder from
-    // this same browser launch/socket; an ordinary disconnect must never accuse our own session.
+    // A capacity refusal is closed before the handshake. Name the live clients only from this same
+    // browser launch/socket; an ordinary disconnect must never accuse another session.
     if progress.isStarting,
        let status = AgentStatus.load(from: AgentStatus.defaultURL()),
        status.host.startedAt == discovery.startedAt,
        status.listener.socketPath == socketPath,
-       let holderPID = status.stdioClient?.peerPid, holderPID != getpid(),
-       kill(holderPID, 0) == 0,
-       let message = status.holderRefusalMessage(socketPath: socketPath, expectedHostPID: discovery.pid) {
+       status.isAtStdioCapacity,
+       let message = status.capacityRefusalMessage(socketPath: socketPath, expectedHostPID: discovery.pid) {
         FileHandle.standardError.write(Data(("crab-mcp: " + message + "\n").utf8))
         exit(2)
     }

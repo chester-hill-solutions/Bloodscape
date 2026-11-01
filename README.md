@@ -67,7 +67,7 @@ split came from. The evidence is in the repo.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **1787 tests (813 XCTest + 974 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **1790 tests (816 XCTest + 974 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -395,7 +395,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 1787 tests
+./scripts/check.sh                      # engine seam + build + 1790 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
@@ -445,11 +445,13 @@ crab exec get_tab tab_id=si_… --json
 crab exec get_field tab_id=si_… selector='textarea#model'
 crab repl                                 # interactive tool calls (60-minute idle lease)
 crab repl --idle-timeout 10m              # or --no-idle-timeout
-crab status                               # running? who holds the socket? (never takes it)
-crab exec --read-only list_tabs           # inspect while another client owns the writer
+crab status                               # running? which agents are attached? (never takes a slot)
+crab exec --read-only list_tabs           # inspect while writers are attached
 crab repl --read-only                     # observer session (read:sidebar + read:page)
-crab doctor                               # who holds the socket, and how to get it back
-crab doctor --reclaim                     # SIGTERM a confirmed crab/crab-mcp holder
+crab doctor                               # the attached clients, capacity and repair
+crab doctor --reclaim                     # SIGTERM the one confirmed crab/crab-mcp client
+crab doctor --reclaim --all               # …or every confirmed client
+crab doctor --reclaim --pid 1234          # …or one by kernel-reported pid
 
 # In a repl, quote a value that contains spaces:
 #   ask_user question="May I enable DevTools?" options='["Yes","No"]'
@@ -459,15 +461,18 @@ crab doctor --reclaim                     # SIGTERM a confirmed crab/crab-mcp ho
 decisions. Point your own agent at `crab-mcp` (stdio) or at the tier-2 port, and use `crab` when you
 want to inspect or script a call.
 
-**When the socket is already held**, the refusal names the holder — client name, pid, executable,
-connect age, last request, and the socket path — instead of saying "another client". The browser
-publishes that fact to `agent-status.json` next to `agent-surface.json` (mode `0600`, no token, no
-page content). `crab doctor` reads both files **without connecting**, so it never takes the slot it
-is diagnosing; `crab doctor --reclaim` signals only a kernel-confirmed `crab`/`crab-mcp` holder and
-never the browser.
+**Several agents can work at once.** The writer socket serves up to four clients concurrently, each
+its own session and its own tabs; `list_tabs` shows the agent space, and a tab another session opened
+reports `owned_by_other_session` and refuses actions. A person-shared tab belongs to the session it
+was shared with. A fifth connection is refused with the client list and capacity instead of a generic
+close. The browser publishes that fact to `agent-status.json` next to `agent-surface.json` (mode
+`0600`, no token, no page content). `crab status` shows `clients: N/4`; `crab doctor` reads both files
+**without connecting**, and is healthy below capacity; `crab doctor --reclaim` signals a single
+kernel-confirmed `crab`/`crab-mcp` client, and requires `--all` or `--pid` when several are attached.
+It never signals the browser.
 
-The repeatable acceptance check for that path launches a scratch app, holds the socket with a repl,
-asserts the refusal names it, reclaims it, and proves the next call succeeds:
+The repeatable acceptance check for that path launches a scratch app, attaches a repl, proves a second
+`crab exec` works alongside it, reclaims, and proves the next call succeeds:
 
 ```sh
 ./scripts/doctor-smoke.sh
