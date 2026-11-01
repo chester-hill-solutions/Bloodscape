@@ -332,9 +332,51 @@ struct AgentPageActionTests {
         #expect(Array(keyDownNativeCodes(tab).suffix(2)) == [kVK_Return, kVK_LeftArrow])
     }
 
-    @Test("a character with no ANSI/US key sends no platform code rather than a guessed one")
-    func unplaceableCharactersSendNoPlatformCode() async throws {
+    /// A site shortcut is a character key plus modifiers. The engine event must carry both, or the page
+    /// sees an unmodified `e` — the failure `FIELD-NOTES-9.md` §9 records as "no modifiers".
+    @Test("a site-shortcut press carries the character, its native code and the requested modifiers")
+    func pressKeyWithModifiers() async throws {
         let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        _ = try await harness.controller.agentPressKey(
+            itemID: harness.agentTab, handle: "eh_2", key: "e", modifiers: "option,cmd"
+        )
+
+        let events = keyEvents(tab)
+        #expect(events.map(\.kind) == [.keyDown, .keyUp])
+        #expect(events.map(\.character) == ["e", "e"])
+        #expect(events.allSatisfy { $0.nativeKeyCode == kVK_ANSI_E })
+        #expect(events.allSatisfy { $0.modifiers.contains(.option) && $0.modifiers.contains(.command) })
+    }
+
+    @Test("a named key with a modifier is delivered, and an unknown modifier is refused")
+    func namedKeyModifiersAndRefusal() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "textbox", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        _ = try await harness.controller.agentPressKey(
+            itemID: harness.agentTab, handle: "eh_2", key: "Tab", modifiers: "shift"
+        )
+        #expect(keyEvents(tab).allSatisfy { $0.modifiers.contains(.shift) && $0.nativeKeyCode == kVK_Tab })
+
+        await #expect(throws: AgentPageActionError.unsupported) {
+            _ = try await harness.controller.agentPressKey(
+                itemID: harness.agentTab, handle: "eh_2", key: "e", modifiers: "hyper"
+            )
+        }
+    }
+
+    @Test("a character with no ANSI/US key sends no platform code rather than a guessed one")
+    func unplaceableCharactersSendNoPlatformCode() async throws {        let harness = makeController()
         giveTheTabABrowser(harness)
         let tab = harness.engine.createdTabs[0]
         tab.elementBoxSlots = [
@@ -369,6 +411,19 @@ struct AgentPageActionTests {
     }
 
     // MARK: Scope and shape — the same rules the reads and the tab verbs enforce
+
+    /// `FIELD-NOTES-9.md` §4 reports a previously-issued `si_…` becoming unresolvable after
+    /// `set_pane_width`. The model's durable ids are supposed to survive a rearrangement; this pins
+    /// that, so a future regression is a test failure rather than a field report.
+    @Test("a pane width change does not re-mint the tab's durable id")
+    func paneWidthKeepsIdentity() throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let before = harness.controller.workspace.allItems.map(\.id)
+        try harness.controller.agentSetPaneWidth(itemID: harness.agentTab, width: .wide1280)
+        #expect(harness.controller.workspace.item(harness.agentTab) != nil)
+        #expect(harness.controller.workspace.allItems.map(\.id) == before)
+    }
 
     @Test("a click on a foreign tab is refused, exactly as the reads are (SR-2)")
     func foreignTabIsRefused() async throws {

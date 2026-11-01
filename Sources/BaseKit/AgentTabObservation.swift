@@ -16,6 +16,9 @@ public struct AgentTabObservation: Sendable, Equatable {
     public var zoomFactor: Double?
     public var isMuted: Bool
     public var failure: EngineLoadFailure?
+    /// When the last page read timed out, if one did. A wedged renderer can report `isLoading == false`
+    /// and `progress == 1`; this field is the read's own fact, not a guess about the network.
+    public var lastPageReadTimedOutAt: Date?
 
     public init(
         isLoading: Bool,
@@ -24,7 +27,8 @@ public struct AgentTabObservation: Sendable, Equatable {
         progress: Double,
         zoomFactor: Double?,
         isMuted: Bool,
-        failure: EngineLoadFailure?
+        failure: EngineLoadFailure?,
+        lastPageReadTimedOutAt: Date? = nil
     ) {
         self.isLoading = isLoading
         self.canGoBack = canGoBack
@@ -33,6 +37,7 @@ public struct AgentTabObservation: Sendable, Equatable {
         self.zoomFactor = zoomFactor
         self.isMuted = isMuted
         self.failure = failure
+        self.lastPageReadTimedOutAt = lastPageReadTimedOutAt
     }
 }
 

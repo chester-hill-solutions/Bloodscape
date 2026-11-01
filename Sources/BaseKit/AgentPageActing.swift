@@ -173,6 +173,15 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
 public protocol AgentPageActing: AnyObject {
     func agentFill(itemID: SidebarItemID, handle: String, text: String) async throws -> AgentPageTyping
     func agentPressKey(itemID: SidebarItemID, handle: String, key: String) async throws -> AgentPageClick
+    /// A key press with zero or more modifiers — the site-shortcut form (`⌥⌘E` is `key: "e"`,
+    /// `modifiers: "option,cmd"`). The canonical modifier names are `cmd`, `shift`, `option` and
+    /// `control`; the parser accepts the common aliases.
+    ///
+    /// A backend that does not implement modifiers must throw ``AgentPageActionError/unsupported``
+    /// when any are supplied rather than silently sending the unmodified key.
+    func agentPressKey(
+        itemID: SidebarItemID, handle: String, key: String, modifiers: String
+    ) async throws -> AgentPageClick
     func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll
     /// Clicks the element a handle addresses, re-deriving its box immediately before the click.
     ///
@@ -249,6 +258,14 @@ public extension AgentPageActing {
     }
     func agentPressKey(itemID: SidebarItemID, handle: String, key: String) async throws -> AgentPageClick {
         throw AgentPageActionError.unsupported
+    }
+    /// Default: **this backend cannot send modifiers**, and says so for a non-empty modifier string.
+    /// An empty string is the same press as the unmodified method, so it forwards rather than refusing.
+    func agentPressKey(
+        itemID: SidebarItemID, handle: String, key: String, modifiers: String
+    ) async throws -> AgentPageClick {
+        guard modifiers.isEmpty else { throw AgentPageActionError.unsupported }
+        return try await agentPressKey(itemID: itemID, handle: handle, key: key)
     }
     func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll {
         throw AgentPageActionError.unsupported

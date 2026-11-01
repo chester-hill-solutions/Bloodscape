@@ -417,6 +417,30 @@ struct AgentNavigationSchemeTests {
         guard case .failure = ToolCatalog.validate("press_key", arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "Command+Q"]) else {
             Issue.record("Browser shortcuts are not page keys"); return
         }
+        #expect(ToolCatalog.validate(
+            "press_key",
+            arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "e", "modifiers": "option,cmd"]
+        ) == .success([
+            "tab_id": "si_1", "handle": "eh_1", "key": "e", "modifiers": "option,cmd",
+        ]))
+        #expect(ToolCatalog.validate(
+            "press_key",
+            arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "Tab", "modifiers": "Shift"]
+        ) == .success([
+            "tab_id": "si_1", "handle": "eh_1", "key": "Tab", "modifiers": "shift",
+        ]))
+        guard case .failure = ToolCatalog.validate(
+            "press_key",
+            arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "e", "modifiers": "hyper"]
+        ) else {
+            Issue.record("An unknown modifier must be refused"); return
+        }
+        guard case .failure = ToolCatalog.validate(
+            "press_key",
+            arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "Command+Q", "modifiers": "cmd"]
+        ) else {
+            Issue.record("A multi-character key is not a page key"); return
+        }
     }
 
     @Test("cooperation tools have explicit capabilities and work text is bounded")

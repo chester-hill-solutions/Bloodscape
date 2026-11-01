@@ -154,7 +154,9 @@ public enum BrowserSnapshot {
                             tool: "get_tab",
                             provenance: .pageContent,
                             data: encode(payload),
-                            note: "One sidebar entry by stable id, plus live engine state when the tab has a browser; title and URL are page-authored."
+                            note: live?.lastPageReadTimedOutAt == nil
+                                ? "One sidebar entry by stable id, plus live engine state when the tab has a browser; title and URL are page-authored."
+                                : "One sidebar entry by stable id. `live.last_page_read_timed_out_at` is set: the renderer stopped answering page reads even though loading may report complete. Re-read with a fresh tab if it persists. Title and URL are page-authored."
                         )
                     }
                 }
@@ -516,7 +518,7 @@ public enum BrowserSnapshot {
     /// A JSON encoder that serialised `Date` would emit a number whose epoch is an implementation
     /// detail, and a caller reading two tools would have to agree with us about it. ISO-8601 is the
     /// one spelling every JSON consumer already parses.
-    private static func iso8601(_ date: Date) -> String {
+    static func iso8601(_ date: Date) -> String {
         date.formatted(.iso8601)
     }
 
@@ -1199,6 +1201,11 @@ private struct LiveTabPayload: Encodable {
     var zoomFactor: Double?
     var isMuted: Bool
     var failure: FailurePayload?
+    /// When the last page read timed out, as ISO-8601. `nil` means no read has failed on this tab.
+    var lastPageReadTimedOutAt: String?
+    /// Convenience: whether `last_page_read_timed_out_at` is set. A page can report `is_loading: false`
+    /// and still be unresponsive; this is the field that says so.
+    var unresponsive: Bool
 
     init(_ observation: AgentTabObservation) {
         isLoading = observation.isLoading
@@ -1208,15 +1215,18 @@ private struct LiveTabPayload: Encodable {
         zoomFactor = observation.zoomFactor
         isMuted = observation.isMuted
         failure = observation.failure.map(FailurePayload.init)
+        lastPageReadTimedOutAt = observation.lastPageReadTimedOutAt.map(BrowserSnapshot.iso8601)
+        unresponsive = observation.lastPageReadTimedOutAt != nil
     }
 
     enum CodingKeys: String, CodingKey {
-        case progress, failure
+        case progress, failure, unresponsive
         case isLoading = "is_loading"
         case canGoBack = "can_go_back"
         case canGoForward = "can_go_forward"
         case zoomFactor = "zoom_factor"
         case isMuted = "is_muted"
+        case lastPageReadTimedOutAt = "last_page_read_timed_out_at"
     }
 }
 

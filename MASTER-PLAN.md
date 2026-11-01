@@ -320,6 +320,7 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Read-only observer | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/read-only-smoke.sh` | Prints `READ-ONLY OBSERVER PASSED`: the read socket is published at mode `0600`, a reader lists tabs with no writer and while a writer repl holds the slot, `open_tab` on the reader is denied for `act:tabs(own)`, `status` names both, a reader alone is healthy (`doctor` 0), and the read socket still works after the writer is killed |
 | Field verbs | VAN-shaped fixture with a hidden 15 KB textarea and an AngularJS-style listener; inspect the audit file | `set_field` round-trips byte-identically; listeners fire once; `verified` is honest; audit has selector + SHA-256, not the value |
 | Rows, selects, coordinates | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/field-notes-9-10-smoke.sh` | Three plain-text rows are addressable by scope with tag/id/name; the interactive read is unchanged; a passage handle clicks the row the page saw; an invalid scope is refused as invalid CSS; an unmatched select value is refused with the selection intact; a matching value verifies; the viewport capture's CSS area matches the image and a converted screenshot point clicks the intended row at 1.2× zoom; a full-page capture reports the document's CSS size, clamp and image bound |
+| Downloads (ordinary path) | `CRAB_BUNDLE=dist/CrabScape-Download.app ./scripts/download-smoke.sh` (debug bundle; see the script header) | A person-profile `Content-Disposition` attachment and a blob `download="photo.jpg"` both land under their chosen names, complete, with no Chromium temp dotfile sibling |
 | Frames | Fixture with same-origin and cross-origin iframes; `list_frames`, frame read, frame handle click | Correct parentage; frame text differs from top; stale id is `noSuchFrame`; OOPIF support matches the measured S10 result |
 | Full page | 3× viewport page and a 30 000 px page; read `window.innerHeight` after each capture | Taller image for `full_page: true`; default unchanged; clamp reported; override cleared on success and timeout |
 | CDP honesty | CDP on with no MCP, with an MCP session, with a DevTools client, and with detection unavailable | Four correct UI states; `capabilities.unmediated_devtools.audited` is false; no state claims "none attached" when detection is unavailable |
@@ -477,3 +478,30 @@ may act. There is no global mutation queue and no interleaving of two agents on 
 
 The multi-client change supersedes WS-G S2's single-client refusal; the status/reclaim machinery from
 S1–S5 remains the observability layer.
+
+## Field-notes follow-up — 2026-11-01
+
+Four gaps from the session-9/10 list, plus the ordinary download path:
+
+- **Stale bundle is visible.** `agent-status.json` publishes a `build` block (version, build number,
+  tool count and a SHA-256 of the sorted tool names). `crab status` prints it; `crab doctor` and
+  `crab status` warn when the app's digest differs from the catalogue the CLI was built from, and a
+  record with no `build` says it predates the check. That turns FN9 §1 from a manual mtime ritual
+  into a visible fact.
+- **A wedged tab is honest.** A page read that times out records `lastPageReadTimedOutAt`;
+  `get_tab.live` reports `unresponsive: true` and `last_page_read_timed_out_at` even when
+  `is_loading: false, progress: 1`. A later successful read clears it.
+- **Identity survives a pane rearrange.** `AgentPageActionTests` pins `set_pane_width` against every
+  durable `si_…` id; the field note's lost id was a stale client, not a model re-mint.
+- **`press_key` takes modifiers and single-character keys.** `⌥⌘E` is `key: "e"`,
+  `modifiers: "option,cmd"`; named keys accept modifiers too. Unknown modifiers are refused, and a
+  backend that cannot send them throws `unsupported` rather than sending the unmodified key.
+- **The ordinary download path is measured.** `scripts/download-smoke.sh` (debug bundle) proves a
+  `Content-Disposition` attachment and a blob `download="photo.jpg"` both land under their chosen
+  names with no Chromium temp sibling. The Drive `.com.chesterhillsolutions.crabscape.*` file is
+  therefore not the destination policy or a plain blob download; the open hypothesis is an
+  interrupted/finalising download (slow download + quit fixture). No rename heuristic is added
+  without that repro.
+
+Acceptance: `./scripts/check.sh` (1,796 tests), `scripts/download-smoke.sh` against
+`dist/CrabScape-Download.app`, and the existing live smokes.

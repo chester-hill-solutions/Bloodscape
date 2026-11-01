@@ -56,7 +56,13 @@ final class AgentStatusTests: XCTestCase {
             stdioClient: client,
             stdioClients: clients,
             http: .init(listening: false, port: 0, sessions: []),
-            cdp: .init(enabled: false, address: "", port: 0)
+            cdp: .init(enabled: false, address: "", port: 0),
+            build: .init(
+                version: "1.0",
+                number: "1",
+                toolCount: ToolCatalog.all.count,
+                toolDigest: AgentStatus.toolDigest(ToolCatalog.all.map(\.name))
+            )
         )
     }
 
@@ -117,8 +123,36 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertFalse(text.contains("repair:"), "a healthy status does not need a repair line")
     }
 
-    func testStatusTextNamesTheClientsAndTheCDPPort() {
-        let discovery = AgentSurfaceDiscovery(
+    /// The stale-bundle signal: the app publishes the tool set it actually serves. A `crab` built
+    /// from a different catalogue can say the app is older instead of letting an agent hit `Unknown
+    /// tool` (`FIELD-NOTES-9.md` §1).
+    func testBuildWarningIsSilentWhenTheToolSetsAgree() {
+        let report = report(health: .healthy, status: sampleStatus(), discovery: nil)
+        XCTAssertNil(report.buildWarning)
+        XCTAssertFalse(report.statusText().contains("warning:"))
+    }
+
+    func testBuildWarningNamesAStaleBundle() {
+        var status = sampleStatus()
+        status.build = .init(
+            version: "0.9", number: "7",
+            toolCount: ToolCatalog.all.count - 1, toolDigest: "deadbeef"
+        )
+        let report = report(health: .healthy, status: status, discovery: nil)
+        let warning = report.buildWarning ?? ""
+        XCTAssertTrue(warning.contains("older than the CLI"), warning)
+        XCTAssertTrue(report.statusText().contains("warning:"))
+        XCTAssertTrue(report.jsonString().contains("build_warning"))
+    }
+
+    func testAnOlderRecordWithoutABuildSaysSo() {
+        var status = sampleStatus()
+        status.build = nil
+        let report = report(health: .healthy, status: status, discovery: nil)
+        XCTAssertTrue(report.buildWarning?.contains("does not publish its tool set") == true)
+    }
+
+    func testStatusTextNamesTheClientsAndTheCDPPort() {        let discovery = AgentSurfaceDiscovery(
             cdpAddress: "127.0.0.1", cdpPort: 56_457,
             mcpSocketPath: "/tmp/crab/agent.sock", pid: getpid(), startedAt: hostStart
         )

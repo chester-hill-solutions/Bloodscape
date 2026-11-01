@@ -1123,4 +1123,36 @@ final class BrowserSnapshotTests: XCTestCase {
         ))
         XCTAssertNil(modelOnly["live"], "without a browser there is no observation to report")
     }
+
+    /// A tab whose renderer stopped answering reads is not "healthy because `is_loading` is false".
+    /// The read's own timestamp is the honest fact, and `unresponsive` is its convenience projection.
+    func testGetTabSaysWhenTheLastReadTimedOut() throws {
+        let workspace = makeWorkspace()
+        let stalled = AgentTabObservation(
+            isLoading: false,
+            canGoBack: false,
+            canGoForward: false,
+            progress: 1,
+            zoomFactor: 1,
+            isMuted: false,
+            failure: nil,
+            lastPageReadTimedOutAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        let observed = try object(from: try XCTUnwrap(
+            BrowserSnapshot.tab(workspace, itemID: SidebarItemID(rawValue: "si_a"), live: stalled)
+        ))
+        let liveObject = try XCTUnwrap(observed["live"] as? [String: Any])
+        XCTAssertEqual(liveObject["is_loading"] as? Bool, false)
+        XCTAssertEqual(liveObject["unresponsive"] as? Bool, true)
+        XCTAssertNotNil(liveObject["last_page_read_timed_out_at"] as? String)
+
+        let healthy = AgentTabObservation(
+            isLoading: false, canGoBack: false, canGoForward: false, progress: 1,
+            zoomFactor: 1, isMuted: false, failure: nil
+        )
+        let healthyObject = try object(from: try XCTUnwrap(
+            BrowserSnapshot.tab(workspace, itemID: SidebarItemID(rawValue: "si_a"), live: healthy)
+        ))
+        XCTAssertEqual((healthyObject["live"] as? [String: Any])?["unresponsive"] as? Bool, false)
+    }
 }

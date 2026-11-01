@@ -53,6 +53,10 @@ public final class BrowserController {
         public var zoom: Double = 0
         public var faviconURL: URL?
         public var failure: EngineLoadFailure?
+        /// When the last page read timed out. A tab whose renderer is wedged can still report
+        /// `isLoading == false` and `progress == 1`; this is the fact that says the page did not
+        /// answer a read, so `get_tab` can be honest instead of looking healthy (`FIELD-NOTES-9.md` §5).
+        public var lastPageReadTimedOutAt: Date?
 
         public init() {}
     }
@@ -3214,8 +3218,15 @@ extension BrowserController {
     }
 
     private func didObserveAgentPage(_ itemID: SidebarItemID) throws {
+        liveState[itemID]?.lastPageReadTimedOutAt = nil
         guard let context = AgentOperationContext.current else { return }
         try cooperation.observed(itemID, context: context, url: live(itemID).url ?? item(itemID)?.url)
+    }
+
+    /// A page read was asked and did not answer. Record it on the tab so `get_tab` can distinguish a
+    /// genuinely idle page from a renderer that has stopped answering (`FIELD-NOTES-9.md` §5).
+    private func markPageReadTimedOut(_ itemID: SidebarItemID) {
+        liveState[itemID, default: LiveTabState()].lastPageReadTimedOutAt = Date()
     }
 
     public func decideSitePermission(_ notice: SitePermissionNotice, allowed: Bool) {
@@ -4399,7 +4410,8 @@ extension BrowserController: AgentTabObservationProviding {
             progress: observed.progress,
             zoomFactor: tab.zoomFactor,
             isMuted: tab.isMuted,
-            failure: live(itemID).failure
+            failure: live(itemID).failure,
+            lastPageReadTimedOutAt: live(itemID).lastPageReadTimedOutAt
         )
     }
 }
@@ -4664,6 +4676,7 @@ extension BrowserController: AgentPageReading {
         let documentVersion = tab.documentVersion
         guard let page = await tab.requestPageText(frameID: frameID, maxBytes: maxBytes, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
+            markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
 
@@ -4715,6 +4728,7 @@ extension BrowserController: AgentPageReading {
         let documentVersion = tab.documentVersion
         guard let dom = await tab.requestDistilledDOM(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
+            markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
 
@@ -4782,6 +4796,7 @@ extension BrowserController: AgentPageReading {
             timeout: timeout
         ) else {
             try validateAgentOperation(itemID: itemID)
+            markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
         let handles: EngineElementHandles
@@ -4840,6 +4855,7 @@ extension BrowserController: AgentPageReading {
         let documentVersion = tab.documentVersion
         guard let outline = await tab.requestDOMOutline(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
+            markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
         try Task.checkCancellation()
@@ -4944,6 +4960,7 @@ extension BrowserController: AgentPageReading {
         let documentVersion = tab.documentVersion
         guard let report = await tab.requestField(frameID: frameID, selector: selector, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
+            markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
         try Task.checkCancellation()
@@ -5234,6 +5251,12 @@ extension BrowserController: AgentPageActing {
     }
 
     public func agentPressKey(itemID: SidebarItemID, handle: String, key: String) async throws -> AgentPageClick {
+        try await agentPressKey(itemID: itemID, handle: handle, key: key, modifiers: "")
+    }
+
+    public func agentPressKey(
+        itemID: SidebarItemID, handle: String, key: String, modifiers: String
+    ) async throws -> AgentPageClick {
         let keys: [String: (String, Int)] = [
             "Enter": ("\r", kVK_Return), "Tab": ("\t", kVK_Tab), "Escape": ("\u{1B}", kVK_Escape),
             "Backspace": ("\u{7F}", kVK_Delete), "ArrowUp": ("\u{F700}", kVK_UpArrow),
@@ -5241,14 +5264,47 @@ extension BrowserController: AgentPageActing {
             "ArrowRight": ("\u{F703}", kVK_RightArrow), "Home": ("\u{F729}", kVK_Home),
             "End": ("\u{F72B}", kVK_End), "PageUp": ("\u{F72C}", kVK_PageUp), "PageDown": ("\u{F72D}", kVK_PageDown)
         ]
-        guard let (character, code) = keys[key] else { throw AgentPageActionError.unsupported }
+        let character: String
+        let code: Int
+        if let pair = keys[key] {
+            (character, code) = pair
+        } else if key.unicodeScalars.count == 1,
+                  let scalar = key.unicodeScalars.first,
+                  scalar.isASCII, (32...126).contains(scalar.value) {
+            // A printable single character — the site-shortcut form. `nativeKeyCode` names the
+            // physical key; it is `0` for a character this Mac has no ANSI position for.
+            let resolved = Self.nativeKeyCode(for: Character(key))
+            guard resolved != 0 else { throw AgentPageActionError.unsupported }
+            character = key
+            code = resolved
+        } else {
+            throw AgentPageActionError.unsupported
+        }
+        guard let pressed = Self.keyModifiers(modifiers) else { throw AgentPageActionError.unsupported }
         let tab = try agentActableTab(itemID)
         let element = try await actionableElement(tab: tab, itemID: itemID, handle: handle)
         let point = Self.centre(of: element.box)
         tab.sendClick(at: point, clickCount: 1)
-        tab.sendKey(EngineKeyEvent(kind: .keyDown, character: character, nativeKeyCode: code, modifiers: []))
-        tab.sendKey(EngineKeyEvent(kind: .keyUp, character: character, nativeKeyCode: code, modifiers: []))
+        tab.sendKey(EngineKeyEvent(kind: .keyDown, character: character, nativeKeyCode: code, modifiers: pressed))
+        tab.sendKey(EngineKeyEvent(kind: .keyUp, character: character, nativeKeyCode: code, modifiers: pressed))
         return AgentPageClick(handle: handle, role: element.role, point: point, clickCount: 1)
+    }
+
+    /// The canonical modifier set from the wire's comma-separated names, or `nil` for an unknown
+    /// token. The catalogue normalises aliases before this point; this is the second, defensive parse.
+    private static func keyModifiers(_ raw: String) -> EngineKeyModifiers? {
+        var result: EngineKeyModifiers = []
+        for token in raw.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }) {
+            guard !token.isEmpty else { continue }
+            switch token {
+            case "cmd", "command": result.insert(.command)
+            case "shift": result.insert(.shift)
+            case "option", "alt": result.insert(.option)
+            case "control", "ctrl": result.insert(.control)
+            default: return nil
+            }
+        }
+        return result
     }
 
     public func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll {

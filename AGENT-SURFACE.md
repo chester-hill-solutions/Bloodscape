@@ -192,8 +192,11 @@ pass added a navigation/view batch, all gated by `act:tabs(own)`: `reload`, `sto
 `go_forward`, `set_zoom` (an explicit level, 0 = 100%), `set_pane_width`
 (`contain|1024|1280|1440`, own-space panes only), and `restore_last_closed` (only tabs this session
 closed). `get_tab` now carries the live engine half — `is_loading`, `can_go_back`, `can_go_forward`,
-`progress`, `zoom_factor`, `is_muted`, `failure` — and every pane payload carries `item_id` and
-`width_mode`, so "what is that pane showing, and at what width" is answerable without a guess.
+`progress`, `zoom_factor`, `is_muted`, `failure`, and `unresponsive` (with
+`last_page_read_timed_out_at`) — and every pane payload carries `item_id` and `width_mode`, so "what
+is that pane showing, and at what width" is answerable without a guess. `unresponsive` is set when a
+page read actually timed out, so a wedged renderer that still reports `is_loading: false` is not
+presented as healthy; a later successful read clears it.
 
 Navigation commands report the state **immediately after delivery**, never that a navigation finished;
 `wait_for_navigation` (or a later `get_tab`) remains the way to observe the result.
@@ -665,10 +668,12 @@ one options array, not six malformed arguments. Single and double quotes both wo
 escapes a quote; `key=""` is an empty value rather than a missing one.
 
 `crab status [--json]` is the compact form of the same file reads: health, browser pid and start age,
-socket path/mode, the clients and readers with their counts (`clients: 2/4`), CDP address/port, and a
-repair line only when unhealthy. It never opens the socket, so it is safe while a repl owns a slot,
-and it uses the same `0/1/2/3` exit codes as `doctor`. `doctor` remains the diagnostic report;
-`status` is the question asked first.
+socket path/mode, the clients and readers with their counts (`clients: 2/4`), the app build and tool
+count when the record publishes them, CDP address/port, and a repair line only when unhealthy. It
+never opens the socket, so it is safe while a repl owns a slot, and it uses the same `0/1/2/3` exit
+codes as `doctor`. `doctor` remains the diagnostic report; `status` is the question asked first.
+When the app's tool digest differs from the catalogue this `crab` was built from — or the record
+predates the build block — both print a stale-bundle warning naming `./scripts/bundle.sh`.
 
 `status` checks the discovery PID before calling the browser running. Dead discovery records do not
 supply current holders or endpoints. Stale status records remain embedded in JSON for diagnosis,
@@ -1431,10 +1436,15 @@ had already drifted: a session could read, click and type on a shared tab and wa
 `get_dom_outline` on that same tab (`FIELD-NOTES-4.md` F2). Tab-model verbs (`close_tab`, `pin_tab`,
 `move_tab`) remain outside it: a page share is not a grant to reorganize the tab.
 
-`fill`, `press_key` and `scroll` complement click and typing. Browser-owned text insertion uses a
-fixed in-process `Input.insertText` call and never exposes arbitrary DevTools methods, JavaScript,
-a CDP listener, the system clipboard, or native window focus. A tool's acknowledgment reports input
-submitted, not proof that an external website completed a transaction.
+`fill`, `press_key` and `scroll` complement click and typing. `press_key` takes one named key
+(`Enter`, `Tab`, `Escape`, `Backspace`, arrows, `Home`, `End`, `PageUp`, `PageDown`) or one printable
+character, plus optional `modifiers` (`cmd`, `shift`, `option`, `control`; `command`/`alt`/`ctrl`
+aliases are accepted). A site shortcut is therefore expressible: `⌥⌘E` is `key: "e"`,
+`modifiers: "option,cmd"`. An unknown modifier, or a backend that cannot send modifiers, is refused
+rather than sent unmodified. Browser-owned text insertion uses a fixed in-process `Input.insertText`
+call and never exposes arbitrary DevTools methods, JavaScript, a CDP listener, the system clipboard,
+or native window focus. A tool's acknowledgment reports input submitted, not proof that an external
+website completed a transaction.
 
 **Point addressing is what makes an arbitrary surface reachable.** Handle addressing depends on the
 page offering elements as handles — links, buttons, fields — and a canvas application (design editor,

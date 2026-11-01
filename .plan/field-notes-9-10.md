@@ -44,31 +44,44 @@ its clamp and its delivered-image bound.
 
 ## Open, with the next fixture
 
-1. **The download dotfile.** Three Drive downloads landed as
-   `~/Downloads/.com.chesterhillsolutions.crabscape.*` with no extension. That is Chromium's
-   temporary-file shape, not the destination this app chooses: `decideDownload` returns an explicit
-   sanitised path, and the store records it. The next fixture is a person-controlled tab on a local
-   HTTP server serving `Content-Disposition: attachment` under a settings-provided downloads
-   directory, observing `fullPath` at start and completion. Until that runs, this stays an open
-   measurement — no rename heuristic is added over a file the engine may still be finalising.
-2. **`press_key` modifiers.** The key set is closed (`Enter`, `Tab`, `Escape`, arrows and page keys);
-   `⌥⌘E`-style site shortcuts are out. A modifier-aware key event is a real widening of the input
-   surface and needs its own review.
-3. **External relay supervision** and native-select cancellation remain as recorded in
+1. **The download dotfile — narrowed.** The ordinary person-profile path is now measured by
+   `scripts/download-smoke.sh` (a `Content-Disposition: attachment` file and a blob download with
+   `download="photo.jpg"`): both land under their chosen names, complete, with **no** Chromium temp
+   sibling. So the Drive dotfile is not the destination policy or a blob download as such. The
+   remaining hypothesis is an interrupted/finalising download (the three files were complete but the
+   app may have quit or reloaded before CEF's rename), or a Drive-specific download path. Next
+   fixture: a slow download followed by an immediate quit, inspecting the directory for
+   `.com.chesterhillsolutions.crabscape.*`. No rename heuristic is added without that repro.
+2. **External relay supervision** and native-select cancellation remain as recorded in
    [field-notes-8](field-notes-8.md).
-4. **A stale bundle is still silent at runtime.** `FIELD-NOTES-9.md` §1's rule is manual: compare the
-   bundle's mtime with the source and rebuild. Nothing in `status`, `doctor` or `tools/list` says "this
-   build predates that verb". A build timestamp/tool-set digest published beside the discovery file is
-   the obvious next step; it is not added here.
-5. **A wedged tab can still report `is_loading: false, progress: 1` while every read times out.** The
-   note's recovery (open a fresh tab) is correct, but the load state is not honest. The reads already
-   fail with their own timeout; making the state reflect it needs an engine-side stalled-page signal.
-6. **Drive's folder-view double-click only selects** while search-result and file double-clicks behave
+3. **Drive's folder-view double-click only selects** while search-result and file double-clicks behave
    differently. That is site behaviour, not a verb bug; if it needs product support it is a click
    *semantics* decision (double-click activation), not a coordinate change.
-7. **Identity loss after a rearrange.** `FIELD-NOTES-9.md` §4 reports a previously-reported `si_…`
-   becoming unresolvable after `set_pane_width`. Entry-time alias canonicalisation cannot cause or fix
-   that; the next fixture is a two-pane rearrange that records `list_tabs` before and after.
+
+## Follow-up pass — 2026-11-01
+
+The three reachability gaps left open above are closed or measured:
+
+- **Stale bundle is visible.** `agent-status.json` now carries a `build` block — app version, build
+  number, tool count and a SHA-256 digest of the sorted tool names. `crab status` prints
+  `build: 1.0 (…)`, and `crab doctor`/`status` warn when the app's digest differs from the catalogue
+  the CLI was built from, including the case where the record has no `build` at all ("this build
+  predates the check"). That is the `FIELD-NOTES-9.md` §1 failure made visible without opening the
+  socket. Tests: `AgentStatusTests` (agreeing, mismatched and absent build).
+- **A wedged tab is honest.** A page read that times out records `lastPageReadTimedOutAt` on the tab;
+  `get_tab` publishes `live.unresponsive: true` and `last_page_read_timed_out_at` even when
+  `is_loading: false, progress: 1`, and a later successful read clears it. That is the §5 state, not
+  a guess about the network. Tests: `PageReadTests` (recorded, cleared) and `BrowserSnapshotTests`
+  (payload).
+- **Identity survives a pane rearrange.** `AgentPageActionTests` now asserts that
+  `set_pane_width` leaves every durable `si_…` id unchanged. The field note's lost id was therefore a
+  stale client/handle, not a model re-mint; the alias canonicalisation remains the caller rule.
+- **`press_key` takes modifiers and single-character keys.** `⌥⌘E` is `key: "e"`,
+  `modifiers: "option,cmd"`; named keys accept modifiers too (`Shift+Tab`). Unknown modifiers are
+  refused by the catalogue and again by the controller; a backend that cannot send modifiers throws
+  `unsupported` rather than silently sending the unmodified key. Tests: `CooperationTransportTests`
+  (validation) and `AgentPageActionTests` (the event carries the character, native code and flags).
+
 
 ## Structure pass
 

@@ -119,6 +119,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         /// A fixed agent-HTTP port. Zero asks the kernel for an ephemeral one, which is the default
         /// for the same reason the CDP port is ephemeral: a fixed port is "whoever gets there first".
         public var agentHTTPPort: UInt16
+        /// The app's marketing version and build number, recorded in the status sidecar so a stale
+        /// bundle is visible (`FIELD-NOTES-9.md` §1). Empty in tests that do not care.
+        public var appVersion: String
+        public var buildVersion: String
 
         public init(
             supportDirectory: URL,
@@ -127,7 +131,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             remoteDebuggingEnabled: Bool = false,
             agentHTTPEnabled: Bool = false,
             agentHTTPToken: String? = nil,
-            agentHTTPPort: UInt16 = 0
+            agentHTTPPort: UInt16 = 0,
+            appVersion: String = "",
+            buildVersion: String = ""
         ) {
             self.supportDirectory = supportDirectory
             self.socketPath = socketPath
@@ -136,6 +142,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             self.agentHTTPEnabled = agentHTTPEnabled
             self.agentHTTPToken = agentHTTPToken
             self.agentHTTPPort = agentHTTPPort
+            self.appVersion = appVersion
+            self.buildVersion = buildVersion
         }
     }
 
@@ -1544,8 +1552,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 throw ToolArgumentError.missing("tab_id, handle or key")
             }
             guard let actor = pageActor else { throw ToolCallError.stateUnavailable }
+            let modifiers = arguments["modifiers"] ?? ""
             let keyEvent = try blockingMainActorRead {
-                try await actor.agentPressKey(itemID: SidebarItemID(rawValue: raw), handle: handle, key: key)
+                try await actor.agentPressKey(
+                    itemID: SidebarItemID(rawValue: raw), handle: handle, key: key, modifiers: modifiers
+                )
             }
             result = BrowserSnapshot.pageClick(tool: name, itemID: SidebarItemID(rawValue: raw), click: keyEvent,
                 note: "Key input delivered to the element. Read the page again to verify the website outcome.")
@@ -2675,6 +2686,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 port: resolvedCDPPort,
                 attachedClients: cdpStatus.attachedClients,
                 detection: cdpStatus.detection.rawValue
+            ),
+            build: .init(
+                version: configuration.appVersion,
+                number: configuration.buildVersion,
+                toolCount: ToolCatalog.all.count,
+                toolDigest: AgentStatus.toolDigest(ToolCatalog.all.map(\.name))
             )
         )
     }

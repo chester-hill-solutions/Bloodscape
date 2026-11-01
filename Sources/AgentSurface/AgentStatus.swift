@@ -1,4 +1,5 @@
 import BaseKit
+import CryptoKit
 import Foundation
 
 #if canImport(Darwin)
@@ -207,6 +208,41 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         }
     }
 
+    /// The build that wrote this record, and the tool set it actually serves.
+    ///
+    /// A stale bundle silently lacks a verb the source documents (`FIELD-NOTES-9.md` §1). The tool
+    /// count and digest let a newer `crab` compare what the app advertises with the catalogue it was
+    /// compiled with, and say "the app is older than the CLI" instead of letting an agent discover it
+    /// through `Unknown tool`.
+    public struct Build: Codable, Sendable, Equatable {
+        public var version: String
+        public var number: String
+        public var toolCount: Int
+        public var toolDigest: String
+
+        public init(version: String, number: String, toolCount: Int, toolDigest: String) {
+            self.version = version
+            self.number = number
+            self.toolCount = toolCount
+            self.toolDigest = toolDigest
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case version
+            case number
+            case toolCount = "tool_count"
+            case toolDigest = "tool_digest"
+        }
+    }
+
+    /// A stable digest of a tool catalogue: sorted names, one per line, SHA-256.
+    public static func toolDigest(_ names: [String]) -> String {
+        let body = names.sorted().joined(separator: "\n")
+        return SHA256.hash(data: Data(body.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
     public var schemaVersion: Int
     public var host: Host
     public var listener: Listener
@@ -226,6 +262,9 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     public var readOnlyCapacity: Int
     public var http: HTTP
     public var cdp: CDP
+    /// The app build and the tool catalogue it serves. Optional on decode: an older record simply
+    /// does not publish it, and `doctor` says so rather than guessing a version.
+    public var build: Build?
 
     public init(
         schemaVersion: Int = AgentStatus.schemaVersion,
@@ -238,7 +277,8 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         stdioCapacity: Int = 4,
         readOnlyCapacity: Int = 4,
         http: HTTP,
-        cdp: CDP
+        cdp: CDP,
+        build: Build? = nil
     ) {
         let writers = stdioClients.isEmpty ? [stdioClient].compactMap { $0 } : stdioClients
         let readers = readOnlyClients.isEmpty ? [readOnlyClient].compactMap { $0 } : readOnlyClients
@@ -253,6 +293,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         self.readOnlyCapacity = max(1, readOnlyCapacity)
         self.http = http
         self.cdp = cdp
+        self.build = build
     }
 
     /// Whether the writer socket would refuse another client.
@@ -270,6 +311,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         case readOnlyCapacity = "read_only_capacity"
         case http
         case cdp
+        case build
     }
 
     /// Decoded by hand with a default for every key added after v1, for the same reason
@@ -294,6 +336,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             ?? HTTP(listening: false, port: 0, sessions: [])
         cdp = try container.decodeIfPresent(CDP.self, forKey: .cdp)
             ?? CDP(enabled: false, address: "", port: 0)
+        build = try container.decodeIfPresent(Build.self, forKey: .build)
     }
 
     // MARK: Location and persistence

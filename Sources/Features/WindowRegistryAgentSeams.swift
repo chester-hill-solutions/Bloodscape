@@ -302,6 +302,16 @@ extension WindowRegistry: AgentPageActing {
             .agentPressKey(itemID: itemID, handle: handle, key: key)
     }
 
+    public func agentPressKey(
+        itemID: SidebarItemID,
+        handle: String,
+        key: String,
+        modifiers: String
+    ) async throws -> AgentPageClick {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentPressKey(itemID: itemID, handle: handle, key: key, modifiers: modifiers)
+    }
+
     public func agentScroll(
         itemID: SidebarItemID,
         deltaX: Double,

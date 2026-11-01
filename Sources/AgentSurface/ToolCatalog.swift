@@ -526,8 +526,8 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector","value"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
-            summary: "Focus an addressable element and deliver one supported keyboard key. The result reports where input was delivered; it does not verify a website side effect.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","enum":["Enter","Tab","Escape","Backspace","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Home","End","PageUp","PageDown"]}},"required":["tab_id","handle","key"]}"#,
+            summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."}},"required":["tab_id","handle","key"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "scroll", title: "Scroll a tab",
             summary: "Deliver a bounded scroll to an agent-owned or explicitly shared tab. Positive delta_y scrolls down. Read the page again to observe the result.",
@@ -1187,11 +1187,34 @@ public enum ToolCatalog {
                     guard text.utf8.count <= 32_768 else { return .failure(.outOfRange("text", text.utf8.count, 0...32_768)) }
                     result["text"] = text
                 } else {
-                    let keys: Set<String> = ["Enter", "Tab", "Escape", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]
-                    guard let key = trimmed(arguments["key"]), keys.contains(key) else {
-                        return .failure(.unknownValue("key", arguments["key"] ?? ""))
+                    let named: Set<String> = ["Enter", "Tab", "Escape", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]
+                    guard let key = trimmed(arguments["key"]) else {
+                        return .failure(.missing("key"))
+                    }
+                    let isNamed = named.contains(key)
+                    let isCharacter = key.unicodeScalars.count == 1
+                        && key.unicodeScalars.first.map { $0.isASCII && (32...126).contains($0.value) } == true
+                    guard isNamed || isCharacter else {
+                        return .failure(.unknownValue("key", key))
                     }
                     result["key"] = key
+                    if let rawModifiers = trimmed(arguments["modifiers"]) {
+                        let aliases: [String: String] = [
+                            "cmd": "cmd", "command": "cmd", "shift": "shift",
+                            "option": "option", "alt": "option",
+                            "control": "control", "ctrl": "control",
+                        ]
+                        let tokens = rawModifiers
+                            .split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                            .filter { !$0.isEmpty }
+                        guard !tokens.isEmpty, tokens.allSatisfy({ aliases[$0] != nil }) else {
+                            return .failure(.unknownValue("modifiers", rawModifiers))
+                        }
+                        var seen = Set<String>()
+                        let canonical = tokens.compactMap { aliases[$0] }.filter { seen.insert($0).inserted }
+                        result["modifiers"] = canonical.joined(separator: ",")
+                    }
                 }
                 return .success(result)
             }

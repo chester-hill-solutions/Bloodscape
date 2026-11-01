@@ -218,6 +218,12 @@ public struct AgentDoctorReport: Sendable, Equatable {
             lines.append("status:    \(statusProblem)")
         } else if let status {
             lines.append("status:    schema \(status.schemaVersion), listener \(status.listener.state)")
+            if let build = status.build {
+                lines.append("build:     \(build.version) (\(build.number)), \(build.toolCount) tools")
+            }
+        }
+        if let warning = buildWarning {
+            lines.append("build:     \(warning)")
         }
 
         if statusProblem == nil, let status {
@@ -325,6 +331,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
         if let statusProblem {
             lines.append("status:    \(statusProblem)")
         } else if let status {
+            if let build = status.build {
+                lines.append("build:     \(build.version) (\(build.number)), \(build.toolCount) tools")
+            }
             lines.append(contentsOf: clientLines(
                 status.stdioClients, label: "clients", capacity: status.stdioCapacity,
                 now: now, detailed: false
@@ -335,6 +344,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
                     now: now, detailed: false
                 ))
             }
+        }
+        if let warning = buildWarning {
+            lines.append("warning:   \(warning)")
         }
 
         if let cdp = status?.cdp {
@@ -357,6 +369,23 @@ public struct AgentDoctorReport: Sendable, Equatable {
         return status
     }
 
+    /// The stale-bundle warning (`FIELD-NOTES-9.md` §1): the app publishes the tool set it actually
+    /// serves, and a `crab` built from a different catalogue can say the app is older instead of
+    /// letting an agent discover it through `Unknown tool`. `nil` when they agree or the record is not
+    /// trustworthy; a record with no `build` predates this check and is named as such.
+    public var buildWarning: String? {
+        guard statusProblem == nil, let status else { return nil }
+        let expectedCount = ToolCatalog.all.count
+        let expectedDigest = AgentStatus.toolDigest(ToolCatalog.all.map(\.name))
+        guard let build = status.build else {
+            return "The running app does not publish its tool set (it predates this check). "
+                + "Rebuild with ./scripts/bundle.sh."
+        }
+        guard build.toolDigest != expectedDigest || build.toolCount != expectedCount else { return nil }
+        return "The running app advertises \(build.toolCount) tools; this crab expects \(expectedCount). "
+            + "The app bundle is older than the CLI — rebuild with ./scripts/bundle.sh."
+    }
+
     /// One JSON object for scripts and agents. The same facts as ``text(now:)``, with dates as
     /// ISO-8601 strings and the status/discovery records embedded rather than flattened.
     public func jsonString() -> String {
@@ -372,6 +401,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
         ]
         if let discoveryProblem { object["discovery_problem"] = discoveryProblem }
         if let statusProblem { object["status_problem"] = statusProblem }
+        if let warning = buildWarning { object["build_warning"] = warning }
         if let discovery, let encoded = Self.encode(discovery) { object["discovery"] = encoded }
         if let status, let encoded = Self.encode(status) { object["status"] = encoded }
         var socket: [String: Any] = ["exists": socketExists]
@@ -398,7 +428,6 @@ public struct AgentDoctorReport: Sendable, Equatable {
         }
         return "{}"
     }
-
     private static func encode<T: Encodable>(_ value: T) -> Any? {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

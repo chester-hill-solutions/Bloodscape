@@ -319,6 +319,31 @@ struct PageReadTests {
         }
     }
 
+    /// `FIELD-NOTES-9.md` §5: a wedged renderer can still report `is_loading: false` and `progress: 1`.
+    /// The read's own timeout is the honest fact, so it is recorded on the tab and published by
+    /// `get_tab`; a later successful read clears it.
+    @Test("a timed-out read is recorded on the tab, and a successful read clears it")
+    func aTimedOutReadIsPublishedAndCleared() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.stallsReads = true
+
+        await #expect(throws: AgentPageReadError.timedOut(harness.agentTab)) {
+            try await harness.controller.agentPageText(
+                itemID: harness.agentTab, maxBytes: 1024, timeout: .milliseconds(10)
+            )
+        }
+        #expect(harness.controller.agentTabObservation(harness.agentTab)?.lastPageReadTimedOutAt != nil)
+
+        tab.stallsReads = false
+        tab.pageText = "recovered"
+        _ = try await harness.controller.agentPageText(
+            itemID: harness.agentTab, maxBytes: 1024, timeout: .seconds(1)
+        )
+        #expect(harness.controller.agentTabObservation(harness.agentTab)?.lastPageReadTimedOutAt == nil)
+    }
+
     // MARK: Scoped element reads — the handle for a row that has no interactive role
 
     /// A scoped read is the same seam with the caller's selector, so the selector has to reach the

@@ -358,7 +358,9 @@ struct CrabMain: CefSwiftApp {
                 // fail-closed rule as CDP, because it is the same kind of decision (a port every
                 // local process can reach).
                 agentHTTPEnabled: Self.resolvedAgentHTTP,
-                agentHTTPToken: Self.agentHTTPTokenOverride
+                agentHTTPToken: Self.agentHTTPTokenOverride,
+                appVersion: Self.appVersion,
+                buildVersion: Self.buildVersion
             ),
             stateProvider: {
                 let key = registry.keyWindowID ?? built.windowID
@@ -423,6 +425,7 @@ struct CrabMain: CefSwiftApp {
         CooperationSmoke.startIfRequested(controller: built, supportDirectory: support)
         PaneWorkspaceSmoke.startIfRequested(controller: built, supportDirectory: support)
         HillClimbCapture.startIfRequested(controller: built, supportDirectory: support)
+        DownloadSmoke.startIfRequested(controller: built, supportDirectory: support)
         #endif
     }
 
