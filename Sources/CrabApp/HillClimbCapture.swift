@@ -168,6 +168,13 @@ private final class Capture {
             }
             guard let window = controller.activeTab?.view.window else { throw Failure("The browser has no window") }
             self.window = window
+            // Freeze appearance on this disposable window; the desktop preference can change
+            // independently of the seeded data and would invalidate a visual comparison.
+            window.appearance = NSAppearance(named: .darkAqua)
+            guard window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua else {
+                throw Failure("Capture window is not using the frozen dark appearance")
+            }
+            notes.append("appearance=darkAqua (window override)")
             // A capture window is a seeded, disposable specimen, never an editor for live input.
             // Restrict only this QA window; other apps and ordinary browser sessions are unaffected.
             inputGuard = NSEvent.addLocalMonitorForEvents(matching: [

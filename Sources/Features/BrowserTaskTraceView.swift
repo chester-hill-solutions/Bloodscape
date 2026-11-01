@@ -48,7 +48,7 @@ struct BrowserTaskTraceView: View {
 
             if !trace.steps.isEmpty {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
                         ForEach(trace.steps) { step in
                             stepRow(step)
                         }
@@ -56,7 +56,7 @@ struct BrowserTaskTraceView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .scrollIndicators(.visible)
-                .frame(height: min(108, CGFloat(trace.steps.count) * 36))
+                .frame(height: min(90, CGFloat(trace.steps.count) * 36))
                 .accessibilityLabel("Task steps, \(trace.steps.count) total")
                 .help("Scroll to review earlier steps")
             }
@@ -80,21 +80,19 @@ struct BrowserTaskTraceView: View {
     private func stepRow(_ step: BrowserTaskStep) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text("\(step.index)")
-                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(ChromeColors.secondaryText)
                 .frame(width: 14, alignment: .trailing)
             VStack(alignment: .leading, spacing: 1) {
                 Text(step.detail.isEmpty ? step.action.describedForTrace : step.detail)
                     .font(.system(size: 11))
                     .lineLimit(2)
-                Text("goal \(percent(step.goal)) · stuck \(percent(step.stuck))")
-                    .font(.system(size: 9))
+                Text("Confidence \(percent(step.confidence)) · goal \(percent(step.goal)) · stuck \(percent(step.stuck))")
+                    .font(.system(size: 10))
                     .foregroundStyle(ChromeColors.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 4)
-            Text(percent(step.confidence))
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundStyle(step.confidence >= 0.85 ? Color.primary : ChromeColors.secondaryText)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
