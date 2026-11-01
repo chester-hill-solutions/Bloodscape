@@ -26,10 +26,13 @@ step() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/crab-doctor.XXXXXX") || fail "could not make a scratch directory"
 APP_PID=""
 HOLDER_PID=""
+HOLDER2_PID=""
 REPL_FIFO=""
+REPL_FIFO2=""
 cleanup() {
-    exec 3>&- 2>/dev/null || true
+    exec 3>&- 4>&- 2>/dev/null || true
     [ -n "$HOLDER_PID" ] && kill "$HOLDER_PID" 2>/dev/null || true
+    [ -n "$HOLDER2_PID" ] && kill "$HOLDER2_PID" 2>/dev/null || true
     [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true
     wait "$APP_PID" 2>/dev/null || true
     rm -rf "$SCRATCH"
@@ -117,4 +120,40 @@ code=$?
 [ "$code" -eq 0 ] || { cat "$SCRATCH/doctor-after.txt"; fail "doctor after reclaim exited $code, expected 0"; }
 printf '   exec and doctor both succeed\n'
 
-printf '\n\033[32mPASS\033[0m — status, coexistence, doctor and reclaim all behaved\n'
+step "two agents: bare reclaim refuses, --all frees both"
+REPL_FIFO2="$SCRATCH/repl2.in"
+mkfifo "$REPL_FIFO2" || fail "could not create the second repl FIFO"
+"$CRAB" repl <"$REPL_FIFO" >"$SCRATCH/repl-two-a.log" 2>&1 &
+HOLDER_PID=$!
+"$CRAB" repl <"$REPL_FIFO2" >"$SCRATCH/repl-two-b.log" 2>&1 &
+HOLDER2_PID=$!
+exec 4>"$REPL_FIFO2"
+count=0
+for _ in $(seq 1 40); do
+    count=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("stdio_clients") or []))' "$STATUS" 2>/dev/null || echo 0)
+    [ "$count" = "2" ] && break
+    sleep 0.25
+done
+[ "$count" = "2" ] || fail "two repls did not both appear in $STATUS"
+
+"$CRAB" doctor --reclaim --yes >"$SCRATCH/reclaim-refuse.txt" 2>&1
+code=$?
+[ "$code" -eq 2 ] || { cat "$SCRATCH/reclaim-refuse.txt"; fail "bare reclaim with two clients exited $code, expected 2"; }
+grep -q "choose one with --pid" "$SCRATCH/reclaim-refuse.txt" || { cat "$SCRATCH/reclaim-refuse.txt"; fail "bare reclaim did not ask for --pid/--all"; }
+printf '   bare reclaim refused and named the choice\n'
+
+"$CRAB" doctor --reclaim --all --yes >"$SCRATCH/reclaim-all.txt" 2>&1
+code=$?
+[ "$code" -eq 0 ] || { cat "$SCRATCH/reclaim-all.txt"; fail "reclaim --all exited $code, expected 0"; }
+grep -q "reclaimed 2 client(s)" "$SCRATCH/reclaim-all.txt" || { cat "$SCRATCH/reclaim-all.txt"; fail "reclaim --all did not report both clients"; }
+exec 3>&- 4>&-
+HOLDER_PID=""
+HOLDER2_PID=""
+printf '   --all reclaimed both\n'
+
+"$CRAB" exec capabilities >"$SCRATCH/after-all.txt" 2>&1
+code=$?
+[ "$code" -eq 0 ] || { cat "$SCRATCH/after-all.txt"; fail "exec after reclaim --all exited $code, expected 0"; }
+printf '   exec succeeds after both are gone\n'
+
+printf '\n\033[32mPASS\033[0m — status, coexistence, doctor, capacity reclaim and per-client reclaim all behaved\n'

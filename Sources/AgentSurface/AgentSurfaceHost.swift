@@ -650,19 +650,35 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     /// One connection left. A late close from an old channel must never evict another session.
     private func clientDisconnected(sessionID: String) {
+        finishConnection(sessionID: sessionID)
+    }
+
+    /// Ends one stdio client by its transport session id, without touching the others. Returns
+    /// `false` when no such client is attached (already gone, or an unknown id).
+    ///
+    /// This is the per-agent control the person needs now that several agents can be attached: the
+    /// kill switch ends everyone, which is the wrong tool when one client is stuck.
+    @discardableResult
+    public func disconnectAgentClient(sessionID: String) -> Bool {
+        finishConnection(sessionID: sessionID)
+    }
+
+    @discardableResult
+    private func finishConnection(sessionID: String) -> Bool {
         connectionLock.lock()
         let removed = stdioConnections.removeValue(forKey: sessionID)
         connectionLock.unlock()
-        guard let removed else { return }
+        guard let removed else { return false }
         if !removed.readOnly {
             events.unsubscribe(sessionID: sessionID)
         }
+        removed.channel.close()
         sessionDidEnd(id: sessionID)
-        statusLock.lock()
-        requestTimes.removeValue(forKey: sessionID)
-        statusLock.unlock()
+        // `sessionDidEnd` is a no-op for a connection that never initialized; the status must still
+        // stop naming a socket that is gone.
         publishStatusAsync()
         onStatusChange?()
+        return true
     }
 
     private func stdioSessionIsConnected(_ sessionID: String) -> Bool {

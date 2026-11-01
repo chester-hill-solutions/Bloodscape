@@ -24,6 +24,7 @@ struct PageContextShareTests {
         func startAgentHTTP() {}
         @discardableResult func stopAgentHTTP() -> Int { 0 }
         @discardableResult func disconnectAllAgentClients() -> Int { 0 }
+        @discardableResult func disconnectAgentClient(sessionID: String) -> Bool { false }
         func recordPageContextEvent(
             pageSessionID: PageSessionID,
             sourceTabID: SidebarItemID,

@@ -321,6 +321,16 @@ struct CooperationSection: View {
                 .help("Show the last tab this agent acted on")
                 .accessibilityLabel("Show \(sessionLabel(session.name))'s latest tab")
             }
+
+            Button {
+                _ = controller.disconnectAgentClient(sessionID: session.id)
+            } label: {
+                Image(systemName: "xmark.circle")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(.plain)
+            .help("Disconnect \(sessionLabel(session.name)) — the other agents stay attached")
+            .accessibilityLabel("Disconnect \(sessionLabel(session.name))")
         }
         .padding(.vertical, 2)
     }

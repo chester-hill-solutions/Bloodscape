@@ -35,6 +35,11 @@ public protocol AgentSurfaceControlling: AnyObject, Sendable {
     @discardableResult
     func disconnectAllAgentClients() -> Int
 
+    /// Ends one stdio client by its transport session id, leaving the others attached. `false` means
+    /// no such client was connected.
+    @discardableResult
+    func disconnectAgentClient(sessionID: String) -> Bool
+
     /// Records a person-initiated share, removal or navigation invalidation of a page snapshot.
     /// Implementations must keep the ids and the action, never the page text.
     func recordPageContextEvent(

@@ -652,16 +652,22 @@ final class AgentStatusTests: XCTestCase {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(5))
         var names: Set<String> = []
+        var firstID: String?
         while clock.now < deadline {
             if let status = AgentStatus.load(from: statusURL), status.stdioClients.count == 2 {
                 names = Set(status.stdioClients.compactMap(\.name))
+                firstID = status.stdioClients.first(where: { $0.name == "crab repl" })?.sessionID
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(names, ["crab repl", "Claude Desktop"])
 
-        first.close()
+        // The explicit per-agent control: end one by its session id, not the other.
+        let sessionID = try XCTUnwrap(firstID)
+        XCTAssertTrue(host.disconnectAgentClient(sessionID: sessionID))
+        XCTAssertFalse(host.disconnectAgentClient(sessionID: sessionID), "an unknown/already-ended id is false")
+
         let clearDeadline = clock.now.advanced(by: .seconds(5))
         var survived: Set<String> = []
         while clock.now < clearDeadline {

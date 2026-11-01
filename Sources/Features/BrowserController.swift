@@ -356,6 +356,19 @@ public final class BrowserController {
         return ended
     }
 
+    /// Ends **one** agent session, leaving the others attached. The session's cooperation, page
+    /// attachments and programmatic input end through the host's normal session teardown; the other
+    /// agents are untouched.
+    @discardableResult
+    public func disconnectAgentClient(sessionID: String) -> Bool {
+        let disconnected = agentSurface?.disconnectAgentClient(sessionID: sessionID) ?? false
+        if disconnected {
+            cooperationMessage = "Disconnected \(agentSessionName(for: sessionID))."
+            refreshAgentStatus()
+        }
+        return disconnected
+    }
+
     public func dismissAgentToken() {
         revealedAgentToken = nil
     }
