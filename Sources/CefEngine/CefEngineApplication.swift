@@ -119,6 +119,13 @@ public enum CefBackend: EngineBackend {
         cef.userAgentProduct = configuration.userAgentProduct
         cef.locale = configuration.locale
         cef.logFile = configuration.logFile
+        // The Chrome runtime handles an HTTP auth challenge with Chrome's own login bubble and
+        // never calls `CefRequestHandler::GetAuthCredentials` (chromiumembedded/cef#3603). This
+        // browser draws the prompt itself so the person-owned `http_auth` surface exists at all;
+        // the switch only disables Chrome's competing prompt, not the request.
+        // A valueless switch is `.some(nil)`; assigning `nil` to this dictionary would remove the
+        // key instead of storing it (the value itself is optional).
+        cef.extraCommandLineSwitches.updateValue(nil, forKey: "disable-chrome-login-prompt")
         return cef
     }
 }

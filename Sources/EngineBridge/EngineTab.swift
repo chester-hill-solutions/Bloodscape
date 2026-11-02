@@ -24,7 +24,20 @@ public protocol EngineTab: AnyObject, Identifiable {
 
     /// Nil means unsupported; a supported state with no dialog means no dialog is pending.
     var pageDialogState: EnginePageDialogState? { get }
+
+    /// Every native surface this tab is waiting on, in the order they should be shown.
+    ///
+    /// `nil` means the backend cannot report surfaces at all; an empty array means it can and none
+    /// are pending. The two are deliberately different: "not measured" must never render as "clear".
+    var nativeSurfaces: [EngineNativeSurface]? { get }
+
     func handlePageDialog(id: String, accept: Bool, promptText: String?) -> Bool
+
+    /// Cancels a person-owned surface (a file chooser or credential prompt). A JavaScript dialog is
+    /// not cancellable this way — it is answered with `handlePageDialog` so its kind is respected.
+    /// Returns `false` for an unknown, already-resolved, or agent-owned surface.
+    func cancelNativeSurface(id: String) -> Bool
+
     func selectOption(frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async -> EngineSelectOptionReport?
 
     func load(_ url: URL)
@@ -421,7 +434,9 @@ public struct EnginePageText: Sendable, Equatable {    /// The page's text, capp
 
 extension EngineTab {
     public var pageDialogState: EnginePageDialogState? { nil }
+    public var nativeSurfaces: [EngineNativeSurface]? { nil }
     public func handlePageDialog(id: String, accept: Bool, promptText: String?) -> Bool { false }
+    public func cancelNativeSurface(id: String) -> Bool { false }
     public func selectOption(frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async -> EngineSelectOptionReport? { nil }
     public var zoomFactor: Double? { nil }
     public var documentVersion: UInt64 { 0 }
@@ -1413,6 +1428,11 @@ public protocol EngineTabDelegate: AnyObject {
     func engineTab(_ tab: any EngineTab, didRequestAskAgent request: EngineContextMenuRequest)
     /// Native or agent dialog response invalidates page assumptions just like a person correction.
     func engineTab(_ tab: any EngineTab, didResolveDialog id: String)
+
+    /// A native surface appeared or went away. Pushed so the person UI can name what a tab is
+    /// waiting on without polling every engine tab, and so the agent panel's surface list is a fact
+    /// rather than a stale render.
+    func engineTab(_ tab: any EngineTab, didChangeSurfaces surfaces: [EngineNativeSurface])
 }
 
 extension EngineTabDelegate {
@@ -1451,4 +1471,5 @@ extension EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, shouldOfferAskAgent request: EngineContextMenuRequest) -> Bool { false }
     public func engineTab(_ tab: any EngineTab, didRequestAskAgent request: EngineContextMenuRequest) {}
     public func engineTab(_ tab: any EngineTab, didResolveDialog id: String) {}
+    public func engineTab(_ tab: any EngineTab, didChangeSurfaces surfaces: [EngineNativeSurface]) {}
 }

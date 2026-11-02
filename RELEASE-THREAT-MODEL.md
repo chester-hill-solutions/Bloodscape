@@ -72,13 +72,19 @@ controller authorization can acquire tab ownership. No grant, endpoint, entitlem
 field is added. CLI timeout closes the client connection without retrying an action whose outcome
 is unknown; it does not assert cancellation in the engine.
 
-Tool count: 53
+Tool count: 55
 
-Native-control additions: `get_dialog` requires `read:page`; `handle_dialog` and `select_option`
-require `act:page` and existing per-tab cooperation authority. Dialog IDs are minted by the browser,
-one-shot and reset with CEF dialog state; page messages cannot authorize an action. Observer writes
-are denied before ownership acquisition. Callback resolution and semantic selection do not grant
-filesystem, OS permission, authentication or passkey access. Select scripts are fixed and use
+Native-control additions: `get_dialog` and `get_surfaces` require `read:page`; `handle_dialog`,
+`select_option` and `cancel_surface` require `act:page` and existing per-tab cooperation authority.
+Dialog IDs are minted by the browser, one-shot and reset with CEF dialog state; page messages cannot
+authorize an action. `get_surfaces` names page dialogs and person-owned file chooser, HTTP auth and
+permission surfaces, but carries no chosen path and no credential. `cancel_surface` only cancels a
+person-owned file/auth surface; it never supplies a path or credential and refuses a page dialog.
+File and auth sheets are the person's, and their callbacks are cancelled on tab close. Chromium's own
+Chrome login prompt is disabled (`--disable-chrome-login-prompt`) so the app draws the only credential
+sheet; the agent never sees a username, password or chosen path. Observer
+writes are denied before ownership acquisition. Callback resolution and semantic selection do not
+grant filesystem, OS permission, authentication or passkey access. Select scripts are fixed and use
 JSON-encoded target/choice data; duplicate/disabled choices fail before mutation. Prompt/selection
 arguments are hashed in audit digests, never logged as raw values. No new endpoint, entitlement or
 persisted field is added. Asynchronous sheets avoid app-wide modal waits; interrupted page actions
@@ -88,6 +94,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 
 - `answer_turn`
 - `ask_user`
+- `cancel_surface`
 - `capabilities`
 - `click`
 - `click_at`
@@ -104,6 +111,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `get_field`
 - `get_page_text`
 - `get_person_turns`
+- `get_surfaces`
 - `get_tab`
 - `handle_dialog`
 - `go_back`

@@ -1501,6 +1501,34 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             result = ToolResult(tool: name, provenance: .pageContent, data: Self.encode(DialogToolPayload(tabID: raw, dialog: state.dialog)),
                 note: "Page-authored dialog content. Respond only to this dialog ID with handle_dialog; browser and OS permissions remain separate.")
 
+        case "get_surfaces":
+            let raw = arguments["tab_id"] ?? ""
+            let surfaces = try performAction { performer in
+                guard let controls = performer as? any AgentNativeControlling else { throw AgentPageActionError.unsupported }
+                return try controls.agentNativeSurfaces(itemID: SidebarItemID(rawValue: raw))
+            }
+            result = ToolResult(
+                tool: name,
+                provenance: .pageContent,
+                data: Self.encode(SurfaceListPayload(tabID: raw, surfaces: surfaces)),
+                note: surfaces.isEmpty
+                    ? "Measured and clear: this tab is not waiting on a dialog, file chooser, sign-in prompt or permission notice."
+                    : "Every pending browser-native surface. `owner: agent` is answerable with handle_dialog; `owner: person` is the person's, and only a blocking file/sign-in surface may be cancelled with cancel_surface. Dialog detail is page-authored; sign-in and picker detail is browser/server text."
+            )
+
+        case "cancel_surface":
+            let raw = arguments["tab_id"] ?? "", id = arguments["surface_id"] ?? ""
+            _ = try performAction { performer in
+                guard let controls = performer as? any AgentNativeControlling else { throw AgentPageActionError.unsupported }
+                return try controls.agentCancelNativeSurface(itemID: SidebarItemID(rawValue: raw), surfaceID: id)
+            }
+            result = ToolResult(
+                tool: name,
+                provenance: .appState,
+                data: Self.encode(SurfaceCancelPayload(tabID: raw, surfaceID: id)),
+                note: "Cancelled that person-owned surface. Nothing was granted and no path or credential was supplied. Read get_surfaces again before continuing."
+            )
+
         case "handle_dialog":
             let raw = arguments["tab_id"] ?? "", id = arguments["dialog_id"] ?? ""
             try performAction { performer in
@@ -3054,6 +3082,27 @@ private struct DialogResponsePayload: Encodable {
     var dialogID: String
     var accepted: Bool
     enum CodingKeys: String, CodingKey { case tabID = "tab_id", dialogID = "dialog_id", accepted }
+}
+
+/// The answer to `get_surfaces`. An empty array means the engine measured and found nothing, not
+/// that the read failed; a failed read is an error, never an empty list.
+private struct SurfaceListPayload: Encodable {
+    var tabID: String
+    var surfaces: [EngineNativeSurface]
+    var count: Int
+    init(tabID: String, surfaces: [EngineNativeSurface]) {
+        self.tabID = tabID
+        self.surfaces = surfaces
+        self.count = surfaces.count
+    }
+    enum CodingKeys: String, CodingKey { case tabID = "tab_id", surfaces, count }
+}
+
+private struct SurfaceCancelPayload: Encodable {
+    var tabID: String
+    var surfaceID: String
+    var cancelled = true
+    enum CodingKeys: String, CodingKey { case tabID = "tab_id", surfaceID = "surface_id", cancelled }
 }
 
 private struct SelectOptionPayload: Encodable {

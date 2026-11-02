@@ -441,6 +441,14 @@ extension WindowRegistry: AgentNativeControlling {
         try requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
             .agentHandleDialog(itemID: itemID, dialogID: dialogID, accept: accept, promptText: promptText)
     }
+    public func agentNativeSurfaces(itemID: SidebarItemID) throws -> [EngineNativeSurface] {
+        try requireController(for: itemID, error: AgentPageReadError.noSuchItem(itemID))
+            .agentNativeSurfaces(itemID: itemID)
+    }
+    public func agentCancelNativeSurface(itemID: SidebarItemID, surfaceID: String) throws -> Bool {
+        try requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentCancelNativeSurface(itemID: itemID, surfaceID: surfaceID)
+    }
     public func agentSelectOption(itemID: SidebarItemID, frameID: String?, request: EngineSelectOptionRequest,
                                   timeout: Duration) async throws -> EngineSelectOptionReport {
         try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))

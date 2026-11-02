@@ -11,11 +11,24 @@ struct CooperationTransportTests {
     private final class Browser: AgentActionPerforming, AgentCooperationAuthorizing, AgentPageReading, AgentPageActing, AgentNativeControlling {
         var nativeDialog: EnginePageDialog?
         var dialogResponses = 0
+        var nativeSurfaceSlots: [EngineNativeSurface] = []
+        var cancelledSurfaces: [String] = []
         var selectRequests: [EngineSelectOptionRequest] = []
         func agentPageDialog(itemID: SidebarItemID) throws -> EnginePageDialogState { .init(dialog: nativeDialog) }
         func agentHandleDialog(itemID: SidebarItemID, dialogID: String, accept: Bool, promptText: String?) throws {
             guard nativeDialog?.id == dialogID else { throw NativeControlError.staleDialog(dialogID) }
             nativeDialog = nil; dialogResponses += 1
+        }
+        func agentNativeSurfaces(itemID: SidebarItemID) throws -> [EngineNativeSurface] {
+            (nativeDialog.map { [EngineNativeSurface($0)] } ?? []) + nativeSurfaceSlots
+        }
+        func agentCancelNativeSurface(itemID: SidebarItemID, surfaceID: String) throws -> Bool {
+            guard nativeSurfaceSlots.contains(where: { $0.id == surfaceID }) else {
+                throw NativeControlError.staleSurface(surfaceID)
+            }
+            nativeSurfaceSlots.removeAll { $0.id == surfaceID }
+            cancelledSurfaces.append(surfaceID)
+            return true
         }
         func agentSelectOption(itemID: SidebarItemID, frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async throws -> EngineSelectOptionReport {
             selectRequests.append(request)
@@ -382,6 +395,42 @@ struct CooperationTransportTests {
         #expect(browser.selectRequests == [.init(target:.handle("eh_1"),choice:.label("Bravo"))])
     }
 
+    @Test("the surface list crosses the wire and cancel_surface is refused to observers")
+    func surfacesSurviveWire() async throws {
+        let browser = Browser()
+        let file = EngineNativeSurface(
+            id: "ns_file_wire", kind: .fileChooser, owner: .person,
+            origin: "https://example.test/", detail: "Pick", isBlocking: true
+        )
+        browser.nativeSurfaceSlots = [file]
+        let (host, _, directory) = try fixture(browser)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let listed = try payload(try await call(host, "get_surfaces", ["tab_id": "si_agent"]))
+        #expect(listed["count"] as? Int == 1)
+        let rows = try #require(listed["surfaces"] as? [[String: Any]])
+        #expect(rows.first?["id"] as? String == file.id)
+        #expect(rows.first?["owner"] as? String == "person")
+        #expect(rows.first?["is_blocking"] as? Bool == true)
+
+        let cancelled = try payload(try await call(
+            host, "cancel_surface", ["tab_id": "si_agent", "surface_id": file.id]
+        ))
+        #expect(cancelled["cancelled"] as? Bool == true)
+        #expect(browser.cancelledSurfaces == [file.id])
+        let clear = try payload(try await call(host, "get_surfaces", ["tab_id": "si_agent"]))
+        #expect(clear["count"] as? Int == 0)
+
+        browser.nativeSurfaceSlots = [file]
+        await #expect(throws: PolicyDenial.self) {
+            _ = try await Task.detached {
+                try host.call("cancel_surface", arguments: ["tab_id": "si_agent", "surface_id": file.id],
+                              transport: .stdio, sessionID: "as_observer", readOnly: true)
+            }.value
+        }
+        #expect(browser.cancelledSurfaces == [file.id])
+    }
+
     @Test("observer native writes are refused before authorizing ownership or resolving a dialog")
     func observerCannotUseNativeActions() async throws {
         let browser = Browser()
@@ -441,12 +490,28 @@ struct AgentNavigationSchemeTests {
         ) else {
             Issue.record("A multi-character key is not a page key"); return
         }
+
+        #expect(ToolCatalog.validate("get_surfaces", arguments: ["tab_id": "si_1"]) ==
+            .success(["tab_id": "si_1"]))
+        #expect(ToolCatalog.validate(
+            "cancel_surface", arguments: ["tab_id": "si_1", "surface_id": "ns_file_1"]
+        ) == .success(["tab_id": "si_1", "surface_id": "ns_file_1"]))
+        guard case .failure = ToolCatalog.validate(
+            "cancel_surface", arguments: ["tab_id": "si_1", "surface_id": "dlg_1"]
+        ) else {
+            Issue.record("A dialog is answered with handle_dialog, not cancelled"); return
+        }
+        guard case .failure = ToolCatalog.validate(
+            "cancel_surface", arguments: ["tab_id": "si_1"]
+        ) else {
+            Issue.record("cancel_surface requires a surface id"); return
+        }
     }
 
     @Test("cooperation tools have explicit capabilities and work text is bounded")
     func cooperationContractsAreExplicit() {
         #expect(ToolCatalog.cooperation.map(\.name) == ["get_cooperation", "list_work", "submit_work"])
-        #expect(ToolCatalog.pageActions.map(\.name) == ["handle_dialog", "select_option", "fill", "set_field", "press_key", "scroll", "click_at"])
+        #expect(ToolCatalog.pageActions.map(\.name) == ["cancel_surface", "handle_dialog", "select_option", "fill", "set_field", "press_key", "scroll", "click_at"])
         #expect(PolicyEngine.capability(forTool: "get_cooperation") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "list_work") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "submit_work") == .askUser)

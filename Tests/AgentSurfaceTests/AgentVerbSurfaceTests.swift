@@ -72,7 +72,8 @@ final class AgentVerbSurfaceTests: XCTestCase {
 
     func testNativeControlVerbSetIsFrozen() throws {
         XCTAssertEqual(try agentVerbs(in: "Sources/BaseKit/AgentNativeControls.swift"),
-            Set(["agentPageDialog", "agentHandleDialog", "agentSelectOption"]))
+            Set(["agentPageDialog", "agentHandleDialog", "agentNativeSurfaces",
+                 "agentCancelNativeSurface", "agentSelectOption"]))
     }
 
     /// Every acting tool that **changes** the browser must map to a protocol verb. The reads and the
@@ -96,6 +97,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "set_field": "agentSetField",
             "select_option": "agentSelectOption",
             "handle_dialog": "agentHandleDialog",
+            "cancel_surface": "agentCancelNativeSurface",
             "reload": "agentReload",
             "stop": "agentStopLoading",
             "go_back": "agentGoBack",
@@ -117,7 +119,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "get_distilled_dom",
             "get_dom_outline",
             "get_element_handles",
-            "get_field", "get_dialog",
+            "get_field", "get_dialog", "get_surfaces",
             "list_frames",
             "element_at_point",
             "wait_for_selector",

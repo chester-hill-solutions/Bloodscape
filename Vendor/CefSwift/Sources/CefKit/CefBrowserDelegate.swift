@@ -89,6 +89,11 @@ public protocol CefBrowserDelegate: AnyObject {
     /// CEF cancelled pending dialogs after navigation or teardown. Discard retained callbacks/UI.
     func browserDidResetDialogState(_ b: CefBrowser)
 
+    /// The page opened a native file chooser. Resolve `callback` with the person's choice, or
+    /// cancel it. Return `true` if you will present it yourself; `false` to let CEF show its own
+    /// dialog. A browser that returns `true` owns the callback until it resolves it.
+    func browser(_ b: CefBrowser, runFileDialog dialog: CefFileDialog, callback: CefFileDialogCallback) -> Bool
+
     // MARK: Context menu
 
     /// A context menu is about to appear. Mutate `menu` (clear, add custom
@@ -194,6 +199,7 @@ extension CefBrowserDelegate {
     public func browser(_ b: CefBrowser, runJSDialog dialog: CefJSDialog, callback: CefJSDialogCallback) -> Bool { false }
     public func browser(_ b: CefBrowser, runBeforeUnloadDialog message: String, isReload: Bool, callback: CefJSDialogCallback) -> Bool { false }
     public func browserDidResetDialogState(_ b: CefBrowser) {}
+    public func browser(_ b: CefBrowser, runFileDialog dialog: CefFileDialog, callback: CefFileDialogCallback) -> Bool { false }
 
     public func browser(_ b: CefBrowser, configureContextMenu menu: CefMenuModel, params: CefContextMenuParams) {}
     public func browser(_ b: CefBrowser, contextMenuCommand commandID: Int, params: CefContextMenuParams) -> Bool { false }

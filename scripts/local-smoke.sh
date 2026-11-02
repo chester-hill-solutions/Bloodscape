@@ -25,7 +25,7 @@ failures=0
     exit 1
 }
 
-for smoke in doctor field field-notes-9-10 van-surface frame fullpage install-page read-only cdp-honesty; do
+for smoke in doctor field field-notes-9-10 native-surfaces van-surface frame fullpage install-page read-only cdp-honesty; do
     step "$smoke"
     if ! CRAB_BUNDLE="$BUNDLE" "./scripts/$smoke-smoke.sh"; then
         failures=$((failures + 1))

@@ -65,6 +65,8 @@ final class FakeEngine: EngineApplication {
 final class FakeEngineTab: EngineTab {
     var pageDialogState: EnginePageDialogState? = .init(dialog: nil)
     private(set) var dialogResponses: [(String, Bool, String?)] = []
+    var surfaceSlots: [EngineNativeSurface] = []
+    private(set) var cancelledSurfaces: [String] = []
     var selectReport: EngineSelectOptionReport?
     var pointReport: EngineElementAtPointReport?
     var beforeSelectResponse: (() -> Void)?
@@ -75,6 +77,20 @@ final class FakeEngineTab: EngineTab {
         pageDialogState?.dialog = nil
         dialogResponses.append((id, accept, promptText))
         delegate?.engineTab(self, didResolveDialog: id)
+        return true
+    }
+
+    var nativeSurfaces: [EngineNativeSurface]? {
+        var surfaces: [EngineNativeSurface] = []
+        if let dialog = pageDialogState?.dialog { surfaces.append(EngineNativeSurface(dialog)) }
+        return surfaces + surfaceSlots
+    }
+
+    func cancelNativeSurface(id: String) -> Bool {
+        guard surfaceSlots.contains(where: { $0.id == id }) else { return false }
+        surfaceSlots.removeAll { $0.id == id }
+        cancelledSurfaces.append(id)
+        delegate?.engineTab(self, didChangeSurfaces: nativeSurfaces ?? [])
         return true
     }
     func selectOption(frameID: String?, request: EngineSelectOptionRequest, timeout: Duration) async -> EngineSelectOptionReport? {

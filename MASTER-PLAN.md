@@ -310,7 +310,7 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Test suite | `swift test` | 0 failures; executed count matches the gate's number |
 | Notarization | `scripts/release.sh --notarize` with real credentials | `spctl` accepted; stapler valid |
 | Clean install | Fresh user account or clean Mac | Launch, render, agent connect, quit |
-| Install page | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/install-page-smoke.sh` | Prints `INSTALL PAGE PASSED`: a fresh workspace has Default/Agent and no settings.json, `doctor` is healthy (0), `capabilities` lists 53 tools, `open_tab` → `wait_for_navigation` → `get_page_text` returns the page, a repl attaches and a second `exec` works alongside it, `doctor` reports `clients: 1/4`, reclaim frees the slot, and the app quits |
+| Install page | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/install-page-smoke.sh` | Prints `INSTALL PAGE PASSED`: a fresh workspace has Default/Agent and no settings.json, `doctor` is healthy (0), `capabilities` lists 55 tools, `open_tab` → `wait_for_navigation` → `get_page_text` returns the page, a repl attaches and a second `exec` works alongside it, `doctor` reports `clients: 1/4`, reclaim frees the slot, and the app quits |
 | Two-window close | `CRAB_NEW_WINDOW=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`, red-button close one window, then the other | The first close leaves the app and the other window running; the menu-bar extra still opens and its Pause/Resume action reaches the surviving controller (`crab exec get_cooperation`); the last close quits with exit `0`; a tab in the surviving window still reads over the agent surface |
 | Shared stores | `CRAB_SHARED_STORES_SMOKE=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`; `swift test --filter WindowRegistryTests` | The smoke prints `SHARED-STORES … shared=true`; the tests prove a visit and a download recorded in the second window are read from the first |
 | Little Window | ⌥⌘N in a running build, then quit and relaunch | A 520×680 window opens with no sidebar; the peek is gone after relaunch while normal windows return; closing it archives its tab and leaves the other window running |
@@ -321,6 +321,7 @@ The plan is done when these can be run by someone who did not write the code. Ea
 | Field verbs | VAN-shaped fixture with a hidden 15 KB textarea and an AngularJS-style listener; inspect the audit file | `set_field` round-trips byte-identically; listeners fire once; `verified` is honest; audit has selector + SHA-256, not the value |
 | Rows, selects, coordinates | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/field-notes-9-10-smoke.sh` | Three plain-text rows are addressable by scope with tag/id/name; the interactive read is unchanged; a passage handle clicks the row the page saw; an invalid scope is refused as invalid CSS; an unmatched select value is refused with the selection intact; a matching value verifies; the viewport capture's CSS area matches the image and a converted screenshot point clicks the intended row at 1.2× zoom; a full-page capture reports the document's CSS size, clamp and image bound |
 | Downloads (ordinary path) | `CRAB_BUNDLE=dist/CrabScape-Download.app ./scripts/download-smoke.sh` (debug bundle; see the script header) | A person-profile `Content-Disposition` attachment and a blob `download="photo.jpg"` both land under their chosen names, complete, with no Chromium temp dotfile sibling |
+| Native surfaces | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/native-surfaces-smoke.sh` | A page-triggered file chooser and an HTTP auth challenge appear in `get_surfaces` as blocking person-owned rows, refuse page work with their own ID, and `cancel_surface` unblocks the page without choosing a file or supplying a credential |
 | Frames | Fixture with same-origin and cross-origin iframes; `list_frames`, frame read, frame handle click | Correct parentage; frame text differs from top; stale id is `noSuchFrame`; OOPIF support matches the measured S10 result |
 | Full page | 3× viewport page and a 30 000 px page; read `window.innerHeight` after each capture | Taller image for `full_page: true`; default unchanged; clamp reported; override cleared on success and timeout |
 | CDP honesty | CDP on with no MCP, with an MCP session, with a DevTools client, and with detection unavailable | Four correct UI states; `capabilities.unmediated_devtools.audited` is false; no state claims "none attached" when detection is unavailable |
@@ -507,3 +508,30 @@ Four gaps from the session-9/10 list, plus the ordinary download path:
 
 Acceptance: `./scripts/check.sh` (1,796 tests), `scripts/download-smoke.sh` against
 `dist/CrabScape-Download.app`, and the existing live smokes.
+
+## Native interaction surfaces — 2026-11-02
+
+The browser used to handle one native surface generically (JavaScript dialogs) and left the rest
+implicit: a file chooser had no engine handler, and an HTTP auth challenge was cancelled by the kit's
+default before the app saw it. A tab could therefore be visibly waiting while the agent only saw a
+timeout.
+
+The surface contract is now one model (`EngineNativeSurface`) with an owner and a blocking flag, read
+by `get_surfaces`:
+
+- **Agent-owned**: `alert`, `confirm`, `prompt`, `before_unload` — answered with `handle_dialog`.
+- **Person-owned, blocking**: `file_chooser` (a real `NSOpenPanel`/`NSSavePanel` sheet, via a new
+  `on_file_dialog` bridge in the pinned CefSwift) and `http_auth` (an `NSAlert` credential sheet).
+  The agent may `cancel_surface`, never answer; paths and credentials never enter the agent wire,
+  audit log or status file.
+- **Person-owned, non-blocking**: `permission` — the existing cooperation notice, now named in the
+  same list so a site that is not working has an explanation.
+
+Any blocking surface refuses page work with `NativeControlError.surfacePending` naming its ID and
+kind. Closing a tab cancels a pending chooser/challenge, and CEF reset/navigation invalidates the
+callback rather than answering a new page. `scripts/native-surfaces-smoke.sh` proves a
+page-triggered chooser and a Basic-auth challenge are visible, blocking and cancellable over the real
+socket without choosing a file or supplying a credential.
+
+Acceptance: `./scripts/check.sh`, `scripts/native-surfaces-smoke.sh` and the existing native-controls
+fixture.

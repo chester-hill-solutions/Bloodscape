@@ -41,6 +41,68 @@ struct AgentNativeControlTests {
         }
     }
 
+    @Test("surfaces name both page dialogs and person-owned controls, and a file chooser blocks work")
+    func surfacesCoverPersonOwnedControls() async throws {
+        let (c, tab, id) = try fixture()
+        let dialog = EnginePageDialog(kind: .alert, message: "One")
+        tab.pageDialogState = .init(dialog: dialog)
+        let file = EngineNativeSurface(
+            id: "ns_file_test", kind: .fileChooser, owner: .person,
+            origin: "https://example.test/", detail: "Choose a file", isBlocking: true
+        )
+        tab.surfaceSlots = [file]
+
+        let surfaces = try c.agentNativeSurfaces(itemID: id)
+        #expect(surfaces.map(\.id) == [dialog.id, file.id])
+        #expect(surfaces.map(\.owner) == [.agent, .person])
+
+        // The dialog is answered through its own verb; the file chooser is reported as a person's
+        // blocking surface rather than a generic timeout.
+        await #expect(throws: NativeControlError.dialogOpen(tabID: id, dialogID: dialog.id)) {
+            _ = try await c.agentPageText(itemID: id, maxBytes: 1_024, timeout: .seconds(1))
+        }
+        try c.agentHandleDialog(itemID: id, dialogID: dialog.id, accept: true, promptText: nil)
+        await #expect(throws: NativeControlError.surfacePending(
+            tabID: id, surfaceID: file.id, kind: .fileChooser, owner: .person
+        )) {
+            _ = try await c.agentPageText(itemID: id, maxBytes: 1_024, timeout: .seconds(1))
+        }
+
+        #expect(try c.agentCancelNativeSurface(itemID: id, surfaceID: file.id))
+        #expect(tab.cancelledSurfaces == [file.id])
+        #expect(try c.agentNativeSurfaces(itemID: id).isEmpty)
+    }
+
+    @Test("the person's waiting list carries a blocking surface and cancels it through the same path")
+    func personWaitingList() throws {
+        let (c, tab, id) = try fixture()
+        let file = EngineNativeSurface(
+            id: "ns_file_person", kind: .fileChooser, owner: .person,
+            origin: "https://example.test/", detail: "Pick", isBlocking: true
+        )
+        tab.surfaceSlots = [file]
+        let notices = c.pendingNativeSurfaces
+        #expect(notices.map(\.itemID) == [id])
+        #expect(notices.map(\.action) == ["Choose a file"])
+        #expect(c.cancelPendingSurface(try #require(notices.first)))
+        #expect(tab.cancelledSurfaces == [file.id])
+        #expect(c.pendingNativeSurfaces.isEmpty)
+    }
+
+    @Test("cancel_surface refuses a dialog and a surface that is already gone")
+    func cancelSurfaceRefusals() throws {
+        let (c, tab, id) = try fixture()
+        let dialog = EnginePageDialog(kind: .confirm, message: "Continue?")
+        tab.pageDialogState = .init(dialog: dialog)
+        #expect(throws: NativeControlError.notCancellable(dialog.id)) {
+            _ = try c.agentCancelNativeSurface(itemID: id, surfaceID: dialog.id)
+        }
+        #expect(throws: NativeControlError.staleSurface("ns_missing")) {
+            _ = try c.agentCancelNativeSurface(itemID: id, surfaceID: "ns_missing")
+        }
+        #expect(tab.dialogResponses.isEmpty)
+    }
+
     @Test("a pending native dialog refuses page work immediately with its identity")
     func blocksPageWork() async throws {
         let (c, tab, id) = try fixture()

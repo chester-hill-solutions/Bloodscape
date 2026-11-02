@@ -46,6 +46,12 @@ Local patches:
    relaunch. Empty-registry quits use the same path. A regression exercises nested-loop cleanup;
    the packaged probe requires natural process exit on every run and captures a sample on a hang.
 
+9. `Sources/CefKit/BrowserClient.swift` + `Sources/CefKit/CefFileDialog.swift`: implement
+   `cef_dialog_handler_t.on_file_dialog`. The pinned snapshot had no file-dialog hook at all, so a
+   page-triggered `<input type=file>` or `showPicker()` had no defined handling. The new delegate
+   method returns `true` when the app presents the chooser; otherwise CEF's default is unchanged.
+   The callback wrapper owns the CEF reference and treats an empty path list as cancel.
+
 No feature APIs, CEF binaries, public browser inputs or renderer policy have been replaced.
 Remove this snapshot after an upstream release includes equivalent fixes, then rerun profile
 persistence/isolation and native-input smoke tests before restoring the remote package dependency.

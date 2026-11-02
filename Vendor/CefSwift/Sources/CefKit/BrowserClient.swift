@@ -27,6 +27,7 @@ final class BrowserClient {
     nonisolated(unsafe) private var displayPointer: UnsafeMutablePointer<cef_display_handler_t>?
     nonisolated(unsafe) private var downloadPointer: UnsafeMutablePointer<cef_download_handler_t>?
     nonisolated(unsafe) var jsDialogPointer: UnsafeMutablePointer<cef_jsdialog_handler_t>?
+    nonisolated(unsafe) var dialogPointer: UnsafeMutablePointer<cef_dialog_handler_t>?
     nonisolated(unsafe) var contextMenuPointer: UnsafeMutablePointer<cef_context_menu_handler_t>?
     nonisolated(unsafe) var permissionPointer: UnsafeMutablePointer<cef_permission_handler_t>?
     nonisolated(unsafe) var requestPointer: UnsafeMutablePointer<cef_request_handler_t>?
@@ -394,6 +395,12 @@ final class BrowserClient {
             cefAddRef(UnsafeMutableRawPointer(handler))
             return handler
         }
+        client.pointee.get_dialog_handler = { @Sendable clientSelf in
+            guard let me = BrowserClient.owner(clientSelf.map(UnsafeMutableRawPointer.init)),
+                  let handler = me.dialogPointer else { return nil }
+            cefAddRef(UnsafeMutableRawPointer(handler))
+            return handler
+        }
         client.pointee.get_context_menu_handler = { @Sendable clientSelf in
             guard let me = BrowserClient.owner(clientSelf.map(UnsafeMutableRawPointer.init)),
                   let handler = me.contextMenuPointer else { return nil }
@@ -486,6 +493,7 @@ final class BrowserClient {
 extension BrowserClient {
     func makeExtendedHandlers() {
         makeJSDialogHandler()
+        makeDialogHandler()
         makeContextMenuHandler()
         makePermissionHandler()
         makeRequestHandler()
@@ -543,6 +551,34 @@ extension BrowserClient {
             cefRelease(browser.map(UnsafeMutableRawPointer.init))
         }
         jsDialogPointer = handler
+    }
+
+    // MARK: File dialogs
+
+    private func makeDialogHandler() {
+        let handler = cefAllocate(cef_dialog_handler_t.self, owner: self)
+        handler.pointee.on_file_dialog = {
+            handlerSelf, browser, mode, title, defaultPath, filters, _, _, callback in
+            cefRelease(browser.map(UnsafeMutableRawPointer.init))
+            guard let callback, let dialogMode = CefFileDialogMode(cefValue: mode) else {
+                cefRelease(callback.map(UnsafeMutableRawPointer.init))
+                return 0
+            }
+            let dialog = CefFileDialog(
+                mode: dialogMode,
+                title: CefStringUtil.string(from: title),
+                defaultFilePath: CefStringUtil.string(from: defaultPath),
+                acceptFilters: CefStringUtil.strings(from: filters)
+            )
+            let wrapper = CefFileDialogCallback(raw: callback)  // owns the +1
+            return BrowserClientCallbacks.run(handlerSelf, default: Int32(0)) { _, cefBrowser in
+                if cefBrowser.delegate?.browser(cefBrowser, runFileDialog: dialog, callback: wrapper) == true {
+                    return 1  // the app presents and resolves it
+                }
+                return 0  // let CEF show its own dialog; the wrapper releases our ref
+            }
+        }
+        dialogPointer = handler
     }
 
     // MARK: Context menu

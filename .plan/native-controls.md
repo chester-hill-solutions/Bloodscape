@@ -57,6 +57,29 @@ person-owned; this work does not auto-accept them or claim a generic OS-dialog a
   generic native-menu automation or browser-wide cancellation guarantee. A site button that invokes
   another native API may still need a person. Existing CLI transport deadlines remain a final bound.
 
+## Follow-up — 2026-11-02: one surface contract
+
+The earlier pass made dialogs first-class but left two surfaces with no app-level handler: CEF's
+file dialog had no Swift hook in the pinned kit, and the auth challenge was cancelled by CefSwift's
+default before the app saw it. Both are now part of one list (`get_surfaces`) so a tab cannot be
+visibly waiting while the agent only sees a timeout.
+
+- `EngineNativeSurface` carries kind, owner (`agent`/`person`), origin, bounded detail and
+  `is_blocking`. `EngineTab.nativeSurfaces` defaults to `nil` = unsupported; an empty array means
+  measured and clear.
+- `get_surfaces` returns dialogs and person-owned file/auth/permission surfaces. A blocking surface
+  refuses page work with `NativeControlError.surfacePending`, naming the ID and kind.
+- `cancel_surface` cancels a file chooser or auth challenge. It never supplies a path or credential,
+  and it refuses a dialog (`notCancellable`) so accept/dismiss stays with `handle_dialog`.
+- Person-owned surfaces are presented as tab-bound sheets: an `NSOpenPanel`/`NSSavePanel` for a file
+  chooser and an `NSAlert` with username/password for HTTP auth. Closing the tab cancels the pending
+  callback rather than leaving CEF waiting.
+- `scripts/native-surfaces-smoke.sh` proves a page-triggered chooser and a Basic-auth challenge are
+  visible, blocking and cancellable over the real socket, without choosing a file or signing in.
+
+Print and passkeys remain person-only; a permission notice is reported as a non-blocking person
+surface so an agent can explain why a site is not working, but it is not auto-granted or answered.
+
 The final repository gate passes: **1,772 tests** (810 XCTest + 962 Swift Testing), build, engine
 seam, log hygiene, threat inventory and no-ambush checks. Log:
 `/private/tmp/crab-native-check-complete.log`. The initial full run exposed a missing frozen test

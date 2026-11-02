@@ -336,7 +336,11 @@ extension PolicyEngine {
         // password/file refusal is the page script's, so it needs no new capability.
         "get_field": .readPage,
         "get_dialog": .readPage,
+        "get_surfaces": .readPage,
         "handle_dialog": .actPage,
+        // Cancelling a person-owned surface changes what the browser is waiting on, but grants
+        // nothing and supplies no file or credential; it is page-scoped acting, not a new consent.
+        "cancel_surface": .actPage,
         "select_option": .actPage,
         "list_frames": .readPage,
         // The selector wait is the same reach as `get_element_handles`, asked repeatedly until the element

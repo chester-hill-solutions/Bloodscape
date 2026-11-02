@@ -83,7 +83,7 @@ grep -q "the browser is healthy" "$SUPPORT/doctor.txt" || fail "doctor did not r
 step "capabilities name the server and its tools"
 run exec capabilities > "$SUPPORT/capabilities.txt" 2>&1 || fail "capabilities failed"
 grep -q '"server" : "crab-browser"' "$SUPPORT/capabilities.txt" || fail "server is not crab-browser"
-grep -q '"tool_count" : 53' "$SUPPORT/capabilities.txt" || fail "unexpected tool count"
+grep -q '"tool_count" : 55' "$SUPPORT/capabilities.txt" || fail "unexpected tool count"
 
 step "open, wait and read one page"
 run exec open_tab url=https://example.com > "$SUPPORT/open.txt" 2>&1 || fail "open_tab failed"

@@ -165,6 +165,10 @@ struct CooperationSection: View {
                 // The unmediated path is stated first when it is open: it is the one thing on this
                 // surface that the person cannot supervise through the agent bar.
                 devtoolsWarning
+                if !controller.pendingNativeSurfaces.isEmpty {
+                    waitingSurfaces
+                    Divider()
+                }
                 // First, when a tab is already shared: authority is settled, and the next question is
                 // what to do with it. Connection and setup are maintenance and can wait below.
                 if sharedTabID != nil {
@@ -254,6 +258,57 @@ struct CooperationSection: View {
             )
             .accessibilityElement(children: .combine)
         }
+    }
+
+    @ViewBuilder
+    private var waitingSurfaces: some View {
+        let notices = controller.pendingNativeSurfaces
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                heading("Waiting for you")
+                Spacer(minLength: 4)
+                Text("\(notices.count)")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(ChromeColors.secondaryText)
+            }
+            ForEach(notices) { notice in
+                HStack(spacing: 6) {
+                    Image(systemName: notice.surface.kind == .fileChooser
+                          ? "doc" : notice.surface.kind == .httpAuth ? "lock" : "exclamationmark.bubble")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                    Button {
+                        revealAgentItem(notice.itemID, in: controller)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(notice.title.isEmpty ? "This tab" : notice.title)
+                                .font(.system(size: 11))
+                                .lineLimit(1)
+                            Text("\(notice.action) · \(notice.surface.origin)")
+                                .font(.caption2)
+                                .foregroundStyle(ChromeColors.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show the tab that is waiting")
+                    Button("Cancel") { controller.cancelPendingSurface(notice) }
+                        .font(.caption2)
+                        .buttonStyle(.link)
+                        .help("Cancel this \(notice.action.lowercased()); the page stays where it is")
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
     }
 
     private func heading(_ text: String) -> some View {

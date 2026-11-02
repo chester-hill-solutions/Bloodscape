@@ -23,6 +23,8 @@ final class CefEngineTab: EngineTab {
     private var askAgentContextMenuDocument: UInt64?
     private var programmaticInput: CefProgrammaticInputSession?
     private let pageDialogs = CefPageDialogSession()
+    private let authSession = CefAuthSession()
+    private let fileDialogSession = CefFileDialogSession()
     private var nativeInterruptions: [String: @MainActor () -> Void] = [:]
     private var programmaticInputGeneration: UInt64 = 0
     private var viewportCoordinates: CefViewportCoordinates? {
@@ -66,14 +68,46 @@ final class CefEngineTab: EngineTab {
         )
         self.browser = browser
         browser.delegate = self
-        container.windowChanged = { [weak self] window in self?.pageDialogs.attach(to: window) }
+        container.windowChanged = { [weak self] window in
+            self?.pageDialogs.attach(to: window)
+            self?.authSession.attach(to: window)
+            self?.fileDialogSession.attach(to: window)
+        }
+        authSession.onChange = { [weak self] in self?.surfacesDidChange() }
+        fileDialogSession.onChange = { [weak self] in self?.surfacesDidChange() }
     }
 
     // MARK: EngineTab
 
     var pageDialogState: EnginePageDialogState? { .init(dialog: pageDialogs.pending) }
+
+    /// Dialogs first, then the person-owned surfaces: a dialog is the thing the agent can answer,
+    /// and it should not be buried under a picker the person has to handle anyway.
+    var nativeSurfaces: [EngineNativeSurface]? {
+        var surfaces: [EngineNativeSurface] = []
+        if let dialog = pageDialogs.pending { surfaces.append(EngineNativeSurface(dialog)) }
+        if let surface = authSession.pending { surfaces.append(surface) }
+        if let surface = fileDialogSession.pending { surfaces.append(surface) }
+        return surfaces
+    }
+
     func handlePageDialog(id: String, accept: Bool, promptText: String?) -> Bool {
-        pageDialogs.resolve(id: id, accept: accept, promptText: promptText)
+        let resolved = pageDialogs.resolve(id: id, accept: accept, promptText: promptText)
+        if resolved { surfacesDidChange() }
+        return resolved
+    }
+
+    func cancelNativeSurface(id: String) -> Bool {
+        if authSession.cancel(id: id) { return true }
+        if fileDialogSession.cancel(id: id) { return true }
+        return false
+    }
+
+    /// Tells the person UI and the agent status that the pending set changed. Called for every
+    /// path that adds or removes a surface, not only for the engine-owned ones, so a stale list is
+    /// never rendered.
+    private func surfacesDidChange() {
+        delegate?.engineTab(self, didChangeSurfaces: nativeSurfaces ?? [])
     }
 
     func load(_ url: URL) { endProgrammaticInput(); browser.load(url) }
@@ -683,7 +717,9 @@ extension CefEngineTab: CefBrowserDelegate {
             guard let self else { callback.cancel(); return }
             callback.continue(success: accept, userInput: text)
             self.delegate?.engineTab(self, didResolveDialog: id)
+            self.surfacesDidChange()
         }
+        surfacesDidChange()
         // A field event can synchronously open a dialog before reporting the write. Release the
         // tool now with an unknown outcome, leaving the actual dialog for an explicit response.
         let interruptions = Array(nativeInterruptions.values)
@@ -691,7 +727,42 @@ extension CefEngineTab: CefBrowserDelegate {
         interruptions.forEach { $0() }
     }
 
-    func browserDidResetDialogState(_ b: CefBrowser) { pageDialogs.invalidate() }
+    func browserDidResetDialogState(_ b: CefBrowser) {
+        pageDialogs.invalidate()
+        surfacesDidChange()
+    }
+
+    /// A server asked for credentials. The sheet is the person's; the agent sees a blocking
+    /// `http_auth` surface and may cancel it, never answer it.
+    func browser(
+        _ b: CefBrowser,
+        didReceiveAuthChallenge challenge: CefAuthChallenge,
+        callback: CefAuthCallback
+    ) -> Bool {
+        authSession.present(
+            challenge: challenge,
+            callback: callback,
+            origin: challenge.origin,
+            window: view.window
+        )
+        return true
+    }
+
+    /// A page opened a native file chooser. Present it as a sheet on this tab's window and let the
+    /// person choose; the agent may cancel the pending surface.
+    func browser(
+        _ b: CefBrowser,
+        runFileDialog dialog: CefFileDialog,
+        callback: CefFileDialogCallback
+    ) -> Bool {
+        fileDialogSession.present(
+            dialog: dialog,
+            callback: callback,
+            origin: state.url?.absoluteString ?? "",
+            window: view.window
+        )
+        return true
+    }
 
     func browser(_ b: CefBrowser, configureContextMenu menu: CefMenuModel, params: CefContextMenuParams) {
         let request = CefAskAgentContextMenu.request(from: params)
@@ -766,6 +837,8 @@ extension CefEngineTab: CefBrowserDelegate {
 
     func browserDidClose(_ b: CefBrowser) {
         pageDialogs.invalidate()
+        _ = authSession.cancel()
+        _ = fileDialogSession.cancel()
         programmaticInputGeneration &+= 1
         programmaticInput?.browserClosed()
         programmaticInput = nil

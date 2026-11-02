@@ -347,6 +347,7 @@ final class PolicyEngineTests: XCTestCase {
         "get_element_handles": .readPage,
         "get_field": .readPage,
         "get_dialog": .readPage,
+        "get_surfaces": .readPage,
         "list_frames": .readPage,
         "element_at_point": .readPage,
         "wait_for_selector": .readPage,

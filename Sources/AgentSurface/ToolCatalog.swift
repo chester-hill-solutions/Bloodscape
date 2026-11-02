@@ -265,7 +265,14 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "get_dialog",
             title: "Read a page dialog",
-            summary: "Read a pending alert, confirm, prompt or before-unload dialog without executing page script. Returns its opaque dialog ID and page-authored content, or dialog:null. Resolving requires handle_dialog and current tab control. This does not expose OS permissions, authentication or file choosers.",
+            summary: "Read a pending alert, confirm, prompt or before-unload dialog without executing page script. Returns its opaque dialog ID and page-authored content, or dialog:null. Resolving requires handle_dialog and current tab control. Use get_surfaces for the full list, including person-owned file, sign-in and permission surfaces.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"}},"required":["tab_id"]}"#,
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "get_surfaces",
+            title: "Read what a tab is waiting on",
+            summary: "Every browser-native surface pending on a tab, in one list: page dialogs (owner agent, answer with handle_dialog), and person-owned file choosers, sign-in prompts and permission notices (owner person; the agent may cancel a blocking file or sign-in surface with cancel_surface but cannot answer it). An empty list means measured and clear. Read this instead of guessing why page work is refused, and read it again after a response.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"}},"required":["tab_id"]}"#,
             returnsPageContent: true
         ),
@@ -511,6 +518,9 @@ public enum ToolCatalog {
     ]
 
     public static let pageActions: [ToolDescriptor] = [
+        ToolDescriptor(name: "cancel_surface", title: "Cancel a person-owned surface",
+            summary: "Cancel a pending file chooser or HTTP sign-in prompt on a tab. This is the safe alternative to leaving page work wedged: cancelling grants nothing and never supplies a path or credential. A page dialog is not cancellable here; answer it with handle_dialog. Stale or agent-owned surface IDs are refused.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"surface_id":{"type":"string","description":"The ns_… id from get_surfaces."}},"required":["tab_id","surface_id"]}"#, returnsPageContent: false),
         ToolDescriptor(name: "handle_dialog", title: "Respond to a page dialog",
             summary: "Accept or dismiss the exact pending dialog ID from get_dialog. Optional prompt_text applies only to accepting a prompt; omit to retain its current text. Stale IDs, person control and read-only clients are refused. Page confirms are separate from browser/OS permission consent. Read the page again after responding.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"dialog_id":{"type":"string"},"accept":{"type":"boolean"},"prompt_text":{"type":"string","maxLength":4096}},"required":["tab_id","dialog_id","accept"]}"#, returnsPageContent: true),
@@ -699,6 +709,16 @@ public enum ToolCatalog {
 
         case "get_dialog":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).map { ["tab_id": $0] }
+
+        case "get_surfaces":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).map { ["tab_id": $0] }
+
+        case "cancel_surface":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).flatMap { id in
+                requireID("surface_id", arguments["surface_id"], prefixes: ["ns_"]).map {
+                    ["tab_id": id, "surface_id": $0]
+                }
+            }
 
         case "handle_dialog":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).flatMap { id in

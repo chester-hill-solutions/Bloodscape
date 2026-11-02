@@ -40,6 +40,20 @@ enum CefStringUtil {
         }
     }
 
+    /// Reads a borrowed string list into Swift strings.
+    static func strings(from list: cef_string_list_t?) -> [String] {
+        guard let list else { return [] }
+        var result: [String] = []
+        for index in 0..<cef_string_list_size(list) {
+            var value = cef_string_t()
+            if cef_string_list_value(list, index, &value) != 0 {
+                result.append(string(from: value))
+                ccef_string_clear(&value)
+            }
+        }
+        return result
+    }
+
     /// Runs `body` with a temporary `cef_string_t` holding `value`.
     static func withCefString<R>(_ value: String, _ body: (UnsafePointer<cef_string_t>) throws -> R) rethrows -> R {
         var cef = cef_string_t()

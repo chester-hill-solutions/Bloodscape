@@ -54,7 +54,7 @@ final class ToolCatalogTests: XCTestCase {
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
         "get_page_text", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
-        "get_dialog", "get_field",
+        "get_dialog", "get_surfaces", "get_field",
         "list_frames",
         "element_at_point",
         "wait_for_selector",
@@ -72,6 +72,7 @@ final class ToolCatalogTests: XCTestCase {
         "get_dom_outline": ["tab_id": "si_1", "max_nodes": "100"],
         "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
         "get_dialog": ["tab_id": "si_1"],
+        "get_surfaces": ["tab_id": "si_1"],
         "get_field": ["tab_id": "si_1", "selector": "textarea[name='model']", "max_bytes": "65536"],
         "list_frames": ["tab_id": "si_1", "max_frames": "32"],
         "element_at_point": ["tab_id": "si_1", "x": "100", "y": "100"],
@@ -370,12 +371,12 @@ final class ToolCatalogTests: XCTestCase {
     /// deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 40,
-            "40 core tools are declared (11 read-only + 29 acting, including native dialog inspection)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 41,
+            "41 core tools are declared (12 read-only + 29 acting, including native surface inspection)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 53,
-            "53 tools are served; native dialog responses and selection are deliberate surface additions"
+            ToolCatalog.all.count, 55,
+            "55 tools are served; native surface inspection/cancellation are deliberate additions to the dialog and selection surface"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -439,6 +440,7 @@ final class ToolCatalogTests: XCTestCase {
             "get_element_handles": ["tab_id"],
             "get_field": ["tab_id", "selector"],
             "get_dialog": ["tab_id"],
+            "get_surfaces": ["tab_id"],
             "list_frames": ["tab_id"],
             "element_at_point": ["tab_id", "x", "y"],
             "wait_for_selector": ["tab_id", "selector"],

@@ -163,13 +163,15 @@ Grouped so the schema stays navigable; names are the MCP tool names.
 `list_windows`, `list_spaces`, `list_tabs` (filters: space, profile, pinned state),
 `get_tab` (url, title, loading, location ∈ topApp|pinned|unpinned), `get_active_context`,
 `list_profiles`, `get_page_text` (distilled), `get_accessibility_tree`,
-`get_selection`, `screenshot` (viewport | full page | element).
+`get_selection`, `screenshot` (viewport | full page | element), `get_surfaces` (what a tab is
+waiting on: dialogs and person-owned file/sign-in/permission surfaces).
 
 **Act**
 `open_tab`, `open_tabs` (batch), `navigate`, `go_back`, `go_forward`, `reload`, `stop`,
 `close_tab`, `archive_tab`, `move_tab`, `pin_tab` / `unpin_tab`, `create_space`,
 `focus_space`, `switch_profile`, `open_split`, `close_split`, `click` (a11y handle),
-`type_text` (a11y handle), `press_key`, `scroll`, `select_option`,
+`type_text` (a11y handle), `press_key`, `scroll`, `select_option`, `handle_dialog`,
+`cancel_surface` (a person-owned file/sign-in prompt; never supplies a path or credential),
 `click_at` (viewport point), `element_at_point` (viewport point, read),
 `agent_cursor` (presentation only — it draws where the agent is acting and touches no page
 content; also drawn implicitly by `click` and `type_text`, see §8),
@@ -493,18 +495,44 @@ or an opaque `dlg_…` ID, kind, origin, bounded page message/default prompt and
 current tab authority. Prompt text is limited to 4 KiB UTF-8 and only applies to an accepted prompt;
 omitting it retains the current prompt field. Old IDs and observer writes are refused.
 
-These dialogs use asynchronous, tab-bound native sheets. Background tabs keep a pending dialog
-inspectable and present it when adopted into a visible window, without bringing a window forward.
-Other page work reports the blocking dialog ID promptly. If a field/select event opens a dialog,
-its parked tool is released with an interrupted-action error; resolving the dialog may let the
-original page handler continue. Inspect the page before retrying that action. Dialog response
-invalidates prior page assumptions and shared tabs require a fresh page read before more input.
-CEF reset/navigation/close discards stale callbacks, and person responses invalidate old input too.
+**Every native surface, in one list.** `get_surfaces(tab_id)` reports what a tab is waiting on, not
+just dialogs. Each row is an opaque ID, kind, owner, origin, bounded detail, `is_blocking`, and a
+truncation flag:
 
-These tools cover page JavaScript dialogs, not browser/OS permissions, HTTP authentication, print,
-passkeys or file chooser consent. Those retain their person-owned flows. The acceptance fixture is
-`python3 scripts/native-controls-smoke.py --app dist/CrabScape-Native.app`, using a scratch profile
-and the Crab surface only, with CDP and HTTP transport disabled.
+| Kind | Owner | Blocking | Resolution |
+|---|---|---|---|
+| `alert`, `confirm`, `prompt`, `before_unload` | `agent` | yes | `handle_dialog` |
+| `file_chooser` | `person` | yes | the person picks in the sheet; the agent may `cancel_surface` |
+| `http_auth` | `person` | yes | the person signs in in the sheet; the agent may `cancel_surface` |
+| `permission` | `person` | no | the person decides in cooperation controls; the notice is visible, not a wedge |
+
+An empty list means the engine measured and found nothing pending — never that the read failed.
+Dialogs keep their `dlg_…` ID, so `get_dialog` and `get_surfaces` name the same dialog. A blocking
+surface refuses page work with `NativeControlError.surfacePending`, naming the ID and kind instead of
+timing out. `cancel_surface(tab_id, surface_id)` is the agent's **only** action on a person-owned
+surface: it grants nothing and supplies no path or credential. A dialog is refused there and must be
+answered with `handle_dialog` so accept/dismiss keeps its meaning. Person-owned surfaces never put a
+chosen path, username or password into the tool result, the audit log or `agent-status.json`.
+
+These dialogs and person-owned surfaces use asynchronous, tab-bound native sheets. Background tabs
+keep a pending surface inspectable and present it when adopted into a visible window, without
+bringing a window forward. Other page work reports the blocking ID promptly. If a field/select event
+opens a dialog, its parked tool is released with an interrupted-action error; resolving the dialog
+may let the original page handler continue. Inspect the page before retrying that action. Dialog
+response invalidates prior page assumptions and shared tabs require a fresh page read before more
+input. CEF reset/navigation/close discards stale callbacks, and person responses invalidate old input
+too; a closed tab cancels a pending chooser or challenge rather than leaving CEF waiting.
+
+Print, passkeys and OS-level consent (camera, microphone, screen capture) remain person-owned and are
+**not** agent-resolvable; a permission notice is reported as a non-blocking person surface so an agent
+can say why a site is not working. A certificate error is reported as the tab's load `failure`, never
+an overridable surface — the app does not offer an agent a way past a certificate warning. A native
+`<select>` popup opened by page script is not observable through CEF; agent pointer/key input never
+opens one, and `select_option` is the semantic route. The dialog-only fixture is
+`python3 scripts/native-controls-smoke.py --app dist/CrabScape-Native.app`; the whole surface contract
+is `CRAB_BUNDLE=dist/CrabScape.app ./scripts/native-surfaces-smoke.sh`, which proves a page-triggered
+file chooser and an HTTP auth challenge are visible, blocking and cancellable without supplying a file
+or credential.
 
 **Frames: `list_frames` and `frame_id`.** A tab's document may be a tree. `list_frames` (`read:page`)
 reports every frame CEF exposes, with an opaque `frame_id`, `parent_frame_id`, name, url, `is_main`

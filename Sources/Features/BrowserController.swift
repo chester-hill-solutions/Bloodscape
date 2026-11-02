@@ -441,6 +441,9 @@ public final class BrowserController {
     @ObservationIgnored public var relaunchApplication: ((URL) -> Void)?
     public var cooperationMessage: String?
     public private(set) var pendingSitePermissions: [SitePermissionNotice] = []
+    /// Bumped when an engine tab's pending native surfaces change. The value is not interesting; it
+    /// exists so SwiftUI re-renders a surface list that lives on the engine side of the seam.
+    public private(set) var nativeSurfaceRevision = 0
     private var keptAgentTabs: Set<SidebarItemID> = []
     private var personControlledAgentTabs: Set<SidebarItemID> = []
 
@@ -3199,7 +3202,7 @@ extension BrowserController {
         return context.itemID == itemID && context.sessionID == shared.sessionID
     }
 
-    private func validateAgentOperation(itemID: SidebarItemID? = nil, writing: Bool = false, allowDialog: Bool = false) throws {
+    private func validateAgentOperation(itemID: SidebarItemID? = nil, writing: Bool = false, allowSurface: Bool = false) throws {
         if let itemID, workspace.item(itemID) == nil { throw AgentActionError.noSuchItem(itemID) }
         if let context = AgentOperationContext.current {
             try cooperation.validate(context, itemID: itemID,
@@ -3212,9 +3215,24 @@ extension BrowserController {
                 throw CooperationError.takenOver
             }
         } else if cooperation.isPaused { throw CooperationError.paused }
-        if !allowDialog, let itemID, isAgentAccessible(itemID), let dialog = tabsByItem[itemID]?.pageDialogState?.dialog {
-            throw NativeControlError.dialogOpen(tabID: itemID, dialogID: dialog.id)
+        if !allowSurface, let itemID, isAgentAccessible(itemID), let surface = blockingSurface(itemID) {
+            if surface.kind.isDialog {
+                throw NativeControlError.dialogOpen(tabID: itemID, dialogID: surface.id)
+            }
+            throw NativeControlError.surfacePending(
+                tabID: itemID, surfaceID: surface.id, kind: surface.kind, owner: surface.owner
+            )
         }
+    }
+
+    /// The first surface that actually stops page work. `nil` also covers a backend that does not
+    /// report surfaces but still exposes the dialog-only projection, so an older engine cannot
+    /// quietly stop blocking work it cannot describe.
+    private func blockingSurface(_ itemID: SidebarItemID) -> EngineNativeSurface? {
+        guard let tab = tabsByItem[itemID] else { return nil }
+        let surfaces = tab.nativeSurfaces
+            ?? tab.pageDialogState?.dialog.map { [EngineNativeSurface($0)] }
+        return surfaces?.first(where: \.isBlocking)
     }
 
     private func didObserveAgentPage(_ itemID: SidebarItemID) throws {
@@ -3408,6 +3426,14 @@ extension BrowserController: EngineTabDelegate {
         guard let itemID = itemByTab[tab.id] else { return }
         tab.endProgrammaticInput()
         cooperation.documentChanged(itemID: itemID)
+    }
+
+    /// A dialog, file chooser, sign-in prompt or permission notice appeared or went away. The
+    /// revision is what makes a SwiftUI list of engine-side surfaces refresh; the surface itself is
+    /// read on demand so no page text is copied into observable UI state.
+    public func engineTab(_ tab: any EngineTab, didChangeSurfaces surfaces: [EngineNativeSurface]) {
+        guard itemByTab[tab.id] != nil else { return }
+        nativeSurfaceRevision &+= 1
     }
     /// The page reported a selection, or its clearance. Mapped to the item the tab is showing so the
     /// overlay can be drawn in the pane that owns it; a report for a tab nothing maps to is dropped.
@@ -5392,9 +5418,9 @@ extension BrowserController: AgentPageActing {
     ///
     /// Extracted so the two verbs cannot drift apart in *which* tab they consider actable — the failure
     /// that would make typing reach somewhere clicking could not.
-    private func agentActableTab(_ itemID: SidebarItemID, allowDialog: Bool = false) throws -> any EngineTab {
+    private func agentActableTab(_ itemID: SidebarItemID, allowSurface: Bool = false) throws -> any EngineTab {
         guard let item = workspace.item(itemID) else { throw AgentPageActionError.noSuchItem(itemID) }
-        try validateAgentOperation(itemID: itemID, writing: true, allowDialog: allowDialog)
+        try validateAgentOperation(itemID: itemID, writing: true, allowSurface: allowSurface)
         guard isAgentAccessible(itemID) else { throw AgentPageActionError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageActionError.notAPage(itemID) }
         // A tab with no browser is refused, not given one — the same decision the reads make, and for the
@@ -5506,9 +5532,35 @@ extension BrowserController: AgentPageActing {
 // MARK: - Native page controls
 
 extension BrowserController: AgentNativeControlling {
+    /// Person-owned, blocking surfaces across every live tab, for the cooperation panel. Non-blocking
+    /// permission notices stay in the settings list they already belong to; dialogs have their own
+    /// sheet and are not repeated here.
+    public var pendingNativeSurfaces: [NativeSurfaceNotice] {
+        _ = nativeSurfaceRevision
+        var notices: [NativeSurfaceNotice] = []
+        for (itemID, tab) in tabsByItem {
+            guard let surfaces = tab.nativeSurfaces else { continue }
+            let title = item(itemID)?.title ?? ""
+            for surface in surfaces where surface.owner == .person && surface.isBlocking {
+                notices.append(NativeSurfaceNotice(itemID: itemID, title: title, surface: surface))
+            }
+        }
+        return notices.sorted { $0.surface.id < $1.surface.id }
+    }
+
+    /// A person cancels a waiting chooser or sign-in prompt from the panel. Same path as the sheet's
+    /// Cancel button; kept here so both controls cannot drift.
+    @discardableResult
+    public func cancelPendingSurface(_ notice: NativeSurfaceNotice) -> Bool {
+        guard let tab = tabsByItem[notice.itemID],
+              tab.cancelNativeSurface(id: notice.surface.id) else { return false }
+        nativeSurfaceRevision &+= 1
+        return true
+    }
+
     public func agentPageDialog(itemID: SidebarItemID) throws -> EnginePageDialogState {
         guard workspace.item(itemID) != nil else { throw AgentPageReadError.noSuchItem(itemID) }
-        try validateAgentOperation(itemID: itemID, allowDialog: true)
+        try validateAgentOperation(itemID: itemID, allowSurface: true)
         guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         guard let state = tab.pageDialogState else { throw AgentPageActionError.unsupported }
@@ -5518,12 +5570,58 @@ extension BrowserController: AgentNativeControlling {
     }
 
     public func agentHandleDialog(itemID: SidebarItemID, dialogID: String, accept: Bool, promptText: String?) throws {
-        let tab = try agentActableTab(itemID, allowDialog: true)
+        let tab = try agentActableTab(itemID, allowSurface: true)
         guard let dialog = tab.pageDialogState?.dialog, dialog.id == dialogID else { throw NativeControlError.staleDialog(dialogID) }
         if let promptText, (promptText.utf8.count > 4_096 || dialog.kind != .prompt || !accept) { throw NativeControlError.invalidDialogResponse }
         guard tab.handlePageDialog(id: dialogID, accept: accept, promptText: promptText) else { throw NativeControlError.staleDialog(dialogID) }
         cooperation.documentChanged(itemID: itemID)
         reportAgentAction(tool: "handle_dialog", itemID: itemID, summary: accept ? "accepted a page dialog" : "dismissed a page dialog")
+    }
+
+    public func agentNativeSurfaces(itemID: SidebarItemID) throws -> [EngineNativeSurface] {
+        guard workspace.item(itemID) != nil else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID, allowSurface: true)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        let engine = tab.nativeSurfaces ?? tab.pageDialogState?.dialog.map { [EngineNativeSurface($0)] } ?? []
+        return engine + permissionSurfaces(itemID)
+    }
+
+    public func agentCancelNativeSurface(itemID: SidebarItemID, surfaceID: String) throws -> Bool {
+        let tab = try agentActableTab(itemID, allowSurface: true)
+        guard let surface = (tab.nativeSurfaces ?? []).first(where: { $0.id == surfaceID }) else {
+            throw NativeControlError.staleSurface(surfaceID)
+        }
+        guard surface.owner == .person, !surface.kind.isDialog else {
+            throw NativeControlError.notCancellable(surfaceID)
+        }
+        guard tab.cancelNativeSurface(id: surfaceID) else { throw NativeControlError.staleSurface(surfaceID) }
+        cooperation.documentChanged(itemID: itemID)
+        reportAgentAction(tool: "cancel_surface", itemID: itemID,
+            summary: "cancelled the person-owned \(surface.kind.label.lowercased())")
+        nativeSurfaceRevision &+= 1
+        return true
+    }
+
+    /// A site permission is a person-owned surface too, even though it is not raised by the engine's
+    /// dialog machinery: the request was dismissed until the person decides, so it is visible but not
+    /// blocking. Its id is a stable digest rather than the notice key, which names the profile.
+    private func permissionSurfaces(_ itemID: SidebarItemID) -> [EngineNativeSurface] {
+        pendingSitePermissions.filter { $0.itemID == itemID }.map { notice in
+            var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+            for byte in notice.id.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 0x0000_0100_0000_01b3
+            }
+            return EngineNativeSurface(
+                id: "ns_perm_" + String(hash, radix: 16),
+                kind: .permission,
+                owner: .person,
+                origin: notice.origin,
+                detail: notice.displayPermission,
+                isBlocking: false
+            )
+        }
     }
 
     public func agentSelectOption(itemID: SidebarItemID, frameID: String?, request: EngineSelectOptionRequest,
