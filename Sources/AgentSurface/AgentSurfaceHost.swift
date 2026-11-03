@@ -786,7 +786,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     sessionID: sessionID, readOnly: readOnly
                 )
             }
-            let encoded = try MCPToolWire.text(result)
+            // DEC-23: the call's identity on the wire is the same UUID the activity seam reported it
+            // under, stamped here — *after* the work finished — because `ToolResult` is a value: no
+            // parameter threads through `AgentPageActing` or any other seam, and the seam stays
+            // unchanged. Every result carries it, `run`'s included: a fifty-step run is still one
+            // call, and this is the id that says so.
+            var stamped = result
+            stamped.callID = activityID.uuidString
+            let encoded = try MCPToolWire.text(stamped)
             reportEnd(
                 tool: name, targetItemIDs: targets, sessionID: sessionID,
                 id: activityID, outcome: .allowed
@@ -924,13 +931,32 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
         let result: ToolResult
         do {
-            result = try dispatch(
+            // **FND-2's capture (DEC-9/DEC-18/DEC-21).** The before-half of the change diff is read
+            // here, around the dispatch, because the host already holds the page reader — the
+            // controller and `AgentPageActing` need no changes at all. A non-whitelisted tool, or a
+            // caller that asked for `diff:"none"`, takes no read at all: `.notRequested` is decided
+            // *before* the reader is touched, which is the difference between "zero reads" as a
+            // contract and "zero reads" as an implementation detail.
+            let capture = pageChangeCapture(name: name, arguments: arguments, state: state)
+            var dispatched = try dispatch(
                 name, arguments: arguments, state: state, as: grant, sessionID: sessionID
             )
+            dispatched = attachOutcomeAndChange(
+                to: dispatched, name: name, arguments: arguments, capture: capture
+            )
+            result = dispatched
         } catch {
             audit(name, arguments, outcome: error is NativeControlError ? .denied : .failed, transport: transport, state: state)
             throw error
         }
+        // **The audit mapping, decided explicitly (FND-2).** The envelope's `outcome.verified` does
+        // **not** participate in this decision: `allowed` records that the call *dispatched and
+        // returned* — the boundary's own fact — while the evidence level rides on the result, where
+        // the caller (and a later `crab trace`) reads it. A delivered-but-unverified action must not
+        // be recorded as `failed` (it did not fail; the call succeeded and the audit would lie about
+        // the boundary's decision), and there is no fourth audit value for "succeeded, unverified" —
+        // inventing one is A3's call, not this slice's. `denied` and `failed` keep their existing
+        // meanings on the throw paths above.
         audit(name, arguments, outcome: .allowed, transport: transport, state: state)
         return result
     }
@@ -2220,6 +2246,440 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return try blockingMainActorRead {
             try await pageActor.agentTypeText(itemID: itemID, handle: handle, text: text)
         }
+    }
+
+    // MARK: The change envelope (FND-2 — DEC-9, DEC-18, DEC-21, DEC-B13)
+
+    /// The verbs whose results carry `outcome` and `change` (WS-K's whitelist, DEC-18).
+    ///
+    /// `pageClick` is shared by `click` and `press_key`, so both are here and gain the fields
+    /// together; `click_at` uses a different payload and `.appState` provenance, and is here for the
+    /// same reason — giving `click` the envelope but not its point-addressed twin would widen an
+    /// asymmetry that already exists between them. `scroll` is deliberately absent: a viewport pan
+    /// moves no node, so a diff would be cost without content. Read tools are absent because they
+    /// deliver no input and have nothing to verify — an outcome on a read would be a vacuous claim
+    /// dressed as an observation.
+    private static let pageChangeTools: Set<String> = [
+        "click", "click_at", "type_text", "fill", "set_field", "press_key", "select_option", "handle_dialog",
+    ]
+
+    /// The fingerprint read's element bound (DEC-B2a): 120, fixed, and *not* the caller's to change.
+    ///
+    /// A diff that could be talked into reading more would be a diff whose cost the page controls,
+    /// and the caps exist precisely so an action's readback can never cost more than the read it
+    /// saves. Boxes are ignored at fingerprint time — only `role`, text and ordinal are compared —
+    /// because a re-layout is not a change a caller acts on.
+    private static let pageChangeFingerprintHandles = 120
+
+    /// DEC-9's settle budget: 400 ms total, polls spaced 50 ms apart, both reported through
+    /// `settled_ms` so the wait is a *measurement*, never a hidden sleep.
+    private static let pageChangeSettleBudgetMs = 400
+    private static let pageChangeSettleIntervalMs: Double = 50
+
+    /// DEC-9's caps, all of them contract: 20 added + 20 removed entries, 120 characters per
+    /// reported name, 4 096 bytes for the whole `change` payload.
+    ///
+    /// The key's text component is capped tighter — ``pageChangeKeyTextCap`` — than the name an
+    /// entry reports: the key is a *comparison* normal form, and two texts that agree on their first
+    /// 80 normalised characters are the same element as far as the diff is concerned. Exactly 20
+    /// added is **not** truncation (`EnginePageTextReportTests`' exact-fit rule); 21 is.
+    private static let pageChangeEntryCap = 20
+    private static let pageChangeNameCap = 120
+    private static let pageChangeKeyTextCap = 80
+    private static let pageChangeByteCap = 4_096
+
+    /// The unit separator (U+001F) joins a fingerprint key's fields. It cannot survive the
+    /// whitespace-collapse every text component goes through, so no element's role or text can
+    /// contain a forged separator and collide with another element's key.
+    private static let pageChangeKeySeparator = "\u{1F}"
+
+    /// What one whitelisted call needs to read the page around: the tab, and the frame the action
+    /// itself named.
+    ///
+    /// The frame rule is the honest limit of what the host can know: a frame-explicit verb
+    /// (`set_field`, `select_option`) diffs the frame it acted on, while a handle-addressed verb
+    /// resolves its frame inside the controller, which the host never sees — so it diffs the top
+    /// document, and a change confined to an un-named iframe is reported by `document_changed`
+    /// only when that frame's read is the one the caller asked for.
+    private struct PageChangeRequest {
+        var itemID: SidebarItemID
+        var frameID: String?
+    }
+
+    /// One read of a page's addressable surface, folded into the comparison form (DEC-B2a):
+    /// `role + separator + normalisedText(≤80) + separator + ordinal`, where the **ordinal counts
+    /// within the group of identical role+text**, not across the whole list.
+    ///
+    /// That choice of ordinal is what keeps an ordinary click inside the caps: if it counted across
+    /// the list, inserting a menu's five items would renumber every element below them and read as
+    /// dozens of additions — the "the key is wrong" stop-condition, hit by construction. With
+    /// within-group ordinals, a pure reorder of distinct elements changes *no* key at all, and three
+    /// identical rows losing their first reads as one removal, which is the truth.
+    private struct PageFingerprint {
+        struct Entry {
+            var key: String
+            var role: String
+            var name: String
+            var handle: String
+        }
+        /// The document's mutation generation as of this read (DEC-21) — what `document_changed`
+        /// compares and the settle loop polls.
+        var generation: Int
+        /// In document order, so `added`/`removed` read in the order a person would scan the page.
+        var entries: [Entry]
+    }
+
+    /// The before-half: the fingerprint plus the model's own record of the tab's address and title.
+    private struct PageChangeBaseline {
+        var request: PageChangeRequest
+        var fingerprint: PageFingerprint
+        var url: String?
+        var title: String
+    }
+
+    /// What the capture found, before the dispatch runs. The distinction is the contract:
+    /// `.notRequested` performed **zero** reads (non-whitelisted, or `diff:"none"`), `.unreadable`
+    /// tried and the page did not answer, and `.ready` holds the before-state a diff needs.
+    private enum PageChangeCapture {
+        case notRequested
+        case unreadable(String)
+        case ready(PageChangeBaseline)
+    }
+
+    /// Reads the before-half, around the whitelisted dispatch (DEC-9). Called *before* the action
+    /// runs, so the fingerprint it takes is the world the caller believed it was acting on.
+    ///
+    /// The read is best-effort on purpose: the action is the point, and a page that will not answer
+    /// a read must not fail a click that would otherwise land — the failure is reported on the
+    /// result (`outcome.evidence`) instead, where it reads as "no diff was taken" rather than as
+    /// "the click failed".
+    private func pageChangeCapture(
+        name: String, arguments: [String: String], state: AgentSurfaceState
+    ) -> PageChangeCapture {
+        guard Self.pageChangeTools.contains(name) else { return .notRequested }
+        // The catalogue normalised the mode in, so an absent `diff` is never seen here; this reads
+        // it defensively anyway because "zero reads" is a contract this function owns, not a
+        // side-effect of another layer having run.
+        guard (arguments["diff"] ?? "summary") != "none" else { return .notRequested }
+        guard let raw = arguments["tab_id"] else { return .notRequested }
+        let request = PageChangeRequest(itemID: SidebarItemID(rawValue: raw), frameID: arguments["frame_id"])
+        let item = state.workspace.item(request.itemID)
+        do {
+            let page = try readElementHandles(
+                itemID: request.itemID,
+                frameID: request.frameID,
+                scopeSelector: nil,
+                maxHandles: Self.pageChangeFingerprintHandles
+            )
+            return .ready(PageChangeBaseline(
+                request: request,
+                fingerprint: Self.fingerprint(of: page),
+                url: item?.url?.absoluteString,
+                title: item?.title ?? ""
+            ))
+        } catch {
+            return .unreadable(String(describing: error))
+        }
+    }
+
+    /// Folds one element read into its comparison form. Pure, and deliberately a `static` function
+    /// of nothing but the page's answer: the key rule is the diff's whole correctness, and it lives
+    /// in exactly one place.
+    private static func fingerprint(of page: AgentPageElements) -> PageFingerprint {
+        var ordinalWithinGroup: [String: Int] = [:]
+        var entries: [PageFingerprint.Entry] = []
+        entries.reserveCapacity(page.elements.count)
+        for element in page.elements {
+            let role = element.role
+            let name = normalisedPageChangeText(element.text, cappedAt: pageChangeNameCap)
+            let keyText = normalisedPageChangeText(element.text, cappedAt: pageChangeKeyTextCap)
+            let group = role + pageChangeKeySeparator + keyText + pageChangeKeySeparator
+            let ordinal = ordinalWithinGroup[group, default: 0]
+            ordinalWithinGroup[group] = ordinal + 1
+            entries.append(PageFingerprint.Entry(
+                key: group + String(ordinal),
+                role: role,
+                name: name,
+                handle: element.handle
+            ))
+        }
+        return PageFingerprint(generation: page.mutationGen, entries: entries)
+    }
+
+    /// Whitespace-collapsed text capped at `limit` characters. The page's own script collapses
+    /// whitespace too, but this is applied again rather than trusted: the fake readers in tests and
+    /// any future backend are not bound by the script's normal form, and a key built from
+    /// un-normalised text would silently split every element that renders its label across lines.
+    private static func normalisedPageChangeText(_ text: String, cappedAt limit: Int) -> String {
+        let collapsed = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.count > limit ? String(collapsed.prefix(limit)) : collapsed
+    }
+
+    /// Stamps `outcome` and `change` onto a whitelisted call's result, *after* the dispatch returned.
+    ///
+    /// This is the after-half of DEC-9: settle, re-read, diff against the baseline, then label. The
+    /// envelope's provenance rule — the most untrusted field *present* — is re-applied here because
+    /// a diff that names elements quotes the page: `click_at`'s and `handle_dialog`'s own payloads
+    /// are app state, but their results are relabelled `.pageContent` the moment a diff carries
+    /// page-authored names. An empty diff carries booleans and counts only, and relabels nothing.
+    private func attachOutcomeAndChange(
+        to result: ToolResult,
+        name: String,
+        arguments: [String: String],
+        capture: PageChangeCapture
+    ) -> ToolResult {
+        guard Self.pageChangeTools.contains(name) else { return result }
+        var stamped = result
+        switch capture {
+        case .notRequested:
+            // `diff:"none"`: zero reads were taken, so zero are claimed. The outcome still travels,
+            // because "delivered, nothing observed, nothing asked" is a coherent fact a caller
+            // chose — it must not be indistinguishable from a page that never answered.
+            stamped.outcome = ToolCallOutcome(
+                delivered: true,
+                changed: false,
+                verified: .none,
+                evidence: "No change evidence was requested (diff \"none\"), so none was taken."
+            )
+        case .unreadable(let reason):
+            stamped.outcome = ToolCallOutcome(
+                delivered: true,
+                changed: false,
+                verified: .none,
+                evidence: "The change read did not answer, so no diff was taken: \(reason)"
+            )
+        case .ready(let baseline):
+            // The after-read can fail even when the before-read answered — a page can wedge between
+            // the two — and a failed read must not be reported as a change (an empty fingerprint
+            // would read as "everything was removed"). It is reported as what it is: no diff taken.
+            guard case .read(let after, let elapsedMs, let settledNow) = settledFingerprint(for: baseline.request) else {
+                stamped.outcome = ToolCallOutcome(
+                    delivered: true,
+                    changed: false,
+                    verified: .none,
+                    evidence: "The page stopped answering between the action and the change read, so no diff was taken."
+                )
+                return stamped
+            }
+            let afterState = currentState()
+            let afterItem = afterState?.workspace.item(baseline.request.itemID)
+            let urlChanged = (afterItem?.url?.absoluteString) != baseline.url
+            let titleChanged = (afterItem?.title ?? "") != baseline.title
+            let documentChanged = after.generation != baseline.fingerprint.generation
+            let change = Self.pageChange(
+                from: baseline.fingerprint, to: after,
+                urlChanged: urlChanged, titleChanged: titleChanged,
+                documentChanged: documentChanged, settledMs: elapsedMs
+            )
+            stamped.change = change
+            stamped.outcome = ToolCallOutcome(
+                delivered: true,
+                changed: urlChanged || titleChanged || documentChanged
+                    || !change.added.isEmpty || !change.removed.isEmpty,
+                verified: Self.verification(
+                    urlChanged: urlChanged, documentChanged: documentChanged,
+                    added: !change.added.isEmpty, removed: !change.removed.isEmpty
+                ),
+                evidence: Self.evidence(
+                    urlChanged: urlChanged, titleChanged: titleChanged,
+                    documentChanged: documentChanged, change: change,
+                    fromGeneration: baseline.fingerprint.generation,
+                    toGeneration: after.generation,
+                    settled: settledNow
+                )
+            )
+            // The envelope's rule is the most untrusted field *present* (WS-K K3: ".pageContent
+            // when page text is present") — an empty diff carries booleans and counts only, so it
+            // does not relabel a result whose own payload is app state. The moment a diff names an
+            // element, it quotes the page, and `click_at`/`handle_dialog` results are relabelled
+            // however their own payloads read.
+            if !change.added.isEmpty || !change.removed.isEmpty {
+                stamped.provenance = Self.leastTrusted(stamped.provenance, .pageContent)
+            }
+            if documentChanged {
+                // WS-K: `document_changed` means every handle read *before* this call may be stale,
+                // and the caller must be told in the one field a person reads. The added entries'
+                // handles are fresh by construction — they came from the settled after-read.
+                stamped.note = (stamped.note.map { $0 + " " } ?? "")
+                    + "The page's DOM moved; handles from before this call may be stale — the added entries carry fresh ones."
+            }
+        }
+        return stamped
+    }
+
+    /// DEC-9's settle, run once the action has landed: poll the page's mutation generation until
+    /// two consecutive reads agree, or the 400 ms budget runs out.
+    ///
+    /// **Why poll at all** — the click has already returned, so surely the page has already reacted?
+    /// No: input delivery is not reaction. A page's `click` handler can be queued behind a
+    /// `setTimeout`, an XHR callback or a framework's next tick, so the first after-read can land
+    /// *before* the mutation it exists to catch. The settle loop is the guard, and its cost is the
+    /// reason it is bounded and reported rather than silently slept: `settled_ms` is a measurement
+    /// a caller can weigh, not a delay it has to discover.
+    ///
+    /// The fingerprint returned is the **last read taken** — the confirming read, not the first —
+    /// because a mutation that lands between two reads with an unchanged generation (a
+    /// visibility-only attribute change, which the observer deliberately does not see, DEC-21) is
+    /// still caught by the element walk that rides with it.
+    private enum SettledRead {
+        /// The page did not answer even once after the action; the caller is told, not diffed
+        /// against nothing.
+        case unreadable
+        case read(fingerprint: PageFingerprint, elapsedMs: Int, settled: Bool)
+    }
+
+    private func settledFingerprint(for request: PageChangeRequest) -> SettledRead {
+        // Uptime rather than `Date()`: a settle budget is a duration, and a wall clock that jumps
+        // under NTP must not be able to shorten or lengthen one.
+        let started = DispatchTime.now().uptimeNanoseconds
+        func elapsedMs() -> Int {
+            Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+        }
+        func read() throws -> PageFingerprint {
+            let page = try readElementHandles(
+                itemID: request.itemID,
+                frameID: request.frameID,
+                scopeSelector: nil,
+                maxHandles: Self.pageChangeFingerprintHandles
+            )
+            return Self.fingerprint(of: page)
+        }
+        guard var last = try? read() else { return .unreadable }
+        while true {
+            if elapsedMs() >= Self.pageChangeSettleBudgetMs {
+                return .read(fingerprint: last, elapsedMs: elapsedMs(), settled: false)
+            }
+            // The interval is bounded by construction — the budget check above caps how many times
+            // this sleep can run — so this is the "bounded, reported wait" DEC-9 names, never a
+            // bare sleep: every millisecond of it lands in `settled_ms` on the result.
+            Thread.sleep(forTimeInterval: Self.pageChangeSettleIntervalMs / 1_000)
+            guard let next = try? read() else { return .read(fingerprint: last, elapsedMs: elapsedMs(), settled: false) }
+            if next.generation == last.generation {
+                return .read(fingerprint: next, elapsedMs: elapsedMs(), settled: true)
+            }
+            last = next
+        }
+    }
+
+    /// The strongest evidence the diff obtained (DEC-B13). A **level**, chosen by what was actually
+    /// observed: a navigation commit is stronger than any in-page observation, a moved DOM is the
+    /// weakest *positive* verification, and "the reads answered but nothing moved" is `none` —
+    /// nothing was verified, and saying otherwise would license a caller to skip the read it needs.
+    /// `server` exists in the vocabulary for a slice that can observe it and is never claimed here.
+    private static func verification(
+        urlChanged: Bool, documentChanged: Bool, added: Bool, removed: Bool
+    ) -> ToolCallOutcome.Verification {
+        if urlChanged { return .navigation }
+        if documentChanged || added || removed { return .dom }
+        return .none
+    }
+
+    /// Our one-line account of where the outcome's claims came from. Ours only — counts, levels and
+    /// generations, never page text — for the same reason `note` never carries it.
+    private static func evidence(
+        urlChanged: Bool,
+        titleChanged: Bool,
+        documentChanged: Bool,
+        change: PageChange,
+        fromGeneration: Int,
+        toGeneration: Int,
+        settled: Bool
+    ) -> String {
+        var parts: [String] = []
+        if urlChanged { parts.append("the tab's recorded address changed") }
+        if titleChanged { parts.append("the tab's recorded title changed") }
+        if documentChanged {
+            parts.append("the page's mutation generation moved (\(fromGeneration) → \(toGeneration))")
+        }
+        if !change.added.isEmpty || !change.removed.isEmpty {
+            parts.append("the element fingerprint moved (+\(change.counts.added) −\(change.counts.removed))")
+        }
+        if parts.isEmpty {
+            parts.append("the reads after the action observed no movement")
+        }
+        parts.append(settled
+            ? "settled in \(change.settledMs) ms"
+            : "still moving when the \(pageChangeSettleBudgetMs) ms settle budget ran out; the diff reflects the last read")
+        return parts.joined(separator: "; ") + "."
+    }
+
+    /// The diff itself, pure: two fingerprints in, a capped `change` out. Keys are compared, never
+    /// handles, so a re-render that mints new handles for the same elements reports as
+    /// `document_changed` alone rather than as a page full of phantom edits.
+    private static func pageChange(
+        from before: PageFingerprint,
+        to after: PageFingerprint,
+        urlChanged: Bool,
+        titleChanged: Bool,
+        documentChanged: Bool,
+        settledMs: Int
+    ) -> PageChange {
+        let beforeKeys = Set(before.entries.map(\.key))
+        let afterKeys = Set(after.entries.map(\.key))
+        let addedAll = after.entries.filter { !beforeKeys.contains($0.key) }
+        let removedAll = before.entries.filter { !afterKeys.contains($0.key) }
+
+        // The count caps first; `counts` below reports the true totals either way, so a capped list
+        // is a known prefix rather than a short page.
+        var added = Array(addedAll.prefix(pageChangeEntryCap))
+        var removed = Array(removedAll.prefix(pageChangeEntryCap))
+        var truncated = added.count < addedAll.count || removed.count < removedAll.count
+
+        // Then the byte cap, which can bind before the count caps do: twenty 120-character names
+        // plus their handles is already more than 4 kB of JSON. Entries come off the end of the
+        // longer list, so what survives is a prefix of what a person would scan first, and the
+        // drop is flagged exactly like a count-cap cut. An exact 4 096-byte fit is **not**
+        // truncation — the repo's exact-fit rule — so this loop only runs past the boundary.
+        func encodedBytes() -> Int {
+            encodedPageChange(added: added, removed: removed, urlChanged: urlChanged,
+                              titleChanged: titleChanged, documentChanged: documentChanged,
+                              countsAdded: addedAll.count, countsRemoved: removedAll.count,
+                              truncated: truncated, settledMs: settledMs).utf8.count
+        }
+        while encodedBytes() > pageChangeByteCap, !(added.isEmpty && removed.isEmpty) {
+            if added.count >= removed.count { added.removeLast() } else { removed.removeLast() }
+            truncated = true
+        }
+
+        return PageChange(
+            urlChanged: urlChanged,
+            titleChanged: titleChanged,
+            documentChanged: documentChanged,
+            added: added.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            removed: removed.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            counts: PageChange.Counts(added: addedAll.count, removed: removedAll.count),
+            truncated: truncated,
+            settledMs: settledMs
+        )
+    }
+
+    /// Encodes a `change` exactly as it will appear on the wire, so the byte cap measures the real
+    /// payload rather than an approximation of it. Failure falls back to an empty object, which is
+    /// under every cap, exactly as ``encode(_:)`` behaves for every other payload.
+    private static func encodedPageChange(
+        added: [PageFingerprint.Entry],
+        removed: [PageFingerprint.Entry],
+        urlChanged: Bool,
+        titleChanged: Bool,
+        documentChanged: Bool,
+        countsAdded: Int,
+        countsRemoved: Int,
+        truncated: Bool,
+        settledMs: Int
+    ) -> String {
+        encode(PageChange(
+            urlChanged: urlChanged,
+            titleChanged: titleChanged,
+            documentChanged: documentChanged,
+            added: added.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            removed: removed.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            counts: PageChange.Counts(added: countsAdded, removed: countsRemoved),
+            truncated: truncated,
+            settledMs: settledMs
+        ))
     }
 
     /// FND-1's executor: the steps of one `run`, in order, in-band.

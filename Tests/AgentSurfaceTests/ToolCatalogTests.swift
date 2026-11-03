@@ -810,11 +810,11 @@ final class ToolCatalogTests: XCTestCase {
 
         XCTAssertEqual(
             ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1", "click_count": "1"]),
-            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "1"])
+            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "1", "diff": "summary"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1", "click_count": "2"]),
-            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "2"]),
+            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "2", "diff": "summary"]),
             "a double click is the largest count this pass supports"
         )
         XCTAssertEqual(
@@ -824,8 +824,8 @@ final class ToolCatalogTests: XCTestCase {
         )
         XCTAssertEqual(
             ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1"]),
-            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "1"]),
-            "an absent click count normalises to a single click"
+            .success(["tab_id": "si_1", "handle": "eh_1", "click_count": "1", "diff": "summary"]),
+            "an absent click count normalises to a single click, and an absent diff mode to the bounded summary diff"
         )
         XCTAssertEqual(
             ToolCatalog.validate("click", arguments: ["tab_id": "si_1", "handle": "eh_1", "click_count": "twice"]),
@@ -835,6 +835,71 @@ final class ToolCatalogTests: XCTestCase {
     }
 
     // MARK: The element handle — the `eh_` prefix the addressable model requires
+
+    /// The `diff` argument (DEC-9): declared by exactly the page-action whitelist (WS-K, DEC-18) and
+    /// by nothing else, with the schema's enum and default agreeing with the validator's. The
+    /// negative half is the load-bearing one — `scroll` and `element_at_point` are the two nearest
+    /// neighbours that must **not** carry it, and a descriptor that quietly grew the argument would
+    /// advertise a diff the host never takes.
+    func testTheDiffArgumentIsDeclaredByExactlyTheChangeWhitelist() throws {
+        let whitelist: Set<String> = [
+            "click", "click_at", "type_text", "fill", "set_field", "press_key", "select_option", "handle_dialog",
+        ]
+        for descriptor in ToolCatalog.all {
+            let properties = try schemaProperties(descriptor)
+            let declares = properties["diff"] as? [String: Any]
+            if whitelist.contains(descriptor.name) {
+                let diff = try XCTUnwrap(declares, "\(descriptor.name) is on the change whitelist and must declare diff")
+                XCTAssertEqual(diff["type"] as? String, "string")
+                XCTAssertEqual(diff["enum"] as? [String], ["none", "summary", "full"])
+                XCTAssertEqual(diff["default"] as? String, "summary",
+                               "the schema's default must be the validator's, or tools/list is a lie")
+            } else {
+                XCTAssertNil(declares, "\(descriptor.name) is not on the change whitelist and must not declare diff")
+            }
+        }
+        // The two nearest non-members, named so a failure reads as the boundary moving:
+        XCTAssertFalse(whitelist.contains("scroll"), "a viewport pan moves no node")
+        XCTAssertFalse(whitelist.contains("element_at_point"), "a read delivers no input and verifies nothing")
+    }
+
+    /// The mode is validated, not just declared: an unknown value is refused by name, every
+    /// whitelisted tool normalises an absent mode to `summary`, and the modes survive normalisation
+    /// verbatim. `handle_dialog` and `select_option` are covered here because their host paths run
+    /// through `performAction`, which the fake-reader tests cannot drive.
+    func testDiffModesValidateAndNormaliseOnEveryWhitelistedTool() throws {
+        let happyPath: [String: [String: String]] = [
+            "click": ["tab_id": "si_1", "handle": "eh_1"],
+            "type_text": ["tab_id": "si_1", "handle": "eh_1", "text": "x"],
+            "fill": ["tab_id": "si_1", "handle": "eh_1", "text": "x"],
+            "press_key": ["tab_id": "si_1", "handle": "eh_1", "key": "Enter"],
+            "set_field": ["tab_id": "si_1", "selector": "#a", "value": "v"],
+            "select_option": ["tab_id": "si_1", "selector": "#s", "value": "b"],
+            "handle_dialog": ["tab_id": "si_1", "dialog_id": "dlg_1", "accept": "true"],
+            "click_at": ["tab_id": "si_1", "x": "1", "y": "1"],
+        ]
+        for (tool, arguments) in happyPath {
+            guard case .success(let normalised) = ToolCatalog.validate(tool, arguments: arguments) else {
+                return XCTFail("\(tool) must accept its happy path")
+            }
+            XCTAssertEqual(normalised["diff"], "summary", "\(tool) normalises an absent mode to the default")
+            for mode in ["none", "summary", "full"] {
+                var withMode = arguments
+                withMode["diff"] = mode
+                guard case .success(let chosen) = ToolCatalog.validate(tool, arguments: withMode) else {
+                    return XCTFail("\(tool) must accept diff \(mode)")
+                }
+                XCTAssertEqual(chosen["diff"], mode)
+            }
+            var bad = arguments
+            bad["diff"] = "verbose"
+            XCTAssertEqual(
+                ToolCatalog.validate(tool, arguments: bad),
+                .failure(.unknownValue("diff", "verbose")),
+                "\(tool) must refuse a mode outside the enum, naming the field"
+            )
+        }
+    }
 
     /// The handle argument of `click`/`type_text` accepts the `eh_` shape the element script writes and
     /// refuses the *other* kinds of id. Refusing with `.notAnID` — rather than looking the value up and
@@ -869,7 +934,7 @@ final class ToolCatalogTests: XCTestCase {
     func testTypeTextKeepsItsTextVerbatimAndRefusesOnlyAnEmptyOne() {
         XCTAssertEqual(
             ToolCatalog.validate("type_text", arguments: ["tab_id": "si_1", "handle": "eh_1", "text": "  a b  "]),
-            .success(["tab_id": "si_1", "handle": "eh_1", "text": "  a b  "]),
+            .success(["tab_id": "si_1", "handle": "eh_1", "text": "  a b  ", "diff": "summary"]),
             "whitespace is content here; trimming would type something the caller did not ask for"
         )
         XCTAssertEqual(

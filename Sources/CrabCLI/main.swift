@@ -351,6 +351,13 @@ func printToolResult(_ text: String, isError: Bool, json: Bool) {
         print(text)
     } else {
         print(ToolOutput.payload(from: text))
+        // The change envelope rides at the top level, where the payload printer cannot see it
+        // (DEC-18's consequence): without this line, `call_id`/`outcome`/`change` are invisible to
+        // a person and exist only for `--json`. On stderr, beside the note, so a pipe still
+        // carries only the payload.
+        if let summary = ToolOutput.summary(from: text) {
+            FileHandle.standardError.write(Data((summary + "\n").utf8))
+        }
         if let note = ToolOutput.note(from: text) {
             FileHandle.standardError.write(Data((note + "\n").utf8))
         }

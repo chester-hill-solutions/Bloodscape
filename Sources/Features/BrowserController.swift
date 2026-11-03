@@ -4849,7 +4849,9 @@ extension BrowserController: AgentPageReading {
                 handleFrames.removeValue(forKey: element.handle)
             }
         }
-        return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated)
+        // `mutationGen` passes through untouched: the page reported it, this seam's job is scope and
+        // authority, and the change diff above compares what the page said, not a value we derived.
+        return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated, mutationGen: handles.mutationGen)
     }
 
     /// Outlines the tab's top document.

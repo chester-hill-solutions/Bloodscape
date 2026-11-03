@@ -630,4 +630,28 @@ struct RunToolTests {
         #expect(reporter.ends.count == 1)
         #expect(reporter.ends.first?.tool == "run")
     }
+
+    /// FND-2's envelope discipline, applied to `run`: the run's own result carries the `call_id`
+    /// (a fifty-step run is still one call, and the id that says so is stamped in `call`, after
+    /// `perform`), but **no** `change` and **no** `outcome` — `run` is not on the whitelist, and a
+    /// run-level diff would be a lie about which step moved what. Steps' own results ride inside
+    /// `data`, where each step's tool decides what to report.
+    @Test("run's result carries call_id and no change or outcome of its own")
+    func runCarriesCallIDAndNoChangeEnvelope() async throws {
+        let (state, _) = makeState()
+        let host = makeHost(state: state, in: makeDirectory())
+        let steps = try stepsJSON(tool: "list_tabs", arguments: [:])
+
+        let reply = try await call(host, "run", ["steps": steps])
+        let outer = try #require(
+            try JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
+        )
+
+        let callID = try #require(outer["call_id"] as? String)
+        #expect(!callID.isEmpty, "the run carries the same identity its activity row reported")
+        #expect(UUID(uuidString: callID) != nil, "it is the activity UUID, not a tool-level token")
+
+        #expect(outer["change"] == nil, "run is not on the change whitelist; a run-level diff would misattribute every step's effect")
+        #expect(outer["outcome"] == nil, "delivered/changed/verified are per-action facts; a run that only carried reads has none")
+    }
 }

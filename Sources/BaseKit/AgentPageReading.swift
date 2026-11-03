@@ -99,10 +99,21 @@ public struct AgentPageElements: Sendable, Equatable {
     /// Whether the page had more addressable elements than the bound allowed, so `elements` is a
     /// **prefix**.
     public var isTruncated: Bool
+    /// The document's mutation generation as of this read (DEC-21) — the counter the page's own
+    /// observer increments per child-list/text mutation batch.
+    ///
+    /// Carried here because this value type is the one read *result* every consumer sees: the change
+    /// diff compares it across an action and the settle loop polls it, and `documentVersion` cannot
+    /// do either (it moves only on the navigation-start edge, so an SPA re-render leaves it flat).
+    /// Per-document, so it is compared for inequality, never magnitude. Defaulted so existing
+    /// constructors — including backends that cannot report it — are unchanged, and `0` reads as
+    /// "a document that never moved".
+    public var mutationGen: Int
 
-    public init(elements: [EngineElementHandles.Element], isTruncated: Bool) {
+    public init(elements: [EngineElementHandles.Element], isTruncated: Bool, mutationGen: Int = 0) {
         self.elements = elements
         self.isTruncated = isTruncated
+        self.mutationGen = mutationGen
     }
 }
 
