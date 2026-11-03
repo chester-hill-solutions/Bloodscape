@@ -4875,6 +4875,83 @@ extension BrowserController: AgentPageReading {
         return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated, mutationGen: handles.mutationGen)
     }
 
+    /// Reads one table's data rows from a tab's page.
+    ///
+    /// The same scope rule, kind check, frame check and "a read will not create a browser" decision as
+    /// the reads above — none of them depends on whether the answer is prose, structure, a list of
+    /// elements or a table's rows — plus the two refusals only a table read can produce: the selector
+    /// matched no table, and the selector matched something that is not a table. Both are thrown rather
+    /// than reported as an empty table, because an empty table reads as "this table has no rows", which
+    /// sends a caller looking in the wrong place.
+    ///
+    /// The paging cursor is the engine's, passed through untouched. `nextOffset` is where the *page's
+    /// script* stopped, and this seam has no business recomputing it: the script stops early when its
+    /// byte budget runs out, so `offset + limit` would skip rows exactly when the answer was large.
+    ///
+    /// Row handles are registered in `handleFrames` exactly as element handles are, so a `click` on a
+    /// handle from a sub-frame re-enters that frame instead of the top document.
+    public func agentPageTable(
+        itemID: SidebarItemID,
+        query: EngineTableQuery,
+        timeout: Duration
+    ) async throws -> AgentTable {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        try validateReadFrame(query.frameID, tab: tab)
+
+        let documentVersion = tab.documentVersion
+        guard let read = await tab.requestTable(query, timeout: timeout) else {
+            try validateAgentOperation(itemID: itemID)
+            markPageReadTimedOut(itemID)
+            throw AgentPageReadError.timedOut(itemID)
+        }
+        let table: EngineTable
+        switch read {
+        case .table(let value):
+            table = value
+        case .unsupported:
+            throw AgentPageReadError.unsupported
+        }
+        // The page's three refusals, in the vocabulary the caller repairs against. A selector the page
+        // refused is named as whichever one the caller sent — the row filter first, because a table
+        // selector that parsed is the common case and the row filter is the extra one — and an absent
+        // selector is reported as absent rather than as an empty string a caller might read as "none".
+        switch table.status {
+        case .invalidSelector:
+            throw AgentPageReadError.invalidSelector(query.rowSelector ?? query.selector ?? "")
+        case .noSuchTable:
+            throw AgentPageReadError.noSuchTable(query.selector ?? "")
+        case .notATable:
+            throw AgentPageReadError.notATable(query.selector ?? "")
+        case .ok:
+            break
+        }
+
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
+        // Remember which document each row handle came from, so `click` can re-enter it. A top-frame
+        // handle has no entry and resolves to the main frame, exactly as an element handle does.
+        for row in table.rowHandles {
+            if let frame = row.frameID {
+                handleFrames[row.handle] = frame
+            } else {
+                handleFrames.removeValue(forKey: row.handle)
+            }
+        }
+        return AgentTable(
+            headers: table.headers,
+            rows: table.rows,
+            rowCount: table.rowCount,
+            nextOffset: table.nextOffset,
+            mutationGen: table.mutationGen,
+            isTruncated: table.isTruncated,
+            rowHandles: table.rowHandles
+        )
+    }
+
     /// Outlines the tab's top document.
     ///
     /// The same scope rule, kind check and "a read will not create a browser" decision as the three

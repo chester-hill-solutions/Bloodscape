@@ -177,6 +177,24 @@ public protocol EngineTab: AnyObject, Identifiable {
         timeout: Duration
     ) async -> EngineElementRead?
 
+    /// A bounded page of one table's data rows, or `nil` if the page did not answer.
+    ///
+    /// The row-aware read that makes a table a table rather than a list of selectors: a caller that
+    /// describes rows by position (`tr:nth-child(n+1)`) cannot express "the data rows", because a
+    /// `tfoot` row is the first child of *its* parent too (`FIELD-NOTES-12.md` §4). This read answers
+    /// the question the selector could not: a data row is a `tr` whose parent is the table's own
+    /// `tbody`, so a footer total, a header row and a nested table's rows are never returned as data.
+    ///
+    /// Same inversion, channel and nonce discipline as the other reads — a script makes the page report
+    /// itself and the report returns over the console channel the engine owns — and the same bounding
+    /// rule: the **script** stops walking and says so, because the answer is JSON and a JSON body cut in
+    /// transit is not JSON. `EngineTableQuery` carries the frame, the table, the row filter, the offset
+    /// and the limit together; `EngineTable.nextOffset` is the only honest way to ask for the next page.
+    ///
+    /// `nil` means the page did not answer. `.unsupported` is a **capability** answer: the backend
+    /// cannot read tables at all, which a caller repairs by not asking rather than by waiting.
+    func requestTable(_ query: EngineTableQuery, timeout: Duration) async -> EngineTableRead?
+
     /// The page's current addressable box for **one** element handle, or `nil` if it could not be read.
     ///
     /// This exists for exactly one caller and one moment: `click`/`type_text` re-derive an element's
@@ -522,6 +540,15 @@ extension EngineTab {
         _ query: EngineElementQuery,
         timeout: Duration
     ) async -> EngineElementRead? { nil }
+
+    /// Default: **this backend cannot read tables**, and says so with `nil`.
+    ///
+    /// A default rather than a requirement, for the same reason every read above has one: a backend
+    /// with no way to answer should not have to write a method that lies, and every existing conformer —
+    /// including the test doubles — keeps compiling while being honest about what it can do. The CEF
+    /// backend overrides it; see `CefEngineTab`. A caller must treat `nil` as "the page did not answer"
+    /// and `.unsupported` as "this backend cannot", which are different repairs.
+    public func requestTable(_ query: EngineTableQuery, timeout: Duration) async -> EngineTableRead? { nil }
 
     public func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {
         guard frameID == nil else { return nil }

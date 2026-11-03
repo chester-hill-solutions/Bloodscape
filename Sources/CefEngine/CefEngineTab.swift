@@ -287,6 +287,42 @@ final class CefEngineTab: EngineTab {
         ))
     }
 
+    /// One table's data rows, by asking the page to report them.
+    ///
+    /// The same inverted direction as the reads above — the page *pushes* its report back through the
+    /// console channel and this waits for it — and the same bounding rule: the script stops walking at
+    /// `query.limit` rows or `query.maxBytes` of JSON and says so, because a JSON body cut in transit is
+    /// not JSON. Everything about the exchange that is not the script — the nonce, the timeout, the entry
+    /// a late report must not find — belongs to ``CefTableRelay``.
+    ///
+    /// A zero limit is a caller that asked for nothing and gets exactly that, checked *before* the relay
+    /// is told to expect anything so this early return cannot leave an entry nothing will wait on.
+    func requestTable(_ query: EngineTableQuery, timeout: Duration) async -> EngineTableRead? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
+        guard query.limit > 0 else {
+            return .table(EngineTable(headers: [], rows: [], rowCount: 0, nextOffset: 0))
+        }
+
+        let nonce = UUID().uuidString
+        CefTableRelay.shared.expect(nonce, from: id)
+        // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
+        evaluateJavaScript(CefInjectedScripts.tableScript(nonce: nonce, query: query), frameID: query.frameID)
+        guard let table = await CefTableRelay.shared.wait(for: nonce, timeout: timeout) else {
+            return nil
+        }
+        // Stamp the frame on every row handle, exactly as `requestElementHandles` stamps element
+        // handles: the script cannot know CEF's frame id, and a handle without it makes a click
+        // re-enter the top document instead of the frame the row lives in.
+        guard let frameID = query.frameID, !table.rowHandles.isEmpty else { return .table(table) }
+        var stamped = table
+        stamped.rowHandles = table.rowHandles.map { row in
+            var row = row
+            row.frameID = frameID
+            return row
+        }
+        return .table(stamped)
+    }
+
     /// One element's current box, by asking the page to measure it.
     ///
     /// The same inverted direction as the reads above — the page *pushes* its answer back through the
@@ -892,6 +928,7 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineFieldWriteReport.sentinel,
                 EngineSelectOptionReport.sentinel,
                 EngineFrameOffsetReport.sentinel,
+                EngineTableReport.sentinel,
             ]
         ) else { return }
 
@@ -932,6 +969,12 @@ extension CefEngineTab: CefBrowserDelegate {
         case EngineFrameOffsetReport.sentinel:
             if let report = EngineFrameOffsetReport.decode(frame) {
                 CefFrameOffsetRelay.shared.deliver(report, from: id)
+            }
+        case EngineTableReport.sentinel:
+            // No coordinate transform: a table's cells carry no geometry, and the row handles are
+            // resolved by the page's own registry rather than by a point.
+            if let report = EngineTableReport.decode(frame) {
+                CefTableRelay.shared.deliver(report, from: id)
             }
         default:
             break

@@ -306,6 +306,17 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "read_table",
+            title: "Read a table's rows",
+            summary: "One table's data rows, as a matrix of cells with headers and a paging cursor: rows are the `tr`s inside the table's own `tbody`, so a `<tfoot>` total or a `<thead>` row is never returned as data. Continue with the result's next_offset rather than offset+limit, and pass include_row_handles to get one eh_* handle per returned row.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"selector":{"type":"string","description":"Optional CSS selector for the table; omit to read the document's first table. Matched with the page's own `querySelector`, so the first match wins. A selector that matches nothing and one that matches a non-table are refused as different facts, never as an empty table."},"row_selector":{"type":"string","description":"Optional CSS selector matched against each data row with `Element.matches`, not used to search the document — so a positional selector like `:nth-child(2)` can only name a row inside the table body, never a footer row."},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0,"description":"Zero-based index of the first data row to return. Pass the previous result's next_offset to continue; it always lands on a row start."},"limit":{"type":"integer","minimum":1,"maximum":500,"default":100,"description":"How many data rows to return. The result says when more remain."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"include_row_handles":{"type":"boolean","default":false,"description":"Return one eh_* handle per returned row, aligned with rows, so a row can be clicked. Handles are stable only while the page's DOM is unchanged."}},"required":["tab_id"]}"#,
+            // The headers, the cell text and the spans are all the page's own — a table is a thing a
+            // page wrote — so the payload is page content in exactly the sense the text read is
+            // (`AGENT-SURFACE.md` §11). `row_count`/`next_offset`/`truncated` are ours and ride beside
+            // it, as they do in every other read.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "get_dialog",
             title: "Read a page dialog",
             summary: "Read a pending alert, confirm, prompt or before-unload dialog without executing page script. Returns its opaque dialog ID and page-authored content, or dialog:null. Resolving requires handle_dialog and current tab control. Use get_surfaces for the full list, including person-owned file, sign-in and permission surfaces.",
@@ -772,6 +783,35 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "read_table":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // The row window is normalised in even when the caller omitted it, so nothing
+                    // downstream has to know what "absent" means — the same rule as every other tool
+                    // with a defaulted argument. Offset and limit have their own ranges: a row index
+                    // and a page size are neither the byte budget `get_page_text` takes nor the counts
+                    // the other reads take.
+                    optionalTableOffset(arguments["offset"]).flatMap { offset in
+                        optionalTableLimit(arguments["limit"]).flatMap { limit in
+                            optionalBool("include_row_handles", arguments["include_row_handles"]).flatMap { handles in
+                                optionalSelector("selector", arguments["selector"]).flatMap { selector in
+                                    optionalSelector("row_selector", arguments["row_selector"]).map { rowSelector in
+                                        var fields = [
+                                            "tab_id": id,
+                                            "offset": String(offset),
+                                            "limit": String(limit),
+                                            "include_row_handles": handles ?? "false",
+                                        ]
+                                        if let selector { fields["selector"] = selector }
+                                        if let rowSelector { fields["row_selector"] = rowSelector }
+                                        return addFrame(arguments["frame_id"], to: fields)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
         case "get_dialog":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).map { ["tab_id": $0] }
 
@@ -1084,6 +1124,22 @@ public enum ToolCatalog {
     /// the script now writes `eh_<n>`; the prefix is what turns "you passed a tab id" into a refusal the
     /// caller can act on rather than a lookup that finds nothing.
     private static let elementHandlePrefix = "eh_"
+
+    /// How many rows `read_table` returns by default, and the ceiling it accepts.
+    ///
+    /// A **count of rows**, which is neither a byte budget nor a node budget: it is the paging window the
+    /// caller asked for. 100 rows is a page a person can read and a JSON body that stays comfortably
+    /// under the read's own byte cap; 500 is the ceiling past which a caller is not reading a table but
+    /// draining one, and `next_offset` is the mechanism for that rather than a bigger window. The schema
+    /// advertises the same range and default, and `ToolCatalogTests` asserts the two agree — a silent
+    /// disagreement would make `tools/list` a lie about the contract it publishes.
+    private static let tableRowRange = 1...500
+    private static let defaultTableRows = 100
+
+    /// The row index `read_table` accepts. Zero is the first data row; the ceiling is a refusal rather
+    /// than a walk, because a caller asking for row one million is looping on arithmetic, not reading a
+    /// table. The schema advertises the same range, so the promise and the enforcement are one number.
+    private static let tableOffsetRange = 0...1_000_000
 
     private static let limitRange = 1...200
     /// Chosen to match the `default` advertised in the `limit` schema, and asserted equal by
@@ -1595,6 +1651,44 @@ public enum ToolCatalog {
             return .failure(.outOfRange("max_handles", number, elementHandleRange))
         }
         return .success(number)
+    }
+
+    /// The `offset` argument of `read_table`, defaulting to the first data row.
+    ///
+    /// Its own helper for the reason the budgets have theirs: the range is `0...1_000_000`, not any of
+    /// the count or byte ranges, and the failure has to name that range at the moment a caller is fixing
+    /// the call. An absent offset normalises to `0` so nothing downstream has to interpret "absent".
+    private static func optionalTableOffset(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(0) }
+        guard let number = Int(value) else { return .failure(.unknownValue("offset", value)) }
+        guard tableOffsetRange.contains(number) else {
+            return .failure(.outOfRange("offset", number, tableOffsetRange))
+        }
+        return .success(number)
+    }
+
+    /// The `limit` argument of `read_table`, which is a **row count** and not a byte budget.
+    ///
+    /// A separate helper rather than a parameter on `optionalLimit` for the same reason the other counts
+    /// have one: the ranges differ, and the failure has to name the range it actually enforced.
+    private static func optionalTableLimit(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultTableRows) }
+        guard let number = Int(value) else { return .failure(.unknownValue("limit", value)) }
+        guard tableRowRange.contains(number) else {
+            return .failure(.outOfRange("limit", number, tableRowRange))
+        }
+        return .success(number)
+    }
+
+    /// An **optional** selector, validated by the same cap every required one uses.
+    ///
+    /// `get_element_handles` inlines the presence check because it has one selector; `read_table` has
+    /// two, and a second inline copy of "trim, then cap at `selectorByteLimit`" is exactly the drift the
+    /// single cap exists to prevent. Absent and whitespace-only both mean "no selector", which is a
+    /// different fact from a selector that matches nothing.
+    private static func optionalSelector(_ field: String, _ raw: String?) -> Result<String?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        return requireSelector(field, value).map { $0 }
     }
 
     /// The `max_pixel_size` argument of `screenshot`, defaulting to 1 200.

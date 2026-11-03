@@ -266,6 +266,61 @@ final class FakeEngineTab: EngineTab {
     /// The selector scopes the controller asked for, in order.
     private(set) var requestedHandleScopes: [String?] = []
 
+    /// What this page reports when one table is read, or `nil` for a page that never answers.
+    ///
+    /// `nil` by default for the same reason the reads above are: a fake that answered by default would
+    /// make "the table read worked" untestable against "the read was never attempted".
+    var table: EngineTable?
+    /// The queries the controller asked for, in order — the table read's counterpart of
+    /// ``requestedHandleBudgets``, proving the offset, the limit and both selectors reached the engine.
+    private(set) var requestedTableQueries: [EngineTableQuery] = []
+
+    /// Reads the fake page's table, reproducing the engine's **paging** and nothing else.
+    ///
+    /// Paging is reproduced here on purpose, unlike the truncation the other reads leave to the page's
+    /// script: `offset`/`limit`/`next_offset` are the contract this seam has to carry, and a fake that
+    /// ignored them would let the controller pass its own paging test while never exercising the
+    /// arithmetic. The byte budget and the same-`tbody` rule stay the script's — the fake cannot run
+    /// them — so `isTruncated` here means "the window ended before the last row", which is the same
+    /// answer the script gives when its row window is the reason it stopped.
+    func requestTable(_ query: EngineTableQuery, timeout: Duration) async -> EngineTableRead? {
+        requestedTableQueries.append(query)
+        if stallsReads {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        if let frameID = query.frameID {
+            guard let table = frameTables[frameID] else { return nil }
+            return .table(Self.paged(table, by: query, frameID: frameID))
+        }
+        guard let table else { return nil }
+        return .table(Self.paged(table, by: query, frameID: nil))
+    }
+
+    /// The rows one query's window covers, with the cursor the script would have reported.
+    private static func paged(_ table: EngineTable, by query: EngineTableQuery, frameID: String?) -> EngineTable {
+        let start = min(max(query.offset, 0), table.rows.count)
+        let window = Array(table.rows[start...].prefix(query.limit))
+        let next = start + window.count
+        let handles = table.rowHandles.count >= next
+            ? table.rowHandles[start..<next].map { EngineTable.RowHandle(handle: $0.handle, frameID: frameID) }
+            : []
+        return EngineTable(
+            status: table.status,
+            headers: table.headers,
+            rows: window,
+            rowCount: table.rows.count,
+            nextOffset: next,
+            mutationGen: table.mutationGen,
+            isTruncated: next < table.rows.count,
+            rowHandles: handles
+        )
+    }
+
+    /// Tables reported by each non-main frame, keyed by frame id — the table read's counterpart of
+    /// ``frameHandles``.
+    var frameTables: [String: EngineTable] = [:]
+
     /// The frame tree this page reports, or `nil` when the fake models a backend that cannot
     /// enumerate frames. The main frame is included by the caller when it matters.
     var frames: [EngineFrame]?

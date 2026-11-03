@@ -335,6 +335,10 @@ extension PolicyEngine {
         // The field read is the same reach as the other page reads — a value the page kept — and the
         // password/file refusal is the page script's, so it needs no new capability.
         "get_field": .readPage,
+        // A table's rows are page content: the headers, the cell text and the spans are all the page's
+        // own, and the read observes without touching the page. It is the row-aware form of the scoped
+        // element read — a narrower question, not a wider authority — so it is `read:page`.
+        "read_table": .readPage,
         "get_dialog": .readPage,
         "get_surfaces": .readPage,
         "handle_dialog": .actPage,
