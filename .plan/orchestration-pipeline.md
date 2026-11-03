@@ -539,8 +539,24 @@ execute.
 | Round | Rows | Why this pairing |
 |---|---|---|
 | 1 **complete** | `D1` (`1f67dd7`) ∥ `E1` (`12047d6`) | Different subsystems; the one shared file (`AgentSurfaceHost`) was hunk-split into two bisect-safe commits — D1's standalone state built green and the reassembled file verified byte-identical by checksum. Boundary run: **843 + 1 046 = 1 889, all green.** E1's addendum found the FN-13 §1+§4 root cause → row **FN13-7** (W2). One cosmetic residual: `doctor-smoke.sh`'s settled-count can pass while a one-shot's tail closes; if it flakes, grep for `reserved:` in that loop |
-| 2 (in flight) | `C3` ∥ `D2` | Only C3 adds a tool (`read_table`, 56→57) — no count collision; D2's payload edits are in different regions of the shared wire files |
+| 2 (next) | `C3` ∥ `D2` | Only C3 adds a tool (`read_table`, 56→57) — no count collision; D2's payload edits are in different regions of the shared wire files |
 | 3 | `C2` ∥ `C1` | Only C1 adds a tool (`grep_page`, 57→58); C2 extends an existing one |
+
+**FIELD-NOTES-14 pre-empted round 2.** Two of its four findings are the live driver's blocker, so
+they land ahead of `C3`/`D2`:
+
+- **FN14-2 — landed and committed (`6c8c582`), verified bisect-safe** in a clean worktree at that
+  commit (`swift build` green; `CrabCLIKitTests` 50/50). Every CLI stderr write goes through one
+  non-raising `write(2)` helper; `SIGPIPE` is ignored once, process-wide, because a write to a pipe
+  whose reader has exited kills the process by signal *before* `write` can return `EPIPE` — the same
+  failure one layer below the `NSException`. The refusal decision moved to `CrabCLIKit.ConnectionRefusal`
+  so the branch is testable without a process, and it still passes `AgentStatus.capacityRefusalMessage`
+  through untouched rather than restating it. Two reviewer corrections: the dead `#elseif canImport(Glibc)`
+  branch (the repo hardcodes `Darwin.write`), and the README count was bumped mid-slice against both
+  briefs — the count moves at the gate only.
+- **FN14-1 — in flight.** `AuditLog.load` tail-read bounded by the ring, off the handshake path. Its
+  agent also touched `PageChangeTests.swift`, which its brief excluded; that needs review before
+  accepting the slice, because the wall-clock budget there is the known-flake guard, not a knob.
 
 Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after round 3: `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
 
