@@ -250,7 +250,22 @@ this is the decomposition being revised on new information, per the orchestrator
 | BL-2 | IDN host spelling: this toolchain's URL parser emits `b%c3%bccher.example` where the code and tests assume `b%C3%BCcher…`/`xn--bcher-kva.example`; 7 deterministic failures in `BlocklistHostTests` + `FilterListAdversarialTests`, **reproduced at pristine HEAD** | T3 `general` | mid | — | the three suites green; matching verified end-to-end before choosing test-fix vs normalisation-fix; the 4.3 s test explained |
 | BL-3 | **Non-blocking follow-up** from BL-1: ratchet the last un-`@Sendable` callback seam. The repo already does this twice (`HTTPEventStream.onClose`, `AgentSurfaceHost.onStatusChange`); `UnixSocketChannel.onLine/onClose` cannot, because a `@Sendable`-typed property cannot witness a non-`@Sendable` settable protocol requirement. Exact call-site list (from BL-1's report): `MCPProtocol.swift:21-23` (requirement types) → `MCPServer.swift:92-100` (+ `MCPServer: Sendable`) → `LoopbackHTTPServer.swift:85-86` (`LineCapture`) → `CrabCLI/main.swift:87-88` (+ `MCPClient: @unchecked Sendable`, with a comment on `Pending`'s semaphore ordering) → `AgentSurfaceHost.swift:621-625` → test fakes `MCPProtocolTests.swift:19-20`, `PersonTurnTransportTests.swift:19-24`, `WorkPageTests.swift:8-9`. `CrabMCP/main.swift` is already `@Sendable`. | T1 `general` | mid | G0 green | the compiler rejects an actor-isolated `onLine` assignment; the trap class cannot return silently |
 
+### Field-note triage — FIELD-NOTES-13 (2026-11-03)
+
+`ceff185` landed mid-W1. Per §10's rule ("a new note repeats a class → add it to the plan, not a
+one-off patch"), its findings map to rows as follows:
+
+| Finding | Disposition |
+|---|---|
+| §1 — a wedged host reports `health: healthy` while every call times out; `crab status` reads only cached state | **Extends G3 (W5):** status must probe the surface, not report cached state as health — a cheap liveness call, not just a pid check |
+| §2 — `crab repl` never flushes results on a pipe; the buffer drains only at exit | **New row FN13-2** (fast, W2): flush per result / line-buffer stdout |
+| §3 — ~4 kB PTY line cap silently truncates; `\n` cannot be escaped in a value | **New row FN13-3** (mid, W2): `@file` arguments and/or length-prefixed stdin; stop eating backslashes. The PTY raw-mode half belongs to the client driver, i.e. the skill, not the server |
+| §4 — **every `crab exec` leaves a client registered** (`pid unknown`), slots fill, new calls time out | **Folded into E1, in flight** — the reserved slot cannot work on top of a leak; the agent has the addendum |
+| §5 — narrow pane puts controls at negative x; `set_pane_width width=1280` re-laid the page and fixed the click | **Field-validates D1** (in flight). The diagnosis half (`is_clipped`) → **D2** (round 2); the refusal naming "outside the viewport; widen the pane" → **B5** (W3) |
+| §6 — a disabled control reports the same "covered at its centre" as an overlay | **B5 (W3)** — split `disabled` from `covered`; the note's `<label>` workaround is skill material, not surface |
+
 ### W0 — Contracts
+
 
 Status: **I1a and FND-1 have landed** (checkpoint `cbfc77d` + the alias fix `22be3c8` on branch `w0`).
 Remaining order: **BL-1 ∥ BL-2 → FND-2 → G1 → gate G0**. The baseline rows land first because they
