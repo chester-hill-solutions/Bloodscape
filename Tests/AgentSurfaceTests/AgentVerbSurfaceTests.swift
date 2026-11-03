@@ -127,8 +127,14 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "request_permission",
             "report_activity",
         ]
+        // `run` mutates only through the tools it composes. It owns no verb because it never touches
+        // a controller seam — every step is re-dispatched as the tool it names, and the capability
+        // union in `perform` authorizes the run as a whole (DEC-25). Filing it under `nonMutation`
+        // would be the lie that mattered: it would read as "needs no authority", when it is the one
+        // tool whose authority is a union of everything its steps need.
+        let composedThroughOtherTools: Set<String> = ["run"]
         XCTAssertEqual(
-            acting.subtracting(nonMutation),
+            acting.subtracting(nonMutation).subtracting(composedThroughOtherTools),
             Set(map.keys),
             "Every acting tool that mutates must be mapped to a protocol verb."
         )
