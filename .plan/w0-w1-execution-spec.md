@@ -244,9 +244,23 @@ idiom); report parse tests (XCTest, literal JSON); cap and truncation tests; spi
 - No UTF-8 split: reuse `capByBytes` (`EngineTab.swift:709-722`) — do not write a second cutter.
 - Exact fit is not truncation (assert it, `EnginePageTextReportTests.swift:76-81`).
 
-**Files:** `reportScript(nonce:maxBytes:)` (`CefInjectedScripts.swift:36-52`) gains `offset` and emits
-`mutation_gen`; `EnginePageTextReport` frame gains offset/gen (`EngineTab.swift:635-723`);
-`ToolCatalog.get_page_text` schema (`:222`) + validate; `BrowserSnapshot.pageText` (`:652-667`).
+**Files (corrected after C2 — the original four-file map was wrong):** `reportScript` gains `offset` +
+`expectedMutationGen` and emits the four-field header (`CefInjectedScripts.swift`); `EnginePageText`
+and `EnginePageTextReport` (four-split frame, `Status`, cursor arithmetic) in `EngineTab.swift`;
+`CefEngineTab.requestPageText` (the **only** caller of `reportScript` — without it the offset never
+reaches the page); `CefPageTextRelay.expect` (the delivery transform **rebuilds** the report, so it
+drops new header fields unless updated); `AgentPageText` + the `agentPageText` requirement
+(`AgentPageReading.swift` — the seam the cursor must cross, and a protocol requirement cannot carry a
+default argument); `BrowserController` (the only production conformer that owns the tab, the scope
+checks and the document-version race check); `WindowRegistryAgentSeams` (forwards);
+`ToolCatalog` schema + validate; `AgentSurfaceHost` dispatch + note; `BrowserSnapshot.pageText`.
+
+**Lesson for the remaining rows:** a slice that crosses the engine seam cannot be specified by its two
+endpoints. The spec named the script and the payload and missed the protocol, the conformer, the relay
+and the caller — five files whose omission turned one slice into three authorisation rounds. The test
+doubles (`FakeEngine`, `FakePage`, `FakeOutlinePage`, `SlowPageReader`, `Browser`, `FakeTablePage`,
+`DefaultTab`) conform through a default that **refuses** a cursor rather than reading from 0, so they
+needed no edits — but that is a property of the design, not something the map can be trusted to imply.
 
 **Trap:** the existing frame is `<sentinel><nonce>:<totalBytes>:<text>` and splits at the first colon
 only (`EngineConsoleReport.swift:41-54`). Adding fields must not introduce a colon before the body.
