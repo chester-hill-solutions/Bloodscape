@@ -141,18 +141,88 @@ public struct FilterList: Codable, Sendable, Equatable {
 
     // MARK: Host normalisation
 
-    /// Lowercases, trims, and drops a single trailing dot, returning `nil` for input that cannot
-    /// be a host at all.
+    /// The one spelling every host is compared in: trimmed, lowercased, percent-escapes
+    /// decoded, trailing root dot dropped, and non-ASCII labels carried as IDNA punycode
+    /// (`xn--…`). Returns `nil` for input that cannot be a host at all.
     ///
     /// The trailing dot matters: `ads.tracker.com.` and `ads.tracker.com` are the same name in
     /// DNS (the dot is the root label), and a resolver will happily reach the site. Comparing
     /// them as different strings is exactly how a block rule silently stops working.
+    ///
+    /// The punycode step is what keeps matching *whole*: the spelling Foundation reports for a
+    /// Unicode host has already changed once between toolchains — `URL.host()` used to hand out
+    /// punycode (`xn--bcher-kva.example`) and now hands out percent-encoding
+    /// (`b%C3%BCcher.example`), while a URL whose host was *typed* in punycode still arrives as
+    /// punycode. A matcher that inherits whatever the parser emits therefore matches only when
+    /// the rule and the URL happen to be spelled the same way — which neither the list author
+    /// nor the person typing the address controls, and which is how an accepted entry silently
+    /// stops firing. So this function owns the canonical form instead of borrowing one.
+    ///
+    /// Punycode is the chosen form because it is *the* ASCII spelling of the same DNS name —
+    /// the one a resolver, a TLS certificate, and an older build of this app all see — so
+    /// `bücher.example`, `b%C3%BCcher.example` (either hex case), and `xn--bcher-kva.example`
+    /// all fold to the last of those, and one rule covers the name however it is spelled.
+    /// RFC 3492 has been a fixed published algorithm since 2003, which is what makes this
+    /// stable where the parser's choice of spelling has already proved it is not.
     static func normalisedHost(_ raw: String) -> String? {
-        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if host.hasSuffix(".") { host.removeLast() }
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else { return nil }
-        guard !host.contains(where: { $0.isWhitespace }) else { return nil }
+        // Percent-escapes first: a letter, a dot, or the `%` of an IPv6 zone ID can itself be
+        // spelled `%42`/`%2E`/`%25`, and the punycode step below needs real characters.
+        host = decodingPercentEscapes(host) ?? host
+        host = host.lowercased()
+        if host.hasSuffix(".") { host.removeLast() }
+        // The whitespace refusal runs after decoding, so `%20` in a host is rejected exactly
+        // as a literal space would be — a sentence with an escape in it is still a sentence.
+        guard !host.isEmpty, !host.contains(where: { $0.isWhitespace }) else { return nil }
+        // Fast path: an already-ASCII host — the overwhelming case, and every IP literal —
+        // is left exactly as it arrived.
+        if !host.allSatisfy(\.isASCII) {
+            host = host.split(separator: ".", omittingEmptySubsequences: false)
+                .map { $0.allSatisfy(\.isASCII) ? String($0) : "xn--" + Punycode.encode(String($0)) }
+                .joined(separator: ".")
+        }
         return host
+    }
+
+    /// Replaces each `%XX` escape (hex digits in either case) with the byte it names.
+    ///
+    /// Hand-rolled rather than `removingPercentEncoding`, for two reasons. That method returns
+    /// `nil` for any stray `%`, and a host may legitimately contain one — an IPv6 zone
+    /// identifier such as `fe80::1%en0` — which must survive untouched, so this decode is
+    /// lenient: a `%` not followed by two hex digits is kept as written. And the one rule this
+    /// function applies — `%` names a byte, RFC 3986 §2.1 — is a published constant, unlike
+    /// Foundation's choice of host spelling, which is the toolchain-dependent behaviour this
+    /// file is deliberately independent of. Returns `nil` when the decoded bytes are not valid
+    /// UTF-8; the caller then keeps the original text, which can only fail to match — the safe
+    /// direction.
+    static func decodingPercentEscapes(_ host: String) -> String? {
+        guard host.contains("%") else { return host }
+        let input = Array(host.utf8)
+        var decoded: [UInt8] = []
+        decoded.reserveCapacity(input.count)
+        var index = 0
+        while index < input.count {
+            if input[index] == 0x25, index + 2 < input.count,
+               let high = hexDigit(input[index + 1]), let low = hexDigit(input[index + 2]) {
+                decoded.append(high << 4 | low)
+                index += 3
+            } else {
+                decoded.append(input[index])
+                index += 1
+            }
+        }
+        return String(bytes: decoded, encoding: .utf8)
+    }
+
+    /// One hex digit's numeric value, accepting either case, or `nil` for anything else.
+    private static func hexDigit(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
     }
 
     /// Hosts that are never blocked, and never will be.
@@ -383,5 +453,96 @@ public struct FilterList: Codable, Sendable, Equatable {
             FilterRule(kind: .hostSuffix($0), isException: true)
         }
         return FilterList(rules: rules)
+    }
+}
+
+// MARK: - Punycode
+
+/// RFC 3492 punycode, the encoding direction only.
+///
+/// Written by hand because no system API converts one host label to punycode on its own:
+/// `URL` and `URLComponents` hand back whatever host spelling the current toolchain's parser
+/// chose — punycode on some, percent-encoding on others — and inheriting that spelling is
+/// precisely the toolchain-dependent behaviour `FilterList.normalisedHost` exists to get away
+/// from. The algorithm is a published constant (RFC 3492, unchanged since 2003), small enough
+/// to own outright, and keeping it here means both sides of every comparison — rule text and
+/// URL host — cross the same bridge to the canonical form.
+///
+/// Decoding is deliberately absent: hosts are compared, never displayed, and a label that
+/// already starts `xn--` is already in the canonical form, so there is nothing to decode *to*.
+private enum Punycode {
+
+    private static let base = 36
+    private static let tMin = 1
+    private static let tMax = 26
+    private static let skew = 38
+    private static let damp = 700
+    private static let initialBias = 72
+    private static let initialN: UInt32 = 128
+
+    /// The digit alphabet of a generalized variable-length integer: 0–25 as `a`–`z`, 26–35 as
+    /// `0`–`9`, exactly the table in RFC 3492 §5.
+    private static let digits = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+
+    private static func digit(_ value: Int) -> Character {
+        digits[value]
+    }
+
+    /// The bias adaptation of RFC 3492 §6.1, verbatim in spirit as in letter.
+    private static func adapt(_ delta: Int, numPoints: Int, firstTime: Bool) -> Int {
+        var delta = firstTime ? delta / damp : delta / 2
+        delta += delta / numPoints
+        var k = 0
+        while delta > (base - tMin) * tMax / 2 {
+            delta /= base - tMin
+            k += base
+        }
+        return k + (base - tMin + 1) * delta / (delta + skew)
+    }
+
+    /// The encoding procedure of RFC 3492 §6.3. The label must already be lowercased: RFC 3492
+    /// can also preserve case, but hostnames are case-insensitive, so the caller folds case
+    /// first and every "case flags" bit here is clear — the simple flow, no bookkeeping.
+    static func encode(_ label: String) -> String {
+        let scalars = Array(label.unicodeScalars)
+        // The basic (ASCII) code points are copied up front; only the rest are encoded.
+        var output = String(String.UnicodeScalarView(scalars.filter { $0.value < initialN }))
+        let basicCount = output.count
+        if basicCount > 0 { output.append("-") }
+
+        var handled = basicCount
+        var n = initialN
+        var delta = 0
+        var bias = initialBias
+        while handled < scalars.count {
+            // The smallest code point not yet handled; every unhandled one is >= n, so this
+            // cannot be empty while the loop condition holds.
+            let m = scalars.lazy.map(\.value).filter { $0 >= n }.min()!
+            delta += Int(m - n) * (handled + 1)
+            n = m
+            for scalar in scalars where scalar.value <= n {
+                if scalar.value < n {
+                    delta += 1
+                } else {
+                    // delta as a generalized variable-length integer (RFC 3492 §3.3).
+                    var q = delta
+                    var k = base
+                    while true {
+                        let t = k <= bias ? tMin : (k >= bias + tMax ? tMax : k - bias)
+                        if q < t { break }
+                        output.append(digit(t + (q - t) % (base - t)))
+                        q = (q - t) / (base - t)
+                        k += base
+                    }
+                    output.append(digit(q))
+                    bias = adapt(delta, numPoints: handled + 1, firstTime: handled == basicCount)
+                    delta = 0
+                    handled += 1
+                }
+            }
+            delta += 1
+            n += 1
+        }
+        return output
     }
 }

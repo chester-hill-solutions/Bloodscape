@@ -22,17 +22,34 @@ final class BlocklistHostTests: XCTestCase {
 
     func testUnicodeHostIsStoredInTheSpellingTheURLWillUse() throws {
         let stored = try XCTUnwrap(BrowserSettings.normaliseHost("bücher.example"))
+        // The parser's spelling of an IDN host has changed between toolchains — punycode,
+        // then percent-encoding with uppercase hex — and the settings boundary lowercases
+        // whatever it round-trips to. Compare modulo percent-hex case: `%c3%bc` and `%C3%BC`
+        // name the same bytes. What must never regress is the property this test guards:
+        // the stored spelling is one the URL's host can actually arrive in, never the raw
+        // Unicode the person typed.
         XCTAssertEqual(
-            stored, try foundationHost(of: "https://bücher.example/"),
+            stored.lowercased(), try foundationHost(of: "https://bücher.example/").lowercased(),
             "IDN hosts are encoded by URL parsing, so the Unicode spelling of a rule can never match"
         )
+        XCTAssertNotEqual(stored, "bücher.example")
+        // And whatever spelling each side arrives in, the matcher folds them together:
+        XCTAssertEqual(FilterList.normalisedHost(stored), "xn--bcher-kva.example")
     }
 
-    func testUnicodeHostIsStoredAsThePunycodeForm() throws {
-        XCTAssertEqual(
-            try XCTUnwrap(BrowserSettings.normaliseHost("bücher.example")),
-            "xn--bcher-kva.example"
-        )
+    /// The punycode guarantee moved from the settings boundary into the matcher. Settings
+    /// stores whatever spelling the *current* toolchain's parser emits (punycode on older
+    /// ones, percent-encoding here), so it is `FilterList.normalisedHost` that owns the one
+    /// spelling comparison happens in — punycode, the ASCII form of the same DNS name a
+    /// resolver, a certificate, and an older build of this app all see.
+    func testTheMatcherFoldsEveryStoredSpellingOfAUnicodeHostToPunycode() throws {
+        let stored = try XCTUnwrap(BrowserSettings.normaliseHost("bücher.example"))
+        XCTAssertEqual(FilterList.normalisedHost(stored), "xn--bcher-kva.example")
+        // A settings file written by an older build carries the punycode spelling directly…
+        XCTAssertEqual(FilterList.normalisedHost("xn--bcher-kva.example"), "xn--bcher-kva.example")
+        // …and a hand-built rule in the raw Unicode spelling folds the same way, so it is no
+        // longer the inert entry it was when the matcher inherited the parser's spelling.
+        XCTAssertEqual(FilterList.normalisedHost("bücher.example"), "xn--bcher-kva.example")
     }
 
     /// Punycode is ASCII, so it must survive the encoding branch untouched rather than being
@@ -48,9 +65,15 @@ final class BlocklistHostTests: XCTestCase {
         let stored = try XCTUnwrap(
             BrowserSettings.normaliseHost("HTTPS://WWW.Bücher.Example:8443/path?q=1#frag")
         )
-        XCTAssertEqual(stored, try foundationHost(of: "https://bücher.example/"))
+        // Hex-case-folded for the same reason as above: the parser emits uppercase hex, the
+        // settings boundary lowercases it, and the matcher accepts either.
+        XCTAssertEqual(
+            stored.lowercased(), try foundationHost(of: "https://bücher.example/").lowercased()
+        )
         XCTAssertFalse(stored.contains("www."))
         XCTAssertFalse(stored.contains(":"))
+        XCTAssertEqual(FilterList.normalisedHost(stored), "xn--bcher-kva.example",
+                      "after all that peeling, the name is still the one the URL spells")
     }
 
     // MARK: An accepted entry must actually block
@@ -69,6 +92,11 @@ final class BlocklistHostTests: XCTestCase {
 
         XCTAssertTrue(list.shouldBlock(try XCTUnwrap(URL(string: "https://bücher.example/"))))
         XCTAssertTrue(list.shouldBlock(try XCTUnwrap(URL(string: "https://ads.bücher.example/"))))
+        // The punycode spelling of the same site is the same DNS name. An entry that covered
+        // only one spelling of it would be an entry that silently half-works — the shape of
+        // the original bug this file exists to keep from coming back.
+        XCTAssertTrue(list.shouldBlock(try XCTUnwrap(URL(string: "https://xn--bcher-kva.example/"))),
+                      "the punycode spelling of the same name is blocked too")
         XCTAssertFalse(list.shouldBlock(try XCTUnwrap(URL(string: "https://example.com/"))))
     }
 
