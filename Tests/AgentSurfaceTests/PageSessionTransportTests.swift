@@ -261,7 +261,11 @@ struct PageSessionTransportTests {
             queue: DispatchQueue(label: "page-routing-stdio")
         )
         defer { client.close() }
-        client.onLine = { inbox.append($0) }
+        // `onLine` runs on the channel's own queue, not this suite's actor: a plain closure here
+        // would inherit MainActor isolation and the runtime would trap the moment the channel
+        // invoked it. `@Sendable` detaches it, and the inbox is lock-protected, which is what the
+        // capture check wants. See the contract on `UnixSocketChannel.onLine`.
+        client.onLine = { @Sendable line in inbox.append(line) }
         _ = try await reply(client, inbox: inbox, id: 1, method: "initialize",
                             params: ["clientInfo": ["name": "Page client", "version": "1"]])
         let sessionID = try #require(fixture.reporter.opened.first?.id)

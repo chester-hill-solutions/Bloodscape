@@ -179,7 +179,10 @@ struct PersonTurnTransportTests {
         let client = try UnixSocketListener.connect(path: fixture.directory.appendingPathComponent("agent.sock").path,
             queue: DispatchQueue(label: "person-turn-event-stdio"))
         defer { client.close() }
-        client.onLine = { inbox.append($0) }
+        // Same contract at every `onLine` in this suite: the channel invokes it on its own queue,
+        // so the closure must be detached from this suite's MainActor isolation (`@Sendable`) and
+        // touch only the lock-protected inbox. See the contract on `UnixSocketChannel.onLine`.
+        client.onLine = { @Sendable line in inbox.append(line) }
         _ = try await stdioReply(client, inbox: inbox, id: 1, method: "initialize",
                                  params: ["clientInfo": ["name": "Event client", "version": "1"]])
         let session = try #require(fixture.reporter.opened.first)
@@ -206,7 +209,7 @@ struct PersonTurnTransportTests {
         let client = try UnixSocketListener.connect(path: fixture.directory.appendingPathComponent("agent.sock").path,
             queue: DispatchQueue(label: "person-turn-scope-stdio"))
         defer { client.close() }
-        client.onLine = { inbox.append($0) }
+        client.onLine = { @Sendable line in inbox.append(line) }
         _ = try await stdioReply(client, inbox: inbox, id: 1, method: "initialize",
                                  params: ["clientInfo": ["name": "Scope client", "version": "1"]])
         let session = try #require(fixture.reporter.opened.first)
@@ -231,7 +234,7 @@ struct PersonTurnTransportTests {
         let client = try UnixSocketListener.connect(path: fixture.directory.appendingPathComponent("agent.sock").path,
             queue: DispatchQueue(label: "person-turn-stdio"))
         defer { client.close() }
-        client.onLine = { inbox.append($0) }
+        client.onLine = { @Sendable line in inbox.append(line) }
         _ = try await stdioReply(client, inbox: inbox, id: 1, method: "initialize", params: ["clientInfo": ["name": "Turn client", "version": "1"]])
         let sessionID = try #require(fixture.reporter.opened.first?.id)
         let request = turn(sessionID: sessionID)
@@ -289,7 +292,7 @@ struct PersonTurnTransportTests {
         let client = try UnixSocketListener.connect(path: fixture.directory.appendingPathComponent("agent.sock").path,
             queue: DispatchQueue(label: "person-turn-batch"))
         defer { client.close() }
-        client.onLine = { inbox.append($0) }
+        client.onLine = { @Sendable line in inbox.append(line) }
         _ = try await stdioReply(client, inbox: inbox, id: 1, method: "initialize")
         let sessionID = try #require(fixture.reporter.opened.first?.id)
         fixture.browser.turns = (0..<15).map { _ in turn(sessionID: sessionID) }
@@ -312,7 +315,7 @@ struct PersonTurnTransportTests {
         let client = try UnixSocketListener.connect(path: fixture.directory.appendingPathComponent("agent.sock").path,
             queue: DispatchQueue(label: "person-turn-source-quotes"))
         defer { client.close() }
-        client.onLine = { inbox.append($0) }
+        client.onLine = { @Sendable line in inbox.append(line) }
         _ = try await stdioReply(client, inbox: inbox, id: 1, method: "initialize")
         let sessionID = try #require(fixture.reporter.opened.first?.id)
         let request = turn(sessionID: sessionID)
@@ -398,7 +401,7 @@ struct PersonTurnTransportTests {
         let client = try UnixSocketListener.connect(path: fixture.directory.appendingPathComponent("agent.sock").path,
             queue: DispatchQueue(label: "person-turn-disconnect"))
         defer { client.close() }
-        client.onLine = { inbox.append($0) }
+        client.onLine = { @Sendable line in inbox.append(line) }
         _ = try await stdioReply(client, inbox: inbox, id: 1, method: "initialize")
         let sessionID = try #require(fixture.reporter.opened.first?.id)
         let request = turn(sessionID: sessionID)
