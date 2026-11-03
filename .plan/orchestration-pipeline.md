@@ -542,8 +542,8 @@ execute.
 | 2 (next) | `C3` ∥ `D2` | Only C3 adds a tool (`read_table`, 56→57) — no count collision; D2's payload edits are in different regions of the shared wire files |
 | 3 | `C2` ∥ `C1` | Only C1 adds a tool (`grep_page`, 57→58); C2 extends an existing one |
 
-**FIELD-NOTES-14 pre-empted round 2.** Two of its four findings are the live driver's blocker, so
-they land ahead of `C3`/`D2`:
+**FIELD-NOTES-14 pre-empted round 2.** Two of its four findings are the live driver's blocker, and both
+landed ahead of `C3`/`D2`:
 
 - **FN14-2 — landed and committed (`6c8c582`), verified bisect-safe** in a clean worktree at that
   commit (`swift build` green; `CrabCLIKitTests` 50/50). Every CLI stderr write goes through one
@@ -554,9 +554,7 @@ they land ahead of `C3`/`D2`:
   through untouched rather than restating it. Two reviewer corrections: the dead `#elseif canImport(Glibc)`
   branch (the repo hardcodes `Darwin.write`), and the README count was bumped mid-slice against both
   briefs — the count moves at the gate only.
-- **FN14-1 — in flight.** `AuditLog.load` tail-read bounded by the ring, off the handshake path. Its
-  agent also touched `PageChangeTests.swift`, which its brief excluded; that needs review before
-  accepting the slice, because the wall-clock budget there is the known-flake guard, not a knob.
+- **FN14-1 — landed 2026-11-03.** `AuditLog.load` tail-reads only the newest ring and the replay runs on a dedicated serial queue, off the handshake path. The `PageChangeTests.swift` hunk was reviewed rather than waved through: its 1.2 s wall-clock ceiling flaked at 1 227 ms under the full suite because one slow page read can land after the 400 ms settle budget. The guard now allows 2 s — still far below runaway — and the replay test waits up to 5 s for its off-handshake delivery.
 
 Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after round 3: `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
 
