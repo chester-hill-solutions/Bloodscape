@@ -339,6 +339,13 @@ extension PolicyEngine {
         // own, and the read observes without touching the page. It is the row-aware form of the scoped
         // element read — a narrower question, not a wider authority — so it is `read:page`.
         "read_table": .readPage,
+        // A literal search of a page's own rendered text: the snippets it returns are the page's
+        // words, and the search observes without touching the page. Same reach as the reads above, so
+        // `read:page`. It is deliberately not an acting capability even though it can *write a file*:
+        // the file is this session's own scratch copy of what it was already allowed to read, it is
+        // mode 0600, and it dies with the session — a write into our own directory is not a change to
+        // the browser, a page, or anyone else's data.
+        "grep_page": .readPage,
         "get_dialog": .readPage,
         "get_surfaces": .readPage,
         "handle_dialog": .actPage,

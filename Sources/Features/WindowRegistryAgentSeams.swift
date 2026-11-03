@@ -240,6 +240,15 @@ extension WindowRegistry: AgentPageReading {
             .agentPageTable(itemID: itemID, query: query, timeout: timeout)
     }
 
+    public func agentPageGrep(
+        itemID: SidebarItemID,
+        query: EngineGrepQuery,
+        timeout: Duration
+    ) async throws -> AgentGrep {
+        try await requireController(for: itemID, error: AgentPageReadError.noSuchItem(itemID))
+            .agentPageGrep(itemID: itemID, query: query, timeout: timeout)
+    }
+
     public func agentDOMOutline(
         itemID: SidebarItemID,
         maxNodes: Int,

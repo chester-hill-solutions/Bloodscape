@@ -39,14 +39,16 @@ final class ToolCatalogTests: XCTestCase {
     /// `expectedNames`: a stray addition, rename or reorder must fail loudly rather than quietly
     /// change what an agent may call.
     ///
-    /// **Twenty-three, and seven of them are page tools.** `get_page_text` was written alongside the acting verbs
+    /// **Thirty-three, and eight of them are page tools.** `get_page_text` was written alongside the acting verbs
     /// and held back while it could only fail — its engine read is asynchronous and the call path is not.
     /// It leads the list now, for two reasons: reading before acting is the order a caller should work
     /// in, and its capability is `read:page` rather than `act:*`. `screenshot` is next because it is the
     /// same reach as the text read — the page's own rendering, returned rather than described — and it
     /// exists for surfaces where text and structure are not enough. `get_distilled_dom` follows it as the
     /// second read (the page's structure) and `get_element_handles` as the third (the page's addressable
-    /// elements), all on the same console channel and the same `read:page` authority. `wait_for_selector`
+    /// elements), all on the same console channel and the same `read:page` authority. `read_table` reads
+    /// a table's rows by structure rather than by selector, and `grep_page` searches the rendered text
+    /// literally and page-side, so a large page is searched without being returned. `wait_for_selector`
     /// is the fourth: the same reach, asked repeatedly until the element appears. Then `click` and
     /// `type_text` put those handles to use under `act:page`. The last three are the conversation verbs
     /// (§8): `ask_user`, `request_permission` and `report_activity`, all under `ask:user`. `run` closes
@@ -57,6 +59,7 @@ final class ToolCatalogTests: XCTestCase {
     private let actingNames = [
         "get_page_text", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
         "read_table",
+        "grep_page",
         "get_dialog", "get_surfaces", "get_field",
         "list_frames",
         "element_at_point",
@@ -76,6 +79,7 @@ final class ToolCatalogTests: XCTestCase {
         "get_dom_outline": ["tab_id": "si_1", "max_nodes": "100"],
         "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
         "read_table": ["tab_id": "si_1", "limit": "100"],
+        "grep_page": ["tab_id": "si_1", "query": "brown", "max_matches": "20", "output": "inline"],
         "get_dialog": ["tab_id": "si_1"],
         "get_surfaces": ["tab_id": "si_1"],
         "get_field": ["tab_id": "si_1", "selector": "textarea[name='model']", "max_bytes": "65536"],
@@ -378,12 +382,12 @@ final class ToolCatalogTests: XCTestCase {
     /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 43,
-            "43 core tools are declared (11 read-only + 32 acting, including the run executor and read_table)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 44,
+            "44 core tools are declared (11 read-only + 33 acting, including the run executor, read_table and grep_page)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 57,
-            "57 tools are served; the run executor and read_table are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, and one row-aware page read under read:page"
+            ToolCatalog.all.count, 58,
+            "58 tools are served; the run executor, read_table and grep_page are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -446,6 +450,7 @@ final class ToolCatalogTests: XCTestCase {
             "get_dom_outline": ["tab_id"],
             "get_element_handles": ["tab_id"],
             "read_table": ["tab_id"],
+            "grep_page": ["tab_id", "query"],
             "get_field": ["tab_id", "selector"],
             "get_dialog": ["tab_id"],
             "get_surfaces": ["tab_id"],

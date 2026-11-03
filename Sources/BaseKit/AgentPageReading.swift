@@ -230,6 +230,33 @@ public struct AgentTable: Sendable, Equatable {
     }
 }
 
+/// The answer to a literal search of a page's rendered text.
+///
+/// The counterpart of ``AgentTable`` for prose: where that carries a table's rows, this carries the
+/// occurrences of one literal string with the text around them. Every field the page authored — the
+/// `before`, the `match` and the `after` — is page content, so a result built from this carries
+/// `provenance: pageContent`: a snippet is the page talking, and a snippet that reads as an
+/// instruction is still data.
+///
+/// `total` and `isTruncated` are the read's own facts, and they are deliberately different claims:
+/// `total` is how many occurrences the document has, `isTruncated` says this list is a prefix of
+/// them. A caller that received only `matches` could not tell "the page says this twice" from "you
+/// asked for two of nine".
+public struct AgentGrep: Sendable, Equatable {
+    /// The occurrences returned, in document order, at most the caller's match bound.
+    public var matches: [EngineGrepMatch]
+    /// How many occurrences the document has — not how many were returned.
+    public var total: Int
+    /// Whether more occurrences exist than this call returned.
+    public var isTruncated: Bool
+
+    public init(matches: [EngineGrepMatch], total: Int, isTruncated: Bool) {
+        self.matches = matches
+        self.total = total
+        self.isTruncated = isTruncated
+    }
+}
+
 /// Why a page read could not be completed.
 ///
 /// Typed and separate from `ToolCallError`, exactly as ``AgentActionError`` is: this is the
@@ -680,6 +707,23 @@ public protocol AgentPageReading: AnyObject {
         timeout: Duration
     ) async throws -> AgentTable
 
+    /// The occurrences of one **literal** string in a tab's rendered text, with context.
+    ///
+    /// The search runs page-side — the whole point of the verb is that a large page is searched
+    /// without being returned — so what crosses the seam is the bounded match list, not the document.
+    /// The same scope rule and typed errors as the other reads apply, and the implementation must
+    /// honour `timeout` itself rather than waiting forever.
+    ///
+    /// **Literal only, and no pattern argument.** A regex engine fed a caller's pattern is a ReDoS
+    /// surface on a page we do not control; a query that looks like a regex is searched for
+    /// literally. `query.maxMatches` bounds the list and `AgentGrep.isTruncated` says whether it was
+    /// cut, while `AgentGrep.total` stays the document's own count.
+    func agentPageGrep(
+        itemID: SidebarItemID,
+        query: EngineGrepQuery,
+        timeout: Duration
+    ) async throws -> AgentGrep
+
     /// Every frame in the tab's current frame tree, main frame included.
     func agentPageFrames(
         itemID: SidebarItemID,
@@ -738,6 +782,20 @@ public extension AgentPageReading {
         query: EngineTableQuery,
         timeout: Duration
     ) async throws -> AgentTable {
+        throw AgentPageReadError.unsupported
+    }
+
+    /// Default: **this backend cannot search a page**, and says so rather than returning an empty
+    /// match list that would look like a page with no such word.
+    ///
+    /// A default rather than a requirement for the same reason every read above has one: a backend
+    /// that cannot answer should not have to write a method that lies, and every existing conformer —
+    /// including the test doubles — keeps compiling while being honest about what it can do.
+    func agentPageGrep(
+        itemID: SidebarItemID,
+        query: EngineGrepQuery,
+        timeout: Duration
+    ) async throws -> AgentGrep {
         throw AgentPageReadError.unsupported
     }
 

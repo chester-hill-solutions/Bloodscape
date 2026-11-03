@@ -317,6 +317,16 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "grep_page",
+            title: "Search the page's text",
+            summary: "Find a literal string in a tab's rendered text, page-side, and return each occurrence with a bounded snippet either side: before, match and after, plus total (how many the page has) and truncated (whether max_matches cut the list). The search is LITERAL — a query that looks like a regular expression is matched as text, because a pattern engine on page text is a denial-of-service surface this surface does not grant. Whitespace in the page is collapsed before the search, so `foo bar` finds a sentence the page broke across lines and a query containing a newline or a double space matches nothing. output=file writes the same bounded match list to a file under this session's own directory (mode 0600, deleted when the session ends) and returns path, bytes and truncated instead.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to search: its durable `si_*` id (preferred) or a live `tb_*` handle."},"query":{"type":"string","description":"The literal text to find. Not a regular expression: no pattern, no wildcard, no case folding. Trimmed, and capped at 1024 bytes."},"max_matches":{"type":"integer","minimum":1,"maximum":50,"default":20,"description":"How many occurrences to return. The result's total is the page's own count, so a cut list is never mistaken for a short one."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"output":{"type":"string","enum":["inline","file"],"default":"inline","description":"inline returns the matches in the result. file writes the same bounded list to a file this session owns and returns path, bytes and truncated — use it when the list is long enough that it would crowd the conversation."}},"required":["tab_id","query"]}"#,
+            // A snippet is the page's own words — `before`, `match` and `after` are all text the page
+            // rendered — so the payload is page content in exactly the sense the text read is
+            // (`AGENT-SURFACE.md` §11). `total` and `truncated` are ours and ride beside it.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
             name: "get_dialog",
             title: "Read a page dialog",
             summary: "Read a pending alert, confirm, prompt or before-unload dialog without executing page script. Returns its opaque dialog ID and page-authored content, or dialog:null. Resolving requires handle_dialog and current tab control. Use get_surfaces for the full list, including person-owned file, sign-in and permission surfaces.",
@@ -831,9 +841,30 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "grep_page":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    // The query is required, trimmed and bounded: it is caller text that reaches the
+                    // page, and 1 024 bytes is a search term, not a document. `max_matches` and
+                    // `output` are normalised in even when the caller omitted them, so nothing
+                    // downstream has to know what "absent" means — the same rule every other tool
+                    // with a defaulted argument follows.
+                    requireGrepQuery(arguments["query"]).flatMap { query in
+                        optionalGrepMatchLimit(arguments["max_matches"]).flatMap { maxMatches in
+                            optionalGrepOutput(arguments["output"]).map { output in
+                                addFrame(arguments["frame_id"], to: [
+                                    "tab_id": id,
+                                    "query": query,
+                                    "max_matches": String(maxMatches),
+                                    "output": output,
+                                ])
+                            }
+                        }
+                    }
+                }
+
         case "get_dialog":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).map { ["tab_id": $0] }
-
         case "get_surfaces":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).map { ["tab_id": $0] }
 
@@ -1159,6 +1190,34 @@ public enum ToolCatalog {
     /// than a walk, because a caller asking for row one million is looping on arithmetic, not reading a
     /// table. The schema advertises the same range, so the promise and the enforcement are one number.
     private static let tableOffsetRange = 0...1_000_000
+
+    /// How many matches `grep_page` returns by default, and the ceiling it accepts.
+    ///
+    /// A **count of occurrences**, which is neither a byte budget nor a node budget: it is the snippet
+    /// window the caller asked for. 20 is more hits than a caller usually acts on and still a result a
+    /// person can read; 50 is the ceiling past which the answer stops being a locator and becomes a
+    /// copy of the page — `output: "file"` exists for that case rather than a bigger window. `total`
+    /// stays the page's own count, so a cut list is never mistaken for a short one. The schema
+    /// advertises the same range and default, and `ToolCatalogTests` asserts the two agree.
+    private static let grepMatchRange = 1...50
+    private static let defaultGrepMatches = 20
+
+    /// The byte budget for a `grep_page` **query**.
+    ///
+    /// A query is a search term, not a document: 1 024 bytes is already longer than any phrase a
+    /// caller greps for, and the bound matters because the query travels into the page's script as a
+    /// JSON string literal and its length is multiplied by every returned match. It is its own
+    /// constant rather than `selectorByteLimit` because a selector and a search phrase are different
+    /// things that happen to have similar bounds, and one number would invite changing both at once.
+    private static let grepQueryByteLimit = 1_024
+
+    /// The two places a `grep_page` result can go: back in the reply, or to a file this session owns.
+    ///
+    /// A closed set with one spelling each, like `moveTabTargets`: `file:` or `to_file` would
+    /// otherwise be a silent fall back to inline, which is the one thing a caller asking for a file
+    /// must not get by accident.
+    private static let grepOutputs = ["inline", "file"]
+    private static let defaultGrepOutput = "inline"
 
     private static let limitRange = 1...200
     /// Chosen to match the `default` advertised in the `limit` schema, and asserted equal by
@@ -1740,8 +1799,50 @@ public enum ToolCatalog {
         return .success(number)
     }
 
-    /// An **optional** selector, validated by the same cap every required one uses.
+    /// The `query` argument of `grep_page`: required, trimmed, and capped.
     ///
+    /// Required rather than defaulted because an absent query has no meaning — it is not "search for
+    /// nothing", it is a call that cannot be answered — and trimmed because a caller who typed leading
+    /// whitespace meant the word, not the space. It is **not** parsed, normalised or pattern-checked:
+    /// the search is literal, so every byte the caller sent is what the page looks for. The cap is a
+    /// refusal rather than a truncation, because a silently shortened query would search for a phrase
+    /// the caller never asked about and report matches that are not theirs.
+    private static func requireGrepQuery(_ raw: String?) -> Result<String, ToolArgumentError> {
+        requireString("query", raw).flatMap { query in
+            guard query.utf8.count <= grepQueryByteLimit else {
+                return .failure(.outOfRange("query", query.utf8.count, 1...grepQueryByteLimit))
+            }
+            return .success(query)
+        }
+    }
+
+    /// The `max_matches` argument of `grep_page`, a **count of occurrences** and its own range.
+    ///
+    /// Its own helper for the reason the other counts have theirs: telling a caller "must be between 1
+    /// and 500" on a search would be a wrong number presented as a rule. An absent bound normalises to
+    /// 20 so nothing downstream has to interpret "absent".
+    private static func optionalGrepMatchLimit(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultGrepMatches) }
+        guard let number = Int(value) else { return .failure(.unknownValue("max_matches", value)) }
+        guard grepMatchRange.contains(number) else {
+            return .failure(.outOfRange("max_matches", number, grepMatchRange))
+        }
+        return .success(number)
+    }
+
+    /// The `output` argument of `grep_page`: `inline` or `file`, and nothing else.
+    ///
+    /// A near-miss (`file:`, `to_file`, `stdout`) is `.unknownValue` rather than a fall back to the
+    /// default: a caller that asked for a file and silently received an inline list would conclude the
+    /// file form is broken, and a caller that asked for inline and silently received a path would go
+    /// looking for content that is not in the reply.
+    private static func optionalGrepOutput(_ raw: String?) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultGrepOutput) }
+        guard grepOutputs.contains(value) else { return .failure(.unknownValue("output", value)) }
+        return .success(value)
+    }
+
+    /// An **optional** selector, validated by the same cap every required one uses.    ///
     /// `get_element_handles` inlines the presence check because it has one selector; `read_table` has
     /// two, and a second inline copy of "trim, then cap at `selectorByteLimit`" is exactly the drift the
     /// single cap exists to prevent. Absent and whitespace-only both mean "no selector", which is a

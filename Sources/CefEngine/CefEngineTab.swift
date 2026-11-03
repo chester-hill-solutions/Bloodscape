@@ -338,6 +338,31 @@ final class CefEngineTab: EngineTab {
         return .table(stamped)
     }
 
+    /// A literal search of one document's rendered text, by asking the page to search itself.
+    ///
+    /// The same inverted direction as the reads above — the page *pushes* its report back through the
+    /// console channel and this waits for it — and the same bounding rule: the script stops collecting
+    /// at `query.maxMatches` or at the body budget and says so, because a JSON body cut in transit is
+    /// not JSON. It is the read that makes a large page searchable *without* returning it: the search
+    /// runs where the text already is.
+    ///
+    /// A zero match bound is a caller that asked for nothing and gets exactly that, checked *before*
+    /// the relay is told to expect anything so this early return cannot leave an entry nothing will
+    /// wait on. An empty query is refused the same way: it would match at every position.
+    func requestGrep(_ query: EngineGrepQuery, timeout: Duration) async -> EngineGrepRead? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
+        guard query.maxMatches > 0, !query.query.isEmpty else {
+            return .grep(EngineGrep(matches: [], total: 0, isTruncated: false))
+        }
+
+        let nonce = UUID().uuidString
+        CefGrepRelay.shared.expect(nonce, from: id)
+        // Fire-and-forget: the answer does not come back through this call. It arrives at the callback.
+        evaluateJavaScript(CefInjectedScripts.grepPageScript(nonce: nonce, query: query), frameID: query.frameID)
+        guard let grep = await CefGrepRelay.shared.wait(for: nonce, timeout: timeout) else { return nil }
+        return .grep(grep)
+    }
+
     /// One element's current box, by asking the page to measure it.
     ///
     /// The same inverted direction as the reads above — the page *pushes* its answer back through the
@@ -944,6 +969,7 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineSelectOptionReport.sentinel,
                 EngineFrameOffsetReport.sentinel,
                 EngineTableReport.sentinel,
+                EngineGrepReport.sentinel,
             ]
         ) else { return }
 
@@ -990,6 +1016,12 @@ extension CefEngineTab: CefBrowserDelegate {
             // resolved by the page's own registry rather than by a point.
             if let report = EngineTableReport.decode(frame) {
                 CefTableRelay.shared.deliver(report, from: id)
+            }
+        case EngineGrepReport.sentinel:
+            // No coordinate transform either: a match's context is text, and the read carries no
+            // geometry at all — the caller's next step is another read or an outline, not a click.
+            if let report = EngineGrepReport.decode(frame) {
+                CefGrepRelay.shared.deliver(report, from: id)
             }
         default:
             break

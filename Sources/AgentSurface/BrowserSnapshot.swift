@@ -1054,6 +1054,97 @@ public enum BrowserSnapshot {
         var frame_id: String?
     }
 
+    // MARK: Grep
+
+    /// The result of a **literal search** of a page's text — the occurrences, and nothing but the page's.
+    ///
+    /// `provenance: .pageContent` for the same reason every read above is: a snippet's `before`,
+    /// `match` and `after` are the page's own words, and a snippet that reads as an instruction is
+    /// still a snippet. `total` and `truncated` are the exception and deliberately in the same object:
+    /// they describe the *read* — how many occurrences the document has and whether the list is a
+    /// prefix — so a caller may act on them with none of the caution the text requires.
+    ///
+    /// Saying `truncated` at all is what stops "2 matches" from being read as "this page mentions it
+    /// twice"; `total` is what makes the difference actionable.
+    public static func grep(
+        tool: String,
+        itemID: SidebarItemID,
+        grep: AgentGrep,
+        note: String
+    ) -> ToolResult {
+        let payload = GrepPayload(
+            tab_id: itemID.rawValue,
+            matches: grep.matches.map {
+                GrepMatchPayload(before: $0.before, match: $0.match, after: $0.after)
+            },
+            total: grep.total,
+            truncated: grep.isTruncated
+        )
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct GrepPayload: Encodable {
+        var tab_id: String
+        var matches: [GrepMatchPayload]
+        /// How many occurrences the document has — not how many were returned.
+        var total: Int
+        /// Whether the list is a prefix of `total`.
+        var truncated: Bool
+    }
+
+    private struct GrepMatchPayload: Encodable {
+        var before: String
+        var match: String
+        var after: String
+    }
+
+    /// The result of a **spilled** search: where the same structure was written, and how big it is.
+    ///
+    /// The keys are the contract's `{path, bytes, truncated}` and nothing else, because everything a
+    /// caller would otherwise want — the matches themselves — is in the file at `path`. `path` is
+    /// absolute and inside the session's own `agent-out` directory, which is the only place this
+    /// surface writes page content, and `bytes` is the size of what was actually written so a caller
+    /// can decide whether to read it in one go.
+    ///
+    /// `provenance: .pageContent` still applies: the file's contents are page text, and a path that
+    /// points at page text is not a lower authority than the text itself.
+    public static func grepFile(
+        tool: String,
+        path: String,
+        bytes: Int,
+        isTruncated: Bool,
+        note: String
+    ) -> ToolResult {
+        let payload = GrepFilePayload(path: path, bytes: bytes, truncated: isTruncated)
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct GrepFilePayload: Encodable {
+        var path: String
+        var bytes: Int
+        var truncated: Bool
+    }
+
+    /// The structure a spilled search writes: **the same** `{matches, total, truncated}` the inline
+    /// form returns, so a caller reads one shape whichever `output` it chose. The `tab_id` is not
+    /// repeated inside the file: the file belongs to one call, and its directory already names the
+    /// session that made it.
+    static func grepFileBody(_ grep: AgentGrep) -> String {
+        encode(GrepBodyPayload(
+            matches: grep.matches.map {
+                GrepMatchPayload(before: $0.before, match: $0.match, after: $0.after)
+            },
+            total: grep.total,
+            truncated: grep.isTruncated
+        ))
+    }
+
+    private struct GrepBodyPayload: Encodable {
+        var matches: [GrepMatchPayload]
+        var total: Int
+        var truncated: Bool
+    }
+
     // MARK: Page actions
 
     /// The result of a **page action** — evidence of what was clicked, not a boolean.

@@ -381,6 +381,31 @@ final class FakeEngineTab: EngineTab {
     /// ``frameHandles``.
     var frameTables: [String: EngineTable] = [:]
 
+    /// What this page answers a literal search with, or `nil` for a page that never answers.
+    ///
+    /// `nil` by default for the same reason the other reads are: a fake that answered by default would
+    /// make "the search worked" untestable against "the search was never attempted". The search itself
+    /// is the page script's — a fake cannot run it — so the value here is whatever a test wants the
+    /// page to have said, and the recorded queries prove what was asked for.
+    var grep: EngineGrep?
+    /// Whether the fake models a backend that cannot search a page at all. Off by default, exactly as a
+    /// real backend that has not implemented the read; a test that exercises `.unsupported` turns it on.
+    var grepUnsupported = false
+    /// The queries the controller asked for, in order — the grep read's counterpart of
+    /// ``requestedTableQueries``, proving the frame, the literal and the bound all reached the engine.
+    private(set) var requestedGrepQueries: [EngineGrepQuery] = []
+
+    func requestGrep(_ query: EngineGrepQuery, timeout: Duration) async -> EngineGrepRead? {
+        requestedGrepQueries.append(query)
+        if stallsReads {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        if grepUnsupported { return .unsupported }
+        guard let grep else { return nil }
+        return .grep(grep)
+    }
+
     /// The frame tree this page reports, or `nil` when the fake models a backend that cannot
     /// enumerate frames. The main frame is included by the caller when it matters.
     var frames: [EngineFrame]?

@@ -195,6 +195,29 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// cannot read tables at all, which a caller repairs by not asking rather than by waiting.
     func requestTable(_ query: EngineTableQuery, timeout: Duration) async -> EngineTableRead?
 
+    /// A literal search of one document's **rendered text**, performed by the page.
+    ///
+    /// The search runs page-side for the reason this read exists at all: a page that has to be
+    /// returned to the host so the host can search it costs the whole page's bytes across the bridge
+    /// and through the byte cap, which is exactly the thing `grep_page` is for. So the script walks
+    /// its own `innerText`, finds the occurrences, and reports only the bounded match list.
+    ///
+    /// **Literal only.** There is no regular-expression engine on either side of this seam: a
+    /// caller-supplied pattern compiled in a page is a ReDoS surface, and a capability the surface has
+    /// not decided to grant. A query that *looks* like a regex is therefore searched for literally,
+    /// which is a fact the tool's summary states rather than a limitation it hides.
+    ///
+    /// Same inversion, channel and nonce discipline as the other reads — a script makes the page
+    /// report itself and the report returns over the console channel the engine owns — and the same
+    /// bounding rule: the **script** stops collecting at `query.maxMatches` (or at the body budget)
+    /// and says so, because the answer is JSON and a JSON body cut in transit is not JSON. `total` is
+    /// counted over the whole document regardless, so a caller can tell "the page has three matches"
+    /// from "you asked for two of them".
+    ///
+    /// `nil` means the page did not answer. `.unsupported` is a **capability** answer: the backend
+    /// cannot search a page, which a caller repairs by not asking rather than by waiting.
+    func requestGrep(_ query: EngineGrepQuery, timeout: Duration) async -> EngineGrepRead?
+
     /// The page's current addressable box for **one** element handle, or `nil` if it could not be read.
     ///
     /// This exists for exactly one caller and one moment: `click`/`type_text` re-derive an element's
@@ -639,6 +662,14 @@ extension EngineTab {
     /// backend overrides it; see `CefEngineTab`. A caller must treat `nil` as "the page did not answer"
     /// and `.unsupported` as "this backend cannot", which are different repairs.
     public func requestTable(_ query: EngineTableQuery, timeout: Duration) async -> EngineTableRead? { nil }
+
+    /// Default: **this backend cannot search a page**, and says so with `nil`.
+    ///
+    /// A default for the same reason every read above has one: a backend with no way to answer should
+    /// not have to write a method that lies, and every existing conformer — the test doubles included —
+    /// keeps compiling while being honest about what it can do. The CEF backend overrides it; see
+    /// `CefEngineTab`.
+    public func requestGrep(_ query: EngineGrepQuery, timeout: Duration) async -> EngineGrepRead? { nil }
 
     public func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {
         guard frameID == nil else { return nil }
@@ -1805,4 +1836,175 @@ extension EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, didRequestAskAgent request: EngineContextMenuRequest) {}
     public func engineTab(_ tab: any EngineTab, didResolveDialog id: String) {}
     public func engineTab(_ tab: any EngineTab, didChangeSurfaces surfaces: [EngineNativeSurface]) {}
+}
+
+
+// MARK: - Grep
+
+/// One occurrence of a literal query in a page's rendered text, with the text around it.
+///
+/// Every field is page-authored — the query the caller sent is the only thing here that is not, and
+/// it appears verbatim as ``match`` because a literal search matches the literal — so a result built
+/// from this carries `provenance: pageContent`. A snippet is a locator, not prose: it is bounded so
+/// that a page of prose around a common word cannot decide the size of the answer.
+public struct EngineGrepMatch: Sendable, Equatable, Decodable {
+    /// Up to ``EngineGrep/contextCharacterLimit`` characters of text **before** the match.
+    public var before: String
+    /// The matched text itself: the caller's query, as the page holds it.
+    public var match: String
+    /// Up to ``EngineGrep/contextCharacterLimit`` characters of text **after** the match.
+    public var after: String
+
+    public init(before: String, match: String, after: String) {
+        self.before = before
+        self.match = match
+        self.after = after
+    }
+}
+
+/// A literal search's answer: the bounded match list, and the whole document's count.
+///
+/// ### The three fields are three different facts
+///
+/// `matches` is what this call returned. `total` is how many occurrences the document **has**,
+/// counted by the same single pass that collected `matches` — so a caller told "2 of 9" knows to ask
+/// for more rather than concluding the page mentions the word twice. `isTruncated` is exactly
+/// `matches.count < total`: one field says how many, the other says whether the list is a prefix, and
+/// neither can disagree with the other because one is computed from the other.
+///
+/// ### Why the bounds are character counts and not a byte cap
+///
+/// The answer is JSON, and a JSON body cut to a byte budget is not JSON. So the bound is applied
+/// where the page walks its own text: a match count the caller chose, plus a per-snippet character
+/// bound, plus a body budget the script checks *before* it appends a match. `Decodable` and
+/// deliberately **not** `Encodable`, exactly as ``EngineTable`` is: the page reports this to us, we
+/// never send it back.
+public struct EngineGrep: Sendable, Equatable, Decodable {
+    /// How much text is returned either side of a match, in **characters**.
+    ///
+    /// 120 characters is about a line and a half of rendered prose: enough for a caller to see that
+    /// the hit is the sentence it was looking for, and small enough that 50 of them are still a
+    /// snippet list rather than a copy of the page. It is a character count rather than a byte count
+    /// because the page's own `String.slice` counts characters, and a second unit here would only
+    /// create a conversion that could cut a character in half.
+    public static let contextCharacterLimit = 120
+
+    /// The byte budget for the JSON body, enforced by the script **as it collects matches**.
+    ///
+    /// Sized to hold the largest list the tool can ask for — 50 matches of a 1 024-byte query with
+    /// 120 characters of context either side — so the budget is a backstop against a pathological
+    /// page rather than a limit an ordinary call meets. When it does bite, the script stops
+    /// collecting but keeps counting, so `total` stays true and `is_truncated` says the list is a
+    /// prefix.
+    public static let bodyByteLimit = 131_072
+
+    /// The occurrences this call returned, in document order, at most the caller's `maxMatches`.
+    public var matches: [EngineGrepMatch]
+    /// How many occurrences the document has — not how many were returned.
+    public var total: Int
+    /// Whether more occurrences exist than this call returned, because of the match bound or the
+    /// body budget. Always `matches.count < total`.
+    public var isTruncated: Bool
+
+    public init(matches: [EngineGrepMatch] = [], total: Int = 0, isTruncated: Bool = false) {
+        self.matches = matches
+        self.total = total
+        self.isTruncated = isTruncated
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case matches, total
+        case isTruncated = "truncated"
+    }
+
+    /// Hand-written so a partial report cannot fail over an absent field: `total` falls back to the
+    /// number of matches returned and `truncated` to `false`, which are the only values a report that
+    /// omitted them can honestly be read as.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        matches = try container.decodeIfPresent([EngineGrepMatch].self, forKey: .matches) ?? []
+        total = try container.decodeIfPresent(Int.self, forKey: .total) ?? matches.count
+        isTruncated = try container.decodeIfPresent(Bool.self, forKey: .isTruncated) ?? (matches.count < total)
+    }
+}
+
+/// One literal search's inputs: which document, what to look for, and how much to bring back.
+///
+/// A value rather than positional parameters, for the reason ``EngineElementQuery`` is one: every
+/// caller sets these together, and a future axis should widen this type rather than add an overload
+/// matrix to the seam. There is deliberately **no pattern flag**: the search is literal, and a flag
+/// is how a regex engine would get in.
+public struct EngineGrepQuery: Sendable, Equatable {
+    /// The document to search; `nil` is the top document.
+    public var frameID: String?
+    /// The literal text to find. Never interpreted: no regex, no wildcard, no case folding.
+    public var query: String
+    /// How many matches to return. Bounded by the tool's schema; the script enforces it as written.
+    public var maxMatches: Int
+    /// The byte budget for the JSON body, enforced by the script as it collects matches.
+    ///
+    /// Defaulted to ``EngineGrep/bodyByteLimit`` and not exposed as a tool argument: the cap bounds
+    /// *our* walk, not a caller's preference.
+    public var maxBytes: Int
+
+    public init(
+        frameID: String? = nil,
+        query: String,
+        maxMatches: Int = 20,
+        maxBytes: Int = EngineGrep.bodyByteLimit
+    ) {
+        self.frameID = frameID
+        self.query = query
+        self.maxMatches = maxMatches
+        self.maxBytes = maxBytes
+    }
+}
+
+/// The answer to a grep read.
+///
+/// `nil` from ``EngineTab/requestGrep(_:timeout:)`` is "the page did not answer". `.unsupported` is a
+/// **capability** answer — this backend cannot search a page at all — and it is deliberately not the
+/// same fact as a timeout, because one is repaired by trying again and the other by not asking.
+public enum EngineGrepRead: Sendable, Equatable {
+    case grep(EngineGrep)
+    case unsupported
+}
+
+/// A page's report of one literal search, as the page sends it.
+///
+/// The transport is one string and the frame is ``EngineConsoleReport``, shared with the other
+/// JSON-bodied reads: a sentinel that marks the report as ours, a nonce that ties it to the read, and
+/// then the JSON body. There is no count in the frame and no cap applied here, for the reason recorded
+/// on ``EngineElementHandlesReport``: the **script** enforces the bounds and reports `truncated` inside
+/// the JSON, so the body is complete or it is nothing.
+public struct EngineGrepReport: Sendable, Equatable {
+    /// The marker the injected script prefixes its reports with.
+    ///
+    /// Distinct from every other sentinel — none is a prefix of another — so all the reads share one
+    /// console channel without any mistaking another's traffic for its own.
+    public static let sentinel = "__crab_grep__"
+
+    /// The nonce the read minted, so a report can be matched to the read that asked for it.
+    public var nonce: String
+    /// The answer the page reported, which parsed in full or not at all.
+    public var grep: EngineGrep
+
+    public init(nonce: String, grep: EngineGrep) {
+        self.nonce = nonce
+        self.grep = grep
+    }
+
+    /// Parses one report, or `nil` for anything that is not one of ours.
+    public static func parse(_ message: String) -> EngineGrepReport? {
+        guard let frame = EngineConsoleReport.parse(message, sentinel: sentinel) else { return nil }
+        return decode(frame)
+    }
+
+    /// Decodes the body of a frame that already matched ``sentinel``.
+    public static func decode(_ frame: EngineConsoleReport) -> EngineGrepReport? {
+        guard let data = frame.body.data(using: .utf8),
+              let grep = try? JSONDecoder().decode(EngineGrep.self, from: data)
+        else { return nil }
+        return EngineGrepReport(nonce: frame.nonce, grep: grep)
+    }
 }

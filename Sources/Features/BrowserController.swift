@@ -4982,6 +4982,48 @@ extension BrowserController: AgentPageReading {
         )
     }
 
+    /// Searches one document's rendered text for a literal string.
+    ///
+    /// The same scope rule, kind check, frame check and "a read will not create a browser" decision as
+    /// the reads above — none of them depends on whether the answer is prose, structure, a table or a
+    /// list of occurrences — and the one decision this read adds is where the search runs: **in the
+    /// page**. Returning a 100 KB document so this layer could grep it would defeat the verb and the
+    /// byte cap, so `requestGrep` asks the page and only the bounded match list comes back.
+    ///
+    /// The match bound is passed through untouched: the script is what knows how much text it
+    /// collected, and `total` is its count of the document's occurrences, not something this layer
+    /// recomputes from the list it received.
+    public func agentPageGrep(
+        itemID: SidebarItemID,
+        query: EngineGrepQuery,
+        timeout: Duration
+    ) async throws -> AgentGrep {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        try validateReadFrame(query.frameID, tab: tab)
+
+        let documentVersion = tab.documentVersion
+        guard let read = await tab.requestGrep(query, timeout: timeout) else {
+            try validateAgentOperation(itemID: itemID)
+            markPageReadTimedOut(itemID)
+            throw AgentPageReadError.timedOut(itemID)
+        }
+        let grep: EngineGrep
+        switch read {
+        case .grep(let value):
+            grep = value
+        case .unsupported:
+            throw AgentPageReadError.unsupported
+        }
+
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
+        return AgentGrep(matches: grep.matches, total: grep.total, isTruncated: grep.isTruncated)
+    }
+
     /// Outlines the tab's top document.
     ///
     /// The same scope rule, kind check and "a read will not create a browser" decision as the three

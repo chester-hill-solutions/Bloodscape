@@ -120,6 +120,11 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "get_dom_outline",
             "get_element_handles",
             "read_table",
+            // The literal page search changes nothing: it observes the page, and its `output: "file"`
+            // form writes the session's own scratch copy of what it was already allowed to read. That
+            // is not a browser mutation, so it owns no protocol verb — the spill's location, mode and
+            // lifetime are `AgentOutSpill`'s contract, not a controller seam.
+            "grep_page",
             "get_field", "get_dialog", "get_surfaces",
             "list_frames",
             "element_at_point",

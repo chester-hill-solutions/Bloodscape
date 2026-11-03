@@ -432,6 +432,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     public func start() {
+        // **The orphan sweep.** Nothing in `agent-out` can belong to a live session: a session id is
+        // minted per connection, and a connection does not survive the process. So the whole tree is
+        // removed at startup — a spill file that outlives its session is page content left on disk
+        // after the authority that was allowed to read it went away, and this is the only moment we
+        // can be certain no live session owns any of it.
+        AgentOutSpill.sweep(support: configuration.supportDirectory)
+
         let path = chooseSocketPath()
         socketPath = path
 
@@ -1779,6 +1786,53 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     : "Read \(table.rows.count) rows from offset \(offset) of \(table.rowCount); that is the whole table. Each cell's text is capped at \(EngineTable.cellCharacterLimit) characters."
             )
 
+        case "grep_page":
+            guard let raw = arguments["tab_id"], let query = arguments["query"] else {
+                throw ToolArgumentError.missing("tab_id or query")
+            }
+            // The same shape as the reads above: the catalogue validated the id's *shape*, normalised
+            // the match bound and the output mode, and whether such a tab exists is the reader's
+            // question to answer (`noSuchItem`), not this function's.
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let maxMatches = arguments["max_matches"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("max_matches", arguments["max_matches"] ?? "(missing)")
+            }
+            let grep = try grepPage(
+                itemID: itemID, frameID: arguments["frame_id"], query: query, maxMatches: maxMatches
+            )
+            // The literal rule and the context bound are ours, so they belong in the note — and the
+            // note never echoes the query, because a caller-derived string in a trusted channel is how
+            // an injection-shaped message gets read as ours.
+            let literal = "The search is literal: a query that looks like a regular expression is matched as text."
+            let context = "Each snippet is up to \(EngineGrep.contextCharacterLimit) characters either side of the match."
+            let found = grep.matches.isEmpty
+                ? "No occurrence of the query in this document's rendered text."
+                : "Found \(grep.total) occurrence\(grep.total == 1 ? "" : "s"); returned \(grep.matches.count)."
+            let summary = grep.isTruncated
+                ? found + " More exist than were returned; raise max_matches, or ask for output=file to keep the list in one place."
+                : found
+            if arguments["output"] == "file" {
+                // **The one place this surface writes page content.** The body is the *same* bounded
+                // match list the inline form returns, so the file is not an unbounded dump that happens
+                // to be on disk; `AgentOutSpill` owns the location, the mode and the lifetime.
+                let spill = try AgentOutSpill.write(
+                    BrowserSnapshot.grepFileBody(grep),
+                    sessionID: sessionID,
+                    support: configuration.supportDirectory
+                )
+                result = BrowserSnapshot.grepFile(
+                    tool: "grep_page",
+                    path: spill.url.path,
+                    bytes: spill.bytes,
+                    isTruncated: grep.isTruncated,
+                    note: "\(summary) Wrote the same bounded match list to the path above. That file holds page text, is readable by this user only, and is deleted when this session ends. \(context) \(literal)"
+                )
+            } else {
+                result = BrowserSnapshot.grep(
+                    tool: "grep_page", itemID: itemID, grep: grep, note: "\(summary) \(context) \(literal)"
+                )
+            }
+
         case "get_field":
             guard let raw = arguments["tab_id"], let selector = arguments["selector"] else {
                 throw ToolArgumentError.missing("tab_id or selector")
@@ -2451,6 +2505,29 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return try blockingMainActorRead {
             try await pageReader.agentPageTable(
                 itemID: itemID, query: query, timeout: Self.tableReadTimeout
+            )
+        }
+    }
+
+    /// Searches one document's rendered text for a literal string, blocking this connection's thread
+    /// until the page answers.
+    ///
+    /// The same shape as ``readTable(itemID:query:)``; the difference is the budget and where the work
+    /// happens. `pageReadTimeout` is the plain read's five seconds rather than the table walk's ten:
+    /// this is a linear scan of text the page already has, not a walk of the DOM, and a search that
+    /// cannot finish in five seconds is a page whose script is blocking, which no larger budget fixes.
+    private func grepPage(
+        itemID: SidebarItemID,
+        frameID: String?,
+        query: String,
+        maxMatches: Int
+    ) throws -> AgentGrep {
+        guard let pageReader else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await pageReader.agentPageGrep(
+                itemID: itemID,
+                query: EngineGrepQuery(frameID: frameID, query: query, maxMatches: maxMatches),
+                timeout: Self.pageReadTimeout
             )
         }
     }
@@ -3340,6 +3417,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func sessionDidEnd(id: String) {
         guard sessions.close(id: id) != nil else { return }
         AppLog.agent.notice("session ended id=\(id, privacy: .public)")
+        // The session's spilled page content goes with the session, for the reason the startup sweep
+        // exists: a file the session was allowed to read must not outlive the authority that read it.
+        // Keyed by the same id the write used, and resolved through the same containment check.
+        AgentOutSpill.removeSession(sessionID: id, support: configuration.supportDirectory)
         try? performAction { performer in
             (performer as? any AgentCooperationAuthorizing)?.agentCooperationSessionEnded(sessionID: id)
         }
@@ -4684,6 +4765,170 @@ extension AgentSurfaceHost: AgentPersonTurnSending {
         queue.async { [weak self] in
             guard let self, self.sessions.isOpen(sessionID) else { return }
             self.events.publish(notification: notification, to: sessionID)
+        }
+    }
+}
+
+// MARK: - The agent-out spill directory
+
+/// Where a page read's answer is written when a caller asks for `output: "file"`, and the four rules
+/// that keep it from being a place page content leaks from.
+///
+/// `grep_page`'s file form writes **page text** — often a person's private data — so the directory is
+/// not a cache with a naming convention. It is the one place this surface writes page content, and
+/// every property below is a decision rather than a default:
+///
+/// 1. **Location.** `<support>/agent-out/<session>/`, and nothing outside it. The session id is
+///    host-minted, and it is still treated as untrusted: the id must be from a small character set
+///    *and* the resolved path must still be inside the base directory, because a path built by string
+///    interpolation from anything a caller can influence is a traversal bug waiting for the one caller
+///    that can influence it. Both checks, not one.
+/// 2. **Mode.** The directory is `0700` and the file is `0600`. On a shared machine another account
+///    must not be able to read a person's page text, and the file is created with its mode rather than
+///    chmod-ed afterwards, so there is no window in which it is world-readable.
+/// 3. **Lifetime.** Deleted when the session ends, and the whole tree is swept at startup. Nothing in
+///    it can belong to a live session — a session id does not survive the process — so a file that
+///    outlives its session is page content left on disk after the authority that was allowed to read
+///    it went away.
+/// 4. **Bounded.** The body is the *same* bounded match list the inline form returns; the file is not
+///    an unbounded dump that happens to be on disk.
+enum AgentOutSpill {
+    /// The longest session id this will build a path from. Real ids are far shorter; the bound exists
+    /// so a hostile one cannot be a path component at all.
+    private static let sessionIDLimit = 128
+
+    /// `<support>/agent-out` — the whole tree, and the only directory this type ever removes wholesale.
+    static func root(support: URL) -> URL {
+        support.appendingPathComponent("agent-out", isDirectory: true)
+    }
+
+    /// The session's own directory path, **validated but not created**.
+    ///
+    /// Both gates live here so every entry point shares them: the character set first (`..`, `/` and
+    /// `\0` are refused before a path is built), then a resolved-path containment check against the
+    /// base. A caller that only needs to remove the directory must not create it on the way, which is
+    /// why this is separate from ``sessionDirectory(sessionID:support:fileManager:)``.
+    static func sessionPath(sessionID: String, support: URL) throws -> URL {
+        guard !sessionID.isEmpty,
+              sessionID.count <= sessionIDLimit,
+              sessionID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") })
+        else {
+            throw AgentOutSpillError.unsafeSessionID
+        }
+        let root = root(support: support)
+        let directory = root.appendingPathComponent(sessionID, isDirectory: true)
+        // Resolved, then verified: symlinks and `..` are both what this catches, and the base is
+        // resolved the same way so a symlinked support directory does not read as an escape. It also
+        // catches a session directory that *is* a symlink planted in the tree — the check runs before
+        // anything is created or written, so a link cannot redirect the write.
+        guard isInside(directory, root) else {
+            throw AgentOutSpillError.escapedBase(directory.path)
+        }
+        return directory
+    }
+
+    /// The session's own directory, created `0700` if it does not exist yet.
+    ///
+    /// Throws rather than returning a path it is not sure of: a caller that receives a URL from here
+    /// may write page content into it, so "probably inside" is not a strong enough answer.
+    static func sessionDirectory(
+        sessionID: String,
+        support: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let directory = try sessionPath(sessionID: sessionID, support: support)
+        if !fileManager.fileExists(atPath: directory.path) {
+            try fileManager.createDirectory(
+                at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+        }
+        // Set again, not only on creation: a directory that already existed (a second call in the same
+        // session) keeps whatever mode it had, and `0700` is a property of the location, not of the
+        // first write.
+        try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        return directory
+    }
+
+    /// Writes `body` to a fresh file in the session's directory and reports where it went.
+    ///
+    /// The name is host-minted (`grep-<uuid>.json`), so no caller string reaches the filename — the
+    /// session id is the only caller-influenced component anywhere in this path, and it passed both
+    /// gates above. `bytes` is the size of what was written, not of what was asked for.
+    @discardableResult
+    static func write(
+        _ body: String,
+        sessionID: String,
+        support: URL,
+        fileManager: FileManager = .default
+    ) throws -> (url: URL, bytes: Int) {
+        let directory = try sessionDirectory(sessionID: sessionID, support: support, fileManager: fileManager)
+        let url = directory.appendingPathComponent("grep-\(UUID().uuidString).json", isDirectory: false)
+        guard isInside(url, directory) else { throw AgentOutSpillError.escapedBase(url.path) }
+
+        let data = Data(body.utf8)
+        // Created *with* its mode rather than chmod-ed after: a file born `0644` and narrowed a moment
+        // later is a file another account can read for a moment.
+        let created = fileManager.createFile(
+            atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]
+        )
+        guard created else { throw AgentOutSpillError.writeFailed(url.path) }
+        // A no-op on the file just created, and the guarantee if a name ever collided.
+        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return (url, data.count)
+    }
+
+    /// Removes one session's directory and everything in it. Idempotent, and silent on a bad id.
+    ///
+    /// Silent on purpose: this runs on the session-teardown path, where throwing would turn "a session
+    /// ended" into an error the caller cannot act on. An id that fails validation has no directory to
+    /// remove, because ``write(_:sessionID:support:fileManager:)`` would never have created one. The
+    /// path is **not** created on the way: a session that never spilled leaves nothing to remove, and
+    /// teardown must not write to disk to discover that.
+    static func removeSession(sessionID: String, support: URL, fileManager: FileManager = .default) {
+        guard let directory = try? sessionPath(sessionID: sessionID, support: support) else { return }
+        try? fileManager.removeItem(at: directory)
+    }
+
+    /// Removes the whole tree. Called once, at startup, before any session can exist.
+    static func sweep(support: URL, fileManager: FileManager = .default) {
+        try? fileManager.removeItem(at: root(support: support))
+    }
+
+    /// Whether `candidate` resolves to a path **inside** `base` — a proper descendant, never the base
+    /// itself.
+    ///
+    /// Symlinks are resolved on both sides before the comparison, so a link planted in the tree cannot
+    /// make a write land elsewhere, and the separator in the prefix is what stops `/a/agent-out2` from
+    /// reading as inside `/a/agent-out`.
+    static func isInside(_ candidate: URL, _ base: URL) -> Bool {
+        let basePath = base.resolvingSymlinksInPath().standardizedFileURL.path
+        let candidatePath = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+        guard !basePath.isEmpty else { return false }
+        return candidatePath.hasPrefix(basePath.hasSuffix("/") ? basePath : basePath + "/")
+    }
+}
+
+/// Why a spill could not be written. A **tool outcome**, not a protocol error, and deliberately not a
+/// `ToolCallError` case: the three refusals below are all "this browser refused to put page text
+/// there", and none of them is repaired by a different tab id or a different argument.
+enum AgentOutSpillError: Error, Equatable, Sendable, CustomStringConvertible {
+    /// The session id is not a name this will build a path from — too long, empty, or carrying a
+    /// character that is not a letter, a digit, `_` or `-`.
+    case unsafeSessionID
+    /// The resolved path left the directory it was built for. Refused rather than clamped: a path that
+    /// needed clamping was not the path we meant.
+    case escapedBase(String)
+    /// The file could not be created.
+    case writeFailed(String)
+
+    var description: String {
+        switch self {
+        case .unsafeSessionID:
+            "This session's id is not one a spill path can be built from, so no page content was written."
+        case .escapedBase(let path):
+            "Refused to write page content outside the agent-out directory (\(path))."
+        case .writeFailed(let path):
+            "Could not write the page content to \(path). Nothing was left behind."
         }
     }
 }

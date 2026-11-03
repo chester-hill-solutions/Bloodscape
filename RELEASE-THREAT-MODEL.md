@@ -51,6 +51,11 @@ Reviewed: 2026-10-31
 - `audit.jsonl` — tool, argument digest, target ids, outcome and initiator; **never** page text,
   URLs, a field value or the bearer token.
 - `agent-status.json`, `agent-surface.json` — endpoints and session metadata; the token is absent.
+- `agent-out/` — **new with `grep_page`'s file form**, and the only place this app writes page
+  content. One directory per agent session (`agent-out/<session>/grep-<uuid>.json`), mode `0700`,
+  holding a file of mode `0600` whose body is the same bounded match list the inline form returns.
+  Deleted when the session ends and swept whole at startup, so nothing a previous process wrote
+  survives into a session that never asked for it.
 - `crash-reports/` (`session.json`, `collected.json`, `crash-*.json`) — opt-in and local; app
   version, build, OS, exception and symbolized stack only, never page content.
 
@@ -72,7 +77,7 @@ controller authorization can acquire tab ownership. No grant, endpoint, entitlem
 field is added. CLI timeout closes the client connection without retrying an action whose outcome
 is unknown; it does not assert cancellation in the engine.
 
-Tool count: 57
+Tool count: 58
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -104,6 +109,37 @@ matches a non-table and one the page's parser refuses are three distinct refusal
 table. The selectors are caller-supplied data, carried as JSON-encoded string literals and never
 spliced into script; the page's text travels back inside a nonce-matched JSON body. No new
 endpoint, entitlement or persisted field is added, and no table content reaches the audit log.
+
+`grep_page` searches one document's rendered text for a **literal** string and requires `read:page`,
+the same authority as the other page reads: it observes the page and changes nothing. What it
+exposes is the page's own words — each occurrence's `before`, `match` and `after`, bounded to 120
+characters either side — so the result is page content and carries the same provenance warning as
+every other read; a snippet is data, never an instruction. **There is no regular-expression engine
+on either side of the seam**, in the host or in the page: a caller-supplied pattern compiled against
+a page is a ReDoS surface (a page can be 100 KB of `a`s and a caller can send `(a+)+$`) and a
+capability this surface has not decided to grant, so a query that looks like a pattern is searched
+for literally. The search runs **page-side**, in the injected script: a large page is never returned
+so the host can search it, which is what keeps the read under the byte cap it exists to respect. The
+list is bounded where the text is walked — `max_matches` (at most 50) plus a 128 KiB body budget
+checked before a match is appended — while `total` stays the document's own count, so a cut list can
+never be mistaken for a short one. The query is caller data, carried as a JSON-encoded string literal
+and never spliced into script; the page's text travels back inside a nonce-matched JSON body.
+
+Its `output: "file"` form is the **only** place this surface writes page content, and it is the part
+of this change that needed the most care. Location: `<support>/agent-out/<session>/grep-<uuid>.json`
+and nothing outside it — the session id is host-minted but treated as untrusted anyway (a small
+character set, then a resolved-path containment check, so a traversal is refused rather than
+clamped), and the filename is host-minted so no caller string reaches it. Mode: the directory is
+`0700` and the file is created `0600`, because page text is often a person's private data and another
+account on a shared machine must not read it. Lifetime: the directory is deleted when the session
+ends and the whole tree is swept at startup — a session id does not survive the process, so a file
+that outlived its session would be page content left on disk after the authority that was allowed to
+read it went away. Body: the same bounded match list the inline form returns, not an unbounded dump
+that happens to be on disk. The reply is `{path, bytes, truncated}` and the path is absolute and
+inside that directory, so a caller can read the file and nothing else. No new endpoint, entitlement
+or grant is added — a write into the session's own scratch directory is not a change to the browser,
+a page, or anyone else's data, which is why the capability stays `read:page` — and no page text
+reaches the audit log.
 
 Native-control additions: `get_dialog` and `get_surfaces` require `read:page`; `handle_dialog`,
 `select_option` and `cancel_surface` require `act:page` and existing per-tab cooperation authority.
@@ -144,6 +180,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `get_person_turns`
 - `get_surfaces`
 - `get_tab`
+- `grep_page`
 - `handle_dialog`
 - `go_back`
 - `go_forward`

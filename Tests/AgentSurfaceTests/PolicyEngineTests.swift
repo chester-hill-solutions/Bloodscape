@@ -348,6 +348,10 @@ final class PolicyEngineTests: XCTestCase {
         // The row-aware table read: the page's own headers, cells and spans, read without touching it.
         // Same reach as the other page reads, so `read:page` and not an acting capability.
         "read_table": .readPage,
+        // The literal page search: the snippets are the page's own words, read without touching the
+        // page. Its file form writes this session's own scratch copy of what it was already allowed to
+        // read, so it is the same reach — not an acting capability.
+        "grep_page": .readPage,
         "get_field": .readPage,
         "get_dialog": .readPage,
         "get_surfaces": .readPage,

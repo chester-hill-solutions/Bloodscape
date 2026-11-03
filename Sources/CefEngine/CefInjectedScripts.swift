@@ -991,6 +991,132 @@ enum CefInjectedScripts {
         """
     }
 
+    /// The script that searches a page's rendered text for a **literal** string.
+    ///
+    /// ### Why the search is here and not in the host
+    ///
+    /// The whole point of `grep_page` is that a large page is *not* returned so that someone else can
+    /// search it: a 100 KB document sent across the bridge to be grepped costs the document, the byte
+    /// cap and the copy. So the page walks its own `innerText` and reports only the bounded match
+    /// list. `innerText` rather than `textContent`, for the same reason the page-text read uses it —
+    /// a person's rendered text is the thing being searched, not hidden `<script>` bodies and
+    /// collapsed whitespace.
+    ///
+    /// ### Literal, and that is a security decision
+    ///
+    /// There is no `RegExp` anywhere in this script. A caller-supplied pattern compiled against a
+    /// page is a ReDoS surface (a page can be 100 KB of `a`s and a caller can send `(a+)+$`), and it
+    /// is a capability this surface has not decided to grant. A query that *looks* like a regex is
+    /// therefore searched for literally, which the tool's own summary says.
+    ///
+    /// ### Whitespace is collapsed once, before the search
+    ///
+    /// `innerText` carries newlines and runs of spaces from the layout. Collapsing them to one space
+    /// makes a snippet a single readable line, and it makes `foo bar` find a sentence the page broke
+    /// across two lines — which is what a person searching rendered text means. The consequence, said
+    /// plainly: a query containing a newline or a double space will not match, because no such
+    /// sequence survives the collapse.
+    ///
+    /// ### The bounds, and where they are applied
+    ///
+    /// Three, and all of them here, because the answer is JSON and a JSON body cut in transit is not
+    /// JSON:
+    ///
+    ///   * `maxMatches` — how many matches are returned. The script keeps counting past it.
+    ///   * `context` — ``EngineGrep/contextCharacterLimit`` characters either side of a match, so a
+    ///     snippet locates a hit instead of reproducing the page. The cut is surrogate-safe: half of
+    ///     a pair is not text, and a JSON body carrying a lone surrogate may not decode.
+    ///   * `maxBytes` — the body budget, checked *before* a match is appended, so the body that is
+    ///     sent is always the body that was measured.
+    ///
+    /// `total` is counted over the whole document regardless of any of the three, so "2 of 9" is a
+    /// fact a caller can act on rather than a guess, and `truncated` is `matches.length < total` —
+    /// computed from the two numbers it describes, so it cannot disagree with them.
+    ///
+    /// Nothing a page wrote is spliced into the *frame*: the interpolations are a minted UUID, three
+    /// integers and the caller's query encoded as a JS **string literal** by ``jsStringLiteral(_:)``.
+    /// The page-authored text travels inside the JSON body, which the relay treats as untrusted.
+    static func grepPageScript(nonce: String, query: EngineGrepQuery) -> String {
+        """
+        (function () {
+          try {
+            var root = document.body || document.documentElement;
+            var text = String(root ? (root.innerText || '') : '');
+            // Collapsed once, for the whole search: see the note above on why a newline in the page
+            // does not survive, and why that is the useful behaviour for rendered text.
+            text = text.replace(/\\s+/g, ' ');
+            var needle = \(jsStringLiteral(query.query));
+            var maxMatches = \(query.maxMatches);
+            var context = \(EngineGrep.contextCharacterLimit);
+            var maxBytes = \(query.maxBytes);
+            var encoder = window.TextEncoder ? new TextEncoder() : null;
+            function bytesOf(value) {
+              if (encoder) return encoder.encode(value).length;
+              return String(value).length;
+            }
+            function report(matches, total) {
+              console.log('\(EngineGrepReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                matches: matches, total: total, truncated: matches.length < total
+              }));
+            }
+            // An empty needle would match at every position and never advance the cursor. The
+            // catalogue refuses it; this guard is what keeps a bypass from becoming a hang.
+            if (!needle) { report([], 0); return; }
+
+            // Never hand back half a surrogate pair: a lone half is not text, and a JSON body
+            // carrying one may not decode — which would turn one long snippet into a read that
+            // never answers. `atStart` is the cut that landed mid-pair on the left, `!atStart` the
+            // one on the right.
+            function clip(value, atStart) {
+              if (!value) return value;
+              var code = atStart ? value.charCodeAt(0) : value.charCodeAt(value.length - 1);
+              if (atStart && code >= 0xDC00 && code <= 0xDFFF) return value.slice(1);
+              if (!atStart && code >= 0xD800 && code <= 0xDBFF) return value.slice(0, value.length - 1);
+              return value;
+            }
+
+            var matches = [];
+            var total = 0;
+            var used = 0;
+            var collecting = true;
+            var index = text.indexOf(needle);
+            while (index >= 0) {
+              total += 1;
+              // The caller's window closes before the snippet is built, so a cut list costs nothing to
+              // collect — and the count keeps going, which is what makes `truncated` actionable.
+              if (collecting && matches.length >= maxMatches) collecting = false;
+              if (collecting) {
+                var start = index - context;
+                if (start < 0) start = 0;
+                var end = index + needle.length + context;
+                if (end > text.length) end = text.length;
+                var before = clip(text.slice(start, index), true);
+                var after = clip(text.slice(index + needle.length, end), false);
+                // The cost of this entry in the body, measured before it is appended: the braces, the
+                // three keys and the JSON punctuation are a constant, and 32 bytes covers them.
+                var cost = bytesOf(before) + bytesOf(needle) + bytesOf(after) + 32;
+                if (used + cost > maxBytes) {
+                  // Stop collecting, keep counting: `total` must stay the document's count even when
+                  // the budget is what stopped the list, or `truncated` would be a smaller lie than
+                  // the one it is meant to prevent.
+                  collecting = false;
+                } else {
+                  used += cost;
+                  matches.push({ before: before, match: text.slice(index, index + needle.length), after: after });
+                }
+              }
+              index = text.indexOf(needle, index + needle.length);
+            }
+            report(matches, total);
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
     /// The script that asks the page what a CSS selector currently matches.
     ///
     /// ### One question, three honest answers
