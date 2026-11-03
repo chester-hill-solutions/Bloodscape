@@ -945,6 +945,67 @@ public enum BrowserSnapshot {
         var height: Double
     }
 
+    // MARK: Tables
+
+    /// The result of a **table read** — one table's data rows, and nothing but the page's.
+    ///
+    /// `provenance: .pageContent` for the same reason the other reads are: every header, every cell and
+    /// every span is a choice the page made. `row_count`, `next_offset`, `mutation_gen` and `truncated`
+    /// are the exception, and deliberately in the same object: they describe the *read* — where the
+    /// script stopped and where the next call resumes — so a caller may act on them with none of the
+    /// caution the page's own values require.
+    ///
+    /// `next_offset` is the paging token. A caller that computes `offset + limit` itself will skip rows
+    /// whenever the engine's byte budget stopped the read early, which is why the value is echoed here
+    /// rather than left to arithmetic.
+    public static func table(
+        tool: String,
+        itemID: SidebarItemID,
+        table: AgentTable,
+        note: String
+    ) -> ToolResult {
+        let payload = TablePayload(
+            tab_id: itemID.rawValue,
+            headers: table.headers,
+            rows: table.rows.map { row in
+                row.map { TableCellPayload(text: $0.text, rowspan: $0.rowspan, colspan: $0.colspan) }
+            },
+            row_count: table.rowCount,
+            next_offset: table.nextOffset,
+            mutation_gen: table.mutationGen,
+            truncated: table.isTruncated,
+            // Omitted rather than empty when the caller did not ask: an empty list would read as "these
+            // rows have no handles", which is a different claim from "you did not request any".
+            row_handles: table.rowHandles.isEmpty ? nil : table.rowHandles.map {
+                TableRowHandlePayload(handle: $0.handle, frame_id: $0.frameID)
+            }
+        )
+        return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
+    }
+
+    private struct TablePayload: Encodable {
+        var tab_id: String
+        var headers: [String]
+        var rows: [[TableCellPayload]]
+        /// How many data rows the table has — not how many were returned.
+        var row_count: Int
+        var next_offset: Int
+        var mutation_gen: Int
+        var truncated: Bool
+        var row_handles: [TableRowHandlePayload]?
+    }
+
+    private struct TableCellPayload: Encodable {
+        var text: String
+        var rowspan: Int
+        var colspan: Int
+    }
+
+    private struct TableRowHandlePayload: Encodable {
+        var handle: String
+        var frame_id: String?
+    }
+
     // MARK: Page actions
 
     /// The result of a **page action** — evidence of what was clicked, not a boolean.

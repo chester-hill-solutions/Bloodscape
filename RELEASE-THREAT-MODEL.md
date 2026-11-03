@@ -72,7 +72,7 @@ controller authorization can acquire tab ownership. No grant, endpoint, entitlem
 field is added. CLI timeout closes the client connection without retrying an action whose outcome
 is unknown; it does not assert cancellation in the engine.
 
-Tool count: 56
+Tool count: 57
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -84,6 +84,26 @@ effect. A step failure stops the run and is reported in-band with the completed 
 envelope-time problems are denied and audited like any other call. One audit row and one
 activity pair cover the whole run — the audit digests the `steps` string, never step arguments
 in the clear; per-step audit rows are a later slice.
+
+`read_table` reads one table's data rows and requires `read:page`, the same authority as
+`get_page_text` and `get_element_handles`: it observes the page and changes nothing. What it
+exposes is the page's own table — header text, cell text and the `rowspan`/`colspan` integers the
+page declared — so its result is page content and carries the same provenance warning as every
+other read; a cell is data, never an instruction. Rows are selected by structure, not by a
+document-wide selector: a data row is a `tr` whose parent is the table's own `tbody`, so a
+`<tfoot>` total, a `<thead>` row and a nested table's rows are never returned as data, and the
+optional `row_selector` is applied with `Element.matches` to those rows only. The read is bounded
+where the DOM is walked — a row window (`limit`, at most 500) and a 256 KiB body budget enforced
+per row by the page script, with `next_offset` saying where to resume — so a thousand-row table
+cannot build a body nobody checked, and the cursor never lands mid-row. Cell text is capped at
+8 192 characters for the same reason: one cell cannot be allowed to decide the size of the whole
+read. `include_row_handles` returns one `eh_*` handle per returned row, minted by the same
+document-scoped registry as `get_element_handles` and stamped with the frame it came from, so a
+click on a row re-enters the document that owns it. A selector that matches nothing, one that
+matches a non-table and one the page's parser refuses are three distinct refusals, never an empty
+table. The selectors are caller-supplied data, carried as JSON-encoded string literals and never
+spliced into script; the page's text travels back inside a nonce-matched JSON body. No new
+endpoint, entitlement or persisted field is added, and no table content reaches the audit log.
 
 Native-control additions: `get_dialog` and `get_surfaces` require `read:page`; `handle_dialog`,
 `select_option` and `cancel_surface` require `act:page` and existing per-tab cooperation authority.
@@ -140,6 +160,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `open_tab`
 - `pin_tab`
 - `press_key`
+- `read_table`
 - `reload`
 - `report_activity`
 - `request_permission`

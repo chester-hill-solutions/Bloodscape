@@ -56,6 +56,7 @@ final class ToolCatalogTests: XCTestCase {
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
         "get_page_text", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
+        "read_table",
         "get_dialog", "get_surfaces", "get_field",
         "list_frames",
         "element_at_point",
@@ -74,6 +75,7 @@ final class ToolCatalogTests: XCTestCase {
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
         "get_dom_outline": ["tab_id": "si_1", "max_nodes": "100"],
         "get_element_handles": ["tab_id": "si_1", "max_handles": "100"],
+        "read_table": ["tab_id": "si_1", "limit": "100"],
         "get_dialog": ["tab_id": "si_1"],
         "get_surfaces": ["tab_id": "si_1"],
         "get_field": ["tab_id": "si_1", "selector": "textarea[name='model']", "max_bytes": "65536"],
@@ -376,12 +378,12 @@ final class ToolCatalogTests: XCTestCase {
     /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 42,
-            "42 core tools are declared (11 read-only + 31 acting, including the run executor)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 43,
+            "43 core tools are declared (11 read-only + 32 acting, including the run executor and read_table)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 56,
-            "56 tools are served; the run executor is a deliberate addition — one envelope over the existing catalogue, granting no authority its steps do not each carry"
+            ToolCatalog.all.count, 57,
+            "57 tools are served; the run executor and read_table are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, and one row-aware page read under read:page"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -443,6 +445,7 @@ final class ToolCatalogTests: XCTestCase {
             "get_distilled_dom": ["tab_id"],
             "get_dom_outline": ["tab_id"],
             "get_element_handles": ["tab_id"],
+            "read_table": ["tab_id"],
             "get_field": ["tab_id", "selector"],
             "get_dialog": ["tab_id"],
             "get_surfaces": ["tab_id"],
@@ -648,6 +651,38 @@ final class ToolCatalogTests: XCTestCase {
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1"]),
             .success(["tab_id": "si_1", "limit": "8192"]),
             "an absent budget normalises to the advertised default, so nothing downstream sees an absent one"
+        )
+
+        // `read_table`'s window: a row count with its own range, and an offset that starts at the first
+        // data row. The schema advertises both, the validator enforces both, and the defaults are the
+        // ones the tool's note quotes — a silent disagreement would make `tools/list` a lie.
+        let table = try actingDescriptor("read_table")
+        let tableLimit = try XCTUnwrap(schemaProperties(table)["limit"] as? [String: Any])
+        XCTAssertEqual(tableLimit["type"] as? String, "integer")
+        XCTAssertEqual(tableLimit["minimum"] as? Int, 1)
+        XCTAssertEqual(tableLimit["maximum"] as? Int, 500)
+        XCTAssertEqual(tableLimit["default"] as? Int, 100)
+        let tableOffset = try XCTUnwrap(schemaProperties(table)["offset"] as? [String: Any])
+        XCTAssertEqual(tableOffset["minimum"] as? Int, 0)
+        XCTAssertEqual(tableOffset["default"] as? Int, 0)
+
+        XCTAssertEqual(
+            ToolCatalog.validate("read_table", arguments: ["tab_id": "si_1"]),
+            .success(["tab_id": "si_1", "offset": "0", "limit": "100", "include_row_handles": "false"]),
+            "an absent window normalises to the advertised defaults, so nothing downstream sees an absent one"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("read_table", arguments: ["tab_id": "si_1", "limit": "500"]),
+            .success(["tab_id": "si_1", "offset": "0", "limit": "500", "include_row_handles": "false"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("read_table", arguments: ["tab_id": "si_1", "limit": "501"]),
+            .failure(.outOfRange("limit", 501, 1...500)),
+            "the row window is a count of rows, not the byte budget get_page_text takes"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("read_table", arguments: ["tab_id": "si_1", "offset": "-1"]),
+            .failure(.outOfRange("offset", -1, 0...1_000_000))
         )
 
         // The pane-width set is closed, and the schema's enum is exactly the validator's list.

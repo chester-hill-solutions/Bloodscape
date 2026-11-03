@@ -259,7 +259,7 @@ one-off patch"), its findings map to rows as follows:
 | Finding | Disposition |
 |---|---|
 | §1 — a wedged host reports `health: healthy` while every call times out; `crab status` reads only cached state | **Extends G3 (W5):** status must probe the surface, not report cached state as health — a cheap liveness call, not just a pid check |
-| §2 — `crab repl` never flushes results on a pipe; the buffer drains only at exit | **New row FN13-2** (fast, W2): flush per result / line-buffer stdout |
+| §2 — `crab repl` never flushes results on a pipe; the buffer drains only at exit | **FN13-2 — landed (`d8b0988`).** stdout is block-buffered when it is not a terminal; the three repl output sites now write and flush through one `CLIStdout` helper. Pinned by a test that does **not** close the stream before reading (closing flushes, which is what hid the bug), plus a control asserting an unflushed block-buffered stream really does hold the bytes back |
 | §3 — ~4 kB PTY line cap silently truncates; `\n` cannot be escaped in a value | **New row FN13-3** (mid, W2): `@file` arguments and/or length-prefixed stdin; stop eating backslashes. The PTY raw-mode half belongs to the client driver, i.e. the skill, not the server |
 | §4 — **every `crab exec` leaves a client registered** (`pid unknown`), slots fill, new calls time out | **Folded into E1, landed (`12047d6`)** — the reserved slot cannot work on top of a leak; E1's addendum characterised the real cause (one serial queue blocking on the main actor) as **FN13-7** |
 | §5 — narrow pane puts controls at negative x; `set_pane_width width=1280` re-laid the page and fixed the click | **Field-validates D1, landed (`1f67dd7`)** — the custom width is exactly the workaround the note found by hand. The diagnosis half (`is_clipped`) → **D2** (round 2); the refusal naming "outside the viewport; widen the pane" → **B5** (W3) |
@@ -539,8 +539,8 @@ execute.
 | Round | Rows | Why this pairing |
 |---|---|---|
 | 1 **complete** | `D1` (`1f67dd7`) ∥ `E1` (`12047d6`) | Different subsystems; the one shared file (`AgentSurfaceHost`) was hunk-split into two bisect-safe commits — D1's standalone state built green and the reassembled file verified byte-identical by checksum. Boundary run: **843 + 1 046 = 1 889, all green.** E1's addendum found the FN-13 §1+§4 root cause → row **FN13-7** (W2). One cosmetic residual: `doctor-smoke.sh`'s settled-count can pass while a one-shot's tail closes; if it flakes, grep for `reserved:` in that loop |
-| 2 (in flight) | `C3` **alone** | The planned `C3 ∥ D2` pairing does not survive the file map: they share **three** files (`CefInjectedScripts`, `EngineTab`, `BrowserSnapshot`). Round 1's split worked because it was one file with one hunk; three would be a botched merge waiting to happen — and C3 moves the count (56→57), so it must not race anything. `C3` also carries `RELEASE-THREAT-MODEL.md`, which is a security document and needs its own entry, not a drive-by bump |
-| 3 | `D2` | Sequential by the same argument. Every remaining W1 row touches `BrowserSnapshot` + `AgentSurfaceHost`, so the `‖` marks are slice-level only — the file-level truth is a chain |
+| 2 **complete** | `C3` (`26cd4ac`) | The planned `C3 ∥ D2` pairing does not survive the file map: they share **three** files (`CefInjectedScripts`, `EngineTab`, `BrowserSnapshot`). Round 1's split worked because it was one file with one hunk; three would be a botched merge waiting to happen — and C3 moves the count (56→57), so it must not race anything. `C3` also carries `RELEASE-THREAT-MODEL.md`, which is a security document and needs its own entry, not a drive-by bump |
+| 3 (in flight) | `D2` | Sequential by the same argument. Every remaining W1 row touches `BrowserSnapshot` + `AgentSurfaceHost`, so the `‖` marks are slice-level only — the file-level truth is a chain |
 | 4 | `C2` | Same |
 | 5 | `C1` | Adds the last tool (57→58) |
 
@@ -574,6 +574,19 @@ landed ahead of `C3`/`D2`:
   the FN14-1 agent hit it three times and had to skip the test by name to get a run through. The helper
   now skips on `pipe(2)` failure and on a pipe landing on a standard descriptor (which means the
   runner's stdio is closed, and closing it here would take the harness's channel, not the test's).
+
+- **`C3` — landed and committed (`26cd4ac`).** Reviewed personally: the row scope is structural (a data
+  row is a `tr` whose parent is the table's own `tbody`, so `tfoot`/`thead`/nested rows are excluded
+  without naming any of them, and `row_selector` is applied with `Element.matches` to those rows only);
+  `next_offset` advances only for a row actually returned, so a partial row can never be handed back
+  as a whole one and `truncated ⇔ next < total`; the byte budget is enforced where the DOM is walked
+  and the first row of a read is always returned, so a paging caller cannot loop. Three refusals stayed
+  three facts (`no_such_table`, `not_a_table`, `invalid_selector`) instead of collapsing "matched
+  nothing" into "not a table". Verified independently: **866 + 1 080 = 1 946, 0 failures.**
+- **Practice change: the README count now moves with every row, not only at a wave gate.** `main` is
+  the push target and CI runs `check.sh` on push, so a stale documented count is a broken build waiting
+  for the next push. The "gate only" rule was written when each wave lived on its own branch; it is
+  superseded here, and `26cd4ac` carries the count to 1 946.
 
 Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after the last row (`C1`): `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
 

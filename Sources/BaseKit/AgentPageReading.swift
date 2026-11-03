@@ -117,6 +117,56 @@ public struct AgentPageElements: Sendable, Equatable {
     }
 }
 
+/// One table's data rows, as a read returned them.
+///
+/// The row-aware counterpart of ``AgentPageElements``: where that carries the elements an agent could
+/// act on, this carries the **data** a table holds — headers, cells, spans and the paging cursor.
+/// Every field the page authored (header text, cell text, the spans it declared) is page content, so
+/// the tool result built from this carries `provenance: pageContent`.
+///
+/// `rowCount`, `nextOffset`, `mutationGen` and `isTruncated` are the read's own facts. `nextOffset` is
+/// the only honest way to ask for the next page: the engine is what knows which rows survived the
+/// same-`tbody` rule and the byte budget, so a caller computing `offset + limit` itself would skip rows
+/// whenever the budget stopped the read early.
+///
+/// Row handles, when requested, are the page's own addresses for the `<tr>` elements — stable only
+/// while the DOM is, exactly as element handles are — and each carries the frame it came from so a
+/// click re-enters the right document.
+public struct AgentTable: Sendable, Equatable {
+    /// The header cells, in column order. Empty for a table that declares none.
+    public var headers: [String]
+    /// The data rows returned by this call, each a list of cells in document order.
+    public var rows: [[EngineTable.Cell]]
+    /// How many data rows the table has — not how many were returned.
+    public var rowCount: Int
+    /// The offset to pass next to continue where this read stopped. Always a row start.
+    public var nextOffset: Int
+    /// The document's mutation generation as of this read (DEC-21).
+    public var mutationGen: Int
+    /// Whether more data rows exist than this call returned.
+    public var isTruncated: Bool
+    /// One handle per returned row, aligned with ``rows``; empty unless the caller asked for them.
+    public var rowHandles: [EngineTable.RowHandle]
+
+    public init(
+        headers: [String],
+        rows: [[EngineTable.Cell]],
+        rowCount: Int,
+        nextOffset: Int,
+        mutationGen: Int = 0,
+        isTruncated: Bool,
+        rowHandles: [EngineTable.RowHandle] = []
+    ) {
+        self.headers = headers
+        self.rows = rows
+        self.rowCount = rowCount
+        self.nextOffset = nextOffset
+        self.mutationGen = mutationGen
+        self.isTruncated = isTruncated
+        self.rowHandles = rowHandles
+    }
+}
+
 /// Why a page read could not be completed.
 ///
 /// Typed and separate from `ToolCallError`, exactly as ``AgentActionError`` is: this is the
@@ -153,6 +203,17 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
     case ambiguousField(String, Int)
     /// The field exists but must not be read: a password or file input, or a non-form element.
     case fieldRefused(String)
+    /// The selector matched no table, so there are no rows to read.
+    ///
+    /// Distinct from ``notATable(_:)`` and from ``noSuchField(_:)``: nothing matched at all, which is a
+    /// selector to widen rather than an element to re-identify — and a form field is not a table, so
+    /// reusing that case would send a caller looking for the wrong kind of node.
+    case noSuchTable(String)
+    /// The selector matched an element that is **not** a `<table>`, so there are no rows to read.
+    ///
+    /// Distinct from ``noSuchTable(_:)``: the selector worked and found the wrong kind of thing. A
+    /// caller that was told "no such table" would widen a selector that was never the problem.
+    case notATable(String)
     /// A frame id no longer exists in this tab. Never a silent fallback to the top document.
     case noSuchFrame(String)
     /// The caller's CSS selector is not valid CSS, so the page refused to match it.
@@ -187,6 +248,12 @@ public enum AgentPageReadError: Error, Equatable, Sendable, CustomStringConverti
             "\(selector) matches \(count) form fields. Use a selector that matches exactly one."
         case .fieldRefused(let reason):
             "This field cannot be read: \(reason)."
+        case .noSuchTable(let selector):
+            selector.isEmpty
+                ? "This document has no table to read."
+                : "No table matches \(selector). Re-read the page, or omit the selector to read the document's first table."
+        case .notATable(let selector):
+            "\(selector) matches an element that is not a table, so it has no rows to read. Use a selector that matches a <table>."
         case .noSuchFrame(let frameID):
             "No frame with id \(frameID) in this tab any more. Call list_frames to read the current frames; a navigation replaces ids."
         case .invalidSelector(let selector):
@@ -518,6 +585,26 @@ public protocol AgentPageReading: AnyObject {
         timeout: Duration
     ) async throws -> AgentPageField
 
+    /// One table's data rows, paged by row offset.
+    ///
+    /// The row-aware read: a caller that describes rows by position cannot express "the data rows",
+    /// because a `tfoot` row is the first child of *its* parent too (`FIELD-NOTES-12.md` §4). This read
+    /// answers the question the selector could not — a data row is a `tr` whose parent is the table's
+    /// own `tbody` — and pages the answer with a cursor the **engine** computed.
+    ///
+    /// The same scope rule and typed errors as the other reads, plus three of its own:
+    /// ``AgentPageReadError/noSuchTable(_:)`` when the selector matches nothing,
+    /// ``AgentPageReadError/notATable(_:)`` when it matches something that is not a table, and
+    /// ``AgentPageReadError/invalidSelector(_:)`` when the page's own parser refused it.
+    ///
+    /// `query.offset` must be the `nextOffset` of the previous call rather than `offset + limit`:
+    /// the engine stops early when its byte budget runs out, and only it knows where it stopped.
+    func agentPageTable(
+        itemID: SidebarItemID,
+        query: EngineTableQuery,
+        timeout: Duration
+    ) async throws -> AgentTable
+
     /// Every frame in the tab's current frame tree, main frame included.
     func agentPageFrames(
         itemID: SidebarItemID,
@@ -561,6 +648,16 @@ public protocol AgentPageReading: AnyObject {
 }
 
 public extension AgentPageReading {
+    /// Default: **this backend cannot read tables**, and says so rather than returning an empty table
+    /// that would look like a table with no rows.
+    func agentPageTable(
+        itemID: SidebarItemID,
+        query: EngineTableQuery,
+        timeout: Duration
+    ) async throws -> AgentTable {
+        throw AgentPageReadError.unsupported
+    }
+
     /// Default: **this backend cannot read form fields**, and says so rather than returning a blank
     /// value that would look like an empty field.
     func agentPageField(

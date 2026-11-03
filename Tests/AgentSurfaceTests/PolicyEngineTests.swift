@@ -345,6 +345,9 @@ final class PolicyEngineTests: XCTestCase {
         "get_distilled_dom": .readPage,
         "get_dom_outline": .readPage,
         "get_element_handles": .readPage,
+        // The row-aware table read: the page's own headers, cells and spans, read without touching it.
+        // Same reach as the other page reads, so `read:page` and not an acting capability.
+        "read_table": .readPage,
         "get_field": .readPage,
         "get_dialog": .readPage,
         "get_surfaces": .readPage,

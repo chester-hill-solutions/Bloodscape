@@ -597,6 +597,235 @@ enum CefInjectedScripts {
         """
     }
 
+    /// The script that asks the page to report one table's data rows.
+    ///
+    /// ### What a data row is, and why that is the whole fix
+    ///
+    /// A row is a `tr` whose parent is **the table's own `tbody`**. That single property is what makes
+    /// this verb worth having: a `tfoot` total is a `tr` whose parent is the `tfoot`, a header row's
+    /// parent is the `thead`, and a nested table's rows have their own `tbody`. None of them is a child
+    /// of the body scope, so none of them can be returned as data — no matter what a caller's selector
+    /// would have matched (`FIELD-NOTES-12.md` §4: `#grid tr:nth-child(1)` picks up the footer because
+    /// the footer row is the first child of *its* parent).
+    ///
+    /// The row selector is applied with `Element.matches` **to the rows that survived that rule**, never
+    /// as a document-wide search. That is the second half of the same fix: `tr:nth-child(1)` can now
+    /// only ever name a row inside the body scope, so a positional selector is safe here.
+    ///
+    /// A table built by script, or parsed as XHTML, may have no `tbody` at all; the table itself is then
+    /// the row scope, and `thead`/`tfoot` rows are still excluded because their parent is the section
+    /// rather than the table.
+    ///
+    /// ### Headers
+    ///
+    /// `thead th`, in column order. A table with no `thead` that declares its header inline falls back
+    /// to the first row's cells — but **only when every one of them is a `th`**. A row-header row
+    /// (`<th>Total</th><td>5</td>`) is data with a header cell, not a header row, and consuming it would
+    /// silently drop a row. When the fallback does fire, that row *is* the headers and is not returned
+    /// as data as well: the same row counted twice is the failure this read exists to avoid.
+    ///
+    /// ### The bound lives here
+    ///
+    /// As in ``elementHandlesScript(nonce:maxHandles:scopeSelector:)``, the answer is JSON, so a byte
+    /// cap in transit would produce invalid JSON. The script therefore decides **per row** whether the
+    /// row fits the remaining budget, and reports `next_offset`/`truncated` when it stops — and it only
+    /// advances `next_offset` for rows it actually returned, so a page never starts mid-row.
+    ///
+    /// The **first** row of a read is returned even when it alone exceeds the budget. Without that, one
+    /// pathological row would refuse every read of it and `next_offset` would stand still, which is a
+    /// caller looping forever on the same offset rather than a bounded read.
+    ///
+    /// ### The refusal path is valid JSON
+    ///
+    /// A selector the page refuses, a selector that matches nothing and a selector that matches
+    /// something which is not a table are three different answers, and each is reported as a status
+    /// inside a well-formed body rather than as a throw. A throw would look exactly like a page that
+    /// never answered, and `mutation_gen` rides even a refusal: the settle loop treats every report as
+    /// a poll.
+    ///
+    /// Nothing a page wrote is spliced into the *frame*: the interpolations are a minted UUID, five
+    /// integers and — only when the caller supplied them — two selectors encoded as JS **string
+    /// literals** by ``jsStringLiteral(_:)``. The page-authored text travels inside the JSON body, which
+    /// the relay treats as untrusted.
+    static func tableScript(nonce: String, query: EngineTableQuery) -> String {
+        let selector = query.selector.map(jsStringLiteral) ?? "null"
+        let rowSelector = query.rowSelector.map(jsStringLiteral) ?? "null"
+        return """
+        (function () {
+          try {
+            var doc = document;
+        \(elementHelpersJS)
+            var wanted = \(selector);
+            var rowWanted = \(rowSelector);
+            var offset = \(query.offset);
+            var limit = \(query.limit);
+            var maxBytes = \(query.maxBytes);
+            var withHandles = \(query.includeRowHandles ? "true" : "false");
+            var encoder = window.TextEncoder ? new TextEncoder() : null;
+            function bytesOf(value) {
+              if (encoder) return encoder.encode(value).length;
+              return String(value).length;
+            }
+            function report(status, headers, rows, rowCount, nextOffset, rowHandles, truncated) {
+              console.log('\(EngineTableReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: status, headers: headers, rows: rows, row_count: rowCount,
+                next_offset: nextOffset, row_handles: rowHandles, truncated: truncated,
+                mutation_gen: window.__crabMutationGen
+              }));
+            }
+            // A refusal is a report like any other: valid JSON, the generation included, and no rows.
+            // The caller is told which of the three refusals it was, because the repairs differ.
+            function refuse(status) {
+              report(status, [], [], 0, 0, [], false);
+            }
+
+            // The rendered text of a cell, whitespace-collapsed and cut at the read's cell ceiling.
+            // `innerText` rather than `textContent` for the same reason the page-text read uses it: a
+            // cell hidden from a person is not data they can see, and a cell longer than the ceiling is
+            // prose in a table rather than a value.
+            function textOf(node) {
+              var raw = node.innerText === undefined ? '' : node.innerText;
+              var text = String(raw).replace(/\\s+/g, ' ').trim();
+              if (text.length <= \(EngineTable.cellCharacterLimit)) return text;
+              var cut = text.slice(0, \(EngineTable.cellCharacterLimit));
+              // Never leave half a surrogate pair: a lone high surrogate is not text, and a JSON body
+              // carrying one is a body that may not decode — which would turn one long cell into a
+              // read that never answers. The same care `capByBytes` takes with a half character.
+              var last = cut.charCodeAt(cut.length - 1);
+              if (last >= 0xD800 && last <= 0xDBFF) cut = cut.slice(0, cut.length - 1);
+              return cut;
+            }
+            // The page's own span, as an integer. Absent, negative or unparseable means the HTML
+            // default of 1; `0` is a legal `rowspan` ("to the end of the row group") and is reported as
+            // the page wrote it rather than folded into the default.
+            function spanOf(raw) {
+              var n = parseInt(raw, 10);
+              if (!isFinite(n) || n < 0) return 1;
+              return n;
+            }
+            function cellElements(tr) {
+              var out = [];
+              var kids = tr.children || [];
+              for (var i = 0; i < kids.length; i++) {
+                var tag = String(kids[i].tagName || '').toLowerCase();
+                if (tag === 'td' || tag === 'th') out.push(kids[i]);
+              }
+              return out;
+            }
+            function cellsOf(tr) {
+              var elements = cellElements(tr);
+              var out = [];
+              for (var i = 0; i < elements.length; i++) {
+                var node = elements[i];
+                out.push({
+                  text: textOf(node),
+                  rowspan: spanOf(node.getAttribute ? node.getAttribute('rowspan') : null),
+                  colspan: spanOf(node.getAttribute ? node.getAttribute('colspan') : null)
+                });
+              }
+              return out;
+            }
+
+            var table = null;
+            if (wanted === null) {
+              table = doc.querySelector('table');
+            } else {
+              try {
+                table = doc.querySelector(wanted);
+              } catch (e) {
+                refuse('invalid_selector'); return;
+              }
+              if (table && String(table.tagName || '').toLowerCase() !== 'table') {
+                refuse('not_a_table'); return;
+              }
+            }
+            if (!table) { refuse('no_such_table'); return; }
+
+            // **The row scope.** A data row is a `tr` whose parent is one of this table's own `tbody`
+            // elements. A `tfoot` row, a `thead` row and a nested table's row are each children of
+            // something else, so the rule excludes all three without naming any of them.
+            var scopes = [];
+            var bodies = table.tBodies;
+            if (bodies && bodies.length) {
+              for (var b = 0; b < bodies.length; b++) scopes.push(bodies[b]);
+            } else {
+              scopes.push(table);
+            }
+            var dataRows = [];
+            for (var s = 0; s < scopes.length; s++) {
+              var scopeKids = scopes[s].children || [];
+              for (var k = 0; k < scopeKids.length; k++) {
+                if (String(scopeKids[k].tagName || '').toLowerCase() === 'tr') {
+                  dataRows.push(scopeKids[k]);
+                }
+              }
+            }
+
+            // Headers first, from the unfiltered rows: the header row must be recognised before a row
+            // selector can remove it, or a table whose header row matches the selector would report no
+            // headers at all.
+            var headers = [];
+            var headCells = table.querySelectorAll ? table.querySelectorAll('thead th') : [];
+            for (var h = 0; h < headCells.length; h++) headers.push(textOf(headCells[h]));
+            if (headers.length === 0 && dataRows.length > 0) {
+              var firstRow = cellElements(dataRows[0]);
+              var allHeaderCells = firstRow.length > 0;
+              for (var f = 0; f < firstRow.length; f++) {
+                if (String(firstRow[f].tagName || '').toLowerCase() !== 'th') allHeaderCells = false;
+              }
+              if (allHeaderCells) {
+                for (var g = 0; g < firstRow.length; g++) headers.push(textOf(firstRow[g]));
+                // The fallback row *is* the headers. Returning it as data too would count the same row
+                // twice, which is the class of error this read exists to remove.
+                dataRows.shift();
+              }
+            }
+
+            // The row selector is applied to the rows that already survived the same-`tbody` rule, with
+            // the page's own `matches`. A selector the page refuses is a refusal, not an empty table.
+            if (rowWanted !== null) {
+              var kept = [];
+              try {
+                for (var r = 0; r < dataRows.length; r++) {
+                  if (dataRows[r].matches(rowWanted)) kept.push(dataRows[r]);
+                }
+              } catch (e) {
+                refuse('invalid_selector'); return;
+              }
+              dataRows = kept;
+            }
+
+            var total = dataRows.length;
+            var start = offset > 0 ? offset : 0;
+            if (start > total) start = total;
+            var rows = [];
+            var handles = [];
+            var next = start;
+            var used = 0;
+            for (var i = start; i < total && rows.length < limit; i++) {
+              var cells = cellsOf(dataRows[i]);
+              var size = bytesOf(JSON.stringify(cells)) + 1;
+              // The first row of a read is always returned whole: a budget that could refuse every row
+              // would leave `next_offset` where it was and make a paging caller loop forever.
+              if (rows.length > 0 && used + size > maxBytes) break;
+              used += size;
+              rows.push(cells);
+              if (withHandles) handles.push({ handle: handleFor(dataRows[i]) });
+              // Only a row that was actually returned moves the cursor, so `next_offset` is always a
+              // row start and a partial row is never handed back as a whole one.
+              next = i + 1;
+            }
+
+            report('ok', headers, rows, total, next, handles, next < total);
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports and the read times
+            // out, which is the honest outcome — and letting it escape would tell the page that we
+            // read it and how.
+          }
+        })();
+        """
+    }
+
     /// The script that asks the page what a CSS selector currently matches.
     ///
     /// ### One question, three honest answers

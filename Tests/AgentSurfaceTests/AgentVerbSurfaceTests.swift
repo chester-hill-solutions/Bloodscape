@@ -119,6 +119,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "get_distilled_dom",
             "get_dom_outline",
             "get_element_handles",
+            "read_table",
             "get_field", "get_dialog", "get_surfaces",
             "list_frames",
             "element_at_point",

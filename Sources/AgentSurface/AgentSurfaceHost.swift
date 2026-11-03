@@ -1731,6 +1731,41 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     : "\(scopeNote)Read the whole addressable element list. \(stability)"
             )
 
+        case "read_table":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            // The same shape as the reads above: the catalogue validated the id's *shape*, normalised
+            // the row window and the two selectors, and whether such a tab exists is the reader's
+            // question to answer (`noSuchItem`), not this function's.
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let limit = arguments["limit"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("limit", arguments["limit"] ?? "(missing)")
+            }
+            guard let offset = arguments["offset"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("offset", arguments["offset"] ?? "(missing)")
+            }
+            let table = try readTable(
+                itemID: itemID,
+                query: EngineTableQuery(
+                    frameID: arguments["frame_id"],
+                    selector: arguments["selector"],
+                    rowSelector: arguments["row_selector"],
+                    offset: offset,
+                    limit: limit,
+                    includeRowHandles: arguments["include_row_handles"] == "true"
+                )
+            )
+            // The paging instruction is ours, so it belongs in the note: `next_offset` is the only
+            // correct continuation, and a caller that does the arithmetic itself skips rows whenever the
+            // engine's byte budget stopped the read early.
+            result = BrowserSnapshot.table(
+                tool: "read_table",
+                itemID: itemID,
+                table: table,
+                note: table.isTruncated
+                    ? "Read \(table.rows.count) rows from offset \(offset) of \(table.rowCount); more remain. Continue with offset=\(table.nextOffset). Each cell's text is capped at \(EngineTable.cellCharacterLimit) characters."
+                    : "Read \(table.rows.count) rows from offset \(offset) of \(table.rowCount); that is the whole table. Each cell's text is capped at \(EngineTable.cellCharacterLimit) characters."
+            )
+
         case "get_field":
             guard let raw = arguments["tab_id"], let selector = arguments["selector"] else {
                 throw ToolArgumentError.missing("tab_id or selector")
@@ -2274,6 +2309,16 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// waiting. Five seconds is long past any honest local round trip and short enough that a tool call
     /// is still a tool call rather than a hang.
     private static let pageReadTimeout: Duration = .seconds(5)
+    /// A table read walks every row of one table in the page's main thread and then serialises up to
+    /// `limit` of them, so it is deliberately **not** the text read's budget.
+    ///
+    /// Five seconds is right for "ask the page for its text": that is one `innerText` call. A thousand
+    /// rows is a thousand `matches` calls plus a thousand cell walks, on a renderer that may be busy
+    /// laying out the very table being read — and a budget shared with the text read would report
+    /// `timedOut` for a *large* table, which reads to a caller as a broken page. Ten seconds is twice
+    /// the text read, and still short enough that a wedged renderer is a refusal rather than a hang.
+    /// It is not `fullPageCaptureTimeout`'s twenty: this is a DOM walk, not a render.
+    private static let tableReadTimeout: Duration = .seconds(10)
     /// A full-page capture renders a much taller surface than a viewport read, so it gets a larger
     /// budget. It is still bounded: a renderer that cannot answer is a refusal, not a hang.
     private static let fullPageCaptureTimeout: Duration = .seconds(20)
@@ -2340,6 +2385,19 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 scopeSelector: scopeSelector,
                 maxHandles: maxHandles,
                 timeout: Self.pageReadTimeout
+            )
+        }
+    }
+
+    /// Reads one table's data rows, blocking this connection's thread until the page answers or the
+    /// timeout fires. The same shape as ``readElementHandles(itemID:frameID:scopeSelector:maxHandles:)``;
+    /// the difference is the budget (see ``tableReadTimeout``) and that the paging cursor comes back
+    /// from the engine rather than from anything this layer computes.
+    private func readTable(itemID: SidebarItemID, query: EngineTableQuery) throws -> AgentTable {
+        guard let pageReader else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await pageReader.agentPageTable(
+                itemID: itemID, query: query, timeout: Self.tableReadTimeout
             )
         }
     }
@@ -3398,6 +3456,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             case .fieldRefused:
                 ToolFailure(code: "field_refused", retryable: false,
                             hint: "Choose another field; this one must not be read.")
+            case .noSuchTable(let selector):
+                // Caller-fixable, and a different repair from `not_a_table`: nothing matched, so the
+                // selector is too narrow or the document is the wrong one.
+                ToolFailure(code: "no_such_table", retryable: false,
+                            hint: "No table matches the selector; omit it to read the document's first table.", target: selector)
+            case .notATable(let selector):
+                ToolFailure(code: "not_a_table", retryable: false,
+                            hint: "The selector matched something that is not a <table>; point it at a table.", target: selector)
             case .noSuchFrame(let frameID):
                 ToolFailure(code: "no_such_frame", retryable: false,
                             hint: "Call list_frames; a navigation replaces frame ids.", target: frameID)
