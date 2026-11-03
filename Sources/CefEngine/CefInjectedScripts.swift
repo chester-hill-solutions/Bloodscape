@@ -20,28 +20,96 @@ enum CefInjectedScripts {
     /// menu would read as though every item were on screen and every hidden field were visible.
     ///
     /// It reports through **`console.log`**, on the channel described in ``CefPageTextRelay``, and it
-    /// carries three things: the sentinel that marks a report as ours, the nonce that ties it to this
-    /// read, and the page's own count of its whole text.
+    /// carries the sentinel that marks a report as ours, the nonce that ties it to this read, the
+    /// page's own count of its whole text, the byte offset this slice starts at, and the document's
+    /// mutation generation (DEC-21):
     ///
-    /// The count is what lets a caller tell "this page is 8 kB" from "we stopped reading at 8 kB", and
-    /// it is also how a report the *transport* cut short is detectable — so the text is sliced to a
-    /// byte budget **plus one character**, since a character is never fewer than a byte, and anything
-    /// longer than the budget is proof there was more.
+    ///     <sentinel><nonce>:<totalBytes>:<offset>:<mutationGen>:<text>
+    ///
+    /// ### Bytes, not code units
+    ///
+    /// `offset` is a **byte** offset into the page's UTF-8 text, while JavaScript strings are UTF-16
+    /// and `.slice()` counts code units. Slicing a JS string by a byte offset would silently
+    /// misalign on any accented letter, curly quote or em dash. So the text is encoded **once** with
+    /// `TextEncoder`, the byte array is sliced, and the slice is decoded with `TextDecoder`. The
+    /// decoder runs in `stream` mode only when the window stops before the document does: an
+    /// incomplete trailing sequence is then buffered rather than repaired into `U+FFFD`, and the
+    /// next read starts on the boundary. The final window is decoded whole, so the document's last
+    /// character is never dropped.
+    ///
+    /// ### A hostile offset is advanced, not repaired
+    ///
+    /// An offset that lands inside a UTF-8 sequence advances to the next character boundary (at most
+    /// three bytes — a sequence is at most four, so only its last byte can be the one landed on)
+    /// rather than letting the decoder emit a replacement character. A caller paging by
+    /// `next_offset` never hits this; a hostile or stale one gets a boundary and is told where the
+    /// slice really started in the `offset` header field.
+    ///
+    /// ### The token is checked before the slice
+    ///
+    /// `expectedMutationGen` is `-1` when the caller sent no token (a first read, never refused).
+    /// A non-negative token that does not match the page's current generation makes the script
+    /// report **no text** — the header still carries the current generation and the offset, so the
+    /// caller is refused with the token it must retry against. That check happening before the
+    /// slice is the difference between "refused" and "silently handed a slice of a different
+    /// document".
+    ///
+    /// The page's count is what lets a caller tell "this page is 8 kB" from "we stopped reading at
+    /// 8 kB", and it is also how a report the *transport* cut short is detectable — so the text is
+    /// sliced to a byte budget **plus one byte**, since anything longer than the budget is proof
+    /// there was more. A character can be several bytes, so the decoder may drop the partial tail
+    /// instead of filling the extra byte; `next_offset` is then computed from the bytes actually
+    /// returned, not from the budget.
     ///
     /// Nothing a page wrote is ever spliced into this string: the interpolation is a minted UUID and
-    /// two integers. The only things crossing *into* the page are identifiers we made; the only thing
-    /// crossing back is page text, which the relay treats as untrusted and caps on its own side. No tab
-    /// id travels back either — it would be a field sent and never checked, which looks like a guard
-    /// while being decoration. The browser that logged the report *is* the tab.
-    static func reportScript(nonce: String, maxBytes: Int) -> String {
-        """
+    /// four integers. The only thing crossing back is page text, which the relay treats as untrusted
+    /// and caps on its own side.
+    static func reportScript(
+        nonce: String,
+        offset: Int = 0,
+        maxBytes: Int,
+        expectedMutationGen: Int? = nil
+    ) -> String {
+        let expected = expectedMutationGen.map(String.init) ?? "-1"
+        return """
         (function () {
           try {
             var root = document.body || document.documentElement;
             var text = String(root ? (root.innerText || '') : '');
             var encoder = window.TextEncoder ? new TextEncoder() : null;
-            var total = encoder ? encoder.encode(text).length : text.length;
-            console.log('\(EnginePageTextReport.sentinel)' + '\(nonce)' + ':' + total + ':' + text.slice(0, \(maxBytes + 1)));
+            var decoder = window.TextDecoder ? new TextDecoder() : null;
+            var generation = (typeof window.__crabMutationGen === 'number') ? window.__crabMutationGen : 0;
+            var expected = \(expected);
+            var requested = \(offset);
+            var budget = \(maxBytes);
+            // Both halves are required for a byte read: an encoder without a decoder would slice
+            // bytes it cannot turn back into text and report an empty page. Without both, the count
+            // and the offset are UTF-16 code units instead of bytes. That fallback is
+            // self-consistent, so a caller paging by next_offset is not dropped or repeated — it is
+            // only measured in a different unit.
+            var bytes = (encoder && decoder) ? encoder.encode(text) : null;
+            var total = bytes ? bytes.length : text.length;
+            var start = requested > 0 ? requested : 0;
+            if (start > total) start = total;
+            if (bytes) {
+              while (start < total && (bytes[start] & 0xC0) === 0x80) start += 1;
+            }
+            if (expected >= 0 && generation !== expected) {
+              console.log('\(EnginePageTextReport.sentinel)' + '\(nonce)' + ':' + total + ':' + start + ':' + generation + ':');
+              return;
+            }
+            var slice = '';
+            if (!bytes) {
+              slice = text.slice(start, start + budget + 1);
+            } else {
+              var end = Math.min(total, start + budget + 1);
+              var windowBytes = bytes.subarray(start, end);
+              // `stream` only when more of the document follows. An incomplete tail is buffered
+              // (not turned into U+FFFD) and re-read from the boundary next time; the last window
+              // is decoded whole so its final character is flushed, not buffered away.
+              slice = decoder ? decoder.decode(windowBytes, { stream: end < total }) : '';
+            }
+            console.log('\(EnginePageTextReport.sentinel)' + '\(nonce)' + ':' + total + ':' + start + ':' + generation + ':' + slice);
           } catch (e) {
             // Swallowed on purpose: a page that throws here simply never reports and the read times
             // out, which is the honest outcome — and letting it escape would tell the page that we

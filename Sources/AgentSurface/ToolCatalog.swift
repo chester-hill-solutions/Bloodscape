@@ -262,7 +262,7 @@ public enum ToolCatalog {
             name: "get_page_text",
             title: "Read page text",
             summary: "The text a tab's page renders, as a person would read it.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"limit":{"type":"integer","minimum":1,"maximum":32768,"default":8192,"description":"Byte budget for the returned text. The result says when it was cut."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"limit":{"type":"integer","minimum":1,"maximum":32768,"default":8192,"description":"Byte budget for the returned text. The result says when it was cut."},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0,"description":"Byte offset into the page's UTF-8 text. Pass the previous result's next_offset to continue; a read at that offset resumes exactly where the last one stopped."},"mutation_gen":{"type":"integer","minimum":0,"description":"The mutation_gen from the previous page's result. Required when offset is greater than 0; a mismatch is refused with the current token instead of returning a slice of a changed document."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // The entire purpose of the verb: every character of it is the page's own, and a page
             // writes its own title too.
             returnsPageContent: true
@@ -718,11 +718,30 @@ public enum ToolCatalog {
         case "get_page_text":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
                 .flatMap { id in
-                    // The byte budget is normalised in even when the caller omitted it, so nothing
-                    // downstream has to know what "absent" means — the same rule as every other tool
-                    // with a defaulted argument.
-                    optionalPageTextBytes(arguments["limit"]).map { bytes in
-                        addFrame(arguments["frame_id"], to: ["tab_id": id, "limit": String(bytes)])
+                    // The byte budget and the cursor are normalised in even when the caller omitted
+                    // them, so nothing downstream has to know what "absent" means — the same rule as
+                    // every other tool with a defaulted argument. The cursor is bytes, not rows:
+                    // `read_table`'s offset is a row index and has its own range.
+                    optionalPageTextBytes(arguments["limit"]).flatMap { bytes in
+                        optionalPageTextOffset(arguments["offset"]).flatMap { offset in
+                            optionalPageTextMutationGen(arguments["mutation_gen"]).flatMap { generation in
+                                // A cursor without its token is the silent shift DEC-22 exists to
+                                // prevent: the offset belonged to one version of the document, and
+                                // without the generation there is nothing to notice a re-render
+                                // against. Refusing here, at the seam that owns the decision, is the
+                                // only place a caller can be told which argument to add.
+                                if offset > 0, generation == nil {
+                                    return .failure(.missing("mutation_gen"))
+                                }
+                                var fields = [
+                                    "tab_id": id,
+                                    "limit": String(bytes),
+                                    "offset": String(offset),
+                                ]
+                                if let generation { fields["mutation_gen"] = String(generation) }
+                                return .success(addFrame(arguments["frame_id"], to: fields))
+                            }
+                        }
                     }
                 }
 
@@ -1178,6 +1197,19 @@ public enum ToolCatalog {
     private static let pageTextByteRange = 1...32_768
     private static let defaultPageTextBytes = 8_192
 
+    /// The `offset` range for `get_page_text`: a **byte** offset into the page's UTF-8 text.
+    ///
+    /// Zero-based, because the first byte of the document is the natural start; one million bytes is
+    /// the ceiling, which is far past the 32 kB a single page returns and past any document an agent
+    /// should page through rather than search (`grep_page` is the cheap way to find something in a
+    /// very large page). A row index (`read_table`'s offset) and a byte offset are different units
+    /// and deliberately have different ranges, so neither helper can be mistaken for the other.
+    ///
+    /// The schema advertises the same range and default, and `ToolCatalogTests` asserts the two
+    /// agree — a silent disagreement would make `tools/list` a lie about the contract it publishes.
+    private static let pageTextOffsetRange = 0...1_000_000
+    private static let defaultPageTextOffset = 0
+
     /// The value budget for `get_field`: 64 KiB by default, 256 KiB at most.
     ///
     /// A hidden framework model can be tens of kilobytes (the VAN fixture's is 15 KB), and it is the
@@ -1592,6 +1624,34 @@ public enum ToolCatalog {
         guard let number = Int(value) else { return .failure(.unknownValue("limit", value)) }
         guard pageTextByteRange.contains(number) else {
             return .failure(.outOfRange("limit", number, pageTextByteRange))
+        }
+        return .success(number)
+    }
+
+    /// The `offset` argument of `get_page_text`, a **byte** cursor rather than a row index.
+    ///
+    /// Absent means the start of the document. Present-but-not-a-number is `.unknownValue`;
+    /// present-and-numeric-but-outside the range is `.outOfRange`, naming the range it enforced.
+    private static func optionalPageTextOffset(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultPageTextOffset) }
+        guard let number = Int(value) else { return .failure(.unknownValue("offset", value)) }
+        guard pageTextOffsetRange.contains(number) else {
+            return .failure(.outOfRange("offset", number, pageTextOffsetRange))
+        }
+        return .success(number)
+    }
+
+    /// The `mutation_gen` argument of `get_page_text`, the token the previous page's result carried.
+    ///
+    /// Absent means a first read and is never refused. A negative value is not a generation the page
+    /// could have reported, so it is a caller error rather than a token that will never match. The
+    /// upper bound is not advertised because a generation is a monotonic counter with no natural
+    /// ceiling; only its sign is a contract.
+    private static func optionalPageTextMutationGen(_ raw: String?) -> Result<Int?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        guard let number = Int(value) else { return .failure(.unknownValue("mutation_gen", value)) }
+        guard number >= 0 else {
+            return .failure(.outOfRange("mutation_gen", number, 0...Int.max))
         }
         return .success(number)
     }

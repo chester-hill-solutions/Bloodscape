@@ -421,4 +421,60 @@ struct PageReadTests {
             )
         }
     }
+
+    // MARK: The cursor
+
+    /// The cursor reaches the engine — not just the surface — and the engine's answer carries the
+    /// three new facts back. `requestedPageTextOffsets` is the proof the offset was passed rather than
+    /// dropped at the seam, the same way `requestedPageTextBudgets` proves the cap.
+    @Test("the cursor reaches the engine, and the answer carries the next offset and generation")
+    func pagesThroughTheController() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.pageText = "Café — déjà"
+        tab.pageTextGeneration = 5
+
+        let page = try await harness.controller.agentPageText(
+            itemID: harness.agentTab,
+            frameID: nil,
+            offset: 0,
+            expectedMutationGen: nil,
+            maxBytes: 4,
+            timeout: .seconds(1)
+        )
+
+        #expect(tab.requestedPageTextOffsets == [0], "the offset has to reach the engine")
+        #expect(page.offset == 0)
+        #expect(page.text == "Caf", "a four-byte budget lands inside the é, which must not be split")
+        #expect(page.nextOffset == 3, "the cursor moves by the bytes returned, not the budget")
+        #expect(page.mutationGen == 5)
+        #expect(page.isTruncated)
+        #expect(page.status == .more)
+    }
+
+    @Test("a stale token is refused with the current generation, not read at the old offset")
+    func staleTokenThroughTheController() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.pageText = "0123456789"
+        tab.pageTextGeneration = 9
+
+        let page = try await harness.controller.agentPageText(
+            itemID: harness.agentTab,
+            frameID: nil,
+            offset: 4,
+            expectedMutationGen: 8,
+            maxBytes: 4,
+            timeout: .seconds(1)
+        )
+
+        #expect(tab.requestedPageTextOffsets == [4])
+        #expect(page.text == "", "a stale read must not hand back a slice of the changed page")
+        #expect(page.staleMutationGen == 9)
+        #expect(page.mutationGen == 9)
+        #expect(page.nextOffset == 0)
+        #expect(page.status == .stale)
+    }
 }

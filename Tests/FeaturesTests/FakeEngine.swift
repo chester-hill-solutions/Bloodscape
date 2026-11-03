@@ -151,6 +151,12 @@ final class FakeEngineTab: EngineTab {
     /// The byte budgets the controller asked for, in order, so a test can prove the *cap* reached the
     /// engine rather than being applied somewhere above it.
     private(set) var requestedPageTextBudgets: [Int] = []
+    /// The byte offsets the controller asked for, in order — the cursor's counterpart of
+    /// ``requestedPageTextBudgets``, proving the offset reached the engine rather than being dropped
+    /// at the seam.
+    private(set) var requestedPageTextOffsets: [Int] = []
+    /// The generation this fake page reports. A test sets it to exercise the stale-token refusal.
+    var pageTextGeneration = 0
 
     /// What this page reports when its *structure* is read, or `nil` for a page that never answers.
     ///
@@ -180,21 +186,71 @@ final class FakeEngineTab: EngineTab {
     ///
     /// Reproducing the decision here rather than returning the whole string matters: truncation is
     /// the engine's to decide, so a fake that never truncated would let the controller pass its own
-    /// tests while the seam it depends on was never exercised.
-    func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+    /// tests while the seam it depends on was never exercised. The slice arithmetic is the real
+    /// `EnginePageTextReport.result`, not a second copy of it: only the page's encoder/decoder half
+    /// is modelled here (boundary advance, longest valid prefix), so a change to the cursor rule has
+    /// one implementation to move.
+    func requestPageText(
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async -> EnginePageText? {
         requestedPageTextBudgets.append(maxBytes)
+        requestedPageTextOffsets.append(offset)
+        if let frameID {
+            guard let text = frameText[frameID] else { return nil }
+            return Self.pageTextResult(
+                source: text,
+                offset: offset,
+                expectedMutationGen: expectedMutationGen,
+                maxBytes: maxBytes,
+                generation: pageTextGeneration
+            )
+        }
         if let pageTextRead { return await pageTextRead() }
         if stallsReads {
             try? await Task.sleep(for: timeout)
             return nil
         }
         guard let pageText else { return nil }
-        let bytes = pageText.utf8.count
-        guard bytes > maxBytes else { return EnginePageText(text: pageText, isTruncated: false) }
-        return EnginePageText(
-            text: String(decoding: pageText.utf8.prefix(maxBytes), as: UTF8.self),
-            isTruncated: true
+        return Self.pageTextResult(
+            source: pageText,
+            offset: offset,
+            expectedMutationGen: expectedMutationGen,
+            maxBytes: maxBytes,
+            generation: pageTextGeneration
         )
+    }
+
+    /// The page half of a paged read: UTF-8 encode once, advance a mid-character offset to the next
+    /// boundary, take the budget plus one byte, and decode the longest complete prefix. The result
+    /// arithmetic (`next_offset`, truncation, staleness) is `EnginePageTextReport.result`'s.
+    private static func pageTextResult(
+        source: String,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        generation: Int
+    ) -> EnginePageText {
+        let bytes = Array(source.utf8)
+        let total = bytes.count
+        var start = min(max(offset, 0), total)
+        while start < total, (bytes[start] & 0xC0) == 0x80 { start += 1 }
+        let end = min(total, start + maxBytes + 1)
+        var sliceEnd = end
+        while sliceEnd > start, String(bytes: bytes[start..<sliceEnd], encoding: .utf8) == nil {
+            sliceEnd -= 1
+        }
+        let slice = String(decoding: bytes[start..<sliceEnd], as: UTF8.self)
+        return EnginePageTextReport(
+            nonce: "fake",
+            totalBytes: total,
+            offset: start,
+            mutationGen: generation,
+            text: slice
+        ).result(maxBytes: maxBytes, expectedMutationGen: expectedMutationGen)
     }
 
     /// Reads the fake page's structure, applying no cap of its own.
@@ -387,18 +443,6 @@ final class FakeEngineTab: EngineTab {
     func capturePNG(fullPage: Bool, timeout: Duration) async -> EnginePageCapture? {
         requestedFullPageCaptures.append(fullPage)
         return pageCapture
-    }
-
-    func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText? {
-        guard let frameID else { return await requestPageText(maxBytes: maxBytes, timeout: timeout) }
-        requestedPageTextBudgets.append(maxBytes)
-        guard let text = frameText[frameID] else { return nil }
-        let bytes = text.utf8.count
-        guard bytes > maxBytes else { return EnginePageText(text: text, isTruncated: false) }
-        return EnginePageText(
-            text: String(decoding: text.utf8.prefix(maxBytes), as: UTF8.self),
-            isTruncated: true
-        )
     }
 
     func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {

@@ -4699,12 +4699,24 @@ extension BrowserController: AgentPageReading {
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText {
-        try await agentPageText(itemID: itemID, frameID: nil, maxBytes: maxBytes, timeout: timeout)
+        try await agentPageText(
+            itemID: itemID, frameID: nil, offset: 0, expectedMutationGen: nil,
+            maxBytes: maxBytes, timeout: timeout
+        )
     }
 
+    /// The cursor form is the only implementation; the two shorter forms above are thin wrappers.
+    ///
+    /// `offset` is a **byte** offset into the page's UTF-8 text and `expectedMutationGen` is the
+    /// `mutation_gen` the previous page carried. The engine is what applies the slice and computes
+    /// `nextOffset`; this seam's job is scope, the frame, and the document-version race check. A
+    /// stale token is **not** an error here — it comes back as `staleMutationGen` on the value, so a
+    /// caller can see the current generation and retry instead of mistaking it for an empty page.
     public func agentPageText(
         itemID: SidebarItemID,
         frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText {
@@ -4721,7 +4733,13 @@ extension BrowserController: AgentPageReading {
         try validateReadFrame(frameID, tab: tab)
 
         let documentVersion = tab.documentVersion
-        guard let page = await tab.requestPageText(frameID: frameID, maxBytes: maxBytes, timeout: timeout) else {
+        guard let page = await tab.requestPageText(
+            frameID: frameID,
+            offset: offset,
+            expectedMutationGen: expectedMutationGen,
+            maxBytes: maxBytes,
+            timeout: timeout
+        ) else {
             try validateAgentOperation(itemID: itemID)
             markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
@@ -4735,7 +4753,12 @@ extension BrowserController: AgentPageReading {
             // The *engine's* title, not `displayTitle` — that one prefers a person's rename, which is
             // app state. A caller reading a page wants what the page calls itself.
             title: live(itemID).title,
-            url: item.url?.absoluteString ?? live(itemID).url?.absoluteString
+            url: item.url?.absoluteString ?? live(itemID).url?.absoluteString,
+            offset: page.offset,
+            nextOffset: page.nextOffset,
+            totalBytes: page.totalBytes,
+            mutationGen: page.mutationGen,
+            staleMutationGen: page.staleMutationGen
         )
     }
 

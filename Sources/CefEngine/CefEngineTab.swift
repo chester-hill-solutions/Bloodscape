@@ -166,21 +166,36 @@ final class CefEngineTab: EngineTab {
     /// The direction is inverted on purpose, and it is worth stating plainly: `executeJavaScript`
     /// cannot return a value across this seam, so this evaluates a script that *pushes* the text back
     /// through the JS bridge and then waits for it. Everything else about the read — the nonce that
-    /// identifies the answer, the cap, the timeout — belongs to ``CefPageTextRelay``.
-    func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
-        await requestPageText(frameID: nil, maxBytes: maxBytes, timeout: timeout)
-    }
-
-    func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+    /// identifies the answer, the cursor, the cap, the timeout — belongs to ``CefPageTextRelay``.
+    ///
+    /// The cursor form is the only implementation; the seam's shorter forms are thin wrappers that
+    /// pass `offset: 0, expectedMutationGen: nil`, so there is one place where an offset is handed to
+    /// the page and one place to change if the cursor moves again.
+    func requestPageText(
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async -> EnginePageText? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on.
-        guard maxBytes > 0 else { return EnginePageText(text: "", isTruncated: false) }
+        guard maxBytes > 0 else {
+            return EnginePageText(text: "", isTruncated: false, offset: offset, nextOffset: offset)
+        }
 
         let nonce = UUID().uuidString
-        CefPageTextRelay.shared.expect(nonce, maxBytes: maxBytes, from: id)
+        CefPageTextRelay.shared.expect(
+            nonce, expectedMutationGen: expectedMutationGen, maxBytes: maxBytes, from: id
+        )
         // Fire-and-forget: the answer does not come back through this call. It arrives at the bridge.
-        evaluateJavaScript(CefInjectedScripts.reportScript(nonce: nonce, maxBytes: maxBytes), frameID: frameID)
+        evaluateJavaScript(
+            CefInjectedScripts.reportScript(
+                nonce: nonce, offset: offset, maxBytes: maxBytes, expectedMutationGen: expectedMutationGen
+            ),
+            frameID: frameID
+        )
         return await CefPageTextRelay.shared.wait(for: nonce, timeout: timeout)
     }
 

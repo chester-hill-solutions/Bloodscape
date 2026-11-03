@@ -62,23 +62,32 @@ final class CefPageTextRelay: @unchecked Sendable {
     // MARK: Asking
 
     /// Declares a nonce as ours, **before** the page is asked to speak, together with the byte budget the
-    /// answer will be capped to.
+    /// answer will be capped to and the cursor token the caller carried.
     ///
     /// The order is not incidental: a report can arrive the instant the script runs, and a relay that only
     /// started listening afterwards would drop the first report it ever received — which would be the
     /// fastest page, i.e. the small one an agent is most likely to be reading.
     ///
     /// The cap is the transform the shared relay runs **at delivery** (`ConsoleReportRelay`), where the
-    /// stored answer is bounded. The page is asked for one more *character* than the budget, and a character
-    /// is never fewer than a byte, so a report longer than this is proof the page had more to give.
-    func expect(_ nonce: String, maxBytes: Int, from owner: EngineTabID) {
+    /// stored answer is bounded. The page is asked for one more *byte* than the budget, so a report
+    /// longer than this is proof the page had more to give.
+    ///
+    /// The reconstruction below is deliberately explicit about every header field. It is the one place
+    /// between the frame parser and `EnginePageText` where a new field would be dropped — and a dropped
+    /// `offset`/`mutation_gen` looks exactly like a successful read from the top of the document.
+    func expect(_ nonce: String, expectedMutationGen: Int?, maxBytes: Int, from owner: EngineTabID) {
         let acceptBytes = maxBytes + 1
         relay.expect(nonce, from: owner) { report in
             let capped = report.text.utf8.count > acceptBytes
                 ? EnginePageTextReport.capByBytes(report.text, maxBytes: acceptBytes)
                 : report.text
-            return EnginePageTextReport(nonce: report.nonce, totalBytes: report.totalBytes, text: capped)
-                .result(maxBytes: maxBytes)
+            return EnginePageTextReport(
+                nonce: report.nonce,
+                totalBytes: report.totalBytes,
+                offset: report.offset,
+                mutationGen: report.mutationGen,
+                text: capped
+            ).result(maxBytes: maxBytes, expectedMutationGen: expectedMutationGen)
         }
     }
 

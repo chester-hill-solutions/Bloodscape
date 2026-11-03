@@ -632,15 +632,27 @@ final class ToolCatalogTests: XCTestCase {
         XCTAssertEqual(limit["maximum"] as? Int, 32_768, "the advertised ceiling must be the enforced one")
         XCTAssertEqual(limit["default"] as? Int, 8_192)
 
+        // The cursor is a **byte** offset, not a row index, and it has its own range and default.
+        let offset = try XCTUnwrap(schemaProperties(read)["offset"] as? [String: Any])
+        XCTAssertEqual(offset["type"] as? String, "integer")
+        XCTAssertEqual(offset["minimum"] as? Int, 0)
+        XCTAssertEqual(offset["maximum"] as? Int, 1_000_000)
+        XCTAssertEqual(offset["default"] as? Int, 0)
+        // The token is optional, and its only contract is that a generation cannot be negative.
+        let generation = try XCTUnwrap(schemaProperties(read)["mutation_gen"] as? [String: Any])
+        XCTAssertEqual(generation["type"] as? String, "integer")
+        XCTAssertEqual(generation["minimum"] as? Int, 0)
+        XCTAssertNil(generation["default"], "an absent token is a first read, not a token of 0")
+
         // And the enforced range is the advertised one, from both ends: the minimum and the maximum
         // are accepted, one past either is refused, and the refusal names the range it enforced.
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "1"]),
-            .success(["tab_id": "si_1", "limit": "1"])
+            .success(["tab_id": "si_1", "limit": "1", "offset": "0"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "32768"]),
-            .success(["tab_id": "si_1", "limit": "32768"])
+            .success(["tab_id": "si_1", "limit": "32768", "offset": "0"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "32769"]),
@@ -649,8 +661,42 @@ final class ToolCatalogTests: XCTestCase {
         )
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1"]),
-            .success(["tab_id": "si_1", "limit": "8192"]),
+            .success(["tab_id": "si_1", "limit": "8192", "offset": "0"]),
             "an absent budget normalises to the advertised default, so nothing downstream sees an absent one"
+        )
+
+        // The cursor: a byte offset in its own range, and a token that must accompany it.
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "offset": "0"]),
+            .success(["tab_id": "si_1", "limit": "8192", "offset": "0"]),
+            "offset 0 is the start of the document and needs no token"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "get_page_text",
+                arguments: ["tab_id": "si_1", "offset": "4", "mutation_gen": "7"]
+            ),
+            .success(["tab_id": "si_1", "limit": "8192", "offset": "4", "mutation_gen": "7"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "offset": "4"]),
+            .failure(.missing("mutation_gen")),
+            "paging without the token is the silent shift DEC-22 exists to prevent"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "offset": "-1"]),
+            .failure(.outOfRange("offset", -1, 0...1_000_000))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "offset": "1000001"]),
+            .failure(.outOfRange("offset", 1_000_001, 0...1_000_000))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "get_page_text",
+                arguments: ["tab_id": "si_1", "offset": "4", "mutation_gen": "-1"]
+            ),
+            .failure(.outOfRange("mutation_gen", -1, 0...Int.max))
         )
 
         // `read_table`'s window: a row count with its own range, and an offset that starts at the first

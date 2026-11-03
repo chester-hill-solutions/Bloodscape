@@ -305,9 +305,21 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// offset could not be measured — a frame that moved or a document that would not answer.
     func frameOffset(frameID: String, timeout: Duration) async -> EnginePoint?
 
-    /// The frame-addressed form of ``requestPageText(maxBytes:timeout:)``. `nil` frame means the top
-    /// document, exactly as the unaddressed method does.
-    func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText?
+    /// The frame-addressed form of ``requestPageText(maxBytes:timeout:)``, with a paging cursor.
+    /// `nil` frame means the top document, exactly as the unaddressed method does.
+    ///
+    /// `offset` is a **byte** offset into the page's UTF-8 text. `expectedMutationGen` is the token
+    /// the caller carried from the previous page (`nil` for a first read, which is never stale).
+    /// The answer carries `nextOffset` and `mutationGen`; a token that no longer matches is refused
+    /// with the current offset and generation rather than silently read at a shifted position
+    /// (DEC-22). The old two- and three-argument forms are thin wrappers that pass `0` and `nil`.
+    func requestPageText(
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async -> EnginePageText?
     func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
     func requestDOMOutline(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
     func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport?
@@ -435,18 +447,77 @@ public struct EnginePageCapture: Sendable, Equatable {
     }
 }
 
-public struct EnginePageText: Sendable, Equatable {    /// The page's text, capped at the requested byte budget.
+public struct EnginePageText: Sendable, Equatable {
+    /// The page's text, capped at the requested byte budget.
     public var text: String
     /// Whether the page had more text than the budget allowed, so `text` is a prefix.
     ///
     /// Truncation is decided in bytes, and by *comparison* rather than by trusting the page: the read
-    /// asks the page for one more character than the budget allows, and a character is never fewer
-    /// than a byte, so receiving more than the budget is proof there was more to have.
+    /// asks the page for one more byte than the budget allows, so receiving more than the budget is
+    /// proof there was more to have. In a paged read it is exactly `nextOffset < totalBytes` (plus
+    /// the transit signal), so an exact fit is never truncation.
     public var isTruncated: Bool
+    /// The byte offset this slice started at, as the page actually applied it.
+    ///
+    /// Usually the caller's `offset`. It differs only when a hostile or stale offset landed inside a
+    /// UTF-8 sequence: the page then advanced to the next character boundary (at most three bytes)
+    /// rather than emit a replacement character, and says here where it really started.
+    public var offset: Int
+    /// `offset` + the UTF-8 length of ``text`` — the token to pass back as `offset`.
+    ///
+    /// Computed where the slice was made, not re-derived by a caller: when ``EnginePageTextReport/capByBytes(_:maxBytes:)``
+    /// walks back over a partial sequence, `offset + requestedBytes` and `offset + returnedBytes`
+    /// differ, and the difference is exactly the byte that must not be dropped or repeated.
+    public var nextOffset: Int
+    /// How many bytes the page says its *whole* text is. Page-authored, and used only as a signal.
+    public var totalBytes: Int
+    /// The document's mutation generation as of this read (DEC-21).
+    public var mutationGen: Int
+    /// Non-`nil` **iff** the caller's token no longer matched, and then the page's current generation.
+    ///
+    /// A refusal is not an empty document: ``text`` is empty because nothing was read, `nextOffset`
+    /// is `0` (a moved document cannot be resumed at the old offset), and this field is what says so.
+    public var staleMutationGen: Int?
 
-    public init(text: String, isTruncated: Bool) {
+    public init(
+        text: String,
+        isTruncated: Bool,
+        offset: Int = 0,
+        nextOffset: Int = 0,
+        totalBytes: Int = 0,
+        mutationGen: Int = 0,
+        staleMutationGen: Int? = nil
+    ) {
         self.text = text
         self.isTruncated = isTruncated
+        self.offset = offset
+        self.nextOffset = nextOffset
+        self.totalBytes = totalBytes
+        self.mutationGen = mutationGen
+        self.staleMutationGen = staleMutationGen
+    }
+
+    /// The four outcomes a caller must be able to tell apart **without guessing**.
+    ///
+    /// Empty text alone would carry three meanings — "the document is empty", "you are past the end",
+    /// and "your token is stale, nothing was read" — so the distinction is named here rather than
+    /// inferred from `text.isEmpty`.
+    public enum Status: String, Sendable, Equatable {
+        /// Non-empty text came back and more remains (`isTruncated`).
+        case more
+        /// This page ends the document: `nextOffset == totalBytes`. Text may be empty when the read
+        /// was made at exactly that offset, which is "at the end", not "an empty page".
+        case end
+        /// The document has no text at all.
+        case empty
+        /// The caller's token no longer matched the page's generation; nothing was read.
+        case stale
+    }
+
+    public var status: Status {
+        if staleMutationGen != nil { return .stale }
+        if totalBytes == 0 { return .empty }
+        return isTruncated ? .more : .end
     }
 }
 
@@ -470,8 +541,13 @@ extension EngineTab {
     /// A default rather than a requirement, for the same reason ``EngineTabDelegate``'s members have
     /// defaults: a backend that has no way to answer should not have to write a method that lies, and
     /// every existing conformer — including the test double — keeps compiling while being honest
-    /// about what it can do. The CEF backend overrides it; see `CefEngineTab`.
-    public func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? { nil }
+    /// about what it can do. The CEF backend overrides it; see `CefEngineTab`. This is a thin
+    /// wrapper over the cursor form below, so the offset is passed in exactly one place.
+    public func requestPageText(maxBytes: Int, timeout: Duration) async -> EnginePageText? {
+        await requestPageText(
+            frameID: nil, offset: 0, expectedMutationGen: nil, maxBytes: maxBytes, timeout: timeout
+        )
+    }
 
     /// Default: **this backend cannot read a page's structure**, and says so by returning `nil`.
     ///
@@ -518,9 +594,23 @@ extension EngineTab {
     public func frameOffset(frameID: String, timeout: Duration) async -> EnginePoint? { nil }
 
     public func requestPageText(frameID: String?, maxBytes: Int, timeout: Duration) async -> EnginePageText? {
-        guard frameID == nil else { return nil }
-        return await requestPageText(maxBytes: maxBytes, timeout: timeout)
+        await requestPageText(
+            frameID: frameID, offset: 0, expectedMutationGen: nil, maxBytes: maxBytes, timeout: timeout
+        )
     }
+
+    /// Default: **this backend cannot page**, and says so with `nil`.
+    ///
+    /// A backend that can read a page but not a cursor must not silently read from the top: `nil`
+    /// is "this read was not answered", which the caller already treats as a timeout/refusal. The
+    /// CEF backend overrides this one; see `CefEngineTab`.
+    public func requestPageText(
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async -> EnginePageText? { nil }
 
     public func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
         guard frameID == nil else { return nil }
@@ -654,11 +744,16 @@ extension EngineTab {
 ///
 /// The shape is:
 ///
-///     <sentinel><nonce>:<totalBytes>:<text>
+///     <sentinel><nonce>:<totalBytes>:<offset>:<mutationGen>:<text>
 ///
-/// Only the first two colons are separators: the text is free-form and may contain any character, so
-/// the split is bounded rather than greedy. `totalBytes` is the page's own count of its whole text,
-/// which is what lets a caller tell "this page is 8 kB" from "we stopped reading at 8 kB".
+/// **Four** bounded splits, with the body last. Every field before the text is a number, so a parser
+/// can validate the header without ever looking at the body, and the body stays free-form: a page
+/// may write any colon, newline, quote or even the sentinel itself and it survives verbatim.
+///
+/// `totalBytes` is the page's own count of its whole text, `offset` is the byte offset this slice
+/// started at (advanced to a character boundary if a hostile offset landed mid-sequence), and
+/// `mutationGen` is the document's generation as of this read (DEC-21). `result(maxBytes:expectedMutationGen:)`
+/// is the one place that decides truncation, `nextOffset` and staleness.
 public struct EnginePageTextReport: Sendable, Equatable {
     /// The marker the injected script prefixes its reports with.
     ///
@@ -673,21 +768,32 @@ public struct EnginePageTextReport: Sendable, Equatable {
     public var nonce: String
     /// How many bytes the page says its *whole* text is.
     public var totalBytes: Int
-    /// The text itself, which may be a prefix of the whole.
+    /// The byte offset this slice starts at, as the page applied it.
+    public var offset: Int
+    /// The document's mutation generation as of this read (DEC-21).
+    public var mutationGen: Int
+    /// The text itself, which may be a slice of the whole.
     public var text: String
 
-    public init(nonce: String, totalBytes: Int, text: String) {
+    public init(nonce: String, totalBytes: Int, offset: Int, mutationGen: Int, text: String) {
         self.nonce = nonce
         self.totalBytes = totalBytes
+        self.offset = offset
+        self.mutationGen = mutationGen
         self.text = text
     }
 
     /// Parses one report, or `nil` for anything that is not one of ours.
     ///
-    /// Deliberately forgiving about the *text* and strict about the *frame*: a report whose nonce or
-    /// count is malformed is dropped, because a frame we cannot read is a frame we cannot trust to
-    /// belong to a read, while the text is allowed to be any bytes at all — including colons, newlines
-    /// and the sentinel itself.
+    /// Deliberately forgiving about the *text* and strict about the *frame*: a report whose nonce,
+    /// count, offset or generation is malformed is dropped, because a frame we cannot read is a
+    /// frame we cannot trust to belong to a read, while the text is allowed to be any bytes at all —
+    /// including colons, newlines and the sentinel itself.
+    ///
+    /// The four splits are **bounded**, not greedy: each separator is the first colon after the
+    /// previous field, and the body is everything after the fourth. That is what keeps a page's own
+    /// colons from being read as header fields — the failure a two-split parser would have produced
+    /// after the header grew, returning the offset as page text.
     public static func parse(_ message: String) -> EnginePageTextReport? {
         guard message.hasPrefix(sentinel) else { return nil }
         let body = message.dropFirst(sentinel.count)
@@ -695,29 +801,68 @@ public struct EnginePageTextReport: Sendable, Equatable {
         guard let firstColon = body.firstIndex(of: ":") else { return nil }
         let afterNonce = body.index(after: firstColon)
         guard let secondColon = body[afterNonce...].firstIndex(of: ":") else { return nil }
+        let afterTotal = body.index(after: secondColon)
+        guard let thirdColon = body[afterTotal...].firstIndex(of: ":") else { return nil }
+        let afterOffset = body.index(after: thirdColon)
+        guard let fourthColon = body[afterOffset...].firstIndex(of: ":") else { return nil }
 
         let nonce = String(body[body.startIndex..<firstColon])
-        guard !nonce.isEmpty, let totalBytes = Int(body[afterNonce..<secondColon]) else { return nil }
+        guard !nonce.isEmpty,
+              let totalBytes = Int(body[afterNonce..<secondColon]),
+              let offset = Int(body[afterTotal..<thirdColon]),
+              let mutationGen = Int(body[afterOffset..<fourthColon]),
+              totalBytes >= 0, offset >= 0, mutationGen >= 0
+        else { return nil }
+
         return EnginePageTextReport(
             nonce: nonce,
             totalBytes: totalBytes,
-            text: String(body[body.index(after: secondColon)...])
+            offset: offset,
+            mutationGen: mutationGen,
+            text: String(body[body.index(after: fourthColon)...])
         )
     }
 
-    /// The engine's answer for one byte budget.
+    /// The engine's answer for one byte budget and one optional cursor token.
     ///
     /// Truncation is decided in bytes from **two** signals, because either alone can be wrong: the
     /// page's own count is page-authored and therefore not evidence, and the text that arrived may
-    /// itself have been cut short in transit. More than the budget by *either* count means the caller
-    /// has a prefix — and saying so is the only honest reading, because the alternative is a caller
-    /// that believes it holds a whole page when it holds the first paragraph.
-    public func result(maxBytes: Int) -> EnginePageText {
+    /// itself have been cut short in transit. `nextOffset < totalBytes` by either count means the
+    /// caller has a prefix — and saying so is the only honest reading, because the alternative is a
+    /// caller that believes it holds a whole page when it holds the first paragraph. An **exact
+    /// fit is not truncation**: when `nextOffset == totalBytes` there is nothing more.
+    ///
+    /// `expectedMutationGen` is the token the caller carried from the previous page. `nil` means a
+    /// first read: there is nothing to compare, so it is **never** stale. Treating an omitted token
+    /// as `0` would refuse every first read on a page whose generation is nonzero, which is most of
+    /// them. A non-`nil` token that differs refuses the read: the slice is discarded (it was taken
+    /// from a document the caller did not ask about), `nextOffset` is `0` because a moved document
+    /// cannot be resumed at the old offset, and `staleMutationGen` names the current generation.
+    public func result(maxBytes: Int, expectedMutationGen: Int? = nil) -> EnginePageText {
+        if let expectedMutationGen, expectedMutationGen != mutationGen {
+            return EnginePageText(
+                text: "",
+                isTruncated: false,
+                offset: offset,
+                nextOffset: 0,
+                totalBytes: totalBytes,
+                mutationGen: mutationGen,
+                staleMutationGen: mutationGen
+            )
+        }
+
         let arrived = text.utf8.count
-        let truncated = totalBytes > maxBytes || arrived > maxBytes
+        let capped = arrived > maxBytes ? Self.capByBytes(text, maxBytes: maxBytes) : text
+        let nextOffset = offset + capped.utf8.count
+        let truncated = nextOffset < totalBytes || arrived > maxBytes
         return EnginePageText(
-            text: truncated ? Self.capByBytes(text, maxBytes: maxBytes) : text,
-            isTruncated: truncated
+            text: capped,
+            isTruncated: truncated,
+            offset: offset,
+            nextOffset: nextOffset,
+            totalBytes: totalBytes,
+            mutationGen: mutationGen,
+            staleMutationGen: nil
         )
     }
 

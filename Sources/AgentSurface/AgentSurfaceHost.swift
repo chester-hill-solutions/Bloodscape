@@ -1611,14 +1611,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             guard let maxBytes = arguments["limit"].flatMap(Int.init) else {
                 throw ToolArgumentError.unknownValue("limit", arguments["limit"] ?? "(missing)")
             }
-            let page = try readPageText(itemID: itemID, frameID: arguments["frame_id"], maxBytes: maxBytes)
+            // Both were normalised by the catalogue: `offset` is present (default 0) and
+            // `mutation_gen` is present only when the caller supplied it. The catalogue refused a
+            // cursor without its token, so nothing here has to re-decide that.
+            let offset = arguments["offset"].flatMap(Int.init) ?? 0
+            let expectedMutationGen = arguments["mutation_gen"].flatMap(Int.init)
+            let page = try readPageText(
+                itemID: itemID,
+                frameID: arguments["frame_id"],
+                offset: offset,
+                expectedMutationGen: expectedMutationGen,
+                maxBytes: maxBytes
+            )
             result = BrowserSnapshot.pageText(
                 tool: "get_page_text",
                 itemID: itemID,
                 page: page,
-                note: page.isTruncated
-                    ? "Read the first \(maxBytes) bytes of this page; it had more."
-                    : "Read the whole page."
+                note: Self.pageTextNote(page)
             )
 
         case "screenshot":
@@ -2338,19 +2347,49 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         "in_viewport/is_clipped are viewport intersection only: an element scrolled out of an inner scroll container still reads unclipped."
 
     /// Reads a page, blocking this connection's thread until the page answers or the timeout fires.
-    private func readPageText(itemID: SidebarItemID, maxBytes: Int) throws -> AgentPageText {
-        try readPageText(itemID: itemID, frameID: nil, maxBytes: maxBytes)
-    }
-
-    private func readPageText(itemID: SidebarItemID, frameID: String?, maxBytes: Int) throws -> AgentPageText {
+    ///
+    /// The cursor is passed through untouched: `offset` is a byte offset and `expectedMutationGen`
+    /// is the token the previous page carried (`nil` for a first read). A stale token is not an
+    /// error here — it comes back on the value, so the caller sees the current generation.
+    private func readPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int
+    ) throws -> AgentPageText {
         guard let pageReader else { throw ToolCallError.stateUnavailable }
         return try blockingMainActorRead {
             try await pageReader.agentPageText(
                 itemID: itemID,
                 frameID: frameID,
+                offset: offset,
+                expectedMutationGen: expectedMutationGen,
                 maxBytes: maxBytes,
                 timeout: Self.pageReadTimeout
             )
+        }
+    }
+
+    /// The note is ours, so it is where the four outcomes are named in words as well as fields.
+    ///
+    /// Empty text is not allowed to carry three meanings: a stale refusal says the document moved
+    /// and nothing was read, an empty page says it has no text, and "at the end" says the cursor is
+    /// past the last byte. The payload carries `status` too, so a client that ignores prose still
+    /// cannot mistake one for another.
+    private static func pageTextNote(_ page: AgentPageText) -> String {
+        switch page.status {
+        case .stale:
+            return "The page changed since the token you sent (now mutation_gen \(page.mutationGen)); nothing was read. Start again at offset 0 with mutation_gen=\(page.mutationGen)."
+        case .empty:
+            return "The page has no text."
+        case .more:
+            return "Read bytes \(page.offset)–\(page.nextOffset) of \(page.totalBytes); more remain. Continue with offset=\(page.nextOffset) and mutation_gen=\(page.mutationGen)."
+        case .end:
+            if page.text.isEmpty {
+                return "At the end of this page: it is \(page.totalBytes) bytes and a read at offset \(page.offset) returns nothing. Nothing more remains."
+            }
+            return "Read the final bytes \(page.offset)–\(page.nextOffset) of \(page.totalBytes). The document is complete."
         }
     }
 

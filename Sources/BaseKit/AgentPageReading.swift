@@ -20,12 +20,58 @@ public struct AgentPageText: Sendable, Equatable {
     public var title: String
     /// The address the engine last reported, which is what the page navigated *itself* to.
     public var url: String?
+    /// The **byte** offset this read started at, as the page applied it.
+    ///
+    /// Usually the caller's `offset`. It differs only when a hostile or stale offset landed inside a
+    /// UTF-8 sequence and the page advanced to the next character boundary rather than emit `U+FFFD`.
+    public var offset: Int
+    /// `offset` + the UTF-8 length of ``text`` — the token to pass back as the next `offset`.
+    ///
+    /// A stored fact, not a caller's arithmetic: `capByBytes` can walk back over a partial sequence,
+    /// so `offset + requestedBytes` and `offset + returnedBytes` differ by exactly the byte that must
+    /// not be dropped or repeated. On a stale refusal this is `0` — a moved document cannot be
+    /// resumed at the old offset.
+    public var nextOffset: Int
+    /// How many bytes the page says its whole text is. Page-authored, and used only as a signal.
+    public var totalBytes: Int
+    /// The document's mutation generation as of this read (DEC-21) — the token the next read carries.
+    public var mutationGen: Int
+    /// Non-`nil` **iff** the caller's token no longer matched, and then the page's current generation.
+    ///
+    /// This is what keeps a refusal from being mistaken for the end of the document: the text is
+    /// empty because nothing was read, not because there is nothing to read.
+    public var staleMutationGen: Int?
 
-    public init(text: String, isTruncated: Bool, title: String, url: String?) {
+    public init(
+        text: String,
+        isTruncated: Bool,
+        title: String,
+        url: String?,
+        offset: Int = 0,
+        nextOffset: Int = 0,
+        totalBytes: Int = 0,
+        mutationGen: Int = 0,
+        staleMutationGen: Int? = nil
+    ) {
         self.text = text
         self.isTruncated = isTruncated
         self.title = title
         self.url = url
+        self.offset = offset
+        self.nextOffset = nextOffset
+        self.totalBytes = totalBytes
+        self.mutationGen = mutationGen
+        self.staleMutationGen = staleMutationGen
+    }
+
+    /// The four outcomes a caller must be able to tell apart without guessing.
+    ///
+    /// Empty text alone would mean "the document is empty", "you are at the end", and "your token is
+    /// stale, nothing was read" at the same time; the status names which one it is.
+    public var status: EnginePageText.Status {
+        if staleMutationGen != nil { return .stale }
+        if totalBytes == 0 { return .empty }
+        return isTruncated ? .more : .end
     }
 }
 
@@ -643,9 +689,17 @@ public protocol AgentPageReading: AnyObject {
 
     /// The frame-addressed reads. `frameID == nil` is the top document, exactly as the unaddressed
     /// methods are; a non-nil id that is no longer present throws ``AgentPageReadError/noSuchFrame(_:)``.
+    ///
+    /// `agentPageText`'s `offset` is a **byte** offset into the page's UTF-8 text, and
+    /// `expectedMutationGen` is the `mutation_gen` the previous page's result carried. `nil` means a
+    /// first read and is never refused; a token that no longer matches is refused with the current
+    /// offset and generation rather than silently shifted (DEC-22). The shorter forms are thin
+    /// wrappers that pass `offset: 0, expectedMutationGen: nil`.
     func agentPageText(
         itemID: SidebarItemID,
         frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText
@@ -708,14 +762,40 @@ public extension AgentPageReading {
         throw AgentPageReadError.unsupported
     }
 
+    /// Default: **this backend cannot page**, and says so rather than silently reading from the top.
+    ///
+    /// A backend that can read a page but not a cursor still conforms: with `offset == 0` and no
+    /// token it answers the plain read; a cursor it cannot honour is ``AgentPageReadError/unsupported``,
+    /// which is the honest refusal. The frame rule matches the old default exactly, so an older
+    /// backend's behaviour is unchanged for every call it could already answer.
+    func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        timeout: Duration
+    ) async throws -> AgentPageText {
+        guard offset == 0, expectedMutationGen == nil else { throw AgentPageReadError.unsupported }
+        guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
+        return try await agentPageText(itemID: itemID, maxBytes: maxBytes, timeout: timeout)
+    }
+
+    /// The frame-addressed form without a cursor, as a thin wrapper over the cursor form.
     func agentPageText(
         itemID: SidebarItemID,
         frameID: String?,
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText {
-        guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
-        return try await agentPageText(itemID: itemID, maxBytes: maxBytes, timeout: timeout)
+        try await agentPageText(
+            itemID: itemID,
+            frameID: frameID,
+            offset: 0,
+            expectedMutationGen: nil,
+            maxBytes: maxBytes,
+            timeout: timeout
+        )
     }
 
     func agentDistilledPage(

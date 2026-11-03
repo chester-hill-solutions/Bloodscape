@@ -807,7 +807,12 @@ public enum BrowserSnapshot {
             url: page.url,
             text: page.text,
             bytes: page.text.utf8.count,
-            truncated: page.isTruncated
+            truncated: page.isTruncated,
+            offset: page.offset,
+            next_offset: page.nextOffset,
+            total_bytes: page.totalBytes,
+            mutation_gen: page.mutationGen,
+            status: page.status.rawValue
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -820,6 +825,16 @@ public enum BrowserSnapshot {
         /// The size of `text` as returned — not the size of the page.
         var bytes: Int
         var truncated: Bool
+        /// The byte offset this read started at, as the page applied it.
+        var offset: Int
+        /// `offset` + `bytes`; on a stale refusal, `0` (restart).
+        var next_offset: Int
+        /// The whole document's size in UTF-8 bytes, as the page counted it.
+        var total_bytes: Int
+        /// The token the next read carries.
+        var mutation_gen: Int
+        /// `more` | `end` | `empty` | `stale` — the four outcomes, named rather than inferred.
+        var status: String
     }
 
     // MARK: Distilled DOM
