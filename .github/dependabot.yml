@@ -1,0 +1,29 @@
+# Draft: preserve SwiftTerm's qualified tools-version 6.0 boundary; wider upgrades require native qualification.
+# Local Vendor/CefSwift and pinned CEF binaries are managed with their owner, not an updater.
+version: 2
+updates:
+  - package-ecosystem: swift
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: thursday
+      time: "09:50"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 1
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-name: "*"
+        update-types: [version-update:semver-patch]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+      time: "09:50"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [minor, patch]
