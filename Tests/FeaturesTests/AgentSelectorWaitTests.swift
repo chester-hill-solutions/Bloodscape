@@ -68,8 +68,11 @@ struct AgentSelectorWaitTests {
         // This case checks probe order and returned evidence, not elapsed time. The full suite
         // shares the main actor with native-view tests, which can postpone the next probe beyond
         // two seconds. Keep a generous ceiling here; deadline behavior is covered separately below.
+        // It is a hang detector, not a latency assertion: the suite's startup work alone measures
+        // ~4 s on an idle runner, and a busy runner has pushed both this wait and its neighbours
+        // past ten seconds together.
         let observation = try await harness.controller.agentWaitForSelector(
-            itemID: harness.agentTab, selector: "#go", timeout: .seconds(10)
+            itemID: harness.agentTab, selector: "#go", timeout: .seconds(60)
         )
 
         #expect(observation.found, "the element appeared within the budget")

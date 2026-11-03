@@ -537,15 +537,17 @@ struct LoopbackHTTPTransportTests {
     /// Wait for one complete frame rather than treating a one-second scheduling delay as EOF.
     /// A monotonic total deadline bounds even a peer that keeps sending an incomplete frame.
     static func readSSEFrame(fd: Int32) throws -> String {
-        // A test-harness deadline, not a latency contract: the event is published immediately, but
-        // the CI runner can schedule the serving thread late when suites run concurrently.
-        let deadline = (DispatchTime.now() + .seconds(15)).uptimeNanoseconds
+        // A test-harness ceiling, not a latency contract: the event is published immediately, but the
+        // whole test process can stall while the suite serialises on startup work (measured at ~4 s on
+        // an idle runner). Sixty seconds is a **hang detector** — a dead server still fails the gate,
+        // it just does not fail it because the runner was busy.
+        let deadline = (DispatchTime.now() + .seconds(60)).uptimeNanoseconds
         var out = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else {
-                throw Failure.incompleteSSE("fifteen-second deadline; received \(out.count) bytes")
+                throw Failure.incompleteSSE("sixty-second deadline; received \(out.count) bytes")
             }
             let remainingMilliseconds = Int32((deadline - now + 999_999) / 1_000_000)
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
