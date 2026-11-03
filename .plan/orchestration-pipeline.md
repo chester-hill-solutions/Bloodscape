@@ -492,9 +492,13 @@ execute.
 
 - **I1a** — landed (fixtures, `run-smoke.sh`, `local-smoke.sh` entry). Smoke passes only once FND-1's bundle is built; that is the gate demo.
 - **FND-1** — landed, code-reviewed by the orchestrator. The review found one real gap — the union check resolved step profiles from arguments *as written*, so a `tb_` handle (the normal addressing form) skipped rule 3; fixed in `22be3c8` with the discriminating test. `RunToolTests` 20/20 green.
-- **BL-1, BL-2** — in flight (baseline; blocking).
-- **FND-2, G1** — queued behind BL-1 (shared files).
-- **Gate G0** — blocked until BL-1/BL-2 land; `check.sh` fails at pristine HEAD independent of wave work. README's documented test count is updated at the gate, once a green full run produces a real executed number.
+- **BL-1** — landed, reviewed, committed (`caa731f`): `@Sendable` closures + the channel's callback contract; production audit clean. Its ratchet proposal is recorded as **BL-3** (post-G0) with the exact call-site list.
+- **BL-2** — landed, reviewed, committed (`b3f324a`): matching was genuinely broken cross-spelling (a legacy punycode rule silently stopped blocking the unicode spelling); `normalisedHost` now owns the canonical form. The 4.3 s "slow test" was XCTest's first-failure machinery.
+- **FND-1 integration debt found by BL-1, both fixed and committed**: `run` has no controller verb by design — its own category in `AgentVerbSurfaceTests` (`31e1941`); three test hosts silently shared `$TMPDIR/crab-501.sock` via the 104-byte `sockaddr_un` fallback (`7d97db4`).
+- **The full suite is green for the first time**: 826 XCTest + 1 004 swift-testing = **1 830 executed, 0 failures** — executor trap, IDN regression, verb map and socket flake all cleared.
+- **FND-2** — in flight (envelope + mutation generation + diff on the whitelist).
+- **G1** — queued behind FND-2 (shared `MCPServer`/`MCPToolWire`/`AgentSurfaceHost`).
+- **Gate G0** — after FND-2 and G1: dedicated `dist/CrabScape-Run.app` build, `check.sh` green, README's documented count set to the executed total (1 830 + whatever FND-2/G1 add), `run-smoke.sh` output pasted as the demo.
 
 I1a first because FND-1's smoke needs a page. FND-1 before FND-2 because the diff envelope rides the
 `run` result. G1 last because it touches the same `MCPServer`/`MCPToolWire` as FND-2's envelope.
