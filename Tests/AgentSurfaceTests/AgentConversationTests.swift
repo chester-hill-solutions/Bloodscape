@@ -154,12 +154,17 @@ struct AgentConversationTests {
     ) -> AgentSurfaceHost {
         // A per-host scratch directory: the audit log is written for real, and two tests must not see
         // each other's lines. The socket listener does not create its parent, so it is created here.
+        // The name is short and the socket explicit for the same reason as `RunToolTests`: a full
+        // UUID pushes `…/agent.sock` past `sockaddr_un`'s 104-byte cap and the host silently falls
+        // back to the *shared* `$TMPDIR/crab-<uid>.sock`, which another host may already hold.
         let supportDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crab-agent-conversation-\(UUID().uuidString)")
+            .appendingPathComponent("crab-conv-\(UUID().uuidString.prefix(8))")
         try? FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
 
         let host = AgentSurfaceHost(
-            configuration: .init(supportDirectory: supportDirectory, waitForCDPPort: false),
+            configuration: .init(supportDirectory: supportDirectory,
+                                 socketPath: supportDirectory.appendingPathComponent("agent.sock").path,
+                                 waitForCDPPort: false),
             stateProvider: { [state = state ?? makeState()] in state },
             actionPerformer: performer
         )

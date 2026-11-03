@@ -36,9 +36,13 @@ struct RunToolTests {
         return (state, agentProfile)
     }
 
+    /// A short name on purpose. The host's socket lives under this directory, and a `sockaddr_un`
+    /// path is capped at 104 bytes — a full UUID makes the path long enough that the host silently
+    /// falls back to the *shared* `$TMPDIR/crab-<uid>.sock`, where another test's host may already
+    /// be listening. Short, unique and explicit beats shared.
     private func makeDirectory() -> URL {
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crab-run-\(UUID().uuidString)")
+            .appendingPathComponent("crab-run-\(UUID().uuidString.prefix(8))")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
@@ -51,7 +55,9 @@ struct RunToolTests {
         pageReader: (any AgentPageReading)? = nil
     ) -> AgentSurfaceHost {
         AgentSurfaceHost(
-            configuration: .init(supportDirectory: directory, waitForCDPPort: false),
+            configuration: .init(supportDirectory: directory,
+                                 socketPath: directory.appendingPathComponent("agent.sock").path,
+                                 waitForCDPPort: false),
             stateProvider: { state },
             pageReader: pageReader
         )
