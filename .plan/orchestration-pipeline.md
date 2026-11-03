@@ -500,7 +500,17 @@ execute.
 - **G1** — **landed and committed (`247d481`)**: 86 cases across nine types, exhaustive per-type switches (a new case breaks the *build* until classified), per-case `retryable` from each error's own documented repair, prose byte-identical, `reply_too_large` on the backstop. Reviewed by the orchestrator: exactly one `default:` (the honest `unknown`), 80 case arms, `structuredContent` only on failures. One note for **G2**: `structuredContent` belongs to a later MCP revision than the `2024-11-05` the server advertises — additive fields are invisible to old clients, so nothing breaks, but the revision bump is a decision G2 should own.
 - **Gate G0 — GREEN, 2026-11-02.** `./scripts/check.sh`: ALL GATES PASSED, 1 874 tests executed and documented. Demo artifact (`CRAB_BUNDLE=dist/CrabScape-Run.app ./scripts/run-smoke.sh`): **one `run` call, three steps (open_tab → click summary → click Export), status `ok` in 136 ms, all steps ok, and `get_page_text` carries `MENU-ACTION-RECORDED: export`** — the multi-step composition is what did the work; the fixture's menu was deliberately closed beforehand so the run's own step re-opened it. Neither watch-item flake fired.
 
-**W0 is complete.** Six rows landed (I1a, FND-1, FND-2, G1) plus two baseline rows the wave discovered (BL-1, BL-2) and three integration fixes the orchestrator owned (the `tb_` union gap, the verb-map debt, the shared-socket flake). Twelve commits on `w0`, each reviewable alone. **W1 (`D1`, `C3`, `C2`, `C1`, `D2`, `E1` — all parallel-safe) starts on instruction; the gate holds until then.**
+**W0 is complete.** Six rows landed (I1a, FND-1, FND-2, G1) plus two baseline rows the wave discovered (BL-1, BL-2) and three integration fixes the orchestrator owned (the `tb_` union gap, the verb-map debt, the shared-socket flake). Twelve commits on `w0`, each reviewable alone.
+
+**W1 is executing — as three rounds of two, not six-wide.** The rows are slice-parallel but not file-parallel: `ToolCatalog`/`AgentSurfaceHost`/`BrowserSnapshot`/`EngineTab` are shared by up to five rows, and C1 and C3 **both** move the tool-count ratchet. The hot-file rule (§5's parallelism guard) therefore wins over the `‖` marks, and each round is reviewed and committed before the next starts:
+
+| Round | Rows | Why this pairing |
+|---|---|---|
+| 1 (in flight) | `D1` ∥ `E1` | Different subsystems; the one shared file (`AgentSurfaceHost`) is touched in disjoint regions; neither moves the catalogue count |
+| 2 | `C3` ∥ `D2` | Only C3 adds a tool (`read_table`, 56→57) — no count collision; D2's payload edits are in different regions of the shared wire files |
+| 3 | `C2` ∥ `C1` | Only C1 adds a tool (`grep_page`, 57→58); C2 extends an existing one |
+
+Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after round 3: `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
 
 I1a first because FND-1's smoke needs a page. FND-1 before FND-2 because the diff envelope rides the
 `run` result. G1 last because it touches the same `MCPServer`/`MCPToolWire` as FND-2's envelope.
