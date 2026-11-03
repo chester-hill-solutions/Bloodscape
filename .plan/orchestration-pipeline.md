@@ -541,9 +541,9 @@ execute.
 |---|---|---|
 | 1 **complete** | `D1` (`1f67dd7`) ∥ `E1` (`12047d6`) | Different subsystems; the one shared file (`AgentSurfaceHost`) was hunk-split into two bisect-safe commits — D1's standalone state built green and the reassembled file verified byte-identical by checksum. Boundary run: **843 + 1 046 = 1 889, all green.** E1's addendum found the FN-13 §1+§4 root cause → row **FN13-7** (W2). One cosmetic residual: `doctor-smoke.sh`'s settled-count can pass while a one-shot's tail closes; if it flakes, grep for `reserved:` in that loop |
 | 2 **complete** | `C3` (`26cd4ac`) | The planned `C3 ∥ D2` pairing does not survive the file map: they share **three** files (`CefInjectedScripts`, `EngineTab`, `BrowserSnapshot`). Round 1's split worked because it was one file with one hunk; three would be a botched merge waiting to happen — and C3 moves the count (56→57), so it must not race anything. `C3` also carries `RELEASE-THREAT-MODEL.md`, which is a security document and needs its own entry, not a drive-by bump |
-| 3 (in flight) | `D2` | Sequential by the same argument. Every remaining W1 row touches `BrowserSnapshot` + `AgentSurfaceHost`, so the `‖` marks are slice-level only — the file-level truth is a chain |
-| 4 | `C2` | Same |
-| 5 | `C1` | Adds the last tool (57→58) |
+| 3 **complete** | `D2` (`dd8acde`) | Sequential by the same argument. Every remaining W1 row touches `BrowserSnapshot` + `AgentSurfaceHost`, so the `‖` marks are slice-level only — the file-level truth is a chain |
+| 4 **complete** | `C2` (`07934aa`) | Same |
+| 5 **complete** | `C1` (`ac3fbc3`) | The last tool (57→58). **W1 complete: 892 + 1 150 = 2 042, 0 failures.** |
 
 **W1 is therefore a chain, not three rounds of two.** The plan's `‖` marks described *slice*
 independence, which is real — no row depends on another's behaviour. But the orchestrator's
@@ -588,6 +588,30 @@ landed ahead of `C3`/`D2`:
   the push target and CI runs `check.sh` on push, so a stale documented count is a broken build waiting
   for the next push. The "gate only" rule was written when each wave lived on its own branch; it is
   superseded here, and `26cd4ac` carries the count to 1 946.
+
+- **W1 complete, 2026-11-03 — 892 + 1 150 = 2 042 executed, 0 failures.** All six rows landed, each
+  reviewed personally at the security boundary rather than on report: D1's schema migration and its
+  two width gates, E1's provisional accept and confirm-at-initialize, C3's structural row scope and
+  cursor arithmetic, D2's page-side boolean computation, C2's frame header and byte slice, C1's
+  agent-out path containment and file modes. Two rows were sent back once each for a real gap (D2
+  shipped the flags without the per-viewport result the contract required; C2 stopped at a genuine
+  seam blocker and was right to).
+- **Gate G1 is delegated, one runner only.** The orchestrator and the second agent share one `.build`;
+  two suites at once produced a phantom "1 issue" earlier in the wave that cost a full investigation.
+  So the orchestrator verifies each row, and the gate is run once, by one process, and its number is
+  reported back. A gate reported green by whoever happens to be idle is still a gate; two concurrent
+  gates are two unreliable measurements.
+- **Three load-dependent timing flakes are on the record, not fixed:** `PageSessionTransportTests.swift:211`
+  (3 s), `PageChangeTests.swift:235` (1 000 ms settle), `CefGracefulTerminationTests.swift:177` (0.2 s
+  main-queue drain). All three green in isolation; all three measure wall-clock, so under load they
+  measure the scheduler rather than the behaviour. `settled_ms` is `elapsedMs`, and the settle loop
+  checks its deadline *between* sleeps, so one delayed interval overshoots the budget it is asserted
+  against. Widening the bounds would hide the ambiguity; the honest fix is to assert the loop's
+  decisions or to name the bound a hang detector. Recorded as a row rather than patched per failure.
+- **The live demo probes were not run.** `dist/CrabScape.app` is the bundle the person runs and
+  `scripts/bundle.sh` `rm -rf`s its target, so a demo build means a second bundle and a long build
+  competing with the gate. The five W1 features have unit and seam coverage; the demo is recorded as
+  not-run rather than claimed.
 
 Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after the last row (`C1`): `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
 
