@@ -110,4 +110,25 @@ struct SpaceSwitchingTests {
         #expect(seen == [.wide1024, .wide1280, .wide1440, .contain])
         #expect(PaneWidthMode.contain.next == .wide1024, "the cycle must close")
     }
+
+    /// A custom width is the agent's override on the pane's preset, and the person's cycle verb
+    /// walks presets — so cycling from an override advances from the preset the pane still carries
+    /// and drops the override. The person's four choices are unchanged (DEC-24); the override
+    /// never survives an explicit preset choice, or the menu would lie about what is on screen.
+    @Test("cycling from a custom width advances to the next preset and drops the override")
+    func cycleFromACustomWidthClearsIt() throws {
+        let controller = makeController()
+        let paneID = try #require(controller.activePane?.id)
+
+        controller.setPaneWidth(.contain, customWidth: 900, for: paneID)
+        #expect(controller.activePane?.viewportWidth == 900)
+
+        controller.perform(CommandID("cmd.cyclePaneWidth"))
+
+        #expect(controller.activePane?.widthMode == .wide1024,
+                "the walk starts from the preset the pane carries, not from a width the cycle cannot name")
+        #expect(controller.activePane?.customWidth == nil,
+                "a preset chosen by cycling is an explicit choice of the preset, so the override is gone")
+        #expect(controller.activePane?.viewportWidth == 1024)
+    }
 }

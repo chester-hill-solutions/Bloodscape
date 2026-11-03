@@ -128,9 +128,10 @@ extension WindowRegistry: AgentActionPerforming {
 
     public func agentSetPaneWidth(
         itemID: SidebarItemID,
-        width: PaneWidthMode
+        width: PaneWidthMode,
+        customWidth: Double?
     ) throws -> AgentPaneWidthResult {
-        try requireController(for: itemID).agentSetPaneWidth(itemID: itemID, width: width)
+        try requireController(for: itemID).agentSetPaneWidth(itemID: itemID, width: width, customWidth: customWidth)
     }
 }
 

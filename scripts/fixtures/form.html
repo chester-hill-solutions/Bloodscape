@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Booking form — Cedar Shuttle</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 48px 56px; font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 720px; }
+  h1 { font-size: 28px; line-height: 1.2; margin: 0 0 8px; }
+  p.lede { color: #666; margin: 0 0 32px; }
+  label { display: block; font-weight: 600; margin: 18px 0 6px; }
+  input, select { width: 100%; padding: 9px 11px; font: inherit; border: 1px solid #c8c8cc; border-radius: 6px; }
+  input[type="checkbox"] { width: auto; padding: 0; }
+  button { margin-top: 28px; padding: 10px 18px; font: inherit; font-weight: 600; border: 0; border-radius: 6px; background: #1f6feb; color: white; }
+  .row { display: flex; gap: 16px; }
+  .row > div { flex: 1; }
+  .note { margin-top: 32px; padding: 14px 16px; border-left: 3px solid #d9d9de; color: #555; font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>Book the Cedar Shuttle</h1>
+  <p class="lede">One form per passenger. The driver needs a name, a seat count and whether you are coming back.</p>
+
+  <!-- The submit handler only prevents the default (I1a: static, no JS postback unless C5 is under
+       test): submitting must never navigate or post anywhere, so a fill-and-submit test observes
+       the page's own field state and nothing else. Copied and adapted from
+       hillclimb/fixture/index.html rather than inventing a second style. -->
+  <form onsubmit="event.preventDefault()">
+    <label for="name">Passenger name</label>
+    <input id="name" name="name" value="Avery Chen" autocomplete="name">
+
+    <div class="row">
+      <div>
+        <label for="seats">Seats</label>
+        <select id="seats" name="seats">
+          <option value="1" selected>1 seat</option>
+          <option value="2">2 seats</option>
+          <option value="3">3 seats</option>
+        </select>
+      </div>
+      <div>
+        <label for="return">Reserve a return seat</label>
+        <input id="return" name="return" type="checkbox">
+      </div>
+    </div>
+
+    <button type="submit">Submit booking</button>
+  </form>
+
+  <p class="note">Nothing is submitted anywhere: the handler only prevents the default. The shuttle
+     leaves from the north terminal.</p>
+</body>
+</html>

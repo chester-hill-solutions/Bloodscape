@@ -297,14 +297,14 @@ public struct BrowserRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// One pane, at the width its mode asks for.
+    /// One pane, at the width its pane asks for — the preset, or the custom override beside it.
     ///
     /// `contain` is the default and behaves the way every browser does: the page's viewport *is* the
     /// pane. A fixed preset renders the page at that many points whatever the window is doing and
     /// lets the **pane** scroll horizontally, so a 1280 px page can be examined beside a contained
     /// one. Only *horizontal* scrolling moves out here — vertical scrolling stays inside CEF, because
     /// an outer vertical scroll view would fight the page's own.
-    /// One pane: a compact identity strip, then the page at the width its mode asks for.
+    /// One pane: a compact identity strip, then the page at the width the pane asks for.
     ///
     /// The strip is the mockup's 28 pt row — title, ownership, origin, and the item's verbs — so the
     /// page does not have to carry a second navigation bar. The width-mode scroll view wraps only
@@ -316,7 +316,7 @@ public struct BrowserRootView: View {
             Divider()
 
             GeometryReader { viewport in
-                if let width = pane.widthMode.fixedWidth {
+                if let width = pane.viewportWidth {
                     ScrollView(.horizontal) {
                         paneContent(pane, viewportSize: viewport.size)
                             .frame(width: width)

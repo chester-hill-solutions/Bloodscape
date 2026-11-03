@@ -213,6 +213,7 @@ struct PaneLayoutTests {
     func storeRoundTrip() throws {
         var space = space()
         space.content[1].widthMode = .wide1440
+        space.content[1].customWidth = 900
         let initialized = space.setPaneLayout(mixed())
         #expect(initialized)
         let workspace = Workspace(profiles: [Profile(id: space.profileID, name: "Default")], windows: [Window(spaces: [space])])
@@ -222,7 +223,55 @@ struct PaneLayoutTests {
         try store.save(workspace)
         #expect(try store.load() == workspace)
         let json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any])
-        #expect(json["schemaVersion"] as? Int == 6)
+        #expect(json["schemaVersion"] as? Int == 7)
+    }
+
+    /// A custom width is only worth a schema version if it actually round-trips, and only worth the
+    /// optional-if-`decodeIfPresent` treatment if `nil` stays **absent** on disk — a `0` would read
+    /// as a zero-width pane the way a `0` share reads as a dragged-away pane.
+    @Test("a custom width survives a store round trip, and a pane without one records nothing")
+    func customWidthRoundTrip() throws {
+        var space = space()
+        space.content[0].customWidth = 900
+        let workspace = Workspace(profiles: [Profile(id: space.profileID, name: "Default")], windows: [Window(spaces: [space])])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pane-custom-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = WorkspaceStore(url: directory.appendingPathComponent("workspace.json"))
+        try store.save(workspace)
+        #expect(try store.load() == workspace)
+        let json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any])
+        let document = try #require(json["document"] as? [String: Any])
+        let windows = try #require(document["windows"] as? [[String: Any]])
+        let spaces = try #require(windows.first?["spaces"] as? [[String: Any]])
+        let panes = try #require(spaces.first?["content"] as? [[String: Any]])
+        #expect((panes[0]["customWidth"] as? Double) == 900, "the override a v7 file carried comes back")
+        #expect(panes[1]["customWidth"] == nil && !panes[1].keys.contains("customWidth"),
+                "a pane on its preset omits the key rather than recording a zero")
+    }
+
+    /// The v6 → v7 migration is identity: v6 predates `customWidth`, so every pane loads with no
+    /// override and the presets it recorded are untouched. Mirrors `v5MigrationPreservesValues`.
+    @Test("a v6 workspace loads with no custom width and its presets untouched")
+    func v6MigrationPreservesValues() throws {
+        var space = space()
+        space.arrangement = .column
+        space.content[0].share = 0.3
+        space.content[1].widthMode = .wide1024
+        space.content[2].widthMode = .wide1440
+        let workspace = Workspace(profiles: [Profile(id: space.profileID, name: "Default")], windows: [Window(spaces: [space])])
+        let data = try JSONEncoder().encode(StoreEnvelope(schemaVersion: 6, document: workspace))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pane-v6-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = WorkspaceStore(url: directory.appendingPathComponent("workspace.json"))
+        try data.write(to: store.url)
+        let loaded = try store.load()
+        #expect(loaded == workspace)
+        let panes = try #require(loaded.windows.first?.activeSpace?.content)
+        #expect(panes.allSatisfy { $0.customWidth == nil },
+                "no v6 pane carried a custom width, so none gains one — an absent key is the only honest reading")
+        #expect(panes.map(\.widthMode) == [.contain, .wide1024, .wide1440],
+                "the presets a v6 file recorded are what it loads with")
     }
 
     @Test("a v5 workspace retains its flat axis, shares, widths and reviewed work when loaded")

@@ -23,11 +23,11 @@ class ToolError(RuntimeError):
 
 
 class Browser:
-    def __init__(self, support, client_name="coop-engine-probe"):
+    def __init__(self, support, client_name="coop-engine-probe", read_only=False):
         discovery = json.loads((Path(support) / "agent-surface.json").read_text())
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socket.settimeout(20)
-        self.socket.connect(discovery["mcpSocketPath"])
+        self.socket.connect(discovery["readOnlySocketPath" if read_only else "mcpSocketPath"])
         self.stream = self.socket.makefile("rwb", buffering=0)
         self.sequence = 0
         self.notifications = []

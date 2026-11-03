@@ -49,7 +49,7 @@ struct WorkTransportTests {
         func agentSetZoom(itemID: SidebarItemID, level: Double) throws -> AgentZoomResult {
             throw AgentActionError.openFailed
         }
-        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
+        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode, customWidth: Double?) throws -> AgentPaneWidthResult {
             throw AgentActionError.openFailed
         }
         func agentRestoreLastClosed() throws -> AgentRestoredTab {

@@ -10,6 +10,12 @@ public enum ToolCallDeadline {
         case "wait_for_navigation", "wait_for_load_state", "wait_for_selector":
             let milliseconds = Int(arguments["timeout_ms"] ?? "") ?? 30_000
             return Double(min(120_000, max(1, milliseconds))) / 1_000 + 5
+        case "run":
+            // The budget the caller chose for the whole run, plus the same margin the waits get.
+            // The fallback mirrors the tool's own default (60 s), so a caller that never named a
+            // budget still gets a deadline that covers the run it wrote.
+            let milliseconds = Int(arguments["timeout_ms"] ?? "") ?? 60_000
+            return Double(min(120_000, max(1, milliseconds))) / 1_000 + 5
         default:
             return 30
         }

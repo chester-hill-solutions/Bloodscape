@@ -262,7 +262,12 @@ public final class MCPServer {
         // be able to list tools and retry on the same session.
         guard toolNames.contains(name) else {
             channel.send(
-                MCPToolWire.boundedLine(text: "Unknown tool: \(name)", isError: true, id: request.id)
+                MCPToolWire.boundedLine(
+                    text: "Unknown tool: \(name)",
+                    isError: true,
+                    failure: AgentSurfaceHost.toolFailure(for: ToolCallError.unknownTool(name)),
+                    id: request.id
+                )
             )
             return
         }
@@ -275,8 +280,17 @@ public final class MCPServer {
             // localized text, and `localizedDescription` for one reads "The operation couldn't be
             // completed." — which tells the caller nothing at the exact moment it needs to know
             // whether to change its arguments or give up.
+            //
+            // The prose below is a compatibility contract and stays byte-identical; the
+            // classification rides beside it in `structuredContent`, where a client that reads
+            // only the text never sees it.
             channel.send(
-                MCPToolWire.boundedLine(text: String(describing: error), isError: true, id: request.id)
+                MCPToolWire.boundedLine(
+                    text: String(describing: error),
+                    isError: true,
+                    failure: AgentSurfaceHost.toolFailure(for: error),
+                    id: request.id
+                )
             )
         }
     }

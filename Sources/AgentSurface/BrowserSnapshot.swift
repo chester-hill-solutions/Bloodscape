@@ -32,6 +32,150 @@ import Foundation
 /// and rides in those payloads without changing their label: a proportion and a slot id are ours,
 /// not values a page can write, so `list_windows`' `pageContent` claim is still decided by its active
 /// tab's title alone. See ``PaneSharePayload`` for where the distinction is kept.
+
+// MARK: The change envelope (FND-2 — DEC-9, DEC-18, DEC-B13)
+
+/// What a page-acting call **did**, as distinct from what it was asked to do — the three facts a
+/// caller needs before it decides to look again, and the reason none of them may be collapsed
+/// into the others (DEC-B13).
+///
+/// `delivered` says the input reached the engine; a call that returns at all was dispatched, so
+/// `false` here is reserved for a future slice that can observe partial delivery, and today it
+/// travels as `true` on every result that carries an outcome. `changed` says state moved *as
+/// far as this call observed* — `false` with `verified: "none"` means "nothing was observed",
+/// never "nothing happened". `verified` names the strongest evidence obtained, and `evidence`
+/// is our own one-line account of where that evidence came from: it never quotes page text,
+/// for the same reason `note` never does.
+///
+/// Read tools leave the whole outcome absent: they deliver no input, so every field would be a
+/// vacuous claim dressed as an observation.
+public struct ToolCallOutcome: Codable, Sendable, Equatable {
+    /// The strongest evidence a call obtained about its own effect (DEC-B13). A **level**, never
+    /// a boolean: "did anything verify?" is not a question with a yes/no answer a caller can act
+    /// on, because "the DOM moved" and "the address changed" license different next steps.
+    public enum Verification: String, Codable, Sendable, CaseIterable {
+        /// No evidence was obtained — either none was requested (`diff: "none"`), the reads did
+        /// not answer, or the reads answered and nothing moved. The `evidence` line says which.
+        case none
+        /// A fingerprint read was taken **and the page moved** — elements appeared or vanished,
+        /// or the mutation generation advanced. The weakest *positive* verification there is,
+        /// and the only kind this slice claims.
+        case dom
+        /// Reserved for a slice that can observe the server's own record of the action. Never
+        /// emitted today: claiming server confirmation without asking the server would be the
+        /// exact "advertised contract the implementation ignores" this surface refuses to ship.
+        case server
+        /// The tab's recorded address changed — the browser itself navigated, which is stronger
+        /// than any in-page observation because it is a commit, not a DOM snapshot.
+        case navigation
+    }
+
+    public var delivered: Bool
+    public var changed: Bool
+    public var verified: Verification
+    /// Our one-line account of the strongest evidence, in our words. Never page text.
+    public var evidence: String
+
+    public init(delivered: Bool, changed: Bool, verified: Verification, evidence: String) {
+        self.delivered = delivered
+        self.changed = changed
+        self.verified = verified
+        self.evidence = evidence
+    }
+}
+
+/// The bounded before/after diff of what one page-acting call moved (DEC-9, WS-K). Every field
+/// answers one question a caller would otherwise need a whole extra read for:
+///
+///   * `url_changed` / `title_changed` — did the *browser's own record* of the tab move? These
+///     come from the model, not the page, which is why they can be answered without a page read
+///     even when `diff` is `"none"`. (They are still about page-authored values — the address is
+///     wherever the page navigated to — which is one reason a result carrying a `change` is
+///     `provenance: .pageContent` however its own payload is labelled.)
+///   * `document_changed` — did the page's **mutation generation** move (DEC-21)? This is the
+///     SPA re-render signal `documentVersion` cannot give (it moves only on the navigation-start
+///     edge). A known limit, stated here rather than discovered: the generation is per-document,
+///     so it is compared for *inequality*; a navigation to an equally-quiet document can leave
+///     it unchanged, and `url_changed` is the signal that catches that case.
+///   * `added` / `removed` — which addressable elements appeared and vanished, **with handles**,
+///     so a `run` step can act on what a click opened without a second read (the WS-J pairing).
+///     Entries are keyed by `role + name + ordinal`, never by handle — handles are stable only
+///     while the DOM is, so a re-render that mints new handles for the same elements is a
+///     `document_changed`, not forty spurious add/remove pairs.
+///   * `counts` — the **true** totals, so a capped list is a known prefix.
+///   * `truncated` — whether any cap cut the lists. Exactly 20 added is *not* truncation; 21 is.
+///   * `settled_ms` — how long the after-side waited for the page to stop moving before the
+///     diff was taken. A bounded, reported wait — never a bare sleep.
+public struct PageChange: Codable, Sendable, Equatable {
+    /// One element that appeared (`added`) or vanished (`removed`).
+    ///
+    /// `handle` is the element's `eh_*` handle **from the read the entry came from** — for
+    /// `added` that is the after-read, so it is fresh and immediately actionable; for `removed`
+    /// it is the before-read's, which names what went away and is by definition no longer
+    /// addressable. `name` is the element's whitespace-collapsed text capped at 120 characters:
+    /// page-authored, which is what makes a carrying result `.pageContent`.
+    public struct Entry: Codable, Sendable, Equatable {
+        public var role: String
+        public var name: String
+        public var handle: String
+
+        public init(role: String, name: String, handle: String) {
+            self.role = role
+            self.name = name
+            self.handle = handle
+        }
+    }
+
+    /// The true totals, reported beside the capped lists so a short list reads as a prefix.
+    public struct Counts: Codable, Sendable, Equatable {
+        public var added: Int
+        public var removed: Int
+
+        public init(added: Int, removed: Int) {
+            self.added = added
+            self.removed = removed
+        }
+    }
+
+    public var urlChanged: Bool
+    public var titleChanged: Bool
+    public var documentChanged: Bool
+    public var added: [Entry]
+    public var removed: [Entry]
+    public var counts: Counts
+    public var truncated: Bool
+    public var settledMs: Int
+
+    public init(
+        urlChanged: Bool,
+        titleChanged: Bool,
+        documentChanged: Bool,
+        added: [Entry],
+        removed: [Entry],
+        counts: Counts,
+        truncated: Bool,
+        settledMs: Int
+    ) {
+        self.urlChanged = urlChanged
+        self.titleChanged = titleChanged
+        self.documentChanged = documentChanged
+        self.added = added
+        self.removed = removed
+        self.counts = counts
+        self.truncated = truncated
+        self.settledMs = settledMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case added, removed, counts, truncated
+        case urlChanged = "url_changed"
+        case titleChanged = "title_changed"
+        case documentChanged = "document_changed"
+        case settledMs = "settled_ms"
+    }
+}
+
+
 public enum BrowserSnapshot {
 
     // MARK: Windows
@@ -481,7 +625,8 @@ public enum BrowserSnapshot {
     /// disagree about which fields a pane has.
     private static func panePayload(_ pane: ContentPane) -> PaneSharePayload {
         PaneSharePayload(id: pane.id.rawValue, itemID: pane.itemID.rawValue,
-                         widthMode: pane.widthMode.rawValue, share: pane.share)
+                         widthMode: pane.widthMode.rawValue, widthPx: pane.customWidth.map(Int.init),
+                         share: pane.share)
     }
 
     private static func itemPayload(
@@ -618,13 +763,14 @@ public enum BrowserSnapshot {
         let payload = PaneWidthPayload(
             tabID: result.itemID.rawValue,
             paneID: result.paneID.rawValue,
-            widthMode: result.widthMode.rawValue
+            widthMode: result.widthMode.rawValue,
+            widthPx: result.customWidth.map(Int.init)
         )
         return ToolResult(
             tool: tool,
             provenance: .appState,
             data: encode(payload),
-            note: "The pane now renders at this width. ‘contain’ fits the pane; the numbered modes render a fixed viewport and let the pane scroll."
+            note: "The pane now renders at this width. ‘contain’ fits the pane; the numbered modes render a fixed viewport and let the pane scroll. width_px is the override actually stored — absent when the preset governs — and width_mode is the preset the pane falls back to."
         )
     }
 
@@ -1053,6 +1199,11 @@ private struct PaneSharePayload: Encodable {
     /// How wide this pane renders its page (`contain`, `1024`, `1280`, `1440`). Per pane, not per space,
     /// because putting a fixed-width pane beside a contained one is the whole feature.
     var widthMode: String
+    /// The custom viewport width that overrides the preset, **absent** when the preset governs —
+    /// the same nil-is-absent rule `share` follows below, and for the same reason: a missing key
+    /// must not read as a zero-width override. Carried at all so an agent reading the structure
+    /// learns the width the pane actually renders, which `width_mode` alone can no longer say.
+    var widthPx: Int?
     /// The pane's persisted weight, or **absent** for an equal share.
     ///
     /// Absent rather than `0.0`, and the difference is the whole reason the field is optional: `nil`
@@ -1066,6 +1217,7 @@ private struct PaneSharePayload: Encodable {
         case id, share
         case itemID = "item_id"
         case widthMode = "width_mode"
+        case widthPx = "width_px"
     }
 }
 
@@ -1272,11 +1424,16 @@ private struct PaneWidthPayload: Encodable {
     var tabID: String
     var paneID: String
     var widthMode: String
+    /// The custom viewport width actually stored, **absent** when the preset governs — the same
+    /// nil-is-absent rule `PaneSharePayload.share` follows, and for the same reason: a missing key
+    /// means "the preset governs", and a zero would read as a width.
+    var widthPx: Int?
 
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id"
         case paneID = "pane_id"
         case widthMode = "width_mode"
+        case widthPx = "width_px"
     }
 }
 

@@ -43,7 +43,10 @@ public enum WorkspaceSchema {
     /// driven from a real v3 payload.
     /// v5 — durable work and person review. Older builds must refuse rather than discard results.
     /// v6 — nested pane placement. Older builds must refuse rather than flatten mixed splits.
-    public static let current = 6
+    /// v7 — a pane may carry a `customWidth` that overrides its preset for rendering. Additive,
+    ///      but it round-trips, so an older build must refuse rather than silently drop it — the
+    ///      v3 → v4 `share` argument, applied again.
+    public static let current = 7
 }
 
 /// Loads and saves the workspace, migrating older schemas forward.
@@ -76,6 +79,8 @@ public struct WorkspaceStore: Sendable {
             } catch {
                 throw StoreError.corrupt("v\(version) decode failed: \(error)")
             }
+        case 6:
+            return try WorkspaceMigration.migrateV6(data: data)
         case 5:
             do {
                 return try JSONDecoder().decode(StoreEnvelope<Workspace>.self, from: data).document
@@ -191,6 +196,30 @@ public enum WorkspaceMigration {
             return try JSONDecoder().decode(StoreEnvelope<Workspace>.self, from: data).document
         } catch {
             throw StoreError.corrupt("v4 decode failed: \(error)")
+        }
+    }
+
+    // MARK: - v6 → v7
+
+    /// v6 → v7: identity, by construction — the same argument `migrateV3` makes for v4.
+    ///
+    /// v7 adds one field, a pane's optional `customWidth`, and moves nothing. Every v6 pane
+    /// already *means* "no custom width" — that is exactly what every pane did before the field
+    /// existed — so the whole transformation is the `decodeIfPresent` in `ContentPane.init(from:)`,
+    /// which reads an absent key as `nil`. Decoding through the **current** model is what makes
+    /// that hold by construction rather than by luck: a v6 file is a v7 file that omits one key,
+    /// and the file's version is what tells `load()` to expect the omission.
+    ///
+    /// The version bump is the half that does the work. The field round-trips, so a v6-only build
+    /// decoding this file would silently ignore the key and write the file back without it, losing
+    /// the width with nothing to show for it — the exact loss the v3 → v4 `share` bump refuses on
+    /// behalf of an additive-but-durable field, which is why the precedent applies and
+    /// `Workspace.swift:278`'s "additive optionals need no bump" does not.
+    static func migrateV6(data: Data) throws -> Workspace {
+        do {
+            return try JSONDecoder().decode(StoreEnvelope<Workspace>.self, from: data).document
+        } catch {
+            throw StoreError.corrupt("v6 decode failed: \(error)")
         }
     }
 

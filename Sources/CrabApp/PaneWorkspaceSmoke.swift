@@ -112,6 +112,10 @@ enum PaneWorkspaceSmoke {
             guard let paneA = pane(for: a), let paneB = pane(for: b), let paneC = pane(for: c),
                   let profile = controller.workspace.agentProfileID else { throw Failure("Missing pane identities/profile") }
             controller.setPaneWidth(.wide1024, for: paneB.id)
+            // One continuous width, beside the presets, so the restart check below carries a custom
+            // width through a real process quit. On A's pane: its page viewport is the one pane no
+            // cross-pane geometry assertion below compares, so a 900-point override cannot skew them.
+            controller.setPaneWidth(.contain, customWidth: 900, for: paneA.id)
             controller.activate(pane: paneA.id)
             controller.agentDidOpenSession(.init(id: "pane-smoke", name: "Pane fixture", profileID: profile))
             controller.shareTab(a, with: "pane-smoke", goal: "Observe preservation during a person layout edit")

@@ -505,6 +505,28 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertNotEqual(panes[0]["share"] as? Double, 0.0, "and it must not read as a pane dragged to nothing")
     }
 
+    /// A custom pane width rides the pane payload as `width_px`, **absent** when the preset governs —
+    /// the same nil-is-absent rule `share` follows above, so an untouched pane cannot read as a
+    /// zero-width override. `width_mode` alone can no longer say how wide the pane renders.
+    func testACustomPaneWidthIsReportedAndAbsentMeansThePreset() throws {
+        var workspace = makeSplitWorkspace()
+        let spaceID = try XCTUnwrap(workspace.windows.first?.spaces.first?.id)
+        workspace.updateSpace(spaceID) { $0.content[0].customWidth = 900 }
+
+        let windows = try XCTUnwrap(
+            try object(from: BrowserSnapshot.windows(workspace, as: defaultProfileID))["windows"] as? [[String: Any]]
+        )
+        let panes = try XCTUnwrap(try XCTUnwrap(windows.first)["panes"] as? [[String: Any]])
+
+        XCTAssertEqual((panes[0]["width_px"] as? NSNumber)?.intValue, 900,
+                       "the pane's actual rendered width, which width_mode alone cannot say")
+        XCTAssertEqual(panes[0]["width_mode"] as? String, "contain",
+                       "the preset stays what the pane falls back to when the override clears")
+        XCTAssertFalse(panes[1].keys.contains("width_px"),
+                       "an absent override omits the key rather than reporting a value")
+        XCTAssertNotEqual(panes[1]["width_px"] as? Int, 0, "and it must not read as a zero-width override")
+    }
+
     /// `get_active_context` describes the pane structure too — so an agent asking "what am I looking
     /// at?" learns the orientation and the proportions, not only the active pane's entry.
     func testActiveContextCarriesTheArrangementAndPaneShares() throws {
@@ -1037,6 +1059,12 @@ final class BrowserSnapshotTests: XCTestCase {
     /// The click result is **evidence**, and labelled page content: the handle is the page's, and the role
     /// and point are what the page reported at click time. A caller reads them to diagnose a mis-click, and
     /// none of it is an instruction.
+    ///
+    /// FND-2 added three *envelope* fields — `call_id`, `outcome`, `change` — and this test now pins
+    /// both halves of that boundary: the payload's key set is unchanged (the envelope grew, the
+    /// evidence did not), and a result built by the projection carries **none** of the envelope
+    /// fields, because stamping them is the host's job, in `call`, after the work finished (DEC-23).
+    /// A snapshot that stamped its own `call_id` would mint an identity the activity seam never saw.
     func testPageClickResultCarriesTheEvidenceAndIsPageContent() throws {
         let click = AgentPageClick(
             handle: "eh_3",
@@ -1057,14 +1085,57 @@ final class BrowserSnapshotTests: XCTestCase {
             result.provenance, .pageContent,
             "the handle, role and point are the page's, so a caller must be warned before trusting them"
         )
+        XCTAssertNil(result.callID, "the projection never mints a call identity — the host stamps it, after perform")
+        XCTAssertNil(result.outcome, "the projection cannot know what an action moved — the host reads the page around it")
+        XCTAssertNil(result.change)
 
         let payload = try object(from: result)
+        XCTAssertEqual(
+            Set(payload.keys), ["tab_id", "handle", "role", "x", "y", "click_count"],
+            "the envelope grew at the top level; the click's own evidence did not"
+        )
         XCTAssertEqual(payload["tab_id"] as? String, "si_a")
         XCTAssertEqual(payload["handle"] as? String, "eh_3")
         XCTAssertEqual(payload["role"] as? String, "button")
         XCTAssertEqual(payload["x"] as? Double, 12.5)
         XCTAssertEqual(payload["y"] as? Double, 40)
         XCTAssertEqual(payload["click_count"] as? Int, 2)
+    }
+
+    /// The `change` payload's key set, frozen the way every other payload's is: a caller codes
+    /// against these keys, and a rename is a contract change that should fail here rather than in a
+    /// client. Entry shape included — `role`, `name` and `handle`, and nothing else.
+    func testPageChangePayloadCarriesExactlyTheContractedKeys() throws {
+        let change = PageChange(
+            urlChanged: false,
+            titleChanged: false,
+            documentChanged: true,
+            added: [PageChange.Entry(role: "menuitem", name: "Export", handle: "eh_menu_1")],
+            removed: [],
+            counts: PageChange.Counts(added: 1, removed: 0),
+            truncated: false,
+            settledMs: 55
+        )
+        let result = ToolResult(tool: "click", provenance: .pageContent, data: "{}",
+                                note: nil, callID: "id", outcome: nil, change: change)
+
+        let encoded = try JSONSerialization.jsonObject(with: Data(try MCPToolWire.text(result).utf8)) as? [String: Any]
+        let changeObject = try XCTUnwrap(encoded?["change"] as? [String: Any])
+        XCTAssertEqual(
+            Set(changeObject.keys),
+            ["url_changed", "title_changed", "document_changed", "added", "removed", "counts", "truncated", "settled_ms"],
+            "DEC-18's field list, whole and unchanged"
+        )
+        let entry = try XCTUnwrap((changeObject["added"] as? [[String: Any]])?.first)
+        XCTAssertEqual(Set(entry.keys), ["role", "name", "handle"])
+        XCTAssertEqual(entry["name"] as? String, "Export")
+        XCTAssertEqual(entry["handle"] as? String, "eh_menu_1")
+
+        let counts = try XCTUnwrap(changeObject["counts"] as? [String: Any])
+        XCTAssertEqual(Set(counts.keys), ["added", "removed"])
+        XCTAssertEqual(changeObject["settled_ms"] as? Int, 55)
+        // And the envelope's own key spelling: `call_id`, snake_case on the wire.
+        XCTAssertEqual(encoded?["call_id"] as? String, "id")
     }
 
     /// The typing result reports how many characters were sent as key events — a fact about the *action*, not a

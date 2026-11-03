@@ -30,16 +30,21 @@ struct ReadOnlyObserverTests {
         )
     }
 
+    /// A short name on purpose: a full UUID pushes the socket path past `sockaddr_un`'s 104-byte
+    /// cap, and the host then falls back to the *shared* `$TMPDIR/crab-<uid>.sock` — a collision
+    /// with any other test host listening at that moment. See `RunToolTests.makeDirectory`.
     private func makeDirectory() -> URL {
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crab-read-only-\(UUID().uuidString)")
+            .appendingPathComponent("crab-read-only-\(UUID().uuidString.prefix(8))")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
 
     private func makeHost(in directory: URL) -> AgentSurfaceHost {
         AgentSurfaceHost(
-            configuration: .init(supportDirectory: directory, waitForCDPPort: false),
+            configuration: .init(supportDirectory: directory,
+                                 socketPath: directory.appendingPathComponent("agent.sock").path,
+                                 waitForCDPPort: false),
             stateProvider: { [state = makeState()] in state }
         )
     }

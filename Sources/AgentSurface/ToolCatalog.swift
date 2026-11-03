@@ -32,12 +32,55 @@ public struct ToolResult: Codable, Sendable, Equatable {
     public var data: String
     /// Human-readable note, non-normative. Never contains page text.
     public var note: String?
+    /// The identity of this call on the wire: the same UUID the activity seam reported it under
+    /// (DEC-23), stamped by the host *after* the call's work finished.
+    ///
+    /// Optional because the envelope predates it and every existing result decodes without one. It
+    /// exists so a caller — or a person reading a trace — can tie a result back to the activity row
+    /// and the audit line that describe the same call, without guessing from timestamps.
+    public var callID: String?
+    /// What a page-acting call *did*: whether the input reached the engine, whether state moved, and
+    /// the strongest evidence obtained (DEC-B13). Present only on the page-action whitelist — a read
+    /// tool delivers no input and has nothing to verify, so it leaves this absent rather than
+    /// reporting a vacuous `delivered: false`.
+    ///
+    /// `verified` is a **level**, never a boolean: `none | dom | server | navigation`. A delivered
+    /// but unverified action says `delivered: true, changed: false, verified: "none"` — the three
+    /// facts are never collapsed into one another, because a caller's next move differs for each.
+    public var outcome: ToolCallOutcome?
+    /// The bounded before/after diff of what a page-acting call moved (DEC-9). Present only when the
+    /// caller did not ask for `diff:"none"` **and** both fingerprint reads answered.
+    ///
+    /// Bounded by contract — 20 added + 20 removed entries, 120 characters per name, 4 kB total,
+    /// `truncated` flagging every cut — so an action's readback can never cost more than the read
+    /// it saves. `counts` carries the *true* totals, so a truncated list is a known prefix rather
+    /// than a silently short one.
+    public var change: PageChange?
 
-    public init(tool: String, provenance: ToolProvenance, data: String, note: String? = nil) {
+    public init(
+        tool: String,
+        provenance: ToolProvenance,
+        data: String,
+        note: String? = nil,
+        callID: String? = nil,
+        outcome: ToolCallOutcome? = nil,
+        change: PageChange? = nil
+    ) {
         self.tool = tool
         self.provenance = provenance
         self.data = data
         self.note = note
+        self.callID = callID
+        self.outcome = outcome
+        self.change = change
+    }
+
+    /// Hand-written for one spelling: `callID` is camelCase in Swift and `call_id` on the wire, and
+    /// the synthesised keys would have shipped the Swift spelling — every other key here is a
+    /// single word, so this is the first field where the two disagree.
+    enum CodingKeys: String, CodingKey {
+        case tool, provenance, data, note, outcome, change
+        case callID = "call_id"
     }
 }
 
@@ -319,16 +362,18 @@ public enum ToolCatalog {
             name: "click",
             title: "Click an element",
             summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be a tab this session opened; it may be in the offscreen host, and the app need not be frontmost — input is delivered through the engine to the tab's browser."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."}},"required":["tab_id","handle"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be a tab this session opened; it may be in the offscreen host, and the app need not be frontmost — input is delivered through the engine to the tab's browser."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived at click time,
             // so a mis-click is diagnosable — and both are page-authored, which is why this is flagged.
+            // The change envelope's `added` names are page-authored too, so a result carrying a diff
+            // stays `pageContent` however the tool's own payload is labelled.
             returnsPageContent: true
         ),
         ToolDescriptor(
             name: "type_text",
             title: "Type into an element",
             summary: "Append text to an editable element using native text input, including Unicode. The tab may be offscreen and the app need not be frontmost. This delivers text; read the page again to verify the field value. Input-method composition is not simulated.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"handle":{"type":"string","description":"The editable element's eh_* handle from a fresh element read."},"text":{"type":"string","description":"Text to append through native input, including Unicode. Input-method composition is not simulated."}},"required":["tab_id","handle","text"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"handle":{"type":"string","description":"The editable element's eh_* handle from a fresh element read."},"text":{"type":"string","description":"Text to append through native input, including Unicode. Input-method composition is not simulated."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived before typing,
             // which are page-authored — the same warning the other page-acting verb carries.
             returnsPageContent: true
@@ -424,7 +469,7 @@ public enum ToolCatalog {
             name: "set_pane_width",
             title: "Set pane width",
             summary: "Choose how wide the pane showing a tab renders its page.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."},"width":{"type":"string","enum":["contain","1024","1280","1440"],"description":"contain fits the pane; 1024/1280/1440 render a fixed viewport width and let the pane scroll horizontally."}},"required":["tab_id","width"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."},"width":{"type":"string","enum":["contain","1024","1280","1440"],"description":"contain fits the pane; 1024/1280/1440 render a fixed viewport width and let the pane scroll horizontally."},"width_px":{"type":"integer","minimum":320,"maximum":2400,"description":"An exact viewport width in points, rendered instead of the preset. Absent means the preset governs; choosing a preset later drops the override. Refused outside 320–2400, not clamped."}},"required":["tab_id","width"]}"#,
             returnsPageContent: false
         ),
         ToolDescriptor(
@@ -462,6 +507,23 @@ public enum ToolCatalog {
             summary: "Tell the person, in your own words, what you are doing.",
             inputSchema: #"{"type":"object","properties":{"status":{"type":"string","description":"A short human-readable status — what you are doing now. Shown as your claim, never as something the browser observed."}},"required":["status"]}"#,
             returnsPageContent: false
+        ),
+        // The multi-step executor. A sequence of *existing* tool calls in one round trip, so an
+        // agent can open a menu and click an item without six separate calls — the repro in
+        // FIELD-NOTES-11. It grants no authority of its own: the tool maps to the weakest
+        // capability and every step's own requirement is judged against the session grant before
+        // any step dispatches (`PolicyEngine`, DEC-25), so wrapping a verb in a run can never
+        // widen what a session may do.
+        ToolDescriptor(
+            name: "run",
+            title: "Run steps",
+            summary: "Run a short sequence of tool calls in one round trip: the steps run in order, stop at the first failure, and each step's result is reported beside the run's own status.",
+            inputSchema: #"{"type":"object","properties":{"steps":{"type":"string","description":"The steps to run, in order, as a JSON array of {\"tool\": …, \"arguments\": {…}} objects. Each tool must be in tools/list; run itself cannot be a step; every argument value must be a string. Every step is validated before the run starts, so the first invalid step fails the whole call. It is a *string* holding JSON, not an array, because the transport passes every argument as a scalar (MCPServer)."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":60000,"description":"Total budget across every step. A budget that runs out stops the run and reports timed_out with the steps that completed; it is enforced between steps, so one long step can overrun it."}},"required":["steps"]}"#,
+            // The envelope embeds each step's `data`, and a step can be a page read, so a run can
+            // hand back page-authored values exactly as the embedded read would. The warning
+            // belongs here once, for the whole envelope — a caller must not have to know which
+            // step carried the page's text to know that some of it did.
+            returnsPageContent: true
         ),
         // `get_page_text` now leads this group — a *read* among verbs, which is the right place for it
         // twice over: its capability is `read:page`, and there is no case for acting before you have
@@ -523,21 +585,21 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"surface_id":{"type":"string","description":"The ns_… id from get_surfaces."}},"required":["tab_id","surface_id"]}"#, returnsPageContent: false),
         ToolDescriptor(name: "handle_dialog", title: "Respond to a page dialog",
             summary: "Accept or dismiss the exact pending dialog ID from get_dialog. Optional prompt_text applies only to accepting a prompt; omit to retain its current text. Stale IDs, person control and read-only clients are refused. Page confirms are separate from browser/OS permission consent. Read the page again after responding.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"dialog_id":{"type":"string"},"accept":{"type":"boolean"},"prompt_text":{"type":"string","maxLength":4096}},"required":["tab_id","dialog_id","accept"]}"#, returnsPageContent: true),
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"dialog_id":{"type":"string"},"accept":{"type":"boolean"},"prompt_text":{"type":"string","maxLength":4096},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","dialog_id","accept"]}"#, returnsPageContent: true),
         ToolDescriptor(name: "select_option", title: "Select a form option",
             summary: "Choose exactly one native select option by exact visible label or value, without opening its OS popup. Supply exactly one handle or selector and exactly one label or value. Duplicate matches and disabled selects/options/groups are refused without a change. Replaces a multi-select's selection with the single choice. Dispatches input/change; verified covers element selection only, not website persistence.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"selector":{"type":"string"},"label":{"type":"string","maxLength":4096},"value":{"type":"string","maxLength":4096},"frame_id":{"type":"string"}},"required":["tab_id"],"allOf":[{"oneOf":[{"required":["handle"]},{"required":["selector"]}]},{"oneOf":[{"required":["label"]},{"required":["value"]}]}]}"#, returnsPageContent: true),
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"selector":{"type":"string"},"label":{"type":"string","maxLength":4096},"value":{"type":"string","maxLength":4096},"frame_id":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id"],"allOf":[{"oneOf":[{"required":["handle"]},{"required":["selector"]}]},{"oneOf":[{"required":["label"]},{"required":["value"]}]}]}"#, returnsPageContent: true),
         ToolDescriptor(name: "fill", title: "Replace a field's text",
             summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. The result reports input delivery, not a verified website outcome.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"}},"required":["tab_id","handle","text"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "set_field", title: "Write one form field",
             summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read. Refuses password, file, button-like and contenteditable fields.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector","value"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","selector","value"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
             summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."}},"required":["tab_id","handle","key"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","key"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "scroll", title: "Scroll a tab",
             summary: "Deliver a bounded scroll to an agent-owned or explicitly shared tab. Positive delta_y scrolls down. Read the page again to observe the result.",
@@ -550,7 +612,10 @@ public enum ToolCatalog {
         // `element_at_point`, lives with the reads because it acts on nothing.
         ToolDescriptor(name: "click_at", title: "Click a point",
             summary: "Deliver a trusted click at a viewport point for canvas-style surfaces. Reports delivery, not a website outcome. Prefer click by fresh element handle for buttons and fields; coordinates can become stale after layout changes.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1}},"required":["tab_id","x","y"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","x","y"]}"#,
+            // `click_at`'s own payload is delivery evidence (app state), but a change envelope that
+            // names elements quotes the page, so the host relabels such a result `.pageContent` —
+            // the envelope's rule is the most untrusted field present.
             returnsPageContent: false),
     ]
 
@@ -724,13 +789,15 @@ public enum ToolCatalog {
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes).flatMap { id in
                 requireID("dialog_id", arguments["dialog_id"], prefixes: ["dlg_"]).flatMap { dialog in
                     requireEnum("accept", arguments["accept"], allowed: ["true", "false"]).flatMap { accept in
-                        var result = ["tab_id": id, "dialog_id": dialog, "accept": accept]
-                        if let text = arguments["prompt_text"] {
-                            guard text.utf8.count <= 4_096 else { return .failure(.outOfRange("prompt_text", text.utf8.count, 0...4_096)) }
-                            guard accept == "true" else { return .failure(.unknownValue("prompt_text", "requires accept=true")) }
-                            result["prompt_text"] = text
+                        optionalDiffMode(arguments["diff"]).flatMap { mode in
+                            var result = ["tab_id": id, "dialog_id": dialog, "accept": accept, "diff": mode]
+                            if let text = arguments["prompt_text"] {
+                                guard text.utf8.count <= 4_096 else { return .failure(.outOfRange("prompt_text", text.utf8.count, 0...4_096)) }
+                                guard accept == "true" else { return .failure(.unknownValue("prompt_text", "requires accept=true")) }
+                                result["prompt_text"] = text
+                            }
+                            return .success(result)
                         }
-                        return .success(result)
                     }
                 }
             }
@@ -745,7 +812,9 @@ public enum ToolCatalog {
                 return target.flatMap { target in
                     let value = arguments[choice] ?? ""
                     guard value.utf8.count <= 4_096 else { return .failure(.outOfRange(choice, value.utf8.count, 0...4_096)) }
-                    return .success(addFrame(arguments["frame_id"], to: ["tab_id": id, key: target, choice: value]))
+                    return optionalDiffMode(arguments["diff"]).map { mode in
+                        addFrame(arguments["frame_id"], to: ["tab_id": id, key: target, choice: value, "diff": mode])
+                    }
                 }
             }
 
@@ -770,7 +839,12 @@ public enum ToolCatalog {
                         guard bytes <= 256 * 1024 else {
                             return .failure(.outOfRange("value", bytes, 0...(256 * 1024)))
                         }
-                        return .success(addFrame(arguments["frame_id"], to: ["tab_id": id, "selector": selector, "value": value]))
+                        return optionalDiffMode(arguments["diff"]).map { mode in
+                            addFrame(
+                                arguments["frame_id"],
+                                to: ["tab_id": id, "selector": selector, "value": value, "diff": mode]
+                            )
+                        }
                     }
                 }
 
@@ -958,9 +1032,21 @@ public enum ToolCatalog {
                         return .failure(.outOfRange("click_count", Int(raw) ?? 0, 1...2))
                     }
                     normalised["click_count"] = String(count)
+                    // Only the *acting* half of this shared case is on the change-diff whitelist:
+                    // `element_at_point` is a read and leaves the diff argument unclaimed.
+                    return optionalDiffMode(arguments["diff"]).map { mode in
+                        normalised["diff"] = mode
+                        return normalised
+                    }
                 }
                 return .success(normalised)
             }
+
+        // The multi-step executor. One argument that is itself a programme, so the validator's job
+        // is bigger than usual: the whole envelope — every step, through every step's own
+        // validator — is checked here, at the boundary, before any side effect can exist.
+        case "run":
+            return validateRun(arguments)
 
         default:
             // The server rejects an unknown tool before it reaches here, so this is the typed
@@ -1012,6 +1098,15 @@ public enum ToolCatalog {
     /// The pane widths a caller may ask for. `PaneWidthMode`'s raw values, as a closed set the schema's
     /// `enum` can be checked against — the same rule `moveTabTargets` follows.
     private static let paneWidthModes = ["contain", "1024", "1280", "1440"]
+
+    /// The range a custom viewport width (`width_px`) may take, in points.
+    ///
+    /// **Refused, not clamped** — unlike `set_zoom`, this schema advertises `minimum` and
+    /// `maximum`, so a value outside them is a caller error the contract already promised to
+    /// catch. `AgentSurfaceHost`'s dispatch gate reads the same constant, which is what keeps the
+    /// two width gates (`width` against the enum, `width_px` against this range) from agreeing at
+    /// validate time and disagreeing at dispatch time.
+    static let paneWidthPixelRange: ClosedRange<Int> = 320...2400
 
     /// The page-read byte budget: 8 kB by default, 32 kB at most.
     ///
@@ -1081,8 +1176,39 @@ public enum ToolCatalog {
     private static let navigationTimeoutRange = 1...120_000
     private static let defaultNavigationTimeoutMs = 30_000
 
+    /// How many steps one `run` envelope may carry. One step is the floor — a zero-step run would be
+    /// a round trip that reports nothing — and fifty is the ceiling past which a caller is not
+    /// composing an action but streaming a programme at the browser, which is what the byte budget
+    /// and the single audit envelope exist to bound.
+    private static let runStepRange = 1...50
+
+    /// The byte budget for the `steps` JSON string. The `source_quotes` precedent rather than a
+    /// page-read budget, because this is caller-authored text arriving whole in one argument, not
+    /// page content read out in slices — and it is checked before the string is ever parsed, so
+    /// thirty-two kilobytes of anything is refused without being interpreted.
+    private static let runStepsByteRange = 1...32_768
+
+    /// The default total budget for a run. Sixty seconds is enough for a click-and-wait sequence on
+    /// a local page and short enough that a wedged run is still one tool call rather than a lost
+    /// session. Mirrored by the CLI's transport deadline, which adds its own margin on top.
+    private static let defaultRunTimeoutMs = 60_000
+
     /// Shared by every no-argument tool so `parameterless` can recognise them by construction.
     private static let noArgumentsSchema = #"{"type":"object","properties":{},"required":[]}"#
+
+    /// The `diff` argument every page-action whitelist verb carries (DEC-9), as one schema property
+    /// so eight descriptors cannot drift apart.
+    ///
+    /// `none` performs **zero** page reads — that is its contract, and a test pins it against a fake
+    /// reader's read count rather than trusting the absence of a field. `summary` (the default) and
+    /// `full` produce the same bounded envelope in this slice: the caps — 20 added + 20 removed,
+    /// 120 characters per name, 4 kB total — are the locked contract (DEC-9) and do not widen with
+    /// the mode. `full` is accepted so a caller's code never has to branch on a refusal, and a later
+    /// slice can give it meaning *without* changing the argument vocabulary callers code against.
+    /// The description says all of this in the schema itself, because `tools/list` is the contract a
+    /// caller actually reads.
+    private static let pageDiffSchemaProperty =
+        #"{"type":"string","enum":["none","summary","full"],"default":"summary","description":"How much change evidence to return. none skips both fingerprint reads and returns no change; summary (the default) and full both return the same bounded diff — the caps (20 added, 20 removed, 120 characters per name, 4 kB total) are the contract and do not widen with the mode."}"#
 
     /// Trims, and treats whitespace-only as absent. A required field must not be satisfied by
     /// `""`, and an optional filter must not become an empty-string filter.
@@ -1236,7 +1362,13 @@ public enum ToolCatalog {
                         result["modifiers"] = canonical.joined(separator: ",")
                     }
                 }
-                return .success(result)
+                // `fill` and `press_key` are on the change-diff whitelist; `scroll`, which shares this
+                // validator, is not — a viewport pan moves no node, so a diff would be pure cost. The
+                // mode is normalised in with its default exactly as the other whitelist verbs do.
+                return optionalDiffMode(arguments["diff"]).map { mode in
+                    result["diff"] = mode
+                    return result
+                }
             }
         }
     }
@@ -1285,6 +1417,22 @@ public enum ToolCatalog {
     ) -> Result<String, ToolArgumentError> {
         guard let value = trimmed(raw) else { return .failure(.missing(field)) }
         guard allowed.contains(value) else { return .failure(.unknownValue(field, value)) }
+        return .success(value)
+    }
+
+    /// The `diff` mode on every page-action whitelist verb (DEC-9): an optional value from a closed
+    /// set, **normalised in with its default** so the host never has to reason about an absent one —
+    /// the same rule every defaulted argument here follows.
+    ///
+    /// `diffModes` and `defaultDiffMode` mirror what ``pageDiffSchemaProperty`` advertises, and a
+    /// test asserts the two agree — a silent disagreement would make `tools/list` a lie about the
+    /// contract it publishes, which is the one thing this file exists to prevent.
+    private static let diffModes = ["none", "summary", "full"]
+    private static let defaultDiffMode = "summary"
+
+    private static func optionalDiffMode(_ raw: String?) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultDiffMode) }
+        guard diffModes.contains(value) else { return .failure(.unknownValue("diff", value)) }
         return .success(value)
     }
 
@@ -1482,6 +1630,19 @@ public enum ToolCatalog {
         return .success(number)
     }
 
+    /// The `timeout_ms` argument of `run`, which is a **total budget across every step** rather than
+    /// one wait, so it defaults to sixty seconds and not the thirty a single wait gets. The range is
+    /// the waits' — two minutes is a ceiling on any budget this surface takes — and the failure names
+    /// that range at the moment a caller is fixing the call, exactly as the waits' helper does.
+    private static func optionalRunTimeoutMs(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultRunTimeoutMs) }
+        guard let number = Int(value) else { return .failure(.unknownValue("timeout_ms", value)) }
+        guard navigationTimeoutRange.contains(number) else {
+            return .failure(.outOfRange("timeout_ms", number, navigationTimeoutRange))
+        }
+        return .success(number)
+    }
+
     private static func validateListTabs(
         _ arguments: [String: String]
     ) -> Result<[String: String], ToolArgumentError> {
@@ -1625,21 +1786,45 @@ public enum ToolCatalog {
         return .success(["tab_id": id, "level": String(bounded)])
     }
 
-    /// `set_pane_width` takes a tab and one of the four widths. The set is closed, so the schema's
-    /// `enum` and ``paneWidthModes`` have to say the same four things.
+    /// `set_pane_width` takes a tab, one of the four widths, and optionally a custom width that
+    /// overrides the preset for rendering. The preset set is closed, so the schema's `enum` and
+    /// ``paneWidthModes`` have to say the same four things; the custom width is **refused** outside
+    /// ``paneWidthPixelRange``, for the reason that constant's comment gives. An absent `width_px`
+    /// normalises to *absent*, never `"0"`: `nil` means "the preset governs", and a key that reads
+    /// as zero would be the `share` convention broken on a new field.
     private static func validateSetPaneWidth(
         _ arguments: [String: String]
     ) -> Result<[String: String], ToolArgumentError> {
         let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
         let width = requireEnum("width", arguments["width"], allowed: paneWidthModes)
+        let pixels = optionalPaneWidthPixels(arguments["width_px"])
 
         if case .failure(let error) = tabID { return .failure(error) }
         if case .failure(let error) = width { return .failure(error) }
+        if case .failure(let error) = pixels { return .failure(error) }
 
-        guard case .success(let id) = tabID, case .success(let mode) = width else {
+        guard case .success(let id) = tabID, case .success(let mode) = width,
+              case .success(let customWidth) = pixels else {
             return .failure(.unknownValue("width", arguments["width"] ?? ""))
         }
-        return .success(["tab_id": id, "width": mode])
+        var normalised = ["tab_id": id, "width": mode]
+        if let customWidth { normalised["width_px"] = String(customWidth) }
+        return .success(normalised)
+    }
+
+    /// The `width_px` argument of `set_pane_width`: an optional custom viewport width in points.
+    ///
+    /// Its own helper for the same reason `optionalClickCount` has one — the range is the pane's,
+    /// not any of the count or byte ranges, and the failure has to name it at the moment a caller
+    /// is fixing the call. Absent stays absent: the preset governs, and nothing downstream should
+    /// have to tell "900" from a value it never received.
+    private static func optionalPaneWidthPixels(_ raw: String?) -> Result<Int?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        guard let number = Int(value) else { return .failure(.unknownValue("width_px", value)) }
+        guard paneWidthPixelRange.contains(number) else {
+            return .failure(.outOfRange("width_px", number, paneWidthPixelRange))
+        }
+        return .success(number)
     }
 
     /// `click` takes a tab, an element handle and an optional click count. The handle is checked for its
@@ -1651,18 +1836,21 @@ public enum ToolCatalog {
         let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
         let handle = requireHandle("handle", arguments["handle"])
         let count = optionalClickCount(arguments["click_count"])
+        let diff = optionalDiffMode(arguments["diff"])
 
         if case .failure(let error) = tabID { return .failure(error) }
         if case .failure(let error) = handle { return .failure(error) }
         if case .failure(let error) = count { return .failure(error) }
+        if case .failure(let error) = diff { return .failure(error) }
 
         guard case .success(let id) = tabID,
               case .success(let element) = handle,
-              case .success(let clicks) = count
+              case .success(let clicks) = count,
+              case .success(let mode) = diff
         else {
             return .failure(.missing("handle"))
         }
-        return .success(["tab_id": id, "handle": element, "click_count": String(clicks)])
+        return .success(["tab_id": id, "handle": element, "click_count": String(clicks), "diff": mode])
     }
 
     /// `type_text` takes a tab, a handle and the text to send. The text is required and is kept verbatim —
@@ -1673,17 +1861,139 @@ public enum ToolCatalog {
         let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
         let handle = requireHandle("handle", arguments["handle"])
         let text = requireText("text", arguments["text"])
+        let diff = optionalDiffMode(arguments["diff"])
 
         if case .failure(let error) = tabID { return .failure(error) }
         if case .failure(let error) = handle { return .failure(error) }
         if case .failure(let error) = text { return .failure(error) }
+        if case .failure(let error) = diff { return .failure(error) }
 
         guard case .success(let id) = tabID,
               case .success(let element) = handle,
-              case .success(let body) = text
+              case .success(let body) = text,
+              case .success(let mode) = diff
         else {
             return .failure(.missing("text"))
         }
-        return .success(["tab_id": id, "handle": element, "text": body])
+        return .success(["tab_id": id, "handle": element, "text": body, "diff": mode])
+    }
+
+    /// One step of a `run` envelope, as the executor will run it.
+    ///
+    /// Internal rather than public because nothing outside this module interprets a step — the CLI
+    /// carries the JSON string verbatim, and the wire contract is the descriptor's schema. The
+    /// `arguments` are the **normalised** ones ``validate(tool:arguments:)`` produced, so the
+    /// executor never has to reason about an absent default any more than a direct call would.
+    struct RunStep: Equatable, Sendable {
+        var tool: String
+        var arguments: [String: String]
+    }
+
+    /// Parses the `steps` JSON string into the steps the executor will run.
+    ///
+    /// The one parse every phase shares: ``validate(tool:arguments:)`` refuses a bad step from
+    /// here, and the host's capability check and executor read the same steps from here, so the
+    /// three cannot disagree about what a step is. The wire form is a *string holding JSON* for
+    /// the same reason `ask_user.options` is — the transport passes every argument as a scalar
+    /// (`MCPServer`) — and this is where that string becomes structure, once.
+    ///
+    /// Every refusal is a ``ToolArgumentError`` naming the first bad step **in envelope order**,
+    /// so a caller fixing a fifty-step envelope is pointed at the one step to fix rather than at
+    /// the payload. The prose carries the position; it never echoes the payload, which can be
+    /// thirty kilobytes of caller text an error message has no business repeating.
+    static func parseRunSteps(_ raw: String) -> Result<[RunStep], ToolArgumentError> {
+        guard let data = raw.data(using: .utf8),
+              let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+        else {
+            return .failure(.unknownValue("steps", "Expected a JSON array of steps."))
+        }
+        guard runStepRange.contains(parsed.count) else {
+            return .failure(.outOfRange("steps", parsed.count, runStepRange))
+        }
+        // Membership is judged against the *served* catalogue, so a tool that is declared but
+        // withheld answers "not a tool" exactly as it would to a direct call.
+        let served = Set(all.map(\.name))
+        var steps: [RunStep] = []
+        steps.reserveCapacity(parsed.count)
+        for (index, entry) in parsed.enumerated() {
+            guard let object = entry as? [String: Any] else {
+                return .failure(.unknownValue("steps", "Step \(index) is not an object."))
+            }
+            // Exactly these two keys. A step carrying anything else — an `$ref`, a label, a field
+            // from a future revision — is refused rather than partially honoured, because a step
+            // the executor silently ignores half of is a step the caller believes ran and did not.
+            guard Set(object.keys) == ["tool", "arguments"] else {
+                return .failure(.unknownValue("steps", "Step \(index) must have exactly the keys \"tool\" and \"arguments\"."))
+            }
+            // Schema order within a step: `tool` first, then `arguments`.
+            guard let tool = object["tool"] as? String else {
+                return .failure(.unknownValue("steps", "Step \(index) has a \"tool\" that is not a string."))
+            }
+            guard served.contains(tool) else {
+                return .failure(.unknownValue("steps", "Step \(index) names '\(tool)', which is not a tool."))
+            }
+            guard tool != "run" else {
+                return .failure(.unknownValue("steps", "Step \(index) names 'run'; a run cannot nest another run."))
+            }
+            guard let fields = object["arguments"] as? [String: Any] else {
+                return .failure(.unknownValue("steps", "Step \(index) has \"arguments\" that are not an object."))
+            }
+            // The transport is scalar-only, so a step's arguments arrive as a direct call's do:
+            // strings. A number or a nested object here is a caller error, refused rather than
+            // stringified, because quietly re-typing it is how a caller's model of the contract
+            // drifts from the contract. Keys are walked sorted so the refusal names the same
+            // field every time — which field a caller is told to fix must not depend on
+            // dictionary iteration order.
+            var arguments: [String: String] = [:]
+            for key in fields.keys.sorted() {
+                guard let value = fields[key] as? String else {
+                    return .failure(.unknownValue("steps", "Step \(index) has an argument '\(key)' whose value is not a string."))
+                }
+                arguments[key] = value
+            }
+            // The step's arguments are validated **here**, through the same validator a direct
+            // call passes through, so a bad step is one typed error before any side effect — the
+            // whole point of an envelope-time check. The error is the step tool's own, unchanged:
+            // a `tab_id` that is not an id says so on `tab_id`, exactly as it would have.
+            switch validate(tool, arguments: arguments) {
+            case .success(let normalised):
+                steps.append(RunStep(tool: tool, arguments: normalised))
+            case .failure(let error):
+                return .failure(error)
+            }
+        }
+        return .success(steps)
+    }
+
+    /// `run` takes one argument that is itself a programme: the `steps` JSON string. The envelope
+    /// is validated whole, here, before any step exists as a side effect — the first invalid step
+    /// is the call's one typed error, not the third thing an agent did before being told no.
+    private static func validateRun(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let steps = requireString("steps", arguments["steps"])
+        let timeout = optionalRunTimeoutMs(arguments["timeout_ms"])
+
+        // Schema order: `steps` is checked before `timeout_ms`, so which error a caller sees is a
+        // property of the schema and not of evaluation order — the rule the multi-field
+        // validators above follow.
+        if case .failure(let error) = steps { return .failure(error) }
+        guard case .success(let raw) = steps else { return .failure(.missing("steps")) }
+
+        // The byte cap is checked before the parse, exactly as `source_quotes` is bounded before
+        // it is read: an over-budget envelope is refused as a size, not interpreted first.
+        guard runStepsByteRange.contains(raw.utf8.count) else {
+            return .failure(.outOfRange("steps", raw.utf8.count, runStepsByteRange))
+        }
+        if case .failure(let error) = parseRunSteps(raw) { return .failure(error) }
+        if case .failure(let error) = timeout { return .failure(error) }
+
+        guard case .success(let ms) = timeout else {
+            return .failure(.unknownValue("timeout_ms", arguments["timeout_ms"] ?? ""))
+        }
+        // The steps string is carried through as the caller wrote it — it is the programme, not a
+        // value to re-encode — and the budget is normalised in so the host never sees an absent
+        // one, the same rule every defaulted argument follows.
+        return .success(["steps": raw, "timeout_ms": String(ms)])
     }
 }

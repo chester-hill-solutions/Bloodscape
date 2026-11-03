@@ -359,6 +359,11 @@ final class MCPProtocolTests: XCTestCase {
         let result = try XCTUnwrap(response["result"] as? [String: Any])
         XCTAssertEqual(result["isError"] as? Bool, true)
         XCTAssertTrue(try contentText(response).contains("open_tab"))
+        // G1: the catalogue fact is also machine-readable, so a client can branch on it without
+        // matching prose — but only in `structuredContent`, never in the text.
+        XCTAssertEqual(
+            (result["structuredContent"] as? [String: Any])?["code"] as? String, "unknown_tool"
+        )
     }
 
     func testToolsCallThrownErrorIsASuccessfulResponseWithIsError() throws {
@@ -375,6 +380,49 @@ final class MCPProtocolTests: XCTestCase {
         let result = try XCTUnwrap(response["result"] as? [String: Any])
         XCTAssertEqual(result["isError"] as? Bool, true)
         XCTAssertEqual(try contentText(response), "boom: the tab is gone")
+        // G1: an unmapped error classifies as `unknown` — the code is never derived from the Swift
+        // type, so no type name leaks onto the wire where a client might parse it as a contract.
+        let structured = try XCTUnwrap(
+            result["structuredContent"] as? [String: Any],
+            "a failure carries its classification beside the prose"
+        )
+        XCTAssertEqual(structured["code"] as? String, "unknown")
+        XCTAssertEqual(structured["retryable"] as? Bool, false)
+        XCTAssertFalse(
+            String(describing: structured).contains("Boom"),
+            "no Swift type name on the wire"
+        )
+    }
+
+    /// G1's wire contract, end to end: the prose in `content[0].text` is byte-identical to the
+    /// error's own description — a client that parses prose today must not notice this slice
+    /// landed — and the code, the retryable and the target ride in `structuredContent`, where a
+    /// text-only client never looks. Still a tool outcome: `result` + `isError`, no JSON-RPC error.
+    func testToolsCallFailureCarriesTheCodeBesideUnchangedProse() throws {
+        let channel = RecordingChannel()
+        makeServer(call: { _, _ in throw ToolCallError.noSuchTab("tb_missing") }).attach(channel)
+
+        channel.feed(line([
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": ["name": "list_tabs", "arguments": [String: Any]()],
+        ]))
+
+        let response = try json(try XCTUnwrap(channel.sent.first))
+        XCTAssertNil(response["error"], "a tool failure is not a protocol failure")
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        XCTAssertEqual(
+            try contentText(response),
+            "No tab with id tb_missing. Call list_tabs to see the ids that exist.",
+            "the prose is unchanged, byte for byte"
+        )
+        XCTAssertEqual(try contentText(response), ToolCallError.noSuchTab("tb_missing").description)
+        let structured = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        XCTAssertEqual(structured["code"] as? String, "no_such_tab")
+        XCTAssertEqual(structured["retryable"] as? Bool, false)
+        XCTAssertEqual(structured["target"] as? String, "tb_missing")
+        XCTAssertNil(structured["missing_capability"], "missing_capability is a denial's field")
+        XCTAssertNotNil(structured["hint"] as? String)
     }
 
     func testToolsCallWithoutANameIsBadParams() throws {

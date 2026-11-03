@@ -15,6 +15,13 @@ public enum CLICommand: Equatable, Sendable {
     /// works while another client owns the session (FIELD-NOTES-6 N5). The host, not this flag,
     /// decides what a read-only session may do.
     case exec(tool: String, arguments: [String: String], json: Bool, readOnly: Bool)
+    /// One `tools/call` of `run`: several tool steps in a single round trip.
+    ///
+    /// `steps` is the JSON the tool takes, verbatim, or `"-"` meaning *read it from stdin* —
+    /// resolved by the executable rather than the parser, so parsing stays pure and testable
+    /// without a pipe. The host, not the CLI, validates the envelope; this surface only
+    /// transports it.
+    case run(steps: String, json: Bool)
     /// `tools/list`.
     case tools(json: Bool)
     /// Interactive `tools/call`.
@@ -86,6 +93,8 @@ public enum CLIArguments {
             return parseMCP(rest)
         case "exec":
             return parseExec(rest)
+        case "run":
+            return parseRun(rest)
         case "tools":
             return parseTools(rest)
         case "repl":
@@ -220,6 +229,33 @@ public enum CLIArguments {
         return parsePairs(pairs).map {
             .exec(tool: tool, arguments: $0, json: json, readOnly: readOnly)
         }
+    }
+
+    /// `crab run [--steps <json> | --steps -] [--json]`.
+    ///
+    /// A flag-with-value arm like `mcp --write` rather than a positional one like `exec`, because
+    /// the steps are one JSON document — a positional would invite half of it on the command line
+    /// and half somewhere else. `--steps -` means stdin and is resolved by the executable, so
+    /// this parser stays free of I/O.
+    private static func parseRun(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {
+        var steps: String?
+        var json = false
+        var index = 0
+        while index < arguments.count {
+            switch arguments[index] {
+            case "--json":
+                json = true
+            case "--steps":
+                guard index + 1 < arguments.count else { return .failure(.missingValue("--steps")) }
+                steps = arguments[index + 1]
+                index += 1
+            default:
+                return .failure(.unexpectedFlag(arguments[index]))
+            }
+            index += 1
+        }
+        guard let steps else { return .failure(.missingValue("--steps")) }
+        return .success(.run(steps: steps, json: json))
     }
 
     private static func parseTools(_ arguments: [String]) -> Result<CLICommand, CLIArgumentError> {

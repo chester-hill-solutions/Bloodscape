@@ -63,6 +63,49 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
     }
 }
 
+/// The machine-readable half of a tool failure: what kind of failure it is, whether a retry can
+/// succeed, and the repair — everything a caller needs to *decide* what to do next rather than
+/// parse prose to guess.
+///
+/// This value never travels alone. `MCPToolWire` puts it in `structuredContent` beside the prose,
+/// which stays in `content[0].text` unchanged; see ``toolFailure(for:)`` for the compatibility
+/// rule that pairing obeys, and for where the classification is derived.
+struct ToolFailure: Sendable, Equatable {
+    /// The failure's code: `snake_case` on the wire, derived from the Swift case name —
+    /// `noSuchHandle` ships as `no_such_handle` (DEC-20). Never a Swift type name, never empty.
+    var code: String
+    /// Whether the *same* call can succeed once the hint's condition is met. Decided per case,
+    /// never per type: `timedOut` and `foreignItem` share an enum and only one of them gets better.
+    var retryable: Bool
+    /// The repair in one short sentence, taken from the error's own documented repair.
+    var hint: String
+    /// What the error already carries that names the thing to act on — a tab id, a handle, a
+    /// selector, a field name. `nil` when the failure is not about one thing.
+    var target: String?
+    /// The capability a ``PolicyDenial`` names. Populated for a denial and for nothing else.
+    var missingCapability: String?
+
+    init(
+        code: String, retryable: Bool, hint: String,
+        target: String? = nil, missingCapability: String? = nil
+    ) {
+        self.code = code
+        self.retryable = retryable
+        self.hint = hint
+        self.target = target
+        self.missingCapability = missingCapability
+    }
+
+    /// The wire's own failure rather than a tool's: the reply backstop replaced a too-large payload
+    /// with a refusal. Retryable because the *call* was fine — the same session can succeed by
+    /// asking for less, which is what the hint says to do.
+    static let replyTooLarge = ToolFailure(
+        code: "reply_too_large",
+        retryable: true,
+        hint: "Ask for less — a smaller page or read budget, a narrower scope, or diff \"none\" — and the same call can succeed."
+    )
+}
+
 /// A rejected argument has to *say* what was wrong. The MCP server turns a thrown error into
 /// `String(describing:)`, and the enum's default rendering is `outOfRange("limit", 999, 1...200)` —
 /// accurate but machine-shaped, at the one moment a caller most needs to be told plainly.
@@ -151,10 +194,31 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// is enough for a person running several agents, and a cap keeps each connection's server and
     /// page-read buffers bounded. Over the cap, the next connection is closed immediately rather than
     /// queued, so the refusal is visible at once (`AGENT-SURFACE.md` §6).
+    ///
+    /// Beside these four **harness** slots the writer socket serves one reserved one-shot CLI slot
+    /// (``oneShotCLINames``, DEC-28): the four are what long-lived agents — a repl, a harness —
+    /// compete for, and the fifth is provisionally accepted and confirmed only for a one-shot CLI
+    /// call. The cap a status reader sees is still 4; the reservation changes the meaning of "4/4",
+    /// not the number.
     public static let maximumStdioClients = 4
     /// The read-only socket has its own small cap. It never holds a mutating capability, but each
     /// observer still owns a server and a channel.
     public static let maximumReadOnlyClients = 4
+
+    /// The `clientInfo` names that may occupy the writer socket's reserved one-shot CLI slot
+    /// (DEC-28, WS-U1): exactly the one-shot CLI verbs — `crab exec`, `crab tools`, `crab run`.
+    ///
+    /// The decision cannot be made at `accept`, which is the whole reason the fifth connection is
+    /// provisionally accepted: the kernel-reported identity is one binary for `exec`, `repl` and
+    /// `tools` alike, and `crab-mcp` — the harness proxy, a distinct executable — forwards the
+    /// harness's own name, so it never qualifies. `crab repl` is deliberately absent: it is
+    /// long-lived by design and must compete for a harness slot like any other agent, and
+    /// FIELD-NOTES-13 §4 is the record of what happens when one-shot calls and long-lived agents
+    /// compete for the same four. The read-only variants (`crab exec (read-only)`, …) are absent
+    /// because that name is only ever sent on the read-only socket; on the writer socket it could
+    /// only be a lie. The match is exact against the name as it arrived — a name that only
+    /// *sanitises* into a one-shot verb is a lying name and is closed.
+    static let oneShotCLINames: Set<String> = ["crab exec", "crab tools", "crab run"]
 
     /// Whether at least one **writer** is connected.
     public var isClientConnected: Bool { connectionCount(readOnly: false) > 0 }
@@ -178,6 +242,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private let connectionLock = NSLock()
     private var stdioConnections: [String: StdioConnection] = [:]
     private var stdioAcceptEpoch: UInt64 = 0
+    /// The session id of the writer connection occupying the reserved one-shot CLI slot (DEC-28) —
+    /// from its provisional `accept` until its `initialize` confirms it or closes it, and released
+    /// with the connection however it ends. Non-nil means the slot is held; a `nil` value is the
+    /// only other state, so there is no separate "confirmed" flag to drift out of agreement with
+    /// the table. Guarded by `connectionLock` and cleared in the same critical sections that remove
+    /// connections (`finishConnection`, `removeAllStdioConnections`), so reservation accounting
+    /// cannot race the `stdioAcceptEpoch` teardown.
+    private var reservedStdioSessionID: String?
 
     /// Last request per transport session, so `last_request_at` is a fact rather than a guess.
     private let statusLock = NSLock()
@@ -248,6 +320,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private let tabObserver: (any AgentTabObservationProviding)?
     private let identity: MCPServer.Identity
     private let queue = DispatchQueue(label: "crab.agent-surface")
+    /// History replay has its own queue rather than sharing the global utility pool: the replay is
+    /// deliberately off the handshake's path, but it is still a bounded read whose result the person
+    /// is waiting to see. A dedicated serial queue keeps another test's CPU work from delaying it.
+    private static let historyReplayQueue = DispatchQueue(
+        label: "crab.agent-surface.history-replay", qos: .utility
+    )
     private var listener: UnixSocketListener?
     /// The second, read-only listener (FIELD-NOTES-6 N5). Nil when it failed to bind; the writer
     /// socket keeps working in that case, and the discovery file simply omits the path.
@@ -568,14 +646,32 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// controller's per-tab ownership rule — not the socket — is what keeps two agents from driving
     /// the same page. The cap is a resource bound, not a mutual-exclusion rule, and it is enforced
     /// before the handshake so the refusal looks like a closed socket rather than a hung client.
+    ///
+    /// The writer socket makes one exception (DEC-28, WS-U1): when all four **harness** slots are
+    /// held, the next connection is *provisionally* accepted rather than refused, because the only
+    /// signal that identifies a one-shot CLI call — its `clientInfo` name — does not exist until
+    /// `initialize`, after registration. The provisional connection is marked here as occupying the
+    /// reserved one-shot slot, and ``resolveReservedSlot(sessionID:clientName:)`` confirms or closes
+    /// it the moment the name arrives. A harness, a repl or a lying name therefore never gets past
+    /// its own handshake, while `crab exec` fits beside four idle agents without `--reclaim` — the
+    /// exact refusal FIELD-NOTES-13 §4 records the field running into.
     private func accept(_ channel: UnixSocketChannel, readOnly: Bool) {
         let capacity = readOnly ? Self.maximumReadOnlyClients : Self.maximumStdioClients
         connectionLock.lock()
         let epoch = stdioAcceptEpoch
-        let existing = stdioConnections.values.count { $0.readOnly == readOnly }
+        let reservedID = reservedStdioSessionID
+        let readers = stdioConnections.values.count { $0.readOnly }
+        // Harness slots are the writer connections *beside* the reserved one, so a holder leaving
+        // frees a harness slot even while a one-shot call holds the reservation.
+        let harness = stdioConnections.values.count { !$0.readOnly && $0.sessionID != reservedID }
         connectionLock.unlock()
-        guard existing < capacity else {
-            log("the \(readOnly ? "read-only" : "writer") socket already serves \(existing) clients; refusing the next")
+        // The reserved slot is offered only when the harness slots are all taken and the reservation
+        // itself is free. `harness >= capacity` rather than `==`: the re-check below registers under
+        // the same rule, and an equal-or-greater count cannot arise for a second provisional
+        // connection while one is held.
+        let provisional = !readOnly && harness >= capacity && reservedID == nil
+        guard readOnly ? readers < capacity : (harness < capacity || provisional) else {
+            log("the \(readOnly ? "read-only" : "writer") socket already serves \(readOnly ? readers : harness) clients; refusing the next")
             channel.close()
             return
         }
@@ -595,6 +691,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // known — not at accept, when it would be a bare id with a guessed label.
         server.onInitialize = { [weak self] clientName in
             guard let self else { return }
+            // DEC-28: the provisional fifth connection is decided *here*, the first moment its
+            // name exists — confirm a one-shot CLI verb as the reserved slot, close anything else
+            // before it can call a tool. `refused` means the channel is already closed and the
+            // initialize answer is deliberately never sent, exactly like an accept-time refusal.
+            if self.resolveReservedSlot(sessionID: sessionID, clientName: clientName) == .refused {
+                return
+            }
             self.setClientName(clientName, sessionID: sessionID)
             self.sessionDidInitialize(
                 id: sessionID, name: clientName, transport: .stdio, readOnly: readOnly
@@ -625,9 +728,25 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
 
         connectionLock.lock()
-        let mayRegister = stdioAcceptEpoch == epoch
-            && stdioConnections.values.count { $0.readOnly == readOnly } < capacity
+        let reservedAtRegistration = reservedStdioSessionID
+        let readersNow = stdioConnections.values.count { $0.readOnly }
+        let harnessNow = stdioConnections.values.count {
+            !$0.readOnly && $0.sessionID != reservedAtRegistration
+        }
+        // The same rule as the gate above, re-evaluated under the lock because a connection may have
+        // left, a teardown may have invalidated this accept, or another accept may have taken the
+        // reservation while this one built its server. The reservation is claimed in this same
+        // critical section, so two racing accepts cannot both be marked provisional.
+        let mayRegister = stdioAcceptEpoch == epoch && (
+            readOnly
+                ? readersNow < capacity
+                : (harnessNow < capacity
+                    || (harnessNow >= capacity && reservedAtRegistration == nil))
+        )
         if mayRegister {
+            if !readOnly && harnessNow >= capacity {
+                reservedStdioSessionID = sessionID
+            }
             stdioConnections[sessionID] = StdioConnection(
                 sessionID: sessionID,
                 channel: channel,
@@ -645,6 +764,48 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
         publishStatusAsync()
         onStatusChange?()
+    }
+
+    /// The outcome of the reserved-slot decision ``accept`` defers to `initialize`.
+    private enum ReservedSlotDecision {
+        /// Not the provisional connection — an ordinary harness slot, decided by the cap alone.
+        case notReserved
+        /// A one-shot CLI verb confirmed as the reserved slot; it proceeds like any other writer.
+        case confirmed
+        /// Closed at `initialize`. The channel is gone and no initialize answer is sent.
+        case refused
+    }
+
+    /// Decides the provisional fifth writer connection at `initialize` — the only moment its name
+    /// exists (DEC-28). A one-shot CLI name (``oneShotCLINames``) is confirmed as the reserved slot
+    /// and proceeds exactly like any other writer: its own session, the standard grant, the event
+    /// subscription, and the existing `finishConnection` release. Anything else — a repl, a harness,
+    /// a lying name, no name at all — is closed *inside the initialize handler*, which runs before
+    /// the server sends its reply, so the connection ends before the client can call a tool. That is
+    /// deliberately stricter than "a lying client gets at most the same one slot" (DEC-B11): a
+    /// lying client gets nothing.
+    ///
+    /// The rule is enforced on the connection that holds the reservation, every time it initializes,
+    /// even if a harness slot has freed up since it connected — the reservation hosts one-shot names
+    /// only, and a client refused here simply reconnects into the free harness slot. A connection
+    /// that never initializes holds the reservation until it leaves, but it is inert: a call on an
+    /// uninitialized session is refused (`requiresInitializedSession`), so the most it costs is the
+    /// reserved slot itself, never a harness one.
+    private func resolveReservedSlot(
+        sessionID: String, clientName: String?
+    ) -> ReservedSlotDecision {
+        connectionLock.lock()
+        let holdsReservation = reservedStdioSessionID == sessionID
+        connectionLock.unlock()
+        guard holdsReservation else { return .notReserved }
+        guard let clientName, Self.oneShotCLINames.contains(clientName) else {
+            log("the reserved writer slot is for one-shot CLI calls; closing a connection that named itself \(clientName.map { "'\($0)'" } ?? "nothing")")
+            AppLog.agent.notice("reserved slot refused id=\(sessionID, privacy: .public)")
+            finishConnection(sessionID: sessionID)
+            return .refused
+        }
+        AppLog.agent.notice("reserved slot confirmed id=\(sessionID, privacy: .public) name=\(clientName, privacy: .public)")
+        return .confirmed
     }
 
     /// Records the client's self-chosen name at `initialize`. The name is untrusted display text;
@@ -675,6 +836,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func finishConnection(sessionID: String) -> Bool {
         connectionLock.lock()
         let removed = stdioConnections.removeValue(forKey: sessionID)
+        // The reservation leaves with its connection, in the same critical section — the release
+        // half of DEC-28's accounting, and the fix FIELD-NOTES-13 §4 asks for: a one-shot call
+        // that ends (however it ends) frees the reserved slot for the next one, so repeated
+        // `crab exec` calls cannot wedge it.
+        if reservedStdioSessionID == sessionID { reservedStdioSessionID = nil }
         connectionLock.unlock()
         guard let removed else { return false }
         if !removed.readOnly {
@@ -700,6 +866,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         stdioAcceptEpoch &+= 1
         let all = Array(stdioConnections.values)
         stdioConnections.removeAll()
+        reservedStdioSessionID = nil
         return all
     }
 
@@ -786,7 +953,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     sessionID: sessionID, readOnly: readOnly
                 )
             }
-            let encoded = try MCPToolWire.text(result)
+            // DEC-23: the call's identity on the wire is the same UUID the activity seam reported it
+            // under, stamped here — *after* the work finished — because `ToolResult` is a value: no
+            // parameter threads through `AgentPageActing` or any other seam, and the seam stays
+            // unchanged. Every result carries it, `run`'s included: a fifty-step run is still one
+            // call, and this is the id that says so.
+            var stamped = result
+            stamped.callID = activityID.uuidString
+            let encoded = try MCPToolWire.text(stamped)
             reportEnd(
                 tool: name, targetItemIDs: targets, sessionID: sessionID,
                 id: activityID, outcome: .allowed
@@ -909,17 +1083,129 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
         }
 
+        // **FND-1's per-step capability union (DEC-25), and the reason `run` can exist at all.**
+        // A run's steps re-enter ``dispatch(_:arguments:state:as:sessionID:)`` directly — never
+        // `call`, which would re-audit, re-report activity and re-evaluate policy per step — so
+        // this is the one place those steps are judged, and it runs **before any of them does**.
+        // Every step's requirement is resolved exactly as a direct call's is (the `file:`
+        // destination rule included) and evaluated against this same grant, so a run can never
+        // exceed what its steps each authorize: a read-only session is refused a run containing
+        // `navigate` before anything moves, and a `navigate` step to a `file:` URL cannot ride an
+        // acting grant either.
+        if name == "run" {
+            try authorizeRunSteps(arguments, state: state, grant: grant, transport: transport)
+        }
+
         let result: ToolResult
         do {
-            result = try dispatch(
+            // **FND-2's capture (DEC-9/DEC-18/DEC-21).** The before-half of the change diff is read
+            // here, around the dispatch, because the host already holds the page reader — the
+            // controller and `AgentPageActing` need no changes at all. A non-whitelisted tool, or a
+            // caller that asked for `diff:"none"`, takes no read at all: `.notRequested` is decided
+            // *before* the reader is touched, which is the difference between "zero reads" as a
+            // contract and "zero reads" as an implementation detail.
+            let capture = pageChangeCapture(name: name, arguments: arguments, state: state)
+            var dispatched = try dispatch(
                 name, arguments: arguments, state: state, as: grant, sessionID: sessionID
             )
+            dispatched = attachOutcomeAndChange(
+                to: dispatched, name: name, arguments: arguments, capture: capture
+            )
+            result = dispatched
         } catch {
             audit(name, arguments, outcome: error is NativeControlError ? .denied : .failed, transport: transport, state: state)
             throw error
         }
+        // **The audit mapping, decided explicitly (FND-2).** The envelope's `outcome.verified` does
+        // **not** participate in this decision: `allowed` records that the call *dispatched and
+        // returned* — the boundary's own fact — while the evidence level rides on the result, where
+        // the caller (and a later `crab trace`) reads it. A delivered-but-unverified action must not
+        // be recorded as `failed` (it did not fail; the call succeeded and the audit would lie about
+        // the boundary's decision), and there is no fourth audit value for "succeeded, unverified" —
+        // inventing one is A3's call, not this slice's. `denied` and `failed` keep their existing
+        // meanings on the throw paths above.
         audit(name, arguments, outcome: .allowed, transport: transport, state: state)
         return result
+    }
+
+    /// The capability union of a `run` envelope: every step, judged before any of them runs.
+    ///
+    /// This is FND-1's security boundary (DEC-25) and the load-bearing half of the tool. A step
+    /// re-enters ``dispatch(_:arguments:state:as:sessionID:)`` with no policy of its own, so the
+    /// whole union of what the steps need is decided here — against the same grant, through the
+    /// same engine, with the same destination- and profile-resolution a direct call gets. `run`
+    /// mapping to the weakest capability is what keeps this the *only* check the tool needs: the
+    /// envelope never adds authority, it can only spend what each step already had.
+    ///
+    /// A step that would need the person's confirmation (L3) is refused rather than asked: a run
+    /// is one call and has no place to stop mid-flight for a card, so the person confirms the
+    /// direct verb instead — fail closed, never "ask later" or "run it anyway".
+    ///
+    /// A refusal is one denial for the whole run, audited like every other denial and thrown
+    /// before dispatch, so the caller is told which reach exceeded the grant and nothing has run.
+    private func authorizeRunSteps(
+        _ arguments: [String: String],
+        state: AgentSurfaceState,
+        grant: SessionGrant,
+        transport: SessionGrant.Transport
+    ) throws {
+        // Unreachable once `call` has validated — the same string parses in `dispatch` — but this
+        // is a boundary, and a boundary does not trust that a previous layer ran.
+        guard let raw = arguments["steps"] else { throw ToolArgumentError.missing("steps") }
+        let steps: [ToolCatalog.RunStep]
+        switch ToolCatalog.parseRunSteps(raw) {
+        case .success(let parsed): steps = parsed
+        case .failure(let error): throw error
+        }
+        for step in steps {
+            // Fail closed on a step tool with no mapping, exactly as `perform` does for the call
+            // itself: a step nothing authorizes is a step that walks around the boundary.
+            guard let base = PolicyEngine.capability(forTool: step.tool) else {
+                audit("run", arguments, outcome: .denied, transport: transport, state: state)
+                throw PolicyDenial.denied(
+                    missing: .readSidebar,
+                    reason: "run step '\(step.tool)' declares no capability, so it cannot be authorized"
+                )
+            }
+            // A live engine alias resolves to the durable id **before** the profile is read, exactly
+            // as `call` does for a direct request. An agent holds `tb_…` handles — they are the
+            // normal addressing form — and a profile rule that cannot see through them would skip
+            // rule 3 for precisely the steps agents write, leaving the controller's `foreignItem`
+            // refusal to catch it one layer later as a *failure* instead of the denial it is.
+            var stepArguments = step.arguments
+            if let raw = stepArguments["tab_id"],
+               let itemID = state.workspace.itemID(matching: raw) {
+                stepArguments["tab_id"] = itemID.rawValue
+            }
+            // The requirement is resolved from the step's own destination, not from its name
+            // alone: a `navigate` step to a `file:` URL demands `navigate:file` however the
+            // envelope described itself, which is the hole DEC-25 exists to close — without this
+            // resolution an acting session could reach the local disk through a run.
+            let targetURL = stepArguments["url"].flatMap(URL.init(string:))
+            let capability = PolicyEngine.requiredCapability(
+                for: PolicyRequest(tool: step.tool, capability: base, targetURL: targetURL)
+            ) ?? base
+            let request = PolicyRequest(
+                tool: step.tool,
+                capability: capability,
+                // The step's own target resolution, not the envelope's: a step naming a tab in
+                // another profile meets rule 3 exactly as the same call made directly would.
+                targetProfileID: Self.targetProfile(arguments: stepArguments, state: state),
+                targetURL: targetURL
+            )
+            switch policy.evaluate(request, grant: grant) {
+            case .allow:
+                continue
+            case .deny(let missing, let reason):
+                audit("run", arguments, outcome: .denied, transport: transport, state: state)
+                throw PolicyDenial.denied(missing: missing, reason: "Refused before any step ran: \(reason)")
+            case .requireConfirmation(let reason):
+                audit("run", arguments, outcome: .denied, transport: transport, state: state)
+                throw PolicyDenial.confirmationRequired(
+                    reason: "Refused before any step ran: \(reason) A run is one call and cannot stop to ask mid-flight; call the verb directly."
+                )
+            }
+        }
     }
 
     // MARK: Authorization inputs
@@ -1827,8 +2113,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             guard let raw = arguments["width"], let width = PaneWidthMode(rawValue: raw) else {
                 throw ToolArgumentError.unknownValue("width", arguments["width"] ?? "(missing)")
             }
+            // The second of the two width gates, mirroring the catalogue's on `width_px` the way
+            // `PaneWidthMode(rawValue:)` above mirrors its enum. The catalogue already refused the
+            // out-of-range value at `call`; this arm re-checks because dispatch is the last door
+            // before the model, and one gate widened without the other is exactly how a value the
+            // first accepted comes back refused here — or reaches a pane it should not have.
+            var customWidth: Double?
+            if let rawPixels = arguments["width_px"] {
+                guard let pixels = Int(rawPixels) else {
+                    throw ToolArgumentError.unknownValue("width_px", rawPixels)
+                }
+                guard ToolCatalog.paneWidthPixelRange.contains(pixels) else {
+                    throw ToolArgumentError.outOfRange("width_px", pixels, ToolCatalog.paneWidthPixelRange)
+                }
+                customWidth = Double(pixels)
+            }
             let pane = try performAction {
-                try $0.agentSetPaneWidth(itemID: SidebarItemID(rawValue: id), width: width)
+                try $0.agentSetPaneWidth(itemID: SidebarItemID(rawValue: id), width: width, customWidth: customWidth)
             }
             result = BrowserSnapshot.paneWidth("set_pane_width", pane)
 
@@ -1929,6 +2230,22 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 data: "{}",
                 note: "Recorded as the agent's own claim about what it is doing."
             )
+
+        case "run":
+            // The catalogue validated the envelope and normalised the budget at `call`; this
+            // re-parse comes from the same function the validator used, so the executor and the
+            // validator cannot disagree about what a step is. The union check in `perform` has
+            // already authorised every step by the time a step runs from here.
+            guard let rawSteps = arguments["steps"] else { throw ToolArgumentError.missing("steps") }
+            guard let timeoutMs = arguments["timeout_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("timeout_ms", arguments["timeout_ms"] ?? "(missing)")
+            }
+            switch ToolCatalog.parseRunSteps(rawSteps) {
+            case .success(let steps):
+                result = runSteps(steps, timeoutMs: timeoutMs, state: state, as: grant, sessionID: sessionID)
+            case .failure(let error):
+                throw error
+            }
 
         default:
             throw ToolCallError.unknownTool(name)
@@ -2113,6 +2430,559 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
     }
 
+    // MARK: The change envelope (FND-2 — DEC-9, DEC-18, DEC-21, DEC-B13)
+
+    /// The verbs whose results carry `outcome` and `change` (WS-K's whitelist, DEC-18).
+    ///
+    /// `pageClick` is shared by `click` and `press_key`, so both are here and gain the fields
+    /// together; `click_at` uses a different payload and `.appState` provenance, and is here for the
+    /// same reason — giving `click` the envelope but not its point-addressed twin would widen an
+    /// asymmetry that already exists between them. `scroll` is deliberately absent: a viewport pan
+    /// moves no node, so a diff would be cost without content. Read tools are absent because they
+    /// deliver no input and have nothing to verify — an outcome on a read would be a vacuous claim
+    /// dressed as an observation.
+    private static let pageChangeTools: Set<String> = [
+        "click", "click_at", "type_text", "fill", "set_field", "press_key", "select_option", "handle_dialog",
+    ]
+
+    /// The fingerprint read's element bound (DEC-B2a): 120, fixed, and *not* the caller's to change.
+    ///
+    /// A diff that could be talked into reading more would be a diff whose cost the page controls,
+    /// and the caps exist precisely so an action's readback can never cost more than the read it
+    /// saves. Boxes are ignored at fingerprint time — only `role`, text and ordinal are compared —
+    /// because a re-layout is not a change a caller acts on.
+    private static let pageChangeFingerprintHandles = 120
+
+    /// DEC-9's settle budget: 400 ms total, polls spaced 50 ms apart, both reported through
+    /// `settled_ms` so the wait is a *measurement*, never a hidden sleep.
+    private static let pageChangeSettleBudgetMs = 400
+    private static let pageChangeSettleIntervalMs: Double = 50
+
+    /// DEC-9's caps, all of them contract: 20 added + 20 removed entries, 120 characters per
+    /// reported name, 4 096 bytes for the whole `change` payload.
+    ///
+    /// The key's text component is capped tighter — ``pageChangeKeyTextCap`` — than the name an
+    /// entry reports: the key is a *comparison* normal form, and two texts that agree on their first
+    /// 80 normalised characters are the same element as far as the diff is concerned. Exactly 20
+    /// added is **not** truncation (`EnginePageTextReportTests`' exact-fit rule); 21 is.
+    private static let pageChangeEntryCap = 20
+    private static let pageChangeNameCap = 120
+    private static let pageChangeKeyTextCap = 80
+    private static let pageChangeByteCap = 4_096
+
+    /// The unit separator (U+001F) joins a fingerprint key's fields. It cannot survive the
+    /// whitespace-collapse every text component goes through, so no element's role or text can
+    /// contain a forged separator and collide with another element's key.
+    private static let pageChangeKeySeparator = "\u{1F}"
+
+    /// What one whitelisted call needs to read the page around: the tab, and the frame the action
+    /// itself named.
+    ///
+    /// The frame rule is the honest limit of what the host can know: a frame-explicit verb
+    /// (`set_field`, `select_option`) diffs the frame it acted on, while a handle-addressed verb
+    /// resolves its frame inside the controller, which the host never sees — so it diffs the top
+    /// document, and a change confined to an un-named iframe is reported by `document_changed`
+    /// only when that frame's read is the one the caller asked for.
+    private struct PageChangeRequest {
+        var itemID: SidebarItemID
+        var frameID: String?
+    }
+
+    /// One read of a page's addressable surface, folded into the comparison form (DEC-B2a):
+    /// `role + separator + normalisedText(≤80) + separator + ordinal`, where the **ordinal counts
+    /// within the group of identical role+text**, not across the whole list.
+    ///
+    /// That choice of ordinal is what keeps an ordinary click inside the caps: if it counted across
+    /// the list, inserting a menu's five items would renumber every element below them and read as
+    /// dozens of additions — the "the key is wrong" stop-condition, hit by construction. With
+    /// within-group ordinals, a pure reorder of distinct elements changes *no* key at all, and three
+    /// identical rows losing their first reads as one removal, which is the truth.
+    private struct PageFingerprint {
+        struct Entry {
+            var key: String
+            var role: String
+            var name: String
+            var handle: String
+        }
+        /// The document's mutation generation as of this read (DEC-21) — what `document_changed`
+        /// compares and the settle loop polls.
+        var generation: Int
+        /// In document order, so `added`/`removed` read in the order a person would scan the page.
+        var entries: [Entry]
+    }
+
+    /// The before-half: the fingerprint plus the model's own record of the tab's address and title.
+    private struct PageChangeBaseline {
+        var request: PageChangeRequest
+        var fingerprint: PageFingerprint
+        var url: String?
+        var title: String
+    }
+
+    /// What the capture found, before the dispatch runs. The distinction is the contract:
+    /// `.notRequested` performed **zero** reads (non-whitelisted, or `diff:"none"`), `.unreadable`
+    /// tried and the page did not answer, and `.ready` holds the before-state a diff needs.
+    private enum PageChangeCapture {
+        case notRequested
+        case unreadable(String)
+        case ready(PageChangeBaseline)
+    }
+
+    /// Reads the before-half, around the whitelisted dispatch (DEC-9). Called *before* the action
+    /// runs, so the fingerprint it takes is the world the caller believed it was acting on.
+    ///
+    /// The read is best-effort on purpose: the action is the point, and a page that will not answer
+    /// a read must not fail a click that would otherwise land — the failure is reported on the
+    /// result (`outcome.evidence`) instead, where it reads as "no diff was taken" rather than as
+    /// "the click failed".
+    private func pageChangeCapture(
+        name: String, arguments: [String: String], state: AgentSurfaceState
+    ) -> PageChangeCapture {
+        guard Self.pageChangeTools.contains(name) else { return .notRequested }
+        // The catalogue normalised the mode in, so an absent `diff` is never seen here; this reads
+        // it defensively anyway because "zero reads" is a contract this function owns, not a
+        // side-effect of another layer having run.
+        guard (arguments["diff"] ?? "summary") != "none" else { return .notRequested }
+        guard let raw = arguments["tab_id"] else { return .notRequested }
+        let request = PageChangeRequest(itemID: SidebarItemID(rawValue: raw), frameID: arguments["frame_id"])
+        let item = state.workspace.item(request.itemID)
+        do {
+            let page = try readElementHandles(
+                itemID: request.itemID,
+                frameID: request.frameID,
+                scopeSelector: nil,
+                maxHandles: Self.pageChangeFingerprintHandles
+            )
+            return .ready(PageChangeBaseline(
+                request: request,
+                fingerprint: Self.fingerprint(of: page),
+                url: item?.url?.absoluteString,
+                title: item?.title ?? ""
+            ))
+        } catch {
+            return .unreadable(String(describing: error))
+        }
+    }
+
+    /// Folds one element read into its comparison form. Pure, and deliberately a `static` function
+    /// of nothing but the page's answer: the key rule is the diff's whole correctness, and it lives
+    /// in exactly one place.
+    private static func fingerprint(of page: AgentPageElements) -> PageFingerprint {
+        var ordinalWithinGroup: [String: Int] = [:]
+        var entries: [PageFingerprint.Entry] = []
+        entries.reserveCapacity(page.elements.count)
+        for element in page.elements {
+            let role = element.role
+            let name = normalisedPageChangeText(element.text, cappedAt: pageChangeNameCap)
+            let keyText = normalisedPageChangeText(element.text, cappedAt: pageChangeKeyTextCap)
+            let group = role + pageChangeKeySeparator + keyText + pageChangeKeySeparator
+            let ordinal = ordinalWithinGroup[group, default: 0]
+            ordinalWithinGroup[group] = ordinal + 1
+            entries.append(PageFingerprint.Entry(
+                key: group + String(ordinal),
+                role: role,
+                name: name,
+                handle: element.handle
+            ))
+        }
+        return PageFingerprint(generation: page.mutationGen, entries: entries)
+    }
+
+    /// Whitespace-collapsed text capped at `limit` characters. The page's own script collapses
+    /// whitespace too, but this is applied again rather than trusted: the fake readers in tests and
+    /// any future backend are not bound by the script's normal form, and a key built from
+    /// un-normalised text would silently split every element that renders its label across lines.
+    private static func normalisedPageChangeText(_ text: String, cappedAt limit: Int) -> String {
+        let collapsed = text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.count > limit ? String(collapsed.prefix(limit)) : collapsed
+    }
+
+    /// Stamps `outcome` and `change` onto a whitelisted call's result, *after* the dispatch returned.
+    ///
+    /// This is the after-half of DEC-9: settle, re-read, diff against the baseline, then label. The
+    /// envelope's provenance rule — the most untrusted field *present* — is re-applied here because
+    /// a diff that names elements quotes the page: `click_at`'s and `handle_dialog`'s own payloads
+    /// are app state, but their results are relabelled `.pageContent` the moment a diff carries
+    /// page-authored names. An empty diff carries booleans and counts only, and relabels nothing.
+    private func attachOutcomeAndChange(
+        to result: ToolResult,
+        name: String,
+        arguments: [String: String],
+        capture: PageChangeCapture
+    ) -> ToolResult {
+        guard Self.pageChangeTools.contains(name) else { return result }
+        var stamped = result
+        switch capture {
+        case .notRequested:
+            // `diff:"none"`: zero reads were taken, so zero are claimed. The outcome still travels,
+            // because "delivered, nothing observed, nothing asked" is a coherent fact a caller
+            // chose — it must not be indistinguishable from a page that never answered.
+            stamped.outcome = ToolCallOutcome(
+                delivered: true,
+                changed: false,
+                verified: .none,
+                evidence: "No change evidence was requested (diff \"none\"), so none was taken."
+            )
+        case .unreadable(let reason):
+            stamped.outcome = ToolCallOutcome(
+                delivered: true,
+                changed: false,
+                verified: .none,
+                evidence: "The change read did not answer, so no diff was taken: \(reason)"
+            )
+        case .ready(let baseline):
+            // The after-read can fail even when the before-read answered — a page can wedge between
+            // the two — and a failed read must not be reported as a change (an empty fingerprint
+            // would read as "everything was removed"). It is reported as what it is: no diff taken.
+            guard case .read(let after, let elapsedMs, let settledNow) = settledFingerprint(for: baseline.request) else {
+                stamped.outcome = ToolCallOutcome(
+                    delivered: true,
+                    changed: false,
+                    verified: .none,
+                    evidence: "The page stopped answering between the action and the change read, so no diff was taken."
+                )
+                return stamped
+            }
+            let afterState = currentState()
+            let afterItem = afterState?.workspace.item(baseline.request.itemID)
+            let urlChanged = (afterItem?.url?.absoluteString) != baseline.url
+            let titleChanged = (afterItem?.title ?? "") != baseline.title
+            let documentChanged = after.generation != baseline.fingerprint.generation
+            let change = Self.pageChange(
+                from: baseline.fingerprint, to: after,
+                urlChanged: urlChanged, titleChanged: titleChanged,
+                documentChanged: documentChanged, settledMs: elapsedMs
+            )
+            stamped.change = change
+            stamped.outcome = ToolCallOutcome(
+                delivered: true,
+                changed: urlChanged || titleChanged || documentChanged
+                    || !change.added.isEmpty || !change.removed.isEmpty,
+                verified: Self.verification(
+                    urlChanged: urlChanged, documentChanged: documentChanged,
+                    added: !change.added.isEmpty, removed: !change.removed.isEmpty
+                ),
+                evidence: Self.evidence(
+                    urlChanged: urlChanged, titleChanged: titleChanged,
+                    documentChanged: documentChanged, change: change,
+                    fromGeneration: baseline.fingerprint.generation,
+                    toGeneration: after.generation,
+                    settled: settledNow
+                )
+            )
+            // The envelope's rule is the most untrusted field *present* (WS-K K3: ".pageContent
+            // when page text is present") — an empty diff carries booleans and counts only, so it
+            // does not relabel a result whose own payload is app state. The moment a diff names an
+            // element, it quotes the page, and `click_at`/`handle_dialog` results are relabelled
+            // however their own payloads read.
+            if !change.added.isEmpty || !change.removed.isEmpty {
+                stamped.provenance = Self.leastTrusted(stamped.provenance, .pageContent)
+            }
+            if documentChanged {
+                // WS-K: `document_changed` means every handle read *before* this call may be stale,
+                // and the caller must be told in the one field a person reads. The added entries'
+                // handles are fresh by construction — they came from the settled after-read.
+                stamped.note = (stamped.note.map { $0 + " " } ?? "")
+                    + "The page's DOM moved; handles from before this call may be stale — the added entries carry fresh ones."
+            }
+        }
+        return stamped
+    }
+
+    /// DEC-9's settle, run once the action has landed: poll the page's mutation generation until
+    /// two consecutive reads agree, or the 400 ms budget runs out.
+    ///
+    /// **Why poll at all** — the click has already returned, so surely the page has already reacted?
+    /// No: input delivery is not reaction. A page's `click` handler can be queued behind a
+    /// `setTimeout`, an XHR callback or a framework's next tick, so the first after-read can land
+    /// *before* the mutation it exists to catch. The settle loop is the guard, and its cost is the
+    /// reason it is bounded and reported rather than silently slept: `settled_ms` is a measurement
+    /// a caller can weigh, not a delay it has to discover.
+    ///
+    /// The fingerprint returned is the **last read taken** — the confirming read, not the first —
+    /// because a mutation that lands between two reads with an unchanged generation (a
+    /// visibility-only attribute change, which the observer deliberately does not see, DEC-21) is
+    /// still caught by the element walk that rides with it.
+    private enum SettledRead {
+        /// The page did not answer even once after the action; the caller is told, not diffed
+        /// against nothing.
+        case unreadable
+        case read(fingerprint: PageFingerprint, elapsedMs: Int, settled: Bool)
+    }
+
+    private func settledFingerprint(for request: PageChangeRequest) -> SettledRead {
+        // Uptime rather than `Date()`: a settle budget is a duration, and a wall clock that jumps
+        // under NTP must not be able to shorten or lengthen one.
+        let started = DispatchTime.now().uptimeNanoseconds
+        func elapsedMs() -> Int {
+            Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+        }
+        func read() throws -> PageFingerprint {
+            let page = try readElementHandles(
+                itemID: request.itemID,
+                frameID: request.frameID,
+                scopeSelector: nil,
+                maxHandles: Self.pageChangeFingerprintHandles
+            )
+            return Self.fingerprint(of: page)
+        }
+        guard var last = try? read() else { return .unreadable }
+        while true {
+            if elapsedMs() >= Self.pageChangeSettleBudgetMs {
+                return .read(fingerprint: last, elapsedMs: elapsedMs(), settled: false)
+            }
+            // The interval is bounded by construction — the budget check above caps how many times
+            // this sleep can run — so this is the "bounded, reported wait" DEC-9 names, never a
+            // bare sleep: every millisecond of it lands in `settled_ms` on the result.
+            Thread.sleep(forTimeInterval: Self.pageChangeSettleIntervalMs / 1_000)
+            guard let next = try? read() else { return .read(fingerprint: last, elapsedMs: elapsedMs(), settled: false) }
+            if next.generation == last.generation {
+                return .read(fingerprint: next, elapsedMs: elapsedMs(), settled: true)
+            }
+            last = next
+        }
+    }
+
+    /// The strongest evidence the diff obtained (DEC-B13). A **level**, chosen by what was actually
+    /// observed: a navigation commit is stronger than any in-page observation, a moved DOM is the
+    /// weakest *positive* verification, and "the reads answered but nothing moved" is `none` —
+    /// nothing was verified, and saying otherwise would license a caller to skip the read it needs.
+    /// `server` exists in the vocabulary for a slice that can observe it and is never claimed here.
+    private static func verification(
+        urlChanged: Bool, documentChanged: Bool, added: Bool, removed: Bool
+    ) -> ToolCallOutcome.Verification {
+        if urlChanged { return .navigation }
+        if documentChanged || added || removed { return .dom }
+        return .none
+    }
+
+    /// Our one-line account of where the outcome's claims came from. Ours only — counts, levels and
+    /// generations, never page text — for the same reason `note` never carries it.
+    private static func evidence(
+        urlChanged: Bool,
+        titleChanged: Bool,
+        documentChanged: Bool,
+        change: PageChange,
+        fromGeneration: Int,
+        toGeneration: Int,
+        settled: Bool
+    ) -> String {
+        var parts: [String] = []
+        if urlChanged { parts.append("the tab's recorded address changed") }
+        if titleChanged { parts.append("the tab's recorded title changed") }
+        if documentChanged {
+            parts.append("the page's mutation generation moved (\(fromGeneration) → \(toGeneration))")
+        }
+        if !change.added.isEmpty || !change.removed.isEmpty {
+            parts.append("the element fingerprint moved (+\(change.counts.added) −\(change.counts.removed))")
+        }
+        if parts.isEmpty {
+            parts.append("the reads after the action observed no movement")
+        }
+        parts.append(settled
+            ? "settled in \(change.settledMs) ms"
+            : "still moving when the \(pageChangeSettleBudgetMs) ms settle budget ran out; the diff reflects the last read")
+        return parts.joined(separator: "; ") + "."
+    }
+
+    /// The diff itself, pure: two fingerprints in, a capped `change` out. Keys are compared, never
+    /// handles, so a re-render that mints new handles for the same elements reports as
+    /// `document_changed` alone rather than as a page full of phantom edits.
+    private static func pageChange(
+        from before: PageFingerprint,
+        to after: PageFingerprint,
+        urlChanged: Bool,
+        titleChanged: Bool,
+        documentChanged: Bool,
+        settledMs: Int
+    ) -> PageChange {
+        let beforeKeys = Set(before.entries.map(\.key))
+        let afterKeys = Set(after.entries.map(\.key))
+        let addedAll = after.entries.filter { !beforeKeys.contains($0.key) }
+        let removedAll = before.entries.filter { !afterKeys.contains($0.key) }
+
+        // The count caps first; `counts` below reports the true totals either way, so a capped list
+        // is a known prefix rather than a short page.
+        var added = Array(addedAll.prefix(pageChangeEntryCap))
+        var removed = Array(removedAll.prefix(pageChangeEntryCap))
+        var truncated = added.count < addedAll.count || removed.count < removedAll.count
+
+        // Then the byte cap, which can bind before the count caps do: twenty 120-character names
+        // plus their handles is already more than 4 kB of JSON. Entries come off the end of the
+        // longer list, so what survives is a prefix of what a person would scan first, and the
+        // drop is flagged exactly like a count-cap cut. An exact 4 096-byte fit is **not**
+        // truncation — the repo's exact-fit rule — so this loop only runs past the boundary.
+        func encodedBytes() -> Int {
+            encodedPageChange(added: added, removed: removed, urlChanged: urlChanged,
+                              titleChanged: titleChanged, documentChanged: documentChanged,
+                              countsAdded: addedAll.count, countsRemoved: removedAll.count,
+                              truncated: truncated, settledMs: settledMs).utf8.count
+        }
+        while encodedBytes() > pageChangeByteCap, !(added.isEmpty && removed.isEmpty) {
+            if added.count >= removed.count { added.removeLast() } else { removed.removeLast() }
+            truncated = true
+        }
+
+        return PageChange(
+            urlChanged: urlChanged,
+            titleChanged: titleChanged,
+            documentChanged: documentChanged,
+            added: added.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            removed: removed.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            counts: PageChange.Counts(added: addedAll.count, removed: removedAll.count),
+            truncated: truncated,
+            settledMs: settledMs
+        )
+    }
+
+    /// Encodes a `change` exactly as it will appear on the wire, so the byte cap measures the real
+    /// payload rather than an approximation of it. Failure falls back to an empty object, which is
+    /// under every cap, exactly as ``encode(_:)`` behaves for every other payload.
+    private static func encodedPageChange(
+        added: [PageFingerprint.Entry],
+        removed: [PageFingerprint.Entry],
+        urlChanged: Bool,
+        titleChanged: Bool,
+        documentChanged: Bool,
+        countsAdded: Int,
+        countsRemoved: Int,
+        truncated: Bool,
+        settledMs: Int
+    ) -> String {
+        encode(PageChange(
+            urlChanged: urlChanged,
+            titleChanged: titleChanged,
+            documentChanged: documentChanged,
+            added: added.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            removed: removed.map { PageChange.Entry(role: $0.role, name: $0.name, handle: $0.handle) },
+            counts: PageChange.Counts(added: countsAdded, removed: countsRemoved),
+            truncated: truncated,
+            settledMs: settledMs
+        ))
+    }
+
+    /// FND-1's executor: the steps of one `run`, in order, in-band.
+    ///
+    /// Steps re-enter ``dispatch(_:arguments:state:as:sessionID:)`` — never
+    /// ``call(_:arguments:transport:sessionID:)``, which would re-audit, re-report activity and
+    /// re-evaluate policy per step, giving a fifty-step run fifty audit rows and fifty activity
+    /// pairs for one call. Authority is already settled: the union check in `perform` refused the
+    /// whole run unless every step was allowed, so by the time a step reaches here its capability
+    /// is a settled fact, not something to re-ask.
+    ///
+    /// A step that **fails** is reported in-band — `status:"failed"`, the failing index, the
+    /// completed steps — rather than thrown, because a throw collapses into one `isError` text
+    /// blob (`MCPServer`) and discards everything the run already did. Stopping is the point:
+    /// later steps were composed against earlier ones' effects, and running them after a failure
+    /// is how a click-then-type becomes a type into the wrong field.
+    ///
+    /// The `timeout_ms` budget spans the whole run and is enforced **between** steps. It cannot
+    /// interrupt the step in flight — dispatch is synchronous by construction — so one long step
+    /// can overrun it; the CLI's transport deadline adds its own margin on top, and a budget
+    /// reached is an observation (`timed_out`), never an error, the rule
+    /// ``waitForNavigation(itemID:timeout:)`` already follows.
+    private func runSteps(
+        _ steps: [ToolCatalog.RunStep],
+        timeoutMs: Int,
+        state: AgentSurfaceState,
+        as grant: SessionGrant,
+        sessionID: String
+    ) -> ToolResult {
+        // Uptime rather than `Date()`: a budget is a duration, and a wall clock that jumps under
+        // NTP must not be able to shorten or lengthen one.
+        let started = DispatchTime.now().uptimeNanoseconds
+        func elapsedMs() -> Int {
+            Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+        }
+
+        var entries: [RunStepPayload] = []
+        entries.reserveCapacity(steps.count)
+        // A run's single provenance label follows the promise every `ToolResult` makes: the *most*
+        // untrusted provenance present in `data`. A failed step contributes nothing — its error
+        // prose is ours — so a run whose every step failed is app state, and a run that embeds
+        // one page read is page content.
+        var provenance = ToolProvenance.appState
+        var status = RunStatus.ok
+        var failedStep: Int?
+
+        step: for (index, step) in steps.enumerated() {
+            if elapsedMs() >= timeoutMs {
+                status = .timedOut
+                break step
+            }
+            var stepArguments = step.arguments
+            // The same `tb_…` → `si_…` canonicalisation `call` performs, applied per step: a
+            // caller holding a live handle expects it to name the same tab inside a run as it
+            // does in the direct call it copied the step from. Resolved here rather than in
+            // `call` because `call` sees only the envelope's own two arguments.
+            if let raw = stepArguments["tab_id"],
+               let itemID = state.workspace.itemID(matching: raw) {
+                stepArguments["tab_id"] = itemID.rawValue
+            }
+            do {
+                let stepResult = try dispatch(
+                    step.tool, arguments: stepArguments, state: state, as: grant, sessionID: sessionID
+                )
+                entries.append(RunStepPayload(
+                    index: index, tool: step.tool, ok: true,
+                    data: stepResult.data, note: stepResult.note, error: nil
+                ))
+                provenance = Self.leastTrusted(provenance, stepResult.provenance)
+            } catch {
+                entries.append(RunStepPayload(
+                    index: index, tool: step.tool, ok: false,
+                    data: nil, note: nil, error: String(describing: error)
+                ))
+                status = .failed
+                failedStep = index
+                break step
+            }
+        }
+
+        return ToolResult(
+            tool: "run",
+            provenance: provenance,
+            data: Self.encode(RunToolPayload(
+                status: status, steps: entries, elapsedMs: elapsedMs(), failedStep: failedStep
+            )),
+            note: Self.runNote(status: status, stepCount: entries.count, failedStep: failedStep)
+        )
+    }
+
+    /// The more untrusted of two provenances — the rule a `run` envelope's single label must
+    /// follow when its steps carry several. ``ToolResult`` promises "the most untrusted provenance
+    /// present in `data`"; a run embeds other tools' results, so it owes the caller that promise
+    /// over the union rather than its own guess.
+    private static func leastTrusted(_ a: ToolProvenance, _ b: ToolProvenance) -> ToolProvenance {
+        func rank(_ provenance: ToolProvenance) -> Int {
+            switch provenance {
+            case .appState: 0
+            case .agentAuthored: 1
+            case .pageContent: 2
+            }
+        }
+        return rank(a) >= rank(b) ? a : b
+    }
+
+    /// The run's own one-line note. Ours only: it summarises what the run did, never what a step
+    /// read — page text stays inside the step's `data`, where the envelope's provenance label
+    /// covers it.
+    private static func runNote(status: RunStatus, stepCount: Int, failedStep: Int?) -> String {
+        switch status {
+        case .ok:
+            "Ran \(stepCount) step(s) in one call; each step's result is in the envelope."
+        case .failed:
+            "Stopped at step \(failedStep ?? 0); the steps before it completed and are in the envelope."
+        case .timedOut:
+            "Stopped when the timeout_ms budget ran out; the steps that completed are in the envelope."
+        case .denied:
+            "The run was refused before any step ran."
+        }
+    }
+
     /// Waits for a navigation, blocking this connection's thread until the tab settles or the budget
     /// fires. The client chose the budget (`timeout_ms`), and a budget reached is an *observation*
     /// (`timed_out` on the result), never an error — §5 again: return evidence, not a boolean.
@@ -2289,7 +3159,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func sessionDidInitialize(
         id: String, name: String?, transport: SessionGrant.Transport,
         readOnly: Bool = false,
-        isConnected: @Sendable () -> Bool
+        // Escaping because the history replay is answered later, off this call: the check is made
+        // again when the replay is delivered, so a session that ended in the meantime gets nothing.
+        isConnected: @escaping @Sendable () -> Bool
     ) {
         // Initialization and the person's disconnect control meet on the main actor. A delayed
         // initialize callback may not resurrect a connection that was stopped while it queued.
@@ -2326,11 +3198,31 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // History is replayed once, at connect, from the durable log, so a surface opened mid-life is
         // not empty. Read from disk rather than from the in-memory ring: `record` mutates that ring
         // from other threads, and a replay is exactly the read that must not race a write.
-        let history = AuditLog.load(from: configuration.supportDirectory.appendingPathComponent("audit.jsonl"))
-            .recent(limit: Self.historyLimit)
-            .filter { $0.initiator == .agent }
-            .map { Self.activityEntry(from: $0) }
-        report { $0.agentDidLoadHistory(history) }
+        //
+        // Read **off the handshake's path**, on a background queue, and reported when it arrives
+        // (FIELD-NOTES-14 §1). This method runs on the main thread — the transports hop here so a
+        // delayed `initialize` cannot resurrect a stopped session — and the log on disk is
+        // unbounded. Decoding it here pinned the main thread past a client's request deadline, so
+        // once the file was large enough *every* connect failed to initialize until the log was
+        // rotated by hand. Nothing about opening the session waits on the replay now: it is a list
+        // for a person, and `AgentActivityModel.agentDidLoadHistory` merges a late arrival by id, so
+        // entries already recorded by this session are not shown twice or out of order. The loaded
+        // log is a read-only view: it is deliberately *not* installed as this host's ring, because
+        // entries recorded while it was being read would be lost from it.
+        let auditURL = configuration.supportDirectory.appendingPathComponent("audit.jsonl")
+        Self.historyReplayQueue.async { [weak self] in
+            let history = AuditLog.load(from: auditURL)
+                .recent(limit: Self.historyLimit)
+                .filter { $0.initiator == .agent }
+                .map { Self.activityEntry(from: $0) }
+            // Re-checked at delivery, not at scheduling: a session that ended while the file was
+            // being read must not be handed a history, exactly as a delayed `initialize` is refused
+            // above. The check runs on the main actor, where the connection state lives.
+            self?.report { reporter in
+                guard isConnected() else { return }
+                reporter.agentDidLoadHistory(history)
+            }
+        }
     }
 
     /// A session ended, however it ended: a disconnect, `DELETE`, the idle reap, or the kill switch.
@@ -2380,6 +3272,378 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
         }
         return error is PolicyDenial || error is CooperationError || error is PersonTurnError || error is NativeControlError ? .denied : .failed
+    }
+
+    /// The caller's classification of a failed tool call — the counterpart of ``outcome(for:)``,
+    /// which is the person's. One function, on purpose: the wire renders what this decides and
+    /// derives nothing of its own, so there is exactly one place a code, a retryable or a hint can
+    /// come from.
+    ///
+    /// **The compatibility rule, stated once because it binds every case below.** The prose is a
+    /// contract: `content[0].text` keeps the error's own description byte for byte, and `isError:
+    /// true` keeps its meaning. Everything this function produces is *additive*, in
+    /// `structuredContent`, where a client that reads only the text never sees it — which is the
+    /// whole reason the code does not go in the text. A client that parses prose today must not
+    /// break, and one that has never heard of `structuredContent` is unaffected.
+    ///
+    /// These are tool outcomes, not protocol failures. Nothing here becomes a `JSONRPCErrorCode`
+    /// and nothing is emitted as a JSON-RPC `error`; the transport shape — `result` plus `isError`
+    /// — is unchanged. Spelling is DEC-20: `snake_case` on the wire, `camelCase` in Swift, one
+    /// mapping.
+    ///
+    /// `retryable` is taken per case from the error's own documented repair, never per type.
+    /// `target` comes only from what the error already carries (a tab id, a handle, a selector, a
+    /// field name); `missingCapability` is populated for a ``PolicyDenial`` and for nothing else.
+    ///
+    /// Every switch below is exhaustive on purpose: a new case fails to *build* until it is
+    /// classified here, so a silent skip is impossible, and the enumerating tests in
+    /// `ToolFailureTests` pin each case's code and retryable value so the mapping cannot drift. An
+    /// error no arm recognises — an encoding failure, a cancellation, a test's `Boom` — falls back
+    /// to `unknown` with the prose as the whole answer: never a Swift type name, never empty.
+    static func toolFailure(for error: Error) -> ToolFailure {
+        switch error {
+        case let call as ToolCallError:
+            return switch call {
+            case .noSuchTab(let id):
+                ToolFailure(code: "no_such_tab", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id)
+            case .noSuchWindow(let id):
+                ToolFailure(code: "no_such_window", retryable: false,
+                            hint: "Call list_windows and use an id it returns.", target: id)
+            case .unknownTool(let name):
+                ToolFailure(code: "unknown_tool", retryable: false,
+                            hint: "Call tools/list; the name is not in this session's catalogue.", target: name)
+            case .stateUnavailable:
+                // Internal, and not the caller's to fix: the browser may still be starting.
+                ToolFailure(code: "state_unavailable", retryable: false,
+                            hint: "The browser may still be starting; wait for it to publish state, then call again.")
+            case .noAgentProfile:
+                ToolFailure(code: "no_agent_profile", retryable: false,
+                            hint: "Restart the browser — the agent profile is created at launch.")
+            case .readOnMainThread:
+                ToolFailure(code: "read_on_main_thread", retryable: false,
+                            hint: "Internal: the read was attempted on the wrong thread. No argument change fixes it; report it.")
+            case .sessionEnded:
+                // The repair is a reconnect, not a retry — a retry of this call has no session.
+                ToolFailure(code: "session_ended", retryable: false,
+                            hint: "Connect and initialize a new session; this one has ended.")
+            case .cooperationRefused(let tabID, _, _, let cause):
+                // No repair of its own — the cause is the repair, and the prose already leads with
+                // it, so the code is the cause's code and the tab is the target.
+                cooperationRefused(tabID: tabID, cause: cause)
+            }
+
+        case let denial as PolicyDenial:
+            return switch denial {
+            case .denied(let missing, _):
+                // Not retryable by anyone inside the session: the capability has to be on the
+                // grant *before* the call is made, and only a person can put it there.
+                ToolFailure(code: "denied", retryable: false,
+                            hint: "A person must add the missing capability to this session's grant; an approval after the fact is not an authorization.",
+                            missingCapability: missing.rawValue)
+            case .confirmationRequired:
+                ToolFailure(code: "confirmation_required", retryable: false,
+                            hint: "A person must approve this call; the agent cannot approve it itself.")
+            }
+
+        case let argument as ToolArgumentError:
+            // The most common failure a caller sees, and all five are the caller's to fix: the
+            // retry that succeeds is a *new* call with corrected arguments.
+            return switch argument {
+            case .missing(let field):
+                ToolFailure(code: "missing", retryable: false,
+                            hint: "Supply required argument \(field).", target: field)
+            case .notAnID(let field, let value):
+                ToolFailure(code: "not_an_id", retryable: false,
+                            hint: "Send a well-formed id for \(field); the caller sent \(value).", target: field)
+            case .unknownValue(let field, let value):
+                ToolFailure(code: "unknown_value", retryable: false,
+                            hint: "Send a value \(field) accepts; the caller sent \(value).", target: field)
+            case .outOfRange(let field, _, let range):
+                ToolFailure(code: "out_of_range", retryable: false,
+                            hint: "Send \(field) between \(range.lowerBound) and \(range.upperBound).", target: field)
+            case .unavailable(let field, let value):
+                ToolFailure(code: "unavailable", retryable: false,
+                            hint: "\(value) is a real state this engine cannot report; send one it observes.", target: field)
+            }
+
+        case let read as AgentPageReadError:
+            return switch read {
+            case .noSuchItem(let id):
+                ToolFailure(code: "no_such_item", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+            case .foreignItem(let id):
+                // Terminal: the tab is in someone else's space, and no retry changes whose.
+                ToolFailure(code: "foreign_item", retryable: false,
+                            hint: "The tab is outside this session's own space; no retry reaches it.", target: id.rawValue)
+            case .notAPage(let id):
+                ToolFailure(code: "not_a_page", retryable: false,
+                            hint: "The item is not a web page; there is nothing to read.", target: id.rawValue)
+            case .noBrowser(let id):
+                ToolFailure(code: "no_browser", retryable: false,
+                            hint: "Navigate the tab first; a read will not create the browser.", target: id.rawValue)
+            case .timedOut(let id):
+                ToolFailure(code: "timed_out", retryable: true,
+                            hint: "The page may still be loading; try again, or reload it.", target: id.rawValue)
+            case .noPixels(let id):
+                // A person's move: pixels exist only where the app is actually drawing.
+                ToolFailure(code: "no_pixels", retryable: false,
+                            hint: "A person must display the tab; pixels exist only where the app is drawing.", target: id.rawValue)
+            case .noSuchField(let selector):
+                ToolFailure(code: "no_such_field", retryable: false,
+                            hint: "Re-read the page and use a selector that matches exactly one field.", target: selector)
+            case .ambiguousField(let selector, _):
+                ToolFailure(code: "ambiguous_field", retryable: false,
+                            hint: "Use a selector that matches exactly one field.", target: selector)
+            case .fieldRefused:
+                ToolFailure(code: "field_refused", retryable: false,
+                            hint: "Choose another field; this one must not be read.")
+            case .noSuchFrame(let frameID):
+                ToolFailure(code: "no_such_frame", retryable: false,
+                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID)
+            case .invalidSelector(let selector):
+                // Caller-fixable: the parser never ran, so no retry of the same selector helps.
+                ToolFailure(code: "invalid_selector", retryable: false,
+                            hint: "Fix the selector; the page's own parser refused it.", target: selector)
+            case .scopedReadUnsupported:
+                ToolFailure(code: "scoped_read_unsupported", retryable: false,
+                            hint: "This backend cannot enumerate a scoped selector; try the unscoped read.")
+            case .unsupported:
+                ToolFailure(code: "unsupported", retryable: false,
+                            hint: "This backend cannot read form fields.")
+            }
+
+        case let action as AgentPageActionError:
+            return switch action {
+            case .notActionable:
+                // The transient kind: the error's own documentation says a caller "can retry the
+                // right thing" once the page reveals a covered control or a moving one settles.
+                ToolFailure(code: "not_actionable", retryable: true,
+                            hint: "Read the page again before retrying; a covered control needs the page to reveal it, a moving one a settle.")
+            case .notActionableDetail:
+                ToolFailure(code: "not_actionable_detail", retryable: true,
+                            hint: "Read the page again before retrying; a covered control needs the page to reveal it, a moving one a settle.")
+            case .notEditable:
+                ToolFailure(code: "not_editable", retryable: false,
+                            hint: "The element is not an editable text field; no retry changes that.")
+            case .unsupported:
+                ToolFailure(code: "unsupported", retryable: false,
+                            hint: "This browser cannot perform that page action.")
+            case .noSuchItem(let id):
+                ToolFailure(code: "no_such_item", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+            case .foreignItem(let id):
+                ToolFailure(code: "foreign_item", retryable: false,
+                            hint: "The tab is outside this session's own space; no retry reaches it.", target: id.rawValue)
+            case .notAPage(let id):
+                ToolFailure(code: "not_a_page", retryable: false,
+                            hint: "The item is not a web page; it has no elements to act on.", target: id.rawValue)
+            case .notDisplayed(let id):
+                // A person's move: input needs a view, and showing one is not the agent's to do.
+                ToolFailure(code: "not_displayed", retryable: false,
+                            hint: "A person must show the tab in a pane first; reads still work without one.", target: id.rawValue)
+            case .noBrowser(let id):
+                ToolFailure(code: "no_browser", retryable: false,
+                            hint: "Navigate the tab first; acting will not create the browser.", target: id.rawValue)
+            case .timedOut(let id):
+                ToolFailure(code: "timed_out", retryable: true,
+                            hint: "The page may still be loading; try again, or reload it.", target: id.rawValue)
+            case .noSuchHandle(let handle):
+                // The design working, not an error to eliminate: the DOM is the handle table, so
+                // the repair is a re-read — never a retry of the same handle.
+                ToolFailure(code: "no_such_handle", retryable: false,
+                            hint: "Re-read handles; the document changed.", target: handle)
+            case .noSuchField(let selector):
+                ToolFailure(code: "no_such_field", retryable: false,
+                            hint: "Re-read the page and use a selector that matches one element.", target: selector)
+            case .ambiguousField(let selector, _):
+                ToolFailure(code: "ambiguous_field", retryable: false,
+                            hint: "Use a selector that matches exactly one field.", target: selector)
+            case .fieldRefused:
+                ToolFailure(code: "field_refused", retryable: false,
+                            hint: "Choose another field; this one must not be written.")
+            case .fieldTooLarge(let limit):
+                ToolFailure(code: "field_too_large", retryable: false,
+                            hint: "Shorten the value to the \(limit)-byte write limit.")
+            case .noSuchFrame(let frameID):
+                ToolFailure(code: "no_such_frame", retryable: false,
+                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID)
+            }
+
+        case let menu as AgentActionError:
+            return switch menu {
+            case .noSuchItem(let id):
+                ToolFailure(code: "no_such_item", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+            case .notOpenInPane(let id):
+                ToolFailure(code: "not_open_in_pane", retryable: false,
+                            hint: "The item is open in no pane of its own space, so there is nothing to close.", target: id.rawValue)
+            case .lastTab:
+                ToolFailure(code: "last_tab", retryable: false,
+                            hint: "A window keeps something to show; empty a space the window is not showing instead.")
+            case .noActiveSpace:
+                ToolFailure(code: "no_active_space", retryable: false,
+                            hint: "There is no active space to open a tab in.")
+            case .noSuchSpace(let id):
+                ToolFailure(code: "no_such_space", retryable: false,
+                            hint: "Call list_spaces and use an id it returns.", target: id.rawValue)
+            case .noAgentSpace:
+                // Terminal for this launch: the space is created at launch, so this means restart.
+                ToolFailure(code: "no_agent_space", retryable: false,
+                            hint: "Prompt the user to restart the browser — the agent space is created at launch.")
+            case .foreignSpace(let id):
+                ToolFailure(code: "foreign_space", retryable: false,
+                            hint: "The space is outside this session's own profile; omit space_id to use the agent's own.", target: id.rawValue)
+            case .foreignItem(let id):
+                ToolFailure(code: "foreign_item", retryable: false,
+                            hint: "The tab is outside this session's own space; no retry reaches it.", target: id.rawValue)
+            case .openFailed:
+                ToolFailure(code: "open_failed", retryable: false,
+                            hint: "The tab could not be opened; inspect the URL and open it again.")
+            case .moveFailed:
+                ToolFailure(code: "move_failed", retryable: false,
+                            hint: "The tab could not be moved; re-read the spaces and try the move again.")
+            case .notAPage(let id):
+                ToolFailure(code: "not_a_page", retryable: false,
+                            hint: "The item has no page, so there is nothing to load, zoom or resize.", target: id.rawValue)
+            case .invalidZoom:
+                ToolFailure(code: "invalid_zoom", retryable: false,
+                            hint: "Send a finite zoom level.")
+            case .nothingToRestore:
+                ToolFailure(code: "nothing_to_restore", retryable: false,
+                            hint: "This session has not closed a tab it can restore.")
+            case .restoreFailed:
+                ToolFailure(code: "restore_failed", retryable: false,
+                            hint: "The tab could not be placed back into this session's space.")
+            case .splitUnsupported:
+                ToolFailure(code: "split_unsupported", retryable: false,
+                            hint: "This browser cannot split or close panes.")
+            }
+
+        case let cooperation as CooperationError:
+            return cooperationFailure(cooperation)
+
+        case let surface as NativeControlError:
+            return switch surface {
+            case .dialogOpen(_, let dialogID):
+                // Retryable *after* the surface is handled — the hint names the id to handle.
+                ToolFailure(code: "dialog_open", retryable: true,
+                            hint: "Handle dialog \(dialogID) with handle_dialog, then retry; an interrupted action may already have changed the page.",
+                            target: dialogID)
+            case .surfacePending(_, let surfaceID, _, let owner):
+                ToolFailure(code: "surface_pending", retryable: true,
+                            hint: owner == .person
+                                ? "Surface \(surfaceID) waits for the person; the agent may cancel it with cancel_surface. Read get_surfaces again after they respond."
+                                : "Handle surface \(surfaceID) with handle_dialog, then retry.",
+                            target: surfaceID)
+            case .staleDialog(let id):
+                ToolFailure(code: "stale_dialog", retryable: false,
+                            hint: "Read get_dialog again; do not answer a replacement dialog with an old id.", target: id)
+            case .staleSurface(let id):
+                ToolFailure(code: "stale_surface", retryable: false,
+                            hint: "Read get_surfaces again; do not cancel a replacement surface with an old id.", target: id)
+            case .notCancellable(let id):
+                ToolFailure(code: "not_cancellable", retryable: false,
+                            hint: "Answer it with handle_dialog; cancel_surface is only for the person-owned surfaces.", target: id)
+            case .invalidDialogResponse:
+                ToolFailure(code: "invalid_dialog_response", retryable: false,
+                            hint: "Prompt text is accepted only for an accepted prompt and must fit 4096 UTF-8 bytes.")
+            case .picker(let kind):
+                ToolFailure(code: "picker", retryable: false,
+                            hint: kind == "file"
+                                ? "A person must choose the file; the agent cannot."
+                                : "Use select_option by label or value, or set_field with the field's platform value.")
+            case .selectionRefused:
+                ToolFailure(code: "selection_refused", retryable: false,
+                            hint: "The page refused the selection; re-read it and choose a value it offers.")
+            }
+
+        case let turn as PersonTurnError:
+            return switch turn {
+            case .noSession:
+                ToolFailure(code: "no_session", retryable: false,
+                            hint: "Connect an agent before sending a request.")
+            case .missingContext:
+                ToolFailure(code: "missing_context", retryable: false,
+                            hint: "Choose text or an element on the page first.")
+            case .consentRequired:
+                ToolFailure(code: "consent_required", retryable: false,
+                            hint: "A person must confirm the send in the app first.")
+            case .tooLarge:
+                ToolFailure(code: "too_large", retryable: false,
+                            hint: "Send a smaller request or answer.")
+            case .unknownTurn:
+                ToolFailure(code: "unknown_turn", retryable: false,
+                            hint: "The request is no longer available; read the current turns.")
+            case .foreignSession:
+                ToolFailure(code: "foreign_session", retryable: false,
+                            hint: "The request belongs to another agent session.")
+            case .notWaiting:
+                ToolFailure(code: "not_waiting", retryable: false,
+                            hint: "The request is no longer waiting for an answer; read the current turns.")
+            case .invalidSourceQuote:
+                ToolFailure(code: "invalid_source_quote", retryable: false,
+                            hint: "Each source quote must exactly match a nonempty passage in the page excerpt sent with the request.")
+            case .unsupportedSourceQuotes:
+                ToolFailure(code: "unsupported_source_quotes", retryable: false,
+                            hint: "This connected handler does not support source quotes.")
+            case .invalidRevision:
+                ToolFailure(code: "invalid_revision", retryable: false,
+                            hint: "Select a complete passage from the answer before requesting a local revision.")
+            case .staleRevision:
+                ToolFailure(code: "stale_revision", retryable: false,
+                            hint: "Select a passage from the latest answer in the conversation.")
+            case .noPageSession:
+                ToolFailure(code: "no_page_session", retryable: false,
+                            hint: "Call select_page_session with a tab_id or page_session_id first.")
+            case .wrongConversation:
+                ToolFailure(code: "wrong_conversation", retryable: false,
+                            hint: "The request belongs to another page's chat, not this page session.")
+            }
+
+        default:
+            // Deliberately not the Swift type name and never empty: a code that half-names a
+            // failure is worse than one that honestly says it was never classified. The prose is
+            // the whole answer for these.
+            return ToolFailure(code: "unknown", retryable: false,
+                        hint: "No typed code exists for this failure; the text block is the whole answer.")
+        }
+    }
+
+    /// `cooperationRefused` has no repair of its own — the cause is the repair — so its
+    /// classification is the cause's with the tab the error names as the target.
+    private static func cooperationRefused(tabID: String, cause: CooperationError) -> ToolFailure {
+        var failure = cooperationFailure(cause)
+        failure.target = tabID
+        return failure
+    }
+
+    /// The cooperation causes, shared by the bare error and ``ToolCallError/cooperationRefused(tabID:state:reason:cause:)``,
+    /// which carries one as its cause. A cause that is a person's gate is not retryable by the
+    /// agent; a cause that is a lost race is, because re-reading and trying again is its documented
+    /// repair.
+    private static func cooperationFailure(_ cause: CooperationError) -> ToolFailure {
+        switch cause {
+        case .paused:
+            ToolFailure(code: "paused", retryable: false,
+                        hint: "Wait until the person resumes agent access, then call again.")
+        case .takenOver:
+            ToolFailure(code: "taken_over", retryable: false,
+                        hint: "Wait until the person lets the agent continue.")
+        case .staleAuthority:
+            // A race the caller lost, not a refusal: re-read and the same call can succeed.
+            ToolFailure(code: "stale_authority", retryable: true,
+                        hint: "Read the current cooperation state and try again.")
+        case .freshReadRequired:
+            ToolFailure(code: "fresh_read_required", retryable: true,
+                        hint: "Read the page again after the handoff, then make the change.")
+        case .foreignSession:
+            ToolFailure(code: "foreign_session", retryable: false,
+                        hint: "The tab was shared with another session; this one cannot act on it.")
+        case .originChanged:
+            ToolFailure(code: "origin_changed", retryable: false,
+                        hint: "The person must share the tab again.")
+        }
     }
 
     private func reportBegin(tool: String, targetItemIDs: [SidebarItemID], sessionID: String, id: UUID) {
@@ -2649,6 +3913,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func makeStatus() -> AgentStatus {
         connectionLock.lock()
         let connections = stdioConnections.values.sorted { $0.connectedAt < $1.connectedAt }
+        let reservedID = reservedStdioSessionID
         connectionLock.unlock()
         statusLock.lock()
         let requestTimes = self.requestTimes
@@ -2673,7 +3938,17 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 readOnly: granted.isReadOnly
             )
         }
-        let writers = connections.filter { !$0.readOnly }.map { payload($0, transport: "stdio") }
+        // The reserved one-shot client is published **beside** the harness list, not inside it:
+        // `stdio_clients` stays "who holds the four harness slots" so `clients: n/4` keeps its
+        // meaning (the denominator is 4 either way), and `reserved_stdio_client` is the one
+        // connection the reservation admitted. Before its `initialize` it appears here unnamed —
+        // honest, because a name it has not sent yet is a claim, and the wrong one.
+        let writers = connections
+            .filter { !$0.readOnly && $0.sessionID != reservedID }
+            .map { payload($0, transport: "stdio") }
+        let reserved = connections
+            .first { !$0.readOnly && $0.sessionID == reservedID }
+            .map { payload($0, transport: "stdio") }
         let readers = connections.filter { $0.readOnly }.map { payload($0, transport: "stdio-readonly") }
 
         let httpSessions = sessions.allSessions()
@@ -2700,8 +3975,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 inode: facts.inode
             ),
             stdioClients: writers,
+            reservedStdioClient: reserved,
             readOnlyClients: readers,
             stdioCapacity: Self.maximumStdioClients,
+            stdioReservedCapacity: 1,
             readOnlyCapacity: Self.maximumReadOnlyClients,
             http: .init(
                 listening: isAgentHTTPListening,
@@ -2850,6 +4127,50 @@ private struct ScrollToolPayload: Encodable {
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id", deltaX = "delta_x", deltaY = "delta_y"
     }
+}
+
+/// A run's own outcome, on the wire. A step's failure is not the run's error — the envelope
+/// carries it in-band — and a budget reached is an observation, not an error.
+private enum RunStatus: String, Encodable {
+    case ok
+    case failed
+    case timedOut = "timed_out"
+    /// Reserved on the wire, never produced in this slice: a denial happens **before** any step
+    /// runs and is thrown to the caller as the denial every other tool produces, audited the
+    /// same way. Declared now so the vocabulary a client codes against does not change when
+    /// per-step denial reporting lands.
+    case denied
+}
+
+/// The answer to `run`: the run's own status, every step's outcome, the elapsed budget, and —
+/// when a step failed — which one.
+///
+/// `steps` are the completed steps plus, when something went wrong, the step it went wrong on;
+/// the steps after it never ran and are absent rather than reported as failures, because a step
+/// that never executed has no outcome to report.
+private struct RunToolPayload: Encodable {
+    var status: RunStatus
+    var steps: [RunStepPayload]
+    var elapsedMs: Int
+    var failedStep: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case status, steps
+        case elapsedMs = "elapsed_ms"
+        case failedStep = "failed_step"
+    }
+}
+
+/// One step's outcome. `data` and `note` are present exactly when the step succeeded — they are
+/// that step's own ``ToolResult`` values, verbatim — and `error` exactly when it failed. Omitted
+/// rather than null, so a missing key reads as "not applicable" rather than "was empty".
+private struct RunStepPayload: Encodable {
+    var index: Int
+    var tool: String
+    var ok: Bool
+    var data: String?
+    var note: String?
+    var error: String?
 }
 
 /// Where a point click was delivered. Deliberately not a "what happened" — the page decides that,

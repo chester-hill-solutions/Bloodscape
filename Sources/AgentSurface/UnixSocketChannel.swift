@@ -14,7 +14,22 @@ import Darwin
 /// that must exist before the first tool does. `AF_UNIX` is not an internet socket at all; its
 /// boundary is filesystem permissions, which is the same boundary stdio already has.
 public final class UnixSocketChannel: MCPChannel, @unchecked Sendable {
+    /// Receives one complete line. Invoked **synchronously on this channel's queue** (the one given
+    /// to `init`), from the read source's drain — never on the caller's actor.
+    ///
+    /// The type cannot carry that rule: `MCPChannel` requires a non-`@Sendable` callback, and a
+    /// settable property's sendability must match its requirement, so this stays unannotated — and
+    /// the compiler will accept an actor-isolated closure in silence. The Swift 6 runtime will not:
+    /// it asserts the executor when the closure runs and traps, a silent SIGTRAP that took down
+    /// `swift test` with zero tests completed (`PageSessionTransportTests`). Assign
+    /// `{ @Sendable … in … }` — that detaches the closure from the enclosing actor and puts every
+    /// capture through the sendability check — and synchronise any state the handler touches; the
+    /// lock-protected inboxes in the transport tests are the shape to copy.
     public var onLine: ((String) -> Void)?
+
+    /// The connection is gone. Reached from `close()`, which can run on this channel's read queue,
+    /// on a writer's thread when `send` gives up on a stalled peer, or wherever the owner calls it.
+    /// Same contract as `onLine`: nonisolated and self-synchronising.
     public var onClose: (() -> Void)?
 
     private let fd: Int32

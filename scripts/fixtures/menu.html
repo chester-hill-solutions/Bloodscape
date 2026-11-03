@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Menu fixture — run smoke</title>
+</head>
+<body>
+  <!-- The run smoke's menu (I1a, DEC-15). A stock <details> that starts closed, so opening it is a
+       real click with a real effect — the shape FIELD-NOTES-11 §3 lost to call-per-command clients.
+       Each item's onclick writes a unique marker into the status line, which gives get_page_text
+       observable evidence of a click without needing any change/diff feature (that is FND-2, a
+       later slice). No styling: nothing here may perturb the details' stock open/closed behaviour. -->
+  <h1>Departure menu</h1>
+  <p>Five actions behind one summary. The menu starts closed; the items exist in the DOM but are
+     not visible — and not addressable — until the summary is clicked.</p>
+  <details id="menu">
+    <summary id="menu-summary">More actions</summary>
+    <button type="button" id="action-export" onclick="record('export')">Export</button>
+    <button type="button" id="action-share" onclick="record('share')">Share</button>
+    <button type="button" id="action-rename" onclick="record('rename')">Rename</button>
+    <button type="button" id="action-duplicate" onclick="record('duplicate')">Duplicate</button>
+    <button type="button" id="action-remove" onclick="record('remove')">Remove</button>
+  </details>
+  <div id="menu-status" role="status">No menu action recorded yet.</div>
+  <script>
+    function record(action) {
+      document.getElementById('menu-status').textContent = 'MENU-ACTION-RECORDED: ' + action;
+    }
+  </script>
+</body>
+</html>

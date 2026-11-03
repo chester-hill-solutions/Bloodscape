@@ -72,7 +72,18 @@ controller authorization can acquire tab ownership. No grant, endpoint, entitlem
 field is added. CLI timeout closes the client connection without retrying an action whose outcome
 is unknown; it does not assert cancellation in the engine.
 
-Tool count: 55
+Tool count: 56
+
+`run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
+the weakest capability — and every step's own requirement (including the `file:`-destination
+rule for URL-carrying steps) is resolved and checked against the session grant before any step
+dispatches, so a run can never exceed what its steps each authorize; a step needing the person's
+confirmation is refused rather than asked mid-run. Nesting a `run` step, an unknown step tool, a
+non-string step argument and an over-budget envelope are refused at validation, before any side
+effect. A step failure stops the run and is reported in-band with the completed steps;
+envelope-time problems are denied and audited like any other call. One audit row and one
+activity pair cover the whole run — the audit digests the `steps` string, never step arguments
+in the clear; per-step audit rows are a later slice.
 
 Native-control additions: `get_dialog` and `get_surfaces` require `read:page`; `handle_dialog`,
 `select_option` and `cancel_surface` require `act:page` and existing per-tab cooperation authority.
@@ -133,6 +144,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `report_activity`
 - `request_permission`
 - `restore_last_closed`
+- `run`
 - `screenshot`
 - `scroll`
 - `search_history`

@@ -40,6 +40,44 @@ final class AuditLogTests: XCTestCase {
         try String(contentsOf: url, encoding: .utf8)
     }
 
+    /// Every line of the file, decoded, in file order — the reference the tail read is compared
+    /// against. Written here rather than reusing `AuditLog.load` because a test that checks a
+    /// bounded reader against the same bounded reader proves nothing.
+    private func fullDecode(_ url: URL) throws -> [AuditEntry] {
+        let data = try Data(contentsOf: url)
+        let decoder = JSONDecoder()
+        return data.split(separator: 0x0A, omittingEmptySubsequences: true).compactMap {
+            try? decoder.decode(AuditEntry.self, from: Data($0))
+        }
+    }
+
+    /// Writes `count` well-formed audit lines directly, without going through `record`.
+    ///
+    /// The subject of the tail tests is the *reader*; 20 000 appends would spend the whole test
+    /// budget in the writer (one file open and one ISO-8601 formatter per line) and prove nothing
+    /// about loading. The bytes are exactly what `record` would write: same keys, same wire names,
+    /// ISO-8601 milliseconds.
+    private func writeSyntheticLog(lines count: Int, to url: URL) throws {
+        let digest = String(repeating: "a", count: 64)
+        var lines: [String] = []
+        lines.reserveCapacity(count)
+        for index in 0..<count {
+            lines.append(
+                "{\"timestamp\":\"2026-10-29T10:00:00.000Z\",\"transport\":\"stdio\","
+                    + "\"tool\":\"tool_\(index)\",\"argumentsDigest\":\"\(digest)\","
+                    + "\"targetIDs\":[\"tb_\(index)\"],\"outcome\":\"allowed\",\"initiator\":\"agent\"}"
+            )
+        }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: url)
+    }
+
+    private func fileSize(_ url: URL) throws -> Int {
+        try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int)
+    }
+
     // MARK: Field writes
 
     /// The `set_field` record keeps the selector and a digest, never the value. The value is page
@@ -281,6 +319,114 @@ final class AuditLogTests: XCTestCase {
             try fileText(file).split(separator: "\n").count, 5,
             "bounding on load is a view, not a prune — load must not rewrite the file"
         )
+    }
+
+    // MARK: Bounded loading — FIELD-NOTES-14 §1
+
+    /// The field defect, as a test. At 19 203 lines the loader decoded every line in order to keep
+    /// 2 000, and the decode outran a client's whole request budget while holding the main thread,
+    /// so every connect failed with "the request deadline expired" until the log was rotated.
+    ///
+    /// The assertion is on work, not on time: bytes read off disk and lines handed to the decoder.
+    /// A wall-clock bound would say nothing portable and would flake exactly when the machine is
+    /// busy — which is when the defect bites.
+    func testALargeLogCostsWorkBoundedByTheRingNotTheFile() throws {
+        let file = tempURL()
+        try writeSyntheticLog(lines: 20_000, to: file)
+        let size = try fileSize(file)
+
+        let (log, cost) = AuditLog.measuredLoad(from: file, limit: 2_000)
+
+        XCTAssertEqual(log.entries.count, 2_000)
+        XCTAssertEqual(log.entries.first?.tool, "tool_19999", "the newest line is first")
+        XCTAssertEqual(log.entries.last?.tool, "tool_18000", "the window is the newest 2 000, no more")
+        XCTAssertLessThan(
+            cost.bytesRead, size / 3,
+            "the loader must read the tail, not the file: read \(cost.bytesRead) of \(size) bytes"
+        )
+        XCTAssertLessThanOrEqual(
+            cost.linesDecoded, 2_001,
+            "decoding is bounded by the ring: \(cost.linesDecoded) lines for a \(size)-byte file"
+        )
+    }
+
+    /// The bound must not change *what* is returned. The ring is the same entries, in the same
+    /// order, that decoding the whole file and taking its tail would produce.
+    func testTheTailIsEntryForEntryWhatAFullDecodeWouldReturn() throws {
+        let file = tempURL()
+        var log = AuditLog(fileURL: file, limit: 1_000)
+        for index in 0..<300 {
+            try log.record(entry(tool: "tool_\(index)", targetIDs: ["tb_\(index)"], seconds: Double(index + 1)))
+        }
+
+        let expected = Array(try fullDecode(file).reversed().prefix(50))
+        XCTAssertEqual(expected.count, 50)
+        XCTAssertEqual(expected.first?.tool, "tool_299", "the reference itself is newest first")
+        XCTAssertEqual(
+            AuditLog.load(from: file, limit: 50).entries, expected,
+            "a tail read must be indistinguishable from a full decode's tail"
+        )
+    }
+
+    /// A torn final line is skipped when the loader reads only the tail — the path the small-file
+    /// tests never reach, because there the whole file is the tail and the torn line is simply the
+    /// last segment. Here it sits inside a window that starts at a line boundary.
+    func testATornTailIsSkippedWhenOnlyTheTailIsRead() throws {
+        let file = tempURL()
+        try writeSyntheticLog(lines: 500, to: file)
+
+        // Cut the last line short, leaving no trailing newline: the signature of a kill mid-append.
+        let handle = try FileHandle(forWritingTo: file)
+        let end = try handle.seekToEnd()
+        try handle.truncate(atOffset: end - 40)
+        try handle.close()
+
+        let reloaded = AuditLog.load(from: file, limit: 5)
+        XCTAssertEqual(
+            reloaded.entries.map(\.tool),
+            ["tool_498", "tool_497", "tool_496", "tool_495", "tool_494"],
+            "the torn line costs itself, and the window is still full"
+        )
+    }
+
+    /// The ring is loaded, never installed. A log longer than the ring must still append correctly
+    /// afterwards: the fix would be wrong if it left the host with a partially populated ring to
+    /// record into, because `record` writes the file first and the ring second and that order is
+    /// what keeps the two from disagreeing.
+    func testALogLargerThanTheRingStillRecordsAfterwards() throws {
+        let file = tempURL()
+        try writeSyntheticLog(lines: 5_000, to: file)
+        let before = try fileSize(file)
+
+        var loaded = AuditLog.load(from: file, limit: 10)
+        XCTAssertEqual(loaded.entries.count, 10)
+
+        try loaded.record(entry(tool: "after_load", targetIDs: ["tb_new"], seconds: 9_999))
+
+        XCTAssertEqual(loaded.entries.count, 10, "the ring still holds at most `limit`")
+        XCTAssertEqual(loaded.entries.first?.tool, "after_load", "the new entry is the newest")
+        XCTAssertEqual(loaded.entries.last?.tool, "tool_4991", "the oldest of the ten was trimmed")
+        XCTAssertGreaterThan(try fileSize(file), before, "the line was appended, not rewritten")
+        XCTAssertEqual(
+            try fileText(file).split(separator: "\n").count, 5_001,
+            "the file keeps everything the ring dropped"
+        )
+        XCTAssertEqual(
+            AuditLog.load(from: file, limit: 1).entries.first?.tool, "after_load",
+            "the appended line is readable by the tail read too"
+        )
+    }
+
+    func testAnEmptyFileLoadsAsEmpty() throws {
+        let file = tempURL()
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data()))
+
+        let (log, cost) = AuditLog.measuredLoad(from: file)
+        XCTAssertTrue(log.entries.isEmpty, "an empty file is an empty log, not a corrupt one")
+        XCTAssertEqual(cost.bytesRead, 0)
     }
 
     // MARK: Digest — the reason the content is not stored

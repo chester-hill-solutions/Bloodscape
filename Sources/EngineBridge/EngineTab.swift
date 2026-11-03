@@ -1049,25 +1049,39 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
     /// the document has no such node. Absent in an older report decodes as `false`, which is the same
     /// answer as "reported valid" — a report that says nothing about a scope is not a selector failure.
     public var invalidSelector: Bool
+    /// The document's mutation generation as of this read (DEC-21): a counter the page's own
+    /// `MutationObserver` increments once per child-list or text mutation batch.
+    ///
+    /// This is the one mechanism "did the page move?" has — `documentVersion` only increments on the
+    /// navigation-start edge, so an SPA re-render or an XHR row swap leaves it unchanged, which is
+    /// exactly the class this counter exists to catch. Per-document: a navigation resets it, so it is
+    /// compared for **inequality** across an action, never for magnitude. Absent in an older report
+    /// decodes as `0`, which reads as "a document that never moved" — the same additive rule
+    /// ``invalidSelector`` follows.
+    public var mutationGen: Int
 
-    public init(elements: [Element], isTruncated: Bool, invalidSelector: Bool = false) {
+    public init(elements: [Element], isTruncated: Bool, invalidSelector: Bool = false, mutationGen: Int = 0) {
         self.elements = elements
         self.isTruncated = isTruncated
         self.invalidSelector = invalidSelector
+        self.mutationGen = mutationGen
     }
 
     enum CodingKeys: String, CodingKey {
         case elements
         case isTruncated = "is_truncated"
         case invalidSelector = "invalid_selector"
+        case mutationGen = "mutation_gen"
     }
 
-    /// Hand-written so the additive `invalid_selector` key does not make an older report fatal.
+    /// Hand-written so the additive `invalid_selector` and `mutation_gen` keys do not make an older
+    /// report fatal.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         elements = try container.decode([Element].self, forKey: .elements)
         isTruncated = try container.decode(Bool.self, forKey: .isTruncated)
         invalidSelector = try container.decodeIfPresent(Bool.self, forKey: .invalidSelector) ?? false
+        mutationGen = try container.decodeIfPresent(Int.self, forKey: .mutationGen) ?? 0
     }
 }
 
