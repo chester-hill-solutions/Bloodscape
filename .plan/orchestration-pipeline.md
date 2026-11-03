@@ -539,8 +539,18 @@ execute.
 | Round | Rows | Why this pairing |
 |---|---|---|
 | 1 **complete** | `D1` (`1f67dd7`) ∥ `E1` (`12047d6`) | Different subsystems; the one shared file (`AgentSurfaceHost`) was hunk-split into two bisect-safe commits — D1's standalone state built green and the reassembled file verified byte-identical by checksum. Boundary run: **843 + 1 046 = 1 889, all green.** E1's addendum found the FN-13 §1+§4 root cause → row **FN13-7** (W2). One cosmetic residual: `doctor-smoke.sh`'s settled-count can pass while a one-shot's tail closes; if it flakes, grep for `reserved:` in that loop |
-| 2 (next) | `C3` ∥ `D2` | Only C3 adds a tool (`read_table`, 56→57) — no count collision; D2's payload edits are in different regions of the shared wire files |
-| 3 | `C2` ∥ `C1` | Only C1 adds a tool (`grep_page`, 57→58); C2 extends an existing one |
+| 2 (in flight) | `C3` **alone** | The planned `C3 ∥ D2` pairing does not survive the file map: they share **three** files (`CefInjectedScripts`, `EngineTab`, `BrowserSnapshot`). Round 1's split worked because it was one file with one hunk; three would be a botched merge waiting to happen — and C3 moves the count (56→57), so it must not race anything. `C3` also carries `RELEASE-THREAT-MODEL.md`, which is a security document and needs its own entry, not a drive-by bump |
+| 3 | `D2` | Sequential by the same argument. Every remaining W1 row touches `BrowserSnapshot` + `AgentSurfaceHost`, so the `‖` marks are slice-level only — the file-level truth is a chain |
+| 4 | `C2` | Same |
+| 5 | `C1` | Adds the last tool (57→58) |
+
+**W1 is therefore a chain, not three rounds of two.** The plan's `‖` marks described *slice*
+independence, which is real — no row depends on another's behaviour. But the orchestrator's
+parallelism rule is file-level, and at file level these five rows are a line: `BrowserSnapshot` and
+`AgentSurfaceHost` are touched by all of them, and `CefInjectedScripts`/`EngineTab` by most. Running
+them concurrently would have meant hunk-splitting three files per pair, twice, with a tool-count
+ratchet crossing both. That is more merge risk than the wall-clock saving is worth, so the chain is
+deliberate rather than a fallback.
 
 **FIELD-NOTES-14 pre-empted round 2.** Two of its four findings are the live driver's blocker, and both
 landed ahead of `C3`/`D2`:
@@ -556,7 +566,16 @@ landed ahead of `C3`/`D2`:
   briefs — the count moves at the gate only.
 - **FN14-1 — landed 2026-11-03.** `AuditLog.load` tail-reads only the newest ring and the replay runs on a dedicated serial queue, off the handshake path. The `PageChangeTests.swift` hunk was reviewed rather than waved through: its 1.2 s wall-clock ceiling flaked at 1 227 ms under the full suite because one slow page read can land after the 400 ms settle budget. The guard now allows 2 s — still far below runaway — and the replay test waits up to 5 s for its off-handshake delivery.
 
-Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after round 3: `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
+- **A suite-killing test bug, found while verifying the above (`d0daee6`).** `CLIStderrTests.pipePair()`
+  checked `pipe(2)` with a **non-fatal** `XCTAssertEqual`. When `pipe(2)` failed, the test carried on
+  with the descriptors still at their initial value and read **fd 0** — the runner's stdin, which never
+  reaches EOF. A test that hangs is worse than one that fails: it reports nothing, burns the gate's
+  budget, and holds SwiftPM's build lock, so it blocks every other build too. Independently confirmed —
+  the FN14-1 agent hit it three times and had to skip the test by name to get a run through. The helper
+  now skips on `pipe(2)` failure and on a pipe landing on a standard descriptor (which means the
+  runner's stdio is closed, and closing it here would take the harness's channel, not the test's).
+
+Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after the last row (`C1`): `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
 
 I1a first because FND-1's smoke needs a page. FND-1 before FND-2 because the diff envelope rides the
 `run` result. G1 last because it touches the same `MCPServer`/`MCPToolWire` as FND-2's envelope.
