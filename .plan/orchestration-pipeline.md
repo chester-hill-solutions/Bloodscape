@@ -496,9 +496,10 @@ execute.
 - **BL-2** — landed, reviewed, committed (`b3f324a`): matching was genuinely broken cross-spelling (a legacy punycode rule silently stopped blocking the unicode spelling); `normalisedHost` now owns the canonical form. The 4.3 s "slow test" was XCTest's first-failure machinery.
 - **FND-1 integration debt found by BL-1, both fixed and committed**: `run` has no controller verb by design — its own category in `AgentVerbSurfaceTests` (`31e1941`); three test hosts silently shared `$TMPDIR/crab-501.sock` via the 104-byte `sockaddr_un` fallback (`7d97db4`).
 - **The full suite is green for the first time**: 826 XCTest + 1 004 swift-testing = **1 830 executed, 0 failures** — executor trap, IDN regression, verb map and socket flake all cleared.
-- **FND-2** — **landed 2026-11-02** (envelope + mutation generation + diff on the whitelist; `PageChangeTests`, `CefMutationGenerationTests`, `ToolOutputTests`).
-- **G1** — next; shares `MCPServer`/`MCPToolWire`/`AgentSurfaceHost`.
-- **Gate G0** — after G1: dedicated `dist/CrabScape-Run.app` build, `check.sh` green, README's documented count set to the executed total (1 857 after FND-2), `run-smoke.sh` output pasted as the demo.
+- **FND-2** — **landed 2026-11-02** (envelope + mutation generation + diff on the whitelist; `PageChangeTests`, `CefMutationGenerationTests`, `ToolOutputTests`); committed in `bfba383` by the repo owner mid-flight — content verified against the tree by the orchestrator. Menu-fixture `change` measured **444 B** against the 2 kB stop; the no-`attributes` trap and the `typeof` guard verified in code, each test-pinned. Accepted deliberately: `verified:"none"` covers *not asked / reads failed / nothing moved*, distinguished by `evidence` — naming "nothing moved" is **B5's** job, which is the wave structure absorbing it. Scope handoffs: `mutation_gen` rides only the element-handles report (**C2/C3** extend it); `summary`/`full` identical and honest about it (**B2** gives `full` meaning); `call_id` not yet on the audit entry (**A3/G2**).
+- **G1** — in flight (typed errors; the **last W0 row**).
+- **Known flake (recorded, not fixed)**: `AgentStatusTests.testCLIEndsAStalledCall…` failed once under full-suite CPU contention (15 s vs its 30 s deadline); passes isolated and every subsequent run. Watch it at the gate.
+- **Gate G0** — after G1: dedicated `dist/CrabScape-Run.app` build, `check.sh` green, README's documented count set to the executed total (1 857 + G1's additions), `run-smoke.sh` output pasted as the demo.
 
 I1a first because FND-1's smoke needs a page. FND-1 before FND-2 because the diff envelope rides the
 `run` result. G1 last because it touches the same `MCPServer`/`MCPToolWire` as FND-2's envelope.
