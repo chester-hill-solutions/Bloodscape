@@ -145,6 +145,48 @@ final class FilterListTests: XCTestCase {
         XCTAssertTrue(list(.host("tracker.com.")).shouldBlock(host: "tracker.com"))
     }
 
+    // MARK: IDN host spellings
+
+    /// `normalisedHost` owns the canonical spelling of a Unicode host rather than inheriting
+    /// whatever `URL`'s parser currently emits, because that spelling has already changed once
+    /// between toolchains (punycode, then percent-encoding). Every spelling of the same name
+    /// must fold to the same punycode form — a published IDNA constant, not a property of this
+    /// OS — or a rule and a URL spelled differently never meet.
+    func testEverySpellingOfAUnicodeHostFoldsToTheSamePunycodeForm() {
+        for spelling in [
+            "bücher.example",        // what a person types
+            "BÜCHER.EXAMPLE",        // …in any case
+            "b%C3%BCcher.example",   // what this toolchain's URL.host() reports
+            "b%c3%bccher.example",   // …lowercased, as the settings boundary stores it
+            "xn--bcher-kva.example", // what an older toolchain reported and stored on disk
+            "XN--BCHER-KVA.EXAMPLE", // …in any case
+            "bücher.example.",       // trailing DNS root dot
+        ] {
+            XCTAssertEqual(FilterList.normalisedHost(spelling), "xn--bcher-kva.example",
+                           "\(spelling) must fold to the one canonical form")
+        }
+    }
+
+    /// The encoder follows RFC 3492 for labels beyond the one the other tests use, including
+    /// a label with no basic code points at all (`日本語`), where the output carries no `-`.
+    func testPunycodeEncodingFollowsRFC3492ForKnownLabels() {
+        XCTAssertEqual(FilterList.normalisedHost("münchen.example"), "xn--mnchen-3ya.example")
+        XCTAssertEqual(FilterList.normalisedHost("café.example"), "xn--caf-dma.example")
+        XCTAssertEqual(FilterList.normalisedHost("日本語.example"), "xn--wgv71a119e.example")
+        // Only the non-ASCII label is encoded; the rest of the name is untouched.
+        XCTAssertEqual(FilterList.normalisedHost("ads.bücher.example"), "ads.xn--bcher-kva.example")
+    }
+
+    /// Percent-escapes that do not decode to UTF-8 are kept as written rather than guessed at:
+    /// the result simply matches nothing, which is the safe direction. And a `%` that is not an
+    /// escape at all — an IPv6 zone identifier — passes through untouched.
+    func testUndecodableAndNonEscapePercentSignsAreKeptAsWritten() {
+        XCTAssertEqual(FilterList.normalisedHost("a%FFb.example"), "a%ffb.example")
+        XCTAssertEqual(FilterList.normalisedHost("fe80::1%en0"), "fe80::1%en0")
+        // A decoded space is rejected exactly like a literal one: it is not a host.
+        XCTAssertNil(FilterList.normalisedHost("a%20b.example"))
+    }
+
     // MARK: Ports and userinfo
 
     func testPortsAndUserinfoAreIgnored() {

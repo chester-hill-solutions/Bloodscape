@@ -667,10 +667,26 @@ The peer identity comes from the **accepted descriptor** (`getsockopt(SOL_LOCAL,
 reclaim decision safe.
 
 A **missing or unreadable status file is `status_unavailable`, not "no client"** — an older build
-must not be reported as healthy. The writer socket serves up to four clients at once; a client below
-that cap is normal, and `doctor` reports it as healthy with `clients: N/4`. At capacity, the next
-connection is closed immediately and the status record lets `crab` (and `crab-mcp`) name every client,
-the capacity and the repair instead of a generic "connection closed".
+must not be reported as healthy. The writer socket serves four **harness** slots plus one reserved
+one-shot CLI slot. A client below the harness cap is normal, and `doctor` reports it as healthy with
+`clients: N/4`; the denominator stays 4 because the reservation changes the *meaning* of "4/4", not
+the number. When the four harness slots are held, the next connection is not refused but
+**provisionally accepted**: the only thing that identifies a one-shot CLI call is the name it sends
+at `initialize`, which does not exist at `accept`, and the kernel cannot help — `crab` is one binary
+for `exec`, `repl` and `tools`. At `initialize` a one-shot name (`crab exec`, `crab tools`,
+`crab run`) is confirmed as the reserved slot; anything else — a repl, a harness, a lying name — is
+closed inside the handshake, before it can call a tool. A connection that never completes its
+handshake holds the reservation until it leaves, but it is inert: calls on an uninitialized session
+are refused, so it can cost the reserved slot, never a harness one.
+
+That is why "full" has two states, and the record names both. **Harness slots full but the reserved
+slot free** is not contention: `clients: 4/4` with `reserved: free — a one-shot CLI call may still
+connect`, and `doctor` stays healthy, because the call a person is about to make will not be
+refused. **Truly full** — the reserved slot taken too — is the only state that refuses every further
+connection; then the next connection is closed immediately at `accept`, and the status record lets
+`crab` (and `crab-mcp`) name every client, the capacity and the repair instead of a generic
+"connection closed". A record from a build without the reservation (`stdio_reserved_capacity: 0`)
+keeps the old meaning: four full is full.
 
 `crab-mcp` also names the capacity when its startup connection is refused, and exits with code 2.
 It checks the host PID/start time, socket path and the capacity before trusting the record;
@@ -696,8 +712,11 @@ one options array, not six malformed arguments. Single and double quotes both wo
 escapes a quote; `key=""` is an empty value rather than a missing one.
 
 `crab status [--json]` is the compact form of the same file reads: health, browser pid and start age,
-socket path/mode, the clients and readers with their counts (`clients: 2/4`), the app build and tool
-count when the record publishes them, CDP address/port, and a repair line only when unhealthy. It
+socket path/mode, the clients and readers with their counts (`clients: 2/4`), the reserved one-shot
+slot named on its own line when a one-shot call holds it — `clients: 4/4` plus `reserved: crab exec`
+is five connections and four harness slots, which is why the reserved client is counted separately —
+the app build and tool count when the record publishes them, CDP address/port, and a repair line only
+when unhealthy. It
 never opens the socket, so it is safe while a repl owns a slot, and it uses the same `0/1/2/3` exit
 codes as `doctor`. `doctor` remains the diagnostic report; `status` is the question asked first.
 When the app's tool digest differs from the catalogue this `crab` was built from — or the record
@@ -726,7 +745,8 @@ input. A read-only write is refused before it can claim a tab.
 
 ### The read-only observer socket
 
-The writer socket serves **up to four** clients, each its own session; beside it the host binds
+The writer socket serves **up to four** harness clients, each its own session, plus the reserved
+one-shot CLI slot above; beside it the host binds
 `agent.sock.read`, published as `readOnlySocketPath` in `agent-surface.json` (mode `0600`, up to four
 observers). A read-only session is fixed at accept to `read:sidebar` + `read:page` and holds none of
 the mutating capabilities, so `crab exec --read-only list_tabs` and `crab repl --read-only` can inspect
@@ -738,7 +758,9 @@ The separation is a property of the socket, not a flag the client sends: the wri
 not accept a read-only flag, and a read-only session never merges person approvals into its grant.
 
 `crab doctor [--json]` reads discovery and status **without connecting**, so it never takes a slot it
-diagnoses. Exit codes: `0` healthy, `1` no live browser, `2` socket unavailable **or at capacity**, `3`
+diagnoses. Exit codes: `0` healthy, `1` no live browser, `2` socket unavailable **or truly full**
+(every harness slot and the reserved one-shot slot taken; harness slots alone are healthy, because a
+one-shot CLI call still fits), `3`
 status missing/stale but the browser live. `crab doctor --reclaim [--yes] [--all | --pid <pid>]` signals
 only kernel-confirmed `crab`/`crab-mcp` clients, never the browser and never an unconfirmed pid. With one
 writer attached a bare `--reclaim` is enough; with several, `--all` or `--pid` is required so a person

@@ -113,6 +113,39 @@ final class CLIArgumentsTests: XCTestCase {
         XCTAssertEqual(CLIArguments.parse(["exec", "--json"]), .failure(.missingTool))
     }
 
+    /// `run` takes its step JSON as one flag value — the argument a shell is worst at — or as `-`
+    /// for stdin, which the executable resolves so the parser stays pure.
+    func testRunParsesItsStepsAndTheJSONFlag() {
+        let steps = #"[{"tool":"list_tabs","arguments":{}}]"#
+        XCTAssertEqual(
+            CLIArguments.parse(["run", "--steps", steps]),
+            .success(.run(steps: steps, json: false))
+        )
+        XCTAssertEqual(
+            CLIArguments.parse(["run", "--steps", "-", "--json"]),
+            .success(.run(steps: "-", json: true))
+        )
+        XCTAssertEqual(
+            CLIArguments.parse(["run", "--json", "--steps", steps]),
+            .success(.run(steps: steps, json: true))
+        )
+    }
+
+    func testRunRefusesAMissingStepsValueAndUnknownFlags() {
+        XCTAssertEqual(CLIArguments.parse(["run"]), .failure(.missingValue("--steps")))
+        XCTAssertEqual(CLIArguments.parse(["run", "--json"]), .failure(.missingValue("--steps")))
+        XCTAssertEqual(CLIArguments.parse(["run", "--steps"]), .failure(.missingValue("--steps")))
+        XCTAssertEqual(
+            CLIArguments.parse(["run", "--steps", "[]", "--read-only"]),
+            .failure(.unexpectedFlag("--read-only"))
+        )
+        XCTAssertEqual(
+            CLIArguments.parse(["run", "steps", "[]"]),
+            .failure(.unexpectedFlag("steps")),
+            "the steps are a flag value, not a positional — a positional would invite half a JSON document on the command line"
+        )
+    }
+
     func testToolsAndRepl() {
         XCTAssertEqual(CLIArguments.parse(["tools"]), .success(.tools(json: false)))
         XCTAssertEqual(CLIArguments.parse(["tools", "--json"]), .success(.tools(json: true)))

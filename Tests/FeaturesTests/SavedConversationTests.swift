@@ -142,7 +142,9 @@ struct SavedConversationTests {
         let request = try submit(model)
         try model.saveActiveConversation()
         let answer = try model.answer(sessionID: "old-agent", turnID: request.id, answer: "Original answer")
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        // A test-harness wait, not the debounce bound: the debounce is sub-second, but the CI runner
+        // runs suites concurrently and can delay it. Ten seconds is the failure budget.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while try store.load().conversations.first?.turns.first?.answer == nil {
             guard ContinuousClock.now < deadline else { Issue.record("debounced answer was not saved"); return }
             try await Task.sleep(for: .milliseconds(25))

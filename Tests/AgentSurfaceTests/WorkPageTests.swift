@@ -135,6 +135,14 @@ struct WorkPageTests {
         let response = try MCPResponse.decode(try #require(capture.lines.first))
         guard case .object(let result)? = response.result else { Issue.record("Missing refusal"); return }
         #expect(result["isError"] == .bool(true))
+        // G1: the backstop's refusal is itself classified. The call was fine and the reply was too
+        // big, so the code says which of the two happened and the retryable says the honest thing:
+        // a narrower ask on the same session can succeed.
+        guard case .object(let structured)? = result["structuredContent"] else {
+            Issue.record("Missing backstop classification"); return
+        }
+        #expect(structured["code"] == .string("reply_too_large"))
+        #expect(structured["retryable"] == .bool(true))
         #expect(capture.lines[0].utf8.count + 1 <= MCPToolWire.maximumMessageBytes)
         server.receive(#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, from: capture)
         #expect(try MCPResponse.decode(capture.lines[1]).id == .int(2))

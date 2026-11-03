@@ -87,12 +87,19 @@ code=$?
 [ "$code" -eq 0 ] || { cat "$SCRATCH/doctor-held.txt"; fail "doctor with a client exited $code, expected 0"; }
 # The one-shot `exec` above may still be closing when the next status snapshot is taken. Wait for
 # the settled count rather than asserting a moment of eventual consistency.
+#
+# `clients:` alone is not enough any more. The reserved one-shot slot is deliberately **not** part of
+# that count — it changes the meaning of `4/4`, not the number — so a closing `crab exec` shows as
+# `clients: 1/4` (the repl) *plus* a `reserved:` line naming it. Waiting only on the count would call
+# that settled while the slot is still held, and the reclaim step below would then race the tail.
+# Settled means: the count is right, the repl is named, and nothing holds the reservation.
 settled=1
 for _ in $(seq 1 20); do
     "$CRAB" doctor >"$SCRATCH/doctor-held.txt" 2>&1
     code=$?
     if [ "$code" -eq 0 ] && grep -q "clients:    1/4" "$SCRATCH/doctor-held.txt" \
-       && grep -q "crab repl" "$SCRATCH/doctor-held.txt"; then
+       && grep -q "crab repl" "$SCRATCH/doctor-held.txt" \
+       && ! grep -q "reserved:  .* — the one-shot CLI slot" "$SCRATCH/doctor-held.txt"; then
         settled=0
         break
     fi

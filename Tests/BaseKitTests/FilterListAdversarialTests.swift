@@ -65,8 +65,8 @@ final class FilterListAdversarialTests: XCTestCase {
     /// over-block, reachable in one keystroke from the field the user is told is for "hosts to
     /// block". `normaliseHost` has no public-suffix awareness at all.
     ///
-    /// FLAG: an IDN entry is also accepted here; see the IDN test below for why that entry then
-    /// silently never fires.
+    /// (An IDN entry is accepted here too; the matcher canonicalises it to punycode, so it fires
+    /// like any other entry — see the IDN section below.)
     func testBarePublicSuffixReachability() {
         // A bare TLD is refused by the settings validator…
         XCTAssertNil(BrowserSettings.normaliseHost("com"))
@@ -215,27 +215,51 @@ final class FilterListAdversarialTests: XCTestCase {
 
     // MARK: IDN / punycode
 
-    /// Foundation IDNA-encodes a Unicode host in a URL to punycode before `host()` ever sees it.
+    /// One blocklist entry must cover one site, however that site's name is spelled.
     ///
-    /// This test originally pinned a **defect**: a user who typed an IDN into the settings field
-    /// stored the Unicode spelling while the matcher was handed the punycode spelling, so the rule
-    /// could never fire — an accepted entry that silently did nothing. The stored spelling is now
-    /// converted to punycode at the settings boundary, so the assertion below is inverted: the
-    /// entry is stored in the spelling the matcher sees, and therefore actually blocks.
-    /// (Rewritten by the integrator when the behaviour was deliberately fixed, not because the
-    /// original observation was wrong.)
-    func testUnicodeBlocklistEntryIsStoredInPunycodeSoItMatches() {
+    /// This test has pinned two defects in turn. The original: a Unicode entry was stored in
+    /// Unicode while the matcher was handed punycode, so the entry never fired; the integrator
+    /// fixed that at the settings boundary by round-tripping through `URL`. Then a toolchain
+    /// change moved the goalposts: `URL.host()` stopped reporting punycode
+    /// (`xn--bcher-kva.example`) and started reporting percent-encoding (`b%C3%BCcher.example`),
+    /// while a URL whose host is *typed* in punycode still reports punycode — so rules stored
+    /// by older builds, and any rule checked against a differently-spelled URL, silently
+    /// stopped matching again. The durable fix was to stop inheriting the parser's spelling
+    /// altogether: `FilterList.normalisedHost` now defines the canonical form (punycode) and
+    /// folds every spelling of a name into it, on both the rule side and the URL side.
+    /// (Rewritten again for that fix; the observations it pinned were real each time.)
+    func testAUnicodeEntryBlocksEverySpellingOfTheSameSite() throws {
         let idn = url("https://bücher.example/")
-        XCTAssertEqual(idn.host(), "xn--bcher-kva.example", "premise: Foundation punycodes the host")
+        // What is stable across toolchains is not the spelling but the fact of encoding:
+        // whatever the parser reports for a Unicode host is ASCII, never the raw Unicode the
+        // person typed. Which ASCII spelling it is, is exactly the thing not worth asserting.
+        let reported = try XCTUnwrap(idn.host())
+        XCTAssertTrue(reported.allSatisfy(\.isASCII), "premise: the parser encodes IDN hosts")
 
         var settings = BrowserSettings()
-        XCTAssertTrue(settings.addBlockedHost("bücher.example"), "the Unicode entry is accepted…")
-        XCTAssertEqual(settings.additionalBlockedHosts, ["xn--bcher-kva.example"],
-                       "…and stored in the spelling the matcher is handed")
+        XCTAssertTrue(settings.addBlockedHost("bücher.example"))
+        let filter = FilterList(rules: settings.additionalBlockedHosts
+            .compactMap(BrowserSettings.normaliseHost)
+            .map { FilterRule(kind: .hostSuffix($0)) })
 
-        let rule = FilterList(rules: [FilterRule(kind: .hostSuffix("xn--bcher-kva.example"))])
-        XCTAssertTrue(rule.shouldBlock(idn), "…so it actually blocks")
-        XCTAssertTrue(rule.shouldBlock(url("https://ads.bücher.example/")))
+        XCTAssertTrue(filter.shouldBlock(idn), "the Unicode spelling of the navigation")
+        XCTAssertTrue(filter.shouldBlock(url("https://ads.bücher.example/")))
+        XCTAssertTrue(filter.shouldBlock(url("https://xn--bcher-kva.example/")),
+                      "the punycode spelling of the same DNS name")
+        XCTAssertTrue(filter.shouldBlock(url("https://ads.xn--bcher-kva.example/")))
+
+        // The pairings that broke with the toolchain change. A rule stored by an older build
+        // in the punycode spelling, against a navigation spelled in Unicode…
+        let legacy = FilterList(rules: [FilterRule(kind: .hostSuffix("xn--bcher-kva.example"))])
+        XCTAssertTrue(legacy.shouldBlock(idn), "a punycode rule still blocks a Unicode URL")
+        XCTAssertTrue(legacy.shouldBlock(url("https://ads.bücher.example/")))
+        // …and a raw-Unicode rule — inert in every earlier version, because no URL host ever
+        // arrived in that spelling — now fires too.
+        let unicode = FilterList(rules: [FilterRule(kind: .hostSuffix("bücher.example"))])
+        XCTAssertTrue(unicode.shouldBlock(idn))
+        XCTAssertTrue(unicode.shouldBlock(url("https://xn--bcher-kva.example/")))
+
+        XCTAssertFalse(filter.shouldBlock(url("https://example.com/")), "no other site is affected")
     }
 
     func testPunycodeHostsMatchNormally() {
@@ -266,6 +290,16 @@ final class FilterListAdversarialTests: XCTestCase {
         let full = url("https://[2001:db8::1]/")
         XCTAssertEqual(full.host(), "2001:db8::1")
         XCTAssertFalse(filter.shouldBlock(full))
+
+        // A `%` in a host is an IPv6 zone identifier, not the start of a percent escape (the
+        // parser reports the zone percent-encoded as `%25`). It must survive normalisation —
+        // kept as written when the escape is malformed, decoded back to a bare `%` when it is
+        // `%25` — and the address must stay unblockable either way.
+        XCTAssertEqual(url("http://[fe80::1%25en0]/x").host(), "fe80::1%25en0",
+                       "premise: the parser keeps the zone percent-encoded")
+        XCTAssertFalse(filter.shouldBlock(url("http://[fe80::1%25en0]/x")))
+        XCTAssertFalse(filter.shouldBlock(host: "fe80::1%en0"))
+        XCTAssertFalse(filter.shouldBlock(host: "fe80::1%25en0"))
     }
 
     /// The bracketed-with-port host *string* is not recognised as an IP literal, because the

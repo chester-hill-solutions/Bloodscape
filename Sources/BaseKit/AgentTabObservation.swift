@@ -89,11 +89,24 @@ public struct AgentPaneWidthResult: Sendable, Equatable {
     public var itemID: SidebarItemID
     public var paneID: PaneID
     public var widthMode: PaneWidthMode
+    /// The custom viewport width now stored beside the mode, or `nil` when the preset governs.
+    ///
+    /// Carried **absent** on the wire rather than as `0` — the `share` convention, for the same
+    /// reason: a missing key means "the preset governs", and a zero would read as a width. The
+    /// result reports what was actually stored, which the refusal at both argument gates
+    /// (320…2400) makes equal to what was asked.
+    public var customWidth: Double?
 
-    public init(itemID: SidebarItemID, paneID: PaneID, widthMode: PaneWidthMode) {
+    public init(
+        itemID: SidebarItemID,
+        paneID: PaneID,
+        widthMode: PaneWidthMode,
+        customWidth: Double? = nil
+    ) {
         self.itemID = itemID
         self.paneID = paneID
         self.widthMode = widthMode
+        self.customWidth = customWidth
     }
 }
 

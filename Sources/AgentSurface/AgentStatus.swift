@@ -257,8 +257,20 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     public var stdioClient: StdioClient?
     /// The first read-only observer, for the same compatibility reason.
     public var readOnlyClient: StdioClient?
+    /// The one-shot CLI call occupying the writer socket's **reserved** slot (DEC-28), when one is
+    /// attached — `crab exec`, `crab tools` or `crab run`, confirmed at `initialize`. It is not one
+    /// of the four harness slots and is not counted in ``stdioClients``: `clients: n/4` keeps
+    /// meaning "the harness slots", and this field is how a reader names the reservation without
+    /// arithmetic that would make four clients look like five. `nil` while the slot is free.
+    public var reservedStdioClient: StdioClient?
     /// The caps the host enforces on each socket, so `crab status` can say `2/4` rather than guess.
     public var stdioCapacity: Int
+    /// Whether the writer socket's reserved one-shot slot exists in the build that wrote this
+    /// record: `1` from any host with the reservation, `0` (the decode default) from an older
+    /// build whose four slots were the whole socket. The distinction is load-bearing: a reader
+    /// must not say "a one-shot call still fits" about a host that has no such slot, so an older
+    /// record keeps the old capacity meaning everywhere.
+    public var stdioReservedCapacity: Int
     public var readOnlyCapacity: Int
     public var http: HTTP
     public var cdp: CDP
@@ -273,8 +285,10 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         stdioClient: StdioClient? = nil,
         readOnlyClient: StdioClient? = nil,
         stdioClients: [StdioClient] = [],
+        reservedStdioClient: StdioClient? = nil,
         readOnlyClients: [StdioClient] = [],
         stdioCapacity: Int = 4,
+        stdioReservedCapacity: Int = 0,
         readOnlyCapacity: Int = 4,
         http: HTTP,
         cdp: CDP,
@@ -289,15 +303,37 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         self.readOnlyClients = readers
         self.stdioClient = writers.first
         self.readOnlyClient = readers.first
+        self.reservedStdioClient = reservedStdioClient
         self.stdioCapacity = max(1, stdioCapacity)
+        self.stdioReservedCapacity = max(0, stdioReservedCapacity)
         self.readOnlyCapacity = max(1, readOnlyCapacity)
         self.http = http
         self.cdp = cdp
         self.build = build
     }
 
-    /// Whether the writer socket would refuse another client.
-    public var isAtStdioCapacity: Bool { stdioClients.count >= stdioCapacity }
+    /// Whether the writer socket would refuse **every** further client — the state a refusal and a
+    /// `contended` diagnosis are allowed to claim: the harness slots are full **and** the reserved
+    /// one-shot slot is taken.
+    ///
+    /// This is deliberately not "the harness slots are full". A one-shot CLI call still fits in
+    /// exactly that state (DEC-28), so the old meaning produced the two field failures this row
+    /// exists to fix: `crab status` reporting `contended` while `crab exec` succeeds, and a client
+    /// printing "close one or reclaim" for a call that would work. A record from a build with no
+    /// reserved slot (`stdioReservedCapacity == 0`) keeps the old meaning — full is full.
+    public var isAtStdioCapacity: Bool {
+        guard stdioClients.count >= stdioCapacity else { return false }
+        guard stdioReservedCapacity > 0 else { return true }
+        return reservedStdioClient != nil
+    }
+
+    /// The state the old cap could not name: every harness slot is held, **and** a one-shot CLI
+    /// call (`crab exec`, `crab tools`, `crab run`) may still connect through the reserved slot.
+    /// What `crab status` says instead of `contended`, so a person staring at `4/4` knows the
+    /// one-shot call they are about to make will not be refused.
+    public var oneShotCLIStillFits: Bool {
+        stdioReservedCapacity > 0 && reservedStdioClient == nil && stdioClients.count >= stdioCapacity
+    }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -307,7 +343,9 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         case readOnlyClients = "read_only_clients"
         case stdioClient = "stdio_client"
         case readOnlyClient = "read_only_client"
+        case reservedStdioClient = "reserved_stdio_client"
         case stdioCapacity = "stdio_capacity"
+        case stdioReservedCapacity = "stdio_reserved_capacity"
         case readOnlyCapacity = "read_only_capacity"
         case http
         case cdp
@@ -330,7 +368,13 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         readOnlyClients = readers ?? [legacyReader].compactMap { $0 }
         stdioClient = stdioClients.first
         readOnlyClient = readOnlyClients.first
+        // Both reservation keys default the way an older record means them: no reserved client,
+        // and a build whose four slots were the whole socket. `0` here is what keeps
+        // `isAtStdioCapacity` honest for an older host — "still fits" must never be claimed about
+        // a build that has no reserved slot to fit into.
+        reservedStdioClient = try container.decodeIfPresent(StdioClient.self, forKey: .reservedStdioClient)
         stdioCapacity = max(1, try container.decodeIfPresent(Int.self, forKey: .stdioCapacity) ?? 4)
+        stdioReservedCapacity = max(0, try container.decodeIfPresent(Int.self, forKey: .stdioReservedCapacity) ?? 0)
         readOnlyCapacity = max(1, try container.decodeIfPresent(Int.self, forKey: .readOnlyCapacity) ?? 4)
         http = try container.decodeIfPresent(HTTP.self, forKey: .http)
             ?? HTTP(listening: false, port: 0, sessions: [])
@@ -448,9 +492,12 @@ public struct AgentStatus: Codable, Sendable, Equatable {
 
     // MARK: Refusal and reclaim
 
-    /// The message a client should see when the **writer socket is at capacity**.
+    /// The message a client should see when the writer socket is **truly full** — every harness
+    /// slot held and the reserved one-shot slot taken (``isAtStdioCapacity``).
     ///
-    /// Returns `nil` when there is room, or when the record does not belong to the browser the caller
+    /// Returns `nil` when there is room — including the "harness slots full but a one-shot CLI call
+    /// still fits" state, which is room for exactly that call and must not print a "close one or
+    /// reclaim" instruction for it — or when the record does not belong to the browser the caller
     /// found — a stale snapshot must never accuse a process that is not holding *this* socket.
     public func capacityRefusalMessage(
         socketPath: String,
@@ -459,10 +506,15 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     ) -> String? {
         guard isAtStdioCapacity else { return nil }
         if let expectedHostPID, host.pid != expectedHostPID { return nil }
+        // The reservation exists in this record and the socket is truly full, so the reserved slot
+        // is held; naming it is what separates this refusal from the harness-slots-full state.
+        let reservedHeld = stdioReservedCapacity > 0 && reservedStdioClient != nil
         var lines: [String] = [
-            "the browser already serves \(stdioClients.count) agents (capacity \(stdioCapacity)):"
+            "the browser already serves \(stdioClients.count) agents (capacity \(stdioCapacity))"
+                + (reservedHeld ? ", and the reserved one-shot slot is taken" : "")
+                + ":"
         ]
-        for client in stdioClients {
+        for client in stdioClients + [reservedStdioClient].compactMap({ $0 }) {
             let name = client.name.map { AgentStatus.displayName($0) } ?? "an unnamed client"
             let pidText = client.peerPid.map { "pid \($0)" } ?? "pid unknown"
             var detail = "  \(name), \(pidText), connected \(AgentStatus.displayDate(client.connectedAt))"
@@ -471,6 +523,9 @@ public struct AgentStatus: Codable, Sendable, Equatable {
                 detail += "; last request \(AgentStatus.displayDate(last))"
             }
             lines.append(detail)
+        }
+        if reservedHeld {
+            lines.append("  Truly full: no further connection — one-shot or harness — fits until one of these leaves.")
         }
         lines.append("  socket \(socketPath)")
         lines.append("  Close one, attach with `--read-only`, or reclaim with "
@@ -482,8 +537,12 @@ public struct AgentStatus: Codable, Sendable, Equatable {
     /// kernel-reported, must not be the caller, must not be the browser, and the executable must be a
     /// confirmed `crab` or `crab-mcp`. A record written by a build that could not read the executable
     /// is not enough to kill a process on.
+    ///
+    /// The reserved one-shot client is included: it is a real holder, and FIELD-NOTES-13 §4 is what
+    /// happens when a one-shot entry cannot be cleared — a wedged reservation must be reclaimable
+    /// like any other slot.
     public func reclaimTargets(callerPID: Int32 = getpid()) -> [AgentReclaimTarget] {
-        stdioClients.compactMap { client in
+        (stdioClients + [reservedStdioClient].compactMap { $0 }).compactMap { client in
             guard let pid = client.peerPid else { return nil }
             let executable = client.peerExecutable
             let base = executable.map { URL(fileURLWithPath: $0).lastPathComponent }

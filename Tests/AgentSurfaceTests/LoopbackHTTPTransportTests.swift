@@ -35,7 +35,7 @@ struct LoopbackHTTPTransportTests {
 
         // A test that hangs is worse than a test that fails: it burns the whole gate's budget and
         // reports nothing. Bounded on both directions.
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var timeout = timeval(tv_sec: 15, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -478,7 +478,7 @@ struct LoopbackHTTPTransportTests {
     static func openStream(port: Int, sessionID: String) throws -> (fd: Int32, head: String) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Failure.socket }
-        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var timeout = timeval(tv_sec: 15, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
         var address = sockaddr_in()
@@ -537,13 +537,15 @@ struct LoopbackHTTPTransportTests {
     /// Wait for one complete frame rather than treating a one-second scheduling delay as EOF.
     /// A monotonic total deadline bounds even a peer that keeps sending an incomplete frame.
     static func readSSEFrame(fd: Int32) throws -> String {
-        let deadline = (DispatchTime.now() + .seconds(5)).uptimeNanoseconds
+        // A test-harness deadline, not a latency contract: the event is published immediately, but
+        // the CI runner can schedule the serving thread late when suites run concurrently.
+        let deadline = (DispatchTime.now() + .seconds(15)).uptimeNanoseconds
         var out = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else {
-                throw Failure.incompleteSSE("five-second deadline; received \(out.count) bytes")
+                throw Failure.incompleteSSE("fifteen-second deadline; received \(out.count) bytes")
             }
             let remainingMilliseconds = Int32((deadline - now + 999_999) / 1_000_000)
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)

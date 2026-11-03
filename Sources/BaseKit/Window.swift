@@ -74,6 +74,20 @@ public struct ContentPane: Identifiable, Sendable, Codable, Equatable {
     /// point is to put a fixed-width pane next to a contained one.
     public var widthMode: PaneWidthMode
 
+    /// A custom viewport width in points that overrides the preset for rendering, or `nil` to
+    /// render the preset.
+    ///
+    /// Beside ``widthMode`` rather than inside it, because the mode is a closed set the person's
+    /// commands walk and whose raw value is the persisted spelling — a fifth `.custom` case would
+    /// still need the number next to it. The mode stays what the pane falls back to: `nil` *means*
+    /// "use the preset", and choosing a preset clears the override, so the toolbar's four choices
+    /// and a pane the agent never touched are exactly as they were. Written only by the agent's
+    /// `set_pane_width` (`width_px`), which has already refused anything outside 320…2400.
+    ///
+    /// Decoded with `decodeIfPresent` and encoded **absent** when `nil` — the `share` convention,
+    /// for the same reason: a missing key must not read as a width of zero.
+    public var customWidth: Double?
+
     /// Legacy flat-layout weight, with `nil` meaning equal weight. Retained for migration and
     /// wire compatibility. Once a space has a nested ``Space/paneLayout``, each split's fraction
     /// controls placement; the legacy weight does not describe a pane's area in that tree.
@@ -84,12 +98,26 @@ public struct ContentPane: Identifiable, Sendable, Codable, Equatable {
         id: PaneID = .mint(),
         itemID: SidebarItemID,
         widthMode: PaneWidthMode = .contain,
+        customWidth: Double? = nil,
         share: Double? = nil
     ) {
         self.id = id
         self.itemID = itemID
         self.widthMode = widthMode
+        self.customWidth = customWidth
         self.share = share
+    }
+
+    /// The viewport width this pane actually renders its page at, in points: the custom override
+    /// when one is set, otherwise the preset's own width.
+    ///
+    /// The **only** input to rendering, so that "how wide is this pane" has one answer. A renderer
+    /// that read ``PaneWidthMode/fixedWidth`` directly would compile clean and silently ignore the
+    /// override — the mode answers what the *preset* renders, not what the pane does — which is
+    /// why the accessor exists rather than letting callers re-derive it. `nil` means contain: the
+    /// page's viewport *is* the pane.
+    public var viewportWidth: Double? {
+        customWidth ?? widthMode.fixedWidth
     }
 
     /// Decoded by hand so a pane with no recorded width or share is still valid rather than corrupt.
@@ -101,11 +129,17 @@ public struct ContentPane: Identifiable, Sendable, Codable, Equatable {
     /// divided any other way. Making either non-optional would mean a *second* schema bump for a
     /// value with an obviously correct default, which is the ceremony `WorkspaceSchema` reserves
     /// its versions against.
+    ///
+    /// `customWidth` is the v7 exception to that logic, and decodes `nil` for a different reason:
+    /// a v6 file predates the field, so an absent key is the *only* honest reading — and v7 exists
+    /// (see `migrateV6`) precisely so an older build refuses the file instead of rewriting it
+    /// without the key.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(PaneID.self, forKey: .id)
         itemID = try container.decode(SidebarItemID.self, forKey: .itemID)
         widthMode = try container.decodeIfPresent(PaneWidthMode.self, forKey: .widthMode) ?? .contain
+        customWidth = try container.decodeIfPresent(Double.self, forKey: .customWidth)
         share = try container.decodeIfPresent(Double.self, forKey: .share)
     }
 }

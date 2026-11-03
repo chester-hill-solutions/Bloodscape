@@ -88,7 +88,7 @@ struct CooperationTransportTests {
         func agentSetZoom(itemID: SidebarItemID, level: Double) throws -> AgentZoomResult {
             throw AgentActionError.openFailed
         }
-        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
+        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode, customWidth: Double?) throws -> AgentPaneWidthResult {
             throw AgentActionError.openFailed
         }
         func agentRestoreLastClosed() throws -> AgentRestoredTab {
@@ -362,7 +362,7 @@ struct CooperationTransportTests {
         #expect(PolicyEngine.capability(forTool: "get_dialog") == .readPage)
         #expect(PolicyEngine.capability(forTool: "handle_dialog") == .actPage)
         #expect(PolicyEngine.capability(forTool: "select_option") == .actPage)
-        #expect(ToolCatalog.validate("select_option", arguments: ["tab_id":"si_1","selector":"#s","value":""]) == .success(["tab_id":"si_1","selector":"#s","value":""]))
+        #expect(ToolCatalog.validate("select_option", arguments: ["tab_id":"si_1","selector":"#s","value":""]) == .success(["tab_id":"si_1","selector":"#s","value":"","diff":"summary"]))
         for arguments in [["tab_id":"si_1","selector":"#s","handle":"eh_1","label":"A"],
                           ["tab_id":"si_1","selector":"#s","label":"A","value":"a"],
                           ["tab_id":"si_1","selector":"#s"],
@@ -455,14 +455,19 @@ struct AgentNavigationSchemeTests {
     @Test("new input tools validate bounded values and preserve replacement text")
     func newInputSchemasAreEnforced() {
         #expect(ToolCatalog.validate("fill", arguments: ["tab_id": "si_1", "handle": "eh_1", "text": ""]) ==
-            .success(["tab_id": "si_1", "handle": "eh_1", "text": ""]))
+            .success(["tab_id": "si_1", "handle": "eh_1", "text": "", "diff": "summary"]))
         #expect(ToolCatalog.validate("fill", arguments: ["tab_id": "si_1", "handle": "eh_1", "text": "  café 🦀  "]) ==
-            .success(["tab_id": "si_1", "handle": "eh_1", "text": "  café 🦀  "]))
+            .success(["tab_id": "si_1", "handle": "eh_1", "text": "  café 🦀  ", "diff": "summary"]))
         for value in ["NaN", "inf", "5001", "-5001"] {
             guard case .failure = ToolCatalog.validate("scroll", arguments: ["tab_id": "si_1", "delta_y": value]) else {
                 Issue.record("Unbounded scroll value accepted: \(value)"); continue
             }
         }
+        // `scroll` shares `fill`'s validator and must NOT come out of it with a diff mode: a
+        // viewport pan is not on the change-diff whitelist, and an argument the schema never
+        // declared would be the drift the happy-path test exists to catch.
+        #expect(ToolCatalog.validate("scroll", arguments: ["tab_id": "si_1", "delta_y": "10"]) ==
+            .success(["tab_id": "si_1", "delta_x": "0.0", "delta_y": "10.0"]))
         guard case .failure = ToolCatalog.validate("press_key", arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "Command+Q"]) else {
             Issue.record("Browser shortcuts are not page keys"); return
         }
@@ -470,13 +475,13 @@ struct AgentNavigationSchemeTests {
             "press_key",
             arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "e", "modifiers": "option,cmd"]
         ) == .success([
-            "tab_id": "si_1", "handle": "eh_1", "key": "e", "modifiers": "option,cmd",
+            "tab_id": "si_1", "handle": "eh_1", "key": "e", "modifiers": "option,cmd", "diff": "summary",
         ]))
         #expect(ToolCatalog.validate(
             "press_key",
             arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "Tab", "modifiers": "Shift"]
         ) == .success([
-            "tab_id": "si_1", "handle": "eh_1", "key": "Tab", "modifiers": "shift",
+            "tab_id": "si_1", "handle": "eh_1", "key": "Tab", "modifiers": "shift", "diff": "summary",
         ]))
         guard case .failure = ToolCatalog.validate(
             "press_key",

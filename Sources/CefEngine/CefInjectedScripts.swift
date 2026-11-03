@@ -265,6 +265,31 @@ enum CefInjectedScripts {
               if (!rect || !(rect.width > 0 && rect.height > 0)) return null;
               return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
             }
+            // The mutation generation (DEC-21): one counter per document, incremented once per
+            // mutation batch. No records are kept and nothing is walked — the callback only counts —
+            // so a page that mutates heavily costs O(1) here no matter how large its batches are.
+            //
+            // **Attributes are deliberately NOT observed**, and the reason is one line below this
+            // block: `handleFor` stamps `data-crab-h` on every element it names, and an observer
+            // that watched attributes would see our own stamping, increment on it, and thereby
+            // self-trigger forever — every read would report a moving document. A class change or
+            // a `<details>` toggle is a real mutation this counter will not see; that is the
+            // accepted cost, and the element read itself (which re-walks visible elements) is what
+            // catches visibility flips. Do not add `attributes: true` back without solving the
+            // self-trigger — the fingerprint's `document_changed` silently becomes "always true".
+            //
+            // The guard is `typeof`, not truthiness: a generation of 0 is a legitimate state (a
+            // document that has not mutated since the observer was installed), and `!window.__crabMutationGen`
+            // would re-enter this block on every script and install one observer per read. A page
+            // that forbids observation reports 0 forever, which reads as "never moved" — the
+            // honest limit of asking a page that refuses to be asked.
+            if (typeof window.__crabMutationGen !== 'number') {
+              window.__crabMutationGen = 0;
+              try {
+                new MutationObserver(function () { window.__crabMutationGen += 1; })
+                  .observe(document, { childList: true, characterData: true, subtree: true });
+              } catch (e) { /* a page that forbids observation reports 0 forever */ }
+            }
             // Registry identity belongs to this document. A copied attribute or a new document
             // cannot make a stale handle address a different node.
             var registry = window.__crabElementHandlesV2;
@@ -456,6 +481,10 @@ enum CefInjectedScripts {
     /// Each element also carries its tag and own `id`/`name` when it has them, so a repeated row can be
     /// told apart by identity instead of by position.
     ///
+    /// The report also carries `mutation_gen`, the document's mutation generation (DEC-21): the
+    /// number the change diff compares across an action and the settle loop polls until it stops
+    /// moving. It is additive on the wire — an older report without it decodes as 0.
+    ///
     /// ### Identity survives only while the document and node survive
     ///
     /// A document registry owns a random generation and monotonically increasing node numbers.
@@ -528,9 +557,12 @@ enum CefInjectedScripts {
               nodes = doc.querySelectorAll(selector);
             } catch (e) {
               // Valid JSON, not a throw: the page refused the selector and the caller must be able to
-              // tell that from "the document has no such element".
+              // tell that from "the document has no such element". The generation rides even here —
+              // a refusal is still a read of the page's state, and the settle loop treats every
+              // report as a poll.
               console.log('\(EngineElementHandlesReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
-                elements: [], is_truncated: false, invalid_selector: true
+                elements: [], is_truncated: false, invalid_selector: true,
+                mutation_gen: window.__crabMutationGen
               }));
               return;
             }
@@ -551,7 +583,10 @@ enum CefInjectedScripts {
               });
             }
 
-            var report = { elements: elements, is_truncated: truncated };
+            // `mutation_gen` is the document's mutation generation (DEC-21) as of this read — the
+            // number the change diff compares and the settle loop polls. It is additive on the wire:
+            // an older report without it decodes as 0, which reads as "a document that never moved".
+            var report = { elements: elements, is_truncated: truncated, mutation_gen: window.__crabMutationGen };
             console.log('\(EngineElementHandlesReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
           } catch (e) {
             // Swallowed on purpose: a page that throws here simply never reports and the read times

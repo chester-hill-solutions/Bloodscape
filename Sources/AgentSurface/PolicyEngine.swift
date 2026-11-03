@@ -375,5 +375,13 @@ extension PolicyEngine {
         "ask_user": .askUser,
         "request_permission": .askUser,
         "report_activity": .askUser,
+        // The multi-step executor (WS-J, DEC-25). Deliberately the **weakest** capability, not some
+        // union of what its steps might need: `run` itself changes nothing, and every step's own
+        // requirement is judged separately — before any step dispatches, in the host's union check —
+        // so a stronger mapping would only deny a bare `run` for powers it does not use. The weak
+        // mapping is what makes escalation structurally impossible: the envelope can never add
+        // authority its steps do not each already carry, so a `read:sidebar` session that could not
+        // call `navigate` cannot call it as a step either.
+        "run": .readSidebar,
     ]
 }

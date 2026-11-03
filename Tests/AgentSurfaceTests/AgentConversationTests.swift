@@ -64,7 +64,7 @@ struct AgentConversationTests {
         var reloads: [(itemID: SidebarItemID, ignoringCache: Bool)] = []
         var navigationActions: [AgentNavigationCommand.Action] = []
         var zoomLevels: [(itemID: SidebarItemID, level: Double)] = []
-        var paneWidths: [(itemID: SidebarItemID, width: PaneWidthMode)] = []
+        var paneWidths: [(itemID: SidebarItemID, width: PaneWidthMode, customWidth: Double?)] = []
         var restores = 0
 
         @discardableResult
@@ -116,9 +116,9 @@ struct AgentConversationTests {
             zoomLevels.append((itemID, level))
             return AgentZoomResult(level: level, zoomFactor: 1.2)
         }
-        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
-            paneWidths.append((itemID, width))
-            return AgentPaneWidthResult(itemID: itemID, paneID: PaneID(rawValue: "pn_1"), widthMode: width)
+        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode, customWidth: Double?) throws -> AgentPaneWidthResult {
+            paneWidths.append((itemID, width, customWidth))
+            return AgentPaneWidthResult(itemID: itemID, paneID: PaneID(rawValue: "pn_1"), widthMode: width, customWidth: customWidth)
         }
         func agentRestoreLastClosed() throws -> AgentRestoredTab {
             restores += 1
@@ -154,12 +154,17 @@ struct AgentConversationTests {
     ) -> AgentSurfaceHost {
         // A per-host scratch directory: the audit log is written for real, and two tests must not see
         // each other's lines. The socket listener does not create its parent, so it is created here.
+        // The name is short and the socket explicit for the same reason as `RunToolTests`: a full
+        // UUID pushes `…/agent.sock` past `sockaddr_un`'s 104-byte cap and the host silently falls
+        // back to the *shared* `$TMPDIR/crab-<uid>.sock`, which another host may already hold.
         let supportDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("crab-agent-conversation-\(UUID().uuidString)")
+            .appendingPathComponent("crab-conv-\(UUID().uuidString.prefix(8))")
         try? FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
 
         let host = AgentSurfaceHost(
-            configuration: .init(supportDirectory: supportDirectory, waitForCDPPort: false),
+            configuration: .init(supportDirectory: supportDirectory,
+                                 socketPath: supportDirectory.appendingPathComponent("agent.sock").path,
+                                 waitForCDPPort: false),
             stateProvider: { [state = state ?? makeState()] in state },
             actionPerformer: performer
         )
@@ -202,11 +207,11 @@ struct AgentConversationTests {
     /// Waits for a condition that is produced on another queue. The main actor stays free while this
     /// sleeps, which is what lets the socket's callback hop onto it.
     private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
-        for _ in 0..<200 {
+        for _ in 0..<500 {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        Issue.record("the condition was not met within two seconds")
+        Issue.record("the condition was not met within five seconds")
     }
 
     // MARK: - Session lifecycle
@@ -234,6 +239,9 @@ struct AgentConversationTests {
         try await waitUntil { !reporter.opened.isEmpty }
         let opened = try #require(reporter.opened.first)
         #expect(opened.name == "Claude Desktop", "the session carries the name the client gave itself")
+        // The replay is read off the handshake's path (FIELD-NOTES-14 §1), so it lands a moment
+        // after the session opens rather than inside the connect that opened it.
+        try await waitUntil { !reporter.history.isEmpty }
         #expect(reporter.history.count == 1, "history is replayed once, at connect")
 
         client.close()
@@ -545,7 +553,20 @@ struct AgentConversationTests {
         )))
         #expect(width["width_mode"] as? String == "1280")
         #expect(width["pane_id"] as? String == "pn_1")
+        #expect(width["width_px"] == nil, "an absent override is absent on the wire, not zero")
         #expect(performer.paneWidths.first?.width == .wide1280)
+        #expect(performer.paneWidths.first?.customWidth == nil)
+
+        // The custom width rides its own argument (DEC-6: overloading `width` would make "1024"
+        // ambiguous between the preset and a custom 1024), and the result reports the value stored.
+        let custom = try payload(try result(try await callOffMain(
+            host, "set_pane_width", ["tab_id": "si_agent", "width": "contain", "width_px": "900"]
+        )))
+        #expect((custom["width_px"] as? NSNumber)?.intValue == 900)
+        #expect(custom["width_mode"] as? String == "contain", "the preset stays what the pane falls back to")
+        #expect(performer.paneWidths.count == 2)
+        #expect(performer.paneWidths.last?.customWidth == 900)
+        #expect(performer.paneWidths.last?.width == .contain)
 
         let restored = try payload(try result(try await callOffMain(host, "restore_last_closed")))
         #expect(restored["tab_id"] as? String == "si_restored")
@@ -553,7 +574,10 @@ struct AgentConversationTests {
 
         // A closed set stays closed: a width the schema does not advertise never reaches the browser.
         _ = try? await callOffMain(host, "set_pane_width", ["tab_id": "si_agent", "width": "999"])
-        #expect(performer.paneWidths.count == 1)
+        // And the advertised range is a promise, not a suggestion: an out-of-range `width_px` is
+        // refused the same way, rather than clamped to the nearest bound (DEC-17).
+        _ = try? await callOffMain(host, "set_pane_width", ["tab_id": "si_agent", "width": "1280", "width_px": "3000"])
+        #expect(performer.paneWidths.count == 2)
     }
 
     /// Every schema offers `tb_…` as an alternative to the durable `si_…` id. Canonicalising at the

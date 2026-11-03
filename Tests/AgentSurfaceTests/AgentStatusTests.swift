@@ -32,6 +32,120 @@ private final class StalledCLIEndpoint: @unchecked Sendable {
     func close() { lock.lock(); let copy = channels; channels = []; lock.unlock(); copy.forEach { $0.close() } }
 }
 
+/// A raw writer-socket client that speaks enough MCP to model one CLI connection: initialize under
+/// a chosen name, await the replies, then close. The one-shot lifecycle (connect → `initialize` →
+/// one call → the socket closes) is FIELD-NOTES-13 §4's exact shape, so the reserved-slot tests
+/// drive it directly rather than through a subprocess they cannot hold open.
+private final class RawCLIClient: @unchecked Sendable {
+    private let lock = NSLock()
+    private let channel: UnixSocketChannel
+    private var responses: [[String: Any]] = []
+    private var closed = false
+    private var nextID = 0
+
+    init(socketPath: String, label: String) throws {
+        channel = try UnixSocketListener.connect(
+            path: socketPath, queue: DispatchQueue(label: "crab.test.raw-cli-\(label)")
+        )
+        // `@Sendable` per the channel's contract: the handler runs on the channel's queue, never
+        // the test's.
+        channel.onLine = { @Sendable [weak self] line in
+            guard let self, let data = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            self.lock.lock()
+            self.responses.append(object)
+            self.lock.unlock()
+        }
+        channel.onClose = { @Sendable [weak self] in
+            self?.lock.lock()
+            self?.closed = true
+            self?.lock.unlock()
+        }
+    }
+
+    /// Sends `initialize` under `name` and awaits its reply. Throws when the host closes the
+    /// connection instead of answering — the shape a refused fifth connection sees.
+    @discardableResult
+    func initialize(name: String) async throws -> [String: Any] {
+        let id = try send("initialize", params: [
+            "protocolVersion": "2024-11-05",
+            "capabilities": [:],
+            "clientInfo": ["name": name, "version": "1"],
+        ])
+        return try await awaitResponse(id: id)
+    }
+
+    /// Sends `initialize` without waiting for the reply — for the connection a refused handshake
+    /// closes, where the answer is an EOF, not a line.
+    func handshake(name: String) throws {
+        _ = try send("initialize", params: [
+            "protocolVersion": "2024-11-05",
+            "capabilities": [:],
+            "clientInfo": ["name": name, "version": "1"],
+        ])
+    }
+
+    /// One `tools/call` with no arguments, awaited.
+    @discardableResult
+    func call(_ tool: String) async throws -> [String: Any] {
+        let id = try send("tools/call", params: ["name": tool, "arguments": [:]])
+        return try await awaitResponse(id: id)
+    }
+
+    @discardableResult
+    private func send(_ method: String, params: [String: Any]) throws -> Int {
+        lock.lock()
+        nextID += 1
+        let id = nextID
+        lock.unlock()
+        var object: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method, "params": params]
+        let data = try JSONSerialization.data(withJSONObject: object)
+        channel.send(String(decoding: data, as: UTF8.self))
+        return id
+    }
+
+    private func awaitResponse(id: Int) async throws -> [String: Any] {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            // The locked reads live in the synchronous accessors: `NSLock` is unavailable in an
+            // async context, and copying the array out is the whole synchronisation needed here.
+            if let response = receivedResponses().first(where: { ($0["id"] as? Int) == id }) {
+                return response
+            }
+            if isClosed { throw NSError(domain: "RawCLIClient", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "the browser closed the connection"]) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw NSError(domain: "RawCLIClient", code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "no response before the deadline"])
+    }
+
+    /// Every response that arrived. Empty for a connection the host closed at the handshake.
+    func receivedResponses() -> [[String: Any]] {
+        lock.lock(); defer { lock.unlock() }
+        return responses
+    }
+
+    var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    /// Waits for the host to close the connection — the observable half of a refusal at
+    /// `initialize`, where no reply ever arrives.
+    func awaitClosed() async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if isClosed { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw NSError(domain: "RawCLIClient", code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "the browser did not close the connection"])
+    }
+
+    func close() { channel.close() }
+}
+
 /// Pins live/stale status distinctions, safe reclaim and the CLI's socket lifecycle.
 final class AgentStatusTests: XCTestCase {
 
@@ -48,6 +162,8 @@ final class AgentStatusTests: XCTestCase {
         socketPath: String = "/tmp/crab/agent.sock",
         client: AgentStatus.StdioClient? = nil,
         clients: [AgentStatus.StdioClient] = [],
+        stdioReservedCapacity: Int = 0,
+        reservedStdioClient: AgentStatus.StdioClient? = nil,
         hostPID: Int32 = getpid()
     ) -> AgentStatus {
         AgentStatus(
@@ -55,6 +171,8 @@ final class AgentStatusTests: XCTestCase {
             listener: .init(state: "listening", socketPath: socketPath, mode: "0600", inode: 42),
             stdioClient: client,
             stdioClients: clients,
+            reservedStdioClient: reservedStdioClient,
+            stdioReservedCapacity: stdioReservedCapacity,
             http: .init(listening: false, port: 0, sessions: []),
             cdp: .init(enabled: false, address: "", port: 0),
             build: .init(
@@ -80,6 +198,26 @@ final class AgentStatusTests: XCTestCase {
             capabilities: ["read:page", "read:sidebar"],
             readOnly: false
         )
+    }
+
+    /// The reserved slot's occupant: a one-shot `crab exec`, with the same peer facts a real one
+    /// carries (a confirmed `crab` executable, so reclaim may consider it).
+    private func oneShotClient(
+        connectedAt: Date = Date(timeIntervalSince1970: 1_700_000_000)
+    ) -> AgentStatus.StdioClient {
+        var client = sampleClient(connectedAt: connectedAt)
+        client.sessionID = "as_exec"
+        client.name = "crab exec"
+        return client
+    }
+
+    /// Four harness clients: every writer slot held, the state the reserved slot exists for.
+    private func fourHarnessClients(now: Date = Date(timeIntervalSince1970: 1_700_000_000)) -> [AgentStatus.StdioClient] {
+        (0..<4).map { index in
+            var client = sampleClient(connectedAt: now.addingTimeInterval(TimeInterval(-60 * (index + 1))))
+            client.sessionID = "as_h\(index)"
+            return client
+        }
     }
 
     // MARK: The compact status answer
@@ -278,6 +416,21 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertEqual(loaded.stdioClient?.name, "crab repl")
         XCTAssertEqual(loaded.stdioCapacity, 4)
 
+        // The reserved one-shot client round-trips beside the harness list, and the slot's
+        // existence round-trips with it — a reader must be able to tell "the slot is free" apart
+        // from "this build has no slot".
+        try sampleStatus(
+            clients: fourHarnessClients(),
+            stdioReservedCapacity: 1,
+            reservedStdioClient: oneShotClient()
+        ).save(to: url)
+        let withReserved = try XCTUnwrap(AgentStatus.load(from: url))
+        XCTAssertEqual(withReserved.stdioClients.count, 4, "the reserved client is not one of the four")
+        XCTAssertEqual(withReserved.reservedStdioClient?.name, "crab exec")
+        XCTAssertEqual(withReserved.reservedStdioClient?.sessionID, "as_exec")
+        XCTAssertEqual(withReserved.stdioReservedCapacity, 1)
+        XCTAssertTrue(withReserved.isAtStdioCapacity, "four harness slots and the reserved slot taken is truly full")
+
         let legacy = """
             {
               "schema_version": 1,
@@ -294,6 +447,9 @@ final class AgentStatusTests: XCTestCase {
         let old = try XCTUnwrap(AgentStatus.load(from: url))
         XCTAssertEqual(old.stdioClients.map(\.sessionID), ["as_abc"])
         XCTAssertEqual(old.stdioClient?.sessionID, "as_abc")
+        XCTAssertNil(old.reservedStdioClient, "an older record has no reserved client")
+        XCTAssertEqual(old.stdioReservedCapacity, 0, "an older record's build has no reserved slot")
+        XCTAssertTrue(old.isAtStdioCapacity == false, "one client in a four-slot record is not full")
     }
 
     // MARK: Display rules
@@ -361,6 +517,55 @@ final class AgentStatusTests: XCTestCase {
         )
     }
 
+    // MARK: The reserved one-shot slot (DEC-28)
+
+    /// The whole point of the reserved slot: "4/4" has two meanings, and every reader of the
+    /// record must be able to tell them apart. Four harness clients with the reserved slot free is
+    /// **not** at capacity — a one-shot CLI call still fits, `doctor` must not say contended, and
+    /// no client may print "close one or reclaim" for a call that would work. With the reserved
+    /// slot taken too, the socket is truly full and the refusal says so. A record from a build
+    /// without the slot keeps the old meaning, because "still fits" must never be claimed about a
+    /// host that has nothing to fit into.
+    func testCapacityStatesDistinguishTrulyFullFromOneShotStillFits() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let harness = fourHarnessClients(now: now)
+
+        // A build with no reserved slot: four full is full, exactly as before.
+        let legacy = sampleStatus(clients: harness)
+        XCTAssertTrue(legacy.isAtStdioCapacity, "an older build's four slots are the whole socket")
+        XCTAssertFalse(legacy.oneShotCLIStillFits)
+        XCTAssertNotNil(legacy.capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock", now: now))
+
+        // This build: the harness slots are full and the reserved slot is free. Not at capacity.
+        var stillFits = sampleStatus(clients: harness, stdioReservedCapacity: 1)
+        XCTAssertFalse(stillFits.isAtStdioCapacity, "a one-shot CLI call still fits")
+        XCTAssertTrue(stillFits.oneShotCLIStillFits)
+        XCTAssertNil(
+            stillFits.capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock", now: now),
+            "no 'close one or reclaim' instruction for a call that would work"
+        )
+
+        // Truly full: the reserved slot is taken too.
+        stillFits.reservedStdioClient = oneShotClient(connectedAt: now.addingTimeInterval(-30))
+        XCTAssertTrue(stillFits.isAtStdioCapacity, "harness slots and the reserved slot, all taken")
+        XCTAssertFalse(stillFits.oneShotCLIStillFits)
+        let message = try XCTUnwrap(
+            stillFits.capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock", now: now)
+        )
+        XCTAssertTrue(message.contains("serves 4 agents (capacity 4)"), message)
+        XCTAssertTrue(message.contains("reserved one-shot slot is taken"), message)
+        XCTAssertTrue(message.contains("Truly full"), message)
+        XCTAssertTrue(message.contains("crab exec"), message)
+        XCTAssertTrue(message.contains("crab repl"), message)
+        XCTAssertTrue(message.contains("crab doctor --reclaim --all"), message)
+
+        // Below the harness cap none of this applies: a one-shot takes a normal slot, and saying
+        // "still fits" about three free slots would be noise.
+        let roomy = sampleStatus(clients: Array(harness.prefix(3)), stdioReservedCapacity: 1)
+        XCTAssertFalse(roomy.isAtStdioCapacity)
+        XCTAssertFalse(roomy.oneShotCLIStillFits, "the note belongs to 4/4, where it changes a decision")
+    }
+
     // MARK: Reclaim
 
     func testReclaimAcceptsAConfirmedCrabClient() throws {
@@ -380,6 +585,22 @@ final class AgentStatusTests: XCTestCase {
         let targets = status.reclaimTargets(callerPID: 1)
         XCTAssertEqual(targets.map(\.pid), [86_659, 99_001])
         XCTAssertEqual(targets.map(\.name), ["crab repl", "Claude Desktop"])
+    }
+
+    /// The reserved one-shot client is a real holder and must be reclaimable like any other:
+    /// FIELD-NOTES-13 §4 cleared wedged one-shot entries with `crab doctor --reclaim --all --yes`,
+    /// and a reservation that could not be reclaimed could wedge the same way.
+    func testReclaimTargetsIncludeTheReservedOneShotClient() {
+        let status = sampleStatus(
+            clients: fourHarnessClients(),
+            stdioReservedCapacity: 1,
+            reservedStdioClient: oneShotClient()
+        )
+        let targets = status.reclaimTargets(callerPID: 1)
+        XCTAssertEqual(targets.count, 5, "four harness clients plus the reserved one-shot")
+        XCTAssertEqual(targets.last?.name, "crab exec", "the reserved client is named, not silently dropped")
+        XCTAssertEqual(targets.last?.pid, 86_659)
+        XCTAssertTrue(targets.last?.isReclaimable == true, "a confirmed crab executable is reclaimable")
     }
 
     func testReclaimRefusesAnUnconfirmedExecutable() {
@@ -501,6 +722,79 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertTrue(text.contains("crab repl"), text)
         XCTAssertTrue(text.contains("already serves 1 agents"), text)
         XCTAssertTrue(text.contains("--reclaim --all"), text)
+    }
+
+    /// The honest rendering of 4/4: with the reserved slot free, `doctor` is healthy — saying
+    /// `contended` here is exactly how `crab status` came to report contention while `crab exec`
+    /// succeeded. The count stays `4/4` and the note says a one-shot call may still connect.
+    func testDoctorAtFourHarnessClientsWithAFreeReservedSlotIsHealthy() throws {
+        let directory = temporaryDirectory()
+        let socketPath = directory.appendingPathComponent("agent.sock").path
+        let discovery = fixtureDiscovery(socketPath: socketPath)
+        let urls = try writeFixture(
+            directory: directory,
+            discovery: discovery,
+            status: sampleStatus(
+                socketPath: socketPath, clients: fourHarnessClients(), stdioReservedCapacity: 1
+            )
+        )
+
+        let report = AgentDoctorReport.inspect(
+            discoveryURL: urls.discoveryURL, statusURL: urls.statusURL
+        )
+        XCTAssertEqual(report.health, .healthy, "a one-shot CLI call still fits")
+        XCTAssertEqual(report.exitCode, 0)
+        let text = report.text()
+        XCTAssertTrue(text.contains("clients:    4/4"), text)
+        XCTAssertTrue(text.contains("may still connect"), text)
+        XCTAssertTrue(text.contains("reserved:  free"), text)
+        XCTAssertFalse(text.contains("contended"), text)
+        let statusText = report.statusText()
+        XCTAssertTrue(statusText.contains("clients:    4/4"), statusText)
+        XCTAssertTrue(statusText.contains("may still connect"), statusText)
+        let object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(report.jsonString().utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(object["one_shot_cli_still_fits"] as? Bool, true)
+        XCTAssertNil(object["reserved_client"], "the slot is free")
+    }
+
+    /// `crab status` names the reserved slot — its own line beside `clients: 4/4`, so the
+    /// denominator keeps its meaning — and `doctor` calls the truly-full state what it is.
+    func testDoctorNamesTheReservedSlotWhenTrulyFull() throws {
+        let directory = temporaryDirectory()
+        let socketPath = directory.appendingPathComponent("agent.sock").path
+        let discovery = fixtureDiscovery(socketPath: socketPath)
+        let urls = try writeFixture(
+            directory: directory,
+            discovery: discovery,
+            status: sampleStatus(
+                socketPath: socketPath, clients: fourHarnessClients(),
+                stdioReservedCapacity: 1, reservedStdioClient: oneShotClient()
+            )
+        )
+
+        let report = AgentDoctorReport.inspect(
+            discoveryURL: urls.discoveryURL, statusURL: urls.statusURL
+        )
+        XCTAssertEqual(report.health, .contended, "harness slots and the reserved slot, all taken")
+        XCTAssertEqual(report.exitCode, 2)
+        let text = report.text()
+        XCTAssertTrue(text.contains("clients:    4/4"), text)
+        XCTAssertTrue(text.contains("reserved:  crab exec"), text)
+        XCTAssertTrue(text.contains("the one-shot CLI slot"), text)
+        XCTAssertTrue(report.repair.contains("reserved one-shot slot is taken"), report.repair)
+        let statusText = report.statusText()
+        XCTAssertTrue(statusText.contains("reserved:  crab exec"), statusText)
+        let object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(report.jsonString().utf8)) as? [String: Any]
+        )
+        let clients = try XCTUnwrap(object["clients"] as? [[String: Any]])
+        XCTAssertEqual(clients.count, 4, "the reserved client is not one of the four harness slots")
+        let reserved = try XCTUnwrap(object["reserved_client"] as? [String: Any])
+        XCTAssertEqual(reserved["name"] as? String, "crab exec")
+        XCTAssertEqual(reserved["reserved"] as? Bool, true, "the JSON carries the reserved marker")
+        XCTAssertNil(object["one_shot_cli_still_fits"])
     }
 
     func testDoctorReportsNoBrowserWhenDiscoveryIsMissing() {
@@ -714,10 +1008,13 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertEqual(survived, ["Claude Desktop"], "one client leaving must not evict the other")
     }
 
-    /// Starts a host with every writer slot filled, then runs a real `crab-mcp` bridge against it.
-    /// With `staleLaunch`, the bridge's support directory holds a status record from another launch,
-    /// so a capacity close must fall back to the generic message rather than naming live clients.
-    private func bridgeAtCapacity(staleLaunch: Bool = false) async throws
+    /// Starts a host with every writer connection slot held — four idle harness clients **and a
+    /// confirmed reserved one-shot**, so the socket is truly full — then runs a real `crab-mcp`
+    /// bridge against it. The bridge is the sixth connection, so it is refused at `accept`: the
+    /// close its startup diagnostic exists for. With `staleLaunch`, the bridge's support directory
+    /// holds a status record from another launch, so the refusal must fall back to the generic
+    /// message rather than naming live clients.
+    private func bridgeAtTrulyFull(staleLaunch: Bool = false) async throws
         -> (code: Int32, error: String, output: Data) {
         let directory = temporaryDirectory()
         let socketPath = "/tmp/crab-bridge-\(UUID().uuidString.prefix(8)).sock"
@@ -738,14 +1035,24 @@ final class AgentStatusTests: XCTestCase {
             holder.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab repl"}}}"#)
             holders.append(holder)
         }
+        // The reserved one-shot, confirmed and held open: `crab exec`'s lifecycle with the exit
+        // removed, so the truly-full state lasts exactly as long as the test needs it.
+        let reserved = try UnixSocketListener.connect(path: socketPath,
+            queue: DispatchQueue(label: "crab.test.bridge-reserved"))
+        defer { reserved.close() }
+        reserved.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab exec"}}}"#)
         let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
-        let deadline = ContinuousClock.now + .seconds(5)
-        while (AgentStatus.load(from: statusURL)?.stdioClients.count ?? 0) < AgentSurfaceHost.maximumStdioClients,
-              ContinuousClock.now < deadline {
+        let registered = ContinuousClock.now + .seconds(5)
+        while true {
+            let status = AgentStatus.load(from: statusURL)
+            if status?.stdioClients.count == AgentSurfaceHost.maximumStdioClients,
+               status?.reservedStdioClient?.name == "crab exec" { break }
+            guard ContinuousClock.now < registered else {
+                XCTFail("the holders and the reserved one-shot never registered")
+                throw NSError(domain: "MCPBridgeTest", code: 2)
+            }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(AgentStatus.load(from: statusURL)?.stdioClients.count,
-                       AgentSurfaceHost.maximumStdioClients)
 
         var bridgeDirectory = directory
         if staleLaunch {
@@ -773,7 +1080,8 @@ final class AgentStatusTests: XCTestCase {
             try? input.fileHandleForWriting.close()
             if process.isRunning { process.terminate() }
         }
-        // The host refuses at accept, before an initialize request is needed.
+        // The host refuses at accept, before an initialize request is needed: harness slots and
+        // the reserved slot are all taken, so there is nothing left to provisionally accept.
         let exitDeadline = ContinuousClock.now + .seconds(5)
         while process.isRunning, ContinuousClock.now < exitDeadline {
             try await Task.sleep(for: .milliseconds(20))
@@ -787,20 +1095,23 @@ final class AgentStatusTests: XCTestCase {
             output.fileHandleForReading.readDataToEndOfFile())
     }
 
-    func testMCPBridgeIsRefusedAtCapacityAndNamesTheClients() async throws {
-        let result = try await bridgeAtCapacity()
+    func testMCPBridgeIsRefusedWhenTrulyFullAndNamesEveryClient() async throws {
+        let result = try await bridgeAtTrulyFull()
         XCTAssertEqual(result.code, 2, result.error)
         XCTAssertTrue(
             result.error.contains("already serves \(AgentSurfaceHost.maximumStdioClients) agents "
                 + "(capacity \(AgentSurfaceHost.maximumStdioClients))"),
             result.error
         )
+        XCTAssertTrue(result.error.contains("reserved one-shot slot is taken"), result.error)
+        XCTAssertTrue(result.error.contains("Truly full"), result.error)
         XCTAssertTrue(result.error.contains("crab repl"), result.error)
+        XCTAssertTrue(result.error.contains("crab exec"), result.error)
         XCTAssertTrue(result.output.isEmpty, "Diagnostics must not pollute the protocol stream")
     }
 
-    func testMCPBridgeAtCapacityDoesNotNameAStaleHolder() async throws {
-        let result = try await bridgeAtCapacity(staleLaunch: true)
+    func testMCPBridgeWhenTrulyFullDoesNotNameAStaleHolder() async throws {
+        let result = try await bridgeAtTrulyFull(staleLaunch: true)
         XCTAssertEqual(result.code, 0, result.error)
         XCTAssertTrue(result.error.contains("the browser closed the connection"), result.error)
         XCTAssertFalse(result.error.contains("crab repl"), result.error)
@@ -852,6 +1163,201 @@ final class AgentStatusTests: XCTestCase {
         let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         XCTAssertEqual(process.terminationStatus, 0, stderr)
         XCTAssertTrue(stdout.contains("\"count\""), stdout)
+    }
+
+    // MARK: The reserved one-shot slot, end to end (DEC-28 / WS-U1)
+
+    /// A scratch host with `holderCount` idle harness clients ("crab repl") attached and
+    /// initialized — the `bridgeAtTrulyFull` holder idiom, parameterised for the reserved-slot
+    /// tests. The caller owns teardown.
+    private func hostWithIdleHolders(_ holderCount: Int) async throws
+        -> (host: AgentSurfaceHost, socketPath: String, directory: URL, statusURL: URL, holders: [UnixSocketChannel]) {
+        let directory = temporaryDirectory()
+        let socketPath = "/tmp/crab-reserved-\(UUID().uuidString.prefix(8)).sock"
+        let state = makeState(directory: directory)
+        let host = AgentSurfaceHost(configuration: .init(supportDirectory: directory,
+            socketPath: socketPath, waitForCDPPort: false), stateProvider: { state })
+        host.start()
+        var holders: [UnixSocketChannel] = []
+        for index in 0..<holderCount {
+            let holder = try UnixSocketListener.connect(path: socketPath,
+                queue: DispatchQueue(label: "crab.test.reserved-holder-\(index)"))
+            holder.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab repl"}}}"#)
+            holders.append(holder)
+        }
+        let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while AgentStatus.load(from: statusURL)?.stdioClients.count != holderCount,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(AgentStatus.load(from: statusURL)?.stdioClients.count, holderCount,
+                       "every idle holder must be registered before the test proper begins")
+        return (host, socketPath, directory, statusURL, holders)
+    }
+
+    /// The E1 contract, exactly: with four idle harness clients connected, a real `crab exec`
+    /// succeeds **without `--reclaim`** — and when it exits, the reserved slot is released rather
+    /// than left as the ghost entry FIELD-NOTES-13 §4 recorded.
+    func testCLIExecSucceedsWithFourIdleHoldersWithoutReclaim() async throws {
+        let harness = try await hostWithIdleHolders(AgentSurfaceHost.maximumStdioClients)
+        defer {
+            harness.holders.forEach { $0.close() }
+            harness.host.stop()
+            try? FileManager.default.removeItem(atPath: harness.socketPath)
+            try? FileManager.default.removeItem(at: harness.directory)
+        }
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = root.appendingPathComponent(".build/debug/crab")
+        process.arguments = ["exec", "list_tabs"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CRAB_SUPPORT_DIR"] = harness.directory.path
+        process.environment = environment
+        let output = Pipe(), errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        let exitDeadline = ContinuousClock.now + .seconds(10)
+        while process.isRunning, ContinuousClock.now < exitDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let stdout = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let stderr = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertEqual(process.terminationStatus, 0, stderr)
+        XCTAssertTrue(stdout.contains("\"count\""), stdout)
+
+        // The release half: the exec's slot must not outlive the exec. Waiting for the process to
+        // exit first is what makes this more than a trivial read of an unwritten file.
+        let released = ContinuousClock.now + .seconds(5)
+        while true {
+            let status = AgentStatus.load(from: harness.statusURL)
+            if status?.reservedStdioClient == nil, status?.stdioClients.count == AgentSurfaceHost.maximumStdioClients {
+                break
+            }
+            guard ContinuousClock.now < released else {
+                XCTFail("the one-shot exec left the reserved slot held after it exited")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    /// FIELD-NOTES-13 §4's regression: one-shot `crab exec` calls leaking their slot until
+    /// `--reclaim` cleared them. Six full cycles — connect, `initialize` as `crab exec`, one real
+    /// tool call, close — each waiting for the slot to be *published as taken* and then
+    /// *published as free* again. The leak's signature is that a wedged slot makes cycle two
+    /// unable to connect at all; the accounting and the sidecar republish are both asserted,
+    /// because the field failure showed the host believing the slots were occupied.
+    func testOneShotCLICyclesReleaseTheReservedSlotAndRepublish() async throws {
+        let harness = try await hostWithIdleHolders(AgentSurfaceHost.maximumStdioClients)
+        defer {
+            harness.holders.forEach { $0.close() }
+            harness.host.stop()
+            try? FileManager.default.removeItem(atPath: harness.socketPath)
+            try? FileManager.default.removeItem(at: harness.directory)
+        }
+
+        for cycle in 0..<6 {
+            let client = try RawCLIClient(socketPath: harness.socketPath, label: "cycle-\(cycle)")
+            try await client.initialize(name: "crab exec")
+
+            // The accounting publishes the reservation as taken, under the one-shot's own name.
+            let taken = ContinuousClock.now + .seconds(5)
+            while true {
+                let status = AgentStatus.load(from: harness.statusURL)
+                if status?.reservedStdioClient?.name == "crab exec" {
+                    if cycle == 0 {
+                        // The reserved session holds exactly the acting grant — the reservation
+                        // adds a slot, never a capability (the grant is minted per call).
+                        let granted = try XCTUnwrap(status?.reservedStdioClient?.capabilities)
+                        XCTAssertEqual(
+                            Set(granted),
+                            Set(SessionGrant.acting(profileID: EngineProfileID(rawValue: "pf_x"), transport: .stdio)
+                                .capabilities.map(\.rawValue)),
+                            "the reserved slot confers no capability beyond the standard acting grant"
+                        )
+                    }
+                    break
+                }
+                guard ContinuousClock.now < taken else {
+                    XCTFail("cycle \(cycle): the reserved slot was not published as taken — it may be wedged by a previous cycle")
+                    client.close()
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+
+            // A real tool call, completed before the socket closes — the field lifecycle.
+            let response = try await client.call("list_tabs")
+            XCTAssertFalse(response["error"] != nil, "cycle \(cycle): \(response)")
+
+            client.close()
+            // The accounting frees the slot and the sidecar says so: a forced republish, the
+            // same discipline as the occupy, so `crab status` cannot lag behind reality.
+            let freed = ContinuousClock.now + .seconds(5)
+            while true {
+                let status = AgentStatus.load(from: harness.statusURL)
+                if status?.reservedStdioClient == nil { break }
+                guard ContinuousClock.now < freed else {
+                    XCTFail("cycle \(cycle): the one-shot's slot was not released and republished as free")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(harness.host.liveAgentSessionCount, AgentSurfaceHost.maximumStdioClients,
+                           "cycle \(cycle): the in-memory table must agree with the sidecar")
+        }
+    }
+
+    /// A fifth connection naming itself a repl is closed at `initialize` — inside the handshake,
+    /// before any tool call can be made — and closing it does not wedge the reservation: the next
+    /// one-shot still fits.
+    func testAFifthReplIsClosedAtInitializeBeforeAnyToolCall() async throws {
+        let harness = try await hostWithIdleHolders(AgentSurfaceHost.maximumStdioClients)
+        defer {
+            harness.holders.forEach { $0.close() }
+            harness.host.stop()
+            try? FileManager.default.removeItem(atPath: harness.socketPath)
+            try? FileManager.default.removeItem(at: harness.directory)
+        }
+
+        let repl = try RawCLIClient(socketPath: harness.socketPath, label: "fifth-repl")
+        // Send the handshake and wait for the close: a refused fifth connection gets an EOF, not
+        // an initialize answer it could act on.
+        try repl.handshake(name: "crab repl")
+        try await repl.awaitClosed()
+        XCTAssertTrue(repl.receivedResponses().isEmpty,
+                      "a refused fifth connection must not receive an initialize answer it could act on")
+
+        let settled = ContinuousClock.now + .seconds(5)
+        while true {
+            let status = AgentStatus.load(from: harness.statusURL)
+            if status?.reservedStdioClient == nil,
+               status?.stdioClients.count == AgentSurfaceHost.maximumStdioClients { break }
+            guard ContinuousClock.now < settled else {
+                XCTFail("the refused repl was not cleared from the record")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // The reservation is no wedged by the refusal: the next one-shot is confirmed.
+        let exec = try RawCLIClient(socketPath: harness.socketPath, label: "after-refusal")
+        defer { exec.close() }
+        try await exec.initialize(name: "crab exec")
+        let confirmed = ContinuousClock.now + .seconds(5)
+        while true {
+            let status = AgentStatus.load(from: harness.statusURL)
+            if status?.reservedStdioClient?.name == "crab exec" { break }
+            guard ContinuousClock.now < confirmed else {
+                XCTFail("the reserved slot did not recover after the refused repl")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     func testStatusDoesNotPresentADeadDiscoveryAsRunning() throws {

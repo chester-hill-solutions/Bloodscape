@@ -252,25 +252,163 @@ public struct AuditLog: Sendable {
     /// source of truth rather than re-sorting by `timestamp`: append order is monotonic by
     /// construction, whereas wall-clock time can move backwards, and re-sorting on load would let
     /// a clock change rewrite history the file already agreed on.
+    ///
+    /// **The work is bounded by `limit`, not by the file.** The file is unbounded — it is the
+    /// record, and nothing prunes it — while the ring this returns holds at most `limit` entries.
+    /// Reading and decoding every line in order to throw all but the newest `limit` away is the
+    /// defect FIELD-NOTES-14 §1 records: at 19 203 lines the whole-file decode outran the CLI's 30 s
+    /// budget and every client connect failed with "the request deadline expired" until the log was
+    /// rotated by hand — and it re-grows, so the stall returns. So the file is scanned *backwards*
+    /// from its end for just enough newlines, and only that tail is decoded. A pathological file
+    /// with no newline in it at all is one line, and that line is read whole: there is no line
+    /// boundary to start from, and dropping it would lose the newest record.
     public static func load(from fileURL: URL, limit: Int = 2_000) -> AuditLog {
-        guard let data = try? Data(contentsOf: fileURL) else {
+        measuredLoad(from: fileURL, limit: limit).log
+    }
+
+    /// What one ``load(from:limit:)`` cost, so the regression test can assert the work is bounded by
+    /// the ring rather than by the file — an honest observation instead of a wall-clock time that
+    /// flakes under load.
+    struct LoadCost: Sendable, Equatable {
+        /// Bytes actually read from the file, including the backwards scan that found the tail.
+        var bytesRead: Int
+        /// Lines handed to the decoder. A damaged line costs one decode and is skipped after.
+        var linesDecoded: Int
+    }
+
+    /// ``load(from:limit:)``, reporting its cost. Internal: the observation point exists for the
+    /// bound's test, not for callers, and the public loader is this same code path.
+    static func measuredLoad(from fileURL: URL, limit: Int = 2_000) -> (log: AuditLog, cost: LoadCost) {
+        let empty = AuditLog(fileURL: fileURL, limit: limit)
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
             // Absence is not corruption. A first run has no log yet.
-            return AuditLog(fileURL: fileURL, limit: limit)
+            return (empty, LoadCost(bytesRead: 0, linesDecoded: 0))
+        }
+        defer { try? handle.close() }
+
+        let size = (try? handle.seekToEnd()) ?? 0
+        guard size > 0 else {
+            // An empty file is an empty log, not an unreadable one.
+            return (empty, LoadCost(bytesRead: 0, linesDecoded: 0))
         }
 
+        // A damaged line costs one entry. Widening the window instead of returning a short ring keeps
+        // `limit` meaning what it meant when this read the whole file: the newest `limit` entries
+        // that *decode*, not the newest `limit` lines that happen to. The widening is bounded by the
+        // file and stops at its start, so it cannot loop.
+        var wanted = max(0, limit)
+        var bytesRead = 0
+        var linesDecoded = 0
+        while true {
+            let region = tailOffset(of: handle, size: size, lines: wanted)
+            bytesRead += region.bytesRead
+            guard let tail = read(handle, at: region.offset, length: size - region.offset) else {
+                return (empty, LoadCost(bytesRead: bytesRead, linesDecoded: linesDecoded))
+            }
+            bytesRead += tail.count
+
+            let decoded = decode(tail)
+            linesDecoded += decoded.count
+            if decoded.count >= wanted || region.offset == 0 {
+                let entries = Array(decoded.reversed().prefix(limit))
+                return (
+                    AuditLog(fileURL: fileURL, limit: limit, entries: entries),
+                    LoadCost(bytesRead: bytesRead, linesDecoded: linesDecoded)
+                )
+            }
+            wanted = wanted == 0 ? 1 : wanted * 2
+        }
+    }
+
+    // MARK: Tail reading
+
+    /// How much of the file the backwards scan reads per step. 64 KiB covers a few hundred audit
+    /// lines, so a 2 000-line window costs a handful of reads and never a whole-file one.
+    private static let tailChunkSize = 64 * 1024
+
+    /// The offset at which the newest `lines` newline-terminated lines of the file begin.
+    ///
+    /// Reads backwards from the end in fixed-size chunks, counting newline bytes, and stops as soon
+    /// as it has found one *more* newline than the lines it wants: that extra newline is the
+    /// terminator of the line before the oldest wanted line, which is what makes the returned offset
+    /// a line start rather than the middle of a record. Returns offset `0` when the file holds fewer
+    /// lines than that — reading the whole file is then the honest answer, and it is the only case
+    /// where the work is not bounded by `lines`.
+    private static func tailOffset(
+        of handle: FileHandle, size: UInt64, lines: Int
+    ) -> (offset: UInt64, bytesRead: Int) {
+        guard lines > 0, size > 0 else { return (size, 0) }
+        let needed = lines + 1
+        var seen = 0
+        var bytesRead = 0
+        var cursor = size
+        while cursor > 0 {
+            let length = min(UInt64(tailChunkSize), cursor)
+            let start = cursor - length
+            guard let chunk = read(handle, at: start, length: length), !chunk.isEmpty else { break }
+            bytesRead += chunk.count
+            var found: Int?
+            chunk.withUnsafeBytes { raw in
+                var index = raw.count - 1
+                while index >= 0 {
+                    if raw[index] == 0x0A {
+                        seen += 1
+                        if seen == needed {
+                            found = index
+                            return
+                        }
+                    }
+                    index -= 1
+                }
+            }
+            if let found {
+                return (start + UInt64(found) + 1, bytesRead)
+            }
+            cursor = start
+        }
+        return (0, bytesRead)
+    }
+
+    /// Reads exactly `length` bytes at `offset`, looping until it has them all or the file ends.
+    /// `FileHandle.read(upToCount:)` is allowed to return a short read; a tail cut short would
+    /// silently drop records, so the short read is continued rather than accepted.
+    private static func read(_ handle: FileHandle, at offset: UInt64, length: UInt64) -> Data? {
+        guard length <= UInt64(Int.max) else { return nil }
+        guard length > 0 else { return Data() }
+        do {
+            try handle.seek(toOffset: offset)
+        } catch {
+            return nil
+        }
+        var data = Data()
+        data.reserveCapacity(Int(length))
+        while data.count < Int(length) {
+            let piece: Data
+            do {
+                piece = try handle.read(upToCount: Int(length) - data.count) ?? Data()
+            } catch {
+                return nil
+            }
+            guard !piece.isEmpty else { break }
+            data.append(piece)
+        }
+        return data
+    }
+
+    /// Decodes every line of `tail` that is one, in file order.
+    private static func decode(_ tail: Data) -> [AuditEntry] {
         // Split on the newline *byte* so a torn line that ends mid-UTF-8-character (a kill in the
         // middle of a multi-byte code point) is skipped rather than poisoning the whole decode.
         let decoder = JSONDecoder()
         var decoded: [AuditEntry] = []
-        for line in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+        for line in tail.split(separator: 0x0A, omittingEmptySubsequences: true) {
             // A line that does not decode is a partially written or damaged one: skip *it*, keep
             // the rest. Failure here is expected, so it is not an error path.
             if let entry = try? decoder.decode(AuditEntry.self, from: Data(line)) {
                 decoded.append(entry)
             }
         }
-
-        return AuditLog(fileURL: fileURL, limit: limit, entries: Array(decoded.reversed().prefix(limit)))
+        return decoded
     }
 
     // MARK: Recording

@@ -16,6 +16,17 @@ final class ToolCallDeadlineTests: XCTestCase {
         }
     }
 
+    /// A run's deadline follows the budget its caller chose for the whole envelope — default 60 s —
+    /// not the 30 s an ordinary call gets, or a multi-step run would be cut off mid-envelope by the
+    /// transport that was supposed to carry it.
+    func testARunGetsItsAdvertisedBudgetPlusTheWaitMargin() {
+        XCTAssertEqual(ToolCallDeadline.seconds(tool: "run", arguments: [:]), 65)
+        XCTAssertEqual(ToolCallDeadline.seconds(tool: "run", arguments: ["timeout_ms": "60000"]), 65)
+        XCTAssertEqual(ToolCallDeadline.seconds(tool: "run", arguments: ["timeout_ms": "120000"]), 125)
+        XCTAssertEqual(ToolCallDeadline.seconds(tool: "run", arguments: ["timeout_ms": "999999999"]), 125)
+        XCTAssertEqual(ToolCallDeadline.seconds(tool: "run", arguments: ["timeout_ms": "1"]), 5.001)
+    }
+
     func testPeopleStillHaveTheFullApprovalWindow() {
         for tool in ["ask_user", "request_permission"] {
             XCTAssertEqual(ToolCallDeadline.seconds(tool: tool, arguments: [:]), 305)

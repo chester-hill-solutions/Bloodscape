@@ -114,6 +114,24 @@ final class EngineElementHandlesReportTests: XCTestCase {
         )
     }
 
+    /// `mutation_gen` is additive (DEC-21): a report from the older script — or from a page that
+    /// forbids observation — decodes with a default rather than failing the whole body, exactly as
+    /// `invalid_selector` does. `0` is the same answer an unobserving document gives, so an absent
+    /// key reads as "never moved" instead of as a malformed report.
+    func testMutationGenIsAdditiveAndDefaultsToZero() throws {
+        let older = #"{"elements":[{"handle":"1","role":"button","text":"Go"}],"is_truncated":false}"#
+        let olderReport = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: older)))
+        XCTAssertEqual(olderReport.handles.mutationGen, 0, "an older report decodes, and its document reads as never having moved")
+
+        let current = #"{"elements":[{"handle":"1","role":"button","text":"Go"}],"is_truncated":false,"mutation_gen":7}"#
+        let currentReport = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: current)))
+        XCTAssertEqual(currentReport.handles.mutationGen, 7)
+
+        // A fresh constructor starts at the same default, so the two spellings of "no generation
+        // reported" cannot disagree.
+        XCTAssertEqual(EngineElementHandles(elements: [], isTruncated: false).mutationGen, 0)
+    }
+
     // MARK: Rejecting what is not ours
 
     /// The whole reason the body is validated rather than sliced: a body that is not the JSON we expect
