@@ -17,7 +17,7 @@ import Darwin
 let discoveryURL = AgentSurfaceDiscovery.defaultURL()
 
 func fail(_ message: String, code: Int32 = 2) -> Never {
-    FileHandle.standardError.write(Data(("crab: " + message + "\n").utf8))
+    CLIStderr.write("crab: " + message + "\n")
     exit(code)
 }
 
@@ -255,32 +255,21 @@ func connect(attempts: Int = 5, clientName: String = "crab-cli", readOnly: Bool 
         } catch {
             if let clientError = error as? MCPClient.ClientError, case .closed = clientError {
                 let status = AgentStatus.load(from: AgentStatus.defaultURL())
-                if readOnly {
-                    if let status, status.readOnlyClients.count >= status.readOnlyCapacity {
-                        fail("""
-                            the read-only socket already serves \(status.readOnlyClients.count) observers \
-                            (capacity \(status.readOnlyCapacity)).
-                              Close one and retry. The writer sessions are unaffected.
-                              Socket: \(socketPath)
-                            """)
-                    }
-                    fail("""
-                        the browser closed the read-only connection before the handshake.
-                          Run `crab status`; if the browser is healthy, retry.
-                          Socket: \(socketPath)
-                        """)
-                }
-                if let status, status.isAtStdioCapacity,
-                   let message = status.capacityRefusalMessage(
-                       socketPath: socketPath, expectedHostPID: discovery.pid
-                   ) {
-                    fail(message)
-                }
-                fail("""
-                    the browser closed the connection before the handshake.
-                      It may be shutting down or at capacity; run `crab status` and retry.
-                      Socket: \(socketPath)
-                    """)
+                // A closed handshake is a refusal, and this is the whole of what the CLI does about
+                // it: print through the non-raising writer and exit non-zero. Nothing after the
+                // refusal touches the socket again, so a full slot can never become a crash
+                // (`FIELD-NOTES-14.md` §3).
+                let refusal = ConnectionRefusal.report(
+                    readOnly: readOnly,
+                    readOnlyClients: status?.readOnlyClients.count ?? 0,
+                    readOnlyCapacity: status?.readOnlyCapacity ?? 0,
+                    atWriterCapacity: status?.isAtStdioCapacity ?? false,
+                    capacityMessage: status?.capacityRefusalMessage(
+                        socketPath: socketPath, expectedHostPID: discovery.pid
+                    ),
+                    socketPath: socketPath
+                )
+                fail(refusal.message, code: refusal.exitCode)
             }
             lastError = error
             if attempt < attempts {
@@ -344,7 +333,7 @@ let replHelp = """
 
 func printToolResult(_ text: String, isError: Bool, json: Bool) {
     if isError {
-        FileHandle.standardError.write(Data(("crab: " + text + "\n").utf8))
+        CLIStderr.write("crab: " + text + "\n")
         exit(1)
     }
     if json {
@@ -356,10 +345,10 @@ func printToolResult(_ text: String, isError: Bool, json: Bool) {
         // a person and exist only for `--json`. On stderr, beside the note, so a pipe still
         // carries only the payload.
         if let summary = ToolOutput.summary(from: text) {
-            FileHandle.standardError.write(Data((summary + "\n").utf8))
+            CLIStderr.write(summary + "\n")
         }
         if let note = ToolOutput.note(from: text) {
-            FileHandle.standardError.write(Data((note + "\n").utf8))
+            CLIStderr.write(note + "\n")
         }
     }
 }
@@ -407,9 +396,7 @@ func runDoctor(json: Bool, reclaim: Bool, yes: Bool, all: Bool, pid: Int32?) -> 
         chosen = targets
     } else if targets.isEmpty {
         print(json ? report.jsonString() : report.text())
-        FileHandle.standardError.write(Data(
-            ("crab: nothing to reclaim — " + report.repair + "\n").utf8
-        ))
+        CLIStderr.write("crab: nothing to reclaim — " + report.repair + "\n")
         exit(report.exitCode == 0 ? 2 : report.exitCode)
     } else {
         print(json ? report.jsonString() : report.text())
@@ -421,9 +408,7 @@ func runDoctor(json: Bool, reclaim: Bool, yes: Bool, all: Bool, pid: Int32?) -> 
 
     guard !chosen.isEmpty else {
         print(json ? report.jsonString() : report.text())
-        FileHandle.standardError.write(Data(
-            ("crab: nothing to reclaim — " + report.repair + "\n").utf8
-        ))
+        CLIStderr.write("crab: nothing to reclaim — " + report.repair + "\n")
         exit(report.exitCode == 0 ? 2 : report.exitCode)
     }
 
@@ -441,7 +426,7 @@ func runDoctor(json: Bool, reclaim: Bool, yes: Bool, all: Bool, pid: Int32?) -> 
                 """, code: 2)
         }
         let names = chosen.map { "\($0.name) (pid \($0.pid))" }.joined(separator: ", ")
-        FileHandle.standardError.write(Data(("Reclaim \(names)? [y/N] ").utf8))
+        CLIStderr.write("Reclaim \(names)? [y/N] ")
         guard let answer = readLine(strippingNewline: true),
               answer.lowercased().hasPrefix("y") else {
             fail("reclaim cancelled; nothing was signalled.", code: 2)
@@ -467,10 +452,10 @@ func runDoctor(json: Bool, reclaim: Bool, yes: Bool, all: Bool, pid: Int32?) -> 
     }
 
     report = AgentDoctorReport.inspect(discoveryURL: discoveryURL, statusURL: statusURL)
-    FileHandle.standardError.write(Data(
-        ("reclaimed \(chosen.count) client(s); socket is "
-            + (report.health == .healthy ? "free" : "still unavailable") + "\n").utf8
-    ))
+    CLIStderr.write(
+        "reclaimed \(chosen.count) client(s); socket is "
+            + (report.health == .healthy ? "free" : "still unavailable") + "\n"
+    )
     print(json ? report.jsonString() : report.text())
     exit(report.health == .healthy ? 0 : (report.exitCode == 0 ? 2 : report.exitCode))
 }
@@ -573,26 +558,26 @@ case .repl(let idleTimeout, let readOnly):
         readOnly: readOnly
     )
     client.onDisconnect { @Sendable reason in
-        FileHandle.standardError.write(Data(("crab: connection lost — " + reason + ". Reconnect before continuing.\n").utf8))
+        CLIStderr.write("crab: connection lost — " + reason + ". Reconnect before continuing.\n")
         exit(2)
     }
-    FileHandle.standardError.write(Data("crab repl — type 'help', 'tools', or 'quit'.\n".utf8))
+    CLIStderr.write("crab repl — type 'help', 'tools', or 'quit'.\n")
     if let idleTimeout {
-        FileHandle.standardError.write(Data(
-            ("crab repl: idle lease \(Int(idleTimeout))s; no input for that long closes the connection.\n").utf8
-        ))
+        CLIStderr.write(
+            "crab repl: idle lease \(Int(idleTimeout))s; no input for that long closes the connection.\n"
+        )
     }
     var reader = ReplInputReader()
     while true {
-        FileHandle.standardError.write(Data("crab> ".utf8))
+        CLIStderr.write("crab> ")
         let input = reader.nextLine(timeout: idleTimeout)
         switch input {
         case .eof:
             exit(0)
         case .idleTimeout:
-            FileHandle.standardError.write(Data(
-                ("crab repl: no input for \(Int(idleTimeout ?? 0))s; closing the connection.\n").utf8
-            ))
+            CLIStderr.write(
+                "crab repl: no input for \(Int(idleTimeout ?? 0))s; closing the connection.\n"
+            )
             exit(0)
         case .line(let line):
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -610,7 +595,7 @@ case .repl(let idleTimeout, let readOnly):
                         print(tool["name"] as? String ?? "?")
                     }
                 } catch {
-                    FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
+                    CLIStderr.write("crab: \(error)\n")
                 }
                 continue
             default:
@@ -622,25 +607,25 @@ case .repl(let idleTimeout, let readOnly):
             // with "Argument 'I' is not key=value" (FIELD-NOTES-6 N1).
             switch CLIArguments.tokenize(trimmed) {
             case .failure(let error):
-                FileHandle.standardError.write(Data(("crab: \(error.description)\n").utf8))
+                CLIStderr.write("crab: \(error.description)\n")
             case .success(let parts):
                 guard let tool = parts.first else { continue }
                 switch CLIArguments.parsePairs(Array(parts.dropFirst())) {
                 case .failure(let error):
-                    FileHandle.standardError.write(Data(("crab: \(error.description)\n").utf8))
+                    CLIStderr.write("crab: \(error.description)\n")
                 case .success(let arguments):
                     do {
                         let result = try client.callTool(tool, arguments: arguments)
                         if result.isError {
-                            FileHandle.standardError.write(Data(("crab: " + result.text + "\n").utf8))
+                            CLIStderr.write("crab: " + result.text + "\n")
                         } else {
                             print(ToolOutput.payload(from: result.text))
                             if let note = ToolOutput.note(from: result.text) {
-                                FileHandle.standardError.write(Data((note + "\n").utf8))
+                                CLIStderr.write(note + "\n")
                             }
                         }
                     } catch {
-                        FileHandle.standardError.write(Data(("crab: \(error)\n").utf8))
+                        CLIStderr.write("crab: \(error)\n")
                     }
                 }
             }
