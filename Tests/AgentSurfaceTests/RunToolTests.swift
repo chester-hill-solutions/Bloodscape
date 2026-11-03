@@ -570,6 +570,33 @@ struct RunToolTests {
         }
     }
 
+    /// A `tb_…` handle inside a step is canonicalised **before** the union reads the target profile —
+    /// the run twin of `AgentConversationTests`' direct-call test. Without it, rule 3 cannot see
+    /// through the handle, and handles are the *normal* addressing form: a step naming a personal
+    /// tab by its live alias would pass the union and be caught one layer later as a controller
+    /// *failure* instead of the denial it is. This is the case where the union check's own comment —
+    /// "the same profile-resolution a direct call gets" — is either true or a lie.
+    @Test("a run step addressed by a tb_ handle for a personal tab is denied before any step runs")
+    func runStepLiveHandleCannotReachAnotherProfile() async throws {
+        var (state, _) = makeState()
+        let personalTab = SidebarItem(
+            id: SidebarItemID(rawValue: "si_private"),
+            content: .tab(TabContent(url: nil, engineTabID: EngineTabID(rawValue: "tb_private")))
+        )
+        // Space 0 is the person's; `makeState` appends the agent's space.
+        state.workspace.windows[0].spaces[0].append(personalTab, to: .unpinned)
+        let host = makeHost(state: state, in: makeDirectory())
+        let steps = try stepsJSON(tool: "set_zoom", arguments: ["tab_id": "tb_private", "level": "1"])
+
+        do {
+            _ = try await call(host, "run", ["steps": steps], sessionID: "as_union_alias")
+            Issue.record("a personal tab addressed by its live handle must be denied inside the union, not run")
+        } catch let denial as PolicyDenial {
+            #expect(String(describing: denial).contains("targets profile"),
+                    "the refusal is the profile rule, not a generic denial")
+        }
+    }
+
     // MARK: One call, one record
 
     /// The reason steps re-enter `dispatch` and never `call`: N steps must not become N audit

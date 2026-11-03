@@ -974,11 +974,21 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     reason: "run step '\(step.tool)' declares no capability, so it cannot be authorized"
                 )
             }
+            // A live engine alias resolves to the durable id **before** the profile is read, exactly
+            // as `call` does for a direct request. An agent holds `tb_…` handles — they are the
+            // normal addressing form — and a profile rule that cannot see through them would skip
+            // rule 3 for precisely the steps agents write, leaving the controller's `foreignItem`
+            // refusal to catch it one layer later as a *failure* instead of the denial it is.
+            var stepArguments = step.arguments
+            if let raw = stepArguments["tab_id"],
+               let itemID = state.workspace.itemID(matching: raw) {
+                stepArguments["tab_id"] = itemID.rawValue
+            }
             // The requirement is resolved from the step's own destination, not from its name
             // alone: a `navigate` step to a `file:` URL demands `navigate:file` however the
             // envelope described itself, which is the hole DEC-25 exists to close — without this
             // resolution an acting session could reach the local disk through a run.
-            let targetURL = step.arguments["url"].flatMap(URL.init(string:))
+            let targetURL = stepArguments["url"].flatMap(URL.init(string:))
             let capability = PolicyEngine.requiredCapability(
                 for: PolicyRequest(tool: step.tool, capability: base, targetURL: targetURL)
             ) ?? base
@@ -987,7 +997,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 capability: capability,
                 // The step's own target resolution, not the envelope's: a step naming a tab in
                 // another profile meets rule 3 exactly as the same call made directly would.
-                targetProfileID: Self.targetProfile(arguments: step.arguments, state: state),
+                targetProfileID: Self.targetProfile(arguments: stepArguments, state: state),
                 targetURL: targetURL
             )
             switch policy.evaluate(request, grant: grant) {
