@@ -312,6 +312,10 @@ Usage:
   crab exec <tool> [key=value ...] [--json] [--read-only]
                                          One call; --read-only uses the observer socket
                                          even while another client owns the writer
+  crab run [--steps '<json>' | --steps -] [--json]
+                                         Several tool steps in one call, in order,
+                                         stopping at the first failure;
+                                         --steps - reads the step JSON from stdin
   crab repl [--idle-timeout <duration> | --no-idle-timeout] [--read-only]
                                          Interactive tool calls (default lease 60m);
                                          --read-only attaches to the observer socket
@@ -522,6 +526,30 @@ case .exec(let tool, let arguments, let json, let readOnly):
     )
     do {
         let result = try client.callTool(tool, arguments: arguments)
+        printToolResult(result.text, isError: result.isError, json: json)
+    } catch {
+        fail("\(error)", code: 1)
+    }
+
+case .run(let steps, let json):
+    // `--steps -` reads the envelope from stdin: a step list is exactly the argument a shell
+    // mangles — quotes, newlines, a here-document's worth of JSON — and a pipe is the natural
+    // way to write one.
+    let envelope: String
+    if steps == "-" {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            fail("--steps - expected the step JSON on stdin", code: 1)
+        }
+        envelope = text
+    } else {
+        envelope = steps
+    }
+    let client = connect(clientName: "crab run")
+    do {
+        let result = try client.callTool("run", arguments: ["steps": envelope])
         printToolResult(result.text, isError: result.isError, json: json)
     } catch {
         fail("\(error)", code: 1)

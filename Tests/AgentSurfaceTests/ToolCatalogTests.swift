@@ -49,7 +49,9 @@ final class ToolCatalogTests: XCTestCase {
     /// elements), all on the same console channel and the same `read:page` authority. `wait_for_selector`
     /// is the fourth: the same reach, asked repeatedly until the element appears. Then `click` and
     /// `type_text` put those handles to use under `act:page`. The last three are the conversation verbs
-    /// (§8): `ask_user`, `request_permission` and `report_activity`, all under `ask:user`. That is why
+    /// (§8): `ask_user`, `request_permission` and `report_activity`, all under `ask:user`. `run` closes
+    /// the list: the multi-step executor, mapped to `read:sidebar` because it grants no authority its
+    /// steps do not each carry. That is why
     /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
@@ -61,6 +63,7 @@ final class ToolCatalogTests: XCTestCase {
         "click", "type_text", "open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
         "reload", "stop", "go_back", "go_forward", "set_zoom", "set_pane_width", "restore_last_closed",
         "ask_user", "request_permission", "report_activity",
+        "run",
     ]
 
     /// The arguments each acting verb is documented to accept. Used to prove the happy path validates
@@ -99,6 +102,9 @@ final class ToolCatalogTests: XCTestCase {
         "ask_user": ["question": "Which tab?", "options": #"["Yes","No"]"#],
         "request_permission": ["capability": "navigate:file", "reason": "to read a local file"],
         "report_activity": ["status": "Reading the page"],
+        // `steps` is a string holding JSON for the same scalar-transport reason, and one step is
+        // the happy path that proves the envelope parses and normalises at all.
+        "run": ["steps": #"[{"tool":"list_tabs","arguments":{}}]"#],
     ]
 
     private func actingDescriptor(_ name: String) throws -> ToolDescriptor {
@@ -365,18 +371,17 @@ final class ToolCatalogTests: XCTestCase {
     }
 
     /// The pane structure SP7 exposes rides in payloads that already exist; it adds **no tool**, and
-    /// this pins that. The served count is **25 of 25 declared** since `type_text` stopped being withheld
-    /// and the three conversation verbs landed (that measurement is named on
-    /// `testTypeTextIsServedAndTheWithheldSetIsEmpty`) — a number a change to the surface must move
-    /// deliberately rather than by accident.
+    /// this pins that. Nothing is withheld (`type_text`'s measurement is named on
+    /// `testTypeTextIsServedAndTheWithheldSetIsEmpty`), so served == declared and the count is a
+    /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 41,
-            "41 core tools are declared (12 read-only + 29 acting, including native surface inspection)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 42,
+            "42 core tools are declared (11 read-only + 31 acting, including the run executor)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 55,
-            "55 tools are served; native surface inspection/cancellation are deliberate additions to the dialog and selection surface"
+            ToolCatalog.all.count, 56,
+            "56 tools are served; the run executor is a deliberate addition — one envelope over the existing catalogue, granting no authority its steps do not each carry"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -449,6 +454,7 @@ final class ToolCatalogTests: XCTestCase {
             "ask_user": ["question"],
             "request_permission": ["capability"],
             "report_activity": ["status"],
+            "run": ["steps"],
             ]
         XCTAssertEqual(Set(expected.keys), Set(actingNames))
         for (name, required) in expected {

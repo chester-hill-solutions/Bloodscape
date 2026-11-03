@@ -463,6 +463,23 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"status":{"type":"string","description":"A short human-readable status — what you are doing now. Shown as your claim, never as something the browser observed."}},"required":["status"]}"#,
             returnsPageContent: false
         ),
+        // The multi-step executor. A sequence of *existing* tool calls in one round trip, so an
+        // agent can open a menu and click an item without six separate calls — the repro in
+        // FIELD-NOTES-11. It grants no authority of its own: the tool maps to the weakest
+        // capability and every step's own requirement is judged against the session grant before
+        // any step dispatches (`PolicyEngine`, DEC-25), so wrapping a verb in a run can never
+        // widen what a session may do.
+        ToolDescriptor(
+            name: "run",
+            title: "Run steps",
+            summary: "Run a short sequence of tool calls in one round trip: the steps run in order, stop at the first failure, and each step's result is reported beside the run's own status.",
+            inputSchema: #"{"type":"object","properties":{"steps":{"type":"string","description":"The steps to run, in order, as a JSON array of {\"tool\": …, \"arguments\": {…}} objects. Each tool must be in tools/list; run itself cannot be a step; every argument value must be a string. Every step is validated before the run starts, so the first invalid step fails the whole call. It is a *string* holding JSON, not an array, because the transport passes every argument as a scalar (MCPServer)."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":60000,"description":"Total budget across every step. A budget that runs out stops the run and reports timed_out with the steps that completed; it is enforced between steps, so one long step can overrun it."}},"required":["steps"]}"#,
+            // The envelope embeds each step's `data`, and a step can be a page read, so a run can
+            // hand back page-authored values exactly as the embedded read would. The warning
+            // belongs here once, for the whole envelope — a caller must not have to know which
+            // step carried the page's text to know that some of it did.
+            returnsPageContent: true
+        ),
         // `get_page_text` now leads this group — a *read* among verbs, which is the right place for it
         // twice over: its capability is `read:page`, and there is no case for acting before you have
         // read. It was held back while it could only fail (its engine read is asynchronous and the
@@ -962,6 +979,12 @@ public enum ToolCatalog {
                 return .success(normalised)
             }
 
+        // The multi-step executor. One argument that is itself a programme, so the validator's job
+        // is bigger than usual: the whole envelope — every step, through every step's own
+        // validator — is checked here, at the boundary, before any side effect can exist.
+        case "run":
+            return validateRun(arguments)
+
         default:
             // The server rejects an unknown tool before it reaches here, so this is the typed
             // backstop: a stray name must produce a decode-able MCP error, never a trap.
@@ -1080,6 +1103,23 @@ public enum ToolCatalog {
     /// than throwing — a timeout is an observation, not an error.
     private static let navigationTimeoutRange = 1...120_000
     private static let defaultNavigationTimeoutMs = 30_000
+
+    /// How many steps one `run` envelope may carry. One step is the floor — a zero-step run would be
+    /// a round trip that reports nothing — and fifty is the ceiling past which a caller is not
+    /// composing an action but streaming a programme at the browser, which is what the byte budget
+    /// and the single audit envelope exist to bound.
+    private static let runStepRange = 1...50
+
+    /// The byte budget for the `steps` JSON string. The `source_quotes` precedent rather than a
+    /// page-read budget, because this is caller-authored text arriving whole in one argument, not
+    /// page content read out in slices — and it is checked before the string is ever parsed, so
+    /// thirty-two kilobytes of anything is refused without being interpreted.
+    private static let runStepsByteRange = 1...32_768
+
+    /// The default total budget for a run. Sixty seconds is enough for a click-and-wait sequence on
+    /// a local page and short enough that a wedged run is still one tool call rather than a lost
+    /// session. Mirrored by the CLI's transport deadline, which adds its own margin on top.
+    private static let defaultRunTimeoutMs = 60_000
 
     /// Shared by every no-argument tool so `parameterless` can recognise them by construction.
     private static let noArgumentsSchema = #"{"type":"object","properties":{},"required":[]}"#
@@ -1482,6 +1522,19 @@ public enum ToolCatalog {
         return .success(number)
     }
 
+    /// The `timeout_ms` argument of `run`, which is a **total budget across every step** rather than
+    /// one wait, so it defaults to sixty seconds and not the thirty a single wait gets. The range is
+    /// the waits' — two minutes is a ceiling on any budget this surface takes — and the failure names
+    /// that range at the moment a caller is fixing the call, exactly as the waits' helper does.
+    private static func optionalRunTimeoutMs(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultRunTimeoutMs) }
+        guard let number = Int(value) else { return .failure(.unknownValue("timeout_ms", value)) }
+        guard navigationTimeoutRange.contains(number) else {
+            return .failure(.outOfRange("timeout_ms", number, navigationTimeoutRange))
+        }
+        return .success(number)
+    }
+
     private static func validateListTabs(
         _ arguments: [String: String]
     ) -> Result<[String: String], ToolArgumentError> {
@@ -1685,5 +1738,124 @@ public enum ToolCatalog {
             return .failure(.missing("text"))
         }
         return .success(["tab_id": id, "handle": element, "text": body])
+    }
+
+    /// One step of a `run` envelope, as the executor will run it.
+    ///
+    /// Internal rather than public because nothing outside this module interprets a step — the CLI
+    /// carries the JSON string verbatim, and the wire contract is the descriptor's schema. The
+    /// `arguments` are the **normalised** ones ``validate(tool:arguments:)`` produced, so the
+    /// executor never has to reason about an absent default any more than a direct call would.
+    struct RunStep: Equatable, Sendable {
+        var tool: String
+        var arguments: [String: String]
+    }
+
+    /// Parses the `steps` JSON string into the steps the executor will run.
+    ///
+    /// The one parse every phase shares: ``validate(tool:arguments:)`` refuses a bad step from
+    /// here, and the host's capability check and executor read the same steps from here, so the
+    /// three cannot disagree about what a step is. The wire form is a *string holding JSON* for
+    /// the same reason `ask_user.options` is — the transport passes every argument as a scalar
+    /// (`MCPServer`) — and this is where that string becomes structure, once.
+    ///
+    /// Every refusal is a ``ToolArgumentError`` naming the first bad step **in envelope order**,
+    /// so a caller fixing a fifty-step envelope is pointed at the one step to fix rather than at
+    /// the payload. The prose carries the position; it never echoes the payload, which can be
+    /// thirty kilobytes of caller text an error message has no business repeating.
+    static func parseRunSteps(_ raw: String) -> Result<[RunStep], ToolArgumentError> {
+        guard let data = raw.data(using: .utf8),
+              let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+        else {
+            return .failure(.unknownValue("steps", "Expected a JSON array of steps."))
+        }
+        guard runStepRange.contains(parsed.count) else {
+            return .failure(.outOfRange("steps", parsed.count, runStepRange))
+        }
+        // Membership is judged against the *served* catalogue, so a tool that is declared but
+        // withheld answers "not a tool" exactly as it would to a direct call.
+        let served = Set(all.map(\.name))
+        var steps: [RunStep] = []
+        steps.reserveCapacity(parsed.count)
+        for (index, entry) in parsed.enumerated() {
+            guard let object = entry as? [String: Any] else {
+                return .failure(.unknownValue("steps", "Step \(index) is not an object."))
+            }
+            // Exactly these two keys. A step carrying anything else — an `$ref`, a label, a field
+            // from a future revision — is refused rather than partially honoured, because a step
+            // the executor silently ignores half of is a step the caller believes ran and did not.
+            guard Set(object.keys) == ["tool", "arguments"] else {
+                return .failure(.unknownValue("steps", "Step \(index) must have exactly the keys \"tool\" and \"arguments\"."))
+            }
+            // Schema order within a step: `tool` first, then `arguments`.
+            guard let tool = object["tool"] as? String else {
+                return .failure(.unknownValue("steps", "Step \(index) has a \"tool\" that is not a string."))
+            }
+            guard served.contains(tool) else {
+                return .failure(.unknownValue("steps", "Step \(index) names '\(tool)', which is not a tool."))
+            }
+            guard tool != "run" else {
+                return .failure(.unknownValue("steps", "Step \(index) names 'run'; a run cannot nest another run."))
+            }
+            guard let fields = object["arguments"] as? [String: Any] else {
+                return .failure(.unknownValue("steps", "Step \(index) has \"arguments\" that are not an object."))
+            }
+            // The transport is scalar-only, so a step's arguments arrive as a direct call's do:
+            // strings. A number or a nested object here is a caller error, refused rather than
+            // stringified, because quietly re-typing it is how a caller's model of the contract
+            // drifts from the contract. Keys are walked sorted so the refusal names the same
+            // field every time — which field a caller is told to fix must not depend on
+            // dictionary iteration order.
+            var arguments: [String: String] = [:]
+            for key in fields.keys.sorted() {
+                guard let value = fields[key] as? String else {
+                    return .failure(.unknownValue("steps", "Step \(index) has an argument '\(key)' whose value is not a string."))
+                }
+                arguments[key] = value
+            }
+            // The step's arguments are validated **here**, through the same validator a direct
+            // call passes through, so a bad step is one typed error before any side effect — the
+            // whole point of an envelope-time check. The error is the step tool's own, unchanged:
+            // a `tab_id` that is not an id says so on `tab_id`, exactly as it would have.
+            switch validate(tool, arguments: arguments) {
+            case .success(let normalised):
+                steps.append(RunStep(tool: tool, arguments: normalised))
+            case .failure(let error):
+                return .failure(error)
+            }
+        }
+        return .success(steps)
+    }
+
+    /// `run` takes one argument that is itself a programme: the `steps` JSON string. The envelope
+    /// is validated whole, here, before any step exists as a side effect — the first invalid step
+    /// is the call's one typed error, not the third thing an agent did before being told no.
+    private static func validateRun(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let steps = requireString("steps", arguments["steps"])
+        let timeout = optionalRunTimeoutMs(arguments["timeout_ms"])
+
+        // Schema order: `steps` is checked before `timeout_ms`, so which error a caller sees is a
+        // property of the schema and not of evaluation order — the rule the multi-field
+        // validators above follow.
+        if case .failure(let error) = steps { return .failure(error) }
+        guard case .success(let raw) = steps else { return .failure(.missing("steps")) }
+
+        // The byte cap is checked before the parse, exactly as `source_quotes` is bounded before
+        // it is read: an over-budget envelope is refused as a size, not interpreted first.
+        guard runStepsByteRange.contains(raw.utf8.count) else {
+            return .failure(.outOfRange("steps", raw.utf8.count, runStepsByteRange))
+        }
+        if case .failure(let error) = parseRunSteps(raw) { return .failure(error) }
+        if case .failure(let error) = timeout { return .failure(error) }
+
+        guard case .success(let ms) = timeout else {
+            return .failure(.unknownValue("timeout_ms", arguments["timeout_ms"] ?? ""))
+        }
+        // The steps string is carried through as the caller wrote it — it is the programme, not a
+        // value to re-encode — and the budget is normalised in so the host never sees an absent
+        // one, the same rule every defaulted argument follows.
+        return .success(["steps": raw, "timeout_ms": String(ms)])
     }
 }

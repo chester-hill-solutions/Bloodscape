@@ -909,6 +909,19 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
         }
 
+        // **FND-1's per-step capability union (DEC-25), and the reason `run` can exist at all.**
+        // A run's steps re-enter ``dispatch(_:arguments:state:as:sessionID:)`` directly — never
+        // `call`, which would re-audit, re-report activity and re-evaluate policy per step — so
+        // this is the one place those steps are judged, and it runs **before any of them does**.
+        // Every step's requirement is resolved exactly as a direct call's is (the `file:`
+        // destination rule included) and evaluated against this same grant, so a run can never
+        // exceed what its steps each authorize: a read-only session is refused a run containing
+        // `navigate` before anything moves, and a `navigate` step to a `file:` URL cannot ride an
+        // acting grant either.
+        if name == "run" {
+            try authorizeRunSteps(arguments, state: state, grant: grant, transport: transport)
+        }
+
         let result: ToolResult
         do {
             result = try dispatch(
@@ -920,6 +933,76 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
         audit(name, arguments, outcome: .allowed, transport: transport, state: state)
         return result
+    }
+
+    /// The capability union of a `run` envelope: every step, judged before any of them runs.
+    ///
+    /// This is FND-1's security boundary (DEC-25) and the load-bearing half of the tool. A step
+    /// re-enters ``dispatch(_:arguments:state:as:sessionID:)`` with no policy of its own, so the
+    /// whole union of what the steps need is decided here — against the same grant, through the
+    /// same engine, with the same destination- and profile-resolution a direct call gets. `run`
+    /// mapping to the weakest capability is what keeps this the *only* check the tool needs: the
+    /// envelope never adds authority, it can only spend what each step already had.
+    ///
+    /// A step that would need the person's confirmation (L3) is refused rather than asked: a run
+    /// is one call and has no place to stop mid-flight for a card, so the person confirms the
+    /// direct verb instead — fail closed, never "ask later" or "run it anyway".
+    ///
+    /// A refusal is one denial for the whole run, audited like every other denial and thrown
+    /// before dispatch, so the caller is told which reach exceeded the grant and nothing has run.
+    private func authorizeRunSteps(
+        _ arguments: [String: String],
+        state: AgentSurfaceState,
+        grant: SessionGrant,
+        transport: SessionGrant.Transport
+    ) throws {
+        // Unreachable once `call` has validated — the same string parses in `dispatch` — but this
+        // is a boundary, and a boundary does not trust that a previous layer ran.
+        guard let raw = arguments["steps"] else { throw ToolArgumentError.missing("steps") }
+        let steps: [ToolCatalog.RunStep]
+        switch ToolCatalog.parseRunSteps(raw) {
+        case .success(let parsed): steps = parsed
+        case .failure(let error): throw error
+        }
+        for step in steps {
+            // Fail closed on a step tool with no mapping, exactly as `perform` does for the call
+            // itself: a step nothing authorizes is a step that walks around the boundary.
+            guard let base = PolicyEngine.capability(forTool: step.tool) else {
+                audit("run", arguments, outcome: .denied, transport: transport, state: state)
+                throw PolicyDenial.denied(
+                    missing: .readSidebar,
+                    reason: "run step '\(step.tool)' declares no capability, so it cannot be authorized"
+                )
+            }
+            // The requirement is resolved from the step's own destination, not from its name
+            // alone: a `navigate` step to a `file:` URL demands `navigate:file` however the
+            // envelope described itself, which is the hole DEC-25 exists to close — without this
+            // resolution an acting session could reach the local disk through a run.
+            let targetURL = step.arguments["url"].flatMap(URL.init(string:))
+            let capability = PolicyEngine.requiredCapability(
+                for: PolicyRequest(tool: step.tool, capability: base, targetURL: targetURL)
+            ) ?? base
+            let request = PolicyRequest(
+                tool: step.tool,
+                capability: capability,
+                // The step's own target resolution, not the envelope's: a step naming a tab in
+                // another profile meets rule 3 exactly as the same call made directly would.
+                targetProfileID: Self.targetProfile(arguments: step.arguments, state: state),
+                targetURL: targetURL
+            )
+            switch policy.evaluate(request, grant: grant) {
+            case .allow:
+                continue
+            case .deny(let missing, let reason):
+                audit("run", arguments, outcome: .denied, transport: transport, state: state)
+                throw PolicyDenial.denied(missing: missing, reason: "Refused before any step ran: \(reason)")
+            case .requireConfirmation(let reason):
+                audit("run", arguments, outcome: .denied, transport: transport, state: state)
+                throw PolicyDenial.confirmationRequired(
+                    reason: "Refused before any step ran: \(reason) A run is one call and cannot stop to ask mid-flight; call the verb directly."
+                )
+            }
+        }
     }
 
     // MARK: Authorization inputs
@@ -1930,6 +2013,22 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 note: "Recorded as the agent's own claim about what it is doing."
             )
 
+        case "run":
+            // The catalogue validated the envelope and normalised the budget at `call`; this
+            // re-parse comes from the same function the validator used, so the executor and the
+            // validator cannot disagree about what a step is. The union check in `perform` has
+            // already authorised every step by the time a step runs from here.
+            guard let rawSteps = arguments["steps"] else { throw ToolArgumentError.missing("steps") }
+            guard let timeoutMs = arguments["timeout_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("timeout_ms", arguments["timeout_ms"] ?? "(missing)")
+            }
+            switch ToolCatalog.parseRunSteps(rawSteps) {
+            case .success(let steps):
+                result = runSteps(steps, timeoutMs: timeoutMs, state: state, as: grant, sessionID: sessionID)
+            case .failure(let error):
+                throw error
+            }
+
         default:
             throw ToolCallError.unknownTool(name)
         }
@@ -2110,6 +2209,125 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         guard let pageActor else { throw ToolCallError.stateUnavailable }
         return try blockingMainActorRead {
             try await pageActor.agentTypeText(itemID: itemID, handle: handle, text: text)
+        }
+    }
+
+    /// FND-1's executor: the steps of one `run`, in order, in-band.
+    ///
+    /// Steps re-enter ``dispatch(_:arguments:state:as:sessionID:)`` — never
+    /// ``call(_:arguments:transport:sessionID:)``, which would re-audit, re-report activity and
+    /// re-evaluate policy per step, giving a fifty-step run fifty audit rows and fifty activity
+    /// pairs for one call. Authority is already settled: the union check in `perform` refused the
+    /// whole run unless every step was allowed, so by the time a step reaches here its capability
+    /// is a settled fact, not something to re-ask.
+    ///
+    /// A step that **fails** is reported in-band — `status:"failed"`, the failing index, the
+    /// completed steps — rather than thrown, because a throw collapses into one `isError` text
+    /// blob (`MCPServer`) and discards everything the run already did. Stopping is the point:
+    /// later steps were composed against earlier ones' effects, and running them after a failure
+    /// is how a click-then-type becomes a type into the wrong field.
+    ///
+    /// The `timeout_ms` budget spans the whole run and is enforced **between** steps. It cannot
+    /// interrupt the step in flight — dispatch is synchronous by construction — so one long step
+    /// can overrun it; the CLI's transport deadline adds its own margin on top, and a budget
+    /// reached is an observation (`timed_out`), never an error, the rule
+    /// ``waitForNavigation(itemID:timeout:)`` already follows.
+    private func runSteps(
+        _ steps: [ToolCatalog.RunStep],
+        timeoutMs: Int,
+        state: AgentSurfaceState,
+        as grant: SessionGrant,
+        sessionID: String
+    ) -> ToolResult {
+        // Uptime rather than `Date()`: a budget is a duration, and a wall clock that jumps under
+        // NTP must not be able to shorten or lengthen one.
+        let started = DispatchTime.now().uptimeNanoseconds
+        func elapsedMs() -> Int {
+            Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+        }
+
+        var entries: [RunStepPayload] = []
+        entries.reserveCapacity(steps.count)
+        // A run's single provenance label follows the promise every `ToolResult` makes: the *most*
+        // untrusted provenance present in `data`. A failed step contributes nothing — its error
+        // prose is ours — so a run whose every step failed is app state, and a run that embeds
+        // one page read is page content.
+        var provenance = ToolProvenance.appState
+        var status = RunStatus.ok
+        var failedStep: Int?
+
+        step: for (index, step) in steps.enumerated() {
+            if elapsedMs() >= timeoutMs {
+                status = .timedOut
+                break step
+            }
+            var stepArguments = step.arguments
+            // The same `tb_…` → `si_…` canonicalisation `call` performs, applied per step: a
+            // caller holding a live handle expects it to name the same tab inside a run as it
+            // does in the direct call it copied the step from. Resolved here rather than in
+            // `call` because `call` sees only the envelope's own two arguments.
+            if let raw = stepArguments["tab_id"],
+               let itemID = state.workspace.itemID(matching: raw) {
+                stepArguments["tab_id"] = itemID.rawValue
+            }
+            do {
+                let stepResult = try dispatch(
+                    step.tool, arguments: stepArguments, state: state, as: grant, sessionID: sessionID
+                )
+                entries.append(RunStepPayload(
+                    index: index, tool: step.tool, ok: true,
+                    data: stepResult.data, note: stepResult.note, error: nil
+                ))
+                provenance = Self.leastTrusted(provenance, stepResult.provenance)
+            } catch {
+                entries.append(RunStepPayload(
+                    index: index, tool: step.tool, ok: false,
+                    data: nil, note: nil, error: String(describing: error)
+                ))
+                status = .failed
+                failedStep = index
+                break step
+            }
+        }
+
+        return ToolResult(
+            tool: "run",
+            provenance: provenance,
+            data: Self.encode(RunToolPayload(
+                status: status, steps: entries, elapsedMs: elapsedMs(), failedStep: failedStep
+            )),
+            note: Self.runNote(status: status, stepCount: entries.count, failedStep: failedStep)
+        )
+    }
+
+    /// The more untrusted of two provenances — the rule a `run` envelope's single label must
+    /// follow when its steps carry several. ``ToolResult`` promises "the most untrusted provenance
+    /// present in `data`"; a run embeds other tools' results, so it owes the caller that promise
+    /// over the union rather than its own guess.
+    private static func leastTrusted(_ a: ToolProvenance, _ b: ToolProvenance) -> ToolProvenance {
+        func rank(_ provenance: ToolProvenance) -> Int {
+            switch provenance {
+            case .appState: 0
+            case .agentAuthored: 1
+            case .pageContent: 2
+            }
+        }
+        return rank(a) >= rank(b) ? a : b
+    }
+
+    /// The run's own one-line note. Ours only: it summarises what the run did, never what a step
+    /// read — page text stays inside the step's `data`, where the envelope's provenance label
+    /// covers it.
+    private static func runNote(status: RunStatus, stepCount: Int, failedStep: Int?) -> String {
+        switch status {
+        case .ok:
+            "Ran \(stepCount) step(s) in one call; each step's result is in the envelope."
+        case .failed:
+            "Stopped at step \(failedStep ?? 0); the steps before it completed and are in the envelope."
+        case .timedOut:
+            "Stopped when the timeout_ms budget ran out; the steps that completed are in the envelope."
+        case .denied:
+            "The run was refused before any step ran."
         }
     }
 
@@ -2850,6 +3068,50 @@ private struct ScrollToolPayload: Encodable {
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id", deltaX = "delta_x", deltaY = "delta_y"
     }
+}
+
+/// A run's own outcome, on the wire. A step's failure is not the run's error — the envelope
+/// carries it in-band — and a budget reached is an observation, not an error.
+private enum RunStatus: String, Encodable {
+    case ok
+    case failed
+    case timedOut = "timed_out"
+    /// Reserved on the wire, never produced in this slice: a denial happens **before** any step
+    /// runs and is thrown to the caller as the denial every other tool produces, audited the
+    /// same way. Declared now so the vocabulary a client codes against does not change when
+    /// per-step denial reporting lands.
+    case denied
+}
+
+/// The answer to `run`: the run's own status, every step's outcome, the elapsed budget, and —
+/// when a step failed — which one.
+///
+/// `steps` are the completed steps plus, when something went wrong, the step it went wrong on;
+/// the steps after it never ran and are absent rather than reported as failures, because a step
+/// that never executed has no outcome to report.
+private struct RunToolPayload: Encodable {
+    var status: RunStatus
+    var steps: [RunStepPayload]
+    var elapsedMs: Int
+    var failedStep: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case status, steps
+        case elapsedMs = "elapsed_ms"
+        case failedStep = "failed_step"
+    }
+}
+
+/// One step's outcome. `data` and `note` are present exactly when the step succeeded — they are
+/// that step's own ``ToolResult`` values, verbatim — and `error` exactly when it failed. Omitted
+/// rather than null, so a missing key reads as "not applicable" rather than "was empty".
+private struct RunStepPayload: Encodable {
+    var index: Int
+    var tool: String
+    var ok: Bool
+    var data: String?
+    var note: String?
+    var error: String?
 }
 
 /// Where a point click was delivered. Deliberately not a "what happened" — the page decides that,

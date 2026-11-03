@@ -360,6 +360,11 @@ final class PolicyEngineTests: XCTestCase {
         "ask_user": .askUser,
         "request_permission": .askUser,
         "report_activity": .askUser,
+        // The run executor. Deliberately the **weakest** capability (DEC-25): `run` itself changes
+        // nothing, and every step's own requirement is judged separately before any step
+        // dispatches, so a stronger mapping would only deny a bare `run` for powers it does not
+        // use — and a weaker one is what makes escalation through a run structurally impossible.
+        "run": .readSidebar,
     ]
 
     func testEveryActingToolMapsToExactlyOneCapability() {
@@ -536,6 +541,9 @@ final class PolicyEngineTests: XCTestCase {
             ("ask_user", .askUser, nil),
             ("request_permission", .askUser, nil),
             ("report_activity", .askUser, nil),
+            // The executor maps to the weakest capability, so every grant that can read the
+            // sidebar can call it — the steps inside carry their own requirements.
+            ("run", .readSidebar, nil),
         ]
         for call in calls {
             XCTAssertEqual(
