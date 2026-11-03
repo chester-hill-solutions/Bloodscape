@@ -49,7 +49,9 @@ struct PaneViewportWidthTests {
         /// because the width a stale layout still shows is exactly the bug this suite exists to
         /// catch, and a first-nonzero read would confirm it instead of failing.
         func settle(expected: Double) async throws {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            // A test-harness wait, not a product bound: concurrent suites on the 4-core CI runner
+            // can starve this loop. The render itself should settle in a few frames when idle.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while ContinuousClock.now < deadline {
                 hosted.layoutSubtreeIfNeeded()
                 if let tab = controller.tab(for: itemID), tab.view.window != nil,
