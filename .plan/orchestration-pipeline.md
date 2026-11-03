@@ -92,6 +92,7 @@ Design forks found by reading the code — these would otherwise fork the implem
 | DEC-25 | **Resequencing:** FND-1 must not ship without the per-step capability check. `run` would otherwise be a privilege-escalation hole — a `read:sidebar` session could `run` a `navigate` step. The breakdown puts A2 (union policy) *after* A1, which is after FND-1. | **Fold the minimal union check into FND-1.** `run` maps to the **weakest** capability (`read:sidebar`) and every step's capability is checked at envelope time, before dispatch — so escalation is structurally impossible. **A2 becomes the exhaustive full-catalogue test** plus the read-only demo, not the first implementation. This satisfies the WS-J stop-condition at the first wave rather than the third. |
 | DEC-26 | **Resequencing:** advertising a one-step-only `run` is a trap, but an unadvertised tool is uncallable (`call` requires membership in `ToolCatalog.all`, and `unimplemented` filters it out) — so FND-1 could not demo `crab run` at all. | **FND-1 implements the loop (1…50 steps) with no `$ref`.** A1 becomes `$ref` + the menu fixture + the six-calls-vs-one evidence. The loop is the loop; splitting it from the first step buys nothing and costs an unadvertisable slice. |
 | DEC-27 | Smoke ownership, given `check.sh` runs none. | **The orchestrator runs each wave's smoke** against a built bundle and pastes the output into the ticket before the gate passes. CI is unchanged. New smokes are added to `local-smoke.sh:28` so the next person runs them too. |
+| DEC-28 | E1: the writer cap (4) is enforced at **accept**, before the handshake (`AgentSurfaceHost.swift:577-581`), but the only signal that identifies a one-shot CLI call is `clientInfo.name`, which arrives at **`initialize`** (`:596`), after registration (`:627-641`). Kernel identity cannot help — `crab` is one binary for `exec`/`repl`/`tools`. | **Provisional accept + confirm at `initialize`.** The writer socket serves 4 harness slots **plus one provisional connection**. A 5th connection is accepted provisionally; at `initialize`, if its name is a one-shot verb (`crab exec`, `crab tools`) it is confirmed as the reserved slot (at most one); anything else — a repl, a harness, a lying name — is closed immediately, before it can call a tool. Stricter than DEC-B11's "a lying client gets at most the same one slot", and needs no new socket or protocol. Reservation accounting joins the existing `connectionLock` critical sections (`:573-581`, `:627-645`) so it cannot race `stdioAcceptEpoch` teardown. |
 | DEC-7 | `run` could nest. | **`run` never nests.** `$ref` resolves server-side to a prior step's result; a nested `run` is refused with a typed error. |
 | DEC-8 | `run` policy could be per-step. | **Union.** The whole run is refused before dispatch if any step exceeds the session's authority (that is A2's demo). |
 | DEC-9 | Diff size and modes. | Per WS-K: `diff: "none" \| "summary" \| "full"`, default `summary`. Cap **20 added + 20 removed, 120 chars each, 4 kB total**, `truncated: true`. `diff:"none"` performs **zero** reads. Fingerprint = `agentPageElements` before/after, `maxHandles: 120`, boxes ignored; settle = unchanged for two consecutive 50 ms reads or 400 ms total, reported as `settled_ms`. |
@@ -237,9 +238,22 @@ the authoritative one.*
 Wave assignment respects every dependency in the breakdown's §3 spine. `‖` marks rows safe to fan out
 concurrently **within** the wave.
 
+### W0-0 — Baseline (blocking, added 2026-11-02)
+
+Discovered when FND-1 first ran the gate: **`check.sh` fails at pristine HEAD (860bc06)** for two
+reasons that predate all wave work. Nothing can gate until both land. Not in the original breakdown —
+this is the decomposition being revised on new information, per the orchestrator rules.
+
+| ID | Work | Role | Tier | Depends on | Done when |
+|---|---|---|---|---|---|
+| BL-1 | Executor-isolation trap: `@MainActor` test suites assign `onLine` closures that `UnixSocketChannel` calls on its own queue; the updated toolchain's runtime now traps on it (silent SIGTRAP, all 13 crash reports name `PageSessionTransportTests.oneTransportServesTwoPages`; `PersonTurnTransportTests`/`WorkTransportTests` share the pattern) | T1 `general` | large | — | the whole `AgentSurfaceTests` target runs green; the callback contract is explicit (`@Sendable`) or the latent races are fixed and the ratchet is proposed |
+| BL-2 | IDN host spelling: this toolchain's URL parser emits `b%c3%bccher.example` where the code and tests assume `b%C3%BCcher…`/`xn--bcher-kva.example`; 7 deterministic failures in `BlocklistHostTests` + `FilterListAdversarialTests`, **reproduced at pristine HEAD** | T3 `general` | mid | — | the three suites green; matching verified end-to-end before choosing test-fix vs normalisation-fix; the 4.3 s test explained |
+
 ### W0 — Contracts
 
-Dispatch order within the wave: **I1a → FND-1 → FND-2 → G1** (see the execution spec).
+Status: **I1a and FND-1 have landed** (checkpoint `cbfc77d` + the alias fix `22be3c8` on branch `w0`).
+Remaining order: **BL-1 ∥ BL-2 → FND-2 → G1 → gate G0**. The baseline rows land first because they
+own `Tests/AgentSurfaceTests` and `Sources/BaseKit`, which FND-2 and G1 also touch.
 
 | ID | Work | Role | Tier | Depends on | Done when |
 |---|---|---|---|---|---|
@@ -248,7 +262,7 @@ Dispatch order within the wave: **I1a → FND-1 → FND-2 → G1** (see the exec
 | G1 | Typed errors with `retryable`/`hint` | T1 `general` | mid | — | **`ToolCallError`, `PolicyDenial`, `AgentPageReadError`, `AgentPageActionError` all map to a code with `retryable`/`hint`; a test enumerates every case of those four types** (39 cases). Unknown → `unknown` |
 | I1a | Fixtures: `<details>` menu, 1 000-row table, form | T2 `general` | mid | — | three pages served over loopback HTTP on an ephemeral port; `file://` is **not** used (DEC-15) |
 
-### W1 — Cheap reads (all ‖ except E1)
+### W1 — Cheap reads (all ‖)
 
 | ID | Work | Role | Tier | Depends on | Done when |
 |---|---|---|---|---|---|
@@ -257,7 +271,7 @@ Dispatch order within the wave: **I1a → FND-1 → FND-2 → G1** (see the exec
 | C3 | `read_table` 100 rows | T2 `general` | large | I1a | 1 000 rows in 10 calls, no dropped row; boundary lands on a row start; `tfoot` excluded (**DEC-22**) |
 | D1 | Custom pane width 320–2400 + `width_px` | T3 `general` | **large** | — | 489 clips ⋮, 900 does not, survives relaunch; v6 workspace loads with `customWidth == nil`; schema is 7 (**DEC-6/16/17/24**) |
 | D2 | `in_viewport` / `is_clipped` on element reads | T3 `general` | mid | — | clipped ⋮ diagnosable without a screenshot |
-| E1 | Reserved CLI slot + `clients: n/4` | T3 `general` | mid | **recon** | `crab exec` succeeds with four idle clients — **not dispatchable until one recon pass maps the client table** |
+| E1 | Reserved CLI slot + `clients: n/4` | T3 `general` | mid | — | `crab exec` succeeds with four idle clients; status names the reserved slot; a 5th repl is closed at `initialize` (**DEC-28**, spec W1-6) |
 
 ### W2 — Compose + diff
 
@@ -446,7 +460,7 @@ below are the canonical ones from the learnings note — use them, do not invent
 
 | Wave | Additional gate |
 |---|---|
-| W0 | `scripts/run-smoke.sh` (menu fixture, one run) · `crab run --steps '[…]'` audited end to end |
+| W0 | build a **dedicated** bundle — `CRAB_BUNDLE_PATH=dist/CrabScape-Run.app ./scripts/bundle.sh` (never the default: `bundle.sh` `rm -rf`s its target at line 70 and `dist/CrabScape.app` is the bundle the user's live app runs from) — then `CRAB_BUNDLE=dist/CrabScape-Run.app ./scripts/run-smoke.sh`, and `crab run --steps '[…]'` audited end to end |
 | W1 | `grep_page` on a 100 KB fixture returns a path, not the body |
 | W2 | `scripts/diff-smoke.sh` (menu `change.added` with handles; one-shot path recorded as still failing) |
 | W3 | `scripts/no-op-smoke.sh` (disabled button, stale coordinates, no-op download, validation error) |
@@ -473,14 +487,18 @@ Not one giant PR. Not a long-lived feature branch.
 **This document is a plan. No implementation has started.** Plan mode applies until the user says
 execute.
 
-"Execute" means: run **W0 only**, in this order — `I1a → FND-1 → FND-2 → G1` — stop at gate G0,
-report the gate output and the demo artifact, then wait for the next instruction. Do not pipeline W1
-until G0 is green; W1 codes against the contracts W0 proves.
+"Execute" means: run **W0** to gate G0, then stop and report. Live status on branch `w0`:
+
+- **I1a** — landed (fixtures, `run-smoke.sh`, `local-smoke.sh` entry). Smoke passes only once FND-1's bundle is built; that is the gate demo.
+- **FND-1** — landed, code-reviewed by the orchestrator. The review found one real gap — the union check resolved step profiles from arguments *as written*, so a `tb_` handle (the normal addressing form) skipped rule 3; fixed in `22be3c8` with the discriminating test. `RunToolTests` 20/20 green.
+- **BL-1, BL-2** — in flight (baseline; blocking).
+- **FND-2, G1** — queued behind BL-1 (shared files).
+- **Gate G0** — blocked until BL-1/BL-2 land; `check.sh` fails at pristine HEAD independent of wave work. README's documented test count is updated at the gate, once a green full run produces a real executed number.
 
 I1a first because FND-1's smoke needs a page. FND-1 before FND-2 because the diff envelope rides the
 `run` result. G1 last because it touches the same `MCPServer`/`MCPToolWire` as FND-2's envelope.
 
-W1 order: `D1`, `C3`, `C2`, `C1`, `D2` in parallel, then `E1` once its recon pass lands.
+W1 order: `D1`, `C3`, `C2`, `C1`, `D2`, `E1` — all parallel-safe now that E1's recon has landed.
 
 The specs are in [`w0-w1-execution-spec.md`](w0-w1-execution-spec.md).
 
