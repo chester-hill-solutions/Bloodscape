@@ -5,12 +5,35 @@ enum MCPToolWire {
     static let maximumMessageBytes = 4 * 1024 * 1024 - 16 * 1024
     @TaskLocal static var requestID: MCPID?
 
-    static func result(text: String, isError: Bool = false, id: MCPID?) -> MCPResponse {
+    /// One encoding path for a tool reply, including its text wrapper, the caller's request ID and
+    /// — for a failure — the machine-readable classification.
+    ///
+    /// `structuredContent` is present only when a failure is: a success carries no code, and a
+    /// failure's prose stays in `content[0].text` unchanged. The classification itself is never
+    /// derived here; `AgentSurfaceHost.toolFailure(for:)` decides it once, and this is only the
+    /// encoding of what it decided.
+    static func result(text: String, isError: Bool = false, failure: ToolFailure? = nil, id: MCPID?) -> MCPResponse {
         var result: [String: MCPValue] = ["content": .array([
             .object(["type": .string("text"), "text": .string(text)])
         ])]
         if isError { result["isError"] = .bool(true) }
+        if let failure { result["structuredContent"] = structuredContent(failure) }
         return .result(.object(result), id: id)
+    }
+
+    /// A failure's classification in the wire's own key spelling — `snake_case`, like `width_mode`
+    /// and `call_id` beside it (DEC-20). The optional members are omitted rather than nulled, so a
+    /// client never has to tell "absent" from "empty": `target` only when the failure names a thing
+    /// to act on, `missing_capability` only for a policy denial.
+    private static func structuredContent(_ failure: ToolFailure) -> MCPValue {
+        var object: [String: MCPValue] = [
+            "code": .string(failure.code),
+            "retryable": .bool(failure.retryable),
+            "hint": .string(failure.hint),
+        ]
+        if let target = failure.target { object["target"] = .string(target) }
+        if let missing = failure.missingCapability { object["missing_capability"] = .string(missing) }
+        return .object(object)
     }
 
     static func text(_ result: ToolResult) throws -> String {
@@ -23,11 +46,14 @@ enum MCPToolWire {
         try self.result(text: text(result), id: id).jsonLine.utf8.count + 1
     }
 
-    static func boundedLine(text: String, isError: Bool, id: MCPID?) -> String {
-        let line = result(text: text, isError: isError, id: id).jsonLine
+    static func boundedLine(text: String, isError: Bool, failure: ToolFailure? = nil, id: MCPID?) -> String {
+        let line = result(text: text, isError: isError, failure: failure, id: id).jsonLine
         guard line.utf8.count + 1 > maximumMessageBytes else { return line }
         let message = "Tool response exceeds the wire limit. Request a smaller page or read budget."
-        let refusal = result(text: message, isError: true, id: id).jsonLine
+        // The backstop's refusal is itself a classified failure: the call was fine, the reply was
+        // too big, and a narrower ask on the same session can succeed — which is what the code and
+        // the hint now say.
+        let refusal = result(text: message, isError: true, failure: .replyTooLarge, id: id).jsonLine
         if refusal.utf8.count + 1 <= maximumMessageBytes { return refusal }
         // An oversized request ID must not make even the refusal exceed the transport limit.
         return MCPResponse.failure(MCPError(.invalidParams, "Request ID exceeds the response wire budget."), id: nil).jsonLine

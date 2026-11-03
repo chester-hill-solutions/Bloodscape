@@ -63,6 +63,49 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
     }
 }
 
+/// The machine-readable half of a tool failure: what kind of failure it is, whether a retry can
+/// succeed, and the repair — everything a caller needs to *decide* what to do next rather than
+/// parse prose to guess.
+///
+/// This value never travels alone. `MCPToolWire` puts it in `structuredContent` beside the prose,
+/// which stays in `content[0].text` unchanged; see ``toolFailure(for:)`` for the compatibility
+/// rule that pairing obeys, and for where the classification is derived.
+struct ToolFailure: Sendable, Equatable {
+    /// The failure's code: `snake_case` on the wire, derived from the Swift case name —
+    /// `noSuchHandle` ships as `no_such_handle` (DEC-20). Never a Swift type name, never empty.
+    var code: String
+    /// Whether the *same* call can succeed once the hint's condition is met. Decided per case,
+    /// never per type: `timedOut` and `foreignItem` share an enum and only one of them gets better.
+    var retryable: Bool
+    /// The repair in one short sentence, taken from the error's own documented repair.
+    var hint: String
+    /// What the error already carries that names the thing to act on — a tab id, a handle, a
+    /// selector, a field name. `nil` when the failure is not about one thing.
+    var target: String?
+    /// The capability a ``PolicyDenial`` names. Populated for a denial and for nothing else.
+    var missingCapability: String?
+
+    init(
+        code: String, retryable: Bool, hint: String,
+        target: String? = nil, missingCapability: String? = nil
+    ) {
+        self.code = code
+        self.retryable = retryable
+        self.hint = hint
+        self.target = target
+        self.missingCapability = missingCapability
+    }
+
+    /// The wire's own failure rather than a tool's: the reply backstop replaced a too-large payload
+    /// with a refusal. Retryable because the *call* was fine — the same session can succeed by
+    /// asking for less, which is what the hint says to do.
+    static let replyTooLarge = ToolFailure(
+        code: "reply_too_large",
+        retryable: true,
+        hint: "Ask for less — a smaller page or read budget, a narrower scope, or diff \"none\" — and the same call can succeed."
+    )
+}
+
 /// A rejected argument has to *say* what was wrong. The MCP server turns a thrown error into
 /// `String(describing:)`, and the enum's default rendering is `outOfRange("limit", 999, 1...200)` —
 /// accurate but machine-shaped, at the one moment a caller most needs to be told plainly.
@@ -3068,6 +3111,378 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
         }
         return error is PolicyDenial || error is CooperationError || error is PersonTurnError || error is NativeControlError ? .denied : .failed
+    }
+
+    /// The caller's classification of a failed tool call — the counterpart of ``outcome(for:)``,
+    /// which is the person's. One function, on purpose: the wire renders what this decides and
+    /// derives nothing of its own, so there is exactly one place a code, a retryable or a hint can
+    /// come from.
+    ///
+    /// **The compatibility rule, stated once because it binds every case below.** The prose is a
+    /// contract: `content[0].text` keeps the error's own description byte for byte, and `isError:
+    /// true` keeps its meaning. Everything this function produces is *additive*, in
+    /// `structuredContent`, where a client that reads only the text never sees it — which is the
+    /// whole reason the code does not go in the text. A client that parses prose today must not
+    /// break, and one that has never heard of `structuredContent` is unaffected.
+    ///
+    /// These are tool outcomes, not protocol failures. Nothing here becomes a `JSONRPCErrorCode`
+    /// and nothing is emitted as a JSON-RPC `error`; the transport shape — `result` plus `isError`
+    /// — is unchanged. Spelling is DEC-20: `snake_case` on the wire, `camelCase` in Swift, one
+    /// mapping.
+    ///
+    /// `retryable` is taken per case from the error's own documented repair, never per type.
+    /// `target` comes only from what the error already carries (a tab id, a handle, a selector, a
+    /// field name); `missingCapability` is populated for a ``PolicyDenial`` and for nothing else.
+    ///
+    /// Every switch below is exhaustive on purpose: a new case fails to *build* until it is
+    /// classified here, so a silent skip is impossible, and the enumerating tests in
+    /// `ToolFailureTests` pin each case's code and retryable value so the mapping cannot drift. An
+    /// error no arm recognises — an encoding failure, a cancellation, a test's `Boom` — falls back
+    /// to `unknown` with the prose as the whole answer: never a Swift type name, never empty.
+    static func toolFailure(for error: Error) -> ToolFailure {
+        switch error {
+        case let call as ToolCallError:
+            return switch call {
+            case .noSuchTab(let id):
+                ToolFailure(code: "no_such_tab", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id)
+            case .noSuchWindow(let id):
+                ToolFailure(code: "no_such_window", retryable: false,
+                            hint: "Call list_windows and use an id it returns.", target: id)
+            case .unknownTool(let name):
+                ToolFailure(code: "unknown_tool", retryable: false,
+                            hint: "Call tools/list; the name is not in this session's catalogue.", target: name)
+            case .stateUnavailable:
+                // Internal, and not the caller's to fix: the browser may still be starting.
+                ToolFailure(code: "state_unavailable", retryable: false,
+                            hint: "The browser may still be starting; wait for it to publish state, then call again.")
+            case .noAgentProfile:
+                ToolFailure(code: "no_agent_profile", retryable: false,
+                            hint: "Restart the browser — the agent profile is created at launch.")
+            case .readOnMainThread:
+                ToolFailure(code: "read_on_main_thread", retryable: false,
+                            hint: "Internal: the read was attempted on the wrong thread. No argument change fixes it; report it.")
+            case .sessionEnded:
+                // The repair is a reconnect, not a retry — a retry of this call has no session.
+                ToolFailure(code: "session_ended", retryable: false,
+                            hint: "Connect and initialize a new session; this one has ended.")
+            case .cooperationRefused(let tabID, _, _, let cause):
+                // No repair of its own — the cause is the repair, and the prose already leads with
+                // it, so the code is the cause's code and the tab is the target.
+                cooperationRefused(tabID: tabID, cause: cause)
+            }
+
+        case let denial as PolicyDenial:
+            return switch denial {
+            case .denied(let missing, _):
+                // Not retryable by anyone inside the session: the capability has to be on the
+                // grant *before* the call is made, and only a person can put it there.
+                ToolFailure(code: "denied", retryable: false,
+                            hint: "A person must add the missing capability to this session's grant; an approval after the fact is not an authorization.",
+                            missingCapability: missing.rawValue)
+            case .confirmationRequired:
+                ToolFailure(code: "confirmation_required", retryable: false,
+                            hint: "A person must approve this call; the agent cannot approve it itself.")
+            }
+
+        case let argument as ToolArgumentError:
+            // The most common failure a caller sees, and all five are the caller's to fix: the
+            // retry that succeeds is a *new* call with corrected arguments.
+            return switch argument {
+            case .missing(let field):
+                ToolFailure(code: "missing", retryable: false,
+                            hint: "Supply required argument \(field).", target: field)
+            case .notAnID(let field, let value):
+                ToolFailure(code: "not_an_id", retryable: false,
+                            hint: "Send a well-formed id for \(field); the caller sent \(value).", target: field)
+            case .unknownValue(let field, let value):
+                ToolFailure(code: "unknown_value", retryable: false,
+                            hint: "Send a value \(field) accepts; the caller sent \(value).", target: field)
+            case .outOfRange(let field, _, let range):
+                ToolFailure(code: "out_of_range", retryable: false,
+                            hint: "Send \(field) between \(range.lowerBound) and \(range.upperBound).", target: field)
+            case .unavailable(let field, let value):
+                ToolFailure(code: "unavailable", retryable: false,
+                            hint: "\(value) is a real state this engine cannot report; send one it observes.", target: field)
+            }
+
+        case let read as AgentPageReadError:
+            return switch read {
+            case .noSuchItem(let id):
+                ToolFailure(code: "no_such_item", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+            case .foreignItem(let id):
+                // Terminal: the tab is in someone else's space, and no retry changes whose.
+                ToolFailure(code: "foreign_item", retryable: false,
+                            hint: "The tab is outside this session's own space; no retry reaches it.", target: id.rawValue)
+            case .notAPage(let id):
+                ToolFailure(code: "not_a_page", retryable: false,
+                            hint: "The item is not a web page; there is nothing to read.", target: id.rawValue)
+            case .noBrowser(let id):
+                ToolFailure(code: "no_browser", retryable: false,
+                            hint: "Navigate the tab first; a read will not create the browser.", target: id.rawValue)
+            case .timedOut(let id):
+                ToolFailure(code: "timed_out", retryable: true,
+                            hint: "The page may still be loading; try again, or reload it.", target: id.rawValue)
+            case .noPixels(let id):
+                // A person's move: pixels exist only where the app is actually drawing.
+                ToolFailure(code: "no_pixels", retryable: false,
+                            hint: "A person must display the tab; pixels exist only where the app is drawing.", target: id.rawValue)
+            case .noSuchField(let selector):
+                ToolFailure(code: "no_such_field", retryable: false,
+                            hint: "Re-read the page and use a selector that matches exactly one field.", target: selector)
+            case .ambiguousField(let selector, _):
+                ToolFailure(code: "ambiguous_field", retryable: false,
+                            hint: "Use a selector that matches exactly one field.", target: selector)
+            case .fieldRefused:
+                ToolFailure(code: "field_refused", retryable: false,
+                            hint: "Choose another field; this one must not be read.")
+            case .noSuchFrame(let frameID):
+                ToolFailure(code: "no_such_frame", retryable: false,
+                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID)
+            case .invalidSelector(let selector):
+                // Caller-fixable: the parser never ran, so no retry of the same selector helps.
+                ToolFailure(code: "invalid_selector", retryable: false,
+                            hint: "Fix the selector; the page's own parser refused it.", target: selector)
+            case .scopedReadUnsupported:
+                ToolFailure(code: "scoped_read_unsupported", retryable: false,
+                            hint: "This backend cannot enumerate a scoped selector; try the unscoped read.")
+            case .unsupported:
+                ToolFailure(code: "unsupported", retryable: false,
+                            hint: "This backend cannot read form fields.")
+            }
+
+        case let action as AgentPageActionError:
+            return switch action {
+            case .notActionable:
+                // The transient kind: the error's own documentation says a caller "can retry the
+                // right thing" once the page reveals a covered control or a moving one settles.
+                ToolFailure(code: "not_actionable", retryable: true,
+                            hint: "Read the page again before retrying; a covered control needs the page to reveal it, a moving one a settle.")
+            case .notActionableDetail:
+                ToolFailure(code: "not_actionable_detail", retryable: true,
+                            hint: "Read the page again before retrying; a covered control needs the page to reveal it, a moving one a settle.")
+            case .notEditable:
+                ToolFailure(code: "not_editable", retryable: false,
+                            hint: "The element is not an editable text field; no retry changes that.")
+            case .unsupported:
+                ToolFailure(code: "unsupported", retryable: false,
+                            hint: "This browser cannot perform that page action.")
+            case .noSuchItem(let id):
+                ToolFailure(code: "no_such_item", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+            case .foreignItem(let id):
+                ToolFailure(code: "foreign_item", retryable: false,
+                            hint: "The tab is outside this session's own space; no retry reaches it.", target: id.rawValue)
+            case .notAPage(let id):
+                ToolFailure(code: "not_a_page", retryable: false,
+                            hint: "The item is not a web page; it has no elements to act on.", target: id.rawValue)
+            case .notDisplayed(let id):
+                // A person's move: input needs a view, and showing one is not the agent's to do.
+                ToolFailure(code: "not_displayed", retryable: false,
+                            hint: "A person must show the tab in a pane first; reads still work without one.", target: id.rawValue)
+            case .noBrowser(let id):
+                ToolFailure(code: "no_browser", retryable: false,
+                            hint: "Navigate the tab first; acting will not create the browser.", target: id.rawValue)
+            case .timedOut(let id):
+                ToolFailure(code: "timed_out", retryable: true,
+                            hint: "The page may still be loading; try again, or reload it.", target: id.rawValue)
+            case .noSuchHandle(let handle):
+                // The design working, not an error to eliminate: the DOM is the handle table, so
+                // the repair is a re-read — never a retry of the same handle.
+                ToolFailure(code: "no_such_handle", retryable: false,
+                            hint: "Re-read handles; the document changed.", target: handle)
+            case .noSuchField(let selector):
+                ToolFailure(code: "no_such_field", retryable: false,
+                            hint: "Re-read the page and use a selector that matches one element.", target: selector)
+            case .ambiguousField(let selector, _):
+                ToolFailure(code: "ambiguous_field", retryable: false,
+                            hint: "Use a selector that matches exactly one field.", target: selector)
+            case .fieldRefused:
+                ToolFailure(code: "field_refused", retryable: false,
+                            hint: "Choose another field; this one must not be written.")
+            case .fieldTooLarge(let limit):
+                ToolFailure(code: "field_too_large", retryable: false,
+                            hint: "Shorten the value to the \(limit)-byte write limit.")
+            case .noSuchFrame(let frameID):
+                ToolFailure(code: "no_such_frame", retryable: false,
+                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID)
+            }
+
+        case let menu as AgentActionError:
+            return switch menu {
+            case .noSuchItem(let id):
+                ToolFailure(code: "no_such_item", retryable: false,
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+            case .notOpenInPane(let id):
+                ToolFailure(code: "not_open_in_pane", retryable: false,
+                            hint: "The item is open in no pane of its own space, so there is nothing to close.", target: id.rawValue)
+            case .lastTab:
+                ToolFailure(code: "last_tab", retryable: false,
+                            hint: "A window keeps something to show; empty a space the window is not showing instead.")
+            case .noActiveSpace:
+                ToolFailure(code: "no_active_space", retryable: false,
+                            hint: "There is no active space to open a tab in.")
+            case .noSuchSpace(let id):
+                ToolFailure(code: "no_such_space", retryable: false,
+                            hint: "Call list_spaces and use an id it returns.", target: id.rawValue)
+            case .noAgentSpace:
+                // Terminal for this launch: the space is created at launch, so this means restart.
+                ToolFailure(code: "no_agent_space", retryable: false,
+                            hint: "Prompt the user to restart the browser — the agent space is created at launch.")
+            case .foreignSpace(let id):
+                ToolFailure(code: "foreign_space", retryable: false,
+                            hint: "The space is outside this session's own profile; omit space_id to use the agent's own.", target: id.rawValue)
+            case .foreignItem(let id):
+                ToolFailure(code: "foreign_item", retryable: false,
+                            hint: "The tab is outside this session's own space; no retry reaches it.", target: id.rawValue)
+            case .openFailed:
+                ToolFailure(code: "open_failed", retryable: false,
+                            hint: "The tab could not be opened; inspect the URL and open it again.")
+            case .moveFailed:
+                ToolFailure(code: "move_failed", retryable: false,
+                            hint: "The tab could not be moved; re-read the spaces and try the move again.")
+            case .notAPage(let id):
+                ToolFailure(code: "not_a_page", retryable: false,
+                            hint: "The item has no page, so there is nothing to load, zoom or resize.", target: id.rawValue)
+            case .invalidZoom:
+                ToolFailure(code: "invalid_zoom", retryable: false,
+                            hint: "Send a finite zoom level.")
+            case .nothingToRestore:
+                ToolFailure(code: "nothing_to_restore", retryable: false,
+                            hint: "This session has not closed a tab it can restore.")
+            case .restoreFailed:
+                ToolFailure(code: "restore_failed", retryable: false,
+                            hint: "The tab could not be placed back into this session's space.")
+            case .splitUnsupported:
+                ToolFailure(code: "split_unsupported", retryable: false,
+                            hint: "This browser cannot split or close panes.")
+            }
+
+        case let cooperation as CooperationError:
+            return cooperationFailure(cooperation)
+
+        case let surface as NativeControlError:
+            return switch surface {
+            case .dialogOpen(_, let dialogID):
+                // Retryable *after* the surface is handled — the hint names the id to handle.
+                ToolFailure(code: "dialog_open", retryable: true,
+                            hint: "Handle dialog \(dialogID) with handle_dialog, then retry; an interrupted action may already have changed the page.",
+                            target: dialogID)
+            case .surfacePending(_, let surfaceID, _, let owner):
+                ToolFailure(code: "surface_pending", retryable: true,
+                            hint: owner == .person
+                                ? "Surface \(surfaceID) waits for the person; the agent may cancel it with cancel_surface. Read get_surfaces again after they respond."
+                                : "Handle surface \(surfaceID) with handle_dialog, then retry.",
+                            target: surfaceID)
+            case .staleDialog(let id):
+                ToolFailure(code: "stale_dialog", retryable: false,
+                            hint: "Read get_dialog again; do not answer a replacement dialog with an old id.", target: id)
+            case .staleSurface(let id):
+                ToolFailure(code: "stale_surface", retryable: false,
+                            hint: "Read get_surfaces again; do not cancel a replacement surface with an old id.", target: id)
+            case .notCancellable(let id):
+                ToolFailure(code: "not_cancellable", retryable: false,
+                            hint: "Answer it with handle_dialog; cancel_surface is only for the person-owned surfaces.", target: id)
+            case .invalidDialogResponse:
+                ToolFailure(code: "invalid_dialog_response", retryable: false,
+                            hint: "Prompt text is accepted only for an accepted prompt and must fit 4096 UTF-8 bytes.")
+            case .picker(let kind):
+                ToolFailure(code: "picker", retryable: false,
+                            hint: kind == "file"
+                                ? "A person must choose the file; the agent cannot."
+                                : "Use select_option by label or value, or set_field with the field's platform value.")
+            case .selectionRefused:
+                ToolFailure(code: "selection_refused", retryable: false,
+                            hint: "The page refused the selection; re-read it and choose a value it offers.")
+            }
+
+        case let turn as PersonTurnError:
+            return switch turn {
+            case .noSession:
+                ToolFailure(code: "no_session", retryable: false,
+                            hint: "Connect an agent before sending a request.")
+            case .missingContext:
+                ToolFailure(code: "missing_context", retryable: false,
+                            hint: "Choose text or an element on the page first.")
+            case .consentRequired:
+                ToolFailure(code: "consent_required", retryable: false,
+                            hint: "A person must confirm the send in the app first.")
+            case .tooLarge:
+                ToolFailure(code: "too_large", retryable: false,
+                            hint: "Send a smaller request or answer.")
+            case .unknownTurn:
+                ToolFailure(code: "unknown_turn", retryable: false,
+                            hint: "The request is no longer available; read the current turns.")
+            case .foreignSession:
+                ToolFailure(code: "foreign_session", retryable: false,
+                            hint: "The request belongs to another agent session.")
+            case .notWaiting:
+                ToolFailure(code: "not_waiting", retryable: false,
+                            hint: "The request is no longer waiting for an answer; read the current turns.")
+            case .invalidSourceQuote:
+                ToolFailure(code: "invalid_source_quote", retryable: false,
+                            hint: "Each source quote must exactly match a nonempty passage in the page excerpt sent with the request.")
+            case .unsupportedSourceQuotes:
+                ToolFailure(code: "unsupported_source_quotes", retryable: false,
+                            hint: "This connected handler does not support source quotes.")
+            case .invalidRevision:
+                ToolFailure(code: "invalid_revision", retryable: false,
+                            hint: "Select a complete passage from the answer before requesting a local revision.")
+            case .staleRevision:
+                ToolFailure(code: "stale_revision", retryable: false,
+                            hint: "Select a passage from the latest answer in the conversation.")
+            case .noPageSession:
+                ToolFailure(code: "no_page_session", retryable: false,
+                            hint: "Call select_page_session with a tab_id or page_session_id first.")
+            case .wrongConversation:
+                ToolFailure(code: "wrong_conversation", retryable: false,
+                            hint: "The request belongs to another page's chat, not this page session.")
+            }
+
+        default:
+            // Deliberately not the Swift type name and never empty: a code that half-names a
+            // failure is worse than one that honestly says it was never classified. The prose is
+            // the whole answer for these.
+            return ToolFailure(code: "unknown", retryable: false,
+                        hint: "No typed code exists for this failure; the text block is the whole answer.")
+        }
+    }
+
+    /// `cooperationRefused` has no repair of its own — the cause is the repair — so its
+    /// classification is the cause's with the tab the error names as the target.
+    private static func cooperationRefused(tabID: String, cause: CooperationError) -> ToolFailure {
+        var failure = cooperationFailure(cause)
+        failure.target = tabID
+        return failure
+    }
+
+    /// The cooperation causes, shared by the bare error and ``ToolCallError/cooperationRefused(tabID:state:reason:cause:)``,
+    /// which carries one as its cause. A cause that is a person's gate is not retryable by the
+    /// agent; a cause that is a lost race is, because re-reading and trying again is its documented
+    /// repair.
+    private static func cooperationFailure(_ cause: CooperationError) -> ToolFailure {
+        switch cause {
+        case .paused:
+            ToolFailure(code: "paused", retryable: false,
+                        hint: "Wait until the person resumes agent access, then call again.")
+        case .takenOver:
+            ToolFailure(code: "taken_over", retryable: false,
+                        hint: "Wait until the person lets the agent continue.")
+        case .staleAuthority:
+            // A race the caller lost, not a refusal: re-read and the same call can succeed.
+            ToolFailure(code: "stale_authority", retryable: true,
+                        hint: "Read the current cooperation state and try again.")
+        case .freshReadRequired:
+            ToolFailure(code: "fresh_read_required", retryable: true,
+                        hint: "Read the page again after the handoff, then make the change.")
+        case .foreignSession:
+            ToolFailure(code: "foreign_session", retryable: false,
+                        hint: "The tab was shared with another session; this one cannot act on it.")
+        case .originChanged:
+            ToolFailure(code: "origin_changed", retryable: false,
+                        hint: "The person must share the tab again.")
+        }
     }
 
     private func reportBegin(tool: String, targetItemIDs: [SidebarItemID], sessionID: String, id: UUID) {
