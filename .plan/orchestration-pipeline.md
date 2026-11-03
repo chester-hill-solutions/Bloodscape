@@ -536,6 +536,15 @@ execute.
 
 **W0 is complete.** Six rows landed (I1a, FND-1, FND-2, G1) plus two baseline rows the wave discovered (BL-1, BL-2) and three integration fixes the orchestrator owned (the `tb_` union gap, the verb-map debt, the shared-socket flake). Twelve commits on `w0`, each reviewable alone.
 
+**W2 began 2026-11-03, immediately after gate G1 closed** (check.sh green at 2 042,
+`capacity-smoke.sh` PASS — after a harness fix, `9951e78`, for a `makefile`-holds-the-descriptor bug
+that made a correct browser look like a leaking one — and the five live probes green against a
+dedicated bundle, `292066d`). The wave's first round is **`FN13-7` ∥ `FN13-3`**, which are
+file-disjoint (`AgentSurfaceHost` + `CrabApp`/`Features` versus `CrabCLI`/`CrabCLIKit`) — the file
+map, not the `‖` marks, chooses the pairing, exactly as W1's chain did. Remaining W2 rows queue
+behind them: `A1` ($ref), `FN14-3` (alert-as-state), `FN14-4` (coordinate spaces), `FN14-5`
+(wall-clock bounds), `FN13-2` already landed.
+
 **W1 is executing — as three rounds of two, not six-wide.** The rows are slice-parallel but not file-parallel: `ToolCatalog`/`AgentSurfaceHost`/`BrowserSnapshot`/`EngineTab` are shared by up to five rows, and C1 and C3 **both** move the tool-count ratchet. The hot-file rule (§5's parallelism guard) therefore wins over the `‖` marks, and each round is reviewed and committed before the next starts:
 
 | Round | Rows | Why this pairing |
