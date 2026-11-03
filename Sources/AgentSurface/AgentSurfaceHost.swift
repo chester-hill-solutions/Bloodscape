@@ -320,6 +320,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private let tabObserver: (any AgentTabObservationProviding)?
     private let identity: MCPServer.Identity
     private let queue = DispatchQueue(label: "crab.agent-surface")
+    /// History replay has its own queue rather than sharing the global utility pool: the replay is
+    /// deliberately off the handshake's path, but it is still a bounded read whose result the person
+    /// is waiting to see. A dedicated serial queue keeps another test's CPU work from delaying it.
+    private static let historyReplayQueue = DispatchQueue(
+        label: "crab.agent-surface.history-replay", qos: .utility
+    )
     private var listener: UnixSocketListener?
     /// The second, read-only listener (FIELD-NOTES-6 N5). Nil when it failed to bind; the writer
     /// socket keeps working in that case, and the discovery file simply omits the path.
@@ -3153,7 +3159,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func sessionDidInitialize(
         id: String, name: String?, transport: SessionGrant.Transport,
         readOnly: Bool = false,
-        isConnected: @Sendable () -> Bool
+        // Escaping because the history replay is answered later, off this call: the check is made
+        // again when the replay is delivered, so a session that ended in the meantime gets nothing.
+        isConnected: @escaping @Sendable () -> Bool
     ) {
         // Initialization and the person's disconnect control meet on the main actor. A delayed
         // initialize callback may not resurrect a connection that was stopped while it queued.
@@ -3190,11 +3198,31 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // History is replayed once, at connect, from the durable log, so a surface opened mid-life is
         // not empty. Read from disk rather than from the in-memory ring: `record` mutates that ring
         // from other threads, and a replay is exactly the read that must not race a write.
-        let history = AuditLog.load(from: configuration.supportDirectory.appendingPathComponent("audit.jsonl"))
-            .recent(limit: Self.historyLimit)
-            .filter { $0.initiator == .agent }
-            .map { Self.activityEntry(from: $0) }
-        report { $0.agentDidLoadHistory(history) }
+        //
+        // Read **off the handshake's path**, on a background queue, and reported when it arrives
+        // (FIELD-NOTES-14 §1). This method runs on the main thread — the transports hop here so a
+        // delayed `initialize` cannot resurrect a stopped session — and the log on disk is
+        // unbounded. Decoding it here pinned the main thread past a client's request deadline, so
+        // once the file was large enough *every* connect failed to initialize until the log was
+        // rotated by hand. Nothing about opening the session waits on the replay now: it is a list
+        // for a person, and `AgentActivityModel.agentDidLoadHistory` merges a late arrival by id, so
+        // entries already recorded by this session are not shown twice or out of order. The loaded
+        // log is a read-only view: it is deliberately *not* installed as this host's ring, because
+        // entries recorded while it was being read would be lost from it.
+        let auditURL = configuration.supportDirectory.appendingPathComponent("audit.jsonl")
+        Self.historyReplayQueue.async { [weak self] in
+            let history = AuditLog.load(from: auditURL)
+                .recent(limit: Self.historyLimit)
+                .filter { $0.initiator == .agent }
+                .map { Self.activityEntry(from: $0) }
+            // Re-checked at delivery, not at scheduling: a session that ended while the file was
+            // being read must not be handed a history, exactly as a delayed `initialize` is refused
+            // above. The check runs on the main actor, where the connection state lives.
+            self?.report { reporter in
+                guard isConnected() else { return }
+                reporter.agentDidLoadHistory(history)
+            }
+        }
     }
 
     /// A session ended, however it ended: a disconnect, `DELETE`, the idle reap, or the kill switch.

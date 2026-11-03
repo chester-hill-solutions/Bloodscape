@@ -207,11 +207,11 @@ struct AgentConversationTests {
     /// Waits for a condition that is produced on another queue. The main actor stays free while this
     /// sleeps, which is what lets the socket's callback hop onto it.
     private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
-        for _ in 0..<200 {
+        for _ in 0..<500 {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        Issue.record("the condition was not met within two seconds")
+        Issue.record("the condition was not met within five seconds")
     }
 
     // MARK: - Session lifecycle
@@ -239,6 +239,9 @@ struct AgentConversationTests {
         try await waitUntil { !reporter.opened.isEmpty }
         let opened = try #require(reporter.opened.first)
         #expect(opened.name == "Claude Desktop", "the session carries the name the client gave itself")
+        // The replay is read off the handshake's path (FIELD-NOTES-14 §1), so it lands a moment
+        // after the session opens rather than inside the connect that opened it.
+        try await waitUntil { !reporter.history.isEmpty }
         #expect(reporter.history.count == 1, "history is replayed once, at connect")
 
         client.close()
