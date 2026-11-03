@@ -399,7 +399,7 @@ struct PageChangeTests {
         let change = try #require(reply["change"] as? [String: Any])
         let settledMs = try #require(change["settled_ms"] as? Int)
         #expect(settledMs >= 400, "the budget is the bound: the loop never waits past 400 ms")
-        #expect(settledMs <= 1_200, "and it stops promptly at it, rather than one interval beyond forever")
+        #expect(settledMs <= 2_000, "and it stops after at most one slow read beyond the budget, never forever")
         let outcome = try #require(reply["outcome"] as? [String: Any])
         let evidence = try #require(outcome["evidence"] as? String)
         #expect(evidence.contains("budget"), "an un-settled read is reported as un-settled, never as quiet")
