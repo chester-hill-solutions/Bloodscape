@@ -125,6 +125,12 @@ enum CefInjectedScripts {
     ///
     /// Same bounding rule and same channel as ``distilledDOMScript(nonce:maxNodes:)`` — a nonce minted
     /// here, a sentinel, and the page's JSON travelling as an untrusted body.
+    ///
+    /// Each node also carries `in_viewport`/`is_clipped`, and the report carries the `viewport` they were
+    /// judged against **once**, because that is one fact about the read rather than one per element. The
+    /// rule and the rect are ``viewportHelpersJS``'s; the short version is viewport intersection only,
+    /// computed in CSS pixels where the boxes are, so an element scrolled out of an inner scroll
+    /// container still reads unclipped (`WS-R2`, v1).
     static func domOutlineScript(nonce: String, maxNodes: Int) -> String {
         """
         (function () {
@@ -132,6 +138,10 @@ enum CefInjectedScripts {
             var considered = 0;
             var truncated = false;
             var nodes = [];
+        \(viewportHelpersJS)
+            // One rect for the whole report, measured before the walk: a scrollbar that appears
+            // mid-walk must not make two rows of the same answer disagree about the viewport.
+            var viewport = viewportRect();
             function take() {
               if (considered >= \(maxNodes)) { truncated = true; return false; }
               considered++;
@@ -147,6 +157,7 @@ enum CefInjectedScripts {
             function walk(el, depth) {
               if (!take()) { return; }
               var r = el.getBoundingClientRect();
+              var fit = viewportFit({ x: r.left, y: r.top, width: r.width, height: r.height }, viewport);
               nodes.push({
                 depth: depth,
                 tag: String(el.tagName || '').toLowerCase(),
@@ -155,7 +166,8 @@ enum CefInjectedScripts {
                 role: el.getAttribute('role') || null,
                 label: el.getAttribute('aria-label') || el.getAttribute('title') || null,
                 text: ownText(el) || null,
-                x: r.x, y: r.y, width: r.width, height: r.height
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                in_viewport: fit.inViewport, is_clipped: fit.isClipped
               });
               var kids = el.children;
               for (var i = 0; i < kids.length; i++) {
@@ -172,6 +184,7 @@ enum CefInjectedScripts {
               headings: [],
               links: [],
               outline: nodes,
+              viewport: viewport,
               node_count: considered,
               is_truncated: truncated
             };
@@ -223,6 +236,62 @@ enum CefInjectedScripts {
         """
     }
 
+    /// The viewport rect, and the one rule for judging a box against it.
+    ///
+    /// Kept apart from ``elementHelpersJS`` because the outline script needs this rule and nothing else
+    /// from that block: pulling in the handle registry would install a mutation observer and set up a
+    /// handle table for a read that addresses nothing. The two **reporting** scripts interpolate this
+    /// constant; the list script gets it beside ``elementHelpersJS``.
+    ///
+    /// ### The comparison happens here, in the page, because of the space it is in
+    ///
+    /// Both values are **CSS pixels** — the space `boxOf`'s rectangle and `getBoundingClientRect` are in.
+    /// That is the whole reason the two booleans are computed here rather than in Swift: the engine
+    /// converts the reported box **and the viewport beside it** to content-view points on the way out
+    /// (page zoom, see `CefViewportCoordinates`), so a comparison made above the bridge would be a second
+    /// answer derived from two converted values — and the moment one of them was converted and the other
+    /// not, every element on a zoomed page would read clipped. A boolean crosses the bridge needing no
+    /// conversion at all.
+    ///
+    /// ### Which rect, and why
+    ///
+    /// `documentElement.clientWidth/clientHeight`: the box the page lays content into, which **excludes
+    /// the scrollbar gutter**. `window.innerWidth/innerHeight` includes it, so an element running under
+    /// a scrollbar would read unclipped although a click on the gutter does not reach the page. The
+    /// fallback covers a document with no client box yet (mid-teardown, a frame with no root): a 0×0
+    /// viewport would otherwise read every element on the page clipped, which is a lie about the page
+    /// rather than a fact about the read.
+    static let viewportHelpersJS = """
+            function viewportRect() {
+              var root = document.documentElement;
+              var width = root ? root.clientWidth : 0;
+              var height = root ? root.clientHeight : 0;
+              if (!(width > 0)) width = window.innerWidth || 0;
+              if (!(height > 0)) height = window.innerHeight || 0;
+              return { width: width, height: height };
+            }
+            // **Viewport intersection only.** A box is clipped when any of its edges lies outside the
+            // rect. An element scrolled out of an *inner* scroll container still has a box inside the
+            // viewport and reads unclipped — v1 does not model ancestor clipping, and saying so is the
+            // point of reporting the two facts separately rather than deriving one from the other.
+            //
+            // The rect is passed in rather than re-measured per element, so every element in one report
+            // is judged against the same box even if a scrollbar appears mid-walk.
+            //
+            // A box of no extent is *inside* the rect it has nothing outside of, so a zero-area element
+            // reads unclipped: its degenerate 0×0 box is what tells a caller it is not a target, and
+            // "clipped" would be the wrong name for that. A missing box (unreachable in both reporting
+            // scripts, which only report elements they measured) is nothing in the viewport and nothing
+            // to clip.
+            function viewportFit(box, viewport) {
+              if (!box) return { inViewport: false, isClipped: false };
+              var inside = box.x >= 0 && box.y >= 0
+                && box.x + box.width <= viewport.width
+                && box.y + box.height <= viewport.height;
+              return { inViewport: inside, isClipped: !inside };
+            }
+            """
+
     /// The element-role vocabulary, the box rule, and the **handle table** the element scripts share.
     ///
     /// Extracted rather than written twice, because the list script, the box re-derivation and the
@@ -230,6 +299,11 @@ enum CefInjectedScripts {
     /// one way in the read and another way at click time would make the same element look like two
     /// different things. `roleOf` classifies semantic roles; `boxOf` measures geometry; the registry
     /// supplies one opaque document-scoped identity for each surviving node. Each rule lives once.
+    ///
+    /// The viewport rule is *not* here: ``viewportHelpersJS`` is its own constant, because the outline
+    /// script needs that rule without the registry. Note that ``elementBoxScript(nonce:handle:)`` keeps
+    /// its own inline in-view test, and deliberately: that one decides whether to **scroll** an element,
+    /// which is a side effect on the page, not whether to report it as clipped.
     static let elementHelpersJS = """
             var roles = ['button', 'link', 'textbox', 'checkbox', 'radio', 'menuitem', 'tab', 'combobox', 'switch', 'option'];
             function nativeControlOf(el) {
@@ -481,6 +555,18 @@ enum CefInjectedScripts {
     /// Each element also carries its tag and own `id`/`name` when it has them, so a repeated row can be
     /// told apart by identity instead of by position.
     ///
+    /// ### Is it on the page? (`WS-R2`, v1)
+    ///
+    /// Every element reports `in_viewport` and `is_clipped`, and the report carries the `viewport` they
+    /// were judged against **once per result** — one fact about the read, not one per element. The rule
+    /// and the rect live in ``viewportHelpersJS``: the comparison is made here, in **CSS pixels**, which
+    /// is the space `boxOf` measures in, so a boolean crosses the bridge needing no conversion while the
+    /// box beside it is converted to content-view points by `CefViewportCoordinates`.
+    ///
+    /// It is **viewport intersection only**: an element scrolled out of an inner scroll container still
+    /// has a box inside the viewport and reads unclipped. That limit is stated in the tool's note as
+    /// well, so a caller meets it before trusting the flag.
+    ///
     /// The report also carries `mutation_gen`, the document's mutation generation (DEC-21): the
     /// number the change diff compares across an action and the settle loop polls until it stops
     /// moving. It is additive on the wire — an older report without it decodes as 0.
@@ -509,6 +595,7 @@ enum CefInjectedScripts {
           try {
             var doc = document;
         \(elementHelpersJS)
+        \(viewportHelpersJS)
             var roleSelector = roles.map(function (r) { return '[role=' + r + ']'; }).join(',');
             var selector = 'a[href],button,input:not([type=hidden]),select,textarea,[contenteditable]:not([contenteditable=false]),' + roleSelector;
             // A caller-supplied scope replaces the interactive selector rather than adding to it. That is
@@ -544,6 +631,9 @@ enum CefInjectedScripts {
 
             var elements = [];
             var truncated = false;
+            // One rect for the whole report, measured before the walk: a scrollbar that appears
+            // mid-walk must not make two elements of the same answer disagree about the viewport.
+            var viewport = viewportRect();
             function identityOf(el) {
               function attribute(key) {
                 try { return el.getAttribute ? (el.getAttribute(key) || null) : null; }
@@ -562,7 +652,7 @@ enum CefInjectedScripts {
               // report as a poll.
               console.log('\(EngineElementHandlesReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
                 elements: [], is_truncated: false, invalid_selector: true,
-                mutation_gen: window.__crabMutationGen
+                mutation_gen: window.__crabMutationGen, viewport: viewport
               }));
               return;
             }
@@ -576,17 +666,24 @@ enum CefInjectedScripts {
               if (!visible(el, box)) continue;
               if (elements.length >= \(maxHandles)) { truncated = true; break; }
               var identity = identityOf(el);
+              var fit = viewportFit(box, viewport);
               elements.push({
                 handle: handleFor(el), role: roleOf(el), text: textOf(el), box: box,
                 nativeControl: nativeControlOf(el),
-                tag: identity.tag, id: identity.id, name: identity.name
+                tag: identity.tag, id: identity.id, name: identity.name,
+                in_viewport: fit.inViewport, is_clipped: fit.isClipped
               });
             }
 
             // `mutation_gen` is the document's mutation generation (DEC-21) as of this read — the
             // number the change diff compares and the settle loop polls. It is additive on the wire:
             // an older report without it decodes as 0, which reads as "a document that never moved".
-            var report = { elements: elements, is_truncated: truncated, mutation_gen: window.__crabMutationGen };
+            // `viewport` rides once, not per element: it is the rect the flags above were judged
+            // against, and the same CSS-pixel rect for all of them.
+            var report = {
+              elements: elements, is_truncated: truncated,
+              mutation_gen: window.__crabMutationGen, viewport: viewport
+            };
             console.log('\(EngineElementHandlesReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(report));
           } catch (e) {
             // Swallowed on purpose: a page that throws here simply never reports and the read times

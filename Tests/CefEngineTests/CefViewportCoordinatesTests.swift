@@ -90,4 +90,32 @@ struct CefViewportCoordinatesTests {
             #expect(CefViewportCoordinates(zoomLevel: level) == nil)
         }
     }
+
+    /// The viewport a report carries must cross the bridge in the **same** space as the boxes it
+    /// explains. A CSS-pixel viewport beside point-space boxes would describe a rect the page does not
+    /// have — on a zoomed-in page it would be smaller than the boxes it contains, and every element
+    /// would read clipped against it. The flags themselves are booleans decided in the page and are not
+    /// touched by the conversion, which is the point of deciding them there.
+    @Test("a reported viewport is converted by the same multiplier as the boxes, and the flags are not touched")
+    func viewportTakesTheSameConversionAsTheBoxes() throws {
+        let coordinates = try #require(CefViewportCoordinates(zoomLevel: 2))
+        let report = EngineElementHandlesReport(nonce: "handles", handles: .init(
+            elements: [.init(handle: "eh_doc_1", role: "button", text: "Go", box: css,
+                             inViewport: false, isClipped: true)],
+            isTruncated: false,
+            viewport: EngineViewport(width: 1000, height: 700)
+        ))
+
+        let native = coordinates.native(report)
+        let expected = coordinates.nativeBox(fromCSS: css)
+        #expect(close(native.handles.viewport?.width ?? 0, 1440))
+        #expect(close(native.handles.viewport?.height ?? 0, 1008))
+        #expect(native.handles.elements.first?.box == expected)
+        #expect(native.handles.elements.first?.inViewport == false, "a space-free boolean is not rescaled")
+        #expect(native.handles.elements.first?.isClipped == true)
+
+        // And absence stays absent: a report with no viewport must not gain a 0×0 one.
+        #expect(coordinates.native(EngineElementHandlesReport(nonce: "n", handles: .init(
+            elements: [], isTruncated: false))).handles.viewport == nil)
+    }
 }

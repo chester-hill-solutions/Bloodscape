@@ -25,6 +25,16 @@ struct CefViewportCoordinates {
         .init(x: box.x * scale, y: box.y * scale, width: box.width * scale, height: box.height * scale)
     }
 
+    /// A viewport measured in CSS pixels, in content-view points.
+    ///
+    /// The same multiplier the boxes take, and it has to be: a report whose boxes are points and whose
+    /// viewport is CSS pixels would describe a viewport larger than the boxes it contains, so every
+    /// element on a zoomed-in page would read clipped against a rect that does not exist. The booleans
+    /// computed in the page are already space-free and are not touched here.
+    func nativeViewport(fromCSS viewport: EngineViewport) -> EngineViewport {
+        .init(width: viewport.width * scale, height: viewport.height * scale)
+    }
+
     func native(_ report: EngineSelectionReport) -> EngineSelectionReport {
         var result = report
         result.selection = report.selection.map { selection in
@@ -42,6 +52,10 @@ struct CefViewportCoordinates {
             result.box = element.box.map { nativeBox(fromCSS: $0) }
             return result
         }
+        // The viewport takes the same conversion as the boxes in the same report — never one without
+        // the other. `inViewport`/`isClipped` were decided in the page, in CSS space, and are booleans:
+        // they cross unconverted, which is the whole reason the comparison lives there.
+        result.handles.viewport = report.handles.viewport.map { nativeViewport(fromCSS: $0) }
         return result
     }
 

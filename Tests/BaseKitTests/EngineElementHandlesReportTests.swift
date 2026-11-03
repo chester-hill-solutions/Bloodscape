@@ -132,6 +132,34 @@ final class EngineElementHandlesReportTests: XCTestCase {
         XCTAssertEqual(EngineElementHandles(elements: [], isTruncated: false).mutationGen, 0)
     }
 
+    /// `in_viewport` / `is_clipped` are additive (`WS-R2`), and their defaults are the reading this read
+    /// had **before** the flags existed: every element it reported was implicitly on the page and
+    /// unclipped. An older engine's report must not be turned into "this element is off screen" —
+    /// that would be inventing a claim, and a caller would act on it. A `false`/`true` default would do
+    /// exactly that for every row.
+    func testTheViewportFlagsAreAdditiveAndDefaultToTheOlderReading() throws {
+        let older = #"{"elements":[{"handle":"1","role":"button","text":"Go"}],"is_truncated":false}"#
+        let element = try XCTUnwrap(
+            EngineElementHandlesReport.parse(frame("n", json: older))?.handles.elements.first
+        )
+        XCTAssertTrue(element.inViewport, "a report that says nothing about the viewport assumed the element was on the page")
+        XCTAssertFalse(element.isClipped, "and assumed nothing was clipped")
+
+        let current = #"{"elements":[{"handle":"1","role":"button","text":"Go","in_viewport":false,"is_clipped":true}],"is_truncated":false,"viewport":{"width":1440,"height":900}}"#
+        let handles = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: current))?.handles)
+        XCTAssertFalse(handles.elements[0].inViewport)
+        XCTAssertTrue(handles.elements[0].isClipped)
+        XCTAssertEqual(handles.viewport, EngineViewport(width: 1440, height: 900), "the rect rides once, on the result")
+    }
+
+    /// The viewport is optional and additive in its own right: an older report has none, and the flags
+    /// beside it are then the older reading rather than a measurement against a rect nobody reported.
+    func testAMissingViewportDecodesAsAbsent() throws {
+        let older = #"{"elements":[{"handle":"1","role":"button","text":"Go"}],"is_truncated":false}"#
+        XCTAssertNil(EngineElementHandlesReport.parse(frame("n", json: older))?.handles.viewport)
+        XCTAssertNil(EngineElementHandles(elements: [], isTruncated: false).viewport)
+    }
+
     // MARK: Rejecting what is not ours
 
     /// The whole reason the body is validated rather than sliced: a body that is not the JSON we expect

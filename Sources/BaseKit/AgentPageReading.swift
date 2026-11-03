@@ -109,11 +109,28 @@ public struct AgentPageElements: Sendable, Equatable {
     /// constructors — including backends that cannot report it — are unchanged, and `0` reads as
     /// "a document that never moved".
     public var mutationGen: Int
+    /// The viewport the elements' `inViewport`/`isClipped` flags were judged against, **once per read**,
+    /// in **content-view points** — the same space as each element's `box`.
+    ///
+    /// `nil` when the page reported none (an older engine, a backend that cannot measure): the flags then
+    /// read as the pre-flag assumption and there is no rect to judge them against. That is a different
+    /// claim from a `0×0` viewport, which would say every element on the page is clipped.
+    ///
+    /// It is converted with the boxes (`CefViewportCoordinates`), never separately: a viewport left in CSS
+    /// pixels beside point-space boxes would be a rect the page does not have, and on a zoomed-in page it
+    /// would be smaller than the boxes it contains.
+    public var viewport: EngineViewport?
 
-    public init(elements: [EngineElementHandles.Element], isTruncated: Bool, mutationGen: Int = 0) {
+    public init(
+        elements: [EngineElementHandles.Element],
+        isTruncated: Bool,
+        mutationGen: Int = 0,
+        viewport: EngineViewport? = nil
+    ) {
         self.elements = elements
         self.isTruncated = isTruncated
         self.mutationGen = mutationGen
+        self.viewport = viewport
     }
 }
 
@@ -282,19 +299,31 @@ public struct AgentDOMOutline: Sendable, Equatable {
     public var title: String
     /// The address the page reported for itself.
     public var url: String?
+    /// The viewport the nodes' `inViewport`/`isClipped` flags were judged against, **once per read**, in
+    /// **CSS pixels** — the same space as each node's `x`/`y`/`width`/`height`.
+    ///
+    /// The asymmetry with ``AgentPageElements/viewport`` is deliberate and is not a bug to normalise: an
+    /// outline's coordinates are delivered as the page measured them, while an element's box is converted
+    /// to content-view points for native input. Each viewport is therefore in its own report's space, and
+    /// comparing one against the other's boxes is a unit error, not a reading.
+    ///
+    /// `nil` when the page reported none, which is a different claim from a `0×0` viewport.
+    public var viewport: EngineViewport?
 
     public init(
         nodes: [EngineDistilledDOM.OutlineNode],
         nodeCount: Int,
         isTruncated: Bool,
         title: String,
-        url: String?
+        url: String?,
+        viewport: EngineViewport? = nil
     ) {
         self.nodes = nodes
         self.nodeCount = nodeCount
         self.isTruncated = isTruncated
         self.title = title
         self.url = url
+        self.viewport = viewport
     }
 }
 

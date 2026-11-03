@@ -4872,7 +4872,14 @@ extension BrowserController: AgentPageReading {
         }
         // `mutationGen` passes through untouched: the page reported it, this seam's job is scope and
         // authority, and the change diff above compares what the page said, not a value we derived.
-        return AgentPageElements(elements: handles.elements, isTruncated: handles.isTruncated, mutationGen: handles.mutationGen)
+        // The viewport passes through for the same reason: it is the rect the page's own flags were
+        // judged against, already converted to content-view points with the boxes beside it.
+        return AgentPageElements(
+            elements: handles.elements,
+            isTruncated: handles.isTruncated,
+            mutationGen: handles.mutationGen,
+            viewport: handles.viewport
+        )
     }
 
     /// Reads one table's data rows from a tab's page.
@@ -4992,7 +4999,11 @@ extension BrowserController: AgentPageReading {
             nodeCount: outline.nodeCount,
             isTruncated: outline.isTruncated,
             title: outline.title,
-            url: outline.url
+            url: outline.url,
+            // Passed through untouched: the distilled report is not converted on this path, so the
+            // nodes' coordinates and the rect they were judged against stay in one space — CSS pixels.
+            // Converting this one alone would be the mismatch, not the fix.
+            viewport: outline.viewport
         )
     }
 

@@ -889,6 +889,10 @@ public enum BrowserSnapshot {
     /// the script stopped walking the DOM — which is why a caller may act on it with none of the caution
     /// the other fields require. Saying it at all is what stops a prefix of the element list from being
     /// read as the whole page.
+    ///
+    /// `in_viewport`/`is_clipped` are the page's answer to "is this element actually on screen", and the
+    /// caveat that matters travels in the note rather than here: they are **viewport intersection only**,
+    /// so an element scrolled out of an inner scroll container still reads unclipped (`WS-R2`, v1).
     public static func elementHandles(
         tool: String,
         itemID: SidebarItemID,
@@ -908,10 +912,14 @@ public enum BrowserSnapshot {
                     native_control: element.nativeControl,
                     tag: element.tag,
                     id: element.id,
-                    name: element.name
+                    name: element.name,
+                    in_viewport: element.inViewport,
+                    is_clipped: element.isClipped
                 )
             },
-            truncated: page.isTruncated
+            truncated: page.isTruncated,
+            // `nil` maps to `nil`, so the key is omitted rather than encoded as a zero rect.
+            viewport: page.viewport.map(ViewportPayload.init)
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -920,6 +928,15 @@ public enum BrowserSnapshot {
         var tab_id: String
         var elements: [ElementHandlePayload]
         var truncated: Bool
+        /// The viewport the per-element flags were judged against, **once per result**, in
+        /// **content-view points** — the same space as each element's `box` (the engine converted both).
+        ///
+        /// Omitted when the page reported none, never zeroed — the `share`/`width_px` convention: a `0×0`
+        /// viewport is a different claim from "the page did not report one", and a caller that believed
+        /// it would conclude every element is clipped. `in_viewport`/`is_clipped` are viewport
+        /// intersection only; this rect is what makes a clipped element diagnosable without a screenshot,
+        /// and it does not widen that claim.
+        var viewport: ViewportPayload?
     }
 
     private struct ElementHandlePayload: Encodable {
@@ -936,6 +953,22 @@ public enum BrowserSnapshot {
         var tag: String?
         var id: String?
         var name: String?
+        /// Whether the element's whole `box` lies inside the viewport the page measured against.
+        ///
+        /// A space-free boolean: the page compared its own CSS-pixel rectangle against its own viewport,
+        /// so the answer needs no conversion, while `box` beside it has been converted to content-view
+        /// points (page zoom). The result's `viewport` is in those same points, so a caller *can* check
+        /// the flag against `box` and `viewport` — but the flag is the answer: it is the page's own
+        /// measurement, taken in the page's own space, and re-deriving it here would replace a fact with
+        /// an approximation of one.
+        ///
+        /// **Viewport intersection only**: an element scrolled out of an inner scroll container still
+        /// reads `in_viewport: true`, and the tool's note says so rather than letting the flag imply a
+        /// full clipping analysis.
+        var in_viewport: Bool
+        /// Whether any part of the element's box lies outside the viewport. The complement of
+        /// `in_viewport` in v1; see the note on that field.
+        var is_clipped: Bool
     }
 
     private struct ElementBoxPayload: Encodable {
@@ -1233,6 +1266,22 @@ public enum BrowserSnapshot {
 // These are private to the projection on purpose: the agent-facing contract is the JSON shape, and a
 // caller should not be able to depend on a Swift type that may gain or lose a field between
 // milestones. Keys are snake_case to match the MCP tool arguments.
+
+/// The size of the viewport a read measured against, **once per result**.
+///
+/// Shared by the element-list payload and the outline payload — which is why it is not `private` like
+/// its neighbours: it is one fact in one shape, and two spellings of a rect is how the two would drift.
+/// Only the **space** differs, and each payload's doc comment says which one it is in (content-view
+/// points for the element list, CSS pixels for the outline).
+struct ViewportPayload: Encodable {
+    var width: Double
+    var height: Double
+
+    init(_ viewport: EngineViewport) {
+        width = viewport.width
+        height = viewport.height
+    }
+}
 
 private struct WindowsPayload: Encodable {
     var windows: [WindowPayload]

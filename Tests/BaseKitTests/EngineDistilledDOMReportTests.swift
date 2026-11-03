@@ -119,4 +119,27 @@ final class EngineDistilledDOMReportTests: XCTestCase {
         let json = #"{"title":"","lang":null,"url":null,"headings":[],"links":[],"node_count":0,"is_truncated":false}"#
         XCTAssertNil(EnginePageTextReport.parse(frame("n", json: json)))
     }
+
+    // MARK: The outline's viewport flags (WS-R2)
+
+    /// An outline node's `in_viewport` / `is_clipped` are additive, and their defaults are the reading
+    /// this read had before the flags existed: every node it reported was implicitly on the page and
+    /// unclipped. An older engine's outline must not be turned into "this element is off screen" —
+    /// inventing a claim a caller would then act on is worse than the weaker old reading.
+    func testOutlineViewportFlagsAreAdditiveAndDefaultToTheOlderReading() throws {
+        let older = #"{"title":"","lang":null,"url":null,"headings":[],"links":[],"outline":[{"depth":0,"tag":"body","x":0,"y":0,"width":10,"height":10}],"node_count":1,"is_truncated":false}"#
+        let node = try XCTUnwrap(EngineDistilledDOMReport.parse(frame("n", json: older))?.dom.outline?.first)
+        XCTAssertTrue(node.inViewport, "a node reported before the flag existed was implicitly on the page")
+        XCTAssertFalse(node.isClipped, "and implicitly unclipped")
+        XCTAssertNil(
+            EngineDistilledDOMReport.parse(frame("n", json: older))?.dom.viewport,
+            "an older outline reports no rect, rather than a rect nobody measured"
+        )
+
+        let current = #"{"title":"","lang":null,"url":null,"headings":[],"links":[],"outline":[{"depth":0,"tag":"div","x":0,"y":900,"width":10,"height":10,"in_viewport":false,"is_clipped":true}],"viewport":{"width":1440,"height":900},"node_count":1,"is_truncated":false}"#
+        let dom = try XCTUnwrap(EngineDistilledDOMReport.parse(frame("n", json: current))?.dom)
+        XCTAssertEqual(dom.viewport, EngineViewport(width: 1440, height: 900), "the rect rides once, on the result")
+        XCTAssertEqual(dom.outline?.first?.inViewport, false)
+        XCTAssertEqual(dom.outline?.first?.isClipped, true)
+    }
 }

@@ -252,7 +252,11 @@ final class FakeEngineTab: EngineTab {
                     return element
                 },
                 isTruncated: handles.isTruncated,
-                invalidSelector: handles.invalidSelector
+                invalidSelector: handles.invalidSelector,
+                // The viewport belongs to the report, not to a frame: the real read converts it with the
+                // boxes, and a fake that dropped it would answer a frame-scoped read differently from the
+                // engine for no reason a test could see.
+                viewport: handles.viewport
             ))
         }
         guard let elementHandles else { return nil }

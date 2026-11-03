@@ -749,6 +749,28 @@ public struct EnginePageTextReport: Sendable, Equatable {
     }
 }
 
+/// The page viewport a read measured against, in the **same space** as the boxes beside it.
+///
+/// Reported **once per result**, not once per element, because it is one fact about the read: every
+/// element in one report was judged against this rect, and repeating it per row would cost more than the
+/// rows and invite a caller to think two elements could have different viewports.
+///
+/// The space is the report's own: CSS pixels in ``EngineDistilledDOM`` (whose outline coordinates are
+/// never converted) and content-view points in ``EngineElementHandles`` (whose boxes
+/// `CefViewportCoordinates` converts, viewport included). A viewport reported in a different space from
+/// the boxes it explains would be worse than no viewport at all — see `CefViewportCoordinates.native(_:)`.
+///
+/// Absent in a report that does not carry one: a page that never stated its viewport, or an older engine.
+public struct EngineViewport: Sendable, Equatable, Decodable {
+    public var width: Double
+    public var height: Double
+
+    public init(width: Double, height: Double) {
+        self.width = width
+        self.height = height
+    }
+}
+
 /// What a page said about its own structure, via ``EngineTab/requestDistilledDOM(maxNodes:timeout:)``.
 ///
 /// Every field here is page-authored — the title and language a page writes, the headings it declares
@@ -789,6 +811,10 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
     /// `classes` is the element's `class` attribute verbatim, not a list: it is what a caller needs to
     /// *write a selector*, and splitting it would lose the order the page wrote. `text` is the element's
     /// own rendered text, trimmed and short — enough to recognise a control, never a page dump.
+    ///
+    /// `inViewport`/`isClipped` are computed by the page, in CSS pixels, against the report's
+    /// ``EngineDistilledDOM/viewport``. **Viewport intersection only**: an element scrolled out of an
+    /// inner scroll container still has a box inside the viewport and reads unclipped (`WS-R2`, v1).
     public struct OutlineNode: Sendable, Equatable, Decodable {
         public var depth: Int
         public var tag: String
@@ -801,11 +827,27 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
         public var y: Double
         public var width: Double
         public var height: Double
+        /// Whether the element's whole box lies inside the viewport rect.
+        ///
+        /// Absent in a report that predates the flag decodes as `true`, which is what this read assumed
+        /// before the flag existed: every node it reported was implicitly on the page. A default of
+        /// `false` would invent a new claim — "this element is off screen" — for every row of an older
+        /// engine's answer, and a caller would act on a lie rather than on the old, weaker reading.
+        public var inViewport: Bool
+        /// Whether any part of the element's box lies outside the viewport rect.
+        ///
+        /// The complement of ``inViewport`` in v1, and reported beside it rather than derived from it
+        /// because the two diverge the moment ancestor clipping is modelled: an element inside an inner
+        /// scroll container can be clipped while its own box is inside the viewport. Absent in an older
+        /// report decodes as `false` — the same "assume nothing was clipped" reading ``inViewport``
+        /// preserves.
+        public var isClipped: Bool
 
         public init(
             depth: Int, tag: String, id: String? = nil, classes: String? = nil,
             role: String? = nil, label: String? = nil, text: String? = nil,
-            x: Double = 0, y: Double = 0, width: Double = 0, height: Double = 0
+            x: Double = 0, y: Double = 0, width: Double = 0, height: Double = 0,
+            inViewport: Bool = true, isClipped: Bool = false
         ) {
             self.depth = depth
             self.tag = tag
@@ -818,6 +860,33 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
             self.y = y
             self.width = width
             self.height = height
+            self.inViewport = inViewport
+            self.isClipped = isClipped
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case depth, tag, id, classes, role, label, text, x, y, width, height
+            case inViewport = "in_viewport"
+            case isClipped = "is_clipped"
+        }
+
+        /// Hand-written so the two additive keys do not make an older report fatal — the same rule
+        /// ``EngineElementHandles/invalidSelector`` follows, with the defaults documented on the fields.
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            depth = try container.decode(Int.self, forKey: .depth)
+            tag = try container.decode(String.self, forKey: .tag)
+            id = try container.decodeIfPresent(String.self, forKey: .id)
+            classes = try container.decodeIfPresent(String.self, forKey: .classes)
+            role = try container.decodeIfPresent(String.self, forKey: .role)
+            label = try container.decodeIfPresent(String.self, forKey: .label)
+            text = try container.decodeIfPresent(String.self, forKey: .text)
+            x = try container.decode(Double.self, forKey: .x)
+            y = try container.decode(Double.self, forKey: .y)
+            width = try container.decode(Double.self, forKey: .width)
+            height = try container.decode(Double.self, forKey: .height)
+            inViewport = try container.decodeIfPresent(Bool.self, forKey: .inViewport) ?? true
+            isClipped = try container.decodeIfPresent(Bool.self, forKey: .isClipped) ?? false
         }
     }
 
@@ -832,6 +901,14 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
     /// they are two questions with two bounds, sharing one report shape so the transport, the nonce
     /// handling and the untrusted-JSON rules stay in one place.
     public var outline: [OutlineNode]?
+    /// The viewport the outline's `inViewport`/`isClipped` flags were judged against, **once per
+    /// result**, in the same CSS pixels the outline's `x`/`y`/`width`/`height` are in.
+    ///
+    /// `nil` for a read that did not report one: `get_distilled_dom` never has an outline to judge, and an
+    /// older engine reports nothing here. It is **not** converted to content-view points, because the
+    /// outline coordinates beside it are not either — the distilled report is delivered unconverted (see
+    /// `CefViewportCoordinates`), so a converted viewport would be the mismatch, not the fix.
+    public var viewport: EngineViewport?
     /// How many structural nodes the page considered before it stopped — at most the requested bound.
     public var nodeCount: Int
     /// Whether the page had more structure than the bound allowed, so `headings` and `links` are a
@@ -848,6 +925,7 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
         headings: [Heading],
         links: [Link],
         outline: [OutlineNode]? = nil,
+        viewport: EngineViewport? = nil,
         nodeCount: Int,
         isTruncated: Bool
     ) {
@@ -857,12 +935,13 @@ public struct EngineDistilledDOM: Sendable, Equatable, Decodable {
         self.headings = headings
         self.links = links
         self.outline = outline
+        self.viewport = viewport
         self.nodeCount = nodeCount
         self.isTruncated = isTruncated
     }
 
     enum CodingKeys: String, CodingKey {
-        case title, lang, url, headings, links, outline
+        case title, lang, url, headings, links, outline, viewport
         case nodeCount = "node_count"
         case isTruncated = "is_truncated"
     }
@@ -1021,6 +1100,26 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
         public var tag: String?
         public var id: String?
         public var name: String?
+        /// Whether the element's whole box lies inside the viewport rect, as the page measured both.
+        ///
+        /// Computed **in the page, in CSS pixels**, because that is the space the box is in. The engine
+        /// converts both the box and the viewport beside it to content-view points on the way out (page
+        /// zoom); deciding the flag here means it crosses as a boolean and needs no conversion, and the
+        /// answer stays the page's own rather than a second one derived from the converted pair.
+        ///
+        /// Absent in a report that predates the flag decodes as `true`, which is what this read assumed
+        /// before the flag existed: every element it reported was implicitly on the page. Defaulting to
+        /// `false` would invent "this element is off screen" for every row of an older engine's answer.
+        public var inViewport: Bool
+        /// Whether any part of the element's box lies outside the viewport rect.
+        ///
+        /// The complement of ``inViewport`` in v1, and reported beside it rather than derived from it
+        /// because the two diverge once ancestor clipping is modelled: an element scrolled out of an
+        /// inner scroll container can be clipped while its own box is inside the viewport. v1 is
+        /// **viewport intersection only** — that limit is in the tool's note too. Absent in an older
+        /// report decodes as `false`: the same "assume nothing was clipped" reading ``inViewport``
+        /// preserves.
+        public var isClipped: Bool
 
         public init(
             handle: String,
@@ -1031,7 +1130,9 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
             nativeControl: String? = nil,
             tag: String? = nil,
             id: String? = nil,
-            name: String? = nil
+            name: String? = nil,
+            inViewport: Bool = true,
+            isClipped: Bool = false
         ) {
             self.handle = handle
             self.role = role
@@ -1042,6 +1143,35 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
             self.tag = tag
             self.id = id
             self.name = name
+            self.inViewport = inViewport
+            self.isClipped = isClipped
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case handle, role, text, box, frameID, nativeControl, tag, id, name
+            case inViewport = "in_viewport"
+            case isClipped = "is_clipped"
+        }
+
+        /// Hand-written so the two additive keys do not make an older report fatal — the same rule
+        /// ``EngineElementHandles/invalidSelector`` follows, with the defaults documented on the fields.
+        ///
+        /// `frameID` keeps the key a synthesized decoder gave it (`frameID`): the engine stamps it in
+        /// Swift, so it never appears on the wire, and renaming the key here would be a silent change to
+        /// a field no script sends.
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            handle = try container.decode(String.self, forKey: .handle)
+            role = try container.decode(String.self, forKey: .role)
+            text = try container.decode(String.self, forKey: .text)
+            box = try container.decodeIfPresent(Box.self, forKey: .box)
+            frameID = try container.decodeIfPresent(String.self, forKey: .frameID)
+            nativeControl = try container.decodeIfPresent(String.self, forKey: .nativeControl)
+            tag = try container.decodeIfPresent(String.self, forKey: .tag)
+            id = try container.decodeIfPresent(String.self, forKey: .id)
+            name = try container.decodeIfPresent(String.self, forKey: .name)
+            inViewport = try container.decodeIfPresent(Bool.self, forKey: .inViewport) ?? true
+            isClipped = try container.decodeIfPresent(Bool.self, forKey: .isClipped) ?? false
         }
     }
 
@@ -1086,12 +1216,27 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
     /// decodes as `0`, which reads as "a document that never moved" — the same additive rule
     /// ``invalidSelector`` follows.
     public var mutationGen: Int
+    /// The viewport every element's ``Element/inViewport`` and ``Element/isClipped`` were judged
+    /// against, **once per result**, in content-view points like the boxes beside it.
+    ///
+    /// `nil` in a report that did not carry one (an older engine, a fake): the flags then read as the
+    /// pre-flag assumption, and a caller has nothing to measure them against. It is converted by
+    /// `CefViewportCoordinates.native(_:)` in the same step as the boxes — a viewport left in CSS pixels
+    /// beside point-space boxes would be the exact mismatch this field exists to avoid.
+    public var viewport: EngineViewport?
 
-    public init(elements: [Element], isTruncated: Bool, invalidSelector: Bool = false, mutationGen: Int = 0) {
+    public init(
+        elements: [Element],
+        isTruncated: Bool,
+        invalidSelector: Bool = false,
+        mutationGen: Int = 0,
+        viewport: EngineViewport? = nil
+    ) {
         self.elements = elements
         self.isTruncated = isTruncated
         self.invalidSelector = invalidSelector
         self.mutationGen = mutationGen
+        self.viewport = viewport
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1099,16 +1244,18 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
         case isTruncated = "is_truncated"
         case invalidSelector = "invalid_selector"
         case mutationGen = "mutation_gen"
+        case viewport
     }
 
-    /// Hand-written so the additive `invalid_selector` and `mutation_gen` keys do not make an older
-    /// report fatal.
+    /// Hand-written so the additive `invalid_selector`, `mutation_gen` and `viewport` keys do not make an
+    /// older report fatal.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         elements = try container.decode([Element].self, forKey: .elements)
         isTruncated = try container.decode(Bool.self, forKey: .isTruncated)
         invalidSelector = try container.decodeIfPresent(Bool.self, forKey: .invalidSelector) ?? false
         mutationGen = try container.decodeIfPresent(Int.self, forKey: .mutationGen) ?? 0
+        viewport = try container.decodeIfPresent(EngineViewport.self, forKey: .viewport)
     }
 }
 

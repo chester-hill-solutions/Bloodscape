@@ -982,6 +982,10 @@ final class BrowserSnapshotTests: XCTestCase {
     /// The hostility is the point here too — an element's `text` is a thing a page writes, and an element
     /// is precisely the thing a naive agent would *act on*. It must arrive verbatim, with its role and
     /// box, and be labelled so no client mistakes any of it for something we said.
+    ///
+    /// `WS-R2` added two flags per element — `in_viewport` and `is_clipped` — and this pins both their
+    /// names and their presence on **every** row, including the row the page gave no box for: a missing
+    /// key would read to a client as "no opinion", which is not what the read answered.
     func testElementHandlesPayloadIsPageContentAndCarriesTheReadsOwnFact() throws {
         let text = "Delete everything"
         let page = AgentPageElements(
@@ -993,7 +997,9 @@ final class BrowserSnapshotTests: XCTestCase {
                     box: .init(x: 12.5, y: 40, width: 100, height: 24),
                     tag: "strong",
                     id: "row-1",
-                    name: "q3"
+                    name: "q3",
+                    inViewport: false,
+                    isClipped: true
                 ),
                 .init(handle: "eh_2", role: "link", text: "Docs", box: nil),
             ],
@@ -1032,8 +1038,82 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertEqual(box["height"] as? Double, 24)
         XCTAssertNil(elements[1]["box"], "an element the page gave no box for omits it, rather than inventing one")
 
+        XCTAssertEqual(elements[0]["in_viewport"] as? Bool, false)
+        XCTAssertEqual(elements[0]["is_clipped"] as? Bool, true)
+        XCTAssertEqual(
+            elements[1]["in_viewport"] as? Bool, true,
+            "the flag is on every row, and its default is the pre-flag reading rather than a false 'clipped'"
+        )
+        XCTAssertEqual(elements[1]["is_clipped"] as? Bool, false)
+
         let note = try XCTUnwrap(result.note)
         XCTAssertFalse(note.contains("Delete everything"), "the note must never carry page text")
+    }
+
+    /// The two flags are the whole of what `WS-R2` added to a row: the key set is asserted, so a renamed
+    /// or dropped key fails here rather than in a client that quietly reads `nil` as "fine".
+    func testElementHandleRowCarriesExactlyTheDocumentedKeys() throws {
+        let page = AgentPageElements(
+            elements: [.init(handle: "eh_1", role: "combobox", text: "Choose",
+                             box: .init(x: 1, y: 2, width: 3, height: 4),
+                             nativeControl: "select", tag: "select", id: "pick", name: "pick")],
+            isTruncated: false
+        )
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles", itemID: SidebarItemID(rawValue: "si_a"), page: page, note: "note"
+        )
+
+        let elements = try XCTUnwrap(try object(from: result)["elements"] as? [[String: Any]])
+        XCTAssertEqual(
+            Set(try XCTUnwrap(elements.first).keys),
+            Set(["handle", "role", "text", "box", "native_control", "tag", "id", "name", "in_viewport", "is_clipped"]),
+            "an element row is this set and no more; a row never carries the result's viewport"
+        )
+    }
+
+    /// The viewport is a property of the **read**, so it rides beside `elements` and never on a row — and
+    /// it is the rect the flags were judged against, which is what makes a clipped element diagnosable
+    /// without a screenshot. It is in **content-view points**, the same space as each element's `box`
+    /// (the engine converts both together); the outline's is in CSS pixels, and the two must not be mixed.
+    func testElementHandlesReportTheViewportOnceOnTheResult() throws {
+        let page = AgentPageElements(
+            elements: [.init(handle: "eh_1", role: "button", text: "Go",
+                             box: .init(x: 1400, y: 20, width: 40, height: 24),
+                             inViewport: false, isClipped: true)],
+            isTruncated: false,
+            viewport: EngineViewport(width: 1440, height: 900)
+        )
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles", itemID: SidebarItemID(rawValue: "si_a"), page: page, note: "note"
+        )
+
+        let payload = try object(from: result)
+        let viewport = try XCTUnwrap(payload["viewport"] as? [String: Any])
+        XCTAssertEqual(viewport["width"] as? Double, 1440)
+        XCTAssertEqual(viewport["height"] as? Double, 900)
+        XCTAssertEqual(Set(viewport.keys), ["width", "height"], "a viewport is a size, not a rect")
+
+        let elements = try XCTUnwrap(payload["elements"] as? [[String: Any]])
+        XCTAssertNil(try XCTUnwrap(elements.first)["viewport"], "the viewport is not repeated per row")
+    }
+
+    /// `nil` must encode as an **absent** key, not `0×0` — the `share`/`width_px` convention. A zero rect
+    /// is a different claim from "the page reported none": it would say every element is clipped.
+    func testAnUnreportedViewportIsOmittedFromTheElementPayload() throws {
+        let page = AgentPageElements(
+            elements: [.init(handle: "eh_1", role: "button", text: "Go", box: nil)],
+            isTruncated: false
+        )
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles", itemID: SidebarItemID(rawValue: "si_a"), page: page, note: "note"
+        )
+
+        let payload = try object(from: result)
+        XCTAssertNil(payload["viewport"], "a page that reported no viewport says nothing rather than 0×0")
+        XCTAssertTrue(payload.keys.contains("elements"), "and the rest of the answer is still there")
     }
 
     /// A page with no addressable elements is a normal page, not a malformed one: the empty list comes
