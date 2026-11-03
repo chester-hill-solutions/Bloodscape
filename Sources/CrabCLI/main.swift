@@ -21,6 +21,16 @@ func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
+/// Prints one repl answer and flushes it.
+///
+/// stdout is **block-buffered** whenever it is not a terminal, so a piped `crab repl` held every
+/// result in the C library's buffer until the process exited — which, for a repl someone is driving
+/// through a pipe, is exactly when they no longer need it (`FIELD-NOTES-13.md` §2). A one-shot verb
+/// never showed the bug because `exit` flushes; only the long-lived loop does. See ``CLIStdout``.
+func replPrint(_ text: String) {
+    CLIStdout.writeLine(text)
+}
+
 /// The browser publishes the discovery file shortly after launch, so a CLI started immediately can
 /// legitimately find nothing yet. Waiting briefly keeps a race from presenting as "not running".
 func loadDiscovery(timeout: TimeInterval = 15) -> AgentSurfaceDiscovery {
@@ -587,12 +597,12 @@ case .repl(let idleTimeout, let readOnly):
             case "quit", "exit", "q":
                 exit(0)
             case "help":
-                print(replHelp)
+                replPrint(replHelp)
                 continue
             case "tools":
                 do {
                     for tool in try client.listTools() {
-                        print(tool["name"] as? String ?? "?")
+                        replPrint(tool["name"] as? String ?? "?")
                     }
                 } catch {
                     CLIStderr.write("crab: \(error)\n")
@@ -619,7 +629,7 @@ case .repl(let idleTimeout, let readOnly):
                         if result.isError {
                             CLIStderr.write("crab: " + result.text + "\n")
                         } else {
-                            print(ToolOutput.payload(from: result.text))
+                            replPrint(ToolOutput.payload(from: result.text))
                             if let note = ToolOutput.note(from: result.text) {
                                 CLIStderr.write(note + "\n")
                             }
