@@ -263,6 +263,7 @@ one-off patch"), its findings map to rows as follows:
 | §4 — **every `crab exec` leaves a client registered** (`pid unknown`), slots fill, new calls time out | **Folded into E1, in flight** — the reserved slot cannot work on top of a leak; the agent has the addendum |
 | §5 — narrow pane puts controls at negative x; `set_pane_width width=1280` re-laid the page and fixed the click | **Field-validates D1** (in flight). The diagnosis half (`is_clipped`) → **D2** (round 2); the refusal naming "outside the viewport; widen the pane" → **B5** (W3) |
 | §6 — a disabled control reports the same "covered at its centre" as an overlay | **B5 (W3)** — split `disabled` from `covered`; the note's `<label>` workaround is skill material, not surface |
+| §1+§4 root cause (E1's characterisation) — **one serial queue serves both listeners and every channel** (`AgentSurfaceHost.swift:322`) and **blocks on the main actor** (`DispatchQueue.main.sync` at `sessionDidInitialize` :3161; `performAction` :3126). A wedged actor strands pending EOFs behind it, so dead connections persist as slot occupants *in memory and in the sidecar*, and pending accepts never run — new connections time out in the kernel backlog instead of being refused. `pid unknown` is the fingerprint of a peer already dead when its accept finally ran | **New row FN13-7** (W2, large, T1): un-wedge the surface queue from the main actor. G3's probe *detects* the wedge; this *prevents* the stranded-disconnect class. E1's containment: one-shot ghosts can now only ever hold the one reserved slot, and it is reclaimable |
 
 ### W0 — Contracts
 
@@ -293,6 +294,7 @@ own `Tests/AgentSurfaceTests` and `Sources/BaseKit`, which FND-2 and G1 also tou
 
 | ID | Work | Role | Tier | Depends on | Done when |
 |---|---|---|---|---|---|
+| FN13-7 | Un-wedge the surface queue from the main actor: per-channel queues or async main-actor hops, so a wedged actor cannot strand disconnects or starve accepts (E1's characterisation: `AgentSurfaceHost.swift:322`, `:3161`, `:3126`) | T1 `general` | **large** | — | a connection's EOF frees its slot **while the main actor is blocked**; a full host **refuses** a new connection at accept instead of letting it time out in the backlog; the existing transport tests stay green |
 | A1 | `$ref` + menu fixture acceptance (loop lands in FND-1) | T1 `general` | mid | FND-1 | menu opens and item clicks in one call; six one-shots still fail |
 | B1 | Diff on `click` (`change.added`, handles) | T1 `general` | mid | FND-2 | menu items returned; `document_changed` sets `handles_stale` |
 | C4 | `read_table` 500 rows + byte cap + `next_offset` | T2 `general` | mid | C3 | 500 rows < 2 s / 256 KB; cap cuts on a row |
@@ -521,8 +523,8 @@ execute.
 
 | Round | Rows | Why this pairing |
 |---|---|---|
-| 1 (in flight) | `D1` ∥ `E1` | Different subsystems; the one shared file (`AgentSurfaceHost`) is touched in disjoint regions; neither moves the catalogue count |
-| 2 | `C3` ∥ `D2` | Only C3 adds a tool (`read_table`, 56→57) — no count collision; D2's payload edits are in different regions of the shared wire files |
+| 1 **complete** | `D1` (`1f67dd7`) ∥ `E1` (`12047d6`) | Different subsystems; the one shared file (`AgentSurfaceHost`) was hunk-split into two bisect-safe commits — D1's standalone state built green and the reassembled file verified byte-identical by checksum. Boundary run: **843 + 1 046 = 1 889, all green.** E1's addendum found the FN-13 §1+§4 root cause → row **FN13-7** (W2). One cosmetic residual: `doctor-smoke.sh`'s settled-count can pass while a one-shot's tail closes; if it flakes, grep for `reserved:` in that loop |
+| 2 (in flight) | `C3` ∥ `D2` | Only C3 adds a tool (`read_table`, 56→57) — no count collision; D2's payload edits are in different regions of the shared wire files |
 | 3 | `C2` ∥ `C1` | Only C1 adds a tool (`grep_page`, 57→58); C2 extends an existing one |
 
 Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after round 3: `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
