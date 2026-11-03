@@ -157,6 +157,11 @@ public struct AgentDoctorReport: Sendable, Equatable {
         }
 
         if status.isAtStdioCapacity {
+            // The reservation wording appears only when the record has one, so an older record's
+            // repair text is unchanged — and the truly-full claim is only ever made here, in the
+            // one state where every slot, reserved included, is taken.
+            let reservedTaken = status.stdioReservedCapacity > 0
+                ? " and its reserved one-shot slot is taken" : ""
             return AgentDoctorReport(
                 health: .contended,
                 discoveryPath: discoveryURL.path,
@@ -170,8 +175,8 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 socketMode: facts.mode,
                 socketInode: facts.inode,
                 repair: "The writer socket already serves \(status.stdioClients.count) agents "
-                    + "(capacity \(status.stdioCapacity)). Close one, attach with `--read-only`, "
-                    + "or reclaim with `crab doctor --reclaim --all`."
+                    + "(capacity \(status.stdioCapacity))\(reservedTaken). Close one, attach with "
+                    + "`--read-only`, or reclaim with `crab doctor --reclaim --all`."
             )
         }
 
@@ -229,7 +234,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
         if statusProblem == nil, let status {
             lines.append(contentsOf: clientLines(
                 status.stdioClients, label: "clients", capacity: status.stdioCapacity,
-                now: now, detailed: true
+                now: now, detailed: true,
+                reservedClient: status.reservedStdioClient,
+                oneShotStillFits: status.oneShotCLIStillFits
             ))
             if !status.readOnlyClients.isEmpty {
                 lines.append(contentsOf: clientLines(
@@ -266,25 +273,31 @@ public struct AgentDoctorReport: Sendable, Equatable {
     }
 
     /// One block of client lines, shared by `doctor` and `status`. `status` asks for the compact form;
-    /// `doctor` carries the peer, capabilities and transport detail.
+    /// `doctor` carries the peer, capabilities and transport detail. The reserved one-shot client and
+    /// the "still fits" note are writer-socket facts, so they render only in that block.
     private func clientLines(
         _ clients: [AgentStatus.StdioClient],
         label: String,
         capacity: Int,
         now: Date,
-        detailed: Bool
+        detailed: Bool,
+        reservedClient: AgentStatus.StdioClient? = nil,
+        oneShotStillFits: Bool = false
     ) -> [String] {
-        guard !clients.isEmpty else { return ["\(label):    none"] }
-        var lines = ["\(label):    \(clients.count)/\(capacity)"]
-        for client in clients {
+        func summary(_ client: AgentStatus.StdioClient) -> String {
             let name = client.name.map { AgentStatus.displayName($0) } ?? "unnamed"
-            var line = "           \(name), pid \(client.peerPid.map(String.init) ?? "unknown")"
+            var line = "\(name), pid \(client.peerPid.map(String.init) ?? "unknown")"
             line += ", connected \(AgentStatus.displayDate(client.connectedAt))"
             line += " (\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
             if let last = client.lastRequestAt {
                 line += "; last request \(AgentStatus.displayDate(last))"
             }
-            lines.append(line)
+            return line
+        }
+        guard !clients.isEmpty || reservedClient != nil else { return ["\(label):    none"] }
+        var lines = ["\(label):    \(clients.count)/\(capacity)"]
+        for client in clients {
+            lines.append("           \(summary(client))")
             if detailed {
                 if let executable = client.peerExecutable, !executable.isEmpty {
                     lines.append("           executable \(executable)")
@@ -294,6 +307,17 @@ public struct AgentDoctorReport: Sendable, Equatable {
                     + (client.capabilities.isEmpty ? "none" : client.capabilities.joined(separator: ", ")))
                 lines.append("           read-only \(client.readOnly)")
             }
+        }
+        if let reservedClient {
+            // Not one of the four: named on its own line so the count above stays `n/4` — the
+            // reservation changes the meaning of "4/4", not the number a reader compares against.
+            lines.append("reserved:  \(summary(reservedClient)) — the one-shot CLI slot")
+        }
+        if oneShotStillFits {
+            // The honest rendering of "harness slots full": not contended, because the call a
+            // person is about to make still fits. Saying nothing here is how `crab status` came
+            // to report contended while `crab exec` succeeded.
+            lines.append("reserved:  free — a one-shot CLI call (crab exec) may still connect")
         }
         return lines
     }
@@ -336,7 +360,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
             }
             lines.append(contentsOf: clientLines(
                 status.stdioClients, label: "clients", capacity: status.stdioCapacity,
-                now: now, detailed: false
+                now: now, detailed: false,
+                reservedClient: status.reservedStdioClient,
+                oneShotStillFits: status.oneShotCLIStillFits
             ))
             if !status.readOnlyClients.isEmpty {
                 lines.append(contentsOf: clientLines(
@@ -410,14 +436,23 @@ public struct AgentDoctorReport: Sendable, Equatable {
         if let socketInode { socket["inode"] = socketInode }
         object["socket"] = socket
         if let status = currentStatus {
-            object["clients"] = status.stdioClients.map(Self.clientObject)
-            object["read_only_clients"] = status.readOnlyClients.map(Self.clientObject)
+            object["clients"] = status.stdioClients.map { Self.clientObject($0) }
+            object["read_only_clients"] = status.readOnlyClients.map { Self.clientObject($0) }
             // The singular keys are the v1 shape, kept for readers that predate multiple clients.
             if let client = status.stdioClients.first {
                 object["client"] = Self.clientObject(client)
             }
             if let reader = status.readOnlyClients.first {
                 object["read_only_client"] = Self.clientObject(reader)
+            }
+            // The reserved one-shot slot: carried under its own key (and flagged inside the
+            // object) rather than appended to `clients`, so a script counting `clients` against
+            // `stdio_capacity` keeps comparing like with like.
+            if let reserved = status.reservedStdioClient {
+                object["reserved_client"] = Self.clientObject(reserved, reserved: true)
+            }
+            if status.oneShotCLIStillFits {
+                object["one_shot_cli_still_fits"] = true
             }
         }
         if let data = try? JSONSerialization.data(
@@ -441,7 +476,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
         return formatter.string(from: date)
     }
 
-    private static func clientObject(_ client: AgentStatus.StdioClient) -> [String: Any] {
+    private static func clientObject(
+        _ client: AgentStatus.StdioClient, reserved: Bool = false
+    ) -> [String: Any] {
         [
             "name": client.name ?? NSNull(),
             "pid": client.peerPid ?? NSNull(),
@@ -452,6 +489,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
             "session_id": client.sessionID,
             "capabilities": client.capabilities,
             "read_only": client.readOnly,
+            "reserved": reserved,
         ]
     }
 

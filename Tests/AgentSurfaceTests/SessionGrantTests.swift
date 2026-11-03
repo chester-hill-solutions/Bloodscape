@@ -114,6 +114,25 @@ final class SessionGrantTests: XCTestCase {
         }
     }
 
+    /// The reserved one-shot CLI slot (DEC-28 / WS-U1) adds a *slot*, never a capability: the
+    /// confirmed `crab exec` session runs under the same `acting` grant as any other writer, and
+    /// `AgentSurfaceHost.sessionGrant` takes no reserved-slot parameter — that absence is the
+    /// assertion. This test is the tripwire for E1: widen the grant for the reservation and it
+    /// fails, because the factories stop matching the pinned set above.
+    func testTheReservedSlotConfersNoCapabilityBeyondActing() {
+        let reserved = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+        let ordinary = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
+        XCTAssertEqual(
+            reserved.capabilities, ordinary.capabilities,
+            "a reserved-slot session holds exactly the acting grant"
+        )
+        XCTAssertEqual(
+            Set(reserved.capabilities.map(\.rawValue)),
+            ["read:sidebar", "read:page", "act:tabs(own)", "act:page", "ask:user"],
+            "the wire names a person approves are unchanged by the reservation"
+        )
+    }
+
     /// `isReadOnly` is the truth `capabilities` reports, so it has to mean exactly "holds no capability
     /// that can change anything". The failure it guards is the one that shipped: the field was hardcoded
     /// `true` while the surface could already act.

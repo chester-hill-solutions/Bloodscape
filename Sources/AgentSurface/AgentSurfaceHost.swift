@@ -194,10 +194,31 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// is enough for a person running several agents, and a cap keeps each connection's server and
     /// page-read buffers bounded. Over the cap, the next connection is closed immediately rather than
     /// queued, so the refusal is visible at once (`AGENT-SURFACE.md` §6).
+    ///
+    /// Beside these four **harness** slots the writer socket serves one reserved one-shot CLI slot
+    /// (``oneShotCLINames``, DEC-28): the four are what long-lived agents — a repl, a harness —
+    /// compete for, and the fifth is provisionally accepted and confirmed only for a one-shot CLI
+    /// call. The cap a status reader sees is still 4; the reservation changes the meaning of "4/4",
+    /// not the number.
     public static let maximumStdioClients = 4
     /// The read-only socket has its own small cap. It never holds a mutating capability, but each
     /// observer still owns a server and a channel.
     public static let maximumReadOnlyClients = 4
+
+    /// The `clientInfo` names that may occupy the writer socket's reserved one-shot CLI slot
+    /// (DEC-28, WS-U1): exactly the one-shot CLI verbs — `crab exec`, `crab tools`, `crab run`.
+    ///
+    /// The decision cannot be made at `accept`, which is the whole reason the fifth connection is
+    /// provisionally accepted: the kernel-reported identity is one binary for `exec`, `repl` and
+    /// `tools` alike, and `crab-mcp` — the harness proxy, a distinct executable — forwards the
+    /// harness's own name, so it never qualifies. `crab repl` is deliberately absent: it is
+    /// long-lived by design and must compete for a harness slot like any other agent, and
+    /// FIELD-NOTES-13 §4 is the record of what happens when one-shot calls and long-lived agents
+    /// compete for the same four. The read-only variants (`crab exec (read-only)`, …) are absent
+    /// because that name is only ever sent on the read-only socket; on the writer socket it could
+    /// only be a lie. The match is exact against the name as it arrived — a name that only
+    /// *sanitises* into a one-shot verb is a lying name and is closed.
+    static let oneShotCLINames: Set<String> = ["crab exec", "crab tools", "crab run"]
 
     /// Whether at least one **writer** is connected.
     public var isClientConnected: Bool { connectionCount(readOnly: false) > 0 }
@@ -221,6 +242,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private let connectionLock = NSLock()
     private var stdioConnections: [String: StdioConnection] = [:]
     private var stdioAcceptEpoch: UInt64 = 0
+    /// The session id of the writer connection occupying the reserved one-shot CLI slot (DEC-28) —
+    /// from its provisional `accept` until its `initialize` confirms it or closes it, and released
+    /// with the connection however it ends. Non-nil means the slot is held; a `nil` value is the
+    /// only other state, so there is no separate "confirmed" flag to drift out of agreement with
+    /// the table. Guarded by `connectionLock` and cleared in the same critical sections that remove
+    /// connections (`finishConnection`, `removeAllStdioConnections`), so reservation accounting
+    /// cannot race the `stdioAcceptEpoch` teardown.
+    private var reservedStdioSessionID: String?
 
     /// Last request per transport session, so `last_request_at` is a fact rather than a guess.
     private let statusLock = NSLock()
@@ -611,14 +640,32 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// controller's per-tab ownership rule — not the socket — is what keeps two agents from driving
     /// the same page. The cap is a resource bound, not a mutual-exclusion rule, and it is enforced
     /// before the handshake so the refusal looks like a closed socket rather than a hung client.
+    ///
+    /// The writer socket makes one exception (DEC-28, WS-U1): when all four **harness** slots are
+    /// held, the next connection is *provisionally* accepted rather than refused, because the only
+    /// signal that identifies a one-shot CLI call — its `clientInfo` name — does not exist until
+    /// `initialize`, after registration. The provisional connection is marked here as occupying the
+    /// reserved one-shot slot, and ``resolveReservedSlot(sessionID:clientName:)`` confirms or closes
+    /// it the moment the name arrives. A harness, a repl or a lying name therefore never gets past
+    /// its own handshake, while `crab exec` fits beside four idle agents without `--reclaim` — the
+    /// exact refusal FIELD-NOTES-13 §4 records the field running into.
     private func accept(_ channel: UnixSocketChannel, readOnly: Bool) {
         let capacity = readOnly ? Self.maximumReadOnlyClients : Self.maximumStdioClients
         connectionLock.lock()
         let epoch = stdioAcceptEpoch
-        let existing = stdioConnections.values.count { $0.readOnly == readOnly }
+        let reservedID = reservedStdioSessionID
+        let readers = stdioConnections.values.count { $0.readOnly }
+        // Harness slots are the writer connections *beside* the reserved one, so a holder leaving
+        // frees a harness slot even while a one-shot call holds the reservation.
+        let harness = stdioConnections.values.count { !$0.readOnly && $0.sessionID != reservedID }
         connectionLock.unlock()
-        guard existing < capacity else {
-            log("the \(readOnly ? "read-only" : "writer") socket already serves \(existing) clients; refusing the next")
+        // The reserved slot is offered only when the harness slots are all taken and the reservation
+        // itself is free. `harness >= capacity` rather than `==`: the re-check below registers under
+        // the same rule, and an equal-or-greater count cannot arise for a second provisional
+        // connection while one is held.
+        let provisional = !readOnly && harness >= capacity && reservedID == nil
+        guard readOnly ? readers < capacity : (harness < capacity || provisional) else {
+            log("the \(readOnly ? "read-only" : "writer") socket already serves \(readOnly ? readers : harness) clients; refusing the next")
             channel.close()
             return
         }
@@ -638,6 +685,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // known — not at accept, when it would be a bare id with a guessed label.
         server.onInitialize = { [weak self] clientName in
             guard let self else { return }
+            // DEC-28: the provisional fifth connection is decided *here*, the first moment its
+            // name exists — confirm a one-shot CLI verb as the reserved slot, close anything else
+            // before it can call a tool. `refused` means the channel is already closed and the
+            // initialize answer is deliberately never sent, exactly like an accept-time refusal.
+            if self.resolveReservedSlot(sessionID: sessionID, clientName: clientName) == .refused {
+                return
+            }
             self.setClientName(clientName, sessionID: sessionID)
             self.sessionDidInitialize(
                 id: sessionID, name: clientName, transport: .stdio, readOnly: readOnly
@@ -668,9 +722,25 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
 
         connectionLock.lock()
-        let mayRegister = stdioAcceptEpoch == epoch
-            && stdioConnections.values.count { $0.readOnly == readOnly } < capacity
+        let reservedAtRegistration = reservedStdioSessionID
+        let readersNow = stdioConnections.values.count { $0.readOnly }
+        let harnessNow = stdioConnections.values.count {
+            !$0.readOnly && $0.sessionID != reservedAtRegistration
+        }
+        // The same rule as the gate above, re-evaluated under the lock because a connection may have
+        // left, a teardown may have invalidated this accept, or another accept may have taken the
+        // reservation while this one built its server. The reservation is claimed in this same
+        // critical section, so two racing accepts cannot both be marked provisional.
+        let mayRegister = stdioAcceptEpoch == epoch && (
+            readOnly
+                ? readersNow < capacity
+                : (harnessNow < capacity
+                    || (harnessNow >= capacity && reservedAtRegistration == nil))
+        )
         if mayRegister {
+            if !readOnly && harnessNow >= capacity {
+                reservedStdioSessionID = sessionID
+            }
             stdioConnections[sessionID] = StdioConnection(
                 sessionID: sessionID,
                 channel: channel,
@@ -688,6 +758,48 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
         publishStatusAsync()
         onStatusChange?()
+    }
+
+    /// The outcome of the reserved-slot decision ``accept`` defers to `initialize`.
+    private enum ReservedSlotDecision {
+        /// Not the provisional connection — an ordinary harness slot, decided by the cap alone.
+        case notReserved
+        /// A one-shot CLI verb confirmed as the reserved slot; it proceeds like any other writer.
+        case confirmed
+        /// Closed at `initialize`. The channel is gone and no initialize answer is sent.
+        case refused
+    }
+
+    /// Decides the provisional fifth writer connection at `initialize` — the only moment its name
+    /// exists (DEC-28). A one-shot CLI name (``oneShotCLINames``) is confirmed as the reserved slot
+    /// and proceeds exactly like any other writer: its own session, the standard grant, the event
+    /// subscription, and the existing `finishConnection` release. Anything else — a repl, a harness,
+    /// a lying name, no name at all — is closed *inside the initialize handler*, which runs before
+    /// the server sends its reply, so the connection ends before the client can call a tool. That is
+    /// deliberately stricter than "a lying client gets at most the same one slot" (DEC-B11): a
+    /// lying client gets nothing.
+    ///
+    /// The rule is enforced on the connection that holds the reservation, every time it initializes,
+    /// even if a harness slot has freed up since it connected — the reservation hosts one-shot names
+    /// only, and a client refused here simply reconnects into the free harness slot. A connection
+    /// that never initializes holds the reservation until it leaves, but it is inert: a call on an
+    /// uninitialized session is refused (`requiresInitializedSession`), so the most it costs is the
+    /// reserved slot itself, never a harness one.
+    private func resolveReservedSlot(
+        sessionID: String, clientName: String?
+    ) -> ReservedSlotDecision {
+        connectionLock.lock()
+        let holdsReservation = reservedStdioSessionID == sessionID
+        connectionLock.unlock()
+        guard holdsReservation else { return .notReserved }
+        guard let clientName, Self.oneShotCLINames.contains(clientName) else {
+            log("the reserved writer slot is for one-shot CLI calls; closing a connection that named itself \(clientName.map { "'\($0)'" } ?? "nothing")")
+            AppLog.agent.notice("reserved slot refused id=\(sessionID, privacy: .public)")
+            finishConnection(sessionID: sessionID)
+            return .refused
+        }
+        AppLog.agent.notice("reserved slot confirmed id=\(sessionID, privacy: .public) name=\(clientName, privacy: .public)")
+        return .confirmed
     }
 
     /// Records the client's self-chosen name at `initialize`. The name is untrusted display text;
@@ -718,6 +830,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func finishConnection(sessionID: String) -> Bool {
         connectionLock.lock()
         let removed = stdioConnections.removeValue(forKey: sessionID)
+        // The reservation leaves with its connection, in the same critical section — the release
+        // half of DEC-28's accounting, and the fix FIELD-NOTES-13 §4 asks for: a one-shot call
+        // that ends (however it ends) frees the reserved slot for the next one, so repeated
+        // `crab exec` calls cannot wedge it.
+        if reservedStdioSessionID == sessionID { reservedStdioSessionID = nil }
         connectionLock.unlock()
         guard let removed else { return false }
         if !removed.readOnly {
@@ -743,6 +860,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         stdioAcceptEpoch &+= 1
         let all = Array(stdioConnections.values)
         stdioConnections.removeAll()
+        reservedStdioSessionID = nil
         return all
     }
 
@@ -3767,6 +3885,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func makeStatus() -> AgentStatus {
         connectionLock.lock()
         let connections = stdioConnections.values.sorted { $0.connectedAt < $1.connectedAt }
+        let reservedID = reservedStdioSessionID
         connectionLock.unlock()
         statusLock.lock()
         let requestTimes = self.requestTimes
@@ -3791,7 +3910,17 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 readOnly: granted.isReadOnly
             )
         }
-        let writers = connections.filter { !$0.readOnly }.map { payload($0, transport: "stdio") }
+        // The reserved one-shot client is published **beside** the harness list, not inside it:
+        // `stdio_clients` stays "who holds the four harness slots" so `clients: n/4` keeps its
+        // meaning (the denominator is 4 either way), and `reserved_stdio_client` is the one
+        // connection the reservation admitted. Before its `initialize` it appears here unnamed —
+        // honest, because a name it has not sent yet is a claim, and the wrong one.
+        let writers = connections
+            .filter { !$0.readOnly && $0.sessionID != reservedID }
+            .map { payload($0, transport: "stdio") }
+        let reserved = connections
+            .first { !$0.readOnly && $0.sessionID == reservedID }
+            .map { payload($0, transport: "stdio") }
         let readers = connections.filter { $0.readOnly }.map { payload($0, transport: "stdio-readonly") }
 
         let httpSessions = sessions.allSessions()
@@ -3818,8 +3947,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 inode: facts.inode
             ),
             stdioClients: writers,
+            reservedStdioClient: reserved,
             readOnlyClients: readers,
             stdioCapacity: Self.maximumStdioClients,
+            stdioReservedCapacity: 1,
             readOnlyCapacity: Self.maximumReadOnlyClients,
             http: .init(
                 listening: isAgentHTTPListening,
