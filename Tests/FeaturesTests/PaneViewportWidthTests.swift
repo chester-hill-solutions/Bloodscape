@@ -49,22 +49,14 @@ struct PaneViewportWidthTests {
         /// because the width a stale layout still shows is exactly the bug this suite exists to
         /// catch, and a first-nonzero read would confirm it instead of failing.
         func settle(expected: Double) async throws {
-            // A test-harness wait, not a product bound, and two measured facts fix its shape.
-            //
-            // First, on an idle runner the mount settles in about four seconds — that is *startup*,
-            // not layout, so a few-frame budget was never the right model. Second, pumping
-            // `layoutSubtreeIfNeeded` every 10 ms for the whole budget owns the main actor and
-            // starves every other main-actor suite: three unrelated tests timed out together at the
-            // moment this loop was busy (`LoopbackHTTPTransportTests` SSE, `AgentSelectorWaitTests`,
-            // and this one). So pump on a 50 ms cadence — enough to drive layout, not enough to
-            // monopolise the actor — and treat the ceiling as a **hang detector**, not a claim about
-            // how fast the render should be.
-            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            // A test-harness wait, not a product bound: concurrent suites on the 4-core CI runner
+            // can starve this loop. The render itself should settle in a few frames when idle.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while ContinuousClock.now < deadline {
                 hosted.layoutSubtreeIfNeeded()
                 if let tab = controller.tab(for: itemID), tab.view.window != nil,
                    abs(Double(tab.view.bounds.width) - expected) < 0.5 { return }
-                try await Task.sleep(for: .milliseconds(50))
+                try await Task.sleep(for: .milliseconds(10))
             }
             hosted.layoutSubtreeIfNeeded()
             let width = controller.tab(for: itemID).map { Double($0.view.bounds.width) } ?? 0
