@@ -420,7 +420,7 @@ struct AgentPageActionTests {
         let harness = makeController()
         giveTheTabABrowser(harness)
         let before = harness.controller.workspace.allItems.map(\.id)
-        try harness.controller.agentSetPaneWidth(itemID: harness.agentTab, width: .wide1280)
+        try harness.controller.agentSetPaneWidth(itemID: harness.agentTab, width: .wide1280, customWidth: nil)
         #expect(harness.controller.workspace.item(harness.agentTab) != nil)
         #expect(harness.controller.workspace.allItems.map(\.id) == before)
     }

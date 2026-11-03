@@ -2713,18 +2713,33 @@ public final class BrowserController {
         setPaneWidth(pane.widthMode.next, for: pane.id)
     }
 
-    /// Sets one pane's width mode.
+    /// Sets one pane's width mode, and the custom override the agent's `width_px` asked for.
     ///
     /// Takes the pane rather than acting on the active one, because the settings overlay offers the
     /// choice for the pane you are looking at and a pane is addressable without being active.
-    public func setPaneWidth(_ mode: PaneWidthMode, for paneID: PaneID) {
+    ///
+    /// A preset chosen through the two-argument form is an explicit "use the preset": it clears any
+    /// custom override, or picking 1280 in the overlay would leave the pane rendering the agent's
+    /// 900 while the overlay claimed otherwise. That is also what makes the cycle command's contract
+    /// — advance to the next preset — clear the override, with no second code path to keep in step.
+    public func setPaneWidth(_ mode: PaneWidthMode, customWidth: Double? = nil, for paneID: PaneID) {
         guard let space = workspace.spaceContaining(pane: paneID) else { return }
         workspace.updateSpace(space.id) { space in
             guard let index = space.content.firstIndex(where: { $0.id == paneID }) else { return }
             space.content[index].widthMode = mode
+            space.content[index].customWidth = customWidth
         }
         persist()
-        note("Pane width: \(mode.label)")
+        // Reports by name, and in the presets' own "… px" spelling, so the bar does not betray —
+        // or disguise — that a width came from the agent rather than the menu.
+        note("Pane width: \(customWidth.map(Self.customWidthLabel) ?? mode.label)")
+    }
+
+    /// How a custom viewport width is named in the status note: the same "… px" shape the presets'
+    /// labels use, dropping a whole number's trailing `.0` so "900 px" reads like "1024 px".
+    /// `nonisolated` because it is pure formatting — it touches nothing the actor owns.
+    private nonisolated static func customWidthLabel(_ width: Double) -> String {
+        String(format: "%g px", width)
     }
 
     /// Sets the `share` weights the draggable divider computed for the two panes beside it.
@@ -4250,7 +4265,11 @@ extension BrowserController: AgentActionPerforming {
         return AgentZoomResult(level: clamped, zoomFactor: tab.zoomFactor)
     }
 
-    public func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
+    public func agentSetPaneWidth(
+        itemID: SidebarItemID,
+        width: PaneWidthMode,
+        customWidth: Double?
+    ) throws -> AgentPaneWidthResult {
         try validateAgentOperation(itemID: itemID, writing: true)
         // Pane geometry is the person's arrangement: sharing a page does not delegate it, which is the
         // same rule `agentCloseTab` applies to tab organization.
@@ -4259,8 +4278,10 @@ extension BrowserController: AgentActionPerforming {
         guard let space = workspace.spaceContaining(item: itemID),
               let pane = space.content.first(where: { $0.itemID == itemID })
         else { throw AgentActionError.notOpenInPane(itemID) }
-        setPaneWidth(width, for: pane.id)
-        return AgentPaneWidthResult(itemID: itemID, paneID: pane.id, widthMode: width)
+        // Both argument gates above `call` refused a `width_px` outside the advertised 320…2400,
+        // so the value is storable exactly as received — and the result reports what was stored.
+        setPaneWidth(width, customWidth: customWidth, for: pane.id)
+        return AgentPaneWidthResult(itemID: itemID, paneID: pane.id, widthMode: width, customWidth: customWidth)
     }
 
     public func agentRestoreLastClosed() throws -> AgentRestoredTab {

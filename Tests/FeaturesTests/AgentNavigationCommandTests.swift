@@ -129,13 +129,40 @@ struct AgentNavigationCommandTests {
         let (controller, _) = makeController()
         let tabID = try openAgentTab(controller)
 
-        let result = try controller.agentSetPaneWidth(itemID: tabID, width: .wide1280)
+        let result = try controller.agentSetPaneWidth(itemID: tabID, width: .wide1280, customWidth: nil)
 
         #expect(result.itemID == tabID && result.widthMode == .wide1280)
         let pane = controller.workspace.spaceContaining(item: tabID)?
             .content.first { $0.itemID == tabID }
         #expect(pane?.widthMode == .wide1280)
+        #expect(pane?.customWidth == nil)
         #expect(pane?.id == result.paneID)
+    }
+
+    /// The custom half of the verb: the override is what the pane renders and what the result
+    /// reports, and an explicit preset choice afterwards clears it — a `set_pane_width(width:)`
+    /// that left a stale 900 in place would answer "1440" while rendering 900.
+    @Test("a custom width overrides the preset for rendering, and a later preset clears it")
+    func customWidthOverridesThenClears() throws {
+        let (controller, _) = makeController()
+        let tabID = try openAgentTab(controller)
+        func paneShowing(_ tab: SidebarItemID) -> ContentPane? {
+            controller.workspace.spaceContaining(item: tab)?.content.first { $0.itemID == tab }
+        }
+
+        let custom = try controller.agentSetPaneWidth(itemID: tabID, width: .contain, customWidth: 900)
+
+        #expect(custom.widthMode == .contain && custom.customWidth == 900)
+        #expect(paneShowing(tabID)?.customWidth == 900)
+        #expect(paneShowing(tabID)?.viewportWidth == 900,
+                "the override is what renders, not the preset stored beside it")
+
+        let preset = try controller.agentSetPaneWidth(itemID: tabID, width: .wide1440, customWidth: nil)
+
+        #expect(preset.widthMode == .wide1440 && preset.customWidth == nil)
+        #expect(paneShowing(tabID)?.customWidth == nil,
+                "an explicit preset choice drops the override, or the answer would be a lie")
+        #expect(paneShowing(tabID)?.viewportWidth == 1440)
     }
 
     @Test("pane geometry is the person's arrangement, so a foreign tab is refused")
@@ -144,7 +171,7 @@ struct AgentNavigationCommandTests {
         let personTab = try #require(controller.activePane?.itemID)
 
         #expect(throws: AgentActionError.foreignItem(personTab)) {
-            try controller.agentSetPaneWidth(itemID: personTab, width: .wide1440)
+            try controller.agentSetPaneWidth(itemID: personTab, width: .wide1440, customWidth: nil)
         }
     }
 

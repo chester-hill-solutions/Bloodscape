@@ -469,7 +469,7 @@ public enum ToolCatalog {
             name: "set_pane_width",
             title: "Set pane width",
             summary: "Choose how wide the pane showing a tab renders its page.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."},"width":{"type":"string","enum":["contain","1024","1280","1440"],"description":"contain fits the pane; 1024/1280/1440 render a fixed viewport width and let the pane scroll horizontally."}},"required":["tab_id","width"]}"#,
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."},"width":{"type":"string","enum":["contain","1024","1280","1440"],"description":"contain fits the pane; 1024/1280/1440 render a fixed viewport width and let the pane scroll horizontally."},"width_px":{"type":"integer","minimum":320,"maximum":2400,"description":"An exact viewport width in points, rendered instead of the preset. Absent means the preset governs; choosing a preset later drops the override. Refused outside 320–2400, not clamped."}},"required":["tab_id","width"]}"#,
             returnsPageContent: false
         ),
         ToolDescriptor(
@@ -1098,6 +1098,15 @@ public enum ToolCatalog {
     /// The pane widths a caller may ask for. `PaneWidthMode`'s raw values, as a closed set the schema's
     /// `enum` can be checked against — the same rule `moveTabTargets` follows.
     private static let paneWidthModes = ["contain", "1024", "1280", "1440"]
+
+    /// The range a custom viewport width (`width_px`) may take, in points.
+    ///
+    /// **Refused, not clamped** — unlike `set_zoom`, this schema advertises `minimum` and
+    /// `maximum`, so a value outside them is a caller error the contract already promised to
+    /// catch. `AgentSurfaceHost`'s dispatch gate reads the same constant, which is what keeps the
+    /// two width gates (`width` against the enum, `width_px` against this range) from agreeing at
+    /// validate time and disagreeing at dispatch time.
+    static let paneWidthPixelRange: ClosedRange<Int> = 320...2400
 
     /// The page-read byte budget: 8 kB by default, 32 kB at most.
     ///
@@ -1777,21 +1786,45 @@ public enum ToolCatalog {
         return .success(["tab_id": id, "level": String(bounded)])
     }
 
-    /// `set_pane_width` takes a tab and one of the four widths. The set is closed, so the schema's
-    /// `enum` and ``paneWidthModes`` have to say the same four things.
+    /// `set_pane_width` takes a tab, one of the four widths, and optionally a custom width that
+    /// overrides the preset for rendering. The preset set is closed, so the schema's `enum` and
+    /// ``paneWidthModes`` have to say the same four things; the custom width is **refused** outside
+    /// ``paneWidthPixelRange``, for the reason that constant's comment gives. An absent `width_px`
+    /// normalises to *absent*, never `"0"`: `nil` means "the preset governs", and a key that reads
+    /// as zero would be the `share` convention broken on a new field.
     private static func validateSetPaneWidth(
         _ arguments: [String: String]
     ) -> Result<[String: String], ToolArgumentError> {
         let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
         let width = requireEnum("width", arguments["width"], allowed: paneWidthModes)
+        let pixels = optionalPaneWidthPixels(arguments["width_px"])
 
         if case .failure(let error) = tabID { return .failure(error) }
         if case .failure(let error) = width { return .failure(error) }
+        if case .failure(let error) = pixels { return .failure(error) }
 
-        guard case .success(let id) = tabID, case .success(let mode) = width else {
+        guard case .success(let id) = tabID, case .success(let mode) = width,
+              case .success(let customWidth) = pixels else {
             return .failure(.unknownValue("width", arguments["width"] ?? ""))
         }
-        return .success(["tab_id": id, "width": mode])
+        var normalised = ["tab_id": id, "width": mode]
+        if let customWidth { normalised["width_px"] = String(customWidth) }
+        return .success(normalised)
+    }
+
+    /// The `width_px` argument of `set_pane_width`: an optional custom viewport width in points.
+    ///
+    /// Its own helper for the same reason `optionalClickCount` has one — the range is the pane's,
+    /// not any of the count or byte ranges, and the failure has to name it at the moment a caller
+    /// is fixing the call. Absent stays absent: the preset governs, and nothing downstream should
+    /// have to tell "900" from a value it never received.
+    private static func optionalPaneWidthPixels(_ raw: String?) -> Result<Int?, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(nil) }
+        guard let number = Int(value) else { return .failure(.unknownValue("width_px", value)) }
+        guard paneWidthPixelRange.contains(number) else {
+            return .failure(.outOfRange("width_px", number, paneWidthPixelRange))
+        }
+        return .success(number)
     }
 
     /// `click` takes a tab, an element handle and an optional click count. The handle is checked for its

@@ -81,6 +81,25 @@ struct PaneContextMenuTests {
                 "the active pane's width is untouched")
     }
 
+    /// The same verb on a pane carrying the agent's custom override: cycling is a person's preset
+    /// choice addressed at the clicked row, and the override must not survive it (DEC-24) — or the
+    /// row would report a preset while rendering the agent's width.
+    @Test("Cycle Pane Width drops a custom override on the clicked pane")
+    func cycleDropsTheCustomOverrideOnTheClickedRow() throws {
+        let controller = makeController()
+        controller.openTab(url: nil)
+        let clicked = try #require(controller.panes.first?.itemID)
+        let paneID = try #require(controller.panes.first { $0.itemID == clicked }?.id)
+
+        controller.setPaneWidth(.contain, customWidth: 900, for: paneID)
+        controller.perform(CommandID("cmd.cyclePaneWidth"), target: clicked)
+
+        let pane = try #require(controller.panes.first { $0.id == paneID })
+        #expect(pane.widthMode == .wide1024, "the clicked pane advanced one preset from the one it carried")
+        #expect(pane.customWidth == nil, "cycling is an explicit preset choice, so the agent's override is gone")
+        #expect(pane.viewportWidth == 1024)
+    }
+
     /// The clicked row identifies its closest split group. With two panes this is the root;
     /// mixed layouts have additional local-group coverage in PaneWorkspaceTests.
     @Test("Rotate Pane Group rotates the group containing the clicked row")

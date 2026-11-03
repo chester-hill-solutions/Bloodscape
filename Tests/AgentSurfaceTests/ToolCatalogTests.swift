@@ -662,6 +662,36 @@ final class ToolCatalogTests: XCTestCase {
             .failure(.unknownValue("width", "999"))
         )
 
+        // The custom width is a **separate** argument with an advertised range, so a value outside
+        // it is a caller error the schema already promised to catch — refused, not clamped, unlike
+        // the deliberately maximum-less `set_zoom` above (DEC-6/DEC-17).
+        let widthPx = try XCTUnwrap(schemaProperties(width)["width_px"] as? [String: Any])
+        XCTAssertEqual(widthPx["type"] as? String, "integer")
+        XCTAssertEqual(widthPx["minimum"] as? Int, 320, "the advertised floor must be the enforced one")
+        XCTAssertEqual(widthPx["maximum"] as? Int, 2_400, "the advertised ceiling must be the enforced one")
+        XCTAssertEqual(
+            ToolCatalog.validate("set_pane_width", arguments: ["tab_id": "si_1", "width": "1280", "width_px": "900"]),
+            .success(["tab_id": "si_1", "width": "1280", "width_px": "900"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("set_pane_width", arguments: ["tab_id": "si_1", "width": "1280"]),
+            .success(["tab_id": "si_1", "width": "1280"]),
+            "an absent width_px normalises to absent, never \"0\" — nil means the preset governs"
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("set_pane_width", arguments: ["tab_id": "si_1", "width": "1280", "width_px": "319"]),
+            .failure(.outOfRange("width_px", 319, 320...2400))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("set_pane_width", arguments: ["tab_id": "si_1", "width": "1280", "width_px": "2401"]),
+            .failure(.outOfRange("width_px", 2_401, 320...2400))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("set_pane_width", arguments: ["tab_id": "si_1", "width": "1280", "width_px": "widescreen"]),
+            .failure(.unknownValue("width_px", "widescreen")),
+            "the schema says integer; a float or word is a spelling error, not a range error"
+        )
+
         // Zoom is clamped to the range the person's own commands reach, and the schema says so rather
         // than advertising a maximum the server does not enforce.
         XCTAssertEqual(

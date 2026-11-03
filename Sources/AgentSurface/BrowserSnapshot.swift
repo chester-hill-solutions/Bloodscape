@@ -625,7 +625,8 @@ public enum BrowserSnapshot {
     /// disagree about which fields a pane has.
     private static func panePayload(_ pane: ContentPane) -> PaneSharePayload {
         PaneSharePayload(id: pane.id.rawValue, itemID: pane.itemID.rawValue,
-                         widthMode: pane.widthMode.rawValue, share: pane.share)
+                         widthMode: pane.widthMode.rawValue, widthPx: pane.customWidth.map(Int.init),
+                         share: pane.share)
     }
 
     private static func itemPayload(
@@ -762,13 +763,14 @@ public enum BrowserSnapshot {
         let payload = PaneWidthPayload(
             tabID: result.itemID.rawValue,
             paneID: result.paneID.rawValue,
-            widthMode: result.widthMode.rawValue
+            widthMode: result.widthMode.rawValue,
+            widthPx: result.customWidth.map(Int.init)
         )
         return ToolResult(
             tool: tool,
             provenance: .appState,
             data: encode(payload),
-            note: "The pane now renders at this width. ‘contain’ fits the pane; the numbered modes render a fixed viewport and let the pane scroll."
+            note: "The pane now renders at this width. ‘contain’ fits the pane; the numbered modes render a fixed viewport and let the pane scroll. width_px is the override actually stored — absent when the preset governs — and width_mode is the preset the pane falls back to."
         )
     }
 
@@ -1197,6 +1199,11 @@ private struct PaneSharePayload: Encodable {
     /// How wide this pane renders its page (`contain`, `1024`, `1280`, `1440`). Per pane, not per space,
     /// because putting a fixed-width pane beside a contained one is the whole feature.
     var widthMode: String
+    /// The custom viewport width that overrides the preset, **absent** when the preset governs —
+    /// the same nil-is-absent rule `share` follows below, and for the same reason: a missing key
+    /// must not read as a zero-width override. Carried at all so an agent reading the structure
+    /// learns the width the pane actually renders, which `width_mode` alone can no longer say.
+    var widthPx: Int?
     /// The pane's persisted weight, or **absent** for an equal share.
     ///
     /// Absent rather than `0.0`, and the difference is the whole reason the field is optional: `nil`
@@ -1210,6 +1217,7 @@ private struct PaneSharePayload: Encodable {
         case id, share
         case itemID = "item_id"
         case widthMode = "width_mode"
+        case widthPx = "width_px"
     }
 }
 
@@ -1416,11 +1424,16 @@ private struct PaneWidthPayload: Encodable {
     var tabID: String
     var paneID: String
     var widthMode: String
+    /// The custom viewport width actually stored, **absent** when the preset governs — the same
+    /// nil-is-absent rule `PaneSharePayload.share` follows, and for the same reason: a missing key
+    /// means "the preset governs", and a zero would read as a width.
+    var widthPx: Int?
 
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id"
         case paneID = "pane_id"
         case widthMode = "width_mode"
+        case widthPx = "width_px"
     }
 }
 

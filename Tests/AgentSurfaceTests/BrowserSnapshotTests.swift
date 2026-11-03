@@ -505,6 +505,28 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertNotEqual(panes[0]["share"] as? Double, 0.0, "and it must not read as a pane dragged to nothing")
     }
 
+    /// A custom pane width rides the pane payload as `width_px`, **absent** when the preset governs —
+    /// the same nil-is-absent rule `share` follows above, so an untouched pane cannot read as a
+    /// zero-width override. `width_mode` alone can no longer say how wide the pane renders.
+    func testACustomPaneWidthIsReportedAndAbsentMeansThePreset() throws {
+        var workspace = makeSplitWorkspace()
+        let spaceID = try XCTUnwrap(workspace.windows.first?.spaces.first?.id)
+        workspace.updateSpace(spaceID) { $0.content[0].customWidth = 900 }
+
+        let windows = try XCTUnwrap(
+            try object(from: BrowserSnapshot.windows(workspace, as: defaultProfileID))["windows"] as? [[String: Any]]
+        )
+        let panes = try XCTUnwrap(try XCTUnwrap(windows.first)["panes"] as? [[String: Any]])
+
+        XCTAssertEqual((panes[0]["width_px"] as? NSNumber)?.intValue, 900,
+                       "the pane's actual rendered width, which width_mode alone cannot say")
+        XCTAssertEqual(panes[0]["width_mode"] as? String, "contain",
+                       "the preset stays what the pane falls back to when the override clears")
+        XCTAssertFalse(panes[1].keys.contains("width_px"),
+                       "an absent override omits the key rather than reporting a value")
+        XCTAssertNotEqual(panes[1]["width_px"] as? Int, 0, "and it must not read as a zero-width override")
+    }
+
     /// `get_active_context` describes the pane structure too — so an agent asking "what am I looking
     /// at?" learns the orientation and the proportions, not only the active pane's entry.
     func testActiveContextCarriesTheArrangementAndPaneShares() throws {

@@ -1989,8 +1989,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             guard let raw = arguments["width"], let width = PaneWidthMode(rawValue: raw) else {
                 throw ToolArgumentError.unknownValue("width", arguments["width"] ?? "(missing)")
             }
+            // The second of the two width gates, mirroring the catalogue's on `width_px` the way
+            // `PaneWidthMode(rawValue:)` above mirrors its enum. The catalogue already refused the
+            // out-of-range value at `call`; this arm re-checks because dispatch is the last door
+            // before the model, and one gate widened without the other is exactly how a value the
+            // first accepted comes back refused here — or reaches a pane it should not have.
+            var customWidth: Double?
+            if let rawPixels = arguments["width_px"] {
+                guard let pixels = Int(rawPixels) else {
+                    throw ToolArgumentError.unknownValue("width_px", rawPixels)
+                }
+                guard ToolCatalog.paneWidthPixelRange.contains(pixels) else {
+                    throw ToolArgumentError.outOfRange("width_px", pixels, ToolCatalog.paneWidthPixelRange)
+                }
+                customWidth = Double(pixels)
+            }
             let pane = try performAction {
-                try $0.agentSetPaneWidth(itemID: SidebarItemID(rawValue: id), width: width)
+                try $0.agentSetPaneWidth(itemID: SidebarItemID(rawValue: id), width: width, customWidth: customWidth)
             }
             result = BrowserSnapshot.paneWidth("set_pane_width", pane)
 

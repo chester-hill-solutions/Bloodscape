@@ -64,7 +64,7 @@ struct AgentConversationTests {
         var reloads: [(itemID: SidebarItemID, ignoringCache: Bool)] = []
         var navigationActions: [AgentNavigationCommand.Action] = []
         var zoomLevels: [(itemID: SidebarItemID, level: Double)] = []
-        var paneWidths: [(itemID: SidebarItemID, width: PaneWidthMode)] = []
+        var paneWidths: [(itemID: SidebarItemID, width: PaneWidthMode, customWidth: Double?)] = []
         var restores = 0
 
         @discardableResult
@@ -116,9 +116,9 @@ struct AgentConversationTests {
             zoomLevels.append((itemID, level))
             return AgentZoomResult(level: level, zoomFactor: 1.2)
         }
-        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult {
-            paneWidths.append((itemID, width))
-            return AgentPaneWidthResult(itemID: itemID, paneID: PaneID(rawValue: "pn_1"), widthMode: width)
+        func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode, customWidth: Double?) throws -> AgentPaneWidthResult {
+            paneWidths.append((itemID, width, customWidth))
+            return AgentPaneWidthResult(itemID: itemID, paneID: PaneID(rawValue: "pn_1"), widthMode: width, customWidth: customWidth)
         }
         func agentRestoreLastClosed() throws -> AgentRestoredTab {
             restores += 1
@@ -550,7 +550,20 @@ struct AgentConversationTests {
         )))
         #expect(width["width_mode"] as? String == "1280")
         #expect(width["pane_id"] as? String == "pn_1")
+        #expect(width["width_px"] == nil, "an absent override is absent on the wire, not zero")
         #expect(performer.paneWidths.first?.width == .wide1280)
+        #expect(performer.paneWidths.first?.customWidth == nil)
+
+        // The custom width rides its own argument (DEC-6: overloading `width` would make "1024"
+        // ambiguous between the preset and a custom 1024), and the result reports the value stored.
+        let custom = try payload(try result(try await callOffMain(
+            host, "set_pane_width", ["tab_id": "si_agent", "width": "contain", "width_px": "900"]
+        )))
+        #expect((custom["width_px"] as? NSNumber)?.intValue == 900)
+        #expect(custom["width_mode"] as? String == "contain", "the preset stays what the pane falls back to")
+        #expect(performer.paneWidths.count == 2)
+        #expect(performer.paneWidths.last?.customWidth == 900)
+        #expect(performer.paneWidths.last?.width == .contain)
 
         let restored = try payload(try result(try await callOffMain(host, "restore_last_closed")))
         #expect(restored["tab_id"] as? String == "si_restored")
@@ -558,7 +571,10 @@ struct AgentConversationTests {
 
         // A closed set stays closed: a width the schema does not advertise never reaches the browser.
         _ = try? await callOffMain(host, "set_pane_width", ["tab_id": "si_agent", "width": "999"])
-        #expect(performer.paneWidths.count == 1)
+        // And the advertised range is a promise, not a suggestion: an out-of-range `width_px` is
+        // refused the same way, rather than clamped to the nearest bound (DEC-17).
+        _ = try? await callOffMain(host, "set_pane_width", ["tab_id": "si_agent", "width": "1280", "width_px": "3000"])
+        #expect(performer.paneWidths.count == 2)
     }
 
     /// Every schema offers `tb_…` as an alternative to the durable `si_…` id. Canonicalising at the

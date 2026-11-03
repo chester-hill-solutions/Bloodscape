@@ -87,12 +87,19 @@ public protocol AgentActionPerforming: AnyObject {
     /// can reach, and the result carries the factor the engine actually reports.
     func agentSetZoom(itemID: SidebarItemID, level: Double) throws -> AgentZoomResult
 
-    /// Sets how wide the pane showing this tab renders its page.
+    /// Sets how wide the pane showing this tab renders its page: the preset, plus an optional
+    /// custom width that overrides the preset for rendering (`nil` = the preset governs).
     ///
     /// Only a tab in the agent's **own space** may be resized: pane geometry is the person's
-    /// arrangement, and sharing a page does not delegate it. Explicit rather than a cycle, for the same
-    /// reason `pin_tab` takes a boolean.
-    func agentSetPaneWidth(itemID: SidebarItemID, width: PaneWidthMode) throws -> AgentPaneWidthResult
+    /// arrangement, and sharing a page does not delegate it. Explicit rather than a cycle, for the
+    /// same reason `pin_tab` takes a boolean. A custom width arrives already bounded to the
+    /// 320…2400 the tool's schema advertises — the range is the catalogue's decision, refused at
+    /// both argument gates before this seam runs, so the seam stores what it is given.
+    func agentSetPaneWidth(
+        itemID: SidebarItemID,
+        width: PaneWidthMode,
+        customWidth: Double?
+    ) throws -> AgentPaneWidthResult
 
     /// Restores the most recent tab **this session closed**, into the agent's own space.
     ///
