@@ -3,6 +3,12 @@
 Session: 2026-11-01. Pulling endorsement photos and copy out of a shared Drive folder through the
 crab repl. Continues FIELD-NOTES-9 (native selects, stale builds).
 
+> **Partly superseded by [`FIELD-NOTES-11.md`](FIELD-NOTES-11.md) (2026-11-02).** On a later run the
+> ⋮ `Download` path (§4, §7) silently stopped downloading, the fixed `x≈966` row-button coordinate
+> (§1) only holds for a wide pane, and the docx regex (§5) leaks `<w:pBdr>` fragments. The menu also
+> does not survive between one-shot `crab exec` calls. Export URLs and ElementTree parsing are the
+> paths that worked.
+
 ## 1. Drive's file list offers no per-file handles
 
 `get_element_handles` on a Drive listing returns only `button`, `tab`, `radio` and the search

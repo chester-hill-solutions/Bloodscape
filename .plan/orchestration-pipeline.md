@@ -496,9 +496,9 @@ execute.
 - **BL-2** — landed, reviewed, committed (`b3f324a`): matching was genuinely broken cross-spelling (a legacy punycode rule silently stopped blocking the unicode spelling); `normalisedHost` now owns the canonical form. The 4.3 s "slow test" was XCTest's first-failure machinery.
 - **FND-1 integration debt found by BL-1, both fixed and committed**: `run` has no controller verb by design — its own category in `AgentVerbSurfaceTests` (`31e1941`); three test hosts silently shared `$TMPDIR/crab-501.sock` via the 104-byte `sockaddr_un` fallback (`7d97db4`).
 - **The full suite is green for the first time**: 826 XCTest + 1 004 swift-testing = **1 830 executed, 0 failures** — executor trap, IDN regression, verb map and socket flake all cleared.
-- **FND-2** — in flight (envelope + mutation generation + diff on the whitelist).
-- **G1** — queued behind FND-2 (shared `MCPServer`/`MCPToolWire`/`AgentSurfaceHost`).
-- **Gate G0** — after FND-2 and G1: dedicated `dist/CrabScape-Run.app` build, `check.sh` green, README's documented count set to the executed total (1 830 + whatever FND-2/G1 add), `run-smoke.sh` output pasted as the demo.
+- **FND-2** — **landed 2026-11-02** (envelope + mutation generation + diff on the whitelist; `PageChangeTests`, `CefMutationGenerationTests`, `ToolOutputTests`).
+- **G1** — next; shares `MCPServer`/`MCPToolWire`/`AgentSurfaceHost`.
+- **Gate G0** — after G1: dedicated `dist/CrabScape-Run.app` build, `check.sh` green, README's documented count set to the executed total (1 857 after FND-2), `run-smoke.sh` output pasted as the demo.
 
 I1a first because FND-1's smoke needs a page. FND-1 before FND-2 because the diff envelope rides the
 `run` result. G1 last because it touches the same `MCPServer`/`MCPToolWire` as FND-2's envelope.
