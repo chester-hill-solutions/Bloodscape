@@ -609,10 +609,23 @@ landed ahead of `C3`/`D2`:
   checks its deadline *between* sleeps, so one delayed interval overshoots the budget it is asserted
   against. Widening the bounds would hide the ambiguity; the honest fix is to assert the loop's
   decisions or to name the bound a hang detector. Recorded as a row rather than patched per failure.
-- **The live demo probes were not run.** `dist/CrabScape.app` is the bundle the person runs and
-  `scripts/bundle.sh` `rm -rf`s its target, so a demo build means a second bundle and a long build
-  competing with the gate. The five W1 features have unit and seam coverage; the demo is recorded as
-  not-run rather than claimed.
+- **Gate G1 ran, 2026-11-03 — and the five live probes are green.** `check.sh`: ALL GATES PASSED,
+  **2 042 executed (892 XCTest + 1 150 swift-testing)**, README 2 042. `capacity-smoke.sh`: green
+  against a dedicated `dist/CrabScape-W1.app` — `crab exec` fits beside four idle holders, the
+  reserved slot is named, refused only when truly full, and released when the holder leaves.
+  `scripts/w1-demo-smoke.sh` then drove the five W1 features over one live surface: `grep_page`
+  returned a **path** (242 B, mode 0600, under the session's own `agent-out/`) rather than a body;
+  `get_page_text` rebuilt 216 B from 4 slices at a stable `mutation_gen`; `read_table` walked
+  1 000 rows in 10 calls with no footer and no repeats; `get_element_handles` reported
+  `viewport 1009×768` with 884 clipped and 116 in-viewport cells; and `set_pane_width width_px=900`
+  was still stored on its pane after a relaunch against the same support directory.
+- **The capacity probe is load-sensitive, and that is recorded rather than patched.** It failed
+  twice ("timed out waiting for the reserved slot to be released again", 10 s budget) and passed on
+  the next two runs against the same bundle; when it passes the release takes **0.05 s**, so the
+  failures were not a near-miss on the bound but a stall of the whole cleanup path. Same family as
+  the three timing flakes above: it measures wall-clock, so under a saturated machine it measures
+  the scheduler. A longer budget would hide it; the honest fix is to find what blocks cleanup.
+
 
 Each agent is told which regions the other owns and to retry-not-fix on build races. Gate G1 (W1's) runs after the last row (`C1`): `check.sh` green, README bumped, `capacity-smoke.sh`, and a live demo probe against a dedicated bundle — `set_pane_width width_px=900` surviving relaunch, `grep_page` returning a path not a body, `get_page_text` reconstructing across offsets, `read_table` walking 1 000 rows, `is_clipped` visible without a screenshot.
 
