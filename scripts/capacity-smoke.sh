@@ -151,6 +151,12 @@ assert "Truly full" in result.stderr, result.stderr
 print("   a second one-shot while the slot is held -> refused as truly full")
 
 # --- The release path again: after the holder leaves, the next call fits -----------
+# Closing the *socket* is not enough: `sock.makefile` holds a reference to the same descriptor, so
+# `sock.close()` alone leaves the connection open and the server never sees EOF. (Verified: a peer
+# gets `b''` only after the file object is closed.) That is a property of the harness, not of the
+# browser — and it is exactly the shape that would have made a real leak look like a harness bug, or
+# the reverse, so close both and say why.
+f.close()
 sock.close()
 wait_for(lambda r: r.get("reserved_stdio_client") is None, "the reserved slot to be released again")
 result = run_cli("exec", "list_tabs")
