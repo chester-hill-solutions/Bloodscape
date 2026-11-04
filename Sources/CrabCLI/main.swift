@@ -324,6 +324,13 @@ Usage:
                                          --reclaim signals one confirmed crab client,
                                          or all of them with --all
 
+A value spelled @file:<path> is read from that file — the way past a terminal's ~4 kB line
+limit, and the only way to give a value a newline, which a command line cannot carry:
+  crab exec set_field selector=#editor value=@file:./model.json
+The file must exist, be readable, non-empty and UTF-8; its content becomes the value with the
+final line ending removed. @file: is recognised only as the value of key=value — never as a
+tool name or a bare word — and quoting the argument changes nothing.
+
 The browser must be running. crab talks to the same Unix socket and MCP surface an agent uses.
 It ships no model: the agent is the one you already have.
 The browser serves several agents at once, up to its published capacity; each gets its own session
@@ -338,7 +345,15 @@ let replHelp = """
 
   Quote a value that contains spaces:
     ask_user question="May I enable DevTools?" options='["Yes","No"]'
-  Double or single quotes both work; a backslash escapes a quote.
+  Inside double quotes the only escapes are \\\" and \\\\; any other backslash
+  is literal, so value="a\\nb" is a backslash and an n — not a newline.
+  Single quotes have no escapes at all.
+  A value spelled @file:<path> is read from that file — the way past the
+  terminal's ~4 kB line limit and the only way to give a value a newline:
+    set_field selector=#editor value=@file:./model.json
+  The file must exist, be readable, be non-empty and be UTF-8; its content
+  becomes the value with the final line ending removed. Quote the whole
+  argument if the path has spaces.
 """
 
 func printToolResult(_ text: String, isError: Bool, json: Bool) {
@@ -521,7 +536,17 @@ case .tools(let json):
         fail("\(error)", code: 1)
     }
 
-case .exec(let tool, let arguments, let json, let readOnly):
+case .exec(let tool, let rawArguments, let json, let readOnly):
+    // `@file:` values are resolved before connecting: the read is local, and a broken reference
+    // should stop the call before it takes a client slot. Never answer with half a value
+    // (FIELD-NOTES-13 §3).
+    let arguments: [String: String]
+    switch FileValue.resolve(rawArguments) {
+    case .failure(let error):
+        fail(error.description, code: 1)
+    case .success(let resolved):
+        arguments = resolved
+    }
     let client = connect(
         clientName: readOnly ? "crab exec (read-only)" : "crab exec",
         readOnly: readOnly
@@ -624,8 +649,19 @@ case .repl(let idleTimeout, let readOnly):
                 case .failure(let error):
                     CLIStderr.write("crab: \(error.description)\n")
                 case .success(let arguments):
+                    // `@file:` values are read here, at the edge, so tokenizing and pair parsing
+                    // stay pure and a broken reference is said aloud instead of arriving as a
+                    // silent empty value (FIELD-NOTES-13 §3).
+                    let resolved: [String: String]
+                    switch FileValue.resolve(arguments) {
+                    case .failure(let error):
+                        CLIStderr.write("crab: \(error.description)\n")
+                        continue
+                    case .success(let values):
+                        resolved = values
+                    }
                     do {
-                        let result = try client.callTool(tool, arguments: arguments)
+                        let result = try client.callTool(tool, arguments: resolved)
                         if result.isError {
                             CLIStderr.write("crab: " + result.text + "\n")
                         } else {

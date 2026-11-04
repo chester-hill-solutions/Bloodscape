@@ -84,6 +84,72 @@ final class CLIArgumentsTests: XCTestCase {
         XCTAssertEqual(CLIArguments.tokenize("   "), .success([]))
     }
 
+    /// FIELD-NOTES-13 §3: the old rule ate a backslash before any character, so `a\nb` arrived as
+    /// `anb` — silent corruption, the worst failure this surface has. A backslash now escapes only
+    /// `"` and `\`; before anything else it is literal, and what follows is read normally.
+    func testTokenizeKeepsABackslashThatEscapesNothing() {
+        XCTAssertEqual(
+            CLIArguments.tokenize("set_field value=\"a\\nb\""),
+            .success(["set_field", "value=a\\nb"]),
+            "a backslash before n is a literal backslash, not an eaten escape"
+        )
+        XCTAssertEqual(
+            CLIArguments.tokenize("value='a\\nb'"),
+            .success(["value=a\\nb"]),
+            "single quotes have no escapes at all"
+        )
+        XCTAssertEqual(
+            CLIArguments.tokenize("value=a\\\"b"),
+            .success(["value=a\"b"]),
+            "outside quotes, a backslash still escapes a double quote"
+        )
+        XCTAssertEqual(
+            CLIArguments.tokenize("value=\"a\\\\b\""),
+            .success(["value=a\\b"]),
+            "a doubled backslash is one backslash"
+        )
+    }
+
+    /// A backslash as the last character of an otherwise complete line is either an undoubled
+    /// literal or the mark of a line a terminal cut short; both are said rather than guessed at.
+    func testTokenizeRefusesATrailingBackslash() {
+        XCTAssertEqual(
+            CLIArguments.tokenize("value=path\\"),
+            .failure(.trailingBackslash)
+        )
+        XCTAssertEqual(
+            CLIArguments.tokenize("value=\"path\\"),
+            .failure(.unterminatedQuote),
+            "inside an open quote, the open quote is the earlier problem"
+        )
+    }
+
+    /// `@file:` is resolved by the executable at the edge, before connecting, so tokenizing and
+    /// pair parsing stay pure and testable without a filesystem.
+    func testFileReferencesPassThroughTheParserUntouched() {
+        XCTAssertEqual(
+            CLIArguments.parse(["exec", "set_field", "value=@file:./model.json"]),
+            .success(
+                .exec(
+                    tool: "set_field",
+                    arguments: ["value": "@file:./model.json"],
+                    json: false,
+                    readOnly: false
+                )
+            )
+        )
+        guard case .success(let tokens) =
+            CLIArguments.tokenize("set_field value=\"@file:./my model.json\"")
+        else {
+            return XCTFail("the quoted reference should tokenize")
+        }
+        XCTAssertEqual(
+            CLIArguments.parsePairs(Array(tokens.dropFirst())),
+            .success(["value": "@file:./my model.json"]),
+            "the whole argument is quoted when the path has spaces; the prefix is intact"
+        )
+    }
+
     func testExecParsesAToolAndItsArguments() {
         XCTAssertEqual(
             CLIArguments.parse(["exec", "get_tab", "tab_id=si_1", "--json"]),

@@ -43,6 +43,10 @@ public enum CLICommand: Equatable, Sendable {
 /// Why a command line could not be understood. Every case is something a person can fix by
 /// changing the arguments, which is why the description names the argument rather than saying
 /// "invalid input".
+///
+/// The `file…` cases arrive from ``FileValue`` rather than from parsing itself; they live here so
+/// the CLI has one error surface to print, and because a broken `@file:` reference is fixed the
+/// same way — by changing the arguments.
 public enum CLIArgumentError: Error, Equatable, CustomStringConvertible, Sendable {
     case unknownCommand(String)
     case missingValue(String)
@@ -52,6 +56,19 @@ public enum CLIArgumentError: Error, Equatable, CustomStringConvertible, Sendabl
     case unexpectedFlag(String)
     case invalidDuration(String)
     case unterminatedQuote
+    /// A backslash is the last character of an otherwise complete line. Either a value meant to
+    /// end in a backslash was not doubled, or a terminal cut the line at that backslash — both are
+    /// said rather than guessed at (FIELD-NOTES-13 §3).
+    case trailingBackslash
+    /// An `@file:` value names a path that is not there, or `@file:` with no path at all.
+    case fileMissing(key: String, path: String)
+    /// An `@file:` value names a file that exists but could not be read — permissions, or a
+    /// directory, which is not a value.
+    case fileUnreadable(key: String, path: String)
+    /// An `@file:` value names a readable file with nothing in it. Never a silent empty value.
+    case fileEmpty(key: String, path: String)
+    /// An `@file:` value names a file that is not UTF-8 text, and values are text.
+    case fileNotText(key: String, path: String)
 
     public var description: String {
         switch self {
@@ -70,7 +87,25 @@ public enum CLIArgumentError: Error, Equatable, CustomStringConvertible, Sendabl
         case .invalidDuration(let raw):
             "Idle timeout '\(raw)' is not a duration. Use seconds or a suffix such as 30m or 1h."
         case .unterminatedQuote:
-            "A quoted value is missing its closing quote."
+            "A quoted value is missing its closing quote. A terminal passes roughly 4 kB per line, "
+                + "so this line may have been cut short on its way here — put the value in a file "
+                + "and pass value=@file:<path>."
+        case .trailingBackslash:
+            "The line ends in a backslash. To end a value with one, double it (value=path\\\\ or "
+                + "value=\"path\\\\\"). A line cut short by the terminal's ~4 kB limit can also end "
+                + "here — long values belong in a file: value=@file:<path>."
+        case .fileMissing(let key, let path):
+            path.isEmpty
+                ? "Argument '\(key)' is @file: with no path after the colon."
+                : "Argument '\(key)' names a file that is not there: \(path)."
+        case .fileUnreadable(let key, let path):
+            "Argument '\(key)' names a file that could not be read: \(path). It exists — check its "
+                + "permissions (a directory is not a value)."
+        case .fileEmpty(let key, let path):
+            "Argument '\(key)' names an empty file: \(path). An @file: value needs content; an "
+                + "empty value is written \(key)=\"\"."
+        case .fileNotText(let key, let path):
+            "Argument '\(key)' names a file that is not UTF-8 text: \(path). Values are text."
         }
     }
 }
@@ -117,27 +152,55 @@ public enum CLIArguments {
     /// through a chat window instead of the browser (FIELD-NOTES-6 N1).
     ///
     /// Supported, and deliberately no more than this: whitespace between tokens, single or double
-    /// quotes around a value (spaces preserved), a backslash escape inside double quotes or outside
-    /// quotes, and an empty quoted value (`key=""`). Single quotes are literal, as in a shell.
+    /// quotes around a value (spaces preserved), and an empty quoted value (`key=""`).
+    ///
+    /// The escaping rule, stated precisely (FIELD-NOTES-13 §3 made it deliberate):
+    ///
+    /// - Inside single quotes **nothing escapes** — every character, backslash included, is
+    ///   literal.
+    /// - Everywhere else a backslash is an escape only before a double quote (`\"` → `"`) or
+    ///   another backslash (`\\` → `\`). Before any other character it is a **literal backslash**,
+    ///   and that character is then read normally — so `value="a\nb"` is a backslash and an `n`,
+    ///   not a newline. The tokenizer never manufactures a newline: a line cannot contain one, and
+    ///   a value that needs one goes through `@file:` (``FileValue``). The earlier rule ate the
+    ///   backslash instead, so that same line arrived as `anb` — silent corruption, which is the
+    ///   worst class of failure this surface has.
+    /// - A backslash as the last character of an otherwise complete line is refused
+    ///   (``CLIArgumentError/trailingBackslash``): it is either an undoubled literal backslash or
+    ///   the mark of a line a terminal cut short, and both deserve to be said rather than guessed
+    ///   at. Inside an open quote the open quote is the earlier problem, and its error is the one
+    ///   returned.
     public static func tokenize(_ line: String) -> Result<[String], CLIArgumentError> {
         var tokens: [String] = []
         var current = ""
         var quote: Character?
-        var escaped = false
         var started = false
+        let characters = Array(line)
+        var position = 0
 
-        for character in line {
-            if escaped {
-                current.append(character)
-                escaped = false
-                started = true
-                continue
-            }
+        while position < characters.count {
+            let character = characters[position]
+
+            // Outside single quotes: `\"` and `\\` escape; a backslash before anything else is
+            // literal, and the next character is read by the ordinary rules below.
             if character == "\\", quote != "'" {
-                escaped = true
-                started = true
+                let next = position + 1 < characters.count ? characters[position + 1] : nil
+                if let next, next == "\"" || next == "\\" {
+                    current.append(next)
+                    started = true
+                    position += 2
+                } else if let next {
+                    current.append(character)
+                    started = true
+                    position += 1
+                } else if quote != nil {
+                    return .failure(.unterminatedQuote)
+                } else {
+                    return .failure(.trailingBackslash)
+                }
                 continue
             }
+
             if let active = quote {
                 if character == active {
                     quote = nil
@@ -145,28 +208,23 @@ public enum CLIArguments {
                     current.append(character)
                 }
                 started = true
-                continue
-            }
-            if character == "\"" || character == "'" {
+            } else if character == "\"" || character == "'" {
                 quote = character
                 started = true
-                continue
-            }
-            if character.isWhitespace {
+            } else if character.isWhitespace {
                 if started {
                     tokens.append(current)
                     current = ""
                     started = false
                 }
-                continue
+            } else {
+                current.append(character)
+                started = true
             }
-            current.append(character)
-            started = true
+            position += 1
         }
 
         guard quote == nil else { return .failure(.unterminatedQuote) }
-        // A trailing backslash is a literal backslash, not a silent drop of the character.
-        if escaped { current.append("\\") }
         if started { tokens.append(current) }
         return .success(tokens)
     }
