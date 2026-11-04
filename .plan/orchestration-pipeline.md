@@ -261,7 +261,7 @@ one-off patch"), its findings map to rows as follows:
 |---|---|
 | §1 — a wedged host reports `health: healthy` while every call times out; `crab status` reads only cached state | **Extends G3 (W5):** status must probe the surface, not report cached state as health — a cheap liveness call, not just a pid check |
 | §2 — `crab repl` never flushes results on a pipe; the buffer drains only at exit | **FN13-2 — landed (`d8b0988`).** stdout is block-buffered when it is not a terminal; the three repl output sites now write and flush through one `CLIStdout` helper. Pinned by a test that does **not** close the stream before reading (closing flushes, which is what hid the bug), plus a control asserting an unflushed block-buffered stream really does hold the bytes back |
-| §3 — ~4 kB PTY line cap silently truncates; `\n` cannot be escaped in a value | **New row FN13-3** (mid, W2): `@file` arguments and/or length-prefixed stdin; stop eating backslashes. The PTY raw-mode half belongs to the client driver, i.e. the skill, not the server |
+| §3 — ~4 kB PTY line cap silently truncates; `\n` cannot be escaped in a value | **FN13-3 — landed (`0e56032`).** `@file:<path>` values resolved at the edge, the backslash rule made precise (`\"`/`\\` only), and a trailing backslash refused as either undoubled or a cut-short line. The PTY raw-mode half belongs to the client driver, i.e. the skill, not the server |
 | §4 — **every `crab exec` leaves a client registered** (`pid unknown`), slots fill, new calls time out | **Folded into E1, landed (`12047d6`)** — the reserved slot cannot work on top of a leak; E1's addendum characterised the real cause (one serial queue blocking on the main actor) as **FN13-7** |
 | §5 — narrow pane puts controls at negative x; `set_pane_width width=1280` re-laid the page and fixed the click | **Field-validates D1, landed (`1f67dd7`)** — the custom width is exactly the workaround the note found by hand. The diagnosis half (`is_clipped`) → **D2** (round 2); the refusal naming "outside the viewport; widen the pane" → **B5** (W3) |
 | §6 — a disabled control reports the same "covered at its centre" as an overlay | **B5 (W3)** — split `disabled` from `covered`; the note's `<label>` workaround is skill material, not surface |
@@ -545,6 +545,22 @@ file-disjoint (`AgentSurfaceHost` + `CrabApp`/`Features` versus `CrabCLI`/`CrabC
 map, not the `‖` marks, chooses the pairing, exactly as W1's chain did. Remaining W2 rows queue
 behind them: `A1` ($ref), `FN14-3` (alert-as-state), `FN14-4` (coordinate spaces), `FN14-5`
 (wall-clock bounds), `FN13-2` already landed.
+
+- **FN13-3 — landed and committed (`0e56032`).** `@file:<path>` as the value of `key=value`, read
+  by the executable before it connects: the file's content is the value with exactly one trailing
+  line ending removed; missing, unreadable, empty and non-UTF-8 files are four distinct errors that
+  name the argument, never a silent empty value. The tokenizer's escape rule is now precise rather
+  than convenient — `\"` and `\\` escape, any other backslash is literal (so `a\nb` is no longer
+  `anb`), single quotes stay literal, and a trailing backslash is refused as either undoubled or
+  the mark of a line the terminal cut short. 16 new tests plus `scripts/file-value-smoke.sh`,
+  which drives the real CLI: a multi-line file value round-trips byte-identically, the quoted repl
+  backslash survives, and a broken reference exits 1 before taking a slot. One real defect came
+  out of the tests rather than review: `\r\n` is a single Swift grapheme cluster, so `dropLast(2)`
+  stripped the character before it — pinned by test and by the smoke's byte comparison.
+  Gate: `./scripts/check.sh` **ALL GATES PASSED — 2058 executed (908 XCTest + 1 150
+  swift-testing)**, README 2058. The PTY raw-mode half of §3 stays with the client driver (the
+  skill), as the triage table says; `crab run --steps -` already carries its own stdin escape for
+  a long step envelope, which is why the reference is `key=value` only.
 
 **W1 is executing — as three rounds of two, not six-wide.** The rows are slice-parallel but not file-parallel: `ToolCatalog`/`AgentSurfaceHost`/`BrowserSnapshot`/`EngineTab` are shared by up to five rows, and C1 and C3 **both** move the tool-count ratchet. The hot-file rule (§5's parallelism guard) therefore wins over the `‖` marks, and each round is reviewed and committed before the next starts:
 
