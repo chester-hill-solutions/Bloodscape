@@ -13,6 +13,9 @@ import UI
 /// swap the content rather than only the list.
 public struct BrowserRootView: View {
     private let controller: BrowserController
+    /// The old bottom strip carried transient command feedback. A toast keeps the feedback without
+    /// the permanent 36 pt row.
+    @State private var toast: String?
 
     public init(controller: BrowserController) {
         self.controller = controller
@@ -41,11 +44,7 @@ public struct BrowserRootView: View {
                 HStack(spacing: 0) {
                     if controller.isSidebarVisible {
                         SidebarView(controller: controller)
-                            // The cooperation surface needs room for a picker, a field and buttons;
-                            // 192 pt cannot hold them without clipping, so the rail widens while it
-                            // is open and gives the width back when it closes.
-                            .frame(width: controller.isCooperationPresented ? 320 : 192)
-                            .animation(.easeOut(duration: 0.14), value: controller.isCooperationPresented)
+                            .frame(width: 192)
                         Divider()
                     }
                     VStack(spacing: 0) {
@@ -71,8 +70,6 @@ public struct BrowserRootView: View {
                             .frame(width: 380)
                     }
                 }
-                Divider()
-                statusBar
             }
 
             if controller.isPalettePresented {
@@ -205,6 +202,32 @@ public struct BrowserRootView: View {
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
+        // Transient command feedback, without the permanent status strip.
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast)
+                    .font(.caption)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(.separator))
+                    .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .combine)
+            }
+        }
+        .task(id: controller.statusMessage) {
+            guard let message = controller.statusMessage, !message.isEmpty else {
+                toast = nil
+                return
+            }
+            withAnimation(.easeOut(duration: 0.12)) { toast = message }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) { toast = nil }
+        }
         // A little window is deliberately smaller than the workspace's 900-point minimum. Without
         // this split the min width silently won: the window was created at 520 and AppKit resized it
         // to 900 the moment the hosting view landed, which is a "compact" window that is not.
@@ -258,6 +281,16 @@ public struct BrowserRootView: View {
             },
             perform: { controller.perform($0) }
         )
+        // Advanced agent controls are a sheet, not a second sidebar. The Agent panel's ⋯ menu and
+        // the Share/Take over commands open it; the default window stays browsing-only.
+        .sheet(isPresented: Binding(
+            get: { controller.isCooperationPresented },
+            set: { controller.isCooperationPresented = $0 }
+        )) {
+            CooperationSection(controller: controller, showsHeader: false, maxContentHeight: 560)
+                .frame(width: 380)
+                .padding()
+        }
     }
 
     @ViewBuilder
@@ -338,11 +371,13 @@ public struct BrowserRootView: View {
         GeometryReader { proxy in
             let compact = proxy.size.width < 440
             let item = controller.item(pane.itemID)
+            let hasHandback = controller.handbackTarget(for: pane.itemID) != nil
             paneIdentityStripContent(pane, compact: compact)
                 .overlayPreferenceValue(PaneHeaderControlBounds.self) { anchors in
                     GeometryReader { header in
                         PaneHeaderDragArea(spaceID: controller.activeSpace?.id.rawValue ?? "", itemID: pane.itemID.rawValue,
-                            excludedControls: anchors.map { header[$0] }, expectedControlCount: compact ? 2 : 5,
+                            excludedControls: anchors.map { header[$0] },
+                            expectedControlCount: hasHandback ? 3 : 2,
                             enabled: item != nil && (controller.expandedPaneID == nil || controller.expandedPaneID == pane.id),
                             onDoubleClick: { _ = controller.togglePaneFocus(paneID: pane.id) })
                     }
@@ -355,10 +390,6 @@ public struct BrowserRootView: View {
     private func paneIdentityStripContent(_ pane: ContentPane, compact: Bool) -> some View {
         let item = controller.item(pane.itemID)
         let isActive = pane.id == controller.activePane?.id
-        let profile = controller.workspace
-            .spaceContaining(item: pane.itemID)
-            .flatMap { controller.workspace.profile($0.profileID) }
-        let host = item?.url?.host()
 
         return HStack(spacing: 6) {
             PaneDragHandle(spaceID: controller.activeSpace?.id.rawValue ?? "", itemID: pane.itemID.rawValue,
@@ -374,24 +405,22 @@ public struct BrowserRootView: View {
                 .truncationMode(.middle)
 
             if controller.expandedPaneID == pane.id {
-                Text("Focused · Esc to restore")
-                    .font(.system(size: 10, weight: .medium))
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                    .lineLimit(1)
+                    .help("Focused · Escape restores the layout")
+                    .accessibilityLabel("Pane focused. Press Escape to restore the layout.")
             }
 
-            if !compact, profile != nil {
-                Text(controller.cooperationLabel(for: pane.itemID))
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(ChromeColors.secondaryText)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(.quaternary, in: Capsule())
+            // A tab the person controls but the agent can continue gets the handback verb here,
+            // where the person is looking, instead of a menu two surfaces away.
+            if let target = controller.handbackTarget(for: pane.itemID) {
+                HandbackControl(controller: controller, target: target, compact: compact)
+                    .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
             }
 
-            // "Where is the agent working?" answered in the pane itself: a dot while a call is in
-            // flight on this tab. The bar names the tab too, but the pane is where a person's eye is.
-            if !compact, controller.isAgentActive(itemID: pane.itemID) {
+            // One agent signal in the pane: a call is in flight on this tab.
+            if controller.isAgentActive(itemID: pane.itemID) {
                 Circle()
                     .fill(Color.accentColor)
                     .frame(width: 6, height: 6)
@@ -400,54 +429,6 @@ public struct BrowserRootView: View {
             }
 
             Spacer(minLength: 4)
-
-            if !compact {
-            Button {
-                controller.openAgentWorkPanel()
-            } label: {
-                Image(systemName: controller.cooperation.sharedTabs[pane.itemID] == nil ? "person.2" : "person.2.fill")
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Ask your agent, review replies, or manage shared work")
-            .accessibilityLabel("Work with your agent")
-            .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
-
-            Button {
-                if controller.cooperation.isPaused { controller.resumeAgents() }
-                else { controller.pauseAgents() }
-            } label: {
-                Image(systemName: controller.cooperation.isPaused ? "play.fill" : "pause.fill")
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(controller.cooperation.isPaused ? "Resume agent access" : "Pause all agents immediately")
-            .accessibilityLabel(controller.cooperation.isPaused ? "Resume agents" : "Pause all agents")
-            .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
-
-            Button { controller.openWorkReview() } label: {
-                Label("\(controller.workspace.workItems.filter { $0.state == .readyForReview }.count)", systemImage: "tray")
-                    .frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).help("Review agent work")
-            .accessibilityLabel("Review agent work, \(controller.workspace.workItems.filter { $0.state == .readyForReview }.count) ready")
-            .anchorPreference(key: PaneHeaderControlBounds.self, value: .bounds) { [$0] }
-
-            }
-
-            if !compact, let host, !host.isEmpty {
-                Text(host)
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(ChromeColors.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            if !compact, controller.live(pane.itemID).isLoading {
-                ProgressView()
-                    .controlSize(.mini)
-                    .scaleEffect(0.55)
-            }
 
             if let item {
                 Menu {
@@ -472,16 +453,6 @@ public struct BrowserRootView: View {
                             }
                         }
                         .disabled(controller.panes.count < 2)
-                    }
-                    if compact {
-                        Section("Agent work") {
-                            Button("Work with your agent") { controller.openAgentWorkPanel() }
-                            Button(controller.cooperation.isPaused ? "Resume agents" : "Pause all agents") {
-                                if controller.cooperation.isPaused { controller.resumeAgents() }
-                                else { controller.pauseAgents() }
-                            }
-                            Button("Review agent work") { controller.openWorkReview() }
-                        }
                     }
                     Divider()
                     ItemContextMenu(
@@ -733,121 +704,6 @@ public struct BrowserRootView: View {
         }
     }
 
-    private var statusBar: some View {
-        HStack(spacing: 10) {
-            // With the sidebar hidden nothing else on screen names the space — and "which instance am
-            // I in?" is exactly the question a person has after hiding it.
-            if !controller.isSidebarVisible, let space = controller.activeSpace {
-                Text(space.title)
-                    .foregroundStyle(ChromeColors.secondaryText)
-                    .lineLimit(1)
-                Divider().frame(height: 10)
-            }
-
-            Circle()
-                .fill(controller.panes.contains { controller.live($0.itemID).isLoading } ? .orange : .green)
-                .frame(width: 7, height: 7)
-
-            Text(
-                controller.panes.isEmpty
-                    ? "empty space"
-                    : "\(controller.panes.count) pane\(controller.panes.count == 1 ? "" : "s")"
-            )
-            .foregroundStyle(ChromeColors.secondaryText)
-
-            // The per-pane titles now live in each pane's identity strip, so this strip names only
-            // the active one — the mockup's rule that the bottom bar reports the session, not every
-            // tab.
-            if let active = controller.activeItem {
-                Divider().frame(height: 10)
-                Text(controller.displayTitle(for: active))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 260, alignment: .leading)
-            }
-
-            if let itemID = controller.activePane?.itemID, controller.live(itemID).isLoading {
-                Text("\(Int(controller.live(itemID).progress * 100))%")
-                    .foregroundStyle(ChromeColors.secondaryText)
-            }
-
-            Spacer()
-
-            if controller.downloads.activeCount > 0 {
-                Button {
-                    controller.isDownloadsPresented = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.circle")
-                        Text("\(controller.downloads.activeCount) downloading")
-                    }
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(ChromeColors.secondaryText)
-                .help("Downloads in progress")
-            }
-
-            if let message = controller.statusMessage {
-                Text(message).foregroundStyle(ChromeColors.secondaryText).lineLimit(1)
-            }
-
-            // The always-on agent signal: a **content-free** count dot (D2). It is deliberately
-            // non-interactive — clicking it must not open anything — and it carries no page title,
-            // session name, URL or activity line, because every one of those can be agent-authored.
-            // A blocking ask raises the count but never opens the bar; the request card is waiting
-            // for when the person opens it.
-            if controller.hasAgentAttention {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(controller.agentAttentionCount > 0
-                              ? Color.accentColor
-                              : Color.secondary.opacity(0.6))
-                        .frame(width: 7, height: 7)
-
-                    if controller.agentAttentionCount > 0 {
-                        Text("\(controller.agentAttentionCount)")
-                            .foregroundStyle(ChromeColors.secondaryText)
-                    }
-                }
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(controller.agentAttentionLabel)
-            }
-
-            // The tier-2 listener, when it is on. §7 asks for the port to be *visible* rather than
-            // silently open: a person should be able to see that an agent can reach this browser
-            // without opening a settings panel and remembering where to look.
-            if controller.agentStatus.isEnabled {
-                Button {
-                    controller.isSettingsPresented = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(controller.agentStatus.isListening ? .green : .orange)
-                            .frame(width: 7, height: 7)
-                        Text(
-                            controller.agentStatus.sessionCount == 0
-                                ? "Agent port \(controller.agentStatus.port)"
-                                : "Agent port \(controller.agentStatus.port) · \(controller.agentStatus.sessionCount)"
-                        )
-                    }
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(ChromeColors.secondaryText)
-                .help(controller.agentStatus.stateDescription)
-            }
-
-            // The status bar used to read "⌘K · engine: cef · 66 commands". The ⌘K half is a genuine
-            // discovery hint; the engine name and command count are facts about the build, which
-            // belong in an About surface, not in the one strip of chrome the person reads constantly.
-            Text("⌘⇧O tabs · ⌘K commands")
-                .foregroundStyle(ChromeColors.secondaryText)
-                .help("Search tabs and history with ⌘⇧O, or commands with ⌘K")
-        }
-        .font(.caption)
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-    }
 }
 
 

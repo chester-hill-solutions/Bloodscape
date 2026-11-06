@@ -27,13 +27,25 @@ public struct CooperationTabSnapshot: Codable, Sendable, Equatable {
     public var control: String
     public var origin: String
     public var needsFreshRead: Bool
+    /// The person's optional message when they last handed this tab back to the agent.
+    ///
+    /// Delivered here because the agent already pulls cooperation state after a handoff. Nil or empty
+    /// means the person handed back without a note.
+    public var handbackNote: String?
 
-    public init(tabID: String, goal: String, control: String, origin: String, needsFreshRead: Bool) {
+    public init(tabID: String, goal: String, control: String, origin: String, needsFreshRead: Bool,
+                handbackNote: String? = nil) {
         self.tabID = tabID
         self.goal = goal
         self.control = control
         self.origin = origin
         self.needsFreshRead = needsFreshRead
+        self.handbackNote = handbackNote
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tabID, goal, control, origin, needsFreshRead
+        case handbackNote = "handback_note"
     }
 }
 
@@ -45,15 +57,19 @@ public struct TabAuthoritySnapshot: Codable, Sendable, Equatable {
     public var canRead: Bool
     public var canWrite: Bool
     public var needsFreshRead: Bool
+    /// The person's optional message from the handback that returned this tab to the agent.
+    public var handbackNote: String?
 
-    public init(state: State, reason: String, canRead: Bool, canWrite: Bool, needsFreshRead: Bool = false) {
+    public init(state: State, reason: String, canRead: Bool, canWrite: Bool, needsFreshRead: Bool = false,
+                handbackNote: String? = nil) {
         self.state = state; self.reason = reason; self.canRead = canRead; self.canWrite = canWrite
-        self.needsFreshRead = needsFreshRead
+        self.needsFreshRead = needsFreshRead; self.handbackNote = handbackNote
     }
 
     enum CodingKeys: String, CodingKey {
         case state, reason
         case canRead = "can_read", canWrite = "can_write", needsFreshRead = "needs_fresh_read"
+        case handbackNote = "handback_note"
     }
 }
 

@@ -842,6 +842,18 @@ public final class BrowserController {
     /// as soon as its tab closes.
     private var agentTabSessions: [SidebarItemID: String] = [:]
 
+    /// The person's optional note from the last handback of an agent-space tab, keyed by tab.
+    ///
+    /// Shared tabs carry their note on ``CooperationModel/SharedTab``; agent-space tabs have no share
+    /// to hang it from, so the controller holds it here. Both paths surface through
+    /// `get_cooperation`, which is what the agent pulls after a handoff. The session is retained so
+    /// one connected agent cannot read a note the person addressed to another.
+    private struct AgentTabHandbackNote {
+        var sessionID: String?
+        var text: String
+    }
+    private var agentTabHandbackNotes: [SidebarItemID: AgentTabHandbackNote] = [:]
+
     /// Tabs this session closed, most recent last — the material for `restore_last_closed`.
     ///
     /// Keyed by session so one agent session cannot restore another's close. Not `workspace.archive`:
@@ -3051,6 +3063,7 @@ extension BrowserController {
 
     public func pauseAgents() {
         cooperation.pause()
+        agentTabHandbackNotes.removeAll()
         for tab in tabsByItem.values { tab.endProgrammaticInput() }
         clearAgentCursor()
         cooperationMessage = "Agent access paused. You control your tabs."
@@ -3070,6 +3083,7 @@ extension BrowserController {
         }
         do {
             try cooperation.share(itemID: itemID, sessionID: sessionID, profileID: profile, url: url, goal: goal)
+            agentTabHandbackNotes[itemID] = nil
             tabsByItem[itemID]?.endProgrammaticInput()
             personControlledAgentTabs.remove(itemID)
             if isInAgentSpace(itemID) { agentTabSessions[itemID] = sessionID }
@@ -3106,6 +3120,7 @@ extension BrowserController {
 
     public func takeOverTab(_ itemID: SidebarItemID) {
         pendingTakeoverItemID = nil
+        agentTabHandbackNotes[itemID] = nil
         tabsByItem[itemID]?.endProgrammaticInput()
         cooperation.takeOver(itemID)
         if isInAgentSpace(itemID) {
@@ -3116,20 +3131,34 @@ extension BrowserController {
     }
 
     public func resumeSharedTab(_ itemID: SidebarItemID) {
+        resumeSharedTab(itemID, note: "")
+    }
+
+    /// Returns a shared tab to its agent, optionally with the person's note.
+    ///
+    /// The note rides two paths on purpose. It is stored on the share so `get_cooperation` returns it,
+    /// and if the agent is currently parked on an `ask_user` for this tab the note *is* the answer, so
+    /// the agent can continue instead of waiting for a second person action.
+    public func resumeSharedTab(_ itemID: SidebarItemID, note: String) {
         guard let shared = cooperation.sharedTabs[itemID],
               agentActivity.sessions.contains(where: { $0.id == shared.sessionID }) else {
             cooperationMessage = "That session disconnected. Share the tab with a connected agent."
             return
         }
         do {
-            try cooperation.resume(itemID, url: live(itemID).url ?? item(itemID)?.url)
+            let bounded = CooperationModel.boundedNote(note)
+            try cooperation.resume(itemID, url: live(itemID).url ?? item(itemID)?.url, note: bounded)
             personControlledAgentTabs.remove(itemID)
-            cooperationMessage = "Handed back. The agent must read your latest changes first."
+            answerPendingHandbackRequest(itemID: itemID, sessionID: shared.sessionID, note: bounded)
+            cooperationMessage = bounded.isEmpty
+                ? "Handed back. The agent must read your latest changes first."
+                : "Handed back with your note. The agent must read your latest changes first."
         } catch { cooperationMessage = String(describing: error) }
     }
 
     public func stopSharingTab(_ itemID: SidebarItemID) {
         pendingTakeoverItemID = nil
+        agentTabHandbackNotes[itemID] = nil
         tabsByItem[itemID]?.endProgrammaticInput()
         if isInAgentSpace(itemID) {
             personControlledAgentTabs.insert(itemID)
@@ -3142,7 +3171,7 @@ extension BrowserController {
     /// Agent-space tabs the person has taken control of, in sidebar order.
     ///
     /// The panel needs this to offer the undo. Shared personal tabs are excluded: they already have
-    /// their own "Let agent continue" through `resumeSharedTab`.
+    /// their own handback through `resumeSharedTab`.
     public var agentHeldTabs: [SidebarItemID] {
         workspace.allItems
             .filter { isInAgentSpace($0.id) && cooperation.sharedTabs[$0.id] == nil }
@@ -3162,19 +3191,93 @@ extension BrowserController {
     /// cannot undo a takeover by asking for authority, and nothing here is reachable from the agent
     /// surface: there is no tool that calls it.
     public func handAgentTabBack(_ itemID: SidebarItemID) {
+        handAgentTabBack(itemID, note: "")
+    }
+
+    /// Hand an agent-space tab back, optionally carrying the person's note.
+    public func handAgentTabBack(_ itemID: SidebarItemID, note: String) {
         guard isInAgentSpace(itemID), cooperation.sharedTabs[itemID] == nil else { return }
+        let bounded = CooperationModel.boundedNote(note)
+        let owner = agentTabSessions[itemID]
         tabsByItem[itemID]?.endProgrammaticInput()
         personControlledAgentTabs.remove(itemID)
         keptAgentTabs.remove(itemID)
         // The agent acted on a page the person may have changed, so its next operation starts from a
         // clean session rather than an attribution it inherited from before the takeover.
         agentTabSessions[itemID] = nil
+        agentTabHandbackNotes[itemID] = bounded.isEmpty ? nil : AgentTabHandbackNote(sessionID: owner, text: bounded)
+        answerPendingHandbackRequest(itemID: itemID, sessionID: owner, note: bounded)
         clearAgentCursor()
-        cooperationMessage = "Handed back to the agent."
+        cooperationMessage = bounded.isEmpty ? "Handed back to the agent." : "Handed back with your note."
+    }
+
+    /// The pane-header control's view of one tab: who to hand it to, and whether an agent is waiting.
+    public struct HandbackTarget: Equatable, Sendable {
+        public var itemID: SidebarItemID
+        public var sessionID: String?
+        public var agentName: String
+        /// The agent's waiting question, when a note is needed to unblock it.
+        public var pendingQuestion: String?
+
+        public var requiresNote: Bool { pendingQuestion != nil }
+    }
+
+    /// The tabs the pane header can offer to hand back, and why.
+    ///
+    /// Shared personal tabs and agent-space tabs the person took control of are one action to the
+    /// person — "give this back" — even though their authority records differ. Returning nil means the
+    /// tab is not under person control (or has no agent to return to), so the strip keeps its ordinary
+    /// label instead of drawing a button that would do nothing.
+    public func handbackTarget(for itemID: SidebarItemID) -> HandbackTarget? {
+        // While agents are paused the strip keeps its ordinary "Agents paused" label; a disabled
+        // handback there would hide the reason the action is unavailable.
+        guard !cooperation.isPaused else { return nil }
+        if let shared = cooperation.sharedTabs[itemID], shared.control == .person {
+            guard agentActivity.sessions.contains(where: { $0.id == shared.sessionID }) else { return nil }
+            let pending = agentActivity.pendingRequests.first {
+                $0.tabID == itemID && $0.sessionID == shared.sessionID
+            }
+            return HandbackTarget(itemID: itemID, sessionID: shared.sessionID,
+                agentName: agentSessionName(for: shared.sessionID), pendingQuestion: pending?.prompt)
+        }
+        guard isInAgentSpace(itemID), cooperation.sharedTabs[itemID] == nil,
+              personControlledAgentTabs.contains(itemID) || keptAgentTabs.contains(itemID) else { return nil }
+        let sessionID = agentTabSessions[itemID] ?? agentActivity.sessions.first?.id
+        let pending = agentActivity.pendingRequests.first {
+            $0.tabID == itemID && (sessionID == nil || $0.sessionID == sessionID)
+        }
+        return HandbackTarget(itemID: itemID, sessionID: sessionID,
+            agentName: sessionID.map { agentSessionName(for: $0) } ?? "the agent",
+            pendingQuestion: pending?.prompt)
+    }
+
+    /// One person action for either kind of handback.
+    public func handBackTab(_ itemID: SidebarItemID, note: String = "") {
+        if let shared = cooperation.sharedTabs[itemID], shared.control == .person {
+            resumeSharedTab(itemID, note: note)
+        } else {
+            handAgentTabBack(itemID, note: note)
+        }
+    }
+
+    /// Delivers a handback note to an agent parked on an ask for this tab.
+    ///
+    /// Only a tab-scoped question can be answered this way; a permission request has no tab, so it
+    /// stays on its own card. An empty note leaves a question waiting rather than inventing an answer.
+    private func answerPendingHandbackRequest(itemID: SidebarItemID, sessionID: String?, note: String) {
+        for request in agentActivity.pendingRequests where request.tabID == itemID {
+            if let sessionID, request.sessionID != sessionID { continue }
+            if !note.isEmpty {
+                _ = agentActivity.answer(request, with: .answer(note))
+            } else if request.kind == .permission {
+                _ = agentActivity.answer(request, with: .approved)
+            }
+        }
     }
 
     public func keepAgentTab(_ itemID: SidebarItemID) {
         guard workspace.item(itemID) != nil else { return }
+        agentTabHandbackNotes[itemID] = nil
         tabsByItem[itemID]?.endProgrammaticInput()
         keptAgentTabs.insert(itemID)
         agentTabSessions[itemID] = nil
@@ -3195,6 +3298,7 @@ extension BrowserController {
             // separately. It was also redundant — claiming the tab already denies the agent here
             // and ends its programmatic input in this pane. Global pause should stay a deliberate
             // act, made with the pause control.
+            agentTabHandbackNotes[itemID] = nil
             personControlledAgentTabs.insert(itemID)
             keptAgentTabs.insert(itemID)
         }
@@ -3380,8 +3484,13 @@ extension BrowserController: AgentCooperationAuthorizing {
             state = .unclaimed; reason = "available_agent_tab"
         }
         if cooperation.isPaused { reason = "paused"; canRead = false }
+        let heldNote = agentTabHandbackNotes[itemID].flatMap {
+            $0.sessionID == nil || $0.sessionID == sessionID ? $0.text : nil
+        }
+        let handbackNote = shared.map { $0.handbackNote.isEmpty ? nil : $0.handbackNote } ?? heldNote
         return TabAuthoritySnapshot(state: state, reason: reason, canRead: canRead,
-            canWrite: canRead && !needsFreshRead, needsFreshRead: needsFreshRead)
+            canWrite: canRead && !needsFreshRead, needsFreshRead: needsFreshRead,
+            handbackNote: handbackNote)
     }
 
     public func agentCooperationSessionEnded(sessionID: String) {
@@ -4720,6 +4829,26 @@ extension BrowserController: AgentPageReading {
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText {
+        try await agentPageText(
+            itemID: itemID,
+            frameID: frameID,
+            offset: offset,
+            expectedMutationGen: expectedMutationGen,
+            maxBytes: maxBytes,
+            includeOptionLists: false,
+            timeout: timeout
+        )
+    }
+
+    public func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        includeOptionLists: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageText {
         guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
         try validateAgentOperation(itemID: itemID)
         // Same scope rule as the acting verbs: `read:page` is bound to a profile, so the user's tab
@@ -4738,6 +4867,7 @@ extension BrowserController: AgentPageReading {
             offset: offset,
             expectedMutationGen: expectedMutationGen,
             maxBytes: maxBytes,
+            includeOptionLists: includeOptionLists,
             timeout: timeout
         ) else {
             try validateAgentOperation(itemID: itemID)

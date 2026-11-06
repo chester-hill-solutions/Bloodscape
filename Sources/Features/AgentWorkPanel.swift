@@ -40,21 +40,44 @@ public struct AgentWorkPanel: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Label("Agent work", systemImage: "bubble.left.and.bubble.right")
+                Circle()
+                    .fill(controller.cooperation.isPaused
+                          ? Color.orange
+                          : (controller.agentActivity.sessions.isEmpty
+                             ? Color.secondary.opacity(0.45) : Color.green))
+                    .frame(width: 7, height: 7)
+                    .accessibilityLabel(controller.cooperation.isPaused
+                        ? "Agent access paused"
+                        : (controller.agentActivity.sessions.isEmpty ? "No agent connected" : "Agent connected"))
+                Text("Agent")
                     .font(.headline)
                 Spacer(minLength: 4)
-                if controller.cooperation.isPaused {
-                    Text("Paused").font(.caption).foregroundStyle(ChromeColors.secondaryText)
+                Menu {
+                    Button("Set up an agent…") {
+                        controller.isAgentSetupExpanded = true
+                        controller.openCooperationControls()
+                    }
+                    Button(controller.cooperation.isPaused ? "Resume agent access" : "Pause all agents") {
+                        if controller.cooperation.isPaused { controller.resumeAgents() }
+                        else { controller.pauseAgents() }
+                    }
+                    if !controller.agentActivity.sessions.isEmpty {
+                        Divider()
+                        Button("Disconnect all") { _ = controller.disconnectAgentClients() }
+                    }
+                    Divider()
+                    Button("Connection and tab controls…") { controller.openCooperationControls() }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
                 }
-                Button { controller.openCooperationControls() } label: {
-                    Image(systemName: "slider.horizontal.3")
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
-                }
-                .help("Connection and tab control")
-                .accessibilityLabel("Connection and tab control")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .help("Agent actions")
+                .accessibilityLabel("Agent actions")
                 Button { controller.closeAgentWorkPanel() } label: {
                     Image(systemName: "xmark")
-                    .frame(width: 24, height: 24).contentShape(Rectangle())
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
                 }
                 .help("Close agent work; requests keep waiting")
                 .accessibilityLabel("Close agent work")
@@ -62,9 +85,6 @@ public struct AgentWorkPanel: View {
             .buttonStyle(.plain)
             .padding(12)
             sectionSwitcher.padding(.horizontal, 12).padding(.bottom, 10)
-            if let tabID = controller.activePageSessionTabID {
-                pageContextStrip(tabID)
-            }
             Divider()
             // A blocked agent is the one thing this surface is *waiting on the person* for, so in the
             // Conversation section its card is pinned above the scroll instead of appended to the end of
@@ -104,70 +124,6 @@ public struct AgentWorkPanel: View {
         .onChange(of: model.activeConversationID) { _, _ in saveError = nil }
     }
 
-    /// The explicit context attached to this chat. Only a person adds or removes a snapshot; a page
-    /// that navigated keeps its text as history and says so rather than pretending to be current.
-    @ViewBuilder
-    private func pageContextStrip(_ tabID: SidebarItemID) -> some View {
-        let contexts = controller.activePageSessionSharedContexts
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Label(controller.workspace.item(tabID).map { controller.displayTitle(for: $0) } ?? "This page",
-                      systemImage: "rectangle.on.rectangle")
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help("This chat belongs to this page only")
-                Spacer(minLength: 4)
-                Button {
-                    Task { await controller.shareActivePageWithChat() }
-                } label: {
-                    Text("Add page text").frame(minHeight: 24)
-                }
-                .font(.caption2)
-                .buttonStyle(.link)
-                .fixedSize()
-                .help("Attach this page's rendered text to this chat; tab access is managed separately")
-            }
-            if !contexts.isEmpty {
-                ForEach(contexts) { context in
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Image(systemName: context.isStale ? "clock.badge.exclamationmark" : "doc.text")
-                            .font(.system(size: 9))
-                            .foregroundStyle(context.isStale ? Color.orange : ChromeColors.secondaryText)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(URL(string: context.url)?.host() ?? (context.url.isEmpty ? "Shared page" : context.url))
-                                .font(.caption2)
-                                .lineLimit(1)
-                            if context.isStale {
-                                Text("From the previous page")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Button {
-                            controller.removeSharedContext(sourceTabID: context.sourceTabID)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 8, weight: .bold))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Remove this shared context")
-                        .accessibilityLabel("Remove shared context")
-                    }
-                }
-            }
-            if let error = controller.pageSessionError {
-                Text(error)
-                    .font(.caption2)
-                    .foregroundStyle(ChromeColors.errorText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
-    }
-
     /// The Conversation / Review switch.
     ///
     /// Not a `Picker`: the native segmented control draws its selected segment as white-on-#9A9A99
@@ -183,7 +139,7 @@ public struct AgentWorkPanel: View {
 
     private var sectionSwitcher: some View {
         HStack(spacing: 3) {
-            sectionButton("Conversation", selected: !controller.isWorkInboxPresented) {
+            sectionButton("Chat", selected: !controller.isWorkInboxPresented) {
                 controller.openAgentWorkPanel()
             }
             sectionButton("Review", selected: controller.isWorkInboxPresented) {
@@ -235,15 +191,19 @@ public struct AgentWorkPanel: View {
                         BrowserTaskTraceView(trace: trace) { controller.dismissBrowserTaskTrace() }
                     }
                     conversation
-                    if !model.displayedTurns.isEmpty || resolvedTrace != nil { Divider() }
-                    VStack(alignment: .leading, spacing: 7) {
-                        PersonConversationChooser(conversations: model.conversationSummaries,
-                            activeID: model.activeConversationID, savedIDs: model.savedConversationIDs,
-                            onSelect: { model.selectConversation(id: $0) })
-                        conversationSaving
+                    DisclosureGroup("Details") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            PersonConversationChooser(conversations: model.conversationSummaries,
+                                activeID: model.activeConversationID, savedIDs: model.savedConversationIDs,
+                                onSelect: { model.selectConversation(id: $0) })
+                            conversationSaving
+                            agentTabs
+                            Divider()
+                            activity
+                        }
+                        .padding(.top, 8)
                     }
-                    Divider()
-                    activity
+                    .font(.caption)
                 }
                 .padding(12)
             }
@@ -290,6 +250,83 @@ public struct AgentWorkPanel: View {
             if let error = saveError ?? model.storageError {
                 Text("Local saving: " + error).font(.caption2).foregroundStyle(ChromeColors.errorText)
                     .lineLimit(3).help(error).textSelection(.enabled)
+            }
+        }
+    }
+
+    /// Additional page snapshots attached to this page's chat. The old panel carried a separate
+    /// strip for these; they now live inside the one page-context disclosure.
+    @ViewBuilder
+    private var sharedContexts: some View {
+        let contexts = controller.activePageSessionSharedContexts
+        if !contexts.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Also attached")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ChromeColors.secondaryText)
+                ForEach(contexts) { context in
+                    HStack(spacing: 5) {
+                        Image(systemName: context.isStale ? "clock.badge.exclamationmark" : "doc.text")
+                            .font(.system(size: 9))
+                            .foregroundStyle(context.isStale ? Color.orange : ChromeColors.secondaryText)
+                        Text(URL(string: context.url)?.host() ?? (context.url.isEmpty ? "Shared page" : context.url))
+                            .font(.caption2)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Button {
+                            controller.removeSharedContext(sourceTabID: context.sourceTabID)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 8, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove this shared context")
+                        .accessibilityLabel("Remove shared context")
+                    }
+                }
+            }
+        }
+        if let error = controller.pageSessionError {
+            Text(error)
+                .font(.caption2)
+                .foregroundStyle(ChromeColors.errorText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The tabs the agent opened. They used to be a collapsible group in the sidebar; the Agent
+    /// panel is now their one home, and selecting one still reveals it in the agent's space.
+    @ViewBuilder
+    private var agentTabs: some View {
+        if let spaceID = controller.agentSpaceID,
+           let space = controller.workspace.space(spaceID),
+           !space.allItems.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Agent tabs")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ChromeColors.secondaryText)
+                ForEach(space.allItems) { item in
+                    Button {
+                        revealAgentItem(item.id, in: controller)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 9))
+                                .foregroundStyle(ChromeColors.secondaryText)
+                            Text(controller.displayTitle(for: item))
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            if controller.isAgentActive(itemID: item.id) {
+                                Circle().fill(Color.accentColor).frame(width: 5, height: 5)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show this agent tab")
+                }
             }
         }
     }
@@ -355,12 +392,18 @@ public struct AgentWorkPanel: View {
                             Label("Private page — conversation is not saved", systemImage: "eye.slash")
                                 .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
                         }
+                        sharedContexts
                     }
                     .padding(.top, 6)
                 }
             } else {
-                Button("Use page excerpt") {
-                    Task { @MainActor in await controller.askAboutCurrentPage() }
+                HStack(spacing: 10) {
+                    Button("Use page excerpt") {
+                        Task { @MainActor in await controller.askAboutCurrentPage() }
+                    }
+                    Button("Add page text") {
+                        Task { @MainActor in await controller.shareActivePageWithChat() }
+                    }
                 }
                 .font(.caption)
             }
@@ -499,20 +542,24 @@ public struct AgentWorkPanel: View {
                         }
                         .help("Select a passage and right-click to revise it")
                         sourceEvidence(turn)
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) {
-                                Button("Follow up") { model.followUp(turn: turn) }
+                        HStack(spacing: 8) {
+                            Button("Follow up") { model.followUp(turn: turn) }
+                            Menu {
                                 Button("Revise answer") { prepareRevision(turn, start: 0, length: answer.utf16.count) }
                                     .help("Prepare an instruction to revise the entire answer")
-                            }
-                            HStack(spacing: 10) {
                                 Button("Copy answer and sources") { controller.copyPersonAnswer(turn) }
                                     .help("Copy this answer with its captured source address and quoted excerpts")
                                 Button(controller.keptPersonAnswerIDs.contains(turn.id) ? "Answer kept" : "Keep answer") {
                                     controller.keepPersonAnswer(turn)
                                 }
                                 .disabled(controller.keptPersonAnswerIDs.contains(turn.id))
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .frame(width: 20, height: 20)
                             }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .help("More actions for this answer")
                         }
                         .font(.caption)
                     } else if turn.state == .pending || turn.state == .received {

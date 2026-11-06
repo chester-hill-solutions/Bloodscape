@@ -286,7 +286,7 @@ struct PaneFocusTests {
             #expect(hiddenRejectsInput)
         }
         let controls = focused.excludedControls.sorted { $0.minX < $1.minX }
-        #expect(controls.count == 5)
+        #expect(controls.count == 2)
         let menu = try #require(controls.dropLast().last)
         let local = CGPoint(x: menu.midX, y: menu.midY)
         let nativeHit = hosted.hitTest(hosted.convert(focused.convert(local, to: nil), from: nil))

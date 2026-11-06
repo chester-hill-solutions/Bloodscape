@@ -25,11 +25,8 @@ public struct SidebarView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             favouritesRow(space.topApps)
-                            section("Pinned", space.pinned, .pinned)
-                            section("Tabs", space.unpinned, .unpinned)
-                            agentSection
+                            unifiedTabs(space)
                             emptyHint(space.isEmpty)
-                            newTabRow
                         }
                         .padding(.vertical, 4)
                     }
@@ -50,9 +47,9 @@ public struct SidebarView: View {
                 Spacer()
             }
 
-            // The agent surface is pinned, not scrolled with the tabs: it is a place you return to
-            // while working, and it must not move when tabs reorder.
-            CooperationSection(controller: controller)
+            // The agent surface is one row, pinned above the footer. Opening it is the one way into
+            // the Agent panel; the panel itself owns connection, sharing, review and conversation.
+            agentRow
             Divider()
             footer
         }
@@ -115,6 +112,18 @@ public struct SidebarView: View {
             .menuIndicator(.hidden)
             .accessibilityLabel("Space: \(controller.activeSpace?.title ?? "—")")
             .accessibilityHint("Switches to another space, or creates one")
+
+            Button {
+                controller.perform(CommandID("cmd.newTab"))
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("New tab in this space")
+            .accessibilityLabel("New tab")
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
@@ -180,25 +189,27 @@ public struct SidebarView: View {
 
     // MARK: Sections
 
+    /// One list, pinned first. The pin glyph on each pinned row is the only label the old
+    /// `Pinned` / `Tabs` headers provided; a divider keeps the two groups scannable without adding
+    /// two more rows of chrome to a 192 pt rail.
     @ViewBuilder
-    private func section(_ title: String, _ items: [SidebarItem], _ tier: SidebarTier) -> some View {
-        let folders = controller.activeSpace?.folders(in: tier) ?? []
-        let loose = controller.activeSpace?.looseItems(in: tier) ?? items
-        if !items.isEmpty || !folders.isEmpty {
-            Text(title.uppercased())
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(ChromeColors.secondaryText)
+    private func unifiedTabs(_ space: Space) -> some View {
+        tabGroup(space, tier: .pinned)
+        if !space.pinned.isEmpty && !space.unpinned.isEmpty {
+            Divider()
                 .padding(.horizontal, 10)
-                .padding(.top, 10)
-                .padding(.bottom, 3)
+                .padding(.vertical, 4)
+        }
+        tabGroup(space, tier: .unpinned)
+    }
 
-            ForEach(folders) { folder in
-                folderSection(folder)
-            }
-
-            ForEach(loose) { item in
-                SidebarRow(controller: controller, item: item, tier: tier)
-            }
+    @ViewBuilder
+    private func tabGroup(_ space: Space, tier: SidebarTier) -> some View {
+        ForEach(space.folders(in: tier)) { folder in
+            folderSection(folder)
+        }
+        ForEach(space.looseItems(in: tier)) { item in
+            SidebarRow(controller: controller, item: item, tier: tier)
         }
     }
 
@@ -283,99 +294,6 @@ public struct SidebarView: View {
         }
     }
 
-    // MARK: Agent provenance
-
-    /// The external agent's tabs, as their own provenance group.
-    ///
-    /// The agent's tabs live in a dedicated space with its own incognito profile (`AGENT-SURFACE.md`
-    /// §6), so this is deliberately a **cross-space** list: the point is that a person can see what
-    /// the agent has open without the agent's tabs appearing in their own space. Selecting one
-    /// switches to the agent's space first — the model will not render an agent tab in the user's
-    /// profile, so viewing it *is* going there.
-    ///
-    /// **Collapsed until a person opens it** (D1/D2). The header is a content-free count — the literal
-    /// "AGENT" and a number — and the rows come from `agentSectionItems`, which is empty while the
-    /// group is closed. So an agent opening a tab adds no title to the person's screen; only the count
-    /// changes. Hidden entirely until the agent opens something, so an unused surface costs no space.
-    @ViewBuilder
-    private var agentSection: some View {
-        if let agentSpaceID = controller.agentSpaceID,
-           let agentSpace = controller.workspace.space(agentSpaceID),
-           !agentSpace.allItems.isEmpty {
-            Button {
-                controller.toggleAgentSection()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: controller.isAgentSectionExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(ChromeColors.secondaryText)
-                        .frame(width: 8)
-                    Text("AGENT")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(ChromeColors.secondaryText)
-                    Text("\(controller.agentItemCount)")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(ChromeColors.secondaryText)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .padding(.top, 12)
-                .padding(.bottom, 3)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(controller.agentSectionLabel)
-            .accessibilityLabel(controller.agentSectionLabel)
-
-            ForEach(controller.agentSectionItems) { item in
-                agentRow(item, spaceID: agentSpaceID)
-            }
-        }
-    }
-
-    /// A row in the agent's group. It uses the accent tint rather than the user's neutral row, and a
-    /// dot marks the tab the agent is working on — live while a tool call is **in flight**
-    /// (`isAgentActive`), and otherwise where it last acted (`agentLastActedItemID`). Those are two
-    /// different facts and both are worth the dot: "it is doing something here now" and "it did something
-    /// here". The dot reads the **last-acted** mark rather than the ring, because the ring is confined to
-    /// the active agent space (D7) and this dot is the signal that has to survive the person leaving.
-    private func agentRow(_ item: SidebarItem, spaceID: SpaceID) -> some View {
-        let isLive = controller.agentLastActedItemID == item.id
-            || controller.isAgentActive(itemID: item.id)
-
-        return Button {
-            // Space first, then item: the item lives in the agent's space, and `select(item:)` edits
-            // the *active* space's active pane.
-            controller.select(space: spaceID)
-            controller.select(item: item.id)
-        } label: {
-            HStack(spacing: 7) {
-                SidebarIcon(controller: controller, item: item, tint: .accentColor)
-                    .frame(width: 15, height: 15)
-
-                Text(controller.displayTitle(for: item))
-                    .font(.system(size: 12))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(ChromeColors.secondaryText)
-
-                Spacer(minLength: 4)
-
-                if isLive {
-                    Circle().fill(Color.accentColor).frame(width: 5, height: 5)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Agent tab — opens the agent's space")
-        .contextMenu {
-            contextMenu(for: item, tier: .unpinned)
-        }
-    }
-
     // MARK: Empty
 
     /// A space with nothing in it still has to say something: an empty rail reads as broken rather
@@ -398,26 +316,89 @@ public struct SidebarView: View {
 
     // MARK: New tab + footer
 
-    private var newTabRow: some View {
-        Button {
-            controller.perform(CommandID("cmd.newTab"))
+    /// The one way into the Agent panel.
+    ///
+    /// The old sidebar carried a whole connection form and a second tab list here. The row keeps the
+    /// always-visible facts — connected, paused, shared tabs, review waiting — and puts everything
+    /// else behind the panel it opens.
+    private var agentRow: some View {
+        let review = controller.workspace.workItems.filter { $0.state == .readyForReview }.count
+        let attention = controller.agentAttentionCount
+        let shared = controller.cooperation.sharedTabs.count
+        let connected = !controller.agentActivity.sessions.isEmpty
+
+        return Button {
+            controller.openAgentWorkPanel()
         } label: {
             HStack(spacing: 7) {
-                Image(systemName: "plus")
-                    .font(.system(size: 10, weight: .medium))
-                Text("New tab")
-                    .font(.system(size: 12))
-                Spacer(minLength: 0)
+                Circle()
+                    .fill(controller.cooperation.isPaused
+                          ? Color.orange
+                          : (connected ? Color.green : Color.secondary.opacity(0.45)))
+                    .frame(width: 6, height: 6)
+
+                Text("Agent")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(connected ? .primary : ChromeColors.secondaryText)
+
+                Spacer(minLength: 4)
+
+                if attention > 0 {
+                    Text("\(attention)")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor, in: Capsule())
+                        .accessibilityLabel("\(attention) agent item\(attention == 1 ? "" : "s") waiting")
+                } else if review > 0 {
+                    Text("\(review)")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
+                        .accessibilityLabel("\(review) work item\(review == 1 ? "" : "s") to review")
+                }
+
+                if shared > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "person.2")
+                            .font(.system(size: 8))
+                        Text("\(shared)")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(ChromeColors.secondaryText)
+                    .help("\(shared) shared tab\(shared == 1 ? "" : "s")")
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(ChromeColors.secondaryText)
             }
-            .foregroundStyle(ChromeColors.secondaryText)
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.top, 8)
-        .help("New tab in this space")
-        .accessibilityLabel("New tab")
+        .help(connected
+              ? "Open Agent work — chat, shared tabs and review"
+              : "Open Agent work to set up an agent")
+        .accessibilityLabel("Agent work")
+        .contextMenu {
+            Button("Set up an agent…") {
+                controller.isAgentSetupExpanded = true
+                controller.openCooperationControls()
+            }
+            Button(controller.cooperation.isPaused ? "Resume agent access" : "Pause all agents") {
+                if controller.cooperation.isPaused { controller.resumeAgents() }
+                else { controller.pauseAgents() }
+            }
+            if connected {
+                Divider()
+                Button("Disconnect all") { _ = controller.disconnectAgentClients() }
+            }
+        }
     }
 
     /// The mockup's footer: archive count, settings, and one dot per space.
@@ -451,25 +432,6 @@ public struct SidebarView: View {
             .accessibilityLabel("Settings")
 
             Spacer(minLength: 4)
-
-            HStack(spacing: 4) {
-                ForEach(controller.window?.spaces ?? []) { space in
-                    Button {
-                        controller.select(space: space.id)
-                    } label: {
-                        Circle()
-                            .fill(
-                                space.id == controller.activeSpace?.id
-                                    ? Color.accentColor
-                                    : Color.secondary.opacity(0.3)
-                            )
-                            .frame(width: 5, height: 5)
-                    }
-                    .buttonStyle(.plain)
-                    .help(space.title)
-                    .accessibilityLabel("Space: \(space.title)")
-                }
-            }
         }
         .font(.system(size: 11))
         .foregroundStyle(ChromeColors.secondaryText)
@@ -516,6 +478,14 @@ private struct SidebarRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .foregroundStyle(isActive ? .primary : .secondary)
+
+                if tier == .pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(ChromeColors.secondaryText)
+                        .help("Pinned")
+                        .accessibilityLabel("Pinned")
+                }
 
                 Spacer(minLength: 4)
 

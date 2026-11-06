@@ -343,6 +343,22 @@ public protocol EngineTab: AnyObject, Identifiable {
         maxBytes: Int,
         timeout: Duration
     ) async -> EnginePageText?
+
+    /// The same cursor read with the option-list policy made explicit.
+    ///
+    /// `includeOptionLists == false` collapses a `<select>` with more than
+    /// ``EnginePageText/optionListCollapseThreshold`` options to one summary line. It is part of
+    /// the read rather than a separate verb because the caller is asking "what does this page say",
+    /// and a 238-option country picker is not what it says. A backend that cannot collapse inherits
+    /// the default below and returns the uncollapsed text, which is the honest fallback.
+    func requestPageText(
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        includeOptionLists: Bool,
+        timeout: Duration
+    ) async -> EnginePageText?
     func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
     func requestDOMOutline(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
     func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport?
@@ -471,6 +487,13 @@ public struct EnginePageCapture: Sendable, Equatable {
 }
 
 public struct EnginePageText: Sendable, Equatable {
+    /// A `<select>` with more options than this is collapsed to one summary line by default.
+    ///
+    /// One source of truth for the engine's script and the tool's published summary: a page's
+    /// country-code, province or saved-list picker can be most of a form's text while carrying
+    /// almost none of its meaning.
+    public static let optionListCollapseThreshold = 20
+
     /// The page's text, capped at the requested byte budget.
     public var text: String
     /// Whether the page had more text than the budget allowed, so `text` is a prefix.
@@ -634,6 +657,23 @@ extension EngineTab {
         maxBytes: Int,
         timeout: Duration
     ) async -> EnginePageText? { nil }
+
+    /// Default: a backend that can read a page but has no option-list policy returns the text it
+    /// already produces. Returning `nil` here would be a regression — the caller asked for a read,
+    /// not for a feature — so the fallback is the uncollapsed text.
+    public func requestPageText(
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        includeOptionLists: Bool,
+        timeout: Duration
+    ) async -> EnginePageText? {
+        await requestPageText(
+            frameID: frameID, offset: offset, expectedMutationGen: expectedMutationGen,
+            maxBytes: maxBytes, timeout: timeout
+        )
+    }
 
     public func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM? {
         guard frameID == nil else { return nil }

@@ -124,6 +124,17 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             case capabilities
             case readOnly = "read_only"
         }
+
+        /// Whether the kernel-reported peer process is gone.
+        ///
+        /// A registration whose pid no longer exists still occupies a slot in the record, and in the
+        /// browser's table until the transport notices the close. Naming it stale is what keeps a
+        /// reader from counting a ghost as a live agent (`FIELD-NOTES-15.md` §3). A record with no
+        /// pid is `false`, not stale: "unknown" and "gone" are different facts.
+        public var isStale: Bool {
+            guard let peerPid, peerPid > 0 else { return false }
+            return !AgentStatus.peerIsAlive(peerPid)
+        }
     }
 
     public struct HTTPSession: Codable, Sendable, Equatable {
@@ -335,6 +346,23 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         stdioReservedCapacity > 0 && reservedStdioClient == nil && stdioClients.count >= stdioCapacity
     }
 
+    /// Whether a kernel-reported pid still names a running process.
+    ///
+    /// `kill(pid, 0)` performs the existence and permission check without sending a signal. `EPERM`
+    /// is a process that exists but is not ours to signal, so it is **alive**; only `ESRCH` is the
+    /// "gone" answer. A pid of `0` or less is not a peer and is never alive.
+    public static func peerIsAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    /// Harness-slot clients whose peer process is gone. The reserved one-shot client is separate
+    /// because `stdioClients` deliberately excludes it from the `n/4` count.
+    public var staleStdioClientCount: Int { stdioClients.filter(\.isStale).count }
+    public var staleReservedClient: Bool { reservedStdioClient?.isStale == true }
+    public var staleReadOnlyClientCount: Int { readOnlyClients.filter(\.isStale).count }
+
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case host
@@ -509,9 +537,11 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         // The reservation exists in this record and the socket is truly full, so the reserved slot
         // is held; naming it is what separates this refusal from the harness-slots-full state.
         let reservedHeld = stdioReservedCapacity > 0 && reservedStdioClient != nil
+        let stale = staleStdioClientCount + (staleReservedClient ? 1 : 0)
         var lines: [String] = [
             "the browser already serves \(stdioClients.count) agents (capacity \(stdioCapacity))"
                 + (reservedHeld ? ", and the reserved one-shot slot is taken" : "")
+                + (stale > 0 ? "; \(stale) stale — their pids are gone" : "")
                 + ":"
         ]
         for client in stdioClients + [reservedStdioClient].compactMap({ $0 }) {
@@ -523,6 +553,9 @@ public struct AgentStatus: Codable, Sendable, Equatable {
                 detail += "; last request \(AgentStatus.displayDate(last))"
             }
             lines.append(detail)
+        }
+        if stale > 0 {
+            lines.append("  \(stale) registration(s) name a process that is gone; `crab doctor --reclaim --all` or a relaunch frees the slot.")
         }
         if reservedHeld {
             lines.append("  Truly full: no further connection — one-shot or harness — fits until one of these leaves.")

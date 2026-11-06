@@ -75,25 +75,29 @@ public struct OmniboxBar: View {
             .padding(.vertical, 5)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
 
-            chromeButton(
-                "rectangle.split.1x2",
-                "cmd.addSplitView",
-                help: "Duplicate the active tab into a new pane",
-                enabled: context.hasActiveTab
-            )
-
             Menu {
                 Button("History") { controller.perform(CommandID("cmd.viewHistory")) }
                 Button("Downloads") { controller.perform(CommandID("cmd.viewDownloads")) }
                 Divider()
+                Button("Split View") { controller.perform(CommandID("cmd.addSplitView")) }
+                    .disabled(!context.hasActiveTab)
                 Button("Toggle Split Orientation") { controller.perform(CommandID("cmd.toggleSplitOrientation")) }
                 Button("Close Split Pane") { controller.perform(CommandID("cmd.closeSplitPane")) }
                 Divider()
                 Button("Keyboard Shortcuts") { controller.perform(CommandID("cmd.essentialKeyboardShortcuts")) }
                 Button("Settings…") { controller.perform(CommandID("cmd.preferences")) }
             } label: {
-                Image(systemName: "ellipsis")
-                    .frame(width: 24, height: 24)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 24, height: 24)
+                    if controller.downloads.activeCount > 0 {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .offset(x: 1, y: -1)
+                            .accessibilityLabel("\(controller.downloads.activeCount) downloads in progress")
+                    }
+                }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)

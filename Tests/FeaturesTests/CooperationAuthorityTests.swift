@@ -298,6 +298,70 @@ struct CooperationAuthorityTests {
         #expect(try wireAuthority(c, h.agentTab, session: "session-b")["state"] as? String == "unclaimed")
     }
 
+    @Test("handing back a shared tab with a note exposes it to the agent and clears it on the next takeover")
+    func sharedHandbackCarriesNote() async throws {
+        let harness = makeHarness()
+        _ = try await shareAndRead(harness)
+        let controller = harness.controller
+        controller.takeOverTab(harness.userTab)
+        #expect(controller.handbackTarget(for: harness.userTab) != nil)
+        controller.handBackTab(harness.userTab, note: "I signed in. Continue.")
+        let shared = try #require(controller.agentCooperationSnapshot(sessionID: "session-a").sharedTabs.first)
+        #expect(shared.handbackNote == "I signed in. Continue.")
+        #expect(try wireAuthority(controller, harness.userTab)["handback_note"] as? String == "I signed in. Continue.")
+        let encoded = try JSONEncoder().encode(controller.agentCooperationSnapshot(sessionID: "session-a"))
+        let root = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let sharedTabs = try #require(root["sharedTabs"] as? [[String: Any]])
+        #expect(sharedTabs.first?["handback_note"] as? String == "I signed in. Continue.")
+        controller.takeOverTab(harness.userTab)
+        #expect(controller.agentCooperationSnapshot(sessionID: "session-a").sharedTabs.first?.handbackNote == nil)
+    }
+
+    @Test("handing back answers a waiting question on that tab with the person's note")
+    func handbackAnswersWaitingQuestion() async throws {
+        let harness = makeHarness()
+        _ = try await shareAndRead(harness)
+        let controller = harness.controller
+        controller.takeOverTab(harness.userTab)
+        let request = AgentRequest(kind: .question, prompt: "Which account?", sessionID: "session-a",
+                                   tabID: harness.userTab)
+        let task = Task { @MainActor in await controller.agentRequests(request) }
+        for _ in 0..<10_000 {
+            if !controller.agentActivity.pendingRequests.isEmpty { break }
+            await Task.yield()
+        }
+        #expect(controller.handbackTarget(for: harness.userTab)?.pendingQuestion == "Which account?")
+        controller.handBackTab(harness.userTab, note: "Use the work account")
+        let reply = await task.value
+        #expect(reply == .answer("Use the work account"))
+        #expect(controller.agentActivity.pendingRequests.isEmpty)
+    }
+
+    @Test("handing back an agent-space tab carries the note in per-tab authority")
+    func heldTabHandbackCarriesNote() throws {
+        let harness = makeHarness()
+        let controller = harness.controller
+        controller.agentAttributeTab(harness.agentTab, toSession: "session-a")
+        controller.takeOverTab(harness.agentTab)
+        #expect(controller.handbackTarget(for: harness.agentTab) != nil)
+        controller.handBackTab(harness.agentTab, note: "The form is ready")
+        let authority = try wireAuthority(controller, harness.agentTab)
+        #expect(authority["state"] as? String == "unclaimed")
+        #expect(authority["handback_note"] as? String == "The form is ready")
+        #expect(try wireAuthority(controller, harness.agentTab, session: "session-b")["handback_note"] == nil,
+                "a note addressed to one agent is not exposed to another")
+        controller.takeOverTab(harness.agentTab)
+        #expect(try wireAuthority(controller, harness.agentTab)["handback_note"] == nil)
+    }
+
+    @Test("a handback note is trimmed and bounded without splitting a character")
+    func handbackNoteIsBounded() {
+        #expect(CooperationModel.boundedNote("  signed in  ") == "signed in")
+        let bounded = CooperationModel.boundedNote(String(repeating: "🦀", count: 1_000))
+        #expect(bounded.utf8.count <= CooperationModel.handbackNoteLimit)
+        #expect(bounded.allSatisfy { $0 == "🦀" })
+    }
+
     @Test("cooperation diagnostics expose only this recipient's personal shares and preserve fresh-read/pause rules")
     func authorityMetadataIsScopedAndExplainsRestrictions() throws {
         let h = makeHarness(), c = h.controller

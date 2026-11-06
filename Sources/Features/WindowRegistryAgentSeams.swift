@@ -168,6 +168,21 @@ extension WindowRegistry: AgentPageReading {
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText {
+        try await agentPageText(
+            itemID: itemID, frameID: frameID, offset: offset, expectedMutationGen: expectedMutationGen,
+            maxBytes: maxBytes, includeOptionLists: false, timeout: timeout
+        )
+    }
+
+    public func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        includeOptionLists: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageText {
         try await requireController(for: itemID, error: AgentPageReadError.noSuchItem(itemID))
             .agentPageText(
                 itemID: itemID,
@@ -175,6 +190,7 @@ extension WindowRegistry: AgentPageReading {
                 offset: offset,
                 expectedMutationGen: expectedMutationGen,
                 maxBytes: maxBytes,
+                includeOptionLists: includeOptionLists,
                 timeout: timeout
             )
     }

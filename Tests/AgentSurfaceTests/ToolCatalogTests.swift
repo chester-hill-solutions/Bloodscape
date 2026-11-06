@@ -653,11 +653,11 @@ final class ToolCatalogTests: XCTestCase {
         // are accepted, one past either is refused, and the refusal names the range it enforced.
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "1"]),
-            .success(["tab_id": "si_1", "limit": "1", "offset": "0"])
+            .success(["tab_id": "si_1", "limit": "1", "offset": "0", "include_option_lists": "false"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "32768"]),
-            .success(["tab_id": "si_1", "limit": "32768", "offset": "0"])
+            .success(["tab_id": "si_1", "limit": "32768", "offset": "0", "include_option_lists": "false"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "limit": "32769"]),
@@ -666,14 +666,21 @@ final class ToolCatalogTests: XCTestCase {
         )
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1"]),
-            .success(["tab_id": "si_1", "limit": "8192", "offset": "0"]),
+            .success(["tab_id": "si_1", "limit": "8192", "offset": "0", "include_option_lists": "false"]),
             "an absent budget normalises to the advertised default, so nothing downstream sees an absent one"
+        )
+        let optionLists = try XCTUnwrap(schemaProperties(read)["include_option_lists"] as? [String: Any])
+        XCTAssertEqual(optionLists["type"] as? String, "boolean")
+        XCTAssertEqual((optionLists["default"] as? NSNumber)?.boolValue, false)
+        XCTAssertEqual(
+            ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "include_option_lists": "true"]),
+            .success(["tab_id": "si_1", "limit": "8192", "offset": "0", "include_option_lists": "true"])
         )
 
         // The cursor: a byte offset in its own range, and a token that must accompany it.
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "offset": "0"]),
-            .success(["tab_id": "si_1", "limit": "8192", "offset": "0"]),
+            .success(["tab_id": "si_1", "limit": "8192", "offset": "0", "include_option_lists": "false"]),
             "offset 0 is the start of the document and needs no token"
         )
         XCTAssertEqual(
@@ -681,7 +688,7 @@ final class ToolCatalogTests: XCTestCase {
                 "get_page_text",
                 arguments: ["tab_id": "si_1", "offset": "4", "mutation_gen": "7"]
             ),
-            .success(["tab_id": "si_1", "limit": "8192", "offset": "4", "mutation_gen": "7"])
+            .success(["tab_id": "si_1", "limit": "8192", "offset": "4", "mutation_gen": "7", "include_option_lists": "false"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("get_page_text", arguments: ["tab_id": "si_1", "offset": "4"]),

@@ -62,6 +62,54 @@ struct CefPageTextScriptTests {
         return context
     }
 
+    /// A body whose rendered text contains one long `<select>` option list, with just enough DOM
+    /// surface for the collapse pass: `querySelectorAll`, `options.length`, `innerText` and `name`.
+    private func optionListContext(optionCount: Int) throws -> JSContext {
+        let context = try #require(JSContext())
+        context.evaluateScript("""
+        var window = this;
+        var reports = [];
+        var console = { log: function (text) { reports.push(text); } };
+        var TextEncoder = function () {};
+        TextEncoder.prototype.encode = function (s) {
+          var escaped = unescape(encodeURIComponent(String(s)));
+          var out = new Uint8Array(escaped.length);
+          for (var i = 0; i < escaped.length; i++) out[i] = escaped.charCodeAt(i);
+          return out;
+        };
+        var TextDecoder = function () {};
+        TextDecoder.prototype.decode = function (bytes, options) {
+          var binary = '';
+          for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+          if (binary.length === 0) return '';
+          var streaming = options && options.stream;
+          var end = binary.length;
+          while (end > 0) {
+            try {
+              var decoded = decodeURIComponent(escape(binary.slice(0, end)));
+              return (end < binary.length && !streaming) ? decoded + '\\uFFFD' : decoded;
+            } catch (e) { end -= 1; }
+          }
+          return streaming ? '' : '\\uFFFD';
+        };
+        window.TextEncoder = TextEncoder;
+        window.TextDecoder = TextDecoder;
+        window.__crabMutationGen = 0;
+        var options = [];
+        for (var i = 0; i < \(optionCount); i++) options.push({});
+        var select = {
+          options: options,
+          innerText: 'US, +1 (United States)\\nCA, +1 (Canada)',
+          getAttribute: function (name) { return name === 'name' ? 'country' : null; }
+        };
+        document = { body: {
+          innerText: 'Country Code\\n' + select.innerText + '\\nPhone',
+          querySelectorAll: function (selector) { return selector === 'select' ? [select] : []; }
+        } };
+        """)
+        return context
+    }
+
     private func latestReport(_ context: JSContext) throws -> String {
         let reports = try #require(context.objectForKeyedSubscript("reports")?.toArray() as? [String])
         return try #require(reports.last)
@@ -72,6 +120,7 @@ struct CefPageTextScriptTests {
         offset: Int,
         maxBytes: Int,
         expectedMutationGen: Int? = nil,
+        includeOptionLists: Bool = false,
         nonce: String = "n"
     ) throws -> EnginePageTextReport {
         context.evaluateScript(
@@ -79,7 +128,8 @@ struct CefPageTextScriptTests {
                 nonce: nonce,
                 offset: offset,
                 maxBytes: maxBytes,
-                expectedMutationGen: expectedMutationGen
+                expectedMutationGen: expectedMutationGen,
+                includeOptionLists: includeOptionLists
             )
         )
         return try #require(EnginePageTextReport.parse(latestReport(context)))
@@ -212,6 +262,29 @@ struct CefPageTextScriptTests {
 
         #expect(report.text == text)
         #expect(report.totalBytes == text.utf8.count)
+    }
+
+    // MARK: Option lists
+
+    @Test("a long select option list is collapsed by default and included on request")
+    func longOptionListIsCollapsed() throws {
+        let context = try optionListContext(optionCount: 238)
+
+        let collapsed = try read(context, offset: 0, maxBytes: 1_000).result(maxBytes: 1_000)
+        #expect(collapsed.text == "Country Code\n[select country: 238 options collapsed]\nPhone")
+        #expect(!collapsed.text.contains("United States"))
+
+        let full = try read(
+            context, offset: 0, maxBytes: 1_000, includeOptionLists: true
+        ).result(maxBytes: 1_000)
+        #expect(full.text == "Country Code\nUS, +1 (United States)\nCA, +1 (Canada)\nPhone")
+    }
+
+    @Test("a short select option list is left alone")
+    func shortOptionListIsLeftAlone() throws {
+        let context = try optionListContext(optionCount: 3)
+        let page = try read(context, offset: 0, maxBytes: 1_000).result(maxBytes: 1_000)
+        #expect(page.text == "Country Code\nUS, +1 (United States)\nCA, +1 (Canada)\nPhone")
     }
 
     @Test("the last character of a document is flushed, not buffered away")

@@ -342,7 +342,7 @@ struct PaneNativeDragTests {
     func compactHeaderMenuDoesNotExpand() async throws { try await checkActualHeaderMenu(windowWidth: 900, controlCount: 2) }
 
     @Test("the wide pane's actual menu excludes only its control, leaving blank header draggable")
-    func wideHeaderMenuDoesNotExpand() async throws { try await checkActualHeaderMenu(windowWidth: 1280, controlCount: 5) }
+    func wideHeaderMenuDoesNotExpand() async throws { try await checkActualHeaderMenu(windowWidth: 1280, controlCount: 2) }
 
     @Test("header double-click toggles only without meaningful movement and outside controls")
     func headerDoubleClickAndDragAreDistinct() {

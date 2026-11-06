@@ -28,6 +28,7 @@ struct PageTextCursorTests {
         var url: String? = "https://a.test/doc"
         private(set) var offsets: [Int] = []
         private(set) var tokens: [Int?] = []
+        private(set) var includeOptionLists: [Bool] = []
 
         func agentPageText(
             itemID: SidebarItemID,
@@ -37,6 +38,22 @@ struct PageTextCursorTests {
             try await agentPageText(
                 itemID: itemID, frameID: nil, offset: 0, expectedMutationGen: nil,
                 maxBytes: maxBytes, timeout: timeout
+            )
+        }
+
+        func agentPageText(
+            itemID: SidebarItemID,
+            frameID: String?,
+            offset: Int,
+            expectedMutationGen: Int?,
+            maxBytes: Int,
+            includeOptionLists: Bool,
+            timeout: Duration
+        ) async throws -> AgentPageText {
+            self.includeOptionLists.append(includeOptionLists)
+            return try await agentPageText(
+                itemID: itemID, frameID: frameID, offset: offset,
+                expectedMutationGen: expectedMutationGen, maxBytes: maxBytes, timeout: timeout
             )
         }
 
@@ -301,6 +318,17 @@ struct PageTextCursorTests {
         await #expect(throws: ToolArgumentError.missing("mutation_gen")) {
             _ = try await world.call("get_page_text", ["tab_id": "si_doc", "offset": "4"])
         }
+    }
+
+    @Test("include_option_lists is defaulted off and reaches the page reader when set")
+    func includeOptionListsReachesTheReader() async throws {
+        let world = World()
+        world.page.text = "hello"
+        _ = try await world.payload("get_page_text", ["tab_id": "si_doc"])
+        _ = try await world.payload(
+            "get_page_text", ["tab_id": "si_doc", "include_option_lists": "true"]
+        )
+        #expect(world.page.includeOptionLists == [false, true])
     }
 
     @Test("an out-of-range offset is refused with the range it enforced")

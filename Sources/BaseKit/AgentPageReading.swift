@@ -747,6 +747,21 @@ public protocol AgentPageReading: AnyObject {
         maxBytes: Int,
         timeout: Duration
     ) async throws -> AgentPageText
+
+    /// The same cursor read with the option-list policy made explicit.
+    ///
+    /// `includeOptionLists == false` collapses a long `<select>` option list to one summary line, so
+    /// the caller reads the form rather than its country-code picker. A backend that cannot collapse
+    /// inherits the default below and returns the uncollapsed text.
+    func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        includeOptionLists: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageText
     func agentDistilledPage(
         itemID: SidebarItemID,
         frameID: String?,
@@ -837,6 +852,27 @@ public extension AgentPageReading {
         guard offset == 0, expectedMutationGen == nil else { throw AgentPageReadError.unsupported }
         guard frameID == nil else { throw AgentPageReadError.noSuchFrame(frameID ?? "") }
         return try await agentPageText(itemID: itemID, maxBytes: maxBytes, timeout: timeout)
+    }
+
+    /// Default: a backend that can read a page but has no option-list policy returns the text it
+    /// already produces, rather than refusing a read the caller could previously make.
+    func agentPageText(
+        itemID: SidebarItemID,
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        includeOptionLists: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageText {
+        try await agentPageText(
+            itemID: itemID,
+            frameID: frameID,
+            offset: offset,
+            expectedMutationGen: expectedMutationGen,
+            maxBytes: maxBytes,
+            timeout: timeout
+        )
     }
 
     /// The frame-addressed form without a cursor, as a thin wrapper over the cursor form.

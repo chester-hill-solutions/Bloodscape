@@ -349,8 +349,11 @@ reads is worth recording because the plan's answer turned out to be wrong for th
 
 It returns the page's own rendered text — `innerText`, so hidden elements and script bodies are not in it
 — capped at a **byte** budget (8 kB by default, 32 kB at most) with `bytes` and `truncated` reported
-beside it, because "this page is 8 kB" and "we stopped reading at 8 kB" are different things to conclude
-from. It is the one tool whose envelope is labelled `provenance: pageContent`: the text, the title and the
+beside it. Long `<select>` option lists (more than 20 options) are collapsed to one summary line by
+default, because a country-code or saved-list picker can be most of a form's text; pass
+`include_option_lists=true` to read every option. The collapse changes only the text this read
+returns, never the page or its mutation token, because "this page is 8 kB" and "we stopped reading at
+8 kB" are different things to conclude from. It is the one tool whose envelope is labelled `provenance: pageContent`: the text, the title and the
 address are all the page's, which is why `note` — the only field we author — never carries page text, and
 why the audit log records an argument *digest* rather than the arguments.
 
@@ -425,8 +428,10 @@ no guessing.
 
 A repeated row is the case that needs the batch form. `get_element_handles` takes an optional `selector`:
 when present, **every visible element the selector matches** becomes addressable, including a plain-text
-row with no interactive role (a file listing's `<strong>`, a report table's cell). One call returns one
-handle per row, and each element reports its `tag` and its own `id`/`name` where it has them, so a
+row with no interactive role (a file listing's `<strong>`, a report table's cell). The selector returns
+the matching elements themselves, not their descendants: a container matches as itself, so append a
+descendant selector (`#grid a`) to reach its children. One call returns one handle per row, and each
+element reports its `tag` and its own `id`/`name` where it has them, so a
 duplicate label can be told apart by identity rather than by position. An invalid selector is refused as
 `invalidSelector`, never reported as an empty page. Handles still hold only while the DOM does: a
 re-sort or re-render means re-read, never reuse a cached point (`FIELD-NOTES-10.md` §6).
@@ -664,7 +669,10 @@ v1 projection of the first client; new readers use the arrays.
 
 The peer identity comes from the **accepted descriptor** (`getsockopt(SOL_LOCAL, LOCAL_PEERPID)`,
 `proc_pidpath`, `proc_pidinfo`), not from anything the client says about itself. That is what makes a
-reclaim decision safe.
+reclaim decision safe. A registration whose peer pid is gone is **stale**, and both verbs say so:
+`clients: 4/4 (4 stale)` and a per-client `stale: pid is gone`. The host also reaps a dead peer from
+its connection table before publishing, because a crashed client can leave its socket open in a
+parent and the transport's close callback may never fire (`FIELD-NOTES-15.md` §3).
 
 A **missing or unreadable status file is `status_unavailable`, not "no client"** — an older build
 must not be reported as healthy. The writer socket serves four **harness** slots plus one reserved
@@ -725,7 +733,10 @@ predates the build block — both print a stale-bundle warning naming `./scripts
 `status` checks the discovery PID before calling the browser running. Dead discovery records do not
 supply current holders or endpoints. Stale status records remain embedded in JSON for diagnosis,
 but supply no flattened current-client facts; `browser_running` and `status_current` state which
-records are live. This file-based check does not prove that a blocked main actor can answer a call.
+records are live. When the discovery PID is dead but the socket file remains, both verbs say
+`socket: ... — present, but no browser is serving it` and the JSON carries
+`socket_up_browser_down: true`; a stale socket is not reported as a usable surface. This file-based
+check does not prove that a blocked main actor can answer a call.
 
 ### Per-tab authority
 
@@ -735,6 +746,8 @@ explicitly shared with the calling session. `list_tabs` and `get_tab` carry the 
 `person`, `unclaimed`, and `other-session`. Each entry includes a machine-readable `reason`,
 `can_read`, `can_write`, and `needs_fresh_read`; availability is bounded by the transport grant and
 current control, and is rechecked for every action. Observer clients always report `can_write: false`.
+When the person hands a tab back with a message, the entry also carries `handback_note`; a shared
+tab's entry carries the same note. A note is scoped to the session it was addressed to.
 
 Reasons distinguish a person takeover, kept result, pause, changed origin, another session,
 an ended sharing session, and a required fresh read. A cooperation refusal includes the tab ID and
@@ -809,7 +822,7 @@ Mitigations, all mandatory at tier 2 and above:
 
 **As built (M4) — which of these exist, and which do not.** The **local** controls are all in: never
 auto-enabled, off by default and fail-closed on an unrecognised opt-in value, a visible indicator in
-the status bar carrying the live client count, a "disconnect all clients" action, a session cap of
+the Agent panel carrying the live client count, a "disconnect all clients" action, a session cap of
 four, and a per-session rate limit. The audit log records the **transport** (`stdio` or `http`) on
 every line, so a call can be attributed to the path it arrived on.
 
@@ -910,7 +923,7 @@ is an external client. A table read failure is `detection: unavailable`, never a
 live on 2026-10-29: 0 attached with no client, 1 while a TCP client was connected, 0 again after it
 left.
 
-The person-facing states in the Agent section are:
+The person-facing states in the Agent panel's connection details are:
 
 | State | What it says |
 |---|---|
@@ -1080,10 +1093,10 @@ run that puts tabs into a window the model doesn't own is neither attributable n
 The model, and what each part reuses rather than invents:
 
 - **Provenance.** An agent-opened tab is an ordinary `SidebarItem` carrying agent provenance, so it
-  sorts into its **own sidebar section** rather than the user's unpinned tier. The sidebar already
-  carries an origin field "for provenance and permission decisions" (`BaseKit/SidebarItem.swift`),
-  and the tier taxonomy (`topApp | pinned | unpinned`) gains the agent grouping as a *view over
-  provenance*, not a fourth domain case.
+  is kept out of the user's unpinned tier and listed in the **Agent panel's agent-tab list**. The
+  sidebar already carries an origin field "for provenance and permission decisions"
+  (`BaseKit/SidebarItem.swift`), and the tier taxonomy (`topApp | pinned | unpinned`) gains the agent
+  grouping as a *view over provenance*, not a fourth domain case.
 - **Birth in the offscreen host.** Agent tabs are created where nothing displays them —
   `BrowserController.ensureBackgroundHost()`, the invisible window that "can neither flash on screen
   nor take focus from the person" — and are addressed by `SidebarItemID` like any other tab (§3).
@@ -1457,7 +1470,8 @@ half (the three tools, the reporting calls, the `requireConfirmation` prompt); t
 activity model, the session bar, request cards, and the pane/row "working" marks). A real `crab exec
 ask_user` was held open by the surface, rendered as a card in the browser, answered by a click, and
 returned to the client as `{"answer": "Source B"}` with `provenance: appState` — §11's rule holding on
-the way back. The provenance-grouped sidebar section §8 once listed as owed is built too.
+the way back. The provenance-grouped agent-tab list §8 once listed as owed is built too, in the
+Agent panel.
 
 One wire detail worth stating: the MCP argument reducer accepts **scalars only** (a security rule — a
 nested object must not be able to smuggle a type), so `ask_user`'s `options` travels as a JSON-array
@@ -1472,9 +1486,9 @@ exception to the default own-profile rule; it never authorizes profile enumerati
 private history, or tab organization. The person can revoke it by taking over, stopping sharing,
 pausing agents, or disconnecting. Grants are runtime-only and expire on session end.
 
-`get_cooperation` reports the session's shared tabs and goals. Clients pull this state before work
-and after handoff; the browser does not initiate model inference. A shared page must be read again
-after resuming before any write. Document changes invalidate pending element actions; ownership is
+`get_cooperation` reports the session's shared tabs, goals, and any `handback_note` the person left
+when returning a tab. Clients pull this state before work and after handoff; the browser does not
+initiate model inference. A shared page must be read again after resuming before any write. Document changes invalidate pending element actions; ownership is
 rechecked after renderer waits and during typing. Popups, downloads and media requests from
 agent-controlled pages cannot inherit personal authority.
 

@@ -16,6 +16,10 @@ import UI
 /// permissions, remembered sign-ins — live in Preferences, not here.
 struct CooperationSection: View {
     @Bindable var controller: BrowserController
+    /// The sidebar used to carry this section inline. It is now an advanced sheet opened from the
+    /// Agent panel's ⋯ menu, so the header and the 340 pt cap are optional.
+    var showsHeader = true
+    var maxContentHeight: CGFloat? = 340
     @State private var sessionID = ""
     @State private var didInitialize = false
     @State private var setupPreparation: Task<Void, Never>?
@@ -30,10 +34,12 @@ struct CooperationSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Divider()
-            header
-            if controller.isCooperationPresented {
+            if showsHeader {
                 Divider()
+                header
+            }
+            if controller.isCooperationPresented {
+                if showsHeader { Divider() }
                 content
             }
         }
@@ -199,8 +205,9 @@ struct CooperationSection: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 10)
         }
-        // Bounded so the section can never take the tab list with it: the rail is for tabs first.
-        .frame(maxHeight: 340)
+        // Bounded in the sidebar so the section can never take the tab list with it; the sheet
+        // passes a taller cap.
+        .frame(maxHeight: maxContentHeight)
         // CDP attachment is a kernel fact, not an event the browser is told about. Poll only while
         // this surface is mounted; the table read is cheap and the app's own captures open no socket.
         .task(id: controller.settings.remoteDebuggingEnabled) {
@@ -482,9 +489,10 @@ struct CooperationSection: View {
                             Button("Take over") { controller.takeOverTab(item.id) }
                                 .controlSize(.regular).frame(minHeight: 24)
                         } else {
-                            Button("Let agent continue") { controller.resumeSharedTab(item.id) }
+                            Button("Hand back") { controller.handBackTab(item.id) }
                                 .controlSize(.regular).frame(minHeight: 24)
                                 .disabled(controller.cooperation.isPaused)
+                                .help("Hand this tab back to the agent; it must read your latest changes first")
                         }
                     } else {
                         Button("Share this tab") { shareActiveTab() }
@@ -740,10 +748,10 @@ struct CooperationSection: View {
                 case .sharedAgent:
                     Button("Take over") { controller.takeOverTab(row.itemID) }
                 case .sharedPerson:
-                    Button("Let agent continue") { controller.resumeSharedTab(row.itemID) }
+                    Button("Hand back") { controller.handBackTab(row.itemID) }
                         .disabled(controller.cooperation.isPaused)
                 case .held:
-                    Button("Hand back to agent") { controller.handAgentTabBack(row.itemID) }
+                    Button("Hand back") { controller.handBackTab(row.itemID) }
                         .disabled(controller.cooperation.isPaused)
                 case .closed:
                     EmptyView()
@@ -912,8 +920,11 @@ struct CooperationSection: View {
         didInitialize = true
         sessionID = controller.personTurns.draftSessionID ?? controller.agentActivity.sessions.first?.id ?? ""
         // Setup is a first-run surface. Once anything is connected, opening the agent surface should
-        // show the work — agents, sharing, shared tabs — not a form.
-        controller.isAgentSetupExpanded = controller.agentActivity.sessions.isEmpty
+        // show the work — agents, sharing, shared tabs — not a form. An explicit "Set up an agent…"
+        // sets the flag first; do not collapse it on the way in.
+        if controller.agentActivity.sessions.isEmpty {
+            controller.isAgentSetupExpanded = true
+        }
         hasJevKey = JevCredentials.resolve() != nil
         if let selection = controller.selection { goal = "Help with this selection: " + selection.text.prefix(400) }
     }

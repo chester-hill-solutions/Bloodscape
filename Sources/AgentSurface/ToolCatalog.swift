@@ -1,4 +1,5 @@
 import BaseKit
+import EngineBridge
 import Foundation
 
 /// Where a value came from, and therefore how much it may be trusted.
@@ -261,8 +262,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "get_page_text",
             title: "Read page text",
-            summary: "The text a tab's page renders, as a person would read it.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"limit":{"type":"integer","minimum":1,"maximum":32768,"default":8192,"description":"Byte budget for the returned text. The result says when it was cut."},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0,"description":"Byte offset into the page's UTF-8 text. Pass the previous result's next_offset to continue; a read at that offset resumes exactly where the last one stopped."},"mutation_gen":{"type":"integer","minimum":0,"description":"The mutation_gen from the previous page's result. Required when offset is greater than 0; a mismatch is refused with the current token instead of returning a slice of a changed document."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
+            summary: "The text a tab's page renders, as a person would read it. Long <select> option lists (more than \(EnginePageText.optionListCollapseThreshold) options) are collapsed to one summary line by default, so a country-code picker does not dominate the page; pass include_option_lists=true to read every option.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"limit":{"type":"integer","minimum":1,"maximum":32768,"default":8192,"description":"Byte budget for the returned text. The result says when it was cut."},"offset":{"type":"integer","minimum":0,"maximum":1000000,"default":0,"description":"Byte offset into the page's UTF-8 text. Pass the previous result's next_offset to continue; a read at that offset resumes exactly where the last one stopped."},"mutation_gen":{"type":"integer","minimum":0,"description":"The mutation_gen from the previous page's result. Required when offset is greater than 0; a mismatch is refused with the current token instead of returning a slice of a changed document."},"include_option_lists":{"type":"boolean","default":false,"description":"Include every option of a long <select> instead of collapsing it to one summary line. Off by default because a country-code, province or saved-list picker can be most of a form's text. Use the same value for every page of one read; changing it changes the text and invalidates the offset."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // The entire purpose of the verb: every character of it is the page's own, and a page
             // writes its own title too.
             returnsPageContent: true
@@ -298,8 +299,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "get_element_handles",
             title: "Read interactive elements",
-            summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders. Pass selector to scope the read to one CSS selector's matches, including plain-text rows that carry no interactive role (a file list or report table); each element reports its tag and own id/name where it has them.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."},"selector":{"type":"string","description":"Optional CSS selector. When present, every visible element it matches becomes addressable — even one with no interactive role — so a repeated row gets one handle per row. An invalid selector is refused, never reported as an empty page."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
+            summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders. Pass selector to read **the elements it matches**, including plain-text rows that carry no interactive role (a file list or report table); it does not return the descendants of a matched container, so append a descendant selector (`#grid a`) to reach its children. Each element reports its tag and own id/name where it has them.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."},"selector":{"type":"string","description":"Optional CSS selector. When present, every visible element it matches becomes addressable — even one with no interactive role — so a repeated row gets one handle per row. A container matches as itself; append a descendant selector (`#grid a`) to reach its children. An invalid selector is refused, never reported as an empty page."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // Every field is page-authored: an element's text is the page's, its role is what the page
             // declared (or what its tag implies), and its box is where the page laid it out — so none of
             // it may be mistaken for something we said (`AGENT-SURFACE.md` §11).
@@ -589,7 +590,7 @@ public enum ToolCatalog {
     /// absent here answers "Unknown tool" and cannot be called at all.
     public static let cooperation: [ToolDescriptor] = [
         ToolDescriptor(name: "get_cooperation", title: "Read cooperation state",
-            summary: "Read pause state, explicit shares and per-tab authority keyed by tab ID: owned, shared, person, unclaimed or other-session, with reason and can_read/can_write. Includes Agent tabs and this session's shared tabs only. A takeover invalidates old authority; a handback requires a fresh page read.",
+            summary: "Read pause state, explicit shares and per-tab authority keyed by tab ID: owned, shared, person, unclaimed or other-session, with reason and can_read/can_write. Includes Agent tabs and this session's shared tabs only. A takeover invalidates old authority; a handback requires a fresh page read. A handback may carry the person's note as handback_note on the shared tab or its authority entry; read it before continuing.",
             inputSchema: noArgumentsSchema, returnsPageContent: false),
         ToolDescriptor(name: "list_work", title: "Read work and review decisions",
             summary: "Read a bounded page of this session's work and review decisions as {items,count,next_cursor,has_more}. Follow next_cursor to finish that membership snapshot; updates keep their position, deletions are skipped, and new submissions need a fresh listing. Pages may contain fewer than limit to fit the wire budget. Summaries are agent claims; attached source evidence is captured page content.",
@@ -743,13 +744,17 @@ public enum ToolCatalog {
                                 if offset > 0, generation == nil {
                                     return .failure(.missing("mutation_gen"))
                                 }
-                                var fields = [
-                                    "tab_id": id,
-                                    "limit": String(bytes),
-                                    "offset": String(offset),
-                                ]
-                                if let generation { fields["mutation_gen"] = String(generation) }
-                                return .success(addFrame(arguments["frame_id"], to: fields))
+                                return optionalBool("include_option_lists", arguments["include_option_lists"])
+                                    .map { includeOptions in
+                                        var fields = [
+                                            "tab_id": id,
+                                            "limit": String(bytes),
+                                            "offset": String(offset),
+                                            "include_option_lists": includeOptions ?? "false",
+                                        ]
+                                        if let generation { fields["mutation_gen"] = String(generation) }
+                                        return addFrame(arguments["frame_id"], to: fields)
+                                    }
                             }
                         }
                     }

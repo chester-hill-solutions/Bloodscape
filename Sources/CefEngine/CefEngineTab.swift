@@ -178,6 +178,27 @@ final class CefEngineTab: EngineTab {
         maxBytes: Int,
         timeout: Duration
     ) async -> EnginePageText? {
+        await requestPageText(
+            frameID: frameID,
+            offset: offset,
+            expectedMutationGen: expectedMutationGen,
+            maxBytes: maxBytes,
+            includeOptionLists: false,
+            timeout: timeout
+        )
+    }
+
+    /// The read with the option-list policy made explicit. `includeOptionLists == false` collapses a
+    /// `<select>` with more than ``CefInjectedScripts/optionListCollapseThreshold`` options to one
+    /// summary line; the DOM is not changed, only the text this read returns.
+    func requestPageText(
+        frameID: String?,
+        offset: Int,
+        expectedMutationGen: Int?,
+        maxBytes: Int,
+        includeOptionLists: Bool,
+        timeout: Duration
+    ) async -> EnginePageText? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         // Checked *before* the relay is told to expect anything, so this early return cannot leave an
         // entry behind that nothing will ever wait on.
@@ -192,7 +213,8 @@ final class CefEngineTab: EngineTab {
         // Fire-and-forget: the answer does not come back through this call. It arrives at the bridge.
         evaluateJavaScript(
             CefInjectedScripts.reportScript(
-                nonce: nonce, offset: offset, maxBytes: maxBytes, expectedMutationGen: expectedMutationGen
+                nonce: nonce, offset: offset, maxBytes: maxBytes,
+                expectedMutationGen: expectedMutationGen, includeOptionLists: includeOptionLists
             ),
             frameID: frameID
         )

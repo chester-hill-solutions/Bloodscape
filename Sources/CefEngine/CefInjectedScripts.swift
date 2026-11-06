@@ -61,21 +61,53 @@ enum CefInjectedScripts {
     /// instead of filling the extra byte; `next_offset` is then computed from the bytes actually
     /// returned, not from the budget.
     ///
-    /// Nothing a page wrote is ever spliced into this string: the interpolation is a minted UUID and
-    /// four integers. The only thing crossing back is page text, which the relay treats as untrusted
-    /// and caps on its own side.
+    /// Nothing a page wrote is ever spliced into this string: the interpolation is a minted UUID,
+    /// four integers, the option-list threshold and a boolean. The collapse summary is built at run
+    /// time from the page's own name attribute and our count, and it travels back inside the page
+    /// text, which the relay treats as untrusted and caps on its own side.
+    /// Long `<select>` option lists are collapsed by default: a country-code or saved-list picker can
+    /// be most of a form's text while carrying almost none of its meaning. The threshold is high
+    /// enough to leave ordinary short pickers alone and low enough to catch the lists that dominate.
+    static let optionListCollapseThreshold = EnginePageText.optionListCollapseThreshold
+
     static func reportScript(
         nonce: String,
         offset: Int = 0,
         maxBytes: Int,
-        expectedMutationGen: Int? = nil
+        expectedMutationGen: Int? = nil,
+        includeOptionLists: Bool = false
     ) -> String {
         let expected = expectedMutationGen.map(String.init) ?? "-1"
+        let includeOptions = includeOptionLists ? "true" : "false"
         return """
         (function () {
           try {
             var root = document.body || document.documentElement;
             var text = String(root ? (root.innerText || '') : '');
+            // Collapse long option lists in place in the rendered string. The DOM is not mutated:
+            // the select's own innerText is the exact substring `innerText` produced for it, so the
+            // replacement is local to this read and cannot change the page or its mutation token.
+            if (!\(includeOptions) && root && root.querySelectorAll) {
+              var selects = root.querySelectorAll('select');
+              for (var i = 0; i < selects.length; i++) {
+                var select = selects[i];
+                var count = select && select.options ? select.options.length : 0;
+                if (count <= \(optionListCollapseThreshold)) continue;
+                var selectText = String(select.innerText || '');
+                if (!selectText) continue;
+                var at = text.indexOf(selectText);
+                if (at < 0) continue;
+                var name = '';
+                if (select.getAttribute) {
+                  name = select.getAttribute('name') || select.getAttribute('id') || '';
+                }
+                name = String(name).replace(/\\s+/g, ' ').trim();
+                if (name.length > 80) name = name.slice(0, 80);
+                var summary = '[select' + (name ? ' ' + name : '') + ': ' + count
+                  + ' options collapsed]';
+                text = text.slice(0, at) + summary + text.slice(at + selectText.length);
+              }
+            }
             var encoder = window.TextEncoder ? new TextEncoder() : null;
             var decoder = window.TextDecoder ? new TextDecoder() : null;
             var generation = (typeof window.__crabMutationGen === 'number') ? window.__crabMutationGen : 0;

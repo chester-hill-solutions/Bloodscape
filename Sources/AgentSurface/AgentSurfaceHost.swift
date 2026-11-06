@@ -867,6 +867,26 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return stdioConnections[sessionID] != nil
     }
 
+    /// Drops stdio connections whose kernel-reported peer process is gone.
+    ///
+    /// A crashed client can leave its socket open in a parent or a supervisor, so the transport's
+    /// close callback may never fire. The registration then holds a slot nobody can use, and the
+    /// status file names a pid that no longer exists (`FIELD-NOTES-15.md` §3). The pid is
+    /// kernel-reported, not client-supplied, so a client cannot make another process look dead.
+    private func reapDeadStdioConnections() {
+        connectionLock.lock()
+        let dead = stdioConnections.values.compactMap { connection -> String? in
+            guard let pid = connection.peer?.pid, !AgentStatus.peerIsAlive(pid) else { return nil }
+            return connection.sessionID
+        }
+        connectionLock.unlock()
+        guard !dead.isEmpty else { return }
+        for sessionID in dead {
+            finishConnection(sessionID: sessionID)
+        }
+        log("reaped \(dead.count) stdio client(s) whose peer process is gone")
+    }
+
     /// Removes every connection and invalidates accepts already in flight from before the teardown.
     private func removeAllStdioConnections() -> [StdioConnection] {
         connectionLock.lock(); defer { connectionLock.unlock() }
@@ -1623,18 +1643,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             // cursor without its token, so nothing here has to re-decide that.
             let offset = arguments["offset"].flatMap(Int.init) ?? 0
             let expectedMutationGen = arguments["mutation_gen"].flatMap(Int.init)
+            let includeOptionLists = arguments["include_option_lists"] == "true"
             let page = try readPageText(
                 itemID: itemID,
                 frameID: arguments["frame_id"],
                 offset: offset,
                 expectedMutationGen: expectedMutationGen,
-                maxBytes: maxBytes
+                maxBytes: maxBytes,
+                includeOptionLists: includeOptionLists
             )
             result = BrowserSnapshot.pageText(
                 tool: "get_page_text",
                 itemID: itemID,
                 page: page,
-                note: Self.pageTextNote(page)
+                note: Self.pageTextNote(page, includeOptionLists: includeOptionLists)
             )
 
         case "screenshot":
@@ -2410,7 +2432,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         frameID: String?,
         offset: Int,
         expectedMutationGen: Int?,
-        maxBytes: Int
+        maxBytes: Int,
+        includeOptionLists: Bool
     ) throws -> AgentPageText {
         guard let pageReader else { throw ToolCallError.stateUnavailable }
         return try blockingMainActorRead {
@@ -2420,6 +2443,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 offset: offset,
                 expectedMutationGen: expectedMutationGen,
                 maxBytes: maxBytes,
+                includeOptionLists: includeOptionLists,
                 timeout: Self.pageReadTimeout
             )
         }
@@ -2431,19 +2455,22 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// and nothing was read, an empty page says it has no text, and "at the end" says the cursor is
     /// past the last byte. The payload carries `status` too, so a client that ignores prose still
     /// cannot mistake one for another.
-    private static func pageTextNote(_ page: AgentPageText) -> String {
+    private static func pageTextNote(_ page: AgentPageText, includeOptionLists: Bool) -> String {
+        let optionLists = includeOptionLists
+            ? " Long <select> option lists are included."
+            : " Long <select> option lists are collapsed to one summary line; pass include_option_lists=true to read them."
         switch page.status {
         case .stale:
             return "The page changed since the token you sent (now mutation_gen \(page.mutationGen)); nothing was read. Start again at offset 0 with mutation_gen=\(page.mutationGen)."
         case .empty:
-            return "The page has no text."
+            return "The page has no text." + optionLists
         case .more:
-            return "Read bytes \(page.offset)–\(page.nextOffset) of \(page.totalBytes); more remain. Continue with offset=\(page.nextOffset) and mutation_gen=\(page.mutationGen)."
+            return "Read bytes \(page.offset)–\(page.nextOffset) of \(page.totalBytes); more remain. Continue with offset=\(page.nextOffset) and mutation_gen=\(page.mutationGen), keeping include_option_lists the same." + optionLists
         case .end:
             if page.text.isEmpty {
-                return "At the end of this page: it is \(page.totalBytes) bytes and a read at offset \(page.offset) returns nothing. Nothing more remains."
+                return "At the end of this page: it is \(page.totalBytes) bytes and a read at offset \(page.offset) returns nothing. Nothing more remains." + optionLists
             }
-            return "Read the final bytes \(page.offset)–\(page.nextOffset) of \(page.totalBytes). The document is complete."
+            return "Read the final bytes \(page.offset)–\(page.nextOffset) of \(page.totalBytes). The document is complete." + optionLists
         }
     }
 
@@ -4076,6 +4103,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// every five seconds. Connection, session and CDP changes are facts a reader must see at once,
     /// so they force a write.
     private func publishStatusAsync(force: Bool = true) {
+        // A dead peer is a fact about the connection table, not about the record. Reap before
+        // building the snapshot so the capacity it publishes is the capacity the host will enforce.
+        reapDeadStdioConnections()
         statusLock.lock()
         let now = Date()
         if isStopped {

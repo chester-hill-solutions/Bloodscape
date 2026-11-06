@@ -94,7 +94,10 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 socketExists: facts.exists,
                 socketMode: facts.mode,
                 socketInode: facts.inode,
-                repair: "The discovery file is stale. Relaunch crab-browser."
+                repair: facts.exists
+                    ? "The discovery file names pid \(discovery.pid), which is not running. "
+                        + "The socket file is present but no browser is serving it. Relaunch crab-browser."
+                    : "The discovery file is stale. Relaunch crab-browser."
             )
         }
 
@@ -215,8 +218,13 @@ public struct AgentDoctorReport: Sendable, Equatable {
         if let socketPath {
             let mode = socketMode ?? "unknown"
             let inode = socketInode.map { String($0) } ?? "unknown"
-            lines.append("socket:    \(socketPath) — "
-                + (socketExists ? "mode \(mode), inode \(inode)" : "missing"))
+            let state: String
+            if health == .noBrowser {
+                state = socketExists ? "present, but no browser is serving it" : "missing"
+            } else {
+                state = socketExists ? "mode \(mode), inode \(inode)" : "missing"
+            }
+            lines.append("socket:    \(socketPath) — \(state)")
         }
 
         if let statusProblem {
@@ -292,10 +300,15 @@ public struct AgentDoctorReport: Sendable, Equatable {
             if let last = client.lastRequestAt {
                 line += "; last request \(AgentStatus.displayDate(last))"
             }
+            if client.isStale {
+                line += " — stale: pid is gone"
+            }
             return line
         }
         guard !clients.isEmpty || reservedClient != nil else { return ["\(label):    none"] }
-        var lines = ["\(label):    \(clients.count)/\(capacity)"]
+        let stale = clients.filter(\.isStale).count
+        var lines = ["\(label):    \(clients.count)/\(capacity)"
+            + (stale > 0 ? " (\(stale) stale)" : "")]
         for client in clients {
             lines.append("           \(summary(client))")
             if detailed {
@@ -342,6 +355,10 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 + (discoveryProblem.map { " — \($0)" } ?? ""))
         }
 
+        if health == .noBrowser, let socketPath {
+            lines.append("socket:    \(socketPath) — "
+                + (socketExists ? "present, but no browser is serving it" : "missing"))
+        }
         guard health != .noBrowser else {
             lines.append("repair:    \(repair)")
             return lines.joined(separator: "\n")
@@ -424,6 +441,10 @@ public struct AgentDoctorReport: Sendable, Equatable {
             "repair": repair,
             "browser_running": health != .noBrowser,
             "status_current": currentStatus != nil,
+            // Both verbs read the same report, so this is the one place the "socket up, browser
+            // down" distinction is named for a script. `socket_exists` alone cannot tell it apart
+            // from a healthy browser that happens to have a socket.
+            "socket_up_browser_down": health == .noBrowser && socketExists,
         ]
         if let discoveryProblem { object["discovery_problem"] = discoveryProblem }
         if let statusProblem { object["status_problem"] = statusProblem }
@@ -438,6 +459,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
         if let status = currentStatus {
             object["clients"] = status.stdioClients.map { Self.clientObject($0) }
             object["read_only_clients"] = status.readOnlyClients.map { Self.clientObject($0) }
+            object["stale_clients"] = status.staleStdioClientCount
+            object["stale_read_only_clients"] = status.staleReadOnlyClientCount
+            object["stale_reserved_client"] = status.staleReservedClient
             // The singular keys are the v1 shape, kept for readers that predate multiple clients.
             if let client = status.stdioClients.first {
                 object["client"] = Self.clientObject(client)
@@ -490,6 +514,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
             "capabilities": client.capabilities,
             "read_only": client.readOnly,
             "reserved": reserved,
+            "stale": client.isStale,
         ]
     }
 

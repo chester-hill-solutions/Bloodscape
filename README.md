@@ -65,9 +65,9 @@ split came from. The evidence is in the repo.
 | **Events** | `GET /mcp` opens a server-to-client **stream** (`text/event-stream`), so an agent acts and then *waits* instead of polling: `tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`, `load_failed` (which says whether it was a *refusal* or a *failure*), `title_changed`, `download_started`, `space_changed`, `agent_action_completed`. Scoped to the agent's profile and carried on the same authorization boundary as the tools |
 | **Blocking waits** | `wait_for_navigation` — waits for a tab to settle and returns **evidence** (url, title, `is_loading`, `timed_out`, a timestamp), not a bare boolean. This is what gives a **stdio** client the act loop: the loopback port can be *told* an event, stdio cannot, so for that client a blocking call is the only way to "navigate and wait" |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
-| **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent section names the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
+| **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent panel's connection controls name the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **2058 tests (908 XCTest + 1150 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **2069 tests (912 XCTest + 1157 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -149,10 +149,11 @@ it back at launch, and closing it archives its tab rather than destroying it.
 ## Cooperation
 
 Select page text and choose **Ask agent**, right-click an element, or press **⇧⌘A** to preview
-context from the current page. The person-opened **Agent work** side panel keeps the page visible
-beside the conversation, pending questions, activity, and saved work review. Preview the excerpt
-and page address, choose the connected agent, confirm sending personal-page context, and send.
-Sending an excerpt does not share the tab or grant browser control.
+context from the current page. The person-opened **Agent** panel keeps the page visible beside the
+conversation, pending questions, activity, and saved work review; open it from the sidebar's
+**Agent** row or **⇧⌘Y**. Preview the excerpt and page address, choose the connected agent, confirm
+sending personal-page context, and send. Sending an excerpt does not share the tab or grant browser
+control.
 
 **One chat per page.** Every tab owns a durable page session (`ps_…`), separate from the agent's
 transport session (`as_…`). Selecting a tab makes its thread the active one, so the Agent work panel
@@ -166,10 +167,10 @@ the explicitly sent conversation and captured excerpt, without granting live pag
 pages keeps both, and a call with no page selected is refused with `noPageSession`.
 
 **Shared context is explicit.** A chat sees only its own page. Right-click another tab and choose
-**Share with This Page's Chat**, or use the panel's **Share this page** action; the snapshot appears
-in the chat's Context strip. A navigation marks it **From the previous page** rather than silently
-replacing it, and it can be removed. The audit records the share, removal and invalidation by id —
-never the page text.
+**Share with This Page's Chat**, or use **Add page text** in the composer's **Page context**
+disclosure; the snapshot appears under **Also attached**. A navigation marks it **From the previous
+page** rather than silently replacing it, and it can be removed. The audit records the share,
+removal and invalidation by id — never the page text.
 
 **Agent tabs outlive the command that opened them.** A tab belongs to its page session, not to the
 `crab exec` connection. When that connection ends the tab stays, so a later `crab exec get_field` can
@@ -286,7 +287,9 @@ setup explains the problem instead of supplying a guessed command. CrabScape doe
 client's configuration, start its model, or copy authentication credentials.
 
 A share grants that session access to one tab on one origin. Clicking or typing in the page takes
-control back; **Let agent continue** requires a fresh page read before another edit. **Pause all agents**
+control back. A **Hand back** control then appears in that pane's header; it can carry an optional
+note, which the agent reads from `get_cooperation` (or receives as the answer when it is waiting on a
+question). Handing back requires a fresh page read before another edit. **Pause all agents**
 revokes current page authority, and **Disconnect all** closes both HTTP and stdio clients. Agent page
 input targets the browser directly and does not change the person's window first responder.
 
@@ -395,7 +398,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 2058 tests
+./scripts/check.sh                      # engine seam + build + 2069 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
@@ -529,8 +532,9 @@ CRAB_AGENT_HTTP=1 open dist/CrabScape.app
 # the token is shown once in Settings → Agent access, and is never written to disk
 ```
 
-The listener binds `127.0.0.1` only, off by default, and says so in the status bar while it is on —
-with a live client count and a switch that ends every session and revokes the token.
+The listener binds `127.0.0.1` only, off by default, and says so in the Agent panel's
+**Connection and tab controls** sheet while it is on — with a live client count and a switch that
+ends every session and revokes the token. `crab status` reports the same listener and client facts.
 
 **To let Playwright or Puppeteer drive it** (unauthenticated — see below):
 

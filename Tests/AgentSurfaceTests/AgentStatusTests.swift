@@ -184,6 +184,20 @@ final class AgentStatusTests: XCTestCase {
         )
     }
 
+    /// A pid the kernel has already reaped, for the "registration whose process is gone" tests.
+    private func deadPID() throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "exit 0"]
+        try process.run()
+        process.waitUntilExit()
+        let pid = process.processIdentifier
+        for _ in 0..<100 where kill(pid, 0) == 0 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return pid
+    }
+
     private func sampleClient(
         connectedAt: Date = Date(timeIntervalSince1970: 1_700_000_000)
     ) -> AgentStatus.StdioClient {
@@ -303,6 +317,88 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertTrue(text.contains("crab repl, pid 86659"))
         XCTAssertTrue(text.contains("cdp:       on 127.0.0.1:56457"))
         XCTAssertFalse(text.contains("repair:"))
+    }
+
+    /// A registration whose peer pid is gone is named stale in both verbs, so `4/4` no longer reads
+    /// as four live agents (FIELD-NOTES-15 §3).
+    func testDoctorAndStatusNameStaleClients() throws {
+        let dead = try deadPID()
+        var live = sampleClient()
+        live.sessionID = "as_live"
+        live.peerPid = getpid()
+        var stale = sampleClient()
+        stale.sessionID = "as_stale"
+        stale.name = "crab exec"
+        stale.peerPid = dead
+        let status = sampleStatus(clients: [live, stale])
+        let discovery = AgentSurfaceDiscovery(
+            cdpAddress: "127.0.0.1", cdpPort: 0,
+            mcpSocketPath: "/tmp/crab/agent.sock", pid: getpid(), startedAt: hostStart
+        )
+        let report = report(health: .healthy, status: status, discovery: discovery)
+        let doctor = report.text(now: hostStart.addingTimeInterval(120))
+        let statusText = report.statusText(now: hostStart.addingTimeInterval(120))
+        for text in [doctor, statusText] {
+            XCTAssertTrue(text.contains("clients:    2/4 (1 stale)"), text)
+            XCTAssertTrue(text.contains("crab exec, pid \(dead)"), text)
+            XCTAssertTrue(text.contains("stale: pid is gone"), text)
+        }
+
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(report.jsonString().utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(object["stale_clients"] as? Int, 1)
+        let clients = try XCTUnwrap(object["clients"] as? [[String: Any]])
+        XCTAssertEqual(clients.filter { $0["stale"] as? Bool == true }.count, 1)
+    }
+
+    func testPeerLivenessUsesTheKernel() throws {
+        XCTAssertTrue(AgentStatus.peerIsAlive(getpid()))
+        XCTAssertFalse(AgentStatus.peerIsAlive(try deadPID()))
+        XCTAssertFalse(AgentStatus.peerIsAlive(0))
+    }
+
+    func testCapacityRefusalNamesStaleRegistrations() throws {
+        var live = sampleClient()
+        live.peerPid = getpid()
+        var stale = sampleClient()
+        stale.sessionID = "as_stale"
+        stale.peerPid = try deadPID()
+        var status = sampleStatus(clients: [live, stale])
+        status.stdioCapacity = 2
+        let message = try XCTUnwrap(
+            status.capacityRefusalMessage(socketPath: "/tmp/crab/agent.sock")
+        )
+        XCTAssertTrue(message.contains("1 stale"), message)
+        XCTAssertTrue(message.contains("registration(s) name a process that is gone"), message)
+    }
+
+    /// "Socket up, browser down" is a real state, and both verbs must name it the same way.
+    func testNoBrowserWithASocketSaysSocketUpBrowserDown() throws {
+        let directory = temporaryDirectory()
+        let discoveryURL = directory.appendingPathComponent(AgentSurfaceDiscovery.fileName)
+        let statusURL = directory.appendingPathComponent(AgentStatus.fileName)
+        let socketPath = directory.appendingPathComponent("agent.sock")
+        try Data("stale".utf8).write(to: socketPath)
+        let discovery = AgentSurfaceDiscovery(
+            cdpAddress: "127.0.0.1", cdpPort: 0,
+            mcpSocketPath: socketPath.path, pid: try deadPID(), startedAt: hostStart
+        )
+        try discovery.save(to: discoveryURL)
+
+        let report = AgentDoctorReport.inspect(discoveryURL: discoveryURL, statusURL: statusURL)
+        XCTAssertEqual(report.health, .noBrowser)
+        for text in [report.text(), report.statusText()] {
+            XCTAssertTrue(
+                text.contains("socket:    \(socketPath.path) — present, but no browser is serving it"),
+                text
+            )
+            XCTAssertTrue(text.contains("Relaunch crab-browser"), text)
+        }
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(report.jsonString().utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(object["socket_up_browser_down"] as? Bool, true)
     }
 
     func testStatusTextNamesAReadOnlyObserverBesideTheWriter() {

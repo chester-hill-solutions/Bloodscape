@@ -16,6 +16,9 @@ public final class CooperationModel {
         public var goal: String
         public var control: Control
         public var needsFreshRead: Bool
+        /// The person's optional message when they last handed this tab back. Empty until a handback
+        /// carries one, and cleared whenever control changes back to the person.
+        public var handbackNote: String
     }
 
     public private(set) var isPaused = false
@@ -37,7 +40,7 @@ public final class CooperationModel {
         generation &+= 1
         sharedTabs[itemID] = SharedTab(itemID: itemID, sessionID: sessionID,
             profileID: profileID, origin: origin, goal: String(goal.prefix(500)),
-            control: .agent, needsFreshRead: true)
+            control: .agent, needsFreshRead: true, handbackNote: "")
     }
 
     public func takeOver(_ itemID: SidebarItemID) {
@@ -45,16 +48,33 @@ public final class CooperationModel {
         generation &+= 1
         tab.control = .person
         tab.needsFreshRead = true
+        tab.handbackNote = ""
         sharedTabs[itemID] = tab
     }
 
-    public func resume(_ itemID: SidebarItemID, url: URL?) throws {
+    public func resume(_ itemID: SidebarItemID, url: URL?, note: String = "") throws {
         guard var tab = sharedTabs[itemID] else { throw CooperationError.foreignSession }
         guard Self.origin(of: url) == tab.origin else { throw CooperationError.originChanged }
         generation &+= 1
         tab.control = .agent
         tab.needsFreshRead = true
+        tab.handbackNote = Self.boundedNote(note)
         sharedTabs[itemID] = tab
+    }
+
+    /// One bound for every path a handback note can take, so the UI and the wire agree.
+    public static let handbackNoteLimit = 2_000
+
+    /// Trims, then cuts to the byte bound without splitting a Swift character.
+    public static func boundedNote(_ note: String) -> String {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count > handbackNoteLimit else { return trimmed }
+        var bytes = Array(trimmed.utf8.prefix(handbackNoteLimit))
+        while !bytes.isEmpty {
+            if let text = String(bytes: bytes, encoding: .utf8) { return text }
+            bytes.removeLast()
+        }
+        return ""
     }
 
     public func revoke(_ itemID: SidebarItemID) {
@@ -68,6 +88,7 @@ public final class CooperationModel {
         for id in sharedTabs.keys {
             sharedTabs[id]?.control = .person
             sharedTabs[id]?.needsFreshRead = true
+            sharedTabs[id]?.handbackNote = ""
         }
     }
 
@@ -82,6 +103,7 @@ public final class CooperationModel {
         for id in sharedTabs.keys where sharedTabs[id]?.sessionID == sessionID {
             sharedTabs[id]?.control = .person
             sharedTabs[id]?.needsFreshRead = true
+            sharedTabs[id]?.handbackNote = ""
         }
     }
 
@@ -116,6 +138,7 @@ public final class CooperationModel {
             .filter { $0.sessionID == sessionID }
             .sorted { $0.itemID.rawValue < $1.itemID.rawValue }
             .map { CooperationTabSnapshot(tabID: $0.itemID.rawValue, goal: $0.goal,
-                control: $0.control.rawValue, origin: $0.origin, needsFreshRead: $0.needsFreshRead) })
+                control: $0.control.rawValue, origin: $0.origin, needsFreshRead: $0.needsFreshRead,
+                handbackNote: $0.handbackNote.isEmpty ? nil : $0.handbackNote) })
     }
 }
