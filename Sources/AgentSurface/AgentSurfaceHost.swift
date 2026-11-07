@@ -1026,6 +1026,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // lie this codebase keeps finding. An independent verifier caught the consequence:
         // `limit=999`, `limit=0` and `pinned=yes` were all silently accepted, and a wrong-prefix id
         // came back as "no such tab" instead of "that is not an id".
+        // A deprecated alias is the same tool under an old name; everything after this point,
+        // including the audit record, uses the current name.
+        let name = ToolCatalog.canonicalName(for: name)
         guard ToolCatalog.all.contains(where: { $0.name == name }) else {
             throw ToolCallError.unknownTool(name)
         }
@@ -1200,6 +1203,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         readOnly: Bool = false,
         callID: String
     ) throws -> ToolResult {
+        // `run` dispatches steps straight to `perform`, so an alias has to resolve here too, not
+        // only in `call`.
+        let name = ToolCatalog.canonicalName(for: name)
         // --- L0: authorize before anything happens ------------------------------------------------
         guard let baseCapability = PolicyEngine.capability(forTool: name) else {
             // A tool with no declared capability would bypass the boundary entirely, so it is refused
