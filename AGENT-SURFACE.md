@@ -157,7 +157,9 @@ brittleness is the single biggest cause of flaky agent browser automation.
 
 ## 4. Tool catalogue (first cut)
 
-Grouped so the schema stays navigable; names are the MCP tool names.
+Grouped so the schema stays navigable; names are the MCP tool names. **This grouping is the design's
+first cut and a roadmap — the served set, its wire shape, and the revision/annotation rules are in
+"the catalogue on the wire" at the end of this section.**
 
 **Observe**
 `list_windows`, `list_spaces`, `list_tabs` (filters: space, profile, pinned state),
@@ -209,6 +211,66 @@ closes that pane through the person's own close path, so the tab is archived and
 scoped to the agent's **own space**: sharing a page delegates the page, not the person's arrangement,
 the same rule `set_pane_width` already carried. The point is the one the demo makes: a film in one
 pane and the research about it in the other, built by the agent without touching the person's screen.
+
+### The catalogue on the wire (as built, 2026-11)
+
+The list above is the design's first cut and remains a roadmap; what a client actually receives is
+`ToolCatalog.all` — **58 tools**, with `unimplemented` empty, which is the rule that keeps the
+catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
+are pinned by tests.
+
+**The revision is negotiated, and gates fields, not features.** `MCPProtocolRevision` names four
+revisions newest-first: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`. `initialize` echoes a
+revision we name, otherwise answers with the newest we speak that is not newer than the request, and
+otherwise falls back to the floor. A missing version, or one that is not a dated revision at all,
+gets the floor rather than a guess: a client that told us nothing has not told us it understands
+anything newer. Over HTTP the answer is restated in `MCP-Protocol-Version` on every later request,
+because that transport builds a server per request and has no session state to consult.
+
+The revision gates exactly two additive fields — `title` from 2025-06-18 and `annotations` from
+2025-03-26 — and never widens `capabilities`, which still advertises `tools` and nothing else. A
+newer revision is a compatibility claim, not a feature claim; anything we do not implement stays out
+of the capability object whatever revision is in play.
+
+**Annotations are derived, never authored.** `readOnlyHint` is true exactly when the policy engine
+would admit the call under a read capability, because both read `PolicyEngine.capability(forTool:)`;
+`idempotentHint` follows it, since repeating a read changes nothing and repeating a click is a second
+click. `destructiveHint` is true only for `close_tab` and `close_split` — both removals, both
+undoable, and the description says so. `run` is **never** read-only despite its deliberately weak
+capability mapping: its own reach is its steps', each judged separately, and a read-only hint would
+let a client skip the approval those steps need. A tool with no capability mapping gets no
+annotations at all rather than the protocol defaults, because "we do not know" is the honest answer.
+
+**What a connection is offered is part of its authority.** A read-only connection receives
+`ToolCatalog.advertised(readOnly: true)` — **27 of the 58**, with the withheld 31 being exactly the
+tools whose capability is mutating. The enforcement already refused those calls; advertising them
+spent a caller's context on verbs that could only fail and told a client that trusted the list that
+the session could do more than it could. `run` stays advertised, since a reader may run reads.
+
+The whole list is **46,103 bytes** with `title` and `annotations` on every tool, measured on the wire
+and about 11.5k tokens. A test fails above 48,000: the catalogue is per-request context, so growth is
+a decision someone records rather than a drift nobody notices.
+
+### What an act verb waits for
+
+The handle-addressed acting verbs do not fire at a target the moment they are asked. Before input is
+dispatched, the element must be **visible**, **enabled**, **stable** (its box unchanged between two
+measurements) and **receiving events** at its centre — and, for text entry, **editable**. If the first
+read says otherwise, the app sends a pointer move, waits 140 ms and re-derives, which is what catches
+a control that only becomes actionable on hover.
+
+A failure names the predicates it could not get — `hidden`, `disabled`, `covered at its centre`,
+`moving between measurements` — so a caller knows whether to scroll, wait, or pick another element.
+
+**The detail carries no page-authored text, on purpose.** Naming the element that covers the target
+would be more useful and is refused: an error string is the one place a caller is least primed to
+treat text as untrusted, and the element's role and label belong to the page. This is recorded rather
+than merely omitted, because the improvement is tempting and will be proposed again.
+
+This covers `click`, `type_text`, `fill` and `press_key`. `click_at` is exempt by design — it is
+point addressing, and the caller has already chosen the point. `set_field` and `select_option` are
+addressed by selector and do not take this path; whether they should is an open question, not a
+settled exemption.
 
 ## 5. Observation, not polling
 
@@ -767,6 +829,11 @@ the browser while writers are attached. It cannot act on a tab or page, ask the 
 session or change profile; `crab status` lists readers with their count, and a reader alone is healthy
 (`doctor` exit `0`), not contended.
 
+A reader is also **offered less**: its `tools/list` is `ToolCatalog.advertised(readOnly: true)`, 27 of
+the 58, with the withheld entries being exactly the tools whose capability is mutating. Advertising
+the full catalogue would spend the reader's context on calls the broker refuses, and say more about
+the session than is true.
+
 The separation is a property of the socket, not a flag the client sends: the writer's accept path does
 not accept a read-only flag, and a read-only session never merges person approvals into its grant.
 
@@ -1124,6 +1191,13 @@ in-flight call and the ordered log, reported live by the surface and replayed fr
 connect), the **human-in-the-loop request/approval flow** (§13), and **page-session lifetime** — a tab
 survives the transport that opened it, is archived by a person close, and is reclaimed only by an
 explicit page-session close. Not built: the `Target.createTarget` enforcement point below.
+
+**Reclaim is designed, implemented, tested — and not wired.** `agentReclaimTabs` encodes the rules
+above (last pane, active pane, kept tabs) and three test files exercise it, but **no product code calls
+it**: session end calls `agentDetachSession`, which by design leaves tabs alive. So a session that
+opens tabs currently leaves them, and the "reclaimed only by an explicit page-session close" sentence
+above describes the intent rather than the behaviour. This is recorded as its own defect rather than
+quietly fixed here, because a safety property that reads as implemented is worse than an absent one.
 
 **Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
 request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw
