@@ -17,6 +17,14 @@ tabs alive. So the behaviour that `AgentSurfaceHost.open_tab` documents at its c
 reclaims a session's tabs when it ends" — does not happen. Filed separately; it is the highest-value
 item in the queue because it is a documented safety property that silently does not hold.
 
+**Resolved 2026-11-07, with a correction.** The trigger named in the first draft — "page-session
+end" — does not exist. A page session is per tab, durable, and has no close operation, so wiring
+reclaim to it was impossible. The explicit close the design meant is the person **ending a session**:
+the panel's "Disconnect all", the per-agent disconnect, and the HTTP kill switch. Those reclaim now,
+through `agentReclaimTabs`. An involuntary end — a one-shot `crab exec` finishing, a crash, the idle
+reap, an app shutdown — still detaches and leaves the tabs, which is exactly H5. `AGENT-SURFACE.md`
+§8 records the distinction.
+
 ## The table
 
 | # | Item | Status | Evidence | Delta |

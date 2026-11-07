@@ -487,7 +487,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         statusLock.lock()
         isStopped = true
         statusLock.unlock()
-        _ = disconnectAllAgentClients()
+        _ = endAllAgentClients()
         listener?.stop()
         listener = nil
         readListener?.stop()
@@ -590,6 +590,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             onStatusChange?()
             return 0
         }
+        // The kill switch is an explicit end, so it reclaims what those sessions opened before it
+        // tears them down — the same rule as `disconnectAllAgentClients()`.
+        reclaimTabs(for: server.liveSessionIDs)
         let ended = server.disconnectAllClients()
         server.stop()
         httpServer = nil
@@ -606,8 +609,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     /// Ends every live stdio and HTTP session without stopping the listeners. Returns how many were
     /// ended, so a UI can say "nothing was connected" instead of implying it disconnected something.
+    ///
+    /// This is the person's **explicit** end of every agent — the kill switch and the panel's
+    /// "Disconnect all" both land here — so it also reclaims the tabs those sessions opened. See
+    /// ``reclaimTabs(for:)`` for why an involuntary end deliberately does not.
     @discardableResult
     public func disconnectAllAgentClients() -> Int {
+        reclaimTabs(for: liveAgentSessionIDs())
+        return endAllAgentClients()
+    }
+
+    /// Tears every session down without reclaiming anything.
+    ///
+    /// Used by ``stop()``: a teardown for app shutdown is not the person saying the work is finished,
+    /// and archiving every agent tab on quit would destroy the page-session lifetime H5 exists to
+    /// keep.
+    @discardableResult
+    private func endAllAgentClients() -> Int {
         // End authority before returning to the person's UI. Closing only HTTP left the stdio
         // clients alive, including any operation already waiting on the renderer.
         let connections = removeAllStdioConnections()
@@ -633,6 +651,29 @@ public final class AgentSurfaceHost: @unchecked Sendable {
 
     public var liveAgentSessionCount: Int {
         (httpServer?.liveSessionIDs.count ?? 0) + connectionCount()
+    }
+
+    /// Every live session id, from both transports — what an explicit end has to reclaim against.
+    private func liveAgentSessionIDs() -> Set<String> {
+        connectionLock.lock()
+        let stdio = Set(stdioConnections.keys)
+        connectionLock.unlock()
+        return stdio.union(httpServer?.liveSessionIDs ?? [])
+    }
+
+    /// Closes the tabs these sessions opened, through the model's own reclaim rules.
+    ///
+    /// Only an **explicit** end does this. A session that ends because its client went away — a
+    /// one-shot `crab exec` finishing, a crash, the idle reap, the host stopping — leaves its tabs
+    /// alone, because `AGENT-SURFACE.md` §8 keeps a page's work readable by the next command. The
+    /// difference is intent: a person pressed a button, so the tabs they were watching go with it.
+    ///
+    /// Called **before** ``sessionDidEnd(id:)``, never after: ending a session detaches it, and
+    /// detach drops the tab attribution that names what to close.
+    private func reclaimTabs(for sessionIDs: Set<String>) {
+        for sessionID in sessionIDs {
+            try? performAction { $0.agentReclaimTabs(sessionID: sessionID) }
+        }
     }
 
     /// Whether at least one **read-only** observer is connected.
@@ -833,14 +874,18 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// `false` when no such client is attached (already gone, or an unknown id).
     ///
     /// This is the per-agent control the person needs now that several agents can be attached: the
-    /// kill switch ends everyone, which is the wrong tool when one client is stuck.
+    /// kill switch ends everyone, which is the wrong tool when one client is stuck. Like the kill
+    /// switch it is an **explicit** end, so it reclaims the tabs that client opened.
     @discardableResult
     public func disconnectAgentClient(sessionID: String) -> Bool {
-        finishConnection(sessionID: sessionID)
+        finishConnection(sessionID: sessionID, reclaimingTabs: true)
     }
 
+    /// `reclaimingTabs` separates the two ways a connection ends. The person's disconnect passes
+    /// `true`; a client that goes away — the one-shot CLI finishing, a crash, a refused reservation —
+    /// passes `false` and leaves its tabs for the next command (`AGENT-SURFACE.md` §8, H5).
     @discardableResult
-    private func finishConnection(sessionID: String) -> Bool {
+    private func finishConnection(sessionID: String, reclaimingTabs: Bool = false) -> Bool {
         connectionLock.lock()
         let removed = stdioConnections.removeValue(forKey: sessionID)
         // The reservation leaves with its connection, in the same critical section — the release
@@ -850,6 +895,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         if reservedStdioSessionID == sessionID { reservedStdioSessionID = nil }
         connectionLock.unlock()
         guard let removed else { return false }
+        // Before the close, so it runs before `sessionDidEnd` detaches the attribution reclaim needs.
+        if reclaimingTabs { reclaimTabs(for: [sessionID]) }
         if !removed.readOnly {
             events.unsubscribe(sessionID: sessionID)
         }
@@ -2127,8 +2174,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             let openURL = arguments["url"].flatMap { URL(string: $0) }
             let space = arguments["space_id"].map { SpaceID(rawValue: $0) }
             let created = try performAction { try $0.agentOpenTab(url: openURL, spaceID: space) }
-            // Tag it with the session that opened it. §8 reclaims a session's tabs when it ends, and
-            // that needs the attribution recorded at birth rather than guessed at close time.
+            // Tag it with the session that opened it. An explicit end of the session reclaims those
+            // tabs, and that needs the attribution recorded at birth rather than guessed at close
+            // time. A client that merely goes away leaves them (H5), so the tag outlives nothing by
+            // itself: it is the handle an explicit close uses.
             try performAction { $0.agentAttributeTab(created, toSession: sessionID) }
             result = BrowserSnapshot.action("open_tab", itemID: created, url: openURL, note: "Opened a tab.")
 

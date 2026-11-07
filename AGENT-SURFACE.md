@@ -1180,8 +1180,8 @@ The model, and what each part reuses rather than invents:
 - **Page-session lifetime, not transport lifetime.** An agent tab belongs to its **page session**,
   not to the `crab exec` connection that opened it. A transport disconnect detaches the connection
   and leaves the tab, so a later command can read the same work; a person's close still archives the
-  tab, and an explicit page-session close reclaims it. Nothing is destroyed, and nothing is left
-  unattributable.
+  tab, and a person's **explicit** end of a session reclaims the tabs it opened. Nothing is
+  destroyed, and nothing is left unattributable.
 
 **What is built, as of this pass, and what is not.** Built: an agent tab is created in the agent's own
 space, whose profile is the in-memory Agent profile, and it is **born in the offscreen host** — so an
@@ -1189,15 +1189,19 @@ agent can read and drive what it just opened without a person displaying it, whi
 loop possible at all. Also built: the sidebar's provenance grouping, the **activity surface** (the
 in-flight call and the ordered log, reported live by the surface and replayed from the audit log at
 connect), the **human-in-the-loop request/approval flow** (§13), and **page-session lifetime** — a tab
-survives the transport that opened it, is archived by a person close, and is reclaimed only by an
-explicit page-session close. Not built: the `Target.createTarget` enforcement point below.
+survives the transport that opened it, is archived by a person close, and is reclaimed when the person
+explicitly ends the session that opened it. Not built: the `Target.createTarget` enforcement point
+below.
 
-**Reclaim is designed, implemented, tested — and not wired.** `agentReclaimTabs` encodes the rules
-above (last pane, active pane, kept tabs) and three test files exercise it, but **no product code calls
-it**: session end calls `agentDetachSession`, which by design leaves tabs alive. So a session that
-opens tabs currently leaves them, and the "reclaimed only by an explicit page-session close" sentence
-above describes the intent rather than the behaviour. This is recorded as its own defect rather than
-quietly fixed here, because a safety property that reads as implemented is worse than an absent one.
+**Who reclaims, and who does not.** Reclaim has a caller now, and the distinction is the whole of H5.
+A client that **goes away** — a one-shot `crab exec` finishing, a crash, the idle reap — leaves its
+tabs, so the next command can read the same work. A person who **ends the session** — the panel's
+"Disconnect all", the per-agent disconnect, or the HTTP kill switch — reclaims the tabs those
+sessions opened, through `agentReclaimTabs`'s rules. The tabs are archived, not destroyed, and the
+person is told what closed and what was deliberately left (`you are looking at it`, `it is the
+window's last tab`, `it is yours now`). Two consequences are worth stating: an app **shutdown** does
+not reclaim (quitting is not the person saying the work is finished), and a reclaimed tab in the
+active pane is never closed — an explicit end still must not move the view as a side effect.
 
 **Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
 request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw

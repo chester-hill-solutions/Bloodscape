@@ -61,6 +61,9 @@ struct AgentConversationTests {
         var attributed: [(itemID: SidebarItemID, sessionID: String)] = []
         var reclaimed: [String] = []
         var detached: [String] = []
+        /// The order of reclaim and detach, because detach drops the attribution reclaim needs: a
+        /// reclaim that ran after the detach would find nothing and look identical in the counters.
+        var sequence: [String] = []
         var reloads: [(itemID: SidebarItemID, ignoringCache: Bool)] = []
         var navigationActions: [AgentNavigationCommand.Action] = []
         var zoomLevels: [(itemID: SidebarItemID, level: Double)] = []
@@ -78,10 +81,12 @@ struct AgentConversationTests {
 
         func agentReclaimTabs(sessionID: String) {
             reclaimed.append(sessionID)
+            sequence.append("reclaim:\(sessionID)")
         }
 
         func agentDetachSession(sessionID: String) {
             detached.append(sessionID)
+            sequence.append("detach:\(sessionID)")
         }
 
         func agentNavigate(itemID: SidebarItemID, to url: URL) throws {
@@ -280,6 +285,105 @@ struct AgentConversationTests {
         try await waitUntil { !performer.detached.isEmpty }
         #expect(performer.detached == [session.id], "the disconnect detaches the session; it does not close its tab")
         #expect(performer.reclaimed.isEmpty, "reclaim is the explicit page-session close, not the transport disconnect")
+    }
+
+    /// The other half of H5, and the caller `agentReclaimTabs` never had. A client going away leaves
+    /// its tabs; the person ending the session closes them. Without this distinction the function was
+    /// a documented safety property that no product path ever reached.
+    @Test("ending a client from the person's side reclaims the tabs it opened")
+    func explicitDisconnectReclaims() async throws {
+        let reporter = FakeActivityReporter()
+        let performer = RecordingActionPerformer()
+        let host = makeHost(reporter: reporter, performer: performer)
+        host.start()
+        defer { host.stop() }
+
+        let client = try UnixSocketListener.connect(
+            path: host.socketPath,
+            queue: DispatchQueue(label: "crab.test.agent-conversation.explicit-reclaim")
+        )
+        client.send(
+            #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Claude Desktop"}}}"#
+        )
+        try await waitUntil { !reporter.opened.isEmpty }
+        let session = try #require(reporter.opened.first)
+
+        client.send(
+            #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_tab","arguments":{"url":"https://example.com/"}}}"#
+        )
+        try await waitUntil { !performer.attributed.isEmpty }
+
+        #expect(host.disconnectAllAgentClients() == 1)
+
+        #expect(performer.reclaimed == [session.id], "the explicit end closes what the session opened")
+        #expect(performer.detached == [session.id], "and the session still ends")
+        #expect(
+            performer.sequence == ["reclaim:\(session.id)", "detach:\(session.id)"],
+            "reclaim runs before detach, which is what drops the attribution naming the tab"
+        )
+        client.close()
+    }
+
+    /// Quitting is not the person saying the work is finished. A stop that reclaimed would archive
+    /// every agent tab on every relaunch, which is precisely the page-session lifetime H5 keeps.
+    @Test("stopping the surface leaves agent tabs alone")
+    func stopDoesNotReclaim() async throws {
+        let reporter = FakeActivityReporter()
+        let performer = RecordingActionPerformer()
+        let host = makeHost(reporter: reporter, performer: performer)
+        host.start()
+
+        let client = try UnixSocketListener.connect(
+            path: host.socketPath,
+            queue: DispatchQueue(label: "crab.test.agent-conversation.stop")
+        )
+        client.send(
+            #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Claude Desktop"}}}"#
+        )
+        try await waitUntil { !reporter.opened.isEmpty }
+        client.send(
+            #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"open_tab","arguments":{"url":"https://example.com/"}}}"#
+        )
+        try await waitUntil { !performer.attributed.isEmpty }
+
+        host.stop()
+
+        #expect(performer.reclaimed.isEmpty, "a shutdown is not an explicit end of the agent's work")
+        #expect(performer.detached.count == 1, "the session still detaches")
+        client.close()
+    }
+
+    /// One agent's session ending is not the other's. The per-agent control ends exactly one.
+    @Test("disconnecting one agent reclaims only its tabs")
+    func perAgentDisconnectReclaimsOnlyItsOwn() async throws {
+        let reporter = FakeActivityReporter()
+        let performer = RecordingActionPerformer()
+        let host = makeHost(reporter: reporter, performer: performer)
+        host.start()
+        defer { host.stop() }
+
+        func connect(name: String, queue: String) async throws -> (UnixSocketChannel, AgentSessionInfo) {
+            let client = try UnixSocketListener.connect(
+                path: host.socketPath, queue: DispatchQueue(label: queue)
+            )
+            client.send(
+                #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"\#(name)"}}}"#
+            )
+            try await waitUntil { reporter.opened.count == (name == "First" ? 1 : 2) }
+            return (client, try #require(reporter.opened.last))
+        }
+
+        let (first, firstSession) = try await connect(
+            name: "First", queue: "crab.test.agent-conversation.first"
+        )
+        let (second, secondSession) = try await connect(
+            name: "Second", queue: "crab.test.agent-conversation.second"
+        )
+        defer { first.close(); second.close() }
+
+        #expect(host.disconnectAgentClient(sessionID: firstSession.id))
+        #expect(performer.reclaimed == [firstSession.id], "only the disconnected agent's tabs")
+        #expect(!performer.reclaimed.contains(secondSession.id))
     }
 
     @Test("a client that never names itself still gets a neutral session name")
