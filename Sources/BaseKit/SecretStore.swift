@@ -37,6 +37,24 @@ public struct SecretRef: Hashable, Sendable, CustomStringConvertible {
     /// audit log are allowed to say.
     public var description: String { "\(origin)/\(username)" }
 
+    /// The canonical origin of a **page** URL, for a caller comparing a live tab
+    /// to a saved credential. Unlike a reference, a page URL legitimately carries
+    /// a path and a query; only the origin is kept.
+    public static func origin(of url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        guard url.user == nil, url.password == nil else { return nil }
+
+        let renderedHost = host.contains(":") ? "[\(host)]" : host
+        let defaultPort = scheme == "https" ? 443 : 80
+        if let port = url.port, port != defaultPort {
+            return "\(scheme)://\(renderedHost):\(port)"
+        }
+        return "\(scheme)://\(renderedHost)"
+    }
+
     private static func isValidComponent(_ value: String) -> Bool {
         !value.isEmpty
             && !value.contains(Self.accountSeparator)
@@ -101,6 +119,30 @@ public protocol SecretStore: Sendable {
     func secret(for ref: SecretRef) throws -> String?
     func delete(_ ref: SecretRef) throws
     func list(profileID: String) throws -> [SecretMetadata]
+}
+
+public enum SecretLookupError: Error, Equatable, Sendable {
+    /// No saved credential for the origin, or none for the requested username.
+    case noMatch
+    /// More than one credential matches and the caller did not name a username.
+    case ambiguous
+}
+
+public extension SecretStore {
+    /// Resolve one saved credential for an origin.
+    ///
+    /// The origin must come from the live tab, not from the caller, so an agent
+    /// cannot claim a credential belongs to a page it is not on. A username is
+    /// optional only when it is unambiguous; two matches are refused rather than
+    /// guessed at.
+    func match(profileID: String, origin: String, username: String? = nil) throws -> SecretRef {
+        let candidates = try list(profileID: profileID)
+            .map(\.ref)
+            .filter { $0.origin == origin && (username == nil || $0.username == username) }
+        if candidates.isEmpty { throw SecretLookupError.noMatch }
+        if candidates.count > 1 { throw SecretLookupError.ambiguous }
+        return candidates[0]
+    }
 }
 
 /// The Keychain is the root of trust: one generic-password item per

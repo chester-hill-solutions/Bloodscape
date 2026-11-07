@@ -46,6 +46,16 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         case actProfile = "act:profile"
         case navigateFile = "navigate:file"
         case executeScript = "execute:javascript"
+        /// Type a credential the person saved, for the origin of a tab the
+        /// session may already act on.
+        ///
+        /// Deliberately **not** part of the acting grant: driving a page is not
+        /// permission to spend the person's passwords on it. The value never
+        /// reaches the caller — the tool types it and reports only
+        /// `origin/username` — but a session that holds this can still submit a
+        /// saved credential to any origin it is already on, so it is granted per
+        /// session, by the person, through `request_permission`.
+        case useSecret = "use:secret"
         case download = "download"
         case netLocal = "net:local"
     }
@@ -158,6 +168,7 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     public static let mutating: Set<Capability> = [
         .actTabsOwn, .actTabsAny, .actPage, .actSpaces,
         .actProfile, .navigateFile, .executeScript, .download, .netLocal, .askUser,
+        .useSecret,
     ]
 
     /// Whether this session can only read. True when it holds no ``mutating`` capability.

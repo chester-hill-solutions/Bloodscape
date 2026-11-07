@@ -28,6 +28,7 @@ final class SessionGrantTests: XCTestCase {
             .actProfile: "act:profile",
             .navigateFile: "navigate:file",
             .executeScript: "execute:javascript",
+            .useSecret: "use:secret",
             .download: "download",
             .netLocal: "net:local",
         ]

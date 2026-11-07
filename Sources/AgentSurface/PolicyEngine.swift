@@ -369,6 +369,11 @@ extension PolicyEngine {
         // The field write is a page action like fill, but by selector rather than handle: it changes
         // the page's own state and has no undo entry, so it takes `act:page`.
         "set_field": .actPage,
+        // A saved credential is spent under its own capability, never under the
+        // acting grant. The host additionally requires the credential's origin to
+        // equal the live tab's origin, so `use:secret` widens *what* a session may
+        // type, not *where* it may type it.
+        "fill_secret": .useSecret,
         "press_key": .actPage,
         "scroll": .actPage,
         // Point addressing. `element_at_point` is a read — it observes what the page renders at a

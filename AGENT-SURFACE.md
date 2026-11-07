@@ -474,6 +474,16 @@ a click can reach it. Two verbs cover exactly that shape:
   value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
   are interpolated, so this is not a JavaScript execution verb by another name.
 
+**Saved credentials.** `fill_secret(tab_id, handle, username?)` types a credential the person saved
+for the tab's **live origin** into an editable field. The value never crosses the boundary: it is
+read from the Keychain in-process and delivered through the same native input path as `type_text`;
+the result names `origin/username` and the character count, never the value. The origin is taken from
+the tab, not from the caller, so an agent cannot spend a credential on a page it is not on.
+`use:secret` is deliberately not in the acting grant — driving a page is not permission to spend a
+password on it — so the person grants it per session with `request_permission`. When an origin has
+more than one saved username and the call names none, it is refused rather than guessed; a retry
+with `username` is the repair.
+
 A framework can ignore the events while leaving the DOM value unchanged. The field read-back alone
 cannot detect that; it is not evidence that the website saved the change.
 
