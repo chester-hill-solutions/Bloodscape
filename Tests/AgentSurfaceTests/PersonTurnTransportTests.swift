@@ -389,6 +389,48 @@ struct PersonTurnTransportTests {
         return HTTPReply(status: http.statusCode, sessionID: http.value(forHTTPHeaderField: "Mcp-Session-Id"), body: body)
     }
 
+    /// HTTP rebuilds its server per request, so the advertised list can follow the **grant**: a verb
+    /// that `request_permission` buys becomes visible on the next `tools/list`, and until then it is
+    /// not offered at all.
+    @Test("HTTP tools/list follows the session grant, including a later approval")
+    func httpAdvertisedCatalogueFollowsTheGrant() async throws {
+        let fixture = try fixture(http: true)
+        defer {
+            fixture.host.stop()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
+        let initialized = try await http(
+            fixture.host,
+            params: ["clientInfo": ["name": "Harness", "version": "1"]]
+        )
+        let sessionID = try #require(initialized.sessionID)
+
+        let before = try await http(
+            fixture.host, method: "POST", rpcMethod: "tools/list", sessionID: sessionID
+        )
+        let beforeBody = String(decoding: before.body, as: UTF8.self)
+        #expect(!beforeBody.contains("fill_secret"),
+                "an acting grant does not hold use:secret, so the tool cannot be called yet")
+
+        fixture.browser.isPaused = false
+        fixture.reporter.replies = [.approved]
+        let asked = try await http(
+            fixture.host, method: "POST", rpcMethod: "tools/call",
+            params: ["name": "request_permission", "arguments": ["capability": "use:secret"]],
+            sessionID: sessionID
+        )
+        let askedObject = try #require(try JSONSerialization.jsonObject(with: asked.body) as? [String: Any])
+        let permission = try data(toolPayload(askedObject))
+        #expect(permission["approved"] as? Bool == true, "\(permission)")
+
+        let after = try await http(
+            fixture.host, method: "POST", rpcMethod: "tools/list", sessionID: sessionID
+        )
+        let afterBody = String(decoding: after.body, as: UTF8.self)
+        #expect(afterBody.contains("fill_secret"),
+                "the approval must be visible on the next request, not a reconnect later")
+    }
+
     @Test("HTTP sessions cannot pull or answer each other's turns, and deletion rejects late answers")
     func httpSessionIsolationAndTeardown() async throws {
         let fixture = try fixture(http: true)

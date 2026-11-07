@@ -247,6 +247,12 @@ tools whose capability is mutating. The enforcement already refused those calls;
 spent a caller's context on verbs that could only fail and told a client that trusted the list that
 the session could do more than it could. `run` stays advertised, since a reader may run reads.
 
+HTTP is filtered by the **grant**, not by the read-only flag, because it rebuilds its server for every
+request (`ToolCatalog.advertised(for:)`). A capability bought with `request_permission` appears on the
+next `tools/list`; until then the tool it gates is not offered. Stdio keeps the full acting list on
+purpose: its server is built once, so hiding a capability an approval could add would make the
+approved tool unreachable for that connection.
+
 The whole list is **48,423 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 11.5k tokens. A test fails above 48,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.

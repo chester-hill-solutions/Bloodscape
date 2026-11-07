@@ -122,6 +122,8 @@ struct LoopbackHTTPTransportTests {
         requestsPerMinute: Int = HTTPSessionTable.defaultRequestsPerMinute,
         idleTimeout: TimeInterval = 5,
         events: AgentEventBroadcaster = AgentEventBroadcaster(),
+        tools: [ToolDescriptor] = ToolCatalog.readOnly,
+        toolsForSession: (@Sendable (String?) -> [ToolDescriptor])? = nil,
         calls: @escaping @Sendable (String) -> Void = { _ in }
     ) throws -> LoopbackHTTPServer {
         let server = try LoopbackHTTPServer(
@@ -132,7 +134,8 @@ struct LoopbackHTTPTransportTests {
                 idleTimeout: idleTimeout
             ),
             events: events,
-            tools: ToolCatalog.readOnly,
+            tools: tools,
+            toolsForSession: toolsForSession,
             call: { name, arguments, _ in
                 calls(name)
                 return "{\"called\":\"\(name)\",\"args\":\(arguments.count)}"
@@ -838,5 +841,34 @@ struct LoopbackHTTPTransportTests {
         // literal in the source (`INADDR_LOOPBACK`), asserted by the foreign-Host test above.
         let response = try Self.send(port: server.port, Self.request(port: server.port))
         #expect(response.status == 200)
+    }
+
+    /// The list is resolved for the **request's session**, not frozen when the listener was built.
+    /// That is what lets an approval change the next `tools/list` instead of leaving the model to
+    /// discover the tool by refusal.
+    @Test("tools/list follows the session's grant on every request")
+    func toolsListFollowsTheSession() throws {
+        let server = try Self.makeServer(
+            tools: ToolCatalog.all,
+            toolsForSession: { sessionID in
+                sessionID == nil ? ToolCatalog.all : ToolCatalog.readOnly
+            }
+        )
+        defer { server.stop() }
+
+        let initialize = try Self.send(port: server.port, Self.request(port: server.port))
+        let sessionID = try #require(initialize.headers["mcp-session-id"])
+        let list = try Self.send(
+            port: server.port,
+            Self.request(
+                port: server.port,
+                extraHeaders: ["Mcp-Session-Id": sessionID],
+                body: #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
+            )
+        )
+        #expect(list.status == 200)
+        #expect(list.body.contains("list_tabs"))
+        #expect(!list.body.contains("\"click\""), "a session-scoped list must not offer the acting verbs")
+        #expect(!list.body.contains("fill_secret"))
     }
 }

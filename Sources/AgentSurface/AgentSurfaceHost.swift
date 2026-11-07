@@ -557,6 +557,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 // carries frames (§6, §12.1).
                 events: events,
                 tools: ToolCatalog.all,
+                toolsForSession: { [weak self] sessionID in
+                    self?.advertisedTools(sessionID: sessionID) ?? ToolCatalog.all
+                },
                 call: { [weak self] name, arguments, sessionID in
                     // The *same* `call` the socket uses, including the same policy engine and the
                     // same audit log — only the recorded transport differs. §12.1 is explicit that
@@ -4491,6 +4494,28 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 toolDigest: AgentStatus.toolDigest(ToolCatalog.all.map(\.name))
             )
         )
+    }
+
+    /// What an HTTP request may be offered: the grant it will be judged against, resolved now.
+    ///
+    /// HTTP rebuilds its server for every request, so this is live: a `request_permission` approval
+    /// adds its tool to the next `tools/list` instead of leaving the model to discover it by refusal.
+    /// A session the registry has not seen (the establishing request) gets the full writer catalogue.
+    private func advertisedTools(sessionID: String?) -> [ToolDescriptor] {
+        guard let sessionID, let session = sessions.session(for: sessionID) else {
+            return ToolCatalog.advertised(readOnly: false)
+        }
+        let base = session.readOnly
+            ? SessionGrant.observer(profileID: session.profileID, transport: session.transport)
+            : SessionGrant.acting(profileID: session.profileID, transport: session.transport)
+        let capabilities = session.readOnly
+            ? base.capabilities
+            : base.capabilities.union(sessions.approvedCapabilities(for: sessionID))
+        return ToolCatalog.advertised(for: SessionGrant(
+            capabilities: capabilities,
+            profileID: session.profileID,
+            transport: session.transport
+        ))
     }
 
     private static func capabilities(
