@@ -155,18 +155,35 @@ struct CooperationAuthorityTests {
         #expect(controller.agentCooperationSnapshot(sessionID: "session-a").sharedTabs.first?.needsFreshRead == true)
     }
 
-    @Test("an agent's submitted result preserves its tab but does not regain write authority on approval")
-    func reviewCannotResumePageWrites() async throws {
+    @Test("submission is metadata: it leaves the agent's authority over the submitted tabs alone")
+    func submissionDoesNotTakeThePageAway() async throws {
         let harness = makeHarness()
         _ = try await shareAndRead(harness)
         let controller = harness.controller
-        let item = try controller.agentSubmitWork(sessionID: "session-a", id: nil,
-                                                  title: "Form prepared", summary: "Ready for your review", tabIDs: [harness.userTab])
-        controller.reviewWork(item, decision: .approve, comment: "Reviewed")
-        #expect(controller.workspace.workItems.first?.state == .approved)
-        #expect(throws: CooperationError.takenOver) {
-            _ = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "click", itemID: harness.userTab)
-        }
+        let shared = try controller.agentSubmitWork(
+            sessionID: "session-a", id: nil,
+            title: "Form prepared", summary: "Ready for your review", tabIDs: [harness.userTab]
+        )
+        // The claim did not take the shared page: a click is still authorized, and the metadata the
+        // broker reports says the same thing the enforcement does.
+        _ = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "click", itemID: harness.userTab)
+        #expect(try wireAuthority(controller, harness.userTab)["state"] as? String == "shared")
+        #expect(try wireAuthority(controller, harness.userTab)["can_write"] as? Bool == true)
+
+        // An agent-space tab went through `keptAgentTabs` before this; the metadata verb must not be
+        // a way for the agent to strip its own authority there either.
+        let own = try controller.agentSubmitWork(
+            sessionID: "session-a", id: nil,
+            title: "Own tab", summary: "Ready", tabIDs: [harness.agentTab]
+        )
+        _ = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "open_tab", itemID: harness.agentTab)
+
+        // Requesting changes must leave the agent able to make them — the failure the old takeover
+        // produced.
+        controller.reviewWork(shared, decision: .requestChanges, comment: "Revise the form")
+        _ = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "click", itemID: harness.userTab)
+        controller.reviewWork(own, decision: .requestChanges, comment: "Revise the tab")
+        _ = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "open_tab", itemID: harness.agentTab)
     }
 
     @Test("an agent page cannot use a popup to open a tab in the person's profile")
