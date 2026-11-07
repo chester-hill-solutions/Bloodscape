@@ -1732,9 +1732,11 @@ that page's tab.
 
 **Shared context is explicit.** A chat sees only its own page by default. The person can attach
 another page's rendered text with **Share with This Page's Chat** (sidebar context menu) or the
-panel's **Share this page** action. A share is a snapshot plus the document generation it came from;
-a navigation marks it **stale** rather than silently replacing it, and the panel says "From the
-previous page". The person can remove a snapshot explicitly. The audit records `share_page_context`,
+panel's **Share this page** action. A share is a snapshot plus the document generation and address it
+came from; a navigation marks it **stale** rather than silently replacing it, and the panel says "From
+the previous page". A same-document navigation — `history.pushState`, an SPA route — moves only the
+address, so the address is part of the comparison too: a snapshot of `/a` is stale at `/b` even though
+the DOM was never replaced. The person can remove a snapshot explicitly. The audit records `share_page_context`,
 `remove_page_context` or `invalidate_page_context` with the page-session and tab ids and the person
 as initiator — never the page text.
 

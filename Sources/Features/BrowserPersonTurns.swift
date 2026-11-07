@@ -95,14 +95,14 @@ extension BrowserController {
             return
         }
         let intent = beginPersonContextRequest()
-        let document = tab.documentVersion
+        let identity = tab.pageContextIdentity
         let report = await tab.requestPageText(maxBytes: 8_192, timeout: .seconds(2))
         guard !Task.isCancelled, isCooperationPresented, personContextRequestIsCurrent(intent) else { return }
         guard agentActivity.sessions.contains(where: { $0.id == sessionID }) else {
             cooperationMessage = "That agent disconnected. Choose a live connection and try again."
             return
         }
-        guard self.tab(for: item.id) === tab, tab.documentVersion == document,
+        guard self.tab(for: item.id) === tab, tab.pageContextIdentity == identity,
               let report, !report.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             cooperationMessage = "The page changed or did not answer. Select an excerpt on the page and choose Ask agent."
             return
@@ -131,10 +131,10 @@ extension BrowserController {
     public func askAboutCurrentPage() async {
         let intent = beginPersonContextRequest()
         guard let item = activeItem, let tab = activeTab else { openAgentWorkPanel(); return }
-        let document = tab.documentVersion
+        let identity = tab.pageContextIdentity
         let report = await tab.requestPageText(maxBytes: 8_192, timeout: .seconds(2))
         guard personContextRequestIsCurrent(intent) else { return }
-        guard self.tab(for: item.id) === tab, tab.documentVersion == document,
+        guard self.tab(for: item.id) === tab, tab.pageContextIdentity == identity,
               let report, !report.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             openAgentWorkPanel()
             personTurns.errorMessage = "The page changed or did not answer. Select an excerpt and try again."
@@ -338,12 +338,12 @@ extension BrowserController {
             clearSelection()
             return
         }
-        let document = tab.documentVersion
+        let identity = tab.pageContextIdentity
         Task { @MainActor [weak self] in
             let report = await tab.requestElementAtPoint(request.viewportPoint, timeout: .seconds(2))
             guard let self else { return }
             guard self.personContextRequestIsCurrent(intent) else { return }
-            guard self.tab(for: itemID) === tab, tab.documentVersion == document,
+            guard self.tab(for: itemID) === tab, tab.pageContextIdentity == identity,
                   let element = report?.element,
                   !element.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 self.openAgentWorkPanel()

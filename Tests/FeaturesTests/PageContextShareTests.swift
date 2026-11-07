@@ -114,9 +114,66 @@ struct PageContextShareTests {
         #expect(harness.surface.events.contains { $0.0 == .remove })
     }
 
-    @Test("a share belongs to the active page's chat, not to another page's")
-    func shareIsScopedToTheActivePage() async throws {
+    /// A same-document navigation — `history.pushState`, `replaceState`, an SPA route — keeps the
+    /// document but moves the address. `documentVersion` cannot see it, so before this rule a
+    /// snapshot of `/` stayed "current" after the page became `/route`.
+    @Test("a same-document route change marks the snapshot stale without a new document")
+    func sameDocumentRouteChangeMarksStale() async throws {
         let harness = makeHarness()
+        harness.tabA.pageText = "The front page"
+        await harness.controller.sharePage(itemID: harness.itemA.id)
+        #expect(harness.controller.activePageSessionSharedContexts.first?.isStale == false)
+
+        var state = harness.tabA.state
+        state.url = URL(string: "https://a.example/route")!
+        // The engine advances its own state before reporting the change; the fake has to do the same
+        // or the controller would be reading a context the engine no longer shows.
+        harness.tabA.state = state
+        harness.controller.engineTab(harness.tabA, didUpdate: state)
+
+        let stale = try #require(harness.controller.activePageSessionSharedContexts.first)
+        #expect(stale.isStale, "the snapshot describes /, not /route")
+        #expect(stale.url == "https://a.example/")
+        #expect(harness.tabA.documentVersion == 0,
+                "no document load happened; only the address moved")
+    }
+
+    /// The same event is what a **failed** navigation leaves behind when it changes the address but
+    /// never flips `isLoading`: the old version must not stay current just because no load started.
+    @Test("a URL that changes without a load start still moves the identity")
+    func urlChangeWithoutLoadStartMovesIdentity() async throws {
+        let harness = makeHarness()
+        harness.tabA.pageText = "The front page"
+        await harness.controller.sharePage(itemID: harness.itemA.id)
+
+        var state = harness.tabA.state
+        state.url = URL(string: "https://a.example/failed")!
+        #expect(state.isLoading == false)
+        harness.tabA.state = state
+        harness.controller.engineTab(harness.tabA, didUpdate: state)
+
+        #expect(harness.controller.activePageSessionSharedContexts.first?.isStale == true)
+    }
+
+    /// The inverse: an update that changes nothing about the context (a title or progress tick) must
+    /// not make a live snapshot historical.
+    @Test("an unrelated state update does not mark the snapshot stale")
+    func unrelatedStateUpdateLeavesSnapshotCurrent() async throws {
+        let harness = makeHarness()
+        harness.tabA.pageText = "Stable page"
+        await harness.controller.sharePage(itemID: harness.itemA.id)
+
+        var state = harness.tabA.state
+        state.title = "A new title"
+        state.progress = 0.5
+        harness.tabA.state = state
+        harness.controller.engineTab(harness.tabA, didUpdate: state)
+
+        #expect(harness.controller.activePageSessionSharedContexts.first?.isStale == false)
+    }
+
+    @Test("a share belongs to the active page's chat, not to another page's")
+    func shareIsScopedToTheActivePage() async throws {        let harness = makeHarness()
         let pageA = try #require(harness.controller.activePageSessionID)
         harness.tabA.pageText = "A's text"
         await harness.controller.sharePage(itemID: harness.itemA.id)

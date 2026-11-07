@@ -20,6 +20,13 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// who created it — the engine may hand back a child view it manages itself.
     var view: NSView { get }
     /// Changes when a new document starts loading, independently of tab identity.
+    ///
+    /// This is **only** the document generation: a same-document navigation (`history.pushState`,
+    /// `replaceState`, a hash change, an SPA route) changes the address without replacing the DOM and
+    /// does not move it. When the question is "is this the page I read?", compare
+    /// ``pageContextIdentity`` instead — the generation *and* the address. `documentVersion` alone is
+    /// right only for "was the document replaced?" (does a handle still address the same DOM, does a
+    /// capture still describe the same nodes).
     var documentVersion: UInt64 { get }
 
     /// Nil means unsupported; a supported state with no dialog means no dialog is pending.
@@ -422,6 +429,43 @@ public protocol EngineTab: AnyObject, Identifiable {
     func endProgrammaticInput()
 
     func close()
+}
+
+/// The identity of a page's **addressable context**: the document generation on screen and the
+/// address it is showing that generation at.
+///
+/// A navigation that loads a new document moves the generation. A same-document navigation —
+/// `history.pushState`, `replaceState`, a hash change, an SPA route — moves only the address, and
+/// ``EngineTab/documentVersion`` cannot see it. Both are a change of context: text a reader took at
+/// `/a` is not the text at `/b`, even though the DOM was never replaced. Comparing this value across
+/// an await is the rule for "the page I read is the page I am acting on"; comparing
+/// `documentVersion` alone is right only when the question is "was the document replaced?" (does a
+/// handle still address the same DOM, does a capture still describe the same nodes).
+///
+/// It is **derived, never stored**. A second counter bumped alongside `documentVersion` would be one
+/// more variable that must agree, which is the class of state this project removes; the address is
+/// already part of the navigation state. `WorkObservationPageFence` reached the same pair
+/// independently for the same reason.
+public struct PageContextIdentity: Sendable, Equatable {
+    public var documentVersion: UInt64
+    /// `nil` when the backend has no address yet (an unloaded tab). Two `nil`s are the same context,
+    /// so this is a value, not an absence of one.
+    public var url: String?
+
+    public init(documentVersion: UInt64, url: String?) {
+        self.documentVersion = documentVersion
+        self.url = url
+    }
+}
+
+extension EngineTab {
+    /// The current context identity, read from the two facts the backend already reports.
+    ///
+    /// Deliberately a computed property: there is no `contextVersion` to keep in step with
+    /// `documentVersion`, so a same-document URL change cannot be forgotten by a bump site.
+    public var pageContextIdentity: PageContextIdentity {
+        PageContextIdentity(documentVersion: documentVersion, url: state.url?.absoluteString)
+    }
 }
 
 /// What a page said about itself, via ``EngineTab/requestPageText(maxBytes:timeout:)``.
