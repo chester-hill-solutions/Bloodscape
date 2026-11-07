@@ -745,11 +745,16 @@ extension WindowRegistry {
         controller(knowingSession: sessionID) ?? keyController ?? controllers.values.first
     }
 
-    /// The controller holding the transport's page-session attachment, then the session's own window.
+    /// The controller that owns the page session's tab, then the session's own window.
+    ///
+    /// The router is shared by every window, so "which router mentions this transport" no longer
+    /// identifies a window — every window's does. The tab names the owner, which is the same rule
+    /// ``pageSessionOwner(identifier:sessionID:)`` uses for a `ps_…` identifier.
     private func pageSessionHome(_ sessionID: String) -> BrowserController? {
-        controllers.values.first {
-            $0.pageSessionRouter.pageSession(forTransport: sessionID) != nil
-        } ?? sessionHome(sessionID)
+        guard let page = controllers.values.lazy.compactMap({
+            $0.pageSessionRouter.pageSession(forTransport: sessionID)
+        }).first else { return sessionHome(sessionID) }
+        return controller(owningItem: page.tabID) ?? sessionHome(sessionID)
     }
 
     private func requireSessionController(_ sessionID: String) throws -> BrowserController {

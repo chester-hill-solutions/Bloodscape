@@ -1674,7 +1674,9 @@ live document bindings and element handles do not restore; no request is automat
 Only a person action resumes a saved thread. Stale revision drafts retain their exact source and
 instruction while runtime submission still refuses a superseded base. The versioned archive is
 bounded to 100 threads/100 requests and 16 MiB encoded, saved atomically, and refuses to overwrite
-corrupt or unsupported originals. Stop saving removes the archive entry and keeps the live thread.
+corrupt or unsupported originals. One archive owner serves every window: a save contributes that
+window's records to the union, and a window that never loaded another's row cannot delete it. Stop
+saving removes the archive entry and keeps the live thread.
 
 Persistent agent authentication is opt-in and uses a distinct named CEF profile. It does not copy
 personal authentication. Website permission decisions are profile/origin scoped and private-site

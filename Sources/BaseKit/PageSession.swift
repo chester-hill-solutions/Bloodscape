@@ -176,6 +176,10 @@ public struct PageSessionArchive: Codable, Sendable, Equatable {
 
 /// Reads and writes the page-session document. A missing file is an empty archive; a corrupt or
 /// future file is refused rather than overwritten.
+///
+/// **Ownership:** this is a whole-file store. It must be written through the one
+/// `SharedPageSessions` value every window uses, never from a per-window copy — a copy that missed a
+/// row another window wrote would delete it on the next save.
 public struct PageSessionStore: Sendable {
     public let url: URL
     public init(url: URL) { self.url = url }

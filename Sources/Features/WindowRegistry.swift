@@ -26,6 +26,11 @@ public final class WindowRegistry {
     public let commandUsageStore: CommandUsageStore?
     public let pageSessionStore: PageSessionStore?
     public let diagnostics: DiagnosticsService?
+    /// The one page-session router and one saved-conversation archive for every window. Created by
+    /// the first controller (the composition root needs the aligned workspace before the registry
+    /// exists) and adopted here so `newWindow` shares instead of reloading a second copy.
+    public private(set) var pageSessions: SharedPageSessions?
+    public private(set) var savedConversations: SharedConversations?
     /// One activity model for every window: there is one agent surface, so there is one session
     /// registry and one pending-question list. The controllers share it rather than each holding a
     /// copy, which is what lets a page session selected for a tab in the second window pass the
@@ -59,7 +64,9 @@ public final class WindowRegistry {
         agentActivity: AgentActivityModel,
         sharedHistory: SharedHistory? = nil,
         sharedDownloads: SharedDownloads? = nil,
-        sharedSettings: SharedSettings? = nil
+        sharedSettings: SharedSettings? = nil,
+        pageSessions: SharedPageSessions? = nil,
+        savedConversations: SharedConversations? = nil
     ) {
         self.document = document
         self.engine = engine
@@ -72,6 +79,8 @@ public final class WindowRegistry {
         self.pageSessionStore = pageSessionStore
         self.diagnostics = diagnostics
         self.agentActivity = agentActivity
+        self.pageSessions = pageSessions
+        self.savedConversations = savedConversations
     }
 
     public var keyController: BrowserController? {
@@ -123,6 +132,10 @@ public final class WindowRegistry {
 
     /// Registers a controller built by the composition root (the first window).
     public func register(_ controller: BrowserController) {
+        // The first controller was built before this registry existed, and it owns the boxes every
+        // later window must share. Adopt them once; a second register must not replace the owner.
+        if pageSessions == nil { pageSessions = controller.sharedPageSessions }
+        if savedConversations == nil { savedConversations = controller.sharedConversations }
         controllers[controller.windowID] = controller
         keyWindowID = controller.windowID
         wire(controller)
@@ -159,7 +172,8 @@ public final class WindowRegistry {
             store: store, conversationStore: conversationStore, commandUsageStore: commandUsageStore,
             pageSessionStore: pageSessionStore, diagnostics: diagnostics,
             agentActivity: agentActivity, sharedHistory: historyStore,
-            sharedDownloads: downloadsStore, sharedSettings: settingsStore
+            sharedDownloads: downloadsStore, sharedSettings: settingsStore,
+            sharedPageSessions: pageSessions, sharedConversations: savedConversations
         )
     }
 

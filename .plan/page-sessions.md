@@ -60,6 +60,9 @@ the agent happened to read.
 - A private/incognito page session is never persisted. The in-memory thread is discarded on close.
 - A page session inherits the tab's profile. A shared context from another profile is refused, not
   copied; cross-profile sharing is a separate decision and is not in this design.
+- **One owner for the whole file.** `SharedPageSessions` holds the one router every window reads and
+  writes. Per-window copies were the audit's `#38`: the window that saved last deleted the rows it
+  had not loaded.
 - Deleting a tab archives its page session with the tab; it does not delete the conversation unless
   the person chooses that.
 

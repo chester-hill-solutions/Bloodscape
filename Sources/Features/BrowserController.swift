@@ -399,7 +399,13 @@ public final class BrowserController {
     /// The durable per-page chats. The router is runtime state; the store persists non-private
     /// sessions. Selecting a tab selects that tab's thread, so the Agent work panel is per-page
     /// without a second chat surface.
-    public internal(set) var pageSessionRouter: PageSessionRouter
+    ///
+    /// It is a computed view over ``sharedPageSessions`` so every window reads and writes one value;
+    /// a per-window copy let one window's whole-file save delete a page chat the other had just made.
+    public internal(set) var pageSessionRouter: PageSessionRouter {
+        get { sharedPageSessions.router }
+        set { sharedPageSessions.replace(newValue) }
+    }
     /// The last failure while reading or writing the page-session archive, so a failed save is
     /// visible rather than a silent loss of chats.
     public internal(set) var pageSessionError: String?
@@ -463,6 +469,13 @@ public final class BrowserController {
     /// controllers really share one source rather than two equal copies.
     public let historyStore: SharedHistory
     public let downloadsStore: SharedDownloads
+
+    /// The one page-session router and one saved-conversation archive for every window.
+    ///
+    /// The first controller is built by the composition root before the registry exists, so the
+    /// registry adopts these two from it in `register(_:)` and hands them to every later window.
+    public let sharedPageSessions: SharedPageSessions
+    public let sharedConversations: SharedConversations
 
     /// The person's visit log. A computed view over ``historyStore`` so every window writes to, and
     /// observes, one value; the private setter is what lets `history.record(…)` write back without
@@ -887,7 +900,9 @@ public final class BrowserController {
         agentActivity: AgentActivityModel? = nil,
         sharedHistory: SharedHistory? = nil,
         sharedDownloads: SharedDownloads? = nil,
-        sharedSettings: SharedSettings? = nil
+        sharedSettings: SharedSettings? = nil,
+        sharedPageSessions: SharedPageSessions? = nil,
+        sharedConversations: SharedConversations? = nil
     ) {
         self.engine = engine
         self.document = document
@@ -905,14 +920,18 @@ public final class BrowserController {
         // registry, one activity log and one pending-question list. A per-window copy would let a
         // session registered by the surface be invisible to the window that owns its tab.
         self.agentActivity = agentActivity ?? AgentActivityModel()
-        self.personTurns = PersonTurnModel(store: conversationStore)
+        let pageSessions = sharedPageSessions ?? {
+            if let pageSessionStore, let archive = try? pageSessionStore.load() {
+                return SharedPageSessions(PageSessionRouter(sessions: archive.sessions))
+            }
+            return SharedPageSessions(PageSessionRouter())
+        }()
+        self.sharedPageSessions = pageSessions
+        let savedConversations = sharedConversations ?? SharedConversations(store: conversationStore)
+        self.sharedConversations = savedConversations
+        self.personTurns = PersonTurnModel(conversations: savedConversations)
         self.pageSessionStore = pageSessionStore
         self.diagnostics = diagnostics
-        if let pageSessionStore, let archive = try? pageSessionStore.load() {
-            self.pageSessionRouter = PageSessionRouter(sessions: archive.sessions)
-        } else {
-            self.pageSessionRouter = PageSessionRouter()
-        }
         self.commandUsageStore = commandUsageStore
         self.commandUsage = commandUsageStore?.load() ?? .empty
         self.defaultProfileID = document.workspace.defaultProfileID
@@ -942,7 +961,9 @@ public final class BrowserController {
         agentActivity: AgentActivityModel? = nil,
         sharedHistory: SharedHistory? = nil,
         sharedDownloads: SharedDownloads? = nil,
-        sharedSettings: SharedSettings? = nil
+        sharedSettings: SharedSettings? = nil,
+        sharedPageSessions: SharedPageSessions? = nil,
+        sharedConversations: SharedConversations? = nil
     ) {
         self.init(
             engine: engine, document: WorkspaceDocument(workspace), windowID: windowID,
@@ -950,7 +971,8 @@ public final class BrowserController {
             conversationStore: conversationStore, commandUsageStore: commandUsageStore,
             pageSessionStore: pageSessionStore, diagnostics: diagnostics, agentActivity: agentActivity,
             sharedHistory: sharedHistory, sharedDownloads: sharedDownloads,
-            sharedSettings: sharedSettings
+            sharedSettings: sharedSettings, sharedPageSessions: sharedPageSessions,
+            sharedConversations: sharedConversations
         )
     }
 
