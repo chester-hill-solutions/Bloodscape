@@ -662,6 +662,24 @@ public enum ToolCatalog {
     public static let all: [ToolDescriptor] =
         (readOnly + acting + cooperation + pageActions + personTurns).filter { !unimplemented.contains($0.name) }
 
+    /// What a connection may be **offered**, which for a reader is less than what exists.
+    ///
+    /// `tools/list` is a promise, not a menu. The enforcement already refuses any tool whose
+    /// capability is mutating when the connection is read-only, so advertising those tools spends a
+    /// caller's context on verbs that can only fail, and — worse — tells a client that trusts the
+    /// catalogue that the session can do more than it can.
+    ///
+    /// Derived from the policy table rather than listed here, for the same reason the annotations are:
+    /// two lists of the same fact drift, and the drift shows up as a tool that is advertised and then
+    /// refused. An unmapped tool is not advertised, because nobody has said what it needs.
+    public static func advertised(readOnly: Bool) -> [ToolDescriptor] {
+        guard readOnly else { return all }
+        return all.filter { tool in
+            guard let capability = PolicyEngine.capability(forTool: tool.name) else { return false }
+            return !SessionGrant.mutating.contains(capability)
+        }
+    }
+
     /// Tools that take no arguments, for tests and for the `capabilities` tool.
     ///
     /// Derived from the schema rather than from a hand-kept name list, so the two cannot drift:

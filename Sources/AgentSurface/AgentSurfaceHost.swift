@@ -688,7 +688,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let sessionID = AgentSessionRegistry.mintID()
         // A fresh server per connection: it holds no session state beyond the channel, so this
         // avoids inventing re-attach semantics for something that has nothing to re-attach.
-        let server = MCPServer(identity: identity, tools: ToolCatalog.all) { [weak self] name, arguments in
+        let server = MCPServer(identity: identity, tools: ToolCatalog.advertised(readOnly: readOnly)) { [weak self] name, arguments in
             try self?.call(
                 name, arguments: arguments, transport: .stdio, sessionID: sessionID,
                 requiresInitializedSession: true, readOnly: readOnly
