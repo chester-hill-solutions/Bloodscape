@@ -16,7 +16,12 @@ import Darwin
 /// something weaker than it appears to: it would still pass if the listener bound the wrong
 /// interface, if `Content-Length` were computed wrongly, or if the parser never saw the bytes.
 /// Everything below writes bytes at `127.0.0.1` and reads what comes back.
-@Suite("Loopback HTTP transport")
+/// **Serialized on purpose.** These tests block a cooperative-pool thread on a real socket
+/// (`poll`/`recv`, up to the 15-second frame budget). Run concurrently, four of them can occupy
+/// every pool thread on a 4-core CI runner, and the continuations that `Task.sleep`-based
+/// `@MainActor` tests are waiting on never get a thread — the cluster `#43` kept rerunning away.
+/// One blocking socket test at a time leaves the rest of the pool free.
+@Suite("Loopback HTTP transport", .serialized)
 struct LoopbackHTTPTransportTests {
 
     /// The token these tests authenticate with. A literal rather than a minted one, because the
