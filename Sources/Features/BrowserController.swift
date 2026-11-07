@@ -450,8 +450,54 @@ public final class BrowserController {
     /// Bumped when an engine tab's pending native surfaces change. The value is not interesting; it
     /// exists so SwiftUI re-renders a surface list that lives on the engine side of the seam.
     public private(set) var nativeSurfaceRevision = 0
-    private var keptAgentTabs: Set<SidebarItemID> = []
-    private var personControlledAgentTabs: Set<SidebarItemID> = []
+    /// The one ownership value per tab (`#8`). `personal` is the absence of an entry; a lent tab is
+    /// derived from `cooperation.sharedTabs`, which owns the origin and fresh-read state.
+    private var tabAuthorities: [SidebarItemID: TabAuthority] = [:]
+
+    /// The **one** reader of a tab's ownership (`#8`).
+    ///
+    /// Stored states win over the lent view: `keepAgentTab` and `takeOverTab` mark an agent-space tab
+    /// locally, and a lent tab normally has no local entry at all because `shareTab` clears it. A
+    /// lent record is derived from `cooperation.sharedTabs` so its origin, control and fresh-read
+    /// state have exactly one owner.
+    public func tabAuthority(for itemID: SidebarItemID) -> TabAuthority {
+        if let stored = tabAuthorities[itemID] { return stored }
+        if let shared = cooperation.sharedTabs[itemID] {
+            return TabAuthority(state: .lent(
+                sessionID: shared.sessionID,
+                control: shared.control == .agent ? .agent : .person,
+                origin: shared.origin,
+                needsFreshRead: shared.needsFreshRead,
+                handbackNote: shared.handbackNote
+            ))
+        }
+        return TabAuthority(state: isInAgentSpace(itemID) ? .unclaimed : .personal)
+    }
+
+    private func setAuthority(
+        _ state: TabAuthority.State, note: TabAuthority.HandbackNote? = nil,
+        for itemID: SidebarItemID
+    ) {
+        if case .personal = state {
+            tabAuthorities[itemID] = nil
+        } else {
+            tabAuthorities[itemID] = TabAuthority(state: state, handbackNote: note)
+        }
+    }
+
+    private func clearAuthority(for itemID: SidebarItemID) {
+        tabAuthorities[itemID] = nil
+    }
+
+    /// Whether an agent currently controls this tab in a way that permits acting.
+    private func agentControlsTab(_ itemID: SidebarItemID) -> Bool {
+        switch tabAuthority(for: itemID).state {
+        case .agentOwned: true
+        case .unclaimed: isInAgentSpace(itemID)
+        case .lent(_, .agent, _, _, _): true
+        case .personal, .claimedByPerson, .kept, .lent(_, .person, _, _, _): false
+        }
+    }
 
     /// The tab whose handover the person has asked for and not yet confirmed.
     ///
@@ -848,24 +894,6 @@ public final class BrowserController {
     private var handleFrames: [String: String] = [:]
     private var itemByTab: [EngineTabID: SidebarItemID] = [:]
 
-    /// Which agent session opened each tab, **in memory**.
-    ///
-    /// Deliberately not persisted: a session id names a live connection, and a relaunch cannot
-    /// resurrect it. The map is the whole of "who owns this tab" for reclaim, so an entry is dropped
-    /// as soon as its tab closes.
-    private var agentTabSessions: [SidebarItemID: String] = [:]
-
-    /// The person's optional note from the last handback of an agent-space tab, keyed by tab.
-    ///
-    /// Shared tabs carry their note on ``CooperationModel/SharedTab``; agent-space tabs have no share
-    /// to hang it from, so the controller holds it here. Both paths surface through
-    /// `get_cooperation`, which is what the agent pulls after a handoff. The session is retained so
-    /// one connected agent cannot read a note the person addressed to another.
-    private struct AgentTabHandbackNote {
-        var sessionID: String?
-        var text: String
-    }
-    private var agentTabHandbackNotes: [SidebarItemID: AgentTabHandbackNote] = [:]
 
     /// Tabs this session closed, most recent last — the material for `restore_last_closed`.
     ///
@@ -2213,7 +2241,7 @@ public final class BrowserController {
         let closingHost = closing.flatMap(profileHosting)
         // The tab is gone, so its reclaim attribution is too: a stale entry would make a later
         // reclaim try to close an id that no longer names anything.
-        if let closing { agentTabSessions[closing] = nil }
+        if let closing { clearAuthority(for: closing) }
 
         // The browser goes with the pane. Undo re-creates it from the stored address rather than
         // resurrecting a torn-down one, which is why `ClosePaneEdit.revert` clears the handle.
@@ -3077,15 +3105,16 @@ extension BrowserController {
 extension BrowserController {
     public func cooperationLabel(for itemID: SidebarItemID) -> String {
         if cooperation.isPaused { return "Agents paused" }
-        if let shared = cooperation.sharedTabs[itemID] { return shared.control == .agent ? "Agent controls" : "You control" }
-        if keptAgentTabs.contains(itemID) { return "You control" }
-        if agentTabSessions[itemID] != nil { return "Agent controls" }
-        return isInAgentSpace(itemID) ? "Agent profile" : "Personal profile"
+        switch tabAuthority(for: itemID).state {
+        case .lent(_, .agent, _, _, _), .agentOwned: return "Agent controls"
+        case .lent(_, .person, _, _, _), .claimedByPerson, .kept: return "You control"
+        case .unclaimed, .personal: return isInAgentSpace(itemID) ? "Agent profile" : "Personal profile"
+        }
     }
 
     public func pauseAgents() {
         cooperation.pause()
-        agentTabHandbackNotes.removeAll()
+        for itemID in tabAuthorities.keys { tabAuthorities[itemID]?.handbackNote = nil }
         for tab in tabsByItem.values { tab.endProgrammaticInput() }
         clearAgentCursor()
         cooperationMessage = "Agent access paused. You control your tabs."
@@ -3105,10 +3134,9 @@ extension BrowserController {
         }
         do {
             try cooperation.share(itemID: itemID, sessionID: sessionID, profileID: profile, url: url, goal: goal)
-            agentTabHandbackNotes[itemID] = nil
+            // The lent record is the authority now; a local claim or keep would mask it.
+            clearAuthority(for: itemID)
             tabsByItem[itemID]?.endProgrammaticInput()
-            personControlledAgentTabs.remove(itemID)
-            if isInAgentSpace(itemID) { agentTabSessions[itemID] = sessionID }
             ensureTab(for: itemID)
             cooperationMessage = "This tab is shared. The agent must read it before making changes."
         } catch { cooperationMessage = String(describing: error) }
@@ -3116,9 +3144,11 @@ extension BrowserController {
 
     /// Whether an agent currently holds authority on this tab.
     public func isAgentDriven(_ itemID: SidebarItemID) -> Bool {
-        if cooperation.sharedTabs[itemID] != nil { return true }
-        guard isInAgentSpace(itemID), !personControlledAgentTabs.contains(itemID) else { return false }
-        return !agentActivity.sessions.isEmpty
+        switch tabAuthority(for: itemID).state {
+        case .lent(_, .agent, _, _, _), .agentOwned: return true
+        case .unclaimed: return isInAgentSpace(itemID) && !agentActivity.sessions.isEmpty
+        case .personal, .claimedByPerson, .kept, .lent(_, .person, _, _, _): return false
+        }
     }
 
     public func requestTakeover(of itemID: SidebarItemID) {
@@ -3142,12 +3172,13 @@ extension BrowserController {
 
     public func takeOverTab(_ itemID: SidebarItemID) {
         pendingTakeoverItemID = nil
-        agentTabHandbackNotes[itemID] = nil
         tabsByItem[itemID]?.endProgrammaticInput()
         cooperation.takeOver(itemID)
         if isInAgentSpace(itemID) {
-            personControlledAgentTabs.insert(itemID)
-            keptAgentTabs.insert(itemID)
+            // A shared agent-space tab keeps its share for origin and generation, but the local
+            // claim wins so the label, denial and reclaim all read "the person holds it".
+            let owner = tabAuthority(for: itemID).sessionID
+            setAuthority(.claimedByPerson(sessionID: owner), for: itemID)
         }
         clearAgentCursor()
     }
@@ -3170,7 +3201,8 @@ extension BrowserController {
         do {
             let bounded = CooperationModel.boundedNote(note)
             try cooperation.resume(itemID, url: live(itemID).url ?? item(itemID)?.url, note: bounded)
-            personControlledAgentTabs.remove(itemID)
+            // The agent gets it back: any local claim or keep must stop masking the share.
+            clearAuthority(for: itemID)
             answerPendingHandbackRequest(itemID: itemID, sessionID: shared.sessionID, note: bounded)
             cooperationMessage = bounded.isEmpty
                 ? "Handed back. The agent must read your latest changes first."
@@ -3180,11 +3212,9 @@ extension BrowserController {
 
     public func stopSharingTab(_ itemID: SidebarItemID) {
         pendingTakeoverItemID = nil
-        agentTabHandbackNotes[itemID] = nil
         tabsByItem[itemID]?.endProgrammaticInput()
         if isInAgentSpace(itemID) {
-            personControlledAgentTabs.insert(itemID)
-            keptAgentTabs.insert(itemID)
+            setAuthority(.claimedByPerson(sessionID: tabAuthority(for: itemID).sessionID), for: itemID)
         }
         cooperation.revoke(itemID)
         clearAgentCursor()
@@ -3197,17 +3227,21 @@ extension BrowserController {
     public var agentHeldTabs: [SidebarItemID] {
         workspace.allItems
             .filter { isInAgentSpace($0.id) && cooperation.sharedTabs[$0.id] == nil }
-            .filter { personControlledAgentTabs.contains($0.id) || keptAgentTabs.contains($0.id) }
+            .filter {
+                switch tabAuthority(for: $0.id).state {
+                case .claimedByPerson, .kept: true
+                case .personal, .unclaimed, .agentOwned, .lent: false
+                }
+            }
             .map(\.id)
     }
 
     /// Hand an agent-space tab back to the agent after the person took control of it.
     ///
-    /// `personInteracted(with:)` inserts the tab into **both** `personControlledAgentTabs` and
-    /// `keptAgentTabs`, and each of those denies the agent on its own at `agentAuthorizeOperation`.
-    /// Until this existed nothing removed either, so a single click — a click the person made to
-    /// *look* at the page — disabled the agent on its own tab for the rest of the session. That is
-    /// the deadlock this method is the answer to.
+    /// `personInteracted(with:)` marks the tab ``TabAuthority/State/claimedByPerson(sessionID:)``,
+    /// which denies the agent at `agentAuthorizeOperation`. Until this method existed nothing cleared
+    /// that claim, so a single click — a click the person made to *look* at the page — disabled the
+    /// agent on its own tab for the rest of the session. That is the deadlock this method answers.
     ///
     /// It is deliberately person-only. The property the takeover tests protect is that an agent
     /// cannot undo a takeover by asking for authority, and nothing here is reachable from the agent
@@ -3220,14 +3254,13 @@ extension BrowserController {
     public func handAgentTabBack(_ itemID: SidebarItemID, note: String) {
         guard isInAgentSpace(itemID), cooperation.sharedTabs[itemID] == nil else { return }
         let bounded = CooperationModel.boundedNote(note)
-        let owner = agentTabSessions[itemID]
+        let owner = tabAuthority(for: itemID).sessionID
         tabsByItem[itemID]?.endProgrammaticInput()
-        personControlledAgentTabs.remove(itemID)
-        keptAgentTabs.remove(itemID)
         // The agent acted on a page the person may have changed, so its next operation starts from a
         // clean session rather than an attribution it inherited from before the takeover.
-        agentTabSessions[itemID] = nil
-        agentTabHandbackNotes[itemID] = bounded.isEmpty ? nil : AgentTabHandbackNote(sessionID: owner, text: bounded)
+        setAuthority(.unclaimed,
+                     note: bounded.isEmpty ? nil : TabAuthority.HandbackNote(sessionID: owner, text: bounded),
+                     for: itemID)
         answerPendingHandbackRequest(itemID: itemID, sessionID: owner, note: bounded)
         clearAgentCursor()
         cooperationMessage = bounded.isEmpty ? "Handed back to the agent." : "Handed back with your note."
@@ -3262,9 +3295,10 @@ extension BrowserController {
             return HandbackTarget(itemID: itemID, sessionID: shared.sessionID,
                 agentName: agentSessionName(for: shared.sessionID), pendingQuestion: pending?.prompt)
         }
-        guard isInAgentSpace(itemID), cooperation.sharedTabs[itemID] == nil,
-              personControlledAgentTabs.contains(itemID) || keptAgentTabs.contains(itemID) else { return nil }
-        let sessionID = agentTabSessions[itemID] ?? agentActivity.sessions.first?.id
+        guard isInAgentSpace(itemID), cooperation.sharedTabs[itemID] == nil else { return nil }
+        let authority = tabAuthority(for: itemID)
+        guard authority.isPersonHeld else { return nil }
+        let sessionID = authority.sessionID ?? agentActivity.sessions.first?.id
         let pending = agentActivity.pendingRequests.first {
             $0.tabID == itemID && (sessionID == nil || $0.sessionID == sessionID)
         }
@@ -3299,10 +3333,10 @@ extension BrowserController {
 
     public func keepAgentTab(_ itemID: SidebarItemID) {
         guard workspace.item(itemID) != nil else { return }
-        agentTabHandbackNotes[itemID] = nil
         tabsByItem[itemID]?.endProgrammaticInput()
-        keptAgentTabs.insert(itemID)
-        agentTabSessions[itemID] = nil
+        // Kept wins over a share for authority; the share record still supplies the origin and
+        // generation, and `resumeSharedTab` clears this state if the person hands it back.
+        setAuthority(.kept(sessionID: nil), for: itemID)
         cooperation.takeOver(itemID)
         cooperationMessage = "Tab kept. It will stay when the agent disconnects."
     }
@@ -3320,9 +3354,8 @@ extension BrowserController {
             // separately. It was also redundant — claiming the tab already denies the agent here
             // and ends its programmatic input in this pane. Global pause should stay a deliberate
             // act, made with the pause control.
-            agentTabHandbackNotes[itemID] = nil
-            personControlledAgentTabs.insert(itemID)
-            keptAgentTabs.insert(itemID)
+            let owner = tabAuthority(for: itemID).sessionID
+            setAuthority(.claimedByPerson(sessionID: owner), for: itemID)
         }
     }
 
@@ -3348,12 +3381,14 @@ extension BrowserController {
         if let context = AgentOperationContext.current {
             try cooperation.validate(context, itemID: itemID,
                 url: itemID.flatMap { live($0).url ?? item($0)?.url }, writing: writing)
-            if let itemID, let owner = agentTabSessions[itemID], owner != context.sessionID {
-                throw CooperationError.foreignSession
-            }
-            if let itemID, (keptAgentTabs.contains(itemID) || personControlledAgentTabs.contains(itemID)),
-               cooperation.sharedTabs[itemID] == nil {
-                throw CooperationError.takenOver
+            if let itemID {
+                let authority = tabAuthority(for: itemID)
+                if authority.isPersonHeld, cooperation.sharedTabs[itemID] == nil {
+                    throw CooperationError.takenOver
+                }
+                if let owner = authority.sessionID, owner != context.sessionID {
+                    throw CooperationError.foreignSession
+                }
             }
         } else if cooperation.isPaused { throw CooperationError.paused }
         if !allowSurface, let itemID, isAgentAccessible(itemID), let surface = blockingSurface(itemID) {
@@ -3456,12 +3491,17 @@ extension BrowserController: AgentCooperationAuthorizing {
         let writing = ["navigate", "click", "click_at", "type_text", "fill", "set_field", "press_key",
                        "select_option", "handle_dialog", "scroll", "close_tab", "pin_tab", "move_tab"].contains(tool)
         if let itemID {
+            let authority = tabAuthority(for: itemID)
             try cooperation.validate(context, itemID: itemID, url: live(itemID).url ?? item(itemID)?.url,
                 writing: writing)
-            if let owner = agentTabSessions[itemID], owner != sessionID { throw CooperationError.foreignSession }
-            if (keptAgentTabs.contains(itemID) || personControlledAgentTabs.contains(itemID)), shared == nil { throw CooperationError.takenOver }
-            if shared == nil, isInAgentSpace(itemID), agentTabSessions[itemID] == nil, writing {
-                agentTabSessions[itemID] = sessionID
+            if authority.isPersonHeld, shared == nil { throw CooperationError.takenOver }
+            if let owner = authority.sessionID, owner != sessionID {
+                throw CooperationError.foreignSession
+            }
+            // A write claims an unclaimed agent-space tab. The page's tab outlives the shell command,
+            // so this is the only place attribution is created lazily.
+            if shared == nil, isInAgentSpace(itemID), writing, case .unclaimed = authority.state {
+                setAuthority(.agentOwned(sessionID: sessionID), note: authority.handbackNote, for: itemID)
             }
         }
         return context
@@ -3479,43 +3519,56 @@ extension BrowserController: AgentCooperationAuthorizing {
     }
 
     private func tabAuthority(_ itemID: SidebarItemID, sessionID: String) -> TabAuthoritySnapshot {
+        let authority = tabAuthority(for: itemID)
         var state: TabAuthoritySnapshot.State
         var reason: String
         var canRead = true
-        let shared = cooperation.sharedTabs[itemID]
-        let needsFreshRead = shared?.needsFreshRead ?? false
-        if let shared, shared.sessionID != sessionID {
-            state = .otherSession
-            reason = agentActivity.sessions.contains(where: { $0.id == shared.sessionID })
-                ? "shared_with_other_session" : "sharing_session_ended"
-            canRead = false
-        } else if let shared, CooperationModel.origin(of: live(itemID).url ?? item(itemID)?.url) != shared.origin {
-            state = .person; reason = "origin_changed"; canRead = false
-        } else if shared?.control == .person || personControlledAgentTabs.contains(itemID) {
-            state = .person; reason = "person_takeover"; canRead = false
-        } else if keptAgentTabs.contains(itemID), shared == nil {
-            state = .person; reason = "result_kept"; canRead = false
-        } else if shared != nil {
-            state = .shared; reason = needsFreshRead ? "fresh_read_required" : "shared_with_session"
-        } else if let owner = agentTabSessions[itemID] {
+        var needsFreshRead = false
+        switch authority.state {
+        case .lent(let session, let control, let origin, let fresh, _):
+            needsFreshRead = fresh
+            if session != sessionID {
+                state = .otherSession
+                reason = agentActivity.sessions.contains(where: { $0.id == session })
+                    ? "shared_with_other_session" : "sharing_session_ended"
+                canRead = false
+            } else if CooperationModel.origin(of: live(itemID).url ?? item(itemID)?.url) != origin {
+                state = .person; reason = "origin_changed"; canRead = false
+            } else if control == .person {
+                state = .person; reason = "person_takeover"; canRead = false
+            } else {
+                state = .shared; reason = fresh ? "fresh_read_required" : "shared_with_session"
+            }
+        case .agentOwned(let owner):
             state = owner == sessionID ? .owned : .otherSession
             reason = owner == sessionID ? "session_owned" : "owned_by_other_session"
             canRead = owner == sessionID
-        } else {
+        case .kept:
+            state = .person; reason = "result_kept"; canRead = false
+        case .claimedByPerson:
+            state = .person; reason = "person_takeover"; canRead = false
+        case .personal, .unclaimed:
             state = .unclaimed; reason = "available_agent_tab"
         }
         if cooperation.isPaused { reason = "paused"; canRead = false }
-        let heldNote = agentTabHandbackNotes[itemID].flatMap {
-            $0.sessionID == nil || $0.sessionID == sessionID ? $0.text : nil
+        let handbackNote: String?
+        if case .lent(_, _, _, _, let lentNote) = authority.state {
+            handbackNote = lentNote.isEmpty ? nil : lentNote
+        } else if let note = authority.handbackNote, note.sessionID == nil || note.sessionID == sessionID {
+            handbackNote = note.text
+        } else {
+            handbackNote = nil
         }
-        let handbackNote = shared.map { $0.handbackNote.isEmpty ? nil : $0.handbackNote } ?? heldNote
         return TabAuthoritySnapshot(state: state, reason: reason, canRead: canRead,
             canWrite: canRead && !needsFreshRead, needsFreshRead: needsFreshRead,
             handbackNote: handbackNote)
     }
 
     public func agentCooperationSessionEnded(sessionID: String) {
-        let affected = Set(agentTabSessions.filter { $0.value == sessionID }.map(\.key))
+        let affected = Set(tabAuthorities.filter {
+            if case .agentOwned(let owner) = $0.value.state { return owner == sessionID }
+            return false
+        }.map(\.key))
             .union(cooperation.sharedTabs.values.filter { $0.sessionID == sessionID }.map(\.itemID))
         for itemID in affected { tabsByItem[itemID]?.endProgrammaticInput() }
         cooperation.sessionEnded(sessionID)
@@ -3548,7 +3601,7 @@ extension BrowserController: AgentWorkManaging {
             guard (shared?.sessionID == sessionID) || isInAgentSpace(tabID) else {
                 throw CooperationError.foreignSession
             }
-            if let owner = agentTabSessions[tabID], owner != sessionID {
+            if let owner = tabAuthority(for: tabID).sessionID, owner != sessionID {
                 throw CooperationError.foreignSession
             }
         }
@@ -3561,7 +3614,7 @@ extension BrowserController: AgentWorkManaging {
     /// is what does; a claim about finished work is not a control transfer.
     ///
     /// This used to `endProgrammaticInput`, `cooperation.takeOver` and insert every submitted tab into
-    /// `keptAgentTabs`. The last was the real effect on an agent-space tab, and it made a metadata
+    /// the kept set. The last was the real effect on an agent-space tab, and it made a metadata
     /// verb silently remove write authority for the rest of the session; after `changesRequested` the
     /// agent could not make the revision the person had just asked for. Kept as the one place both
     /// submission paths pass through, so the rule has a name rather than being an absence.
@@ -3718,7 +3771,7 @@ extension BrowserController: EngineTabDelegate {
 
     public func engineTab(_ tab: any EngineTab, didRequestNewTab request: EngineNewTabRequest) -> Bool {
         guard let itemID = itemByTab[tab.id], let source = workspace.spaceContaining(item: itemID) else { return false }
-        if (workspace.profile(source.profileID)?.isAgentProfile == true && !personControlledAgentTabs.contains(itemID)) || cooperation.sharedTabs[itemID]?.control == .agent {
+        if agentControlsTab(itemID) {
             return false
         }
         openTab(url: request.url, spaceID: source.id)
@@ -3734,7 +3787,7 @@ extension BrowserController: EngineTabDelegate {
               origin == CooperationModel.origin(of: tab.state.url),
               let itemID = itemByTab[tab.id] else { return .deny }
         guard let profile = workspace.profile(tab.profileID) else { return .deny }
-        if (profile.isAgentProfile && !personControlledAgentTabs.contains(itemID)) || cooperation.sharedTabs[itemID]?.control == .agent { return .deny }
+        if agentControlsTab(itemID) { return .deny }
         let isPrivate = profile.isIncognito && !profile.isAgentProfile
         let profileKey = isPrivate ? "private:" + profile.id.rawValue : "profile:" + profile.storageID
         let key = profileKey + "|" + origin + "|" + request.permission.rawValue
@@ -3826,7 +3879,7 @@ extension BrowserController: EngineTabDelegate {
     /// first.
     public func engineTab(_ tab: any EngineTab, decideDownload download: EngineDownload) -> EngineDownloadDecision {
         guard let itemID = itemByTab[tab.id], let source = workspace.spaceContaining(item: itemID) else { return .deny }
-        if (workspace.profile(source.profileID)?.isAgentProfile == true && !personControlledAgentTabs.contains(itemID)) || cooperation.sharedTabs[itemID]?.control == .agent {
+        if agentControlsTab(itemID) {
             note("Take over this tab to download the file yourself")
             return .deny
         }
@@ -4319,7 +4372,7 @@ extension BrowserController: AgentActionPerforming {
     /// report a failure for a tab that exists; the item simply carries no attribution.
     public func agentAttributeTab(_ itemID: SidebarItemID, toSession sessionID: String) {
         guard isInAgentSpace(itemID) else { return }
-        agentTabSessions[itemID] = sessionID
+        setAuthority(.agentOwned(sessionID: sessionID), for: itemID)
     }
 
     /// A transport ended. Its page-session attachments end with it; the tabs it opened do not.
@@ -4330,8 +4383,21 @@ extension BrowserController: AgentActionPerforming {
     /// Nothing is closed and nothing is archived; the person's close still takes the normal path.
     public func agentDetachSession(sessionID: String) {
         pageSessionRouter.detach(transportID: sessionID)
-        for itemID in agentTabSessions.filter({ $0.value == sessionID }).map(\.key) {
-            agentTabSessions[itemID] = nil
+        for (itemID, authority) in tabAuthorities {
+            guard authority.sessionID == sessionID else { continue }
+            // The page owns the tab, not the shell command: an owned tab becomes available to the
+            // next session rather than closed or forgotten. A kept or claimed tab keeps its state;
+            // only the dead session id is dropped, so `get_cooperation` cannot name a gone agent.
+            switch authority.state {
+            case .agentOwned:
+                setAuthority(.unclaimed, note: authority.handbackNote, for: itemID)
+            case .claimedByPerson:
+                setAuthority(.claimedByPerson(sessionID: nil), note: authority.handbackNote, for: itemID)
+            case .kept:
+                setAuthority(.kept(sessionID: nil), note: authority.handbackNote, for: itemID)
+            case .personal, .unclaimed, .lent:
+                continue
+            }
         }
     }
 
@@ -4348,15 +4414,24 @@ extension BrowserController: AgentActionPerforming {
     /// nothing is lost — reclaim can take it later, when it is not on screen.
 
     public func agentReclaimTabs(sessionID: String) {
-        let itemIDs = agentTabSessions.filter { $0.value == sessionID }.map(\.key)
+        var itemIDs = tabAuthorities.filter {
+            if case .agentOwned(let owner) = $0.value.state { return owner == sessionID }
+            return false
+        }.map(\.key)
+        // A tab the session opened and the person lent to it is still the session's tab. A lent
+        // **personal** tab is not: the person's own page is never closed by ending a session.
+        itemIDs += cooperation.sharedTabs.values.filter {
+            $0.sessionID == sessionID && isInAgentSpace($0.itemID)
+        }.map(\.itemID)
         var reclaimed = 0
         var leftOnScreen = 0
         var leftLastTab = 0
         var leftWithPerson = 0
         for itemID in itemIDs {
             tabsByItem[itemID]?.endProgrammaticInput()
-            if keptAgentTabs.contains(itemID) {
-                agentTabSessions[itemID] = nil
+            let authority = tabAuthority(for: itemID)
+            if authority.isPersonHeld || authority.survivesSessionEnd {
+                clearAuthority(for: itemID)
                 leftWithPerson += 1
                 continue
             }
@@ -4365,7 +4440,7 @@ extension BrowserController: AgentActionPerforming {
             else {
                 // The item no longer names anything: it was closed by some path, and that path
                 // already cleared the attribution. Dropping the stale entry is all that is left.
-                agentTabSessions[itemID] = nil
+                clearAuthority(for: itemID)
                 continue
             }
 
@@ -4386,7 +4461,7 @@ extension BrowserController: AgentActionPerforming {
             // Cleared before the close, matching the previous behaviour: the skip checks above are
             // the only reasons a reclaim declines, so by here the close is going to happen (and
             // `closePane` clears the same entry again for the tab it actually closes).
-            agentTabSessions[itemID] = nil
+            clearAuthority(for: itemID)
             let existed = workspace.item(itemID) != nil
             closePane(paneID: pane.id, enforcingLastPaneRule: enforcement, origin: .agent)
             if existed, workspace.item(itemID) == nil { reclaimed += 1 }
