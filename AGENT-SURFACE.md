@@ -695,9 +695,23 @@ a guessed point.
   consent, so an agent cannot script the user's banking tab.
 
 **Capability model.** Each MCP session gets a scoped grant, e.g.
-`read:sidebar, read:page, act:tabs(own), act:spaces, net:local` — requested up front,
-surfaced to the user in plain language, and recorded. The `capabilities` tool lets the agent
-introspect its own limits instead of failing mysteriously.
+`read:sidebar, read:page, act:tabs(own), act:page, ask:user` — requested up front, surfaced to the
+user in plain language, and recorded. The `capabilities` tool lets the agent introspect its own
+limits instead of failing mysteriously.
+
+Only capabilities that a **reachable call reads** are in the grant vocabulary. The removed
+`act:tabs(any)`, `act:spaces`, `download` and `net:local` names gated nothing, so approving one
+changed what the person was told and no behaviour; they are gone rather than advertised. Two names
+remain as **refusal labels, not approvals**: `act:profile` explains why a cross-profile call is
+refused (the binding is not purchasable), and `execute:javascript` names the execution authority the
+surface does not offer when it rejects an unsafe scheme. `request_permission` refuses both rather than
+showing a card for an authority that would change nothing.
+
+The grant admits **tools**. Reach is a second layer and can only narrow what an admitted tool may
+touch: the session's profile binding, the agent space, the tabs the session opened, and a person's
+current control of a shared tab. A grant never widens reach and reach never widens a grant; when the
+two disagree, the narrower answer wins. `capabilities` reports only the grant, and reports only the
+names that are actually admitted.
 
 ## 7. Transport and exposure — putting it on a port
 
