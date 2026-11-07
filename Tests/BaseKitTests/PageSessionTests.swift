@@ -189,4 +189,101 @@ struct PageSessionTests {
         #expect(context.isStale)
         #expect(context.text == "old text")
     }
+
+    @Test("the router evicts the coldest persistable session at the archive bound")
+    func routerEvictsColdest() {
+        let now = Date()
+        let cold = session(conversation: "cold")
+        var coldSession = cold
+        coldSession.lastActiveAt = now.addingTimeInterval(-30)
+        let warm = session(conversation: "warm")
+        var warmSession = warm
+        warmSession.lastActiveAt = now.addingTimeInterval(-10)
+        let newest = session(conversation: "newest")
+        var newestSession = newest
+        newestSession.lastActiveAt = now
+
+        var router = PageSessionRouter(sessions: [coldSession, warmSession, newestSession])
+        let dropped = router.trimToMaximum(2)
+
+        #expect(dropped == [cold.id], "the least-recently-active session goes first")
+        #expect(router.sessions.map(\.conversationID) == ["warm", "newest"])
+    }
+
+    @Test("eviction never drops a live chat while an unattached one exists")
+    func evictionKeepsAttachedSessions() throws {
+        let now = Date()
+        let live = session(conversation: "live")
+        var liveSession = live
+        liveSession.lastActiveAt = now.addingTimeInterval(-600)
+        let idle = session(conversation: "idle")
+        var idleSession = idle
+        idleSession.lastActiveAt = now
+
+        var router = PageSessionRouter(sessions: [liveSession, idleSession])
+        try router.attach(transportID: "as_live", to: live.id)
+
+        let dropped = router.trimToMaximum(1)
+
+        #expect(dropped == [idle.id], "a session someone is attached to is kept even when it is colder")
+        #expect(router.sessions.map(\.conversationID) == ["live"])
+        #expect(router.pageSession(forTransport: "as_live")?.id == live.id)
+    }
+
+    @Test("dropping a page clears the transport map that named it")
+    func evictionClearsTransportMap() throws {
+        let now = Date()
+        let first = session(conversation: "first")
+        var firstSession = first
+        firstSession.lastActiveAt = now.addingTimeInterval(-60)
+        let second = session(conversation: "second")
+        var secondSession = second
+        secondSession.lastActiveAt = now
+
+        var router = PageSessionRouter(sessions: [firstSession, secondSession])
+        try router.attach(transportID: "as_first", to: first.id)
+        try router.attach(transportID: "as_second", to: second.id)
+
+        // Both are attached, so the cap forces the colder one out; the map must not keep naming it.
+        let dropped = router.trimToMaximum(1)
+
+        #expect(dropped == [first.id])
+        #expect(router.pageSession(forTransport: "as_first") == nil)
+        #expect(router.canRead(first.id, transportID: "as_first") == false)
+        #expect(router.pageSession(forTransport: "as_second")?.id == second.id)
+    }
+
+    @Test("the chat the person is looking at is never evicted")
+    func evictionKeepsTheOpenChat() {
+        let now = Date()
+        let looking = session(conversation: "looking")
+        var lookingSession = looking
+        lookingSession.lastActiveAt = now.addingTimeInterval(-600)
+        let idle = session(conversation: "idle")
+        var idleSession = idle
+        idleSession.lastActiveAt = now
+
+        var router = PageSessionRouter(sessions: [lookingSession, idleSession])
+        let dropped = router.trimToMaximum(1, keeping: looking.id)
+
+        #expect(dropped == [idle.id], "the open chat is kept even though it is the coldest")
+        #expect(router.sessions.contains { $0.id == looking.id })
+    }
+
+    @Test("private sessions neither count against the bound nor get evicted")
+    func evictionIgnoresPrivateSessions() {
+        let now = Date()
+        let privatePage = session(conversation: "private", private: true)
+        var privateSession = privatePage
+        privateSession.lastActiveAt = now.addingTimeInterval(-600)
+        let publicPage = session(conversation: "public")
+        var publicSession = publicPage
+        publicSession.lastActiveAt = now
+
+        var router = PageSessionRouter(sessions: [privateSession, publicSession])
+        let dropped = router.trimToMaximum(1)
+
+        #expect(dropped.isEmpty, "one persistable session is within the bound")
+        #expect(router.sessions.count == 2)
+    }
 }

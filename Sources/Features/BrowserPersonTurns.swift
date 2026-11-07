@@ -261,6 +261,15 @@ extension BrowserController {
 
     func persistPageSessions() {
         guard let pageSessionStore else { return }
+        // The archive is bounded; the in-memory router is where chats accumulate. Evict before the
+        // write so the cap is a bound on what is stored rather than a permanent save failure — and
+        // keep the chat the person is looking at, because eviction must never move their view.
+        let dropped = pageSessionRouter.trimToMaximum(
+            PageSessionArchive.maximumSessions, keeping: activePageSessionID
+        )
+        if !dropped.isEmpty {
+            AppLog.workspace.notice("evicted \(dropped.count) page session(s) to stay within the archive bound")
+        }
         do {
             try pageSessionStore.save(PageSessionArchive(sessions: pageSessionRouter.sessions))
             pageSessionError = nil

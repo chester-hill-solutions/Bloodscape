@@ -112,4 +112,47 @@ struct PageSessionLifetimeTests {
         #expect(harness.controller.workspace.item(harness.tab) != nil,
                 "the agent's detached tab is untouched by the person's close")
     }
+
+    /// The archive bound is a bound, not a failure. Before eviction the 101st session made every
+    /// later save throw, and page-chat persistence stopped silently for the rest of the launch.
+    @Test("reaching the archive bound evicts the coldest session instead of failing every save")
+    func capEvictsRatherThanFailing() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crab-page-cap-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = PageSessionStore(url: root.appendingPathComponent("pages.json"))
+
+        let engine = FakeEngine()
+        let defaultProfile = EngineProfileID.mint()
+        let agentProfileID = engine.makeProfile(name: "Agent", incognito: false)
+        var workspace = Workspace.bootstrap(defaultProfileID: defaultProfile)
+        workspace.profiles.append(
+            Profile(id: agentProfileID, name: "Agent", isIncognito: false, isAgentProfile: true)
+        )
+        workspace.windows[0].spaces.append(Space(title: "Agent", profileID: agentProfileID))
+        let controller = BrowserController(
+            engine: engine, workspace: workspace, windowID: workspace.windows[0].id,
+            pageSessionStore: store
+        )
+
+        let base = Date()
+        for index in 0..<(PageSessionArchive.maximumSessions + 1) {
+            controller.pageSessionRouter.upsert(PageSession(
+                tabID: .mint(), profileID: agentProfileID,
+                conversationID: "c\(index)",
+                lastActiveAt: base.addingTimeInterval(TimeInterval(index))
+            ))
+        }
+
+        controller.persistPageSessions()
+
+        #expect(controller.pageSessionError == nil, "the save must not fail at the bound")
+        let saved = try store.load()
+        #expect(saved.sessions.count == PageSessionArchive.maximumSessions)
+        #expect(!saved.sessions.contains { $0.conversationID == "c0" },
+                "the coldest session is the one evicted")
+        #expect(saved.sessions.contains { $0.conversationID == "c100" },
+                "the newest session survives")
+    }
 }
