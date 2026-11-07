@@ -2241,7 +2241,21 @@ public final class BrowserController {
         let closingHost = closing.flatMap(profileHosting)
         // The tab is gone, so its reclaim attribution is too: a stale entry would make a later
         // reclaim try to close an id that no longer names anything.
-        if let closing { clearAuthority(for: closing) }
+        if let closing {
+            clearAuthority(for: closing)
+            // A closed tab's share must not outlive it: otherwise the one authority reader still
+            // answers "lent" for an id nothing can address, and a later reclaim or handback acts on
+            // a tab that is gone.
+            cooperation.revoke(closing)
+            if pendingTakeoverItemID == closing { pendingTakeoverItemID = nil }
+            #if DEBUG
+            Invariants.checkAuthorityCleared(
+                itemID: closing,
+                hasLocal: tabAuthorities[closing] != nil,
+                hasShare: cooperation.sharedTabs[closing] != nil
+            )
+            #endif
+        }
 
         // The browser goes with the pane. Undo re-creates it from the stored address rather than
         // resurrecting a torn-down one, which is why `ClosePaneEdit.revert` clears the handle.
