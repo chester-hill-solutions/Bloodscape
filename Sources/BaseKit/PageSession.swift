@@ -317,6 +317,41 @@ public struct PageSessionRouter: Sendable, Equatable {
         guard let index = sessions.firstIndex(where: { $0.id == pageSessionID }) else { return }
         sessions[index].sharedContexts.removeAll { $0.sourceTabID == sourceTabID }
     }
+
+    /// Drops the least-recently-active persistable sessions until at most `maximum` remain.
+    ///
+    /// This is **eviction, not close-cleanup**: a page session outlives its tab on purpose — the
+    /// "All chats" view is meant to reach a chat whose page is closed (`.plan/page-sessions.md:74`) —
+    /// so the archive bound is the one thing that removes one. Without it the 101st session made
+    /// every later save throw, and page-chat persistence stopped silently for the rest of the
+    /// launch.
+    ///
+    /// A session with an attached transport is a chat someone may be typing into, so it is dropped
+    /// only when no unattached session is left. `keeping` is for the chat the person is looking at,
+    /// which must not disappear from under them.
+    ///
+    /// Every dropped id is removed from `transportPages` as well: the routing map must never name a
+    /// session that no longer exists.
+    @discardableResult
+    public mutating func trimToMaximum(
+        _ maximum: Int, keeping: PageSessionID? = nil
+    ) -> [PageSessionID] {
+        let persistable = sessions.filter { !$0.isPrivate }
+        guard persistable.count > maximum else { return [] }
+        let candidates = persistable
+            .filter { $0.id != keeping }
+            .sorted { a, b in
+                if a.isAttached != b.isAttached { return !a.isAttached }
+                if a.lastActiveAt != b.lastActiveAt { return a.lastActiveAt < b.lastActiveAt }
+                return a.id.rawValue < b.id.rawValue
+            }
+        let dropped = candidates.prefix(persistable.count - maximum)
+        guard !dropped.isEmpty else { return [] }
+        let ids = Set(dropped.map(\.id))
+        sessions.removeAll { ids.contains($0.id) }
+        transportPages = transportPages.filter { !ids.contains($0.value) }
+        return dropped.map(\.id)
+    }
 }
 
 /// What an agent transport is currently serving.

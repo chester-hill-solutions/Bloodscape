@@ -4267,20 +4267,28 @@ extension BrowserController: AgentActionPerforming {
     /// Closes the tabs a page session opened — through the same path a person's close takes, so they
     /// are archived rather than destroyed — **without changing what the person is looking at**.
     ///
-    /// This is now the **explicit page-session close**, not the transport-disconnect path: a
-    /// disconnect calls ``agentDetachSession(sessionID:)`` and leaves the tabs alone (H5). The rules
-    /// here are `agentCloseTab`'s, applied per tab: the last-pane rule binds only the space on
-    /// screen, and the pane the person is actually looking at is never closed at all. The second rule
-    /// is stronger than the last-pane rule and exists because reclaim is *not* the person's action:
-    /// emptying the agent's background space is the common case and is allowed, but closing the tab in
-    /// the active pane would move the person's view as a side effect of a session ending. A skipped
-    /// tab keeps its attribution, so nothing is lost — reclaim can take it later, when it is not on
-    /// screen.
+    /// This is the **explicit** close, reached when a person ends an agent session (the panel's
+    /// "Disconnect all" and the per-agent disconnect), not the transport-drop path: a client that goes
+    /// away calls ``agentDetachSession(sessionID:)`` and leaves the tabs alone (H5). The rules here
+    /// are `agentCloseTab`'s, applied per tab: the last-pane rule binds only the space on screen, and
+    /// the pane the person is actually looking at is never closed at all. The second rule is stronger
+    /// than the last-pane rule and exists because closing the tab in the active pane would move the
+    /// person's view as a side effect of ending a session. A skipped tab keeps its attribution, so
+    /// nothing is lost — reclaim can take it later, when it is not on screen.
+
     public func agentReclaimTabs(sessionID: String) {
         let itemIDs = agentTabSessions.filter { $0.value == sessionID }.map(\.key)
+        var reclaimed = 0
+        var leftOnScreen = 0
+        var leftLastTab = 0
+        var leftWithPerson = 0
         for itemID in itemIDs {
             tabsByItem[itemID]?.endProgrammaticInput()
-            if keptAgentTabs.contains(itemID) { agentTabSessions[itemID] = nil; continue }
+            if keptAgentTabs.contains(itemID) {
+                agentTabSessions[itemID] = nil
+                leftWithPerson += 1
+                continue
+            }
             guard let space = workspace.spaceContaining(item: itemID),
                   let pane = space.content.first(where: { $0.itemID == itemID })
             else {
@@ -4295,15 +4303,52 @@ extension BrowserController: AgentActionPerforming {
             let enforcement = space.id == activeSpace?.id
             // The person is looking at this tab. Reclaim must not change the view, so neither the
             // pane nor the attribution is touched.
-            if enforcement, space.activePaneID == pane.id { continue }
-            guard !enforcement || workspace.canClosePane(pane.id) else { continue }
+            if enforcement, space.activePaneID == pane.id {
+                leftOnScreen += 1
+                continue
+            }
+            guard !enforcement || workspace.canClosePane(pane.id) else {
+                leftLastTab += 1
+                continue
+            }
 
             // Cleared before the close, matching the previous behaviour: the skip checks above are
             // the only reasons a reclaim declines, so by here the close is going to happen (and
             // `closePane` clears the same entry again for the tab it actually closes).
             agentTabSessions[itemID] = nil
+            let existed = workspace.item(itemID) != nil
             closePane(paneID: pane.id, enforcingLastPaneRule: enforcement, origin: .agent)
+            if existed, workspace.item(itemID) == nil { reclaimed += 1 }
         }
+        // The person asked for this end, so say what it did **and** what it deliberately did not do.
+        // Silently leaving tabs behind is how "Disconnect" comes to look like it lost the work.
+        let summary = Self.reclaimSummary(
+            reclaimed: reclaimed, onScreen: leftOnScreen, lastTab: leftLastTab, withPerson: leftWithPerson
+        )
+        if let summary { note(summary) }
+    }
+
+    /// The one sentence the person reads after a reclaim: what closed, and why the rest stayed.
+    private static func reclaimSummary(
+        reclaimed: Int, onScreen: Int, lastTab: Int, withPerson: Int
+    ) -> String? {
+        var parts: [String] = []
+        if reclaimed == 1 { parts.append("Closed 1 agent tab") }
+        if reclaimed > 1 { parts.append("Closed \(reclaimed) agent tabs") }
+        var reasons: [String] = []
+        if onScreen == 1 { reasons.append("one is the tab you are looking at") }
+        if onScreen > 1 { reasons.append("\(onScreen) are tabs you are looking at") }
+        if lastTab == 1 { reasons.append("one is its window's last tab") }
+        if lastTab > 1 { reasons.append("\(lastTab) are their window's last tab") }
+        if withPerson == 1 { reasons.append("one is yours now") }
+        if withPerson > 1 { reasons.append("\(withPerson) are yours now") }
+        guard !parts.isEmpty || !reasons.isEmpty else { return nil }
+        let closed = parts.isEmpty ? "No agent tabs closed" : parts[0]
+        guard !reasons.isEmpty else { return closed + "." }
+        let joined = reasons.count == 1
+            ? reasons[0]
+            : reasons.dropLast().joined(separator: ", ") + " and " + reasons[reasons.count - 1]
+        return "\(closed); left open because \(joined)."
     }
 
     public func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {

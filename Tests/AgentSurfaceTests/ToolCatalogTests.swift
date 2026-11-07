@@ -16,7 +16,7 @@ final class ToolCatalogTests: XCTestCase {
     private let expectedNames = [
         "list_windows", "list_spaces", "list_tabs", "get_tab", "get_active_context",
         "list_profiles", "search_history", "list_downloads", "wait_for_navigation",
-        "wait_for_load_state", "capabilities",
+        "wait_for_load_state", "capabilities", "get_journal",
     ]
 
     /// The arguments each tool is documented to accept, used to prove the happy path validates and
@@ -33,6 +33,7 @@ final class ToolCatalogTests: XCTestCase {
         "wait_for_navigation": ["tab_id": "tb_1", "timeout_ms": "5000"],
         "wait_for_load_state": ["tab_id": "tb_1", "state": "settled", "timeout_ms": "5000"],
         "capabilities": [:],
+        "get_journal": [:],
     ]
 
     /// Everything beyond `readOnly`, in `tools/list` order. A literal for the same reason as
@@ -261,7 +262,7 @@ final class ToolCatalogTests: XCTestCase {
         let flagged = Set(ToolCatalog.readOnly.filter(\.returnsPageContent).map(\.name))
         XCTAssertEqual(
             flagged,
-            Set(["list_windows", "list_tabs", "get_tab", "get_active_context", "search_history", "list_downloads", "wait_for_navigation", "wait_for_load_state"]),
+            Set(["list_windows", "list_tabs", "get_tab", "get_active_context", "search_history", "list_downloads", "wait_for_navigation", "wait_for_load_state", "get_journal"]),
             "page-content tools are exactly those whose payloads can contain a page-written title or URL"
         )
         // `search_history` and `list_downloads` are included deliberately: storage does not launder
@@ -382,12 +383,12 @@ final class ToolCatalogTests: XCTestCase {
     /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 44,
-            "44 core tools are declared (11 read-only + 33 acting, including the run executor, read_table and grep_page)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 45,
+            "45 core tools are declared (12 read-only + 33 acting, including the run executor, read_table and grep_page)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 59,
-            "59 tools are served; the run executor, read_table and grep_page are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 60,
+            "60 tools are served; the run executor, read_table and grep_page are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")

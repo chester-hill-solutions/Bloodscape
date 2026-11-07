@@ -55,6 +55,13 @@ public struct AuditEntry: Codable, Sendable, Equatable {
     public var targetIDs: [String]
     public var outcome: Outcome
     public var initiator: Initiator
+    /// The activity id the call ran under, when the broker has one.
+    ///
+    /// Optional and additive: lines written before this field existed decode without it, and the
+    /// journal's ``AgentJournalEntry/callID`` joins to this. The digest still proves nothing by
+    /// itself — it is a correlation id, not a MAC — so a missing value is "written by an older
+    /// build", never an accusation.
+    public var callID: String?
     /// The selector a `set_field` call named, capped and stripped of control characters.
     ///
     /// A selector is caller-authored, not page-authored, so it is safe to keep verbatim within a
@@ -72,7 +79,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         outcome: Outcome,
         initiator: Initiator = .agent,
         targetSelector: String? = nil,
-        valueDigest: String? = nil
+        valueDigest: String? = nil,
+        callID: String? = nil
     ) {
         // Fractional seconds are truncated to the millisecond that the on-disk ISO-8601 form
         // actually carries. An entry that is *not* equal to itself after a round-trip is a
@@ -86,6 +94,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.initiator = initiator
         self.targetSelector = targetSelector
         self.valueDigest = valueDigest
+        self.callID = callID
     }
 
     // MARK: Digesting
@@ -150,6 +159,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         case initiator
         case targetSelector
         case valueDigest
+        case callID = "call_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -171,6 +181,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.initiator = try container.decodeIfPresent(Initiator.self, forKey: .initiator) ?? .agent
         self.targetSelector = try container.decodeIfPresent(String.self, forKey: .targetSelector)
         self.valueDigest = try container.decodeIfPresent(String.self, forKey: .valueDigest)
+        self.callID = try container.decodeIfPresent(String.self, forKey: .callID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -184,6 +195,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         try container.encode(initiator, forKey: .initiator)
         if let targetSelector { try container.encode(targetSelector, forKey: .targetSelector) }
         if let valueDigest { try container.encode(valueDigest, forKey: .valueDigest) }
+        if let callID { try container.encode(callID, forKey: .callID) }
     }
 
     private static func formatISO8601(_ date: Date) -> String {

@@ -453,6 +453,10 @@ afterwards. The suite is now **315 tests** (`grep -c "func test" Tests/BaseKitTe
 Tests/AgentSurfaceTests/*.swift`, summed — 181 in `BaseKitTests`, 134 in `AgentSurfaceTests`),
 and `scripts/check.sh` reaches `ALL GATES PASSED`.
 
+> This section records that milestone, not the current surface. What a client receives today — 60
+> tools, a negotiated protocol revision, capability-derived annotations, and a read-only connection
+> offered 28 of them — is stated in `AGENT-SURFACE.md` §4, "the catalogue on the wire".
+
 **The tool set: nine read-only tools, no page content.** `list_windows`, `list_spaces`,
 `list_tabs`, `get_tab`, `get_active_context`, `list_profiles`, `search_history`,
 `list_downloads`, `capabilities`. Every result is the envelope `{tool, provenance, data, note}`,

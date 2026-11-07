@@ -579,6 +579,7 @@ final class PolicyEngineTests: XCTestCase {
         "wait_for_navigation": .readSidebar,
         "wait_for_load_state": .readSidebar,
         "capabilities": .readSidebar,
+        "get_journal": .readSidebar,
     ]
 
     func testEveryCatalogueToolMapsToExactlyOneCapability() {

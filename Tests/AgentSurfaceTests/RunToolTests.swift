@@ -473,7 +473,7 @@ struct RunToolTests {
         "request_permission": ["capability": "read:page", "reason": "to read the page"],
         "report_activity": ["status": "Working"],
         // cooperation, work and page-session tools
-        "get_cooperation": [:], "list_work": [:],
+        "get_cooperation": [:], "list_work": [:], "get_journal": [:],
         "submit_work": ["title": "Findings", "summary": "Three links checked."],
         "select_page_session": ["tab_id": "si_1"],
         "get_person_turns": [:],
@@ -509,7 +509,7 @@ struct RunToolTests {
             Set(stepTools) == Set(happyPathArguments.keys),
             "the happy-path table must cover every step tool, or the enumeration silently skips one"
         )
-        #expect(stepTools.count == 58, "the whole catalogue, minus run itself, is enumerated")
+        #expect(stepTools.count == 59, "the whole catalogue, minus run itself, is enumerated")
 
         for name in stepTools {
             let arguments = try #require(happyPathArguments[name])

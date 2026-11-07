@@ -245,6 +245,14 @@ public enum ToolCatalog {
             // Meta: describes this surface, not the browser's contents.
             returnsPageContent: false
         ),
+        ToolDescriptor(
+            name: "get_journal",
+            title: "Read this session's journal",
+            summary: "Read a bounded page of this session's own recent calls, oldest first: each call's tool, redacted arguments, outcome, a bounded result preview, and the call_id that ties it to the audit line. Arguments and results are redacted at write and may be cut; the journal is kept for a short window and ends with the session's retention, not the browser's.",
+            inputSchema: #"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50,"default":20,"description":"How many of the newest calls to return, oldest first."}},"required":[]}"#,
+            // A result preview can carry page text the call already read.
+            returnsPageContent: true
+        ),
     ]
 
     /// The verbs M5b adds: everything that *changes* the browser rather than describing it.
@@ -383,7 +391,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "click",
             title: "Click an element",
-            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
+            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. It waits until the element is visible, enabled, still and not covered, and a failure names which of those it could not get. The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be a tab this session opened; it may be in the offscreen host, and the app need not be frontmost — input is delivered through the engine to the tab's browser."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived at click time,
             // so a mis-click is diagnosable — and both are page-authored, which is why this is flagged.
@@ -394,7 +402,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "type_text",
             title: "Type into an element",
-            summary: "Append text to an editable element using native text input, including Unicode. The tab may be offscreen and the app need not be frontmost. This delivers text; read the page again to verify the field value. Input-method composition is not simulated.",
+            summary: "Append text to an editable element using native text input, including Unicode. It waits until the element is visible, enabled, still, uncovered and editable, and a failure names which of those it could not get. The tab may be offscreen and the app need not be frontmost. This delivers text; read the page again to verify the field value. Input-method composition is not simulated.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"handle":{"type":"string","description":"The editable element's eh_* handle from a fresh element read."},"text":{"type":"string","description":"Text to append through native input, including Unicode. Input-method composition is not simulated."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived before typing,
             // which are page-authored — the same warning the other page-acting verb carries.
@@ -612,7 +620,7 @@ public enum ToolCatalog {
             summary: "Choose exactly one native select option by exact visible label or value, without opening its OS popup. Supply exactly one handle or selector and exactly one label or value. Duplicate matches and disabled selects/options/groups are refused without a change. Replaces a multi-select's selection with the single choice. Dispatches input/change; verified covers element selection only, not website persistence.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"selector":{"type":"string"},"label":{"type":"string","maxLength":4096},"value":{"type":"string","maxLength":4096},"frame_id":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id"],"allOf":[{"oneOf":[{"required":["handle"]},{"required":["selector"]}]},{"oneOf":[{"required":["label"]},{"required":["value"]}]}]}"#, returnsPageContent: true),
         ToolDescriptor(name: "fill", title: "Replace a field's text",
-            summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. The result reports input delivery, not a verified website outcome.",
+            summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. It waits until the element is visible, enabled, still, uncovered and editable, and a failure names which of those it could not get. The result reports input delivery, not a verified website outcome.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "set_field", title: "Write one form field",
@@ -627,7 +635,7 @@ public enum ToolCatalog {
             // It never carries the credential itself.
             returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
-            summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
+            summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. It waits until the element is visible, enabled, still and uncovered, and a failure names which of those it could not get. A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","key"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "scroll", title: "Scroll a tab",
@@ -669,6 +677,24 @@ public enum ToolCatalog {
     public static let all: [ToolDescriptor] =
         (readOnly + acting + cooperation + pageActions + personTurns).filter { !unimplemented.contains($0.name) }
 
+    /// What a connection may be **offered**, which for a reader is less than what exists.
+    ///
+    /// `tools/list` is a promise, not a menu. The enforcement already refuses any tool whose
+    /// capability is mutating when the connection is read-only, so advertising those tools spends a
+    /// caller's context on verbs that can only fail, and — worse — tells a client that trusts the
+    /// catalogue that the session can do more than it can.
+    ///
+    /// Derived from the policy table rather than listed here, for the same reason the annotations are:
+    /// two lists of the same fact drift, and the drift shows up as a tool that is advertised and then
+    /// refused. An unmapped tool is not advertised, because nobody has said what it needs.
+    public static func advertised(readOnly: Bool) -> [ToolDescriptor] {
+        guard readOnly else { return all }
+        return all.filter { tool in
+            guard let capability = PolicyEngine.capability(forTool: tool.name) else { return false }
+            return !SessionGrant.mutating.contains(capability)
+        }
+    }
+
     /// Tools that take no arguments, for tests and for the `capabilities` tool.
     ///
     /// Derived from the schema rather than from a hand-kept name list, so the two cannot drift:
@@ -699,6 +725,12 @@ public enum ToolCatalog {
             // declares what we *read*, and failing a call because a client sent a harmless extra
             // field would make the surface brittle without making it safer.
             return .success([:])
+
+        case "get_journal":
+            let raw = trimmed(arguments["limit"]) ?? "20"
+            guard let limit = Int(raw) else { return .failure(.unknownValue("limit", raw)) }
+            guard (1...50).contains(limit) else { return .failure(.outOfRange("limit", limit, 1...50)) }
+            return .success(["limit": String(limit)])
 
         case "list_spaces":
             return optionalID("window_id", arguments["window_id"], prefix: windowIDPrefix).map { id in

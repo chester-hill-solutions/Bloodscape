@@ -158,9 +158,28 @@ struct AgentReclaimTests {
         #expect(controller.workspace.item(background) == nil)
     }
 
-    @Test("reclaiming a session that opened nothing changes nothing")
-    func unknownSessionIsANoOp() throws {
+    /// Taking a tab over is the person saying "this one is mine". A session ending must respect that
+    /// even though the tab would otherwise be reclaimable.
+    @Test("reclaim never closes a tab the person has taken over")
+    func keepsPersonControlledTabs() throws {
         let harness = try makeController()
+        let controller = harness.controller
+
+        let kept = try controller.agentOpenTab(url: URL(string: "https://kept.example/")!, spaceID: nil)
+        let plain = try controller.agentOpenTab(url: URL(string: "https://plain.example/")!, spaceID: nil)
+        controller.agentAttributeTab(kept, toSession: "s1")
+        controller.agentAttributeTab(plain, toSession: "s1")
+
+        controller.takeOverTab(kept)
+        controller.agentReclaimTabs(sessionID: "s1")
+
+        #expect(controller.workspace.item(kept) != nil, "the tab the person took is not the session's to close")
+        #expect(controller.cooperationLabel(for: kept) == "You control")
+        #expect(controller.workspace.item(plain) == nil, "and the rest of the session still reclaims")
+    }
+
+    @Test("reclaiming a session that opened nothing changes nothing")
+    func unknownSessionIsANoOp() throws {        let harness = try makeController()
         let controller = harness.controller
         let opened = try controller.agentOpenTab(url: URL(string: "https://a.example/")!, spaceID: nil)
         let before = itemIDs(controller, in: harness.agentSpace)

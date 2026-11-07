@@ -689,7 +689,15 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         // call's context and of the handshake that names the session, and neither closure may read a
         // variable that a later line could still change.
         let callSessionID = effectiveSessionID
-        let server = MCPServer(identity: identity, tools: tools) { [weak self] name, arguments in
+        let server = MCPServer(
+            identity: identity,
+            tools: tools,
+            // The handshake settles the revision once; every later request on this connection states
+            // it again in this header, because the server below is rebuilt per request and has no
+            // memory to consult. A client that omits it gets the floor, which is the least we can
+            // promise to keep rather than a claim about what it understands.
+            revision: MCPProtocolRevision.negotiate(requested: request.headers["mcp-protocol-version"])
+        ) { [weak self] name, arguments in
             try self?.call(name, arguments, callSessionID) ?? "{}"
         }
         server.onInitialize = { [weak self] clientName in

@@ -4,7 +4,7 @@ This is the F5 release gate. `scripts/release-threat-review.sh` fails when the s
 changes and this record is not updated. It is a review record, not a proof: it makes a new endpoint,
 entitlement, network call or persisted field a deliberate act rather than an accident.
 
-Reviewed: 2026-10-31
+Reviewed: 2026-11-07
 
 ## Endpoints
 
@@ -50,6 +50,14 @@ Reviewed: 2026-10-31
   excluded; runtime transport attachments are cleared on save.
 - `audit.jsonl` — tool, argument digest, target ids, outcome and initiator; **never** page text,
   URLs, a field value or the bearer token.
+- `journal/<session>.jsonl` — **new with `get_journal`**, and the one persisted store that keeps
+  redacted arguments and a bounded result preview. `0600` inside a `0700` directory, capped per
+  session, pruned at startup after 7 days or 50 sessions. Redaction happens in the store: values
+  for `type_text`, `set_field` and `fill` are never written (only their size and target), and
+  secret-named arguments are never written at all. A shape-based pass covers bearer tokens, JWTs,
+  provider keys, URL userinfo and PEM blocks over at most 8 KiB of any value. It is deliberately
+  separate from `audit.jsonl`, which remains digest-only, so a redaction bug cannot eat audit
+  evidence.
 - **Keychain secret items** — `KeychainSecretStore` writes one generic-password item per
   `(profile, origin, username)` under service `com.crabscape.agent-secrets.v1.<profile>`, marked
   `WhenUnlockedThisDeviceOnly` and optionally gated on `.userPresence`. The value is the saved
@@ -82,7 +90,12 @@ controller authorization can acquire tab ownership. No grant, endpoint, entitlem
 field is added. CLI timeout closes the client connection without retrying an action whose outcome
 is unknown; it does not assert cancellation in the engine.
 
-Tool count: 59
+`get_journal` reads back this session's own newest journalled calls, oldest first, bounded at 50.
+It maps to `read:sidebar` and resolves only the calling transport's file — never another session's,
+and never the audit log. Its payload can carry page text the call already read, so it is flagged
+`returnsPageContent` and a caller must treat previews as data.
+
+Tool count: 60
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -181,6 +194,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `get_dom_outline`
 - `get_element_handles`
 - `get_field`
+- `get_journal`
 - `get_page_text`
 - `get_person_turns`
 - `get_surfaces`
