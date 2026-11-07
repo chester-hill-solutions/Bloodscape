@@ -386,8 +386,8 @@ final class ToolCatalogTests: XCTestCase {
             "44 core tools are declared (11 read-only + 33 acting, including the run executor, read_table and grep_page)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 58,
-            "58 tools are served; the run executor, read_table and grep_page are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 59,
+            "59 tools are served; the run executor, read_table and grep_page are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")

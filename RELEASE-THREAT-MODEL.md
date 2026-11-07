@@ -82,7 +82,7 @@ controller authorization can acquire tab ownership. No grant, endpoint, entitlem
 field is added. CLI timeout closes the client connection without retrying an action whose outcome
 is unknown; it does not assert cancellation in the engine.
 
-Tool count: 58
+Tool count: 59
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -189,6 +189,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `handle_dialog`
 - `go_back`
 - `go_forward`
+- `fill_secret`
 - `list_downloads`
 - `list_frames`
 - `list_profiles`
