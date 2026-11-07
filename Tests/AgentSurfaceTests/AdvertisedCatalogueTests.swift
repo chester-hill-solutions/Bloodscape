@@ -4,7 +4,7 @@ import XCTest
 
 /// What a connection is offered is part of its authority.
 ///
-/// A read-only socket that lists 58 verbs has told its client that 31 of them might work. The
+/// A read-only socket that lists 59 verbs has told its client that 31 of them might work. The
 /// enforcement refuses those calls anyway, so the cost is not a security hole — it is a caller
 /// spending context on verbs that can only fail, and a client concluding the session can do more than
 /// it can. The catalogue and the broker have to agree, and the only way to keep two things in
@@ -43,7 +43,7 @@ final class AdvertisedCatalogueTests: XCTestCase {
         XCTAssertEqual(advertised, Set(callable))
     }
 
-    /// The saving is real and worth stating: 27 of 58 when this was written. Asserted as "materially
+    /// The saving is real and worth stating: 28 of 59 when this was written. Asserted as "materially
     /// smaller" rather than as that number, because the catalogue is allowed to grow — what it is not
     /// allowed to do is stop filtering.
     func testReaderCatalogueIsMateriallySmaller() {

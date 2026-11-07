@@ -272,6 +272,9 @@ extension PolicyEngine {
         "search_history": .readSidebar,
         "list_downloads": .readSidebar,
         "capabilities": .readSidebar,
+        // The session's own journal is a read of the browser's record of this session, not page
+        // content. A reader may see what it did; it cannot see another session's file.
+        "get_journal": .readSidebar,
         "get_cooperation": .readSidebar,
         "list_work": .readSidebar,
         "submit_work": .askUser,

@@ -245,6 +245,14 @@ public enum ToolCatalog {
             // Meta: describes this surface, not the browser's contents.
             returnsPageContent: false
         ),
+        ToolDescriptor(
+            name: "get_journal",
+            title: "Read this session's journal",
+            summary: "Read a bounded page of this session's own recent calls, oldest first: each call's tool, redacted arguments, outcome, a bounded result preview, and the call_id that ties it to the audit line. Arguments and results are redacted at write and may be cut; the journal is kept for a short window and ends with the session's retention, not the browser's.",
+            inputSchema: #"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":50,"default":20,"description":"How many of the newest calls to return, oldest first."}},"required":[]}"#,
+            // A result preview can carry page text the call already read.
+            returnsPageContent: true
+        ),
     ]
 
     /// The verbs M5b adds: everything that *changes* the browser rather than describing it.
@@ -710,6 +718,12 @@ public enum ToolCatalog {
             // declares what we *read*, and failing a call because a client sent a harmless extra
             // field would make the surface brittle without making it safer.
             return .success([:])
+
+        case "get_journal":
+            let raw = trimmed(arguments["limit"]) ?? "20"
+            guard let limit = Int(raw) else { return .failure(.unknownValue("limit", raw)) }
+            guard (1...50).contains(limit) else { return .failure(.outOfRange("limit", limit, 1...50)) }
+            return .success(["limit": String(limit)])
 
         case "list_spaces":
             return optionalID("window_id", arguments["window_id"], prefix: windowIDPrefix).map { id in

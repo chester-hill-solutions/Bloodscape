@@ -32,7 +32,7 @@ reap, an app shutdown — still detaches and leaves the tabs, which is exactly H
 | 9 | Blocking agent→person hand-off | partial | `AgentSurfaceHost.swift:2270-2287` (blocks, semaphore), `:3363` (300 s fixed), `ToolCatalog.swift:515` (no `tab_id`) | Blocks, but tab scope is whatever `select_page_session` last set; deadline never pauses; late answer discarded (`:3941-3943`); tab close/target change never cancels; only session close does |
 | 10 | Person interaction result shape | partial | `AgentSurfaceHost.swift:2292-2306`, `:4350-4351`; `WorkItem.swift:27-33` | `ask_user` = text + `cancelled`; `request_permission` = one boolean, so deny and dismiss are identical. Work review *does* carry explicit decisions — do not generalise |
 | 12 | Per-session origin allowlist | missing | `PolicyEngine.swift:144-148` (scheme gate only); `FilterList.swift:452-454` (`allowedHosts` is ad-block exceptions) | Nothing restricts *where* an agent may navigate, only the scheme |
-| 13 | Journal / trajectory | partial | `AuditLog.swift:42-44` (digest only), `AgentSurfaceHost.swift:3413-3439` (replay into person UI) | A person can read tool/target/outcome/time; the agent cannot; no arguments, results, per-session file, or retention. `BrowserTaskTrace` is in-memory and person-started — not this |
+| 13 | Journal / trajectory | **built 2026-11-07** | `AgentJournal.swift`, `ToolCatalog.swift` (`get_journal`), `AgentSurfaceHost.journalise` | Per-session `journal/<session>.jsonl`: tool, redacted arguments, outcome, duration, bounded preview, call id, run steps. Redacted and capped at write, `0600`/`0700`, pruned at 7 days or 50 sessions, readable by the agent through `get_journal`. The digest is unchanged and still separate |
 | 15 | Failure prose says what was lost | partial | `AgentSurfaceHost.swift:73-97` (`hint` = "the repair"); loss naming exists at `AgentNativeControls.swift:44`, `AgentNavigationObserving.swift:236` | `ToolFailure` has no loss dimension; a closed tab says "call list_tabs", a stale handle says "re-read handles". Truncation/staleness *are* reported, as success fields (`is_truncated`, `next_offset`, `staleMutationGen`) |
 | 16 | Blocking real-browser CI | partial | `check.yml:38-39` (gates = build + test only); `release.yml:97` → `release-boundary-smoke.sh:76,140-151` | Release tags do run the signed bundle and drive real MCP tools, but only a boundary fixture. No PR gate launches the app; nothing runs a user task |
 | 17 | Soak / stability criteria | missing | `capacity-smoke.sh:3-8,55` (exec-slot contract) | No fault injection, no growth/leak measurement, no baseline |
@@ -62,5 +62,6 @@ reap, an app shutdown — still detaches and leaves the tabs, which is exactly H
 Not much is removed: most items are genuinely missing. What changes is **precision** — several are
 smaller than filed (`#9`, `#10`, `#15`, `#27`, `#29`), two were wrong (`#8`, `#20`), one was a
 recorded decision rather than an oversight (`#22`), and one is a live defect rather than a feature
-(`agentReclaimTabs`). The remaining large absences are real: journal, durable execution, allowlist,
-soak, injection corpus, benchmark runner, memory.
+(`agentReclaimTabs`). The remaining large absences are real: durable execution, allowlist, soak,
+injection corpus, benchmark runner, memory. The journal — also listed as absent here when this was
+written — was built on 2026-11-07 (row 13), so the list above has shrunk by one.

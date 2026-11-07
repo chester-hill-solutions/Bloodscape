@@ -215,7 +215,7 @@ pane and the research about it in the other, built by the agent without touching
 ### The catalogue on the wire (as built, 2026-11)
 
 The list above is the design's first cut and remains a roadmap; what a client actually receives is
-`ToolCatalog.all` — **58 tools**, with `unimplemented` empty, which is the rule that keeps the
+`ToolCatalog.all` — **59 tools**, with `unimplemented` empty, which is the rule that keeps the
 catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
 are pinned by tests.
 
@@ -242,12 +242,12 @@ let a client skip the approval those steps need. A tool with no capability mappi
 annotations at all rather than the protocol defaults, because "we do not know" is the honest answer.
 
 **What a connection is offered is part of its authority.** A read-only connection receives
-`ToolCatalog.advertised(readOnly: true)` — **27 of the 58**, with the withheld 31 being exactly the
+`ToolCatalog.advertised(readOnly: true)` — **28 of the 59**, with the withheld 31 being exactly the
 tools whose capability is mutating. The enforcement already refused those calls; advertising them
 spent a caller's context on verbs that could only fail and told a client that trusted the list that
 the session could do more than it could. `run` stays advertised, since a reader may run reads.
 
-The whole list is **46,103 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **47,316 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 11.5k tokens. A test fails above 48,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -829,8 +829,8 @@ the browser while writers are attached. It cannot act on a tab or page, ask the 
 session or change profile; `crab status` lists readers with their count, and a reader alone is healthy
 (`doctor` exit `0`), not contended.
 
-A reader is also **offered less**: its `tools/list` is `ToolCatalog.advertised(readOnly: true)`, 27 of
-the 58, with the withheld entries being exactly the tools whose capability is mutating. Advertising
+A reader is also **offered less**: its `tools/list` is `ToolCatalog.advertised(readOnly: true)`, 28 of
+the 59, with the withheld entries being exactly the tools whose capability is mutating. Advertising
 the full catalogue would spend the reader's context on calls the broker refuses, and say more about
 the session than is true.
 
@@ -1105,7 +1105,9 @@ requests get `401` and nothing else. Never leak the tool catalogue before auth.
   `undo` reverts a close, a move, a space change.
 - **Audit log.** Append-only record of tool calls (tool, args digest, target IDs, outcome,
   timestamp) in a user-readable file. This is both a safety feature and the thing that makes
-  agents debuggable when they misbehave.
+  agents debuggable when they misbehave. Beside it, the **journal** keeps what the digest
+  deliberately does not — redacted arguments and a bounded result preview — for a short window; see
+  "the journal" below.
 - **No silent background autonomy.** v1 is request/response. Scheduled or trigger-driven
   agent action is a later, separately-consented mode.
 
@@ -1506,6 +1508,36 @@ Two values that a UI must not confuse, because one is observed and one is claime
   durable `audit.jsonl`.
 - **`AgentStatusUpdate`** — the agent's **own words** (`report_activity`). Shown beside the observed
   log and read as a claim, never as an observation.
+
+### The journal — the readable half, kept apart from the digest
+
+The audit log answers "did this call happen, and was it allowed". It deliberately keeps no arguments
+and no results: argument values carry page-derived text back from an agent, and an audit file is
+copied, tailed and read by tooling. That leaves the question a person actually asks — *what did the
+agent do on that tab?* — unanswered, and leaves the agent unable to review its own trajectory.
+
+`AgentJournal` answers it, beside the digest and never merged with it: `journal/<session>.jsonl`
+holds one record per call with the tool, redacted arguments, outcome, duration, a bounded result
+preview, the `call_id` printed on the result and written on the digest line, and — for `run` — the
+steps it executed, so a composite is one row naming its steps rather than N unexplained ones.
+
+Two properties are the whole design:
+
+- **Redacted at write, in the store rather than the caller.** A future writer that forgets to sanitise
+  cannot put a credential on disk. Shape rules cover bearer tokens, JWTs, provider-shaped keys, URL
+  userinfo and PEM blocks. Characters entered through `type_text`, `set_field` or `fill` are **never**
+  stored — only their size and their target — because the journal cannot tell a search box from a
+  password field, and a shape rule catches a key-shaped secret while missing an ordinary password.
+  Secret-named arguments are never written at all.
+- **Bounded.** At most 8 KiB of any value is scanned, so a multi-megabyte page read costs a constant
+  rather than a quadratic regex sweep, and the rest is never stored. The bound is measured by a test,
+  not assumed.
+
+Files are `0600` inside a `0700` directory, a session's file is capped, and pruning removes files past
+seven days or beyond fifty sessions at startup. The digest is the long-lived, tamper-evident record;
+this one is the sensitive one and does not outlive the work it explains. `get_journal` returns the
+caller's own newest entries and only its own — never another session's, and never the digest.
+
 
 ### Action — how an agent asks, and is answered
 
