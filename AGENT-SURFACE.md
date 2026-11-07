@@ -845,6 +845,27 @@ ownership is released on disconnect; explicit person control and personal-tab sh
 silently undone by reconnecting. `set_field` and `click_at` claim the same single writer as handle
 input. A read-only write is refused before it can claim a tab.
 
+**One state per tab (`#8`).** The controller stores one `TabAuthority` value per tab —
+`personal`, `unclaimed`, `agentOwned(session)`, `claimedByPerson(session?)`, `kept(session?)`, or
+`lent(session, control, origin, needsFreshRead)`. `personal` is the absence of an entry, and `lent`
+is derived from the cooperation record because that record also owns the origin and fresh-read state.
+Every reader — the sidebar label, `isAgentDriven`, the `authority` payload, `get_cooperation`, the
+write gate and reclaim — asks `tabAuthority(for:)`; they cannot disagree. The wire states above are
+the projection of those values.
+
+The transitions are named controller operations (`agentAttributeTab`, the lazy claim on a write,
+`shareTab`, `takeOverTab`, `resumeSharedTab`, `keepAgentTab`, `handAgentTabBack`, `stopSharingTab`,
+`agentDetachSession`, `agentReclaimTabs`, `closePane`). Two decisions are worth stating because they
+are policy, not mechanics:
+
+- **Detach transfers the tab to its page.** A transport ending turns `agentOwned` into `unclaimed`;
+  the tab is not closed and the next session can claim it by writing. A kept or person-claimed tab
+  keeps that state, minus the dead session id.
+- **Nothing is reclaimed for idleness.** Reclaim runs only on an explicit person end (`#30`); an
+  agent that crashes or never says it is done leaves its tabs in `unclaimed`. Idle reclamation would
+  need exemptions for a running script, a waited-on person and an in-progress recording, none of
+  which the surface can identify today, so it is deliberately not implemented rather than guessed.
+
 ### The read-only observer socket
 
 The writer socket serves **up to four** harness clients, each its own session, plus the reserved
