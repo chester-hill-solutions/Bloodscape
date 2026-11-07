@@ -85,12 +85,12 @@ final class PolicyEngineTests: XCTestCase {
     // MARK: Rule 2 — an unheld capability is denied, by name
 
     func testUnheldCapabilityIsDeniedAndNamesWhatIsMissing() {
-        let decision = engine.evaluate(request("create_space", .actSpaces), grant: grant(.readSidebar))
+        let decision = engine.evaluate(request("open_tab", .actTabsOwn), grant: grant(.readSidebar))
         guard case .deny(let missing, let reason) = decision else {
             return XCTFail("a capability the grant does not hold must be denied, not allowed: \(decision)")
         }
-        XCTAssertEqual(missing, .actSpaces, "the denial must name the capability that would have allowed the call")
-        XCTAssertTrue(reason.contains("act:spaces"), "the reason must name it too, or the caller cannot ask for it: \(reason)")
+        XCTAssertEqual(missing, .actTabsOwn, "the denial must name the capability that would have allowed the call")
+        XCTAssertTrue(reason.contains("act:tabs(own)"), "the reason must name it too, or the caller cannot ask for it: \(reason)")
     }
 
     /// The reason is the operator-facing half of a denial, and it has to name the capability in its
@@ -626,8 +626,8 @@ final class PolicyEngineTests: XCTestCase {
     /// pick the capability would pick one it holds.
     func testACapabilityThatDisagreesWithTheToolsMappingIsRefused() {
         let decision = engine.evaluate(
-            request("list_downloads", .download),
-            grant: grant(.download, .readSidebar)
+            request("list_downloads", .actPage),
+            grant: grant(.actPage, .readSidebar)
         )
         guard case .deny(let missing, let reason) = decision else {
             return XCTFail("a request pairing a tool with the wrong authority must be refused, not evaluated: \(decision)")

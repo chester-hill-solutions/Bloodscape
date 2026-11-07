@@ -135,6 +135,13 @@ public enum ToolArgumentError: Error, Equatable {
     /// vocabularies — the caller did not mistype it — so the honest refusal is "we do not have that",
     /// and the error carries the state it could not honour.
     case unavailable(String, String)
+    /// A well-formed name for something this surface deliberately does **not offer**.
+    ///
+    /// Distinct from ``unknownValue(_:_:)`` (a typo) and ``unavailable(_:_:)`` (a state another engine
+    /// might report): a capability in this case is a real authority name, but no call here becomes
+    /// possible when it is held, so approving it would change nothing. `request_permission` refuses it
+    /// rather than asking the person to approve theatre.
+    case notOffered(String, String)
 }
 
 public enum ToolCatalog {
@@ -528,7 +535,7 @@ public enum ToolCatalog {
             name: "request_permission",
             title: "Request a capability",
             summary: "Ask the person to grant this session a capability, and wait for their decision.",
-            inputSchema: #"{"type":"object","properties":{"capability":{"type":"string","description":"The capability's wire name, for example 'navigate:file' or 'execute:javascript'. A name that is not a capability is refused."},"reason":{"type":"string","description":"Why you need it, in your own words. Shown beside the approve and deny controls."}},"required":["capability"]}"#,
+            inputSchema: #"{"type":"object","properties":{"capability":{"type":"string","description":"The capability's wire name, for example 'read:page' or 'navigate:file'. A name that is not a capability, or one this surface does not offer, is refused."},"reason":{"type":"string","description":"Why you need it, in your own words. Shown beside the approve and deny controls."}},"required":["capability"]}"#,
             returnsPageContent: false
         ),
         ToolDescriptor(
@@ -1075,8 +1082,11 @@ public enum ToolCatalog {
         case "request_permission":
             return requireString("capability", arguments["capability"])
                 .flatMap { capability in
-                    guard SessionGrant.Capability(rawValue: capability) != nil else {
+                    guard let known = SessionGrant.Capability(rawValue: capability) else {
                         return .failure(.unknownValue("capability", capability))
+                    }
+                    guard known.isRequestable else {
+                        return .failure(.notOffered("capability", capability))
                     }
                     var normalised: [String: String] = ["capability": capability]
                     if let reason = trimmed(arguments["reason"]) { normalised["reason"] = reason }

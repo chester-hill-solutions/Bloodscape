@@ -21,16 +21,12 @@ final class SessionGrantTests: XCTestCase {
             .readSidebar: "read:sidebar",
             .readPage: "read:page",
             .actTabsOwn: "act:tabs(own)",
-            .actTabsAny: "act:tabs(any)",
             .actPage: "act:page",
             .askUser: "ask:user",
-            .actSpaces: "act:spaces",
             .actProfile: "act:profile",
             .navigateFile: "navigate:file",
             .executeScript: "execute:javascript",
             .useSecret: "use:secret",
-            .download: "download",
-            .netLocal: "net:local",
         ]
         XCTAssertEqual(
             SessionGrant.Capability.allCases.count, expected.count,
@@ -167,9 +163,9 @@ final class SessionGrantTests: XCTestCase {
         let grant = SessionGrant.acting(profileID: agentProfile, transport: .stdio)
 
         XCTAssertTrue(grant.permits(.actPage), "click and type_text need act:page, so the default acting grant must hold it")
-        XCTAssertFalse(
-            grant.permits(.actTabsAny),
-            "act:page acts on a page in a tab the session already owns; it must not open the user's own tabs to acting"
+        XCTAssertNil(
+            SessionGrant.Capability(rawValue: "act:tabs(any)"),
+            "there is no capability for the user's own tabs: reach is a second layer the grant cannot buy"
         )
         XCTAssertFalse(grant.permits(.actProfile), "driving a page in one's own tab is not a way to reach the user's profile")
         XCTAssertFalse(grant.permits(.executeScript), "act:page is not a licence to run arbitrary script in the page")
@@ -212,5 +208,68 @@ final class SessionGrantTests: XCTestCase {
             try JSONDecoder().decode(SessionGrant.self, from: Data(json.utf8)),
             "an unrecognised capability must be an error, never quietly dropped"
         )
+    }
+
+    // MARK: The vocabulary is only what a call can read
+
+    /// A capability that no call reads is a promise with nothing behind it. The removed reach names
+    /// (`act:tabs(any)`, `act:spaces`, `download`, `net:local`) are no longer in the vocabulary at all,
+    /// so an approval for one is an unknown value rather than a widening.
+    func testReachCapabilitiesWithNoReaderAreNotInTheVocabulary() {
+        for removed in ["act:tabs(any)", "act:spaces", "download", "net:local"] {
+            XCTAssertNil(
+                SessionGrant.Capability(rawValue: removed),
+                "'\(removed)' must not be approvable; nothing on this surface reads it"
+            )
+        }
+    }
+
+    /// Every requestable capability must change a decision somewhere: it gates a catalogue tool, or it
+    /// gates a call by destination (`navigate:file`). A requestable capability with no reader is the
+    /// failure this test exists to stop coming back.
+    func testEveryRequestableCapabilityHasAReader() {
+        let toolCapabilities = Set(
+            ToolCatalog.all.compactMap { PolicyEngine.capability(forTool: $0.name) }
+        )
+        for capability in SessionGrant.Capability.allCases where capability.isRequestable {
+            if capability == .navigateFile { continue } // read by `requiredCapability` for a file: URL
+            XCTAssertTrue(
+                toolCapabilities.contains(capability),
+                "'\(capability.rawValue)' is requestable but no tool or call reads it"
+            )
+        }
+    }
+
+    /// The two refusal labels are the only non-requestable names, and neither is something a tool
+    /// requires. `act:profile` explains why a cross-profile call is refused; `execute:javascript`
+    /// names the authority this surface does not offer. Holding either changes nothing.
+    func testOnlyTheRefusalLabelsAreNotRequestable() {
+        let labels = Set(SessionGrant.Capability.allCases.filter { !$0.isRequestable })
+        XCTAssertEqual(labels, [.actProfile, .executeScript])
+        let toolCapabilities = Set(
+            ToolCatalog.all.compactMap { PolicyEngine.capability(forTool: $0.name) }
+        )
+        for label in labels {
+            XCTAssertFalse(
+                toolCapabilities.contains(label),
+                "'\(label.rawValue)' is a refusal label, so no tool may require it"
+            )
+        }
+    }
+
+    /// `request_permission` must not ask the person to approve theatre. The catalogue refuses a
+    /// non-requestable name before the person is ever shown a card.
+    func testRequestPermissionRefusesARefusalLabel() {
+        for label in ["act:profile", "execute:javascript"] {
+            let result = ToolCatalog.validate("request_permission", arguments: ["capability": label])
+            guard case .failure(.notOffered("capability", label)) = result else {
+                return XCTFail("'\(label)' must be refused as not offered, got \(result)")
+            }
+        }
+        // An unknown name is still a typo, not a refused authority.
+        let unknown = ToolCatalog.validate("request_permission", arguments: ["capability": "act:tabs(any)"])
+        guard case .failure(.unknownValue("capability", "act:tabs(any)")) = unknown else {
+            return XCTFail("a removed capability must read as unknown, got \(unknown)")
+        }
     }
 }

@@ -19,8 +19,6 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         case readPage = "read:page"
         /// Act on a tab this session opened, and on no other.
         case actTabsOwn = "act:tabs(own)"
-        /// Act on any tab, the user's included.
-        case actTabsAny = "act:tabs(any)"
         /// Act on the *page* inside a tab — click an element, type into it.
         ///
         /// Separate from ``actTabsOwn`` because it is a different reach: that capability changes the
@@ -39,7 +37,6 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         /// is not read-only in `isReadOnly`'s sense below: an approval it records widens what a *later*
         /// call may do, so a session holding it can end up changing the browser by the person's hand.
         case askUser = "ask:user"
-        case actSpaces = "act:spaces"
         /// Change which profile a session is using. This is the escalation that can reach the user's
         /// logged-in identity, which is why it is granted per session and never by default (§6,
         /// locked decision 4).
@@ -56,8 +53,6 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         /// saved credential to any origin it is already on, so it is granted per
         /// session, by the person, through `request_permission`.
         case useSecret = "use:secret"
-        case download = "download"
-        case netLocal = "net:local"
     }
 
     public enum Transport: String, Codable, Sendable { case stdio, http, person }
@@ -135,10 +130,9 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     ///
     /// Deliberately **not** held, each because it is an authority the user has to grant on purpose and
     /// none is implied by "may act": ``Capability/navigateFile`` (a file navigation is L3's and is a
-    /// separate thing to approve, not a side effect of acting on tabs), ``Capability/actTabsAny`` (the
-    /// user's own tabs), ``Capability/actSpaces``, ``Capability/actProfile`` (the escalation that
-    /// reaches the user's logged-in identity), ``Capability/executeScript``, ``Capability/download``
-    /// and ``Capability/netLocal``.
+    /// separate thing to approve, not a side effect of acting on tabs), ``Capability/actProfile`` (the
+    /// escalation that reaches the user's logged-in identity), ``Capability/executeScript`` and
+    /// ``Capability/useSecret``.
     public static func acting(profileID: EngineProfileID, transport: Transport) -> SessionGrant {
         SessionGrant(
             capabilities: [.readSidebar, .readPage, .actTabsOwn, .actPage, .askUser],
@@ -166,8 +160,7 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     /// ``isReadOnly`` promises. Classifying it as a read would make that summary a lie, which is the
     /// exact failure ``isReadOnly`` was fixed for once already.
     public static let mutating: Set<Capability> = [
-        .actTabsOwn, .actTabsAny, .actPage, .actSpaces,
-        .actProfile, .navigateFile, .executeScript, .download, .netLocal, .askUser,
+        .actTabsOwn, .actPage, .actProfile, .navigateFile, .executeScript, .askUser,
         .useSecret,
     ]
 
@@ -179,5 +172,29 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     /// made the one honest summary a session could read into a lie (`capabilities`' own purpose).
     public var isReadOnly: Bool {
         capabilities.isDisjoint(with: Self.mutating)
+    }
+}
+
+extension SessionGrant.Capability {
+    /// Whether a person can be asked to add this capability because **a reachable call reads it**.
+    ///
+    /// This is what keeps `request_permission` from selling a promise. A capability earns a place in
+    /// the requestable vocabulary only when holding it changes a decision: the seven that gate a tool
+    /// or a call are requestable. ``SessionGrant/Capability/actProfile`` and
+    /// ``SessionGrant/Capability/executeScript`` are **refusal labels**: the first names why a session
+    /// cannot reach another profile (the binding is not purchasable), the second names the execution
+    /// authority the surface does not offer when it refuses an unsafe scheme. Holding either changes
+    /// nothing, so an approval for one would be theatre; both are refused at the boundary rather than
+    /// silently accepted.
+    ///
+    /// `AGENT-SURFACE.md` §6: the grant admits **tools**. Reach — profile binding, the agent space,
+    /// the tabs this session opened, a person's control — is a second layer that can only narrow what
+    /// an admitted tool may touch. It is never for sale.
+    public var isRequestable: Bool {
+        switch self {
+        case .actProfile, .executeScript: false
+        case .readSidebar, .readPage, .actTabsOwn, .actPage, .askUser, .navigateFile, .useSecret:
+            true
+        }
     }
 }

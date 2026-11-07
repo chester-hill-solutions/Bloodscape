@@ -136,6 +136,8 @@ extension ToolArgumentError: CustomStringConvertible {
             "\(field) must be between \(range.lowerBound) and \(range.upperBound), got \(value)"
         case .unavailable(let field, let value):
             "\(field) is set to \(value), which this engine cannot report. Only the states it actually observes are available."
+        case .notOffered(let field, let value):
+            "\(field) names '\(value)', which this surface does not offer: no call becomes possible by holding it, so there is nothing to approve."
         }
     }
 }
@@ -2539,6 +2541,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     "capability", arguments["capability"] ?? "(missing)"
                 )
             }
+            // Defence in depth: the catalogue refuses this before the call is built, but a capability
+            // with no reader must never reach `sessions.approve`, however the call was assembled.
+            guard capability.isRequestable else {
+                throw ToolArgumentError.notOffered("capability", rawCapability)
+            }
             let reason = arguments["reason"]
             let reply = try askPerson(
                 AgentRequest(
@@ -3811,6 +3818,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             case .unknownValue(let field, let value):
                 ToolFailure(code: "unknown_value", retryable: false,
                             hint: "Send a value \(field) accepts; the caller sent \(value).", target: field)
+            case .notOffered(let field, let value):
+                ToolFailure(code: "not_offered", retryable: false,
+                            hint: "\(field) names an authority this surface does not offer, so approving it would change nothing.", target: field)
             case .outOfRange(let field, _, let range):
                 ToolFailure(code: "out_of_range", retryable: false,
                             hint: "Send \(field) between \(range.lowerBound) and \(range.upperBound).", target: field)
@@ -4477,7 +4487,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let capabilities = session.readOnly
             ? base.capabilities
             : base.capabilities.union(registry.approvedCapabilities(for: session.id))
-        return (capabilities, capabilities.isDisjoint(with: SessionGrant.mutating))
+        // Report what the broker will actually admit. `actProfile` and `executeScript` are refusal
+        // labels, not purchasable authorities, so a grant that somehow held one still admits nothing
+        // more; presenting it as a capability would be the superset this tool exists to avoid.
+        let admitted = capabilities.filter { $0.isRequestable }
+        return (admitted, admitted.isDisjoint(with: SessionGrant.mutating))
     }
 
     /// The socket file's real permissions and inode. Read from the filesystem rather than assumed:
