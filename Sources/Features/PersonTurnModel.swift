@@ -81,21 +81,32 @@ public final class PersonTurnModel {
     private var nextConversationOrder: UInt64 = 0
     private var consentRequiredByTurn: [String: Bool] = [:]
     private var draftRevisionSourceAnswer: String?
-    @ObservationIgnored private let conversationStore: ConversationStore?
+    @ObservationIgnored private let conversations: SharedConversations
     @ObservationIgnored private var savingDisabled = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var saveGeneration: UInt64 = 0
 
-    public init(now: @escaping @MainActor () -> Date = { Date() }, schedulesExpiry: Bool = true,
+    public convenience init(now: @escaping @MainActor () -> Date = { Date() }, schedulesExpiry: Bool = true,
                 store: ConversationStore? = nil) {
+        self.init(now: now, schedulesExpiry: schedulesExpiry,
+                  conversations: SharedConversations(store: store))
+    }
+
+    /// The multi-window form: one archive owner, many models.
+    ///
+    /// Every window restores the same saved conversations and contributes only its own records on
+    /// save, so a chat saved in one window is never deleted by another window's whole-file write.
+    public init(now: @escaping @MainActor () -> Date = { Date() }, schedulesExpiry: Bool = true,
+                conversations: SharedConversations) {
         self.clock = now
         self.schedulesExpiry = schedulesExpiry
         self.draftUpdatedAt = now()
-        self.conversationStore = store
-        if let store {
-            do { restoreSaved(try store.load()) }
-            catch { recordStorageFailure(error) }
+        self.conversations = conversations
+        if let error = conversations.storageError {
+            storageError = error
+            savingDisabled = !conversations.canWrite
         }
+        restoreSaved(conversations.archive)
     }
 
     @discardableResult
@@ -170,7 +181,7 @@ public final class PersonTurnModel {
         return answer.utf8.elementsEqual((draftRevisionSourceAnswer ?? "").utf8)
     }
     public var canSaveActiveConversation: Bool {
-        conversationStore != nil && !savingDisabled && draft(for: draftConversationID) != nil
+        conversations.canWrite && !savingDisabled && draft(for: draftConversationID) != nil
             && (draftContext != nil || !displayedTurns.isEmpty)
             && activeDraft.canBeSaved && !threadIsPrivate(draftConversationID)
     }
@@ -191,7 +202,7 @@ public final class PersonTurnModel {
     /// Root calls this before termination. Pending debounce tasks never carry stale archive values.
     public func flushSavedConversations() {
         cancelSavedFlush()
-        guard !savedConversationIDs.isEmpty, conversationStore != nil, !savingDisabled else { return }
+        guard !savedConversationIDs.isEmpty, conversations.canWrite, !savingDisabled else { return }
         do { try writeSaved(savedConversationIDs) }
         catch { recordStorageFailure(error) }
     }
@@ -639,10 +650,15 @@ public final class PersonTurnModel {
 
     private func writeSaved(_ ids: Set<String>) throws {
         cancelSavedFlush()
-        guard let store = conversationStore, !savingDisabled else { throw ConversationArchiveError.invalid("archive writing is disabled") }
+        guard conversations.canWrite, !savingDisabled else {
+            throw ConversationArchiveError.invalid("archive writing is disabled")
+        }
         let snapshot = try savedSnapshot(ids)
-        try store.save(snapshot)
-        savedConversationIDs = Set(snapshot.conversations.map(\.id))
+        let desired = Set(snapshot.conversations.map(\.id))
+        // Only what this model was tracking and no longer wants is removed. A conversation another
+        // window saved — which this model never loaded — is not mentioned here and therefore survives.
+        try conversations.upsert(snapshot.conversations, removing: savedConversationIDs.subtracting(desired))
+        savedConversationIDs = desired
         storageError = nil
     }
 
@@ -653,7 +669,7 @@ public final class PersonTurnModel {
     }
 
     private func scheduleSavedFlush() {
-        guard !savedConversationIDs.isEmpty, conversationStore != nil, !savingDisabled else { return }
+        guard !savedConversationIDs.isEmpty, conversations.canWrite, !savingDisabled else { return }
         cancelSavedFlush()
         let generation = saveGeneration
         saveTask = Task { @MainActor [weak self] in

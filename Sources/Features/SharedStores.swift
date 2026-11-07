@@ -38,6 +38,95 @@ public final class SharedDownloads {
     }
 }
 
+/// One durable page-session archive for every window.
+///
+/// `PageSessionRouter` is a value. Two controllers each loaded the whole file at construction and
+/// then saved their own copy, so a session created (or evicted) in one window was invisible to the
+/// other until relaunch — and the next whole-file save from the older copy deleted it. This box is
+/// the single owner; a controller's `pageSessionRouter` reads and writes through it. The archive is
+/// global because the tabs it names are: one workspace, one set of page chats.
+@MainActor
+@Observable
+public final class SharedPageSessions {
+    public private(set) var router: PageSessionRouter
+
+    public init(_ router: PageSessionRouter) {
+        self.router = router
+    }
+
+    /// The write-back half of `BrowserController.pageSessionRouter`'s computed setter.
+    func replace(_ router: PageSessionRouter) {
+        self.router = router
+    }
+}
+
+/// One saved-conversation archive for every window.
+///
+/// The live turns and drafts belong to a window's `PersonTurnModel`; the **saved** records do not.
+/// Each model used to hold its own copy of the whole file and write only the ids it happened to know,
+/// so a conversation saved in one window was deleted by the next save from another. This box holds
+/// the one archive and writes the union; a model contributes and removes only its own records.
+@MainActor
+@Observable
+public final class SharedConversations {
+    public private(set) var archive: ConversationArchive
+    /// Why writing stopped, if it did. A corrupt or future-version file leaves this set and
+    /// ``canWrite`` false for every window — the store's "refuse rather than overwrite" rule.
+    public private(set) var storageError: String?
+    public private(set) var canWrite: Bool
+    @ObservationIgnored private let store: ConversationStore?
+
+    public init(store: ConversationStore?) {
+        self.store = store
+        guard let store else {
+            archive = ConversationArchive()
+            canWrite = false
+            return
+        }
+        do {
+            archive = try store.load()
+            canWrite = true
+        } catch {
+            archive = ConversationArchive()
+            storageError = String(describing: error)
+            canWrite = false
+        }
+    }
+
+    /// Applies one window's saved records to the shared archive and writes the result.
+    ///
+    /// `removing` is the caller's explicit deletion, not "everything it did not mention": a window
+    /// that never loaded another window's row must not remove it. Records are upserted by id, so the
+    /// tie-break is **last writer wins per conversation** — the chats are page-owned, and a genuine
+    /// concurrent edit of the same chat is the one case where that is the only honest rule.
+    ///
+    /// Order is stable: surviving records keep their place, new ones are appended. A failed write
+    /// leaves the in-memory archive untouched, and a store-level failure disables further writes
+    /// rather than letting the next window overwrite a file we could not read.
+    func upsert(_ records: [ConversationRecord], removing removed: Set<String>) throws {
+        guard canWrite, let store else {
+            throw ConversationArchiveError.invalid("archive writing is disabled")
+        }
+        var byID = Dictionary(uniqueKeysWithValues: archive.conversations.map { ($0.id, $0) })
+        for id in removed { byID.removeValue(forKey: id) }
+        let existing = Set(archive.conversations.map(\.id))
+        for record in records { byID[record.id] = record }
+
+        var ordered = archive.conversations.compactMap { byID[$0.id] }
+        ordered += records.filter { !existing.contains($0.id) }.compactMap { byID[$0.id] }
+        do {
+            let snapshot = try ConversationArchive(conversations: ordered).publicSnapshot()
+            try store.save(snapshot)
+            archive = snapshot
+            storageError = nil
+        } catch {
+            storageError = String(describing: error)
+            if error is ConversationStoreError { canWrite = false }
+            throw error
+        }
+    }
+}
+
 /// One settings value and one compiled blocklist for every window.
 ///
 /// Settings are bound directly by the Settings view, and the blocklist is derived from them. A

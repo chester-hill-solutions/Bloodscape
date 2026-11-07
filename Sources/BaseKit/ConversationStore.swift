@@ -12,6 +12,11 @@ public enum ConversationStoreError: Error, CustomStringConvertible {
 }
 
 /// Refuses destructive repair. Every write rechecks an existing file before atomically replacing it.
+///
+/// **Ownership:** this is a whole-file store. It must be written through the one
+/// `SharedConversations` value every window uses, which applies each window's records to the union
+/// and writes that. A per-window copy that never loaded another window's conversation would delete
+/// it on the next save.
 public struct ConversationStore: Sendable {
     public static let schemaVersion = 1
     public let url: URL
