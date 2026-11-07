@@ -10,10 +10,56 @@ import Darwin
 @testable import AgentSurface
 
 private final class PersonTurnInbox: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let predicate: @Sendable (String) -> Bool
+        let continuation: CheckedContinuation<String, Never>
+    }
+
     private let lock = NSLock()
     private var lines: [String] = []
-    func append(_ line: String) { lock.lock(); lines.append(line); lock.unlock() }
+    private var waiters: [Waiter] = []
+
+    func append(_ line: String) {
+        lock.lock()
+        lines.append(line)
+        var resumed: [CheckedContinuation<String, Never>] = []
+        waiters.removeAll { waiter in
+            guard waiter.predicate(line) else { return false }
+            resumed.append(waiter.continuation)
+            return true
+        }
+        lock.unlock()
+        for continuation in resumed { continuation.resume(returning: line) }
+    }
+
     func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return lines }
+
+    /// Await the first line that matches, without a wall-clock poll: the socket callback resumes the
+    /// continuation when the bytes arrive. A starved main actor can delay the *resumption*, but it can
+    /// no longer make a fixed three-second budget expire before the predicate has been checked; a
+    /// genuinely lost reply is a hung test, bounded by the suite's time limit.
+    func waitForLine(matching predicate: @escaping @Sendable (String) -> Bool) async -> String {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<String, Never>) in
+                lock.lock()
+                if let line = lines.first(where: predicate) {
+                    lock.unlock()
+                    continuation.resume(returning: line)
+                    return
+                }
+                waiters.append(Waiter(id: id, predicate: predicate, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: {
+            lock.lock()
+            let index = waiters.firstIndex { $0.id == id }
+            let waiter = index.map { waiters.remove(at: $0) }
+            lock.unlock()
+            waiter?.continuation.resume(returning: "")
+        }
+    }
 }
 
 private final class PersonTurnWireCapture: MCPChannel {
@@ -24,7 +70,7 @@ private final class PersonTurnWireCapture: MCPChannel {
 }
 
 @MainActor
-@Suite("Person turns over the real agent transports")
+@Suite("Person turns over the real agent transports", .timeLimit(.minutes(1)))
 struct PersonTurnTransportTests {
     private final class Browser: AgentActionPerforming, AgentCooperationAuthorizing, AgentPersonTurnHandling {
         var turns: [PersonTurn] = []
@@ -128,13 +174,6 @@ struct PersonTurnTransportTests {
         return Fixture(browser: browser, host: host, reporter: reporter, directory: directory)
     }
 
-    private func waitUntil(_ predicate: () -> Bool) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(3))
-        while !predicate(), clock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(predicate())
-    }
-
     private func turn(sessionID: String, text: String = "private-page-excerpt-never-log") -> PersonTurn {
         PersonTurn(conversationID: "conversation-test", sessionID: sessionID,
             question: "person-question-never-log", context: PersonTurnContext(kind: .selection,
@@ -149,14 +188,9 @@ struct PersonTurnTransportTests {
     private func stdioReply(_ client: UnixSocketChannel, inbox: PersonTurnInbox, id: Int,
                             method: String, params: [String: Any] = [:]) async throws -> [String: Any] {
         client.send(try rpc(id, method, params))
-        try await waitUntil {
-            inbox.snapshot().contains { line in
-                (try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])?["id"] as? Int == id
-            }
-        }
-        let line = try #require(inbox.snapshot().first { line in
+        let line = await inbox.waitForLine { line in
             (try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])?["id"] as? Int == id
-        })
+        }
         return try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
     }
 
@@ -194,7 +228,7 @@ struct PersonTurnTransportTests {
             profileID: session.profileID
         )))
 
-        try await waitUntil { inbox.snapshot().contains { $0.contains("notifications/crab/tab_closed") } }
+        _ = await inbox.waitForLine { $0.contains("notifications/crab/tab_closed") }
         let line = try #require(inbox.snapshot().first { $0.contains("notifications/crab/tab_closed") })
         #expect(line.contains("si_after_connect"))
         #expect(!line.contains("event: message"), "stdio must receive a JSON-RPC line, not an SSE frame")
@@ -240,7 +274,7 @@ struct PersonTurnTransportTests {
         let request = turn(sessionID: sessionID)
         fixture.browser.turns = [request]
         fixture.host.personTurnQueued(request)
-        try await waitUntil { inbox.snapshot().contains { $0.contains("notifications/crab/person_turn") } }
+        _ = await inbox.waitForLine { $0.contains("notifications/crab/person_turn") }
         let nudgeLine = try #require(inbox.snapshot().first { $0.contains("notifications/crab/person_turn") })
         let nudge = try #require(try JSONSerialization.jsonObject(with: Data(nudgeLine.utf8)) as? [String: Any])
         let params = try #require(nudge["params"] as? [String: String])
