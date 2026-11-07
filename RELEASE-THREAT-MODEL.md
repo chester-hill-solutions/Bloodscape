@@ -50,6 +50,11 @@ Reviewed: 2026-10-31
   excluded; runtime transport attachments are cleared on save.
 - `audit.jsonl` — tool, argument digest, target ids, outcome and initiator; **never** page text,
   URLs, a field value or the bearer token.
+- **Keychain secret items** — `KeychainSecretStore` writes one generic-password item per
+  `(profile, origin, username)` under service `com.crabscape.agent-secrets.v1.<profile>`, marked
+  `WhenUnlockedThisDeviceOnly` and optionally gated on `.userPresence`. The value is the saved
+  credential. It is not a file this app parses, no tool returns it, and the audit surface records
+  only `origin/username` (a `SecretRef`), never the value.
 - `agent-status.json`, `agent-surface.json` — endpoints and session metadata; the token is absent.
 - `agent-out/` — **new with `grep_page`'s file form**, and the only place this app writes page
   content. One directory per agent session (`agent-out/<session>/grep-<uuid>.json`), mode `0700`,
