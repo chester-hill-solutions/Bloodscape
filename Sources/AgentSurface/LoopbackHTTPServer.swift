@@ -387,6 +387,12 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     private let sessions: HTTPSessionTable
     private let identity: MCPServer.Identity
     private let tools: [ToolDescriptor]
+    /// Per-session advertisement, resolved **before** each request's server is built.
+    ///
+    /// HTTP rebuilds its server per request, so this is also the one transport where an approval can
+    /// change the list on the next request. Nil keeps the fixed `tools` list (tests and an older
+    /// caller).
+    private let toolsForSession: (@Sendable (String?) -> [ToolDescriptor])?
     /// The tool-call handler, carrying the **session id** the call arrived under.
     ///
     /// The id is part of a call's context rather than the tool's arguments: it is what the activity
@@ -412,12 +418,14 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         identity: MCPServer.Identity = .init(name: "crab-browser", version: "0.1", tools: true),
         events: AgentEventBroadcaster,
         tools: [ToolDescriptor],
+        toolsForSession: (@Sendable (String?) -> [ToolDescriptor])? = nil,
         call: @escaping @Sendable (String, [String: String], String?) throws -> String
     ) throws {
         self.configuration = configuration
         self.identity = identity
         self.events = events
         self.tools = tools
+        self.toolsForSession = toolsForSession
         self.call = call
         self.sessions = HTTPSessionTable(
             maxSessions: configuration.maxSessions,
@@ -691,7 +699,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         let callSessionID = effectiveSessionID
         let server = MCPServer(
             identity: identity,
-            tools: tools,
+            tools: toolsForSession?(effectiveSessionID) ?? tools,
             // The handshake settles the revision once; every later request on this connection states
             // it again in this header, because the server below is rebuilt per request and has no
             // memory to consult. A client that omits it gets the floor, which is the least we can

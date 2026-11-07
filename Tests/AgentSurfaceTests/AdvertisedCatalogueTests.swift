@@ -1,3 +1,4 @@
+import EngineBridge
 import XCTest
 
 @testable import AgentSurface
@@ -56,5 +57,38 @@ final class AdvertisedCatalogueTests: XCTestCase {
     /// it would remove the one verb that makes a read-only session efficient.
     func testReaderKeepsTheComposite() {
         XCTAssertTrue(ToolCatalog.advertised(readOnly: true).contains { $0.name == "run" })
+    }
+
+    // MARK: A grant, not a role
+
+    /// The HTTP path rebuilds its list per request, so it can use the session's actual grant. What is
+    /// hidden is only what the grant does not hold: `use:secret` is bought through
+    /// `request_permission`, and until then `fill_secret` can only fail.
+    func testGrantFilterHidesAnUnheldCapabilityAndRevealsItWhenGranted() {
+        let profile = EngineProfileID(rawValue: "pf_http")
+        let acting = SessionGrant.acting(profileID: profile, transport: .http)
+        let names = Set(ToolCatalog.advertised(for: acting).map(\.name))
+        XCTAssertTrue(names.contains("list_tabs"))
+        XCTAssertTrue(names.contains("click"))
+        XCTAssertFalse(names.contains("fill_secret"),
+                       "an acting grant does not hold use:secret, so the tool cannot be called")
+
+        let approved = SessionGrant(
+            capabilities: acting.capabilities.union([.useSecret]),
+            profileID: profile, transport: .http
+        )
+        XCTAssertTrue(ToolCatalog.advertised(for: approved).map(\.name).contains("fill_secret"),
+                      "the approval must be visible in the next list")
+    }
+
+    /// The two filters must agree for the observer, or one of them is lying about the same session.
+    func testGrantFilterMatchesTheReadOnlyFilterForAnObserver() {
+        let observer = SessionGrant.observer(
+            profileID: EngineProfileID(rawValue: "pf_http"), transport: .http
+        )
+        XCTAssertEqual(
+            ToolCatalog.advertised(for: observer).map(\.name),
+            ToolCatalog.advertised(readOnly: true).map(\.name)
+        )
     }
 }

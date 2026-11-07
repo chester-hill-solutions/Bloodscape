@@ -702,6 +702,22 @@ public enum ToolCatalog {
         }
     }
 
+    /// The catalogue filtered to what a **grant** admits.
+    ///
+    /// A transport that can rebuild its list per request (HTTP does) uses this so a session is never
+    /// offered a verb it cannot call. The stdio connection keeps the full acting list on purpose: its
+    /// server is built once, so hiding a capability that `request_permission` could add would make
+    /// the approved tool permanently unreachable on that connection.
+    ///
+    /// `navigate`/`open_tab` stay when `act:tabs(own)` is held: a `file:` destination is a call-time
+    /// check (`requiredCapability`), not a different tool.
+    public static func advertised(for grant: SessionGrant) -> [ToolDescriptor] {
+        all.filter { tool in
+            guard let capability = PolicyEngine.capability(forTool: tool.name) else { return false }
+            return grant.permits(capability)
+        }
+    }
+
     /// Tools that take no arguments, for tests and for the `capabilities` tool.
     ///
     /// Derived from the schema rather than from a hand-kept name list, so the two cannot drift:
