@@ -404,6 +404,20 @@ wait · #11 hand-off surface and priority order · #10 person interaction action
     tab growth, leaked tabs, untracked tabs. Copy their criteria list verbatim and adjust
     thresholds after a first run. *Evidence: `stress/soak.ts`.*
 
+### P4 — person-facing evidence (not agent tools)
+
+11. **Flight recorder** — a person-only rolling buffer (30–60 s) per tab, saved on demand or on
+    failure. No agent tool starts, stops or reads it, exactly like the terminal panel; a visible
+    indicator while recording, auto-expiry, and the same at-rest protection as history. This is
+    the one item in browse's recording list that answers "what did the agent actually do" without
+    opening a new read capability.
+12. **Redacted request index, only if a real failure needs it** — method, host, path with the query
+    stripped, status class, duration, bytes. No headers, no bodies, no cookies and no HAR. A
+    denylist redaction of a full HAR is a new exfiltration surface; an allowlist index is not.
+    CDP already serves anyone who needs a real HAR, outside the audited surface.
+
+*(P4 items are not yet filed as issues.)*
+
 ---
 
 ## 7. Changes to `.plan/agent-benchmark.md`
@@ -438,3 +452,47 @@ wait · #11 hand-off surface and priority order · #10 person interaction action
    mean two capabilities — act on agent-opened tabs, act on lent tabs — which would let a
    person lend a tab read-only. That is a grant-model change and should not ride along
    with this work.
+
+---
+
+## 9. Recording and network capture — the line
+
+A second pass over browse's `network`, `recording` and `flight_recorder` tools, with crab's
+boundary in mind. This refines §5's refusal of network capture; it does not reverse it.
+
+**Take the flight recorder, person-facing.** Last 30–60 seconds per tab, saved on demand or
+when something breaks. It turns `agent_action_completed` and the audit log into something a
+person can watch, and it answers the question a support report cannot: "the click did
+nothing — what did it actually do?" Make it person-only exactly like the terminal panel: no
+agent tool starts, stops or reads it, the buffer is not on the agent surface, a visible
+indicator runs while recording, and it expires on a schedule. A recording of an authenticated
+page is the most sensitive artifact the browser can write, so it gets the same at-rest
+protection as history and never includes the hand-off card or the agent cursor unless asked.
+
+**Do not put recording on the agent surface.** Browse exposes `recording` to the agent. For
+crab that would make the agent a producer of the person's evidence, which is the wrong
+direction: evidence the agent can shape is not evidence.
+
+**Do not ship HAR, redacted or otherwise.** A HAR is a debugging archive of request and
+response headers, cookies, bodies, timings and redirect chains. Redaction is a denylist, and
+a HAR has too many places for it to miss: credentials in query strings, `Referer`,
+`Set-Cookie`, `Authorization`, JSON bodies, custom `_headers`, and WebSocket frames the format
+does not represent at all. More importantly, it is a new read capability that bypasses the
+page boundary: today an agent reads what the page renders; a HAR tool reads what the page
+*sent*, whether or not the page showed it. That needs its own capability, provenance tag,
+audit rows and person grant — a large hole for a debugging convenience. CDP opt-in already
+serves the power user, and that path is explicitly outside the audited surface
+(`capabilities.unmediated_devtools`).
+
+**If network observability is earned, ship a request index.** Method, host, path with the
+query stripped, status class, duration, byte count. Allowlist-shaped, not denylist-shaped.
+No headers, no bodies, no cookies. It is testable, bounded, and cannot leak a token through a
+field nobody remembered to redact.
+
+**For the eval, the fixture's server log is the oracle.** A HAR tool would buy the
+deterministic tier nothing: the loopback fixture already records the request the click sent,
+and that oracle does not depend on the tool under test. If the corpus ever needs a network
+assertion, add it to the fixture, not to the MCP surface.
+
+Priority: flight recorder → request index (only on demand) → a session-trace JSON built from
+the existing event stream, journal and change diffs → never HAR → never always-on recording.
