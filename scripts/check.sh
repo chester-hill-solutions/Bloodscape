@@ -55,18 +55,45 @@ if ! swift build; then
 fi
 
 step "tests"
-# No `--skip-build` here on purpose: `swift build` does *not* build test targets, so
-# `swift test --skip-build` would run whatever test binary happened to exist and report
-# failures from stale code. A gate that lies is worse than no gate.
+# Build the test bundle explicitly: the two runner processes below use `--skip-build`, and running
+# whatever binary happened to exist would report on stale code. A gate that lies is worse than no
+# gate.
+if ! swift build --build-tests; then
+    failures=$((failures + 1))
+fi
+
+# The two frameworks run in **separate processes**, not one `swift test`.
+#
+# XCTest's expectation waiter — `wait(for:)`, and `await fulfillment(of:)` too — parks the main
+# thread in a CFRunLoop mode that does not service the main dispatch queue. Swift Testing's
+# @MainActor tests are jobs on that queue, so in one mixed process an XCTest wait starves them:
+# measured at 20+ seconds of the main thread inside `XCTWaiter`/`mach_msg`, which made unrelated
+# deadline tests fail together on CI (#43). Two processes give each runner its own main thread;
+# they still run concurrently, so wall time is unchanged.
 #
 # The output is kept because the next step reads the **executed** count from it. Counting
 # declarations is not the same fact: a commented-out `@Test` made the declared count one higher
 # than the suite that actually ran, which is exactly the kind of gate that teaches people to
 # ignore it.
 test_log=$(mktemp "${TMPDIR:-/tmp}/crab-tests.XXXXXX")
-if ! swift test 2>&1 | tee "$test_log"; then
+swift_log=$(mktemp "${TMPDIR:-/tmp}/crab-swift-tests.XXXXXX")
+xctest_log=$(mktemp "${TMPDIR:-/tmp}/crab-xctest.XXXXXX")
+
+swift test --skip-build --enable-swift-testing --disable-xctest > "$swift_log" 2>&1 &
+swift_pid=$!
+swift test --skip-build --enable-xctest --disable-swift-testing > "$xctest_log" 2>&1 &
+xctest_pid=$!
+
+swift_status=0
+xctest_status=0
+wait "$swift_pid" || swift_status=$?
+wait "$xctest_pid" || xctest_status=$?
+
+cat "$swift_log" "$xctest_log" | tee "$test_log"
+if [ "$swift_status" -ne 0 ] || [ "$xctest_status" -ne 0 ]; then
     failures=$((failures + 1))
 fi
+rm -f "$swift_log" "$xctest_log"
 
 step "documented test count"
 # The count in README.md was hand-written and went stale (593 and 568 in two places, against the
