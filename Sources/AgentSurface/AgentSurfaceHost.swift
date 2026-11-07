@@ -43,6 +43,10 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
     case readOnMainThread
     case sessionEnded
     case cooperationRefused(tabID: String, state: String, reason: String, cause: CooperationError)
+    /// No saved credential matches the tab's origin (or the requested username).
+    case secretUnavailable(String)
+    /// More than one saved credential matches; the caller must name a username.
+    case secretAmbiguous(String)
 
     public var description: String {
         switch self {
@@ -57,10 +61,20 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
             "Internal error: a page read cannot be performed on the main thread."
         case .sessionEnded:
             "This agent session is not initialized or has ended. Connect and initialize a new session."
+        case .secretUnavailable(let origin):
+            "No saved credential for \(origin). The person must save one in the browser first."
+        case .secretAmbiguous(let origin):
+            "More than one saved credential for \(origin). Pass the username to choose one."
         case .cooperationRefused(let tabID, let state, let reason, let cause):
             "\(cause.description) Tab \(tabID): authority=\(state), reason=\(reason). Inspect get_cooperation before retrying."
         }
     }
+}
+
+/// The result of typing a stored credential. It names the entry, never the value.
+private struct FillSecretPayload: Encodable {
+    let secret: String
+    let characters: Int
 }
 
 /// The machine-readable half of a tool failure: what kind of failure it is, whether a retry can
@@ -325,6 +339,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private let navigationObserver: (any AgentNavigationObserving)?
     /// The live-engine half of `get_tab`, when the app can provide it.
     private let tabObserver: (any AgentTabObservationProviding)?
+    /// The person's saved credentials. Nil is refused rather than silently
+    /// replaced by a store the app did not choose.
+    private let secretStore: (any SecretStore)?
     private let identity: MCPServer.Identity
     private let queue = DispatchQueue(label: "crab.agent-surface")
     /// History replay has its own queue rather than sharing the global utility pool: the replay is
@@ -423,7 +440,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         pageReader: (any AgentPageReading)? = nil,
         pageActor: (any AgentPageActing)? = nil,
         navigationObserver: (any AgentNavigationObserving)? = nil,
-        tabObserver: (any AgentTabObservationProviding)? = nil
+        tabObserver: (any AgentTabObservationProviding)? = nil,
+        secretStore: (any SecretStore)? = nil
     ) {
         self.configuration = configuration
         self.identity = identity
@@ -433,6 +451,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         self.pageActor = pageActor
         self.navigationObserver = navigationObserver
         self.tabObserver = tabObserver
+        self.secretStore = secretStore
         self.auditLog = AuditLog(
             fileURL: configuration.supportDirectory.appendingPathComponent("audit.jsonl")
         )
@@ -2242,6 +2261,47 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     : "Sent \(typing.characterCount) characters. Read the page again to verify the value."
             )
 
+        case "fill_secret":
+            guard let store = secretStore else { throw ToolCallError.stateUnavailable }
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            guard let handle = arguments["handle"] else { throw ToolArgumentError.missing("handle") }
+            guard let itemID = state.workspace.itemID(matching: raw) else {
+                throw ToolCallError.noSuchTab(raw)
+            }
+            // The origin comes from the live tab, never from the caller: an agent
+            // cannot claim a saved credential belongs to a page it is not on.
+            guard let url = state.workspace.item(itemID)?.url,
+                  let origin = SecretRef.origin(of: url) else {
+                throw ToolCallError.secretUnavailable("(not a web origin)")
+            }
+
+            let ref: SecretRef
+            do {
+                ref = try store.match(
+                    profileID: profile.rawValue,
+                    origin: origin,
+                    username: arguments["username"]
+                )
+            } catch SecretLookupError.ambiguous {
+                throw ToolCallError.secretAmbiguous(origin)
+            } catch {
+                throw ToolCallError.secretUnavailable(origin)
+            }
+            guard let value = try store.secret(for: ref), !value.isEmpty else {
+                throw ToolCallError.secretUnavailable(origin)
+            }
+
+            let typing = try typeIntoElement(itemID: itemID, handle: handle, text: value)
+            result = ToolResult(
+                tool: "fill_secret",
+                provenance: .appState,
+                data: Self.encode(FillSecretPayload(
+                    secret: ref.description,
+                    characters: typing.characterCount
+                )),
+                note: "Typed the saved credential for \(ref.description). The value is not in this result."
+            )
+
         case "wait_for_navigation":
             guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
             // The catalogue validated the id's shape and normalised the timeout; whether the tab exists
@@ -3711,6 +3771,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 // The repair is a reconnect, not a retry — a retry of this call has no session.
                 ToolFailure(code: "session_ended", retryable: false,
                             hint: "Connect and initialize a new session; this one has ended.")
+            case .secretUnavailable(let origin):
+                ToolFailure(code: "secret_unavailable", retryable: false,
+                            hint: "The person must save a credential for \(origin) in the browser; no retry supplies one.",
+                            target: origin)
+            case .secretAmbiguous(let origin):
+                ToolFailure(code: "secret_ambiguous", retryable: true,
+                            hint: "Pass username to choose one saved credential for \(origin).",
+                            target: origin)
             case .cooperationRefused(let tabID, _, _, let cause):
                 // No repair of its own — the cause is the repair, and the prose already leads with
                 // it, so the code is the cause's code and the tab is the target.

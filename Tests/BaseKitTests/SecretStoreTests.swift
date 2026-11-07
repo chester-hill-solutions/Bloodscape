@@ -181,6 +181,56 @@ final class SecretStoreTests: XCTestCase {
         XCTAssertEqual(ref.description, "https://example.com/alice")
     }
 
+    func testOriginOfAPageURLKeepsOnlyTheOrigin() throws {
+        XCTAssertEqual(
+            SecretRef.origin(of: try XCTUnwrap(URL(string: "HTTPS://Example.COM:443/login?next=/"))),
+            "https://example.com"
+        )
+        XCTAssertEqual(
+            SecretRef.origin(of: try XCTUnwrap(URL(string: "http://example.com:8080/a/b"))),
+            "http://example.com:8080"
+        )
+        XCTAssertNil(SecretRef.origin(of: try XCTUnwrap(URL(string: "file:///etc/passwd"))))
+        XCTAssertNil(SecretRef.origin(of: try XCTUnwrap(URL(string: "javascript:alert(1)"))))
+    }
+
+    func testMatchFindsTheOnlyCredentialForAnOrigin() throws {
+        let store = InMemorySecretStore()
+        let ref = try makeRef(origin: "https://example.com", username: "alice")
+        try store.set("value", for: ref)
+
+        XCTAssertEqual(
+            try store.match(profileID: "profile-1", origin: "https://example.com"),
+            ref
+        )
+    }
+
+    func testMatchRefusesAnAmbiguousOriginWithoutAUsername() throws {
+        let store = InMemorySecretStore()
+        try store.set("a", for: try makeRef(username: "alice"))
+        try store.set("b", for: try makeRef(username: "bob"))
+
+        XCTAssertThrowsError(
+            try store.match(profileID: "profile-1", origin: "https://example.com")
+        ) { error in
+            XCTAssertEqual(error as? SecretLookupError, .ambiguous)
+        }
+        XCTAssertEqual(
+            try store.match(profileID: "profile-1", origin: "https://example.com", username: "bob").username,
+            "bob"
+        )
+    }
+
+    func testMatchRefusesAnOriginWithNoCredential() throws {
+        let store = InMemorySecretStore()
+
+        XCTAssertThrowsError(
+            try store.match(profileID: "profile-1", origin: "https://example.com")
+        ) { error in
+            XCTAssertEqual(error as? SecretLookupError, .noMatch)
+        }
+    }
+
     // Keychain access can prompt (and needs a signed, entitled process), so it is
     // opt-in rather than part of the default suite.
     func testKeychainRoundTripWhenRequested() throws {

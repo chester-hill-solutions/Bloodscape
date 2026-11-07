@@ -215,7 +215,7 @@ pane and the research about it in the other, built by the agent without touching
 ### The catalogue on the wire (as built, 2026-11)
 
 The list above is the design's first cut and remains a roadmap; what a client actually receives is
-`ToolCatalog.all` — **59 tools**, with `unimplemented` empty, which is the rule that keeps the
+`ToolCatalog.all` — **60 tools**, with `unimplemented` empty, which is the rule that keeps the
 catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
 are pinned by tests.
 
@@ -242,12 +242,12 @@ let a client skip the approval those steps need. A tool with no capability mappi
 annotations at all rather than the protocol defaults, because "we do not know" is the honest answer.
 
 **What a connection is offered is part of its authority.** A read-only connection receives
-`ToolCatalog.advertised(readOnly: true)` — **28 of the 59**, with the withheld 31 being exactly the
+`ToolCatalog.advertised(readOnly: true)` — **28 of the 60**, with the withheld 32 being exactly the
 tools whose capability is mutating. The enforcement already refused those calls; advertising them
 spent a caller's context on verbs that could only fail and told a client that trusted the list that
 the session could do more than it could. `run` stays advertised, since a reader may run reads.
 
-The whole list is **47,316 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **48,423 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 11.5k tokens. A test fails above 48,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -535,6 +535,16 @@ a click can reach it. Two verbs cover exactly that shape:
 - The audit record for `set_field` carries the selector and a **SHA-256 of the value**, never the
   value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
   are interpolated, so this is not a JavaScript execution verb by another name.
+
+**Saved credentials.** `fill_secret(tab_id, handle, username?)` types a credential the person saved
+for the tab's **live origin** into an editable field. The value never crosses the boundary: it is
+read from the Keychain in-process and delivered through the same native input path as `type_text`;
+the result names `origin/username` and the character count, never the value. The origin is taken from
+the tab, not from the caller, so an agent cannot spend a credential on a page it is not on.
+`use:secret` is deliberately not in the acting grant — driving a page is not permission to spend a
+password on it — so the person grants it per session with `request_permission`. When an origin has
+more than one saved username and the call names none, it is refused rather than guessed; a retry
+with `username` is the repair.
 
 A framework can ignore the events while leaving the DOM value unchanged. The field read-back alone
 cannot detect that; it is not evidence that the website saved the change.
@@ -830,7 +840,7 @@ session or change profile; `crab status` lists readers with their count, and a r
 (`doctor` exit `0`), not contended.
 
 A reader is also **offered less**: its `tools/list` is `ToolCatalog.advertised(readOnly: true)`, 28 of
-the 59, with the withheld entries being exactly the tools whose capability is mutating. Advertising
+the 60, with the withheld entries being exactly the tools whose capability is mutating. Advertising
 the full catalogue would spend the reader's context on calls the broker refuses, and say more about
 the session than is true.
 

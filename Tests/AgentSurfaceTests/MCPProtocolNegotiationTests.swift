@@ -188,11 +188,11 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
         let payload = try XCTUnwrap(channel.sent.last)
         let bytes = payload.utf8.count
-        // 47,316 bytes as measured after `get_journal` landed, with `title` and `annotations` on
-        // every tool. The headroom is now under 700 bytes: the next growth is a decision, and it
-        // will have to raise this budget deliberately rather than slip under it.
+        // 48,423 bytes as measured after `get_journal` and `fill_secret` landed, with `title` and
+        // `annotations` on every tool. The old 48,000 budget was raised here deliberately, as its
+        // comment required: the catalogue is per-request context, so growth is a decision.
         XCTAssertLessThan(
-            bytes, 48_000,
+            bytes, 50_000,
             "tools/list is \(bytes) bytes; if this grew on purpose, raise the budget deliberately"
         )
     }

@@ -95,7 +95,7 @@ It maps to `read:sidebar` and resolves only the calling transport's file — nev
 and never the audit log. Its payload can carry page text the call already read, so it is flagged
 `returnsPageContent` and a caller must treat previews as data.
 
-Tool count: 59
+Tool count: 60
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -203,6 +203,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `handle_dialog`
 - `go_back`
 - `go_forward`
+- `fill_secret`
 - `list_downloads`
 - `list_frames`
 - `list_profiles`

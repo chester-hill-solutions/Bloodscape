@@ -627,6 +627,13 @@ public enum ToolCatalog {
             summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read. Refuses password, file, button-like and contenteditable fields.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","selector","value"]}"#,
             returnsPageContent: true),
+        ToolDescriptor(name: "fill_secret", title: "Fill a saved credential",
+            summary: "Type a credential the person saved for this tab's origin into an editable field. The value is never returned. The credential's origin must equal the tab's current origin, and the username must match exactly one saved entry; a different origin, no match or more than one match is refused. Requires use:secret, which is not part of the acting grant — ask the person for it with request_permission. Reports input delivery, not a website outcome; read the page again if you need to verify.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"handle":{"type":"string","description":"The editable element's eh_* handle from a fresh element read."},"username":{"type":"string","description":"Optional. The saved entry's username when the origin has more than one; omit only when it is unambiguous."}},"required":["tab_id","handle"]}"#,
+            // The result echoes the element's role and handle as re-derived before
+            // typing — page-authored fields — so it carries the page-content label.
+            // It never carries the credential itself.
+            returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
             summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. It waits until the element is visible, enabled, still and uncovered, and a failure names which of those it could not get. A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","key"]}"#,
@@ -983,6 +990,9 @@ public enum ToolCatalog {
 
         case "fill", "press_key", "scroll":
             return validatePageAction(tool, arguments)
+
+        case "fill_secret":
+            return validateFillSecret(arguments)
 
         case "wait_for_navigation":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
@@ -2143,6 +2153,32 @@ public enum ToolCatalog {
             return .failure(.missing("handle"))
         }
         return .success(["tab_id": id, "handle": element, "click_count": String(clicks), "diff": mode])
+    }
+
+    /// `fill_secret` takes a tab, a handle and an optional username. It never
+    /// takes a value: the value comes from the person's store, keyed by the
+    /// tab's live origin, so the caller cannot supply or override it.
+    private static func validateFillSecret(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+        let handle = requireHandle("handle", arguments["handle"])
+
+        if case .failure(let error) = tabID { return .failure(error) }
+        if case .failure(let error) = handle { return .failure(error) }
+
+        guard case .success(let id) = tabID, case .success(let element) = handle else {
+            return .failure(.missing("handle"))
+        }
+
+        var normalised = ["tab_id": id, "handle": element]
+        if let username = trimmed(arguments["username"]) {
+            guard username.utf8.count <= 512 else {
+                return .failure(.outOfRange("username", username.utf8.count, 1...512))
+            }
+            normalised["username"] = username
+        }
+        return .success(normalised)
     }
 
     /// `type_text` takes a tab, a handle and the text to send. The text is required and is kept verbatim —
