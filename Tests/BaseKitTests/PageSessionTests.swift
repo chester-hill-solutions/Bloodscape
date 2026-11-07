@@ -286,4 +286,15 @@ struct PageSessionTests {
         #expect(dropped.isEmpty, "one persistable session is within the bound")
         #expect(router.sessions.count == 2)
     }
+
+    @Test("the archive re-points sessions at this launch's profile id")
+    func archiveRemapsProfiles() {
+        let stale = EngineProfileID(rawValue: "pf_older-launch")
+        let live = EngineProfileID.mint()
+        var archive = PageSessionArchive(sessions: [session(profile: stale)])
+
+        #expect(archive.remapProfiles([stale: live]) == 1)
+        #expect(archive.sessions.first?.profileID == live)
+        #expect(archive.remapProfiles([stale: live]) == 0, "a remap is idempotent")
+    }
 }

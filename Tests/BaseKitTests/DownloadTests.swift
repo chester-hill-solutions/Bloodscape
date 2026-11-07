@@ -238,4 +238,17 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(chosen.lastPathComponent, "evil.sh")
         XCTAssertTrue(chosen.path.hasPrefix("/tmp/dl/"))
     }
+
+    /// Same rule as history: the persisted id names a profile this launch does not have.
+    func testRemapsPerLaunchProfileIDs() {
+        var store = DownloadStore(fileURL: tempURL())
+        let stale = EngineProfileID(rawValue: "pf_older-launch")
+        let live = EngineProfileID.mint()
+        _ = store.begin(engineID: 1, fileName: "f.zip", sourceURL: url("https://a.example/f.zip"),
+                        destination: nil, profileID: stale)
+
+        XCTAssertEqual(store.remapProfiles([stale: live]), 1)
+        XCTAssertEqual(store.recent(limit: 10, inProfile: live).count, 1)
+        XCTAssertTrue(store.recent(limit: 10, inProfile: stale).isEmpty)
+    }
 }

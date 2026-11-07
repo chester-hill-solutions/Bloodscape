@@ -3905,7 +3905,42 @@ extension BrowserController {
         for index in workspace.profiles.indices where workspace.profiles[index].isAgentProfile {
             workspace.profiles[index].isIncognito = !(settings?.settings.persistAgentSessions ?? false)
         }
-        Self.alignProfiles(&workspace, with: engine)
+        let profileRemap = Self.alignProfiles(&workspace, with: engine)
+
+        // The workspace is re-pointed above. These three stores are *not* part of it, and they persist
+        // the same per-launch id: without this, the agent's scoped history/downloads answer "nothing"
+        // after every relaunch while the person's unscoped UI still shows the rows, and every revisit
+        // duplicates one because dedupe is `(url, profileID)`.
+        //
+        // Persist the rewrite, not just the in-memory value: the next launch mints a different id
+        // again, and a mapping of last-launch-id → this-launch-id cannot resolve a row still written
+        // with two-launches-ago's id.
+        var history = history
+        var downloads = downloads
+        if !profileRemap.isEmpty {
+            if let sharedHistory {
+                var store = sharedHistory.store
+                if store.remapProfiles(profileRemap) > 0 {
+                    try? store.save()
+                    sharedHistory.replace(store)
+                }
+            } else if history.remapProfiles(profileRemap) > 0 {
+                try? history.save()
+            }
+            if let sharedDownloads {
+                var store = sharedDownloads.store
+                if store.remapProfiles(profileRemap) > 0 {
+                    try? store.save()
+                    sharedDownloads.replace(store)
+                }
+            } else if downloads.remapProfiles(profileRemap) > 0 {
+                try? downloads.save()
+            }
+            if let pageSessionStore, var archive = try? pageSessionStore.load(),
+               archive.remapProfiles(profileRemap) > 0 {
+                try? pageSessionStore.save(archive)
+            }
+        }
         // And the agent's own surface, which nothing used to create: a profile and a space for the
         // agent's tabs to live in. Order matters — after alignment, so the profile it creates is one
         // this launch's engine actually has.
@@ -4060,7 +4095,10 @@ extension BrowserController {
     /// The durable key is the **name**, because the name is what puts a profile's directory on disk and
     /// what a person chose when they made it. So ids are rewritten to whatever the engine minted this
     /// launch, and a profile the engine cannot name is left exactly as it is rather than guessed at.
-    static func alignProfiles(_ workspace: inout Workspace, with engine: any EngineApplication) {
+    @discardableResult
+    static func alignProfiles(
+        _ workspace: inout Workspace, with engine: any EngineApplication
+    ) -> [EngineProfileID: EngineProfileID] {
         var minted: [EngineProfileID: EngineProfileID] = [:]
         let defaultProfileID = workspace.defaultProfileID
         for profile in workspace.profiles {
@@ -4077,7 +4115,7 @@ extension BrowserController {
             }
             minted[profile.id] = engine.makeProfile(name: engineName, incognito: profile.isIncognito)
         }
-        guard !minted.isEmpty else { return }
+        guard !minted.isEmpty else { return [:] }
 
         // `Profile.id` is a `let`, deliberately — an identity that could be reassigned in place is one
         // that can disagree with the `Space.profileID` next to it — so the value is rebuilt rather
@@ -4100,6 +4138,7 @@ extension BrowserController {
                 }
             }
         }
+        return minted
     }
 }
 

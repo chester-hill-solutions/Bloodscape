@@ -234,4 +234,18 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(loaded.entries.count, 1)
         XCTAssertNil(loaded.entries.first?.profileID)
     }
+
+    /// Profile ids are minted per launch, so a persisted row must be re-pointed at the live id.
+    func testRemapsPerLaunchProfileIDs() {
+        var history = HistoryStore(fileURL: tempURL())
+        let stale = EngineProfileID(rawValue: "pf_older-launch")
+        let live = EngineProfileID.mint()
+        history.record(url("https://example.com"), title: "Example", profileID: stale)
+
+        XCTAssertEqual(history.remapProfiles([stale: live]), 1)
+        XCTAssertEqual(history.recent(limit: 10, inProfile: live).count, 1,
+                       "the scoped read the agent makes must see the row after the remap")
+        XCTAssertTrue(history.recent(limit: 10, inProfile: stale).isEmpty)
+        XCTAssertEqual(history.remapProfiles([stale: live]), 0, "a remap is idempotent")
+    }
 }

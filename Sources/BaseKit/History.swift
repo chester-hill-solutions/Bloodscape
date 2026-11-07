@@ -117,6 +117,25 @@ public struct HistoryStore: Sendable {
         entries.removeAll()
     }
 
+    /// Re-points stored rows at this launch's profile ids.
+    ///
+    /// Profile ids are minted per launch, so a row written last launch names a profile this launch
+    /// does not have; the agent's scoped reads then answer "nothing" while the person's unscoped UI
+    /// still shows the data, and a revisit duplicates the row because dedupe is `(url, profileID)`.
+    /// The mapping is the one `alignProfiles` produced. Returns how many rows changed, so the caller
+    /// only rewrites the file when there is something to write.
+    @discardableResult
+    public mutating func remapProfiles(_ mapping: [EngineProfileID: EngineProfileID]) -> Int {
+        guard !mapping.isEmpty else { return 0 }
+        var changed = 0
+        for index in entries.indices {
+            guard let id = entries[index].profileID, let fresh = mapping[id] else { continue }
+            entries[index].profileID = fresh
+            changed += 1
+        }
+        return changed
+    }
+
     /// Whether a URL belongs in history at all.
     public static func isRecordable(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
