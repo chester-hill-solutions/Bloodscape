@@ -137,7 +137,10 @@ struct PageSessionTests {
             try router.share(privateContext, into: page.id)
         }
 
-        router.invalidateSharedContexts(forTab: sharedTab, currentDocumentVersion: 3)
+        router.invalidateSharedContexts(
+            forTab: sharedTab,
+            current: PageContextIdentity(documentVersion: 3, url: "https://shared.example/")
+        )
         let invalidated = try #require(router.session(forTab: tab)?.sharedContexts.first)
         #expect(invalidated.isStale, "a navigation keeps the snapshot as history and marks it stale")
         #expect(invalidated.text == "shared")

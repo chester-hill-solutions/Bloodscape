@@ -51,6 +51,18 @@ public struct SharedPageContext: Codable, Sendable, Equatable, Identifiable {
         isPrivate = try values.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
         isStale = try values.decodeIfPresent(Bool.self, forKey: .isStale) ?? false
     }
+
+    /// Whether this snapshot still describes the context `current` names.
+    ///
+    /// Both halves matter. A load moves `documentVersion`; a same-document navigation (`pushState`,
+    /// an SPA route) moves only `url`. Comparing the generation alone is what let a snapshot of
+    /// `/a` stay "current" after the page's address became `/b`.
+    ///
+    /// A snapshot of an unaddressed tab stores `""`; `current.url` is `nil` in the same case, so the
+    /// comparison normalises rather than calling the two contexts different.
+    public func matches(_ current: PageContextIdentity) -> Bool {
+        documentVersion == current.documentVersion && url == (current.url ?? "")
+    }
 }
 
 /// One durable chat per page.
@@ -316,11 +328,11 @@ public struct PageSessionRouter: Sendable, Equatable {
 
     /// A navigation marks every snapshot of that tab stale. The chat and the evidence survive; the
     /// evidence is never presented as the new document.
-    public mutating func invalidateSharedContexts(forTab tabID: SidebarItemID, currentDocumentVersion: UInt64) {
+    public mutating func invalidateSharedContexts(forTab tabID: SidebarItemID, current: PageContextIdentity) {
         for index in sessions.indices {
             for sharedIndex in sessions[index].sharedContexts.indices
             where sessions[index].sharedContexts[sharedIndex].sourceTabID == tabID
-                && sessions[index].sharedContexts[sharedIndex].documentVersion != currentDocumentVersion {
+                && !sessions[index].sharedContexts[sharedIndex].matches(current) {
                 sessions[index].sharedContexts[sharedIndex].isStale = true
             }
         }

@@ -209,6 +209,30 @@ struct CooperationAuthorityTests {
         #expect(!tab.calls.contains { if case .sendClick = $0 { return true }; return false })
     }
 
+    @Test("a page read that spans a same-document route change is refused")
+    func sameDocumentRouteChangeRejectsAnInFlightRead() async throws {
+        let harness = makeHarness()
+        _ = harness.controller.ensureTab(for: harness.agentTab)
+        let tab = try #require(harness.controller.tab(for: harness.agentTab) as? FakeEngineTab)
+        let context = try harness.controller.agentAuthorizeOperation(
+            sessionID: "session-a", tool: "get_page_text", itemID: harness.agentTab
+        )
+        // A pushState between issuing the read and its answer returning: the DOM is the same
+        // document, the address is not. Accepting the answer would attach /a's text to /b.
+        tab.pageTextRead = {
+            tab.state.url = URL(string: "https://agent.example/checkout")!
+            return .init(text: "Before the route", isTruncated: false)
+        }
+        await #expect(throws: CooperationError.staleAuthority) {
+            try await AgentOperationContext.$current.withValue(context) {
+                try await harness.controller.agentPageText(
+                    itemID: harness.agentTab, maxBytes: 1_024, timeout: .seconds(1)
+                )
+            }
+        }
+        #expect(tab.documentVersion == 0, "the refusal is about the address, not a new document")
+    }
+
     @Test("the agent surface is a sidebar section, so it does not swallow page clicks")
     func sidebarAgentSurfaceDoesNotBlockPageClicks() async throws {
         let harness = makeHarness()

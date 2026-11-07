@@ -3577,6 +3577,7 @@ extension BrowserController: EngineTabDelegate {
         // and `title_changed` fires on the edge where the title differs from the last one we saw.
         let wasLoading = live.isLoading
         let previousTitle = live.title
+        let previousURL = live.url
         live.title = state.title
         live.url = state.url
         live.isLoading = state.isLoading
@@ -3597,11 +3598,17 @@ extension BrowserController: EngineTabDelegate {
             if cooperation.sharedTabs[itemID] != nil {
                 cooperation.documentChanged(itemID: itemID)
             }
-            // A shared page snapshot describes one document. A navigation replaces it, so every
-            // snapshot of this tab becomes historical rather than silently claiming to be current.
-            _ = invalidateSharedContexts(forTab: itemID, currentDocumentVersion: tab.documentVersion)
             if agentCursor?.itemID == itemID { agentCursor = nil }
             if agentLastActedItemID == itemID { agentLastActedItemID = nil }
+        }
+
+        // A shared snapshot describes one document **at one address**. A load replaces the document;
+        // a same-document navigation (`pushState`, `replaceState`, a hash change, an SPA route)
+        // keeps it but moves the address, which `documentVersion` cannot see. Both make every
+        // snapshot of this tab historical rather than current, so the identity compared here is the
+        // generation *and* the address (`PageContextIdentity`).
+        if !wasLoading, (state.isLoading || previousURL != state.url) {
+            _ = invalidateSharedContexts(forTab: itemID, current: tab.pageContextIdentity)
         }
 
         // A selection is a range in a DOM. A load starting replaces that DOM, so the range is gone and
@@ -4945,7 +4952,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
-        let documentVersion = tab.documentVersion
+        let identity = tab.pageContextIdentity
         guard let page = await tab.requestPageText(
             frameID: frameID,
             offset: offset,
@@ -4959,7 +4966,7 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.timedOut(itemID)
         }
 
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
         try didObserveAgentPage(itemID)
         return AgentPageText(
             text: page.text,
@@ -5009,14 +5016,14 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
-        let documentVersion = tab.documentVersion
+        let identity = tab.pageContextIdentity
         guard let dom = await tab.requestDistilledDOM(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
             markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
 
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
         try didObserveAgentPage(itemID)
         return AgentDistilledPage(
             title: dom.title,
@@ -5073,7 +5080,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
-        let documentVersion = tab.documentVersion
+        let identity = tab.pageContextIdentity
         let scope: EngineElementScope = scopeSelector.map { .matching($0) } ?? .interactive
         guard let read = await tab.requestElementHandles(
             EngineElementQuery(frameID: frameID, scope: scope, maxHandles: maxHandles),
@@ -5096,7 +5103,7 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.invalidSelector(scopeSelector)
         }
 
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
         try didObserveAgentPage(itemID)
         // Remember which document each handle came from, so `click`/`type_text` can re-enter it. A
         // top-frame handle has no entry and resolves to the main frame, exactly as before.
@@ -5576,7 +5583,10 @@ extension BrowserController: AgentPageActing {
         guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
-        return await tab.elementAtPoint(cssPoint: point, timeout: .seconds(2))?.element
+        let identity = tab.pageContextIdentity
+        guard let report = await tab.elementAtPoint(cssPoint: point, timeout: .seconds(2)) else { return nil }
+        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+        return report.element
     }
 
     /// Inserts text in the targeted browser and yields between characters for person takeover.
@@ -6304,22 +6314,23 @@ extension BrowserController {
             return
         }
 
-        let documentVersion = tab.documentVersion
+        let identity = tab.pageContextIdentity
         guard let report = await tab.requestPageText(maxBytes: 8_192, timeout: .seconds(2)) else {
             pageSessionError = "The page did not answer, so nothing was shared."
             return
         }
-        // A navigation mid-read would attach the old document's text under a new version.
-        guard tab.documentVersion == documentVersion else {
+        // A navigation mid-read would attach the old document's text under a new version — and a
+        // same-document route change would attach it under a new address without moving the version.
+        // Comparing the full context identity catches both.
+        guard tab.pageContextIdentity == identity else {
             pageSessionError = "The page changed while it was being read. Share it again."
             return
         }
 
-        let url = live(itemID).url ?? item.url
         let context = SharedPageContext(
             sourceTabID: itemID,
-            documentVersion: documentVersion,
-            url: url?.absoluteString ?? "",
+            documentVersion: identity.documentVersion,
+            url: identity.url ?? "",
             text: report.text
         )
         do {
@@ -6345,23 +6356,27 @@ extension BrowserController {
         note("Removed shared context")
     }
 
-    /// Marks snapshots of a tab stale after it navigates. Returns how many were newly marked.
+    /// Marks snapshots of a tab stale after its context moved. Returns how many were newly marked.
+    ///
+    /// The comparison is the full ``PageContextIdentity`` — generation **and** address — because a
+    /// same-document navigation moves only the address and would otherwise leave a snapshot of `/a`
+    /// presented as current at `/b`.
     @discardableResult
-    public func invalidateSharedContexts(forTab tabID: SidebarItemID, currentDocumentVersion: UInt64) -> Int {
+    public func invalidateSharedContexts(forTab tabID: SidebarItemID, current: PageContextIdentity) -> Int {
         let affected = pageSessionRouter.sessions.filter { session in
             session.sharedContexts.contains {
-                $0.sourceTabID == tabID && $0.documentVersion != currentDocumentVersion && !$0.isStale
+                $0.sourceTabID == tabID && !$0.matches(current) && !$0.isStale
             }
         }
         guard !affected.isEmpty else { return 0 }
-        pageSessionRouter.invalidateSharedContexts(forTab: tabID, currentDocumentVersion: currentDocumentVersion)
+        pageSessionRouter.invalidateSharedContexts(forTab: tabID, current: current)
         persistPageSessions()
         for session in affected {
             auditPageContext(.invalidate, pageSessionID: session.id, sourceTabID: tabID, allowed: true)
         }
         return affected.reduce(0) { total, session in
             total + session.sharedContexts.filter {
-                $0.sourceTabID == tabID && $0.documentVersion != currentDocumentVersion
+                $0.sourceTabID == tabID && !$0.matches(current)
             }.count
         }
     }
