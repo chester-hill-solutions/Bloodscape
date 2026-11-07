@@ -356,6 +356,9 @@ public struct Space: Identifiable, Sendable, Codable, Equatable {
         var list = items(in: tier)
         list.insert(item, at: min(max(index, 0), list.count))
         setItems(list, in: tier)
+        #if DEBUG
+        Invariants.checkSpace(self, "after insert")
+        #endif
     }
 
     public mutating func append(_ item: SidebarItem, to tier: SidebarTier) {

@@ -15,7 +15,9 @@ import Darwin
 /// The last of those is the one that matters most. The channel is subject to §6's boundary like every
 /// other part of the surface: an agent that cannot read the user's page title must not be *told* it
 /// when the title changes either, so the routing rule is asserted here rather than assumed.
-@Suite("Agent events — framing, fan-out and routing")
+/// Serialized for the same reason as ``LoopbackHTTPTransportTests``: the round-trip helper blocks a
+/// pool thread on `poll`/`read`, and concurrent blockers starve the @MainActor deadline tests.
+@Suite("Agent events — framing, fan-out and routing", .serialized)
 struct AgentEventTests {
 
     // MARK: Framing
