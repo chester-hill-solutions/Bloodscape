@@ -257,6 +257,18 @@ The whole list is **48,423 bytes** with `title` and `annotations` on every tool,
 and about 11.5k tokens. A test fails above 48,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
+**Tool names and arguments are published API.** A name in `tools/list` is hard-coded by clients, and
+deleting it surfaces on the other side as "tool not found", which reads as a transport fault rather
+than a breaking change. A rename therefore adds the new name and keeps the old one as an alias in
+`ToolCatalog.aliases`: the same schema, a canonical target, a `removeAfter` date and a one-line
+reason, with a description that starts "Deprecated alias of …". An alias resolves to the current tool
+at `tools/call`, `run` step dispatch and policy lookup, so the old name keeps working until it is
+removed. Arguments rename the same way — a removed argument is a breaking change even when the tool
+name survives. An alias lives until its stated date; removing it is a deliberate edit to the alias
+table. `ToolNameContractTests` fails when a name in `Fixtures/tool-name-contract.txt` is neither
+current nor aliased, when an alias names a missing tool or is past its date, and when a new tool is
+not recorded. The manifest is updated when a tool is added, so a later rename has to keep it.
+
 ### What an act verb waits for
 
 The handle-addressed acting verbs do not fire at a target the moment they are asked. Before input is

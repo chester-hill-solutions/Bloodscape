@@ -694,9 +694,65 @@ public enum ToolCatalog {
     /// Derived from the policy table rather than listed here, for the same reason the annotations are:
     /// two lists of the same fact drift, and the drift shows up as a tool that is advertised and then
     /// refused. An unmapped tool is not advertised, because nobody has said what it needs.
+    /// A deprecated wire name that still resolves to a current tool.
+    ///
+    /// A rename is a breaking change for every client that hard-coded the old name, and the failure
+    /// they see is "tool not found", which reads as a transport fault. An alias keeps the old name
+    /// working, marks it deprecated in the description, and has a date after which it is removed.
+    /// `ToolNameContractTests` fails if a published name disappears without one (or if an alias
+    /// outlives its date).
+    public struct ToolAlias: Sendable, Equatable {
+        public var canonical: String
+        /// The alias is removed on or after this date. A date, not a release number: the catalogue
+        /// has no release cadence to anchor to.
+        public var removeAfter: Date
+        /// Why the rename happened, in one line. Shown in the deprecated description.
+        public var reason: String
+
+        public init(canonical: String, removeAfter: Date, reason: String) {
+            self.canonical = canonical
+            self.removeAfter = removeAfter
+            self.reason = reason
+        }
+    }
+
+    /// Old wire names, mapped to the current tool. Empty until a rename happens; adding an entry is
+    /// the only supported way to retire a name.
+    public static let aliases: [String: ToolAlias] = [:]
+
+    /// The current name for a wire name, resolving a deprecated alias.
+    public static func canonicalName(for name: String) -> String {
+        aliases[name]?.canonical ?? name
+    }
+
+    /// Every advertised descriptor: the current catalogue, then any deprecated aliases.
+    public static var descriptors: [ToolDescriptor] {
+        all + aliases.keys.sorted().compactMap { alias in
+            guard let entry = aliases[alias],
+                  let canonical = all.first(where: { $0.name == entry.canonical }) else { return nil }
+            return aliasDescriptor(alias, canonical: canonical, entry: entry)
+        }
+    }
+
+    /// Builds one alias row. Internal so a test can prove the deprecation marking without shipping
+    /// a rename.
+    static func aliasDescriptor(
+        _ alias: String, canonical: ToolDescriptor, entry: ToolAlias
+    ) -> ToolDescriptor {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate]
+        return ToolDescriptor(
+            name: alias,
+            title: canonical.title,
+            summary: "Deprecated alias of \(entry.canonical); \(entry.reason) Removed after \(formatter.string(from: entry.removeAfter)). " + canonical.summary,
+            inputSchema: canonical.inputSchema,
+            returnsPageContent: canonical.returnsPageContent
+        )
+    }
+
     public static func advertised(readOnly: Bool) -> [ToolDescriptor] {
-        guard readOnly else { return all }
-        return all.filter { tool in
+        guard readOnly else { return descriptors }
+        return descriptors.filter { tool in
             guard let capability = PolicyEngine.capability(forTool: tool.name) else { return false }
             return !SessionGrant.mutating.contains(capability)
         }
@@ -712,7 +768,7 @@ public enum ToolCatalog {
     /// `navigate`/`open_tab` stay when `act:tabs(own)` is held: a `file:` destination is a call-time
     /// check (`requiredCapability`), not a different tool.
     public static func advertised(for grant: SessionGrant) -> [ToolDescriptor] {
-        all.filter { tool in
+        descriptors.filter { tool in
             guard let capability = PolicyEngine.capability(forTool: tool.name) else { return false }
             return grant.permits(capability)
         }
@@ -741,7 +797,7 @@ public enum ToolCatalog {
         _ tool: String,
         arguments: [String: String]
     ) -> Result<[String: String], ToolArgumentError> {
-        switch tool {
+        switch ToolCatalog.canonicalName(for: tool) {
         case "list_windows", "get_active_context", "list_profiles", "capabilities", "get_cooperation",
              "restore_last_closed":
             // Nothing to read. Unexpected keys are ignored rather than rejected: the schema
