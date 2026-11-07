@@ -232,6 +232,21 @@ public struct DownloadStore: Sendable {
         items.removeAll()
     }
 
+    /// Re-points stored rows at this launch's profile ids. Same rule and reason as
+    /// ``HistoryStore/remapProfiles(_:)``: the id is written per launch and must be resolved before
+    /// the agent's scoped reads can see the row.
+    @discardableResult
+    public mutating func remapProfiles(_ mapping: [EngineProfileID: EngineProfileID]) -> Int {
+        guard !mapping.isEmpty else { return 0 }
+        var changed = 0
+        for index in items.indices {
+            guard let id = items[index].profileID, let fresh = mapping[id] else { continue }
+            items[index].profileID = fresh
+            changed += 1
+        }
+        return changed
+    }
+
     // MARK: Querying
 
     public func recent(limit: Int = 50) -> [DownloadItem] {

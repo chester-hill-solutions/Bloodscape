@@ -145,6 +145,21 @@ public struct PageSessionArchive: Codable, Sendable, Equatable {
                   }) else { throw PageSessionStoreError.corrupt }
         }
     }
+
+    /// Re-points each session at this launch's profile id. Profile ids are minted per launch and the
+    /// archive persists them, so without this a loaded session names a profile that does not exist
+    /// and its chat resolves to nothing. Returns how many sessions changed.
+    @discardableResult
+    public mutating func remapProfiles(_ mapping: [EngineProfileID: EngineProfileID]) -> Int {
+        guard !mapping.isEmpty else { return 0 }
+        var changed = 0
+        for index in sessions.indices {
+            guard let fresh = mapping[sessions[index].profileID] else { continue }
+            sessions[index].profileID = fresh
+            changed += 1
+        }
+        return changed
+    }
 }
 
 /// Reads and writes the page-session document. A missing file is an empty archive; a corrupt or

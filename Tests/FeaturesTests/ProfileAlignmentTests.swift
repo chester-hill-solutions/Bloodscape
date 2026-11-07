@@ -130,4 +130,60 @@ struct ProfileAlignmentTests {
             try controller.agentOpenTab(url: nil, spaceID: userSpace)
         }
     }
+
+    /// The workspace is not the only thing that persists a per-launch profile id. History, downloads
+    /// and page sessions do too, and nothing re-pointed them: after every relaunch the agent's scoped
+    /// reads answered "nothing" while the person's unscoped UI still showed the rows.
+    @Test("history, downloads and page sessions are re-pointed at the live profile too")
+    func rePointsPersistedRows() throws {
+        let stale = EngineProfileID(rawValue: "pf_from-an-older-launch")
+        let saved = Workspace.bootstrap(defaultProfileID: stale)
+        let workspaceStore = WorkspaceStore(url: temporaryURL("workspace.json"))
+        try workspaceStore.save(saved)
+
+        var history = HistoryStore(fileURL: temporaryURL("history.json"))
+        history.record(URL(string: "https://example.com/")!, title: "Example", profileID: stale)
+        try history.save()
+
+        var downloads = DownloadStore(fileURL: temporaryURL("downloads.json"))
+        _ = downloads.begin(
+            engineID: 1, fileName: "f.zip",
+            sourceURL: URL(string: "https://example.com/f.zip"), destination: nil,
+            profileID: stale
+        )
+        try downloads.save()
+
+        let pageSessions = PageSessionStore(url: temporaryURL("page-sessions.json"))
+        let tab = SidebarItemID.mint()
+        try pageSessions.save(PageSessionArchive(sessions: [
+            PageSession(tabID: tab, profileID: stale)
+        ]))
+
+        let engine = FakeEngine()
+        let controller = BrowserController.make(
+            engine: engine, store: workspaceStore, history: history, downloads: downloads,
+            settings: nil, pageSessionStore: pageSessions
+        )
+
+        let live = try #require(controller.workspace.defaultProfileID)
+        #expect(live != stale)
+        #expect(
+            controller.history.recent(limit: 10, inProfile: live).count == 1,
+            "the agent's scoped history must see the row written last launch"
+        )
+        #expect(
+            controller.downloads.recent(limit: 10, inProfile: live).count == 1,
+            "and its scoped downloads must see theirs"
+        )
+        #expect(
+            controller.pageSessionRouter.session(forTab: tab)?.profileID == live,
+            "a page session must resolve to the live profile"
+        )
+
+        // The rewrite has to be durable: the next launch mints a *different* id, so a row still
+        // written with two-launches-ago's id could never be resolved again.
+        #expect(try pageSessions.load().sessions.first?.profileID == live)
+        #expect(HistoryStore.load(from: history.fileURL).entries.first?.profileID == live)
+        #expect(DownloadStore.load(from: downloads.fileURL).items.first?.profileID == live)
+    }
 }
