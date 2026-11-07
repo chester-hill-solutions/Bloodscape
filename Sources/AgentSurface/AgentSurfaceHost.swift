@@ -852,6 +852,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private enum ReservedSlotDecision {
         /// Not the provisional connection — an ordinary harness slot, decided by the cap alone.
         case notReserved
+        /// A harness slot freed before `initialize`. The reservation is released and the connection
+        /// proceeds under whatever name it gave, like any other writer.
+        case released
         /// A one-shot CLI verb confirmed as the reserved slot; it proceeds like any other writer.
         case confirmed
         /// Closed at `initialize`. The channel is gone and no initialize answer is sent.
@@ -859,27 +862,43 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     }
 
     /// Decides the provisional fifth writer connection at `initialize` — the only moment its name
-    /// exists (DEC-28). A one-shot CLI name (``oneShotCLINames``) is confirmed as the reserved slot
-    /// and proceeds exactly like any other writer: its own session, the standard grant, the event
-    /// subscription, and the existing `finishConnection` release. Anything else — a repl, a harness,
-    /// a lying name, no name at all — is closed *inside the initialize handler*, which runs before
-    /// the server sends its reply, so the connection ends before the client can call a tool. That is
-    /// deliberately stricter than "a lying client gets at most the same one slot" (DEC-B11): a
-    /// lying client gets nothing.
+    /// exists (DEC-28). The reservation is an **overflow state, not a latch**: if a harness slot has
+    /// freed since the connection was accepted, the reservation is released here and the connection
+    /// is admitted under its own name, because there is now room for it. That is the better reading
+    /// of "the client reconnects": it does not have to, and a harness that connected during overflow
+    /// is not closed for the accident of when it initialized.
     ///
-    /// The rule is enforced on the connection that holds the reservation, every time it initializes,
-    /// even if a harness slot has freed up since it connected — the reservation hosts one-shot names
-    /// only, and a client refused here simply reconnects into the free harness slot. A connection
-    /// that never initializes holds the reservation until it leaves, but it is inert: a call on an
-    /// uninitialized session is refused (`requiresInitializedSession`), so the most it costs is the
-    /// reserved slot itself, never a harness one.
+    /// If the slots are still full, the one-shot rule applies. A one-shot CLI name
+    /// (``oneShotCLINames``) is confirmed as the reserved slot and proceeds exactly like any other
+    /// writer: its own session, the standard grant, the event subscription, and the existing
+    /// `finishConnection` release. Anything else — a repl, a harness, a lying name, no name at all —
+    /// is closed *inside the initialize handler*, which runs before the server sends its reply, so
+    /// the connection ends before the client can call a tool. That is deliberately stricter than "a
+    /// lying client gets at most the same one slot" (DEC-B11): a lying client gets nothing.
+    ///
+    /// A connection that never initializes holds the reservation until it leaves, but it is inert: a
+    /// call on an uninitialized session is refused (`requiresInitializedSession`), so the most it
+    /// costs is the reserved slot itself, never a harness one.
     private func resolveReservedSlot(
         sessionID: String, clientName: String?
     ) -> ReservedSlotDecision {
         connectionLock.lock()
         let holdsReservation = reservedStdioSessionID == sessionID
+        // Harness slots are the writers beside the reservation. Re-counted here, not remembered from
+        // accept: a holder may have left while this connection waited for its handshake.
+        let harness = stdioConnections.values.count {
+            !$0.readOnly && $0.sessionID != sessionID
+        }
+        let hasRoom = harness < Self.maximumStdioClients
+        if holdsReservation, hasRoom {
+            reservedStdioSessionID = nil
+        }
         connectionLock.unlock()
         guard holdsReservation else { return .notReserved }
+        if hasRoom {
+            AppLog.agent.notice("reserved slot released for a free harness slot id=\(sessionID, privacy: .public)")
+            return .released
+        }
         guard let clientName, Self.oneShotCLINames.contains(clientName) else {
             log("the reserved writer slot is for one-shot CLI calls; closing a connection that named itself \(clientName.map { "'\($0)'" } ?? "nothing")")
             AppLog.agent.notice("reserved slot refused id=\(sessionID, privacy: .public)")

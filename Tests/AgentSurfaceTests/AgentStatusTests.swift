@@ -1456,6 +1456,58 @@ final class AgentStatusTests: XCTestCase {
         }
     }
 
+    /// The reservation is an **overflow state, not a latch**. A provisional fifth connection that
+    /// has not named itself yet must be admitted if a harness slot frees before its `initialize`,
+    /// rather than closed because of when it happened to connect.
+    func testAProvisionalConnectionIsAdmittedWhenASlotFreesBeforeInitialize() async throws {
+        let harness = try await hostWithIdleHolders(AgentSurfaceHost.maximumStdioClients)
+        defer {
+            harness.holders.forEach { $0.close() }
+            harness.host.stop()
+            try? FileManager.default.removeItem(atPath: harness.socketPath)
+            try? FileManager.default.removeItem(at: harness.directory)
+        }
+
+        let provisional = try RawCLIClient(socketPath: harness.socketPath, label: "provisional")
+        defer { provisional.close() }
+        // Fifth writer: it holds the reservation and has not sent a name yet.
+        let reserved = ContinuousClock.now + .seconds(5)
+        while AgentStatus.load(from: harness.statusURL)?.reservedStdioClient == nil {
+            guard ContinuousClock.now < reserved else {
+                XCTFail("the fifth connection did not take the reserved slot")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // A holder leaves before the provisional connection names itself.
+        harness.holders[0].close()
+        let freed = ContinuousClock.now + .seconds(5)
+        while AgentStatus.load(from: harness.statusURL)?.stdioClients.count
+                != AgentSurfaceHost.maximumStdioClients - 1 {
+            guard ContinuousClock.now < freed else {
+                XCTFail("the harness slot did not free")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // A non-one-shot name is admitted because there is room now. A refusal would be an EOF, so
+        // an answer is the property under test — not how long it took.
+        let reply = try await provisional.initialize(name: "crab harness")
+        XCTAssertNil(reply["error"], "\(reply)")
+        XCTAssertNotNil(reply["result"], "the provisional connection must receive an initialize answer")
+
+        let admitted = ContinuousClock.now + .seconds(5)
+        while AgentStatus.load(from: harness.statusURL)?.reservedStdioClient != nil {
+            guard ContinuousClock.now < admitted else {
+                XCTFail("the released reservation must not still be published")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     func testStatusDoesNotPresentADeadDiscoveryAsRunning() throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

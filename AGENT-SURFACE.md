@@ -767,11 +767,14 @@ one-shot CLI slot. A client below the harness cap is normal, and `doctor` report
 the number. When the four harness slots are held, the next connection is not refused but
 **provisionally accepted**: the only thing that identifies a one-shot CLI call is the name it sends
 at `initialize`, which does not exist at `accept`, and the kernel cannot help — `crab` is one binary
-for `exec`, `repl` and `tools`. At `initialize` a one-shot name (`crab exec`, `crab tools`,
-`crab run`) is confirmed as the reserved slot; anything else — a repl, a harness, a lying name — is
-closed inside the handshake, before it can call a tool. A connection that never completes its
-handshake holds the reservation until it leaves, but it is inert: calls on an uninitialized session
-are refused, so it can cost the reserved slot, never a harness one.
+for `exec`, `repl` and `tools`. At `initialize` the host first re-counts the harness slots: if one
+has freed since the connection was accepted, the reservation is released and the connection is
+admitted under the name it gave — the reservation is overflow, not a latch. Only when the slots are
+still full is a one-shot name (`crab exec`, `crab tools`, `crab run`) confirmed as the reserved slot;
+anything else — a repl, a harness, a lying name — is closed inside the handshake, before it can call
+a tool. A connection that never completes its handshake holds the reservation until it leaves, but it
+is inert: calls on an uninitialized session are refused, so it can cost the reserved slot, never a
+harness one.
 
 That is why "full" has two states, and the record names both. **Harness slots full but the reserved
 slot free** is not contention: `clients: 4/4` with `reserved: free — a one-shot CLI call may still
