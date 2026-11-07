@@ -90,6 +90,9 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "move_tab": "agentMoveTab",
             "click": "agentClick",
             "type_text": "agentTypeText",
+            // A saved credential is typed through the same native path as `type_text`; the
+            // store and origin check are the host's, not a second protocol verb.
+            "fill_secret": "agentTypeText",
             "fill": "agentFill",
             "press_key": "agentPressKey",
             "scroll": "agentScroll",
