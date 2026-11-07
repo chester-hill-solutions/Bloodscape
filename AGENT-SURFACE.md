@@ -1676,9 +1676,12 @@ the full nested MCP reply fits 1 MiB, so large records can reduce the item count
 signed, session-bound cursor to continue the captured membership snapshot. Updates keep their
 position, deleted records disappear, and new submissions require a fresh listing. The person's
 inbox persists review decisions with revision checks and cannot be
-opened by the agent. Agent-authored summaries carry `agentAuthored` provenance. Approval records a
-review; it neither submits a web form nor restores page write authority. Private results are not
-encoded in Workspace v5. Runtime profile IDs are not used as durable work ownership keys.
+opened by the agent. Agent-authored summaries carry `agentAuthored` provenance. Submission and review
+are **metadata**: `submit_work` grants no page authority and removes none, and approve/request-changes
+does not take a tab away, so a requested revision remains possible. Approval records a review; it
+neither submits a web form nor restores authority that was never lost. The person takes a page by
+using it, the pause switch, or ending the session. Private results are not encoded in Workspace v5.
+Runtime profile IDs are not used as durable work ownership keys.
 
 Saved conversations are a separate per-thread person choice. The local `conversations.json` archive
 contains captured source text, drafts and agent-authored replies only for opted-in nonprivate

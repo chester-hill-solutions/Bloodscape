@@ -3410,10 +3410,9 @@ extension BrowserController {
         do {
             _ = try workspace.reviewWork(id: item.id, decision: decision, comment: comment,
                                          expectedRevision: item.revision)
-            for id in item.tabIDs {
-                tabsByItem[id]?.endProgrammaticInput()
-                cooperation.takeOver(id)
-            }
+            // A verdict is about the work item, not the page. Approving or requesting changes does not
+            // take the tab away: `changesRequested` must leave the agent able to make the revision, and
+            // the person takes the page by using it (or by the pause switch), not by reviewing a claim.
             persist()
         } catch { cooperationMessage = String(describing: error) }
     }
@@ -3557,13 +3556,17 @@ extension BrowserController: AgentWorkManaging {
 
     /// The other half: the session's claim on the submitted tabs, and the save. Paired with
     /// ``agentAuthorizeWork(sessionID:tabIDs:)`` above so both entry points share one set of rules.
+    /// Submission is **metadata**: it records what the agent claims it did, and it changes no
+    /// authority. The person taking the page — a click on it, the pause switch, ending the session —
+    /// is what does; a claim about finished work is not a control transfer.
+    ///
+    /// This used to `endProgrammaticInput`, `cooperation.takeOver` and insert every submitted tab into
+    /// `keptAgentTabs`. The last was the real effect on an agent-space tab, and it made a metadata
+    /// verb silently remove write authority for the rest of the session; after `changesRequested` the
+    /// agent could not make the revision the person had just asked for. Kept as the one place both
+    /// submission paths pass through, so the rule has a name rather than being an absence.
     func agentDidSubmitWork(tabIDs: [SidebarItemID]) {
-        for tabID in tabIDs {
-            tabsByItem[tabID]?.endProgrammaticInput()
-            cooperation.takeOver(tabID)
-            keptAgentTabs.insert(tabID)
-        }
-        persist()
+        _ = tabIDs
     }
 }
 
