@@ -143,6 +143,15 @@ struct WorkPageTests {
         }
         #expect(structured["code"] == .string("reply_too_large"))
         #expect(structured["retryable"] == .bool(true))
+        // #15: the failure-path truncation names where it stopped, in bytes, so the caller knows
+        // how far past the limit it asked instead of only being told to ask for less.
+        guard case .object(let loss)? = structured["loss"] else {
+            Issue.record("the backstop must name what it truncated"); return
+        }
+        #expect(loss["resource"] == .string("reply"))
+        #expect(loss["extent"] == .string("partial"))
+        #expect(loss["boundary"] == .number(Double(MCPToolWire.maximumMessageBytes)))
+        #expect(loss["unit"] == .string("bytes"))
         #expect(capture.lines[0].utf8.count + 1 <= MCPToolWire.maximumMessageBytes)
         server.receive(#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, from: capture)
         #expect(try MCPResponse.decode(capture.lines[1]).id == .int(2))

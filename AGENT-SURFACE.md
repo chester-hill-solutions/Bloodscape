@@ -1177,6 +1177,30 @@ session), session identity in `Mcp-Session-Id`. Plus `GET /healthz` returning `2
 empty body and **no information** — no version, no tool list, no auth probe. Unauthenticated
 requests get `401` and nothing else. Never leak the tool catalogue before auth.
 
+### What a failure tells you
+
+A tool failure is a normal `result` with `isError: true`; the prose in `content[0].text` is the
+error's own description, unchanged. Beside it, `structuredContent` carries what a caller can branch
+on: `code`, `retryable`, `hint` (the repair), `target` (the id, handle or field the error already
+named) and, for a policy denial, `missing_capability`.
+
+`loss` is the other half of the hint — what the call invalidated. It is present only when the caller
+held a reference that no longer resolves, and it is additive: a client that reads prose is
+unaffected.
+
+- `resource` — the kind of thing lost, in the app's own vocabulary: `tab`, `element handles`,
+  `dialog`, `page context`, `reply`.
+- `extent` — `total` when every reference to the resource is stale (a closed tab, every handle from
+  a replaced document, a dismissed dialog); `partial` when the resource still exists and delivery
+  stopped at `boundary`.
+- `boundary` and `unit` — for a partial loss, where delivery stopped and what it is counted in. The
+  reply backstop is the failure-path truncation: the content exists, delivery stopped at the wire
+  limit, and the pair names that limit in bytes.
+
+A rejected argument, a policy refusal and a foreign item carry no `loss`: nothing the caller held
+stopped being true. The loss strings are app vocabulary and never page text, for the same reason the
+actionability detail carries none (see "What an act verb waits for").
+
 ## 8. Human-in-the-loop and auditability
 
 - **Everything the agent does is visible.** Agent-opened tabs get a distinct treatment

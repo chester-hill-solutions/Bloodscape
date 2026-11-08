@@ -334,6 +334,167 @@ struct ToolFailureTests {
         }
     }
 
+    // MARK: - What the failure invalidated (#15)
+
+    /// Every failure the surface gives a loss, with the resource it must name. Kept in one table so
+    /// the vocabulary check and the per-case assertions cannot drift from the annotations.
+    ///
+    /// The rule for inclusion is narrow on purpose: a loss is a *reference the caller already holds*
+    /// that no longer resolves. A rejected argument, a policy refusal and a foreign item are not
+    /// losses — nothing the caller had stopped being true.
+    private var lossCases: [(error: any Error, resource: String)] {
+        let id = SidebarItemID(rawValue: "si_1")
+        return [
+            (ToolCallError.noSuchTab("tb_1"), "tab"),
+            (ToolCallError.noSuchWindow("w_1"), "window"),
+            (ToolCallError.sessionEnded, "session"),
+            (AgentPageReadError.noSuchItem(id), "tab"),
+            (AgentPageReadError.noSuchFrame("f_1"), "frame ids"),
+            (AgentPageActionError.noSuchItem(id), "tab"),
+            (AgentPageActionError.noSuchHandle("eh_1"), "element handles"),
+            (AgentPageActionError.noSuchFrame("f_1"), "frame ids"),
+            (AgentActionError.noSuchItem(id), "tab"),
+            (AgentActionError.noSuchSpace(SpaceID(rawValue: "sp_1")), "space"),
+            (CooperationError.staleAuthority, "page context"),
+            (CooperationError.freshReadRequired, "page read"),
+            (CooperationError.originChanged, "shared tab"),
+            (NativeControlError.staleDialog("dlg_1"), "dialog"),
+            (NativeControlError.staleSurface("ns_1"), "surface"),
+            (PersonTurnError.unknownTurn, "request"),
+            (PersonTurnError.notWaiting, "request"),
+            (PersonTurnError.staleRevision, "answer revision"),
+        ]
+    }
+
+    @Test("every failure that invalidates prior state names the resource it lost")
+    func lossesNameTheInvalidatedResource() {
+        for entry in lossCases {
+            let failure = AgentSurfaceHost.toolFailure(for: entry.error)
+            #expect(failure.loss?.resource == entry.resource,
+                    "\(entry.error) must name \(entry.resource), not \(failure.loss?.resource ?? "nil")")
+            #expect(failure.loss?.extent == .total,
+                    "\(entry.error): a resource that no longer resolves is a total loss")
+            #expect(failure.loss?.boundary == nil, "\(entry.error): a total loss carries no boundary")
+            #expect(!failure.hint.isEmpty, "\(entry.error): the repair hint is preserved")
+        }
+    }
+
+    /// A stale handle is the DOM telling the caller the handle table is gone, not just one entry:
+    /// every handle from that read was minted against the document that was replaced.
+    @Test("a stale handle is a total loss of the handle table, and the repair is unchanged")
+    func aStaleHandleLosesTheWholeTable() {
+        let failure = AgentSurfaceHost.toolFailure(for: AgentPageActionError.noSuchHandle("eh_9"))
+        #expect(failure.loss == ToolLoss(resource: "element handles", extent: .total))
+        #expect(failure.hint == "Re-read handles; the document changed.")
+        #expect(failure.target == "eh_9", "the one handle that failed is still named")
+    }
+
+    /// The loss never carries page-authored text. The resources are app vocabulary, so a future
+    /// change cannot smuggle page text in by way of the error's payload.
+    @Test("a loss names app vocabulary, never page text")
+    func lossesCarryNoPageText() {
+        let vocabulary: Set<String> = [
+            "tab", "window", "space", "session", "element handles", "frame ids",
+            "page context", "page read", "shared tab", "dialog", "surface", "request",
+            "answer revision", "reply",
+        ]
+        for entry in lossCases {
+            let resource = AgentSurfaceHost.toolFailure(for: entry.error).loss?.resource ?? ""
+            #expect(vocabulary.contains(resource), "\(resource) is not app vocabulary")
+            #expect(!resource.contains("<") && !resource.contains(">"),
+                    "\(resource) looks like markup, not a resource name")
+        }
+    }
+
+    /// The other half: a failure that lost nothing must not invent a loss. The dimension is only
+    /// useful if its presence means something.
+    @Test("a failure that invalidates nothing carries no loss")
+    func noLossWhereNothingWasLost() {
+        let id = SidebarItemID(rawValue: "si_1")
+        let cases: [any Error] = [
+            ToolArgumentError.missing("tab_id"),
+            PolicyDenial.denied(missing: .actPage, reason: "not on the grant"),
+            AgentPageReadError.foreignItem(id),
+            AgentPageReadError.invalidSelector("a["),
+            AgentPageActionError.notActionable,
+            AgentActionError.foreignItem(id),
+            CooperationError.takenOver,
+            NativeControlError.dialogOpen(tabID: id, dialogID: "dlg_1"),
+            NativeControlError.picker("select"),
+        ]
+        for error in cases {
+            #expect(AgentSurfaceHost.toolFailure(for: error).loss == nil,
+                    "\(error) did not invalidate anything, so it must carry no loss")
+        }
+    }
+
+    /// `reply_too_large` is the failure-path truncation: the content exists at the source, and
+    /// delivery stopped at the wire limit. The boundary is named in bytes, so the caller knows how
+    /// far past the limit it asked rather than only being told to ask for less.
+    @Test("a truncated reply reports the boundary it stopped at")
+    func aTruncatedReplyCarriesItsBoundary() {
+        let failure = ToolFailure.replyTooLarge
+        #expect(failure.loss?.resource == "reply")
+        #expect(failure.loss?.extent == .partial)
+        #expect(failure.loss?.boundary == MCPToolWire.maximumMessageBytes)
+        #expect(failure.loss?.unit == "bytes")
+        #expect(failure.hint.contains("less"), "the repair is preserved")
+    }
+
+    // MARK: - The loss on the wire
+
+    /// A total loss crosses the wire as `resource` + `extent`, with no boundary or unit: absent
+    /// rather than nulled, like the other optional members.
+    @Test("a total loss crosses the wire as resource and extent only")
+    func totalLossOnTheWire() throws {
+        let failure = AgentSurfaceHost.toolFailure(for: AgentPageActionError.noSuchHandle("eh_1"))
+        let line = MCPToolWire.result(text: "gone", isError: true, failure: failure, id: .int(1)).jsonLine
+        let structured = try structuredContent(of: line)
+        guard case .object(let loss)? = structured["loss"] else {
+            Issue.record("the failure carries no loss"); return
+        }
+        #expect(loss["resource"] == .string("element handles"))
+        #expect(loss["extent"] == .string("total"))
+        #expect(loss["boundary"] == nil)
+        #expect(loss["unit"] == nil)
+    }
+
+    /// A partial loss carries its boundary and unit beside it, so a bare integer never has to be
+    /// interpreted.
+    @Test("a partial loss crosses the wire with its boundary and unit")
+    func partialLossOnTheWire() throws {
+        let line = MCPToolWire.result(text: "too large", isError: true, failure: .replyTooLarge, id: .int(2)).jsonLine
+        let structured = try structuredContent(of: line)
+        guard case .object(let loss)? = structured["loss"] else {
+            Issue.record("the backstop carries no loss"); return
+        }
+        #expect(loss["resource"] == .string("reply"))
+        #expect(loss["extent"] == .string("partial"))
+        #expect(loss["boundary"] == .number(Double(MCPToolWire.maximumMessageBytes)))
+        #expect(loss["unit"] == .string("bytes"))
+    }
+
+    /// A failure with nothing lost has no `loss` member at all — the same absent-not-null rule the
+    /// target and missing capability follow.
+    @Test("a failure with nothing lost has no loss member")
+    func noLossMemberOnTheWire() throws {
+        let failure = AgentSurfaceHost.toolFailure(for: ToolArgumentError.missing("tab_id"))
+        let line = MCPToolWire.result(text: "missing", isError: true, failure: failure, id: .int(3)).jsonLine
+        #expect(try structuredContent(of: line)["loss"] == nil)
+    }
+
+    private func structuredContent(of line: String) throws -> [String: MCPValue] {
+        let response = try MCPResponse.decode(line)
+        guard case .object(let result)? = response.result,
+              case .object(let structured)? = result["structuredContent"]
+        else {
+            throw WireShapeError.noStructuredContent
+        }
+        return structured
+    }
+
+    private enum WireShapeError: Error { case noStructuredContent }
+
     // MARK: - The assertion every table runs
 
     /// What every enumerating test asserts, in one place: the exact code, the exact retryable, a
