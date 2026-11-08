@@ -206,11 +206,19 @@ struct PageSessionTransportTests {
         return Fixture(browser: browser, host: host, reporter: reporter, directory: directory)
     }
 
+    /// A **hang detector**, not a latency budget.
+    ///
+    /// A real listener answers in milliseconds and the whole test has been measured at six seconds
+    /// under a full parallel `check.sh`, because this suite shares the main actor and the socket
+    /// queue with every other `@MainActor` suite. A three-second bound therefore measured the
+    /// scheduler, not the behaviour — the failure this replaces (`FN14-5`,
+    /// `.plan/orchestration-pipeline.md`). Sixty seconds is far past any real answer and still short
+    /// enough that a wedged listener fails the run rather than hanging it.
     private func waitUntil(_ predicate: () -> Bool) async throws {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(3))
+        let deadline = clock.now.advanced(by: .seconds(60))
         while !predicate(), clock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(predicate())
+        try #require(predicate(), "a wedged listener: the reply never arrived")
     }
 
     private func rpc(_ id: Int, _ method: String, _ params: [String: Any] = [:]) throws -> String {
