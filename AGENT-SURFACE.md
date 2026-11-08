@@ -253,8 +253,8 @@ next `tools/list`; until then the tool it gates is not offered. Stdio keeps the 
 purpose: its server is built once, so hiding a capability an approval could add would make the
 approved tool unreachable for that connection.
 
-The whole list is **48,423 bytes** with `title` and `annotations` on every tool, measured on the wire
-and about 11.5k tokens. A test fails above 48,000: the catalogue is per-request context, so growth is
+The whole list is **48,763 bytes** with `title` and `annotations` on every tool, measured on the wire
+and about 12.2k tokens. A test fails at 50,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
 **Tool names and arguments are published API.** A name in `tools/list` is hard-coded by clients, and
