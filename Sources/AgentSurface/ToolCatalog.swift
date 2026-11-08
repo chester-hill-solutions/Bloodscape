@@ -760,12 +760,50 @@ public enum ToolCatalog {
         return "It waits until the element is \(list), and a failure names which of those it could not get."
     }()
 
-    public static func advertised(readOnly: Bool) -> [ToolDescriptor] {
-        guard readOnly else { return descriptors }
-        return descriptors.filter { tool in
+    /// A catalogue shape a caller may choose for a whole launch.
+    ///
+    /// `full` is the surface this project has always had and stays the default; `slim` exists for a
+    /// caller that would rather spend its context on the work than on definitions. The verbs are the
+    /// same names, the same schemas and the same enforcement — a profile only decides what is
+    /// *advertised*, never what is permitted, so switching back changes no capability.
+    public enum CatalogueProfile: String, Sendable, CaseIterable {
+        case full
+        case slim
+
+        /// Resolve the launch opt-in from its environment value.
+        ///
+        /// Only the exact spelling opts in. A typo, an empty string or an unrelated value must not
+        /// silently change what every agent is offered, so anything else is `full` — the default and
+        /// the surface this project has always had.
+        public static func resolve(environment value: String?) -> CatalogueProfile {
+            value == CatalogueProfile.slim.rawValue ? .slim : .full
+        }
+    }
+
+    /// The verbs the slim profile keeps: the loop a caller needs to reach, read, find, act and wait.
+    ///
+    /// Ten names, deliberately: discovery (`list_tabs`), arrival (`open_tab`, `navigate`), reading
+    /// (`get_page_text`), finding something addressable (`get_element_handles`), three acts
+    /// (`click`, `fill`, `press_key`) and two waits (`wait_for_load_state`, `wait_for_navigation`).
+    /// A name that leaves `descriptors` would silently shrink the profile, so `AdvertisedCatalogueTests`
+    /// pins the set and the subset rule; `ToolNameContractTests` already owns the names themselves.
+    public static let slimNames: Set<String> = [
+        "list_tabs", "open_tab", "navigate",
+        "get_page_text", "get_element_handles",
+        "click", "fill", "press_key",
+        "wait_for_load_state", "wait_for_navigation",
+    ]
+
+    public static func advertised(
+        readOnly: Bool,
+        profile: CatalogueProfile = .full
+    ) -> [ToolDescriptor] {
+        guard readOnly else { return narrow(descriptors, to: profile) }
+        let reads = descriptors.filter { tool in
             guard let capability = PolicyEngine.capability(forTool: tool.name) else { return false }
             return !SessionGrant.mutating.contains(capability)
         }
+        return narrow(reads, to: profile)
     }
 
     /// The catalogue filtered to what a **grant** admits.
@@ -777,10 +815,30 @@ public enum ToolCatalog {
     ///
     /// `navigate`/`open_tab` stay when `act:tabs(own)` is held: a `file:` destination is a call-time
     /// check (`requiredCapability`), not a different tool.
-    public static func advertised(for grant: SessionGrant) -> [ToolDescriptor] {
-        descriptors.filter { tool in
+    ///
+    /// `profile` narrows what the grant admits; it never widens it. A slim reader therefore gets the
+    /// slim reads, and a slim acting grant gets the slim verbs it holds — an intersection, not a
+    /// replacement, so a profile can never offer a verb the grant would refuse.
+    public static func advertised(
+        for grant: SessionGrant,
+        profile: CatalogueProfile = .full
+    ) -> [ToolDescriptor] {
+        narrow(descriptors.filter { tool in
             guard let capability = PolicyEngine.capability(forTool: tool.name) else { return false }
             return grant.permits(capability)
+        }, to: profile)
+    }
+
+    /// The one place a profile is applied. A new profile changes this switch and nowhere else.
+    private static func narrow(
+        _ tools: [ToolDescriptor],
+        to profile: CatalogueProfile
+    ) -> [ToolDescriptor] {
+        switch profile {
+        case .full:
+            return tools
+        case .slim:
+            return tools.filter { slimNames.contains($0.name) }
         }
     }
 

@@ -86,6 +86,17 @@ struct CrabMain: CefSwiftApp {
             .settings.agentHTTPEnabled
     }
 
+    /// `CRAB_AGENT_CATALOGUE=slim` opts this launch into the reduced catalogue.
+    ///
+    /// Only the exact value selects it. A typo must not silently change what every agent is offered,
+    /// so anything else — including an empty value — is the full profile, which is also the default
+    /// and the surface this project has always had. It is launch-wide rather than per session because
+    /// the stdio server is built once per connection with its list fixed at accept: a per-session
+    /// switch that could not reach that list would be a promise the transport cannot keep.
+    static var resolvedCatalogueProfile: ToolCatalog.CatalogueProfile {
+        .resolve(environment: ProcessInfo.processInfo.environment["CRAB_AGENT_CATALOGUE"])
+    }
+
     /// The bundle's version, for the launch line. A log that cannot say which build produced it is
     /// not a log a support engineer can act on.
     @MainActor private static var appVersion: String {
@@ -360,7 +371,8 @@ struct CrabMain: CefSwiftApp {
                 agentHTTPEnabled: Self.resolvedAgentHTTP,
                 agentHTTPToken: Self.agentHTTPTokenOverride,
                 appVersion: Self.appVersion,
-                buildVersion: Self.buildVersion
+                buildVersion: Self.buildVersion,
+                catalogueProfile: Self.resolvedCatalogueProfile
             ),
             stateProvider: {
                 let key = registry.keyWindowID ?? built.windowID

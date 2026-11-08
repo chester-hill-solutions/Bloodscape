@@ -253,6 +253,18 @@ next `tools/list`; until then the tool it gates is not offered. Stdio keeps the 
 purpose: its server is built once, so hiding a capability an approval could add would make the
 approved tool unreachable for that connection.
 
+**A caller may opt into a slim profile.** `CRAB_AGENT_CATALOGUE=slim` narrows every connection on
+that launch to **ten verbs**: `list_tabs`, `open_tab`, `navigate`, `get_page_text`,
+`get_element_handles`, `click`, `fill`, `press_key`, `wait_for_load_state` and
+`wait_for_navigation` — the loop needed to reach, read, find, act and wait. Only the exact value opts
+in; anything else, including a typo, is the full catalogue, which remains the default. The profile is
+applied **after** the grant filter and can only narrow it, so a slim read-only connection gets the
+five reads in that set and never a verb its grant would refuse. Names, schemas and enforcement are
+unchanged: a profile decides what is advertised, not what is permitted. It is launch-wide because the
+stdio server's list is fixed at accept, so a per-session switch could not reach it. `AdvertisedCatalogueTests`
+pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
+`tools/list` returns exactly those names and is materially smaller than the full list.
+
 The whole list is **48,763 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 50,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
