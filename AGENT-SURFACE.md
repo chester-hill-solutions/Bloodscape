@@ -287,8 +287,16 @@ than merely omitted, because the improvement is tempting and will be proposed ag
 
 This covers `click`, `type_text`, `fill` and `press_key`. `click_at` is exempt by design — it is
 point addressing, and the caller has already chosen the point. `set_field` and `select_option` are
-addressed by selector and do not take this path; whether they should is an open question, not a
-settled exemption.
+**exempt by decision**, not omission: both resolve their own target and perform a scripted DOM write
+plus `input`/`change`, not pointer or keyboard input, so there is no hit-test to cover and no stable
+handle to require. Their page scripts refuse a disabled or unwritable target and `set_field` reads the
+value back, which is the honest check for that kind of write.
+
+The predicate vocabulary is `ElementActionability`, shared by the actionability check, the failure
+detail and the catalogue summary (which is generated from it). A predicate added or dropped therefore
+cannot leave a summary claiming a guarantee the implementation does not keep;
+`ActionabilityContractTests` pins that the four verbs state the sentence and the two selector-addressed
+writes state their exemption.
 
 ## 5. Observation, not polling
 

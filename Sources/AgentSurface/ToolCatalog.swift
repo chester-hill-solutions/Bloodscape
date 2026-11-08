@@ -398,7 +398,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "click",
             title: "Click an element",
-            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. It waits until the element is visible, enabled, still and not covered, and a failure names which of those it could not get. The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
+            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. \(actionabilityGuarantee) The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be a tab this session opened; it may be in the offscreen host, and the app need not be frontmost — input is delivered through the engine to the tab's browser."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived at click time,
             // so a mis-click is diagnosable — and both are page-authored, which is why this is flagged.
@@ -409,7 +409,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "type_text",
             title: "Type into an element",
-            summary: "Append text to an editable element using native text input, including Unicode. It waits until the element is visible, enabled, still, uncovered and editable, and a failure names which of those it could not get. The tab may be offscreen and the app need not be frontmost. This delivers text; read the page again to verify the field value. Input-method composition is not simulated.",
+            summary: "Append text to an editable element using native text input, including Unicode. \(actionabilityGuarantee) The element must also be editable. The tab may be offscreen and the app need not be frontmost. This delivers text; read the page again to verify the field value. Input-method composition is not simulated.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"handle":{"type":"string","description":"The editable element's eh_* handle from a fresh element read."},"text":{"type":"string","description":"Text to append through native input, including Unicode. Input-method composition is not simulated."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived before typing,
             // which are page-authored — the same warning the other page-acting verb carries.
@@ -624,14 +624,14 @@ public enum ToolCatalog {
             summary: "Accept or dismiss the exact pending dialog ID from get_dialog. Optional prompt_text applies only to accepting a prompt; omit to retain its current text. Stale IDs, person control and read-only clients are refused. Page confirms are separate from browser/OS permission consent. Read the page again after responding.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"dialog_id":{"type":"string"},"accept":{"type":"boolean"},"prompt_text":{"type":"string","maxLength":4096},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","dialog_id","accept"]}"#, returnsPageContent: true),
         ToolDescriptor(name: "select_option", title: "Select a form option",
-            summary: "Choose exactly one native select option by exact visible label or value, without opening its OS popup. Supply exactly one handle or selector and exactly one label or value. Duplicate matches and disabled selects/options/groups are refused without a change. Replaces a multi-select's selection with the single choice. Dispatches input/change; verified covers element selection only, not website persistence.",
+            summary: "Choose exactly one native select option by exact visible label or value, without opening its OS popup. Supply exactly one handle or selector and exactly one label or value. It resolves its own target and dispatches input/change programmatically, so it does not wait for pointer actionability; duplicate matches and disabled selects/options/groups are refused without a change. Replaces a multi-select's selection with the single choice. verified covers element selection only, not website persistence.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"selector":{"type":"string"},"label":{"type":"string","maxLength":4096},"value":{"type":"string","maxLength":4096},"frame_id":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id"],"allOf":[{"oneOf":[{"required":["handle"]},{"required":["selector"]}]},{"oneOf":[{"required":["label"]},{"required":["value"]}]}]}"#, returnsPageContent: true),
         ToolDescriptor(name: "fill", title: "Replace a field's text",
-            summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. It waits until the element is visible, enabled, still, uncovered and editable, and a failure names which of those it could not get. The result reports input delivery, not a verified website outcome.",
+            summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. \(actionabilityGuarantee) The element must also be editable. The result reports input delivery, not a verified website outcome.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "set_field", title: "Write one form field",
-            summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read. Refuses password, file, button-like and contenteditable fields.",
+            summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. A selector-addressed write is a scripted DOM update, not pointer input, so it does not wait for pointer actionability; disabled, password, file, button-like and contenteditable fields are refused, and the write is read back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","selector","value"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "fill_secret", title: "Fill a saved credential",
@@ -642,7 +642,7 @@ public enum ToolCatalog {
             // It never carries the credential itself.
             returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
-            summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. It waits until the element is visible, enabled, still and uncovered, and a failure names which of those it could not get. A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
+            summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. \(actionabilityGuarantee) A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","key"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "scroll", title: "Scroll a tab",
@@ -749,6 +749,16 @@ public enum ToolCatalog {
             returnsPageContent: canonical.returnsPageContent
         )
     }
+
+    /// The actionability promise a handle-addressed act verb makes, derived from
+    /// ``ElementActionability`` so it cannot describe a predicate the implementation dropped (or miss
+    /// one it added). `ToolNameContractTests`' sibling, `ActionabilityContractTests`, pins that every
+    /// verb in this set states it and that the selector-addressed writes do not.
+    public static let actionabilityGuarantee: String = {
+        let names = ElementActionability.allCases.map(\.guarantee)
+        let list = names.dropLast().joined(separator: ", ") + " and " + (names.last ?? "")
+        return "It waits until the element is \(list), and a failure names which of those it could not get."
+    }()
 
     public static func advertised(readOnly: Bool) -> [ToolDescriptor] {
         guard readOnly else { return descriptors }

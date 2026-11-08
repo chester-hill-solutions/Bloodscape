@@ -1581,6 +1581,50 @@ public struct EngineElementHandlesReport: Sendable, Equatable {
 /// shape ``EngineElementHandles/Box`` is, and
 /// reuse rather than a parallel type is deliberate: a second rectangle type would be a second place for
 /// "which corner is the origin" to be answered differently.
+/// The predicates `EngineElementBox.isActionable` requires, in the acting vocabulary.
+///
+/// One vocabulary for three readers: the actionability check, the failure detail an act verb returns,
+/// and the guarantee in its `tools/list` summary. Sharing it is what keeps a summary from claiming a
+/// predicate the implementation does not enforce; adding one here changes all three, and the switch
+/// in the check makes the compiler point at every place that has to decide what "satisfied" means.
+public enum ElementActionability: String, CaseIterable, Sendable {
+    case visible
+    case enabled
+    case stable
+    case receivesEvents
+
+    /// Positive phrasing for a tool summary, in the order a person would say it.
+    public var guarantee: String {
+        switch self {
+        case .visible: "visible"
+        case .enabled: "enabled"
+        case .stable: "still"
+        case .receivesEvents: "not covered"
+        }
+    }
+
+    /// Failure phrasing for an act verb's error. Deliberately contains **no page-authored text**:
+    /// these are facts the puppeteer owns, and an error string is the last place a caller would
+    /// treat text as untrusted.
+    public var failure: String {
+        switch self {
+        case .visible: "hidden"
+        case .enabled: "disabled"
+        case .stable: "moving between measurements"
+        case .receivesEvents: "covered at its centre"
+        }
+    }
+
+    public func isSatisfied(by element: EngineElementBox) -> Bool {
+        switch self {
+        case .visible: element.isVisible
+        case .enabled: element.isEnabled
+        case .stable: element.isStable
+        case .receivesEvents: element.receivesEvents
+        }
+    }
+}
+
 public struct EngineElementBox: Sendable, Equatable {
     public var role: String
     public var box: EngineElementHandles.Box
@@ -1605,7 +1649,9 @@ public struct EngineElementBox: Sendable, Equatable {
     }
 
     public var isActionable: Bool {
-        isVisible && isEnabled && receivesEvents && isStable
+        // The four named predicates, then the box itself: a finite, positive-area rect is what makes
+        // the centre a point at all, and it is not one of the conditions a page reports.
+        ElementActionability.allCases.allSatisfy { $0.isSatisfied(by: self) }
             && box.x.isFinite && box.y.isFinite && box.width.isFinite && box.height.isFinite
             && box.width > 0 && box.height > 0
     }
