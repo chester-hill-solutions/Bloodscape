@@ -231,6 +231,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         /// bundle is visible (`FIELD-NOTES-9.md` §1). Empty in tests that do not care.
         public var appVersion: String
         public var buildVersion: String
+        /// Which catalogue every connection is offered. `full` is the default; `slim` is an opt-in
+        /// launch-wide narrowing for a caller that wants the core loop only. It changes what is
+        /// advertised and never what is permitted, so it is not a decision the policy engine makes.
+        public var catalogueProfile: ToolCatalog.CatalogueProfile
 
         public init(
             supportDirectory: URL,
@@ -241,7 +245,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             agentHTTPToken: String? = nil,
             agentHTTPPort: UInt16 = 0,
             appVersion: String = "",
-            buildVersion: String = ""
+            buildVersion: String = "",
+            catalogueProfile: ToolCatalog.CatalogueProfile = .full
         ) {
             self.supportDirectory = supportDirectory
             self.socketPath = socketPath
@@ -252,6 +257,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             self.agentHTTPPort = agentHTTPPort
             self.appVersion = appVersion
             self.buildVersion = buildVersion
+            self.catalogueProfile = catalogueProfile
         }
     }
 
@@ -815,7 +821,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let sessionID = AgentSessionRegistry.mintID()
         // A fresh server per connection: it holds no session state beyond the channel, so this
         // avoids inventing re-attach semantics for something that has nothing to re-attach.
-        let server = MCPServer(identity: identity, tools: ToolCatalog.advertised(readOnly: readOnly)) { [weak self] name, arguments in
+        let server = MCPServer(
+            identity: identity,
+            tools: ToolCatalog.advertised(
+                readOnly: readOnly, profile: configuration.catalogueProfile
+            )
+        ) { [weak self] name, arguments in
             try self?.call(
                 name, arguments: arguments, transport: .stdio, sessionID: sessionID,
                 requiresInitializedSession: true, readOnly: readOnly
@@ -4583,7 +4594,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// A session the registry has not seen (the establishing request) gets the full writer catalogue.
     private func advertisedTools(sessionID: String?) -> [ToolDescriptor] {
         guard let sessionID, let session = sessions.session(for: sessionID) else {
-            return ToolCatalog.advertised(readOnly: false)
+            return ToolCatalog.advertised(
+                readOnly: false, profile: configuration.catalogueProfile
+            )
         }
         let base = session.readOnly
             ? SessionGrant.observer(profileID: session.profileID, transport: session.transport)
@@ -4595,7 +4608,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             capabilities: capabilities,
             profileID: session.profileID,
             transport: session.transport
-        ))
+        ), profile: configuration.catalogueProfile)
     }
 
     private static func capabilities(

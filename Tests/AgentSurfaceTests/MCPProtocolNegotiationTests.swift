@@ -23,10 +23,13 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
     private var retained: [MCPServer] = []
 
-    private func makeServer(revision: MCPProtocolRevision = .floor) -> MCPServer {
+    private func makeServer(
+        revision: MCPProtocolRevision = .floor,
+        tools: [ToolDescriptor] = ToolCatalog.all
+    ) -> MCPServer {
         let server = MCPServer(
             identity: .init(name: "crab-browser", version: "0.1.0", tools: true),
-            tools: ToolCatalog.all,
+            tools: tools,
             revision: revision,
             call: { _, _ in "{}" }
         )
@@ -176,6 +179,29 @@ final class MCPProtocolNegotiationTests: XCTestCase {
         XCTAssertEqual(ToolAnnotations.derive(for: "get_page_text")?.destructiveHint, false)
         XCTAssertEqual(ToolAnnotations.derive(for: "open_tab")?.destructiveHint, false)
         XCTAssertNil(ToolAnnotations.derive(for: "no_such_tool"), "an unmapped tool must not be annotated by guesswork")
+    }
+
+    /// The slim profile is a real catalogue on the wire, not a set of names used only in filters:
+    /// `tools/list` returns exactly the ten verbs, and the payload is materially smaller than the
+    /// full one. Both asserted, because either alone can be satisfied by an accident.
+    func testSlimCatalogueIsBoundedAndMateriallySmallerOnTheWire() throws {
+        let slimChannel = RecordingChannel()
+        makeServer(tools: ToolCatalog.advertised(readOnly: false, profile: .slim)).attach(slimChannel)
+        slimChannel.feed(line(["jsonrpc": "2.0", "id": 1, "method": "tools/list"]))
+        let slimPayload = try XCTUnwrap(slimChannel.sent.last)
+        let names = try tools(slimChannel).compactMap { $0["name"] as? String }
+        XCTAssertEqual(Set(names), ToolCatalog.slimNames)
+        XCTAssertEqual(names.count, 10)
+
+        let fullChannel = RecordingChannel()
+        makeServer().attach(fullChannel)
+        fullChannel.feed(line(["jsonrpc": "2.0", "id": 2, "method": "tools/list"]))
+        let fullPayload = try XCTUnwrap(fullChannel.sent.last)
+
+        XCTAssertLessThan(slimPayload.utf8.count, 20_000,
+                          "the slim list is \(slimPayload.utf8.count) bytes")
+        XCTAssertLessThan(slimPayload.utf8.count * 2, fullPayload.utf8.count,
+                          "\(slimPayload.utf8.count) vs \(fullPayload.utf8.count): not materially smaller")
     }
 
     /// The catalogue is per-request context. This is a budget, not a report: growth has to be a diff

@@ -59,6 +59,86 @@ final class AdvertisedCatalogueTests: XCTestCase {
         XCTAssertTrue(ToolCatalog.advertised(readOnly: true).contains { $0.name == "run" })
     }
 
+    // MARK: The slim profile (#18)
+
+    /// `full` is the default and this surface's behaviour is unchanged. Asserted by name order, not
+    /// just by set, so reordering the catalogue cannot slip in with the profile work.
+    func testFullIsTheDefaultAndKeepsEveryToolInOrder() {
+        XCTAssertEqual(ToolCatalog.advertised(readOnly: false, profile: .full).map(\.name),
+                       ToolCatalog.all.map(\.name))
+        XCTAssertEqual(ToolCatalog.advertised(readOnly: false).map(\.name),
+                       ToolCatalog.all.map(\.name),
+                       "the default must remain the full catalogue")
+    }
+
+    /// Ten verbs, and the count is a deliberate edit: the profile is a product decision, not a
+    /// filter that can quietly grow as tools are added.
+    func testSlimKeepsExactlyTheCoreLoop() {
+        let slim = ToolCatalog.advertised(readOnly: false, profile: .slim)
+        XCTAssertEqual(slim.count, 10)
+        XCTAssertEqual(Set(slim.map(\.name)), ToolCatalog.slimNames)
+    }
+
+    /// The set is written by hand, so it can go stale. Every name has to be a real descriptor.
+    func testEverySlimNameIsARealTool() {
+        let all = Set(ToolCatalog.all.map(\.name))
+        for name in ToolCatalog.slimNames {
+            XCTAssertTrue(all.contains(name), "\(name) has no descriptor; the profile is stale")
+        }
+    }
+
+    /// The saving is the point: the slim list is a strict subset and materially smaller, not a
+    /// relabelling of the same list.
+    func testSlimIsAStrictSubsetAndMateriallySmaller() {
+        let slim = Set(ToolCatalog.advertised(readOnly: false, profile: .slim).map(\.name))
+        let full = Set(ToolCatalog.all.map(\.name))
+        XCTAssertTrue(slim.isSubset(of: full))
+        XCTAssertLessThan(slim.count * 2, full.count,
+                          "\(slim.count) of \(full.count) is not a slim profile")
+    }
+
+    /// A profile narrows a grant and never widens it. The intersection is the contract: a verb the
+    /// grant would refuse can never appear because the profile asked for it.
+    func testProfileOnlyNarrowsAGrantNeverWidensIt() {
+        let grant = SessionGrant.acting(profileID: EngineProfileID.mint(), transport: .stdio)
+        let full = Set(ToolCatalog.advertised(for: grant).map(\.name))
+        let slim = Set(ToolCatalog.advertised(for: grant, profile: .slim).map(\.name))
+        XCTAssertEqual(slim, ToolCatalog.slimNames.intersection(full))
+    }
+
+    /// The intersection with a reader is the five reads in the slim set. The acts drop out because
+    /// the reader grant refuses them, not because the profile lists them differently.
+    func testSlimReaderGetsOnlyTheSlimReads() {
+        let reader = ToolCatalog.advertised(readOnly: true, profile: .slim)
+        XCTAssertEqual(Set(reader.map(\.name)), [
+            "list_tabs", "get_page_text", "get_element_handles",
+            "wait_for_load_state", "wait_for_navigation",
+        ])
+        for tool in reader {
+            let capability = PolicyEngine.capability(forTool: tool.name)
+            XCTAssertNotNil(capability)
+            XCTAssertFalse(SessionGrant.mutating.contains(capability!),
+                           "\(tool.name) is mutating and was advertised to a reader")
+        }
+    }
+
+    /// The opt-in is exact. A typo must fail closed to the full catalogue rather than changing what
+    /// every agent is offered because of a spelling mistake.
+    func testOnlyTheExactValueOptsIn() {
+        XCTAssertEqual(ToolCatalog.CatalogueProfile.resolve(environment: "slim"), .slim)
+        for value in [nil, "", "SLIM", "Slim", "slim ", "reduced", "full"] {
+            XCTAssertEqual(ToolCatalog.CatalogueProfile.resolve(environment: value), .full,
+                           "\(String(describing: value)) must not opt in")
+        }
+    }
+
+    func testTheDefaultConfigurationIsTheFullProfile() {
+        let configuration = AgentSurfaceHost.Configuration(
+            supportDirectory: URL(fileURLWithPath: "/tmp/crab-slim-test")
+        )
+        XCTAssertEqual(configuration.catalogueProfile, .full)
+    }
+
     // MARK: A grant, not a role
 
     /// The HTTP path rebuilds its list per request, so it can use the session's actual grant. What is
