@@ -165,6 +165,10 @@ struct RunToolTests {
         #expect(timeout["minimum"] as? Int == 1)
         #expect(timeout["maximum"] as? Int == 120_000)
 
+        let summary = try #require(properties["summary_only"] as? [String: Any])
+        #expect(summary["type"] as? String == "boolean")
+        #expect(summary["default"] as? Bool == false, "the default is the unchanged full envelope")
+
         #expect(descriptor.returnsPageContent, "the envelope embeds steps' results, and a step can be a page read")
     }
 
@@ -176,7 +180,11 @@ struct RunToolTests {
         #expect(ToolCatalog.validate("run", arguments: ["steps": "   "]) == .failure(.missing("steps")))
         #expect(
             ToolCatalog.validate("run", arguments: ["steps": #"[{"tool":"list_tabs","arguments":{}}]"#])
-                == .success(["steps": #"[{"tool":"list_tabs","arguments":{}}]"#, "timeout_ms": "60000"]),
+                == .success([
+                    "steps": #"[{"tool":"list_tabs","arguments":{}}]"#,
+                    "timeout_ms": "60000",
+                    "summary_only": "false",
+                ]),
             "the steps are carried through verbatim and the budget is normalised in, so the host never sees an absent one"
         )
     }
@@ -234,13 +242,13 @@ struct RunToolTests {
         ] {
             #expect(
                 throws: ToolArgumentError.unknownValue(
-                    "steps", #"Step 0 must have exactly the keys "tool" and "arguments"."#
+                    "steps", #"Step 0 must have the keys "tool" and "arguments", and optionally "keep"."#
                 )
             ) {
                 _ = try ToolCatalog.validate("run", arguments: ["steps": "[\(bad)]"]).get()
             }
         }
-        #expect(throws: ToolArgumentError.unknownValue("steps", #"Step 1 must have exactly the keys "tool" and "arguments"."#)) {
+        #expect(throws: ToolArgumentError.unknownValue("steps", #"Step 1 must have the keys "tool" and "arguments", and optionally "keep"."#)) {
             _ = try ToolCatalog.validate(
                 "run",
                 arguments: ["steps": #"[{"tool":"list_tabs","arguments":{}},{"tool":"list_tabs"}]"#]
@@ -660,4 +668,140 @@ struct RunToolTests {
         #expect(outer["change"] == nil, "run is not on the change whitelist; a run-level diff would misattribute every step's effect")
         #expect(outer["outcome"] == nil, "delivered/changed/verified are per-action facts; a run that only carried reads has none")
     }
+
+    // MARK: Keeping intermediates out of the caller's context (#19)
+
+    /// The whole point: every step's outcome is still reported, and no payload is.
+    @Test("summary_only reports every step's outcome and omits every payload")
+    func summaryOnlyOmitsPayloads() async throws {
+        let (state, _) = makeState()
+        let host = makeHost(state: state, in: makeDirectory())
+        let steps = #"[{"tool":"list_tabs","arguments":{}},{"tool":"capabilities","arguments":{}}]"#
+
+        let reply = try await call(host, "run", ["steps": steps, "summary_only": "true"])
+        let (provenance, payload) = try runPayload(reply)
+
+        #expect(payload["status"] as? String == "ok")
+        let entries = try stepEntries(payload)
+        #expect(entries.count == 2)
+        for entry in entries {
+            #expect(entry["ok"] as? Bool == true)
+            #expect(entry["data"] == nil, "summary_only omits the payload, not an empty one")
+            #expect((entry["note"] as? String)?.isEmpty == false, "the short note is the step's own")
+        }
+        #expect(provenance == "pageContent", "a withheld tabs payload is still page content")
+    }
+
+    /// Withholding is presentation, never outcome: a failure is still a failure with its error.
+    @Test("summary_only cannot turn a failed step into a successful one or change the run status")
+    func summaryOnlyDoesNotChangeFailure() async throws {
+        let (state, _) = makeState()
+        let host = makeHost(state: state, in: makeDirectory())
+        let steps = #"[{"tool":"list_tabs","arguments":{}},{"tool":"get_tab","arguments":{"tab_id":"si_missing"}},{"tool":"list_windows","arguments":{}}]"#
+
+        let reply = try await call(host, "run", ["steps": steps, "summary_only": "true"])
+        let (_, payload) = try runPayload(reply)
+
+        #expect(payload["status"] as? String == "failed")
+        #expect(payload["failed_step"] as? Int == 1)
+        let entries = try stepEntries(payload)
+        #expect(entries.count == 2, "the third step never ran")
+        #expect(entries[0]["ok"] as? Bool == true)
+        #expect(entries[0]["data"] == nil)
+        #expect(entries[1]["ok"] as? Bool == false)
+        #expect(entries[1]["data"] == nil)
+        #expect((entries[1]["error"] as? String)?.contains("No tab with id si_missing") == true)
+    }
+
+    /// A per-step projection keeps the named top-level fields and drops the rest.
+    @Test("a step's keep returns only the requested fields")
+    func keepProjectsTheStepPayload() async throws {
+        let (state, _) = makeState()
+        let host = makeHost(state: state, in: makeDirectory())
+        let steps = #"[{"tool":"list_tabs","arguments":{},"keep":["count"]}]"#
+
+        let reply = try await call(host, "run", ["steps": steps])
+        let (_, payload) = try runPayload(reply)
+        let entry = try #require(try stepEntries(payload).first)
+        #expect(entry["ok"] as? Bool == true)
+        let data = try #require(entry["data"] as? String)
+        let object = try #require(
+            try JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any]
+        )
+        #expect(Set(object.keys) == ["count"], "only the named field survived: \(object)")
+    }
+
+    /// `summary_only` wins over a step's `keep`: the payload is omitted entirely, not projected.
+    @Test("summary_only wins over a step's keep")
+    func summaryOnlyWinsOverKeep() async throws {
+        let (state, _) = makeState()
+        let host = makeHost(state: state, in: makeDirectory())
+        let steps = #"[{"tool":"list_tabs","arguments":{},"keep":["count"]}]"#
+
+        let reply = try await call(host, "run", ["steps": steps, "summary_only": "true"])
+        let (_, payload) = try runPayload(reply)
+        let entry = try #require(try stepEntries(payload).first)
+        #expect(entry["data"] == nil)
+    }
+
+    /// The provenance promise survives withholding. A page read that is summarised is still page
+    /// content; withholding must never launder it into app state.
+    @Test("a withheld page-derived value cannot become app-state provenance")
+    func withheldPageContentStaysPageContent() async throws {
+        let (state, _) = makeState()
+        let host = makeHost(
+            state: state, in: makeDirectory(),
+            pageReader: SlowPageReader(delay: .zero)
+        )
+        let steps = try stepsJSON(tool: "get_page_text", arguments: ["tab_id": "si_1"])
+
+        let reply = try await call(host, "run", ["steps": steps, "summary_only": "true"])
+        let (provenance, payload) = try runPayload(reply)
+
+        #expect(payload["status"] as? String == "ok")
+        #expect(try stepEntries(payload).first?["data"] == nil)
+        #expect(provenance == "pageContent",
+                "the envelope's label is the step's actual provenance, not what survived the projection")
+    }
+
+    /// A projection names top-level fields; a payload that is not an object has none, so it projects
+    /// to `{}` rather than silently returning the whole thing.
+    @Test("projecting a non-object payload yields an empty object")
+    func projectionOfNonObjectIsEmpty() {
+        #expect(ToolCatalog.projectedRunData("[]", keeping: ["count"]) == "{}")
+        #expect(ToolCatalog.projectedRunData("not json", keeping: ["count"]) == "{}")
+        #expect(ToolCatalog.projectedRunData(#"{"a":1,"b":2}"#, keeping: ["b"]) == #"{"b":2}"#)
+    }
+
+    @Test("keep is validated as a bounded, non-empty list of field names")
+    func keepValidation() {
+        let step: (String) -> String = { #"[{"tool":"list_tabs","arguments":{},\#( $0 )}]"# }
+        #expect(throws: ToolArgumentError.unknownValue(
+            "steps", #"Step 0 has a "keep" that is not a non-empty array of strings."#
+        )) {
+            _ = try ToolCatalog.validate("run", arguments: ["steps": step(#""keep":[]"#)]).get()
+        }
+        #expect(throws: ToolArgumentError.unknownValue(
+            "steps", #"Step 0 has a "keep" that is not a non-empty array of strings."#
+        )) {
+            _ = try ToolCatalog.validate("run", arguments: ["steps": step(#""keep":"count""#)]).get()
+        }
+        #expect(throws: ToolArgumentError.unknownValue(
+            "steps", #"Step 0 has a "keep" that is not a non-empty array of strings."#
+        )) {
+            _ = try ToolCatalog.validate("run", arguments: ["steps": step(#""keep":[7]"#)]).get()
+        }
+        #expect(throws: ToolArgumentError.outOfRange("steps", 33, 1...32)) {
+            let names = Array(repeating: #""a""#, count: 33).joined(separator: ",")
+            _ = try ToolCatalog.validate(
+                "run", arguments: ["steps": step(#""keep":[\#(names)]"#)]
+            ).get()
+        }
+        #expect(throws: ToolArgumentError.unknownValue(
+            "steps", #"Step 0 has a "keep" field that is empty or over 256 bytes."#
+        )) {
+            _ = try ToolCatalog.validate("run", arguments: ["steps": step(#""keep":[""]"#)]).get()
+        }
+    }
+
 }

@@ -554,8 +554,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "run",
             title: "Run steps",
-            summary: "Run a short sequence of tool calls in one round trip: the steps run in order, stop at the first failure, and each step's result is reported beside the run's own status.",
-            inputSchema: #"{"type":"object","properties":{"steps":{"type":"string","description":"The steps to run, in order, as a JSON array of {\"tool\": …, \"arguments\": {…}} objects. Each tool must be in tools/list; run itself cannot be a step; every argument value must be a string. Every step is validated before the run starts, so the first invalid step fails the whole call. It is a *string* holding JSON, not an array, because the transport passes every argument as a scalar (MCPServer)."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":60000,"description":"Total budget across every step. A budget that runs out stops the run and reports timed_out with the steps that completed; it is enforced between steps, so one long step can overrun it."}},"required":["steps"]}"#,
+            summary: "Run a short sequence of tool calls in one round trip: the steps run in order, stop at the first failure, and each step's outcome is reported beside the run's own status. By default each step's payload is embedded; pass summary_only=true to omit payloads, or a step's keep to return only named fields.",
+            inputSchema: #"{"type":"object","properties":{"steps":{"type":"string","description":"The steps to run, in order, as a JSON array of {\"tool\": …, \"arguments\": {…}} objects. Each tool must be in tools/list; run itself cannot be a step; every argument value must be a string. A step may also carry \"keep\": [\"field\", …] to return only those top-level fields of its data. Every step is validated before the run starts, so the first invalid step fails the whole call. It is a *string* holding JSON, not an array, because the transport passes every argument as a scalar (MCPServer)."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":60000,"description":"Total budget across every step. A budget that runs out stops the run and reports timed_out with the steps that completed; it is enforced between steps, so one long step can overrun it."},"summary_only":{"type":"boolean","default":false,"description":"Report each step's index, tool, ok and note without its data. A failed step still reports its error, and the run's status is unchanged; it wins over a step's keep."}},"required":["steps"]}"#,
             // The envelope embeds each step's `data`, and a step can be a page read, so a run can
             // hand back page-authored values exactly as the embedded read would. The warning
             // belongs here once, for the whole envelope — a caller must not have to know which
@@ -1532,6 +1532,12 @@ public enum ToolCatalog {
     /// thirty-two kilobytes of anything is refused without being interpreted.
     private static let runStepsByteRange = 1...32_768
 
+    /// How many fields one step may project, and how long a field name may be. A projection is for
+    /// keeping one value out of a payload, not for enumerating a schema the step never advertised;
+    /// the byte cap keeps a pathological list from making the refusal message longer than the run.
+    private static let runKeepFieldRange = 1...32
+    private static let runKeepFieldBytes = 256
+
     /// The default total budget for a run. Sixty seconds is enough for a click-and-wait sequence on
     /// a local page and short enough that a wedged run is still one tool call rather than a lost
     /// session. Mirrored by the CLI's transport deadline, which adds its own margin on top.
@@ -2365,6 +2371,9 @@ public enum ToolCatalog {
     struct RunStep: Equatable, Sendable {
         var tool: String
         var arguments: [String: String]
+        /// Top-level fields of this step's `data` object the caller wants back. `nil` keeps the
+        /// whole payload; `summary_only` on the envelope wins over this.
+        var keep: [String]?
     }
 
     /// Parses the `steps` JSON string into the steps the executor will run.
@@ -2397,11 +2406,16 @@ public enum ToolCatalog {
             guard let object = entry as? [String: Any] else {
                 return .failure(.unknownValue("steps", "Step \(index) is not an object."))
             }
-            // Exactly these two keys. A step carrying anything else — an `$ref`, a label, a field
-            // from a future revision — is refused rather than partially honoured, because a step
-            // the executor silently ignores half of is a step the caller believes ran and did not.
-            guard Set(object.keys) == ["tool", "arguments"] else {
-                return .failure(.unknownValue("steps", "Step \(index) must have exactly the keys \"tool\" and \"arguments\"."))
+            // These keys, and no others. A step carrying anything else — an `$ref`, a label, a
+            // field from a future revision — is refused rather than partially honoured, because a
+            // step the executor silently ignores half of is a step the caller believes ran and did
+            // not. `keep` is the one addition: the projection `#19` added, and optional.
+            let keys = Set(object.keys)
+            guard keys == ["tool", "arguments"] || keys == ["tool", "arguments", "keep"] else {
+                return .failure(.unknownValue(
+                    "steps",
+                    "Step \(index) must have the keys \"tool\" and \"arguments\", and optionally \"keep\"."
+                ))
             }
             // Schema order within a step: `tool` first, then `arguments`.
             guard let tool = object["tool"] as? String else {
@@ -2412,6 +2426,26 @@ public enum ToolCatalog {
             }
             guard tool != "run" else {
                 return .failure(.unknownValue("steps", "Step \(index) names 'run'; a run cannot nest another run."))
+            }
+            // A projection is a list of top-level field names. It is validated here with the rest
+            // of the envelope so an unprojectable step is the call's one typed error before any
+            // side effect, not a surprise after the step has already run.
+            var keep: [String]?
+            if let rawKeep = object["keep"] {
+                guard let names = rawKeep as? [String], !names.isEmpty else {
+                    return .failure(.unknownValue(
+                        "steps", "Step \(index) has a \"keep\" that is not a non-empty array of strings."
+                    ))
+                }
+                guard names.count <= runKeepFieldRange.upperBound else {
+                    return .failure(.outOfRange("steps", names.count, runKeepFieldRange))
+                }
+                for name in names where name.isEmpty || name.utf8.count > runKeepFieldBytes {
+                    return .failure(.unknownValue(
+                        "steps", "Step \(index) has a \"keep\" field that is empty or over \(runKeepFieldBytes) bytes."
+                    ))
+                }
+                keep = names
             }
             guard let fields = object["arguments"] as? [String: Any] else {
                 return .failure(.unknownValue("steps", "Step \(index) has \"arguments\" that are not an object."))
@@ -2435,12 +2469,28 @@ public enum ToolCatalog {
             // a `tab_id` that is not an id says so on `tab_id`, exactly as it would have.
             switch validate(tool, arguments: arguments) {
             case .success(let normalised):
-                steps.append(RunStep(tool: tool, arguments: normalised))
+                steps.append(RunStep(tool: tool, arguments: normalised, keep: keep))
             case .failure(let error):
                 return .failure(error)
             }
         }
         return .success(steps)
+    }
+
+    /// Keeps only the named top-level fields of a step's JSON object payload.
+    ///
+    /// A payload that is not an object has no named fields to select, so it projects to `{}` —
+    /// the literal answer to "keep these fields". A field the step did not return is omitted rather
+    /// than nulled, the same absent-not-empty rule the rest of the wire follows.
+    static func projectedRunData(_ data: String, keeping fields: [String]) -> String {
+        guard let raw = data.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any]
+        else { return "{}" }
+        let wanted = Set(fields)
+        let kept = object.filter { wanted.contains($0.key) }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: kept, options: [.sortedKeys])
+        else { return "{}" }
+        return String(decoding: encoded, as: UTF8.self)
     }
 
     /// `run` takes one argument that is itself a programme: the `steps` JSON string. The envelope
@@ -2451,6 +2501,7 @@ public enum ToolCatalog {
     ) -> Result<[String: String], ToolArgumentError> {
         let steps = requireString("steps", arguments["steps"])
         let timeout = optionalRunTimeoutMs(arguments["timeout_ms"])
+        let summary = optionalBool("summary_only", arguments["summary_only"])
 
         // Schema order: `steps` is checked before `timeout_ms`, so which error a caller sees is a
         // property of the schema and not of evaluation order — the rule the multi-field
@@ -2465,13 +2516,18 @@ public enum ToolCatalog {
         }
         if case .failure(let error) = parseRunSteps(raw) { return .failure(error) }
         if case .failure(let error) = timeout { return .failure(error) }
+        if case .failure(let error) = summary { return .failure(error) }
 
-        guard case .success(let ms) = timeout else {
+        guard case .success(let ms) = timeout, case .success(let summaryOnly) = summary else {
             return .failure(.unknownValue("timeout_ms", arguments["timeout_ms"] ?? ""))
         }
         // The steps string is carried through as the caller wrote it — it is the programme, not a
-        // value to re-encode — and the budget is normalised in so the host never sees an absent
-        // one, the same rule every defaulted argument follows.
-        return .success(["steps": raw, "timeout_ms": String(ms)])
+        // value to re-encode — and the budget and projection are normalised in so the host never
+        // sees an absent one, the same rule every defaulted argument follows.
+        return .success([
+            "steps": raw,
+            "timeout_ms": String(ms),
+            "summary_only": summaryOnly ?? "false",
+        ])
     }
 }

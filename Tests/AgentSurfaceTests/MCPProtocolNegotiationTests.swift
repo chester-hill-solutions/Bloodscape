@@ -214,7 +214,7 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
         let payload = try XCTUnwrap(channel.sent.last)
         let bytes = payload.utf8.count
-        // 48,763 bytes as measured after the actionability and challenge summaries landed, with `title` and
+        // 49,225 bytes as measured after the run projection fields landed, with `title` and
         // `annotations` on every tool. The old 48,000 budget was raised here deliberately, as its
         // comment required: the catalogue is per-request context, so growth is a decision.
         XCTAssertLessThan(
