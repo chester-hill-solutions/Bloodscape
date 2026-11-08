@@ -2716,6 +2716,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// past the last byte. The payload carries `status` too, so a client that ignores prose still
     /// cannot mistake one for another.
     private static func pageTextNote(_ page: AgentPageText, includeOptionLists: Bool) -> String {
+        if let challenge = page.challenge {
+            let waited = challenge.waitedMs.map { " It waited \($0) ms and the challenge was still present." } ?? ""
+            return "This page looks like a \(challenge.kind.rawValue) challenge (matched '\(challenge.signal)'). \(challenge.action)\(waited)"
+        }
         let optionLists = includeOptionLists
             ? " Long <select> option lists are included."
             : " Long <select> option lists are collapsed to one summary line; pass include_option_lists=true to read them."
