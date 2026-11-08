@@ -6016,13 +6016,12 @@ extension BrowserController: AgentPageActing {
     }
 
     /// The preconditions that failed, in the acting vocabulary. No page-authored text: these are the
-    /// facts the puppeteer already owns.
+    /// facts the puppeteer already owns. The vocabulary is `ElementActionability`, the same one the
+    /// catalogue summary is derived from, so a new predicate cannot be enforced and unstated.
     private static func actionabilityDetail(_ element: EngineElementBox) -> String {
-        var failed: [String] = []
-        if !element.isVisible { failed.append("hidden") }
-        if !element.isEnabled { failed.append("disabled") }
-        if !element.receivesEvents { failed.append("covered at its centre") }
-        if !element.isStable { failed.append("moving between measurements") }
+        let failed = ElementActionability.allCases
+            .filter { !$0.isSatisfied(by: element) }
+            .map(\.failure)
         return failed.isEmpty ? "not actionable" : failed.joined(separator: ", ")
     }
 
