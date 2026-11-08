@@ -24,7 +24,11 @@ enum MCPToolWire {
     /// A failure's classification in the wire's own key spelling — `snake_case`, like `width_mode`
     /// and `call_id` beside it (DEC-20). The optional members are omitted rather than nulled, so a
     /// client never has to tell "absent" from "empty": `target` only when the failure names a thing
-    /// to act on, `missing_capability` only for a policy denial.
+    /// to act on, `missing_capability` only for a policy denial, `loss` only when the call
+    /// invalidated something the caller held.
+    ///
+    /// `loss.boundary` is a number in `loss.unit` — bytes for the reply backstop — and is paired
+    /// with `unit` so a partial loss is never a bare integer a caller has to guess the meaning of.
     private static func structuredContent(_ failure: ToolFailure) -> MCPValue {
         var object: [String: MCPValue] = [
             "code": .string(failure.code),
@@ -33,6 +37,15 @@ enum MCPToolWire {
         ]
         if let target = failure.target { object["target"] = .string(target) }
         if let missing = failure.missingCapability { object["missing_capability"] = .string(missing) }
+        if let loss = failure.loss {
+            var lost: [String: MCPValue] = [
+                "resource": .string(loss.resource),
+                "extent": .string(loss.extent.rawValue),
+            ]
+            if let boundary = loss.boundary { lost["boundary"] = .number(Double(boundary)) }
+            if let unit = loss.unit { lost["unit"] = .string(unit) }
+            object["loss"] = .object(lost)
+        }
         return .object(object)
     }
 

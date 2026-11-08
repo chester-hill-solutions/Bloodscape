@@ -77,9 +77,46 @@ private struct FillSecretPayload: Encodable {
     let characters: Int
 }
 
+/// What a failure stopped being true — the half a repair hint never carries.
+///
+/// A caller told only *what to do next* has to infer what it can no longer trust. Naming the
+/// resource matters because a caller holds several at once and they do not rot together: a stale
+/// handle invalidates the handle table from that read, not the tab; a dismissed dialog invalidates
+/// the dialog, not the page behind it.
+///
+/// - ``Extent/total`` — every reference to the resource is stale. A caller holding one must re-read
+///   the layer that minted it.
+/// - ``Extent/partial`` — the resource still exists, but delivery stopped at `boundary`; the caller
+///   has a complete prefix and knows exactly where the rest begins.
+///
+/// Every string here is the app's own vocabulary. A loss never carries page-authored text, for the
+/// same reason the actionability detail does not (`AGENT-SURFACE.md`, "What an act verb waits for"):
+/// an error is the last place a caller treats text as untrusted.
+struct ToolLoss: Sendable, Equatable {
+    enum Extent: String, Sendable {
+        case total
+        case partial
+    }
+
+    /// The kind of thing the caller held: `tab`, `element handles`, `dialog`, `reply`.
+    var resource: String
+    var extent: Extent
+    /// Where delivery stopped, in `unit`, for a partial loss. Never set for a total one.
+    var boundary: Int?
+    /// The unit `boundary` counts in — `bytes`, `entries`. Paired with `boundary`.
+    var unit: String?
+
+    init(resource: String, extent: Extent, boundary: Int? = nil, unit: String? = nil) {
+        self.resource = resource
+        self.extent = extent
+        self.boundary = boundary
+        self.unit = unit
+    }
+}
+
 /// The machine-readable half of a tool failure: what kind of failure it is, whether a retry can
-/// succeed, and the repair — everything a caller needs to *decide* what to do next rather than
-/// parse prose to guess.
+/// succeed, the repair, and what the call invalidated — everything a caller needs to *decide* what
+/// to do next rather than parse prose to guess.
 ///
 /// This value never travels alone. `MCPToolWire` puts it in `structuredContent` beside the prose,
 /// which stays in `content[0].text` unchanged; see ``toolFailure(for:)`` for the compatibility
@@ -98,25 +135,37 @@ struct ToolFailure: Sendable, Equatable {
     var target: String?
     /// The capability a ``PolicyDenial`` names. Populated for a denial and for nothing else.
     var missingCapability: String?
+    /// What the caller held that stopped being true. `nil` when nothing was lost — a rejected
+    /// argument, a policy refusal, a refusal to cross a boundary the caller never held.
+    var loss: ToolLoss?
 
     init(
         code: String, retryable: Bool, hint: String,
-        target: String? = nil, missingCapability: String? = nil
+        target: String? = nil, missingCapability: String? = nil, loss: ToolLoss? = nil
     ) {
         self.code = code
         self.retryable = retryable
         self.hint = hint
         self.target = target
         self.missingCapability = missingCapability
+        self.loss = loss
     }
 
     /// The wire's own failure rather than a tool's: the reply backstop replaced a too-large payload
     /// with a refusal. Retryable because the *call* was fine — the same session can succeed by
-    /// asking for less, which is what the hint says to do.
+    /// asking for less, which is what the hint says to do. The loss is partial and bounded: the
+    /// content exists at the source, and delivery stopped at the transport limit, so the boundary
+    /// tells the caller how far past it they asked.
     static let replyTooLarge = ToolFailure(
         code: "reply_too_large",
         retryable: true,
-        hint: "Ask for less — a smaller page or read budget, a narrower scope, or diff \"none\" — and the same call can succeed."
+        hint: "Ask for less — a smaller page or read budget, a narrower scope, or diff \"none\" — and the same call can succeed.",
+        loss: ToolLoss(
+            resource: "reply",
+            extent: .partial,
+            boundary: MCPToolWire.maximumMessageBytes,
+            unit: "bytes"
+        )
     )
 }
 
@@ -3789,10 +3838,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             return switch call {
             case .noSuchTab(let id):
                 ToolFailure(code: "no_such_tab", retryable: false,
-                            hint: "Call list_tabs and use an id it returns.", target: id)
+                            hint: "Call list_tabs and use an id it returns.", target: id,
+                            loss: ToolLoss(resource: "tab", extent: .total))
             case .noSuchWindow(let id):
                 ToolFailure(code: "no_such_window", retryable: false,
-                            hint: "Call list_windows and use an id it returns.", target: id)
+                            hint: "Call list_windows and use an id it returns.", target: id,
+                            loss: ToolLoss(resource: "window", extent: .total))
             case .unknownTool(let name):
                 ToolFailure(code: "unknown_tool", retryable: false,
                             hint: "Call tools/list; the name is not in this session's catalogue.", target: name)
@@ -3809,7 +3860,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             case .sessionEnded:
                 // The repair is a reconnect, not a retry — a retry of this call has no session.
                 ToolFailure(code: "session_ended", retryable: false,
-                            hint: "Connect and initialize a new session; this one has ended.")
+                            hint: "Connect and initialize a new session; this one has ended.",
+                            loss: ToolLoss(resource: "session", extent: .total))
             case .secretUnavailable(let origin):
                 ToolFailure(code: "secret_unavailable", retryable: false,
                             hint: "The person must save a credential for \(origin) in the browser; no retry supplies one.",
@@ -3865,7 +3917,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             return switch read {
             case .noSuchItem(let id):
                 ToolFailure(code: "no_such_item", retryable: false,
-                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue,
+                            loss: ToolLoss(resource: "tab", extent: .total))
             case .foreignItem(let id):
                 // Terminal: the tab is in someone else's space, and no retry changes whose.
                 ToolFailure(code: "foreign_item", retryable: false,
@@ -3902,7 +3955,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             hint: "The selector matched something that is not a <table>; point it at a table.", target: selector)
             case .noSuchFrame(let frameID):
                 ToolFailure(code: "no_such_frame", retryable: false,
-                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID)
+                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID,
+                            loss: ToolLoss(resource: "frame ids", extent: .total))
             case .invalidSelector(let selector):
                 // Caller-fixable: the parser never ran, so no retry of the same selector helps.
                 ToolFailure(code: "invalid_selector", retryable: false,
@@ -3933,7 +3987,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             hint: "This browser cannot perform that page action.")
             case .noSuchItem(let id):
                 ToolFailure(code: "no_such_item", retryable: false,
-                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue,
+                            loss: ToolLoss(resource: "tab", extent: .total))
             case .foreignItem(let id):
                 ToolFailure(code: "foreign_item", retryable: false,
                             hint: "The tab is outside this session's own space; no retry reaches it.", target: id.rawValue)
@@ -3952,9 +4007,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             hint: "The page may still be loading; try again, or reload it.", target: id.rawValue)
             case .noSuchHandle(let handle):
                 // The design working, not an error to eliminate: the DOM is the handle table, so
-                // the repair is a re-read — never a retry of the same handle.
+                // the repair is a re-read — never a retry of the same handle. Every handle from
+                // that read is stale, not just this one, which is why the loss is the whole table.
                 ToolFailure(code: "no_such_handle", retryable: false,
-                            hint: "Re-read handles; the document changed.", target: handle)
+                            hint: "Re-read handles; the document changed.", target: handle,
+                            loss: ToolLoss(resource: "element handles", extent: .total))
             case .noSuchField(let selector):
                 ToolFailure(code: "no_such_field", retryable: false,
                             hint: "Re-read the page and use a selector that matches one element.", target: selector)
@@ -3969,14 +4026,16 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             hint: "Shorten the value to the \(limit)-byte write limit.")
             case .noSuchFrame(let frameID):
                 ToolFailure(code: "no_such_frame", retryable: false,
-                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID)
+                            hint: "Call list_frames; a navigation replaces frame ids.", target: frameID,
+                            loss: ToolLoss(resource: "frame ids", extent: .total))
             }
 
         case let menu as AgentActionError:
             return switch menu {
             case .noSuchItem(let id):
                 ToolFailure(code: "no_such_item", retryable: false,
-                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue)
+                            hint: "Call list_tabs and use an id it returns.", target: id.rawValue,
+                            loss: ToolLoss(resource: "tab", extent: .total))
             case .notOpenInPane(let id):
                 ToolFailure(code: "not_open_in_pane", retryable: false,
                             hint: "The item is open in no pane of its own space, so there is nothing to close.", target: id.rawValue)
@@ -3988,7 +4047,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             hint: "There is no active space to open a tab in.")
             case .noSuchSpace(let id):
                 ToolFailure(code: "no_such_space", retryable: false,
-                            hint: "Call list_spaces and use an id it returns.", target: id.rawValue)
+                            hint: "Call list_spaces and use an id it returns.", target: id.rawValue,
+                            loss: ToolLoss(resource: "space", extent: .total))
             case .noAgentSpace:
                 // Terminal for this launch: the space is created at launch, so this means restart.
                 ToolFailure(code: "no_agent_space", retryable: false,
@@ -4040,10 +4100,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             target: surfaceID)
             case .staleDialog(let id):
                 ToolFailure(code: "stale_dialog", retryable: false,
-                            hint: "Read get_dialog again; do not answer a replacement dialog with an old id.", target: id)
+                            hint: "Read get_dialog again; do not answer a replacement dialog with an old id.", target: id,
+                            loss: ToolLoss(resource: "dialog", extent: .total))
             case .staleSurface(let id):
                 ToolFailure(code: "stale_surface", retryable: false,
-                            hint: "Read get_surfaces again; do not cancel a replacement surface with an old id.", target: id)
+                            hint: "Read get_surfaces again; do not cancel a replacement surface with an old id.", target: id,
+                            loss: ToolLoss(resource: "surface", extent: .total))
             case .notCancellable(let id):
                 ToolFailure(code: "not_cancellable", retryable: false,
                             hint: "Answer it with handle_dialog; cancel_surface is only for the person-owned surfaces.", target: id)
@@ -4076,13 +4138,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             hint: "Send a smaller request or answer.")
             case .unknownTurn:
                 ToolFailure(code: "unknown_turn", retryable: false,
-                            hint: "The request is no longer available; read the current turns.")
+                            hint: "The request is no longer available; read the current turns.",
+                            loss: ToolLoss(resource: "request", extent: .total))
             case .foreignSession:
                 ToolFailure(code: "foreign_session", retryable: false,
                             hint: "The request belongs to another agent session.")
             case .notWaiting:
                 ToolFailure(code: "not_waiting", retryable: false,
-                            hint: "The request is no longer waiting for an answer; read the current turns.")
+                            hint: "The request is no longer waiting for an answer; read the current turns.",
+                            loss: ToolLoss(resource: "request", extent: .total))
             case .invalidSourceQuote:
                 ToolFailure(code: "invalid_source_quote", retryable: false,
                             hint: "Each source quote must exactly match a nonempty passage in the page excerpt sent with the request.")
@@ -4094,7 +4158,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                             hint: "Select a complete passage from the answer before requesting a local revision.")
             case .staleRevision:
                 ToolFailure(code: "stale_revision", retryable: false,
-                            hint: "Select a passage from the latest answer in the conversation.")
+                            hint: "Select a passage from the latest answer in the conversation.",
+                            loss: ToolLoss(resource: "answer revision", extent: .total))
             case .noPageSession:
                 ToolFailure(code: "no_page_session", retryable: false,
                             hint: "Call select_page_session with a tab_id or page_session_id first.")
@@ -4133,18 +4198,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             ToolFailure(code: "taken_over", retryable: false,
                         hint: "Wait until the person lets the agent continue.")
         case .staleAuthority:
-            // A race the caller lost, not a refusal: re-read and the same call can succeed.
+            // A race the caller lost, not a refusal: re-read and the same call can succeed. It is
+            // also the code a replaced document produces (`documentVersion` moved under the call),
+            // so the resource is the page context the call was based on, not one of its halves.
             ToolFailure(code: "stale_authority", retryable: true,
-                        hint: "Read the current cooperation state and try again.")
+                        hint: "Read the current cooperation state and try again.",
+                        loss: ToolLoss(resource: "page context", extent: .total))
         case .freshReadRequired:
             ToolFailure(code: "fresh_read_required", retryable: true,
-                        hint: "Read the page again after the handoff, then make the change.")
+                        hint: "Read the page again after the handoff, then make the change.",
+                        loss: ToolLoss(resource: "page read", extent: .total))
         case .foreignSession:
             ToolFailure(code: "foreign_session", retryable: false,
                         hint: "The tab was shared with another session; this one cannot act on it.")
         case .originChanged:
             ToolFailure(code: "origin_changed", retryable: false,
-                        hint: "The person must share the tab again.")
+                        hint: "The person must share the tab again.",
+                        loss: ToolLoss(resource: "shared tab", extent: .total))
         }
     }
 
