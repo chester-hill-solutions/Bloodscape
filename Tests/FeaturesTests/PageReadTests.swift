@@ -74,6 +74,81 @@ struct PageReadTests {
         )
     }
 
+    // MARK: Bot challenges (#14)
+
+    @Test("an interactive challenge is reported and the page receives no input")
+    func interactiveChallengeIsNeverTouched() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.pageText = "Verify you are human"
+
+        let page = try await harness.controller.agentPageText(
+            itemID: harness.agentTab, maxBytes: 1024, timeout: .seconds(1)
+        )
+
+        #expect(page.challenge?.kind == .interactive)
+        #expect(page.challenge?.signal == "verify you are human")
+        #expect(page.challenge?.action.contains("person") == true)
+        #expect(!tab.calls.contains { if case .sendClick = $0 { return true }; return false })
+        #expect(!tab.calls.contains { if case .sendKey = $0 { return true }; return false })
+    }
+
+    @Test("a non-interactive challenge is waited for once, and a cleared page is returned")
+    func nonInteractiveChallengeGetsABoundedWait() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        var reads = 0
+        tab.pageTextRead = {
+            reads += 1
+            return reads == 1
+                ? .init(text: "Just a moment...", isTruncated: false)
+                : .init(text: "The real page", isTruncated: false)
+        }
+
+        let page = try await harness.controller.agentPageText(
+            itemID: harness.agentTab, maxBytes: 1024, timeout: .seconds(1)
+        )
+
+        #expect(reads == 2, "a non-interactive challenge is re-read once, not returned immediately")
+        #expect(page.text == "The real page")
+        #expect(page.challenge == nil, "the cleared page is ordinary, so no challenge is reported")
+    }
+
+    @Test("a non-interactive challenge that does not clear reports the wait")
+    func nonInteractiveChallengeThatPersists() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.pageTextRead = {
+            .init(text: "Checking your browser before accessing", isTruncated: false)
+        }
+
+        let page = try await harness.controller.agentPageText(
+            itemID: harness.agentTab, maxBytes: 1024, timeout: .seconds(1)
+        )
+
+        #expect(page.challenge?.kind == .nonInteractive)
+        #expect(page.challenge?.waitedMs != nil, "the report says it waited and still saw the challenge")
+    }
+
+    @Test("a long article that mentions a challenge is read as content")
+    func longArticleIsNotAChallenge() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.pageTextRead = {
+            .init(text: "An article about captcha and access denied screens.",
+                  isTruncated: true, totalBytes: 40_000)
+        }
+
+        let page = try await harness.controller.agentPageText(
+            itemID: harness.agentTab, maxBytes: 1024, timeout: .seconds(1)
+        )
+        #expect(page.challenge == nil)
+    }
+
     /// The **acting** verbs refuse a tab that is not displayed; a read must not, and this is the test that
     /// keeps the two apart. The agent's space here is not the window's active one and no pane shows the tab,
     /// so the read is working on exactly the state the acting verbs now refuse — and it still answers.

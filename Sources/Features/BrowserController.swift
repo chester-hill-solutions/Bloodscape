@@ -5067,7 +5067,8 @@ extension BrowserController: AgentPageReading {
         try validateReadFrame(frameID, tab: tab)
 
         let identity = tab.pageContextIdentity
-        guard let page = await tab.requestPageText(
+        var page: EnginePageText
+        guard let first = await tab.requestPageText(
             frameID: frameID,
             offset: offset,
             expectedMutationGen: expectedMutationGen,
@@ -5079,8 +5080,43 @@ extension BrowserController: AgentPageReading {
             markPageReadTimedOut(itemID)
             throw AgentPageReadError.timedOut(itemID)
         }
-
+        page = first
         guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+
+        // A first top-document read is where a navigation lands, so it is where a challenge is
+        // classified. A non-interactive one (a JavaScript check) is given one bounded wait: the
+        // browser may clear it itself, and returning the interstitial as content is what makes an
+        // agent reason about it and burn turns. An interactive challenge is never touched.
+        var challenge: PageChallenge?
+        if frameID == nil, offset == 0, page.staleMutationGen == nil {
+            challenge = PageChallengeDetector.detect(
+                    title: live(itemID).title, text: page.text, totalBytes: page.totalBytes
+                )
+            if challenge?.kind == .nonInteractive {
+                let started = DispatchTime.now().uptimeNanoseconds
+                try await Task.sleep(for: .milliseconds(750))
+                try Task.checkCancellation()
+                guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+                if let second = await tab.requestPageText(
+                    frameID: frameID,
+                    offset: offset,
+                    expectedMutationGen: expectedMutationGen,
+                    maxBytes: maxBytes,
+                    includeOptionLists: includeOptionLists,
+                    timeout: timeout
+                ) {
+                    page = second
+                    challenge = PageChallengeDetector.detect(
+                        title: live(itemID).title, text: second.text, totalBytes: second.totalBytes
+                    )
+                }
+                if let remaining = challenge {
+                    let waited = Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+                    challenge = remaining.waited(waited)
+                }
+            }
+        }
+
         try didObserveAgentPage(itemID)
         return AgentPageText(
             text: page.text,
@@ -5093,7 +5129,8 @@ extension BrowserController: AgentPageReading {
             nextOffset: page.nextOffset,
             totalBytes: page.totalBytes,
             mutationGen: page.mutationGen,
-            staleMutationGen: page.staleMutationGen
+            staleMutationGen: page.staleMutationGen,
+            challenge: challenge
         )
     }
 

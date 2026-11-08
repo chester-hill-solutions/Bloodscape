@@ -812,7 +812,8 @@ public enum BrowserSnapshot {
             next_offset: page.nextOffset,
             total_bytes: page.totalBytes,
             mutation_gen: page.mutationGen,
-            status: page.status.rawValue
+            status: page.status.rawValue,
+            challenge: page.challenge.map(ChallengePayload.init)
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -835,6 +836,30 @@ public enum BrowserSnapshot {
         var mutation_gen: Int
         /// `more` | `end` | `empty` | `stale` — the four outcomes, named rather than inferred.
         var status: String
+        /// A bot challenge or refusal this navigation landed on. Absent means no evidence, not
+        /// "ordinary": detection is conservative, and the page's text remains authoritative.
+        var challenge: ChallengePayload?
+    }
+
+    /// The aftermath of a challenged navigation. `signal` is the phrase that matched, so a person can
+    /// see why; `action` is what the caller should do instead of reasoning about the interstitial.
+    private struct ChallengePayload: Encodable {
+        var kind: String
+        var signal: String
+        var action: String
+        var waitedMs: Int?
+
+        init(_ challenge: PageChallenge) {
+            kind = challenge.kind.rawValue
+            signal = challenge.signal
+            action = challenge.action
+            waitedMs = challenge.waitedMs
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case kind, signal, action
+            case waitedMs = "waited_ms"
+        }
     }
 
     // MARK: Distilled DOM

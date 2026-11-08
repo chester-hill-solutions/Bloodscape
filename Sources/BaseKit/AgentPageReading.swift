@@ -41,6 +41,12 @@ public struct AgentPageText: Sendable, Equatable {
     /// This is what keeps a refusal from being mistaken for the end of the document: the text is
     /// empty because nothing was read, not because there is nothing to read.
     public var staleMutationGen: Int?
+    /// A bot challenge or refusal this navigation landed on, when the page's own title and text
+    /// match a conservative signal. `nil` means "no evidence", not "ordinary".
+    ///
+    /// Reported on the read rather than as an error: the page answered, and its text is still what
+    /// the page says. The caller decides whether to wait, hand off, or stop.
+    public var challenge: PageChallenge?
 
     public init(
         text: String,
@@ -51,7 +57,8 @@ public struct AgentPageText: Sendable, Equatable {
         nextOffset: Int = 0,
         totalBytes: Int = 0,
         mutationGen: Int = 0,
-        staleMutationGen: Int? = nil
+        staleMutationGen: Int? = nil,
+        challenge: PageChallenge? = nil
     ) {
         self.text = text
         self.isTruncated = isTruncated
@@ -62,6 +69,7 @@ public struct AgentPageText: Sendable, Equatable {
         self.totalBytes = totalBytes
         self.mutationGen = mutationGen
         self.staleMutationGen = staleMutationGen
+        self.challenge = challenge
     }
 
     /// The four outcomes a caller must be able to tell apart without guessing.

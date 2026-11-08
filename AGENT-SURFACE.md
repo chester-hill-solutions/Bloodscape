@@ -445,6 +445,18 @@ returns, never the page or its mutation token, because "this page is 8 kB" and "
 address are all the page's, which is why `note` — the only field we author — never carries page text, and
 why the audit log records an argument *digest* rather than the arguments.
 
+**A bot challenge is named, not read as content.** A first top-document read classifies the page's own
+title and text with `PageChallengeDetector` and attaches a `challenge` aftermath when there is
+evidence: `kind` is `non-interactive` (the browser should clear it itself), `interactive` (only a
+person should answer) or `block` (the site refused the visit). It carries the matched `signal`, a
+one-sentence recommended `action`, and `waited_ms` when the read waited. A `non-interactive` challenge
+gets **one** bounded 750 ms wait and a re-read, because returning the interstitial is what makes an
+agent reason about it and burn turns; an `interactive` one is never touched (the page receives no
+input); a `block` is reported and the caller stops. Detection is conservative by construction: generic
+phrases count only when the page's **own** length is short, so an article about CAPTCHAs is content,
+and vendor markers are evidence even on a long page. It is a pure function of title and text — no
+network request, no script, no mutation — and `nil` means "no evidence", not "ordinary".
+
 The plan settled on CefSwift's JS bridge (`window.cefSwift.invoke` → `cefswift://bridge/<name>`).
 **It does not work for our tabs**, structurally rather than by bug: the bridge registers its scheme
 handler against the *global* request context (`CefRuntime.swift:222`) while our tabs are created with a
