@@ -2686,7 +2686,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
             switch ToolCatalog.parseRunSteps(rawSteps) {
             case .success(let steps):
-                result = runSteps(steps, timeoutMs: timeoutMs, state: state, as: grant, sessionID: sessionID)
+                result = runSteps(
+                    steps, timeoutMs: timeoutMs,
+                    summaryOnly: arguments["summary_only"] == "true",
+                    state: state, as: grant, sessionID: sessionID
+                )
             case .failure(let error):
                 throw error
             }
@@ -3426,6 +3430,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func runSteps(
         _ steps: [ToolCatalog.RunStep],
         timeoutMs: Int,
+        summaryOnly: Bool,
         state: AgentSurfaceState,
         as grant: SessionGrant,
         sessionID: String
@@ -3465,9 +3470,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 let stepResult = try dispatch(
                     step.tool, arguments: stepArguments, state: state, as: grant, sessionID: sessionID
                 )
+                // Projection is presentation, never outcome: `ok`, the run's `status` and the
+                // provenance below all read what the step actually returned. `summary_only` omits
+                // the payload entirely; a step's own `keep` narrows it to named fields.
+                let data: String?
+                if summaryOnly {
+                    data = nil
+                } else if let keep = step.keep {
+                    data = ToolCatalog.projectedRunData(stepResult.data, keeping: keep)
+                } else {
+                    data = stepResult.data
+                }
                 entries.append(RunStepPayload(
                     index: index, tool: step.tool, ok: true,
-                    data: stepResult.data, note: stepResult.note, error: nil
+                    data: data, note: stepResult.note, error: nil
                 ))
                 provenance = Self.leastTrusted(provenance, stepResult.provenance)
             } catch {
@@ -3512,7 +3528,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private static func runNote(status: RunStatus, stepCount: Int, failedStep: Int?) -> String {
         switch status {
         case .ok:
-            "Ran \(stepCount) step(s) in one call; each step's result is in the envelope."
+            "Ran \(stepCount) step(s) in one call; each step's outcome is in the envelope."
         case .failed:
             "Stopped at step \(failedStep ?? 0); the steps before it completed and are in the envelope."
         case .timedOut:

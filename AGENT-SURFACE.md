@@ -265,7 +265,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **48,763 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **49,225 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 50,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -309,6 +309,25 @@ detail and the catalogue summary (which is generated from it). A predicate added
 cannot leave a summary claiming a guarantee the implementation does not keep;
 `ActionabilityContractTests` pins that the four verbs state the sentence and the two selector-addressed
 writes state their exemption.
+
+### `run`, and keeping intermediates out of context
+
+`run` executes a short sequence in one round trip and, by default, embeds every step's own payload —
+the same result a direct call returns. For a six-step scrape that is six results plus the envelope,
+which is the opposite of what a composite is for. Two opt-ins narrow that without changing the
+default:
+
+- **`summary_only=true`** reports each step's `index`, `tool`, `ok` and `note` and omits `data`
+  entirely.
+- **a step's `keep` array** selects the top-level fields of that step's `data` object to return, so
+  a caller can keep `text` and drop the rest. A payload that is not an object has no named fields and
+  projects to `{}`; `summary_only` wins over `keep`.
+
+Withholding is **presentation, never outcome**. A failed step is still `ok: false` with its `error`,
+the run's `status` and `failed_step` are unchanged, and the envelope's provenance is still the least
+trusted *step's*, computed from what the step actually returned rather than from what survived the
+projection. A page read that is summarised is still `pageContent`: withholding cannot launder it into
+`appState`.
 
 ## 5. Observation, not polling
 
