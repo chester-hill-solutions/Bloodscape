@@ -1184,8 +1184,8 @@ error's own description, unchanged. Beside it, `structuredContent` carries what 
 on: `code`, `retryable`, `hint` (the repair), `target` (the id, handle or field the error already
 named) and, for a policy denial, `missing_capability`.
 
-`loss` is the other half of the hint — what the call stopped being true. It is present only when the
-caller held a reference that no longer resolves, and it is additive: a client that reads prose is
+`loss` is the other half of the hint — what the call invalidated. It is present only when the caller
+held a reference that no longer resolves, and it is additive: a client that reads prose is
 unaffected.
 
 - `resource` — the kind of thing lost, in the app's own vocabulary: `tab`, `element handles`,
