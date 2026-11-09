@@ -354,6 +354,27 @@ struct AgentPageActionTests {
         #expect(events.allSatisfy { $0.modifiers.contains(.option) && $0.modifiers.contains(.command) })
     }
 
+    /// `FIELD-NOTES-16.md` §7: the space bar is a printable character and must reach the page as a
+    /// space key, which is what keyboard activation of a checkbox uses. The catalogue accepts `Space`
+    /// and normalises it to this single character before the seam sees it.
+    @Test("the space bar is delivered as a space key")
+    func spaceKeyIsDelivered() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.elementBoxSlots = [
+            EngineElementBoxSlot(found: true, role: "checkbox", box: .init(x: 0, y: 0, width: 10, height: 10))
+        ]
+
+        _ = try await harness.controller.agentPressKey(
+            itemID: harness.agentTab, handle: "eh_1", key: " "
+        )
+
+        let events = keyEvents(tab)
+        #expect(events.map(\.character) == [" ", " "])
+        #expect(events.allSatisfy { $0.nativeKeyCode == kVK_Space })
+    }
+
     @Test("a named key with a modifier is delivered, and an unknown modifier is refused")
     func namedKeyModifiersAndRefusal() async throws {
         let harness = makeController()

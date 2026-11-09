@@ -650,8 +650,8 @@ public enum ToolCatalog {
             // It never carries the credential itself.
             returnsPageContent: true),
         ToolDescriptor(name: "press_key", title: "Press a key on an element",
-            summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. \(actionabilityGuarantee) A named key (Enter, Tab, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The result reports where input was delivered; it does not verify a website side effect.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","key"]}"#,
+            summary: "Focus an addressable element and deliver one keyboard key, optionally with modifiers. \(actionabilityGuarantee) A named key (Enter, Tab, Space, Escape, Backspace, arrows, Home, End, PageUp, PageDown) or one printable character for a site shortcut (⌥⌘E is key=\"e\", modifiers=\"option,cmd\"). The space bar is accepted as Space or key=\" \". The result reports where input was delivered; it does not verify a website side effect.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key (including Space) or one printable character. A single space is accepted as \" \" or Space."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","key"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "scroll", title: "Scroll a tab",
             summary: "Deliver a bounded wheel scroll to an agent-owned or explicitly shared tab. Positive delta_y scrolls down. The result reports the top document's scroll offsets afterwards, so a scroll that moved nothing is visible; an inner scroller can move without changing them. To reach a specific element, prefer scroll_into_view.",
@@ -1730,10 +1730,20 @@ public enum ToolCatalog {
                     guard text.utf8.count <= 32_768 else { return .failure(.outOfRange("text", text.utf8.count, 0...32_768)) }
                     result["text"] = text
                 } else {
-                    let named: Set<String> = ["Enter", "Tab", "Escape", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]
-                    guard let key = trimmed(arguments["key"]) else {
+                    // The space bar is a **printable character, not a separator**. Trimming it turned
+                    // `key=" "` into "missing", and `Space` was not a name, so a checkbox could not be
+                    // activated by keyboard at all (`FIELD-NOTES-16.md` §7). Both spellings are accepted
+                    // and normalise to the single character, so the wire has one form.
+                    let rawKey = arguments["key"]
+                    let key: String
+                    if rawKey == " " {
+                        key = " "
+                    } else if let trimmedKey = trimmed(rawKey) {
+                        key = trimmedKey == "Space" ? " " : trimmedKey
+                    } else {
                         return .failure(.missing("key"))
                     }
+                    let named: Set<String> = ["Enter", "Tab", "Escape", "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]
                     let isNamed = named.contains(key)
                     let isCharacter = key.unicodeScalars.count == 1
                         && key.unicodeScalars.first.map { $0.isASCII && (32...126).contains($0.value) } == true
