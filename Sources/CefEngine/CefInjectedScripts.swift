@@ -1473,6 +1473,70 @@ enum CefInjectedScripts {
         """
     }
 
+    /// Sets one checkbox/radio's boolean state, refusing anything that is not one.
+    ///
+    /// The guard is the point: `set_field(value: "true")` also works on a checkbox, but on a text
+    /// field it would write the string `"true"`. This script resolves the selector, checks the tag and
+    /// type **before** mutating, then dispatches `input`/`change` once each and reads the state back.
+    /// The report is ``EngineFieldWriteReport``'s, so the wire shape is the one callers already know
+    /// (`FIELD-NOTES-16.md` §4).
+    static func checkFieldScript(nonce: String, selector: String, checked: Bool) -> String {
+        return """
+        (function () {
+          try {
+            var wanted = \(jsStringLiteral(selector));
+            var want = \(checked);
+            var all;
+            try {
+              all = document.querySelectorAll(wanted);
+            } catch (e) {
+              console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: 'refused', selector: wanted, events: [], verified: false,
+                reason: 'invalid CSS selector'
+              }));
+              return;
+            }
+            var slot = { status: 'written', selector: wanted, count: all.length, events: [], verified: false };
+            if (all.length === 0) {
+              slot.status = 'noSuchField';
+            } else if (all.length > 1) {
+              slot.status = 'ambiguousField';
+            } else {
+              var el = all[0];
+              var tag = (el.tagName || '').toLowerCase();
+              var type = tag === 'input' ? String(el.type || 'text').toLowerCase() : null;
+              slot.tag = tag;
+              slot.type = type;
+              if (tag !== 'input' || (type !== 'checkbox' && type !== 'radio')) {
+                slot.status = 'refused';
+                slot.reason = 'not a checkbox or radio; use set_field for a text field';
+              } else {
+                // `want` is a boolean literal, not the string "true"/"false": assigning a string
+                // would coerce "false" to truthy.
+                el.checked = want;
+                var fire = function (name) {
+                  var event;
+                  try { event = new Event(name, { bubbles: true, composed: true }); }
+                  catch (e) { event = document.createEvent('Event'); event.initEvent(name, true, true); }
+                  el.dispatchEvent(event);
+                  slot.events.push(name);
+                };
+                fire('input');
+                fire('change');
+                slot.verified = !!el.checked === want;
+                if (!slot.verified) {
+                  slot.reason = 'the page rewrote the checked state after input/change';
+                }
+              }
+            }
+            console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // A page that throws does not report; the write times out rather than claiming success.
+          }
+        })();
+        """
+    }
+
     /// Assigns a file to one `<input type=file>` and reports whether the page kept it.
     ///
     /// The bytes are base64 in the injected source because the bridge carries text; the page sees a

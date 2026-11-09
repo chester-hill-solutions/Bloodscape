@@ -461,6 +461,7 @@ struct RunToolTests {
         "fill_secret": ["tab_id": "si_1", "handle": "eh_1"],
         "fill": ["tab_id": "si_1", "handle": "eh_1", "text": "hi"],
         "set_field": ["tab_id": "si_1", "selector": "#a", "value": "v"],
+        "check": ["tab_id": "si_1", "selector": "#a", "checked": "true"],
         "upload_file": ["tab_id": "si_1", "selector": "#file", "name": "gate.txt"],
         "press_key": ["tab_id": "si_1", "handle": "eh_1", "key": "Enter"],
         "select_option": ["tab_id": "si_1", "handle": "eh_1", "label": "One"],

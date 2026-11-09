@@ -265,6 +265,20 @@ public protocol AgentPageActing: AnyObject {
         timeout: Duration
     ) async throws -> AgentPageFieldWrite
 
+    /// Sets a checkbox or radio's boolean state, and reports whether the page kept it.
+    ///
+    /// The same selector addressing and scripted `input`/`change` sequence as ``agentSetField``, with
+    /// one difference that is the reason it exists: the element is checked to **be** a checkbox or
+    /// radio before anything is mutated, so a caller cannot write the string `"true"` into a text
+    /// field by aiming at the wrong selector (`FIELD-NOTES-16.md` §4).
+    func agentCheck(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        checked: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite
+
     /// Puts a file into a page's `<input type=file>` and reports whether the page kept it.
     ///
     /// The caller has already resolved `fileName` against the person-controlled upload inbox; this
@@ -384,6 +398,17 @@ public extension AgentPageActing {
     func agentElementAtPoint(itemID: SidebarItemID, point: EnginePoint) async throws -> EngineElementAtPoint? {
         nil
     }
+    /// Default: **this backend cannot set a checkbox**, and says so rather than writing a string.
+    func agentCheck(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        checked: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        throw AgentPageActionError.unsupported
+    }
+
     /// Default: **this backend cannot write a form field**, and says so.
     func agentSetField(
         itemID: SidebarItemID,

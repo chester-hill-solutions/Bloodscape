@@ -375,6 +375,51 @@ struct AgentPageActionTests {
         #expect(events.allSatisfy { $0.nativeKeyCode == kVK_Space })
     }
 
+    /// `FIELD-NOTES-16.md` §4: a checkbox's state is a boolean, and the write says so. The engine
+    /// guard that refuses a non-checkbox is the reason this is not `set_field(value: "true")`.
+    @Test("check writes the boolean and reports the page's state")
+    func checkWritesABoolean() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.checkReport = EngineFieldWriteReport(
+            status: .written, selector: "#consent", tag: "input", type: "checkbox",
+            events: ["input", "change"], verified: true
+        )
+
+        let write = try await harness.controller.agentCheck(
+            itemID: harness.agentTab, frameID: nil, selector: "#consent",
+            checked: true, timeout: .seconds(1)
+        )
+
+        #expect(tab.checkRequests.count == 1)
+        #expect(tab.checkRequests.first?.checked == true)
+        #expect(tab.checkRequests.first?.selector == "#consent")
+        #expect(write.tag == "input")
+        #expect(write.type == "checkbox")
+        #expect(write.verified)
+        #expect(write.events == ["input", "change"])
+    }
+
+    @Test("a refused checkbox write carries the engine's reason")
+    func checkRefusalIsTyped() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].checkReport = EngineFieldWriteReport(
+            status: .refused, selector: "#name", tag: "input", type: "text",
+            reason: "not a checkbox or radio; use set_field for a text field"
+        )
+
+        await #expect(throws: AgentPageActionError.fieldRefused(
+            "not a checkbox or radio; use set_field for a text field"
+        )) {
+            _ = try await harness.controller.agentCheck(
+                itemID: harness.agentTab, frameID: nil, selector: "#name",
+                checked: true, timeout: .seconds(1)
+            )
+        }
+    }
+
     @Test("a named key with a modifier is delivered, and an unknown modifier is refused")
     func namedKeyModifiersAndRefusal() async throws {
         let harness = makeController()

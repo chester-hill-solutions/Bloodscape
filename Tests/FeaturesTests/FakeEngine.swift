@@ -439,6 +439,10 @@ final class FakeEngineTab: EngineTab {
     private(set) var requestedFieldSelectors: [String] = []
     /// The `(selector, value)` pairs the controller asked to write, in order.
     private(set) var requestedFieldWrites: [(selector: String, value: String)] = []
+    /// What this page reports after a checkbox write, or `nil` for a page that never answers.
+    var checkReport: EngineFieldWriteReport?
+    /// The checkbox writes the controller asked for, in order.
+    private(set) var checkRequests: [(frameID: String?, selector: String, checked: Bool)] = []
 
     func requestField(selector: String, timeout: Duration) async -> EngineFieldReport? {
         requestedFieldSelectors.append(selector)
@@ -447,6 +451,13 @@ final class FakeEngineTab: EngineTab {
             return nil
         }
         return fieldReports[selector] ?? fieldReport
+    }
+
+    func setChecked(
+        frameID: String?, selector: String, checked: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        checkRequests.append((frameID, selector, checked))
+        return checkReport
     }
 
     func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {

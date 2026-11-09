@@ -430,6 +430,20 @@ extension WindowRegistry: AgentPageActing {
             .agentSetField(itemID: itemID, selector: selector, value: value, timeout: timeout)
     }
 
+    public func agentCheck(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        checked: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentCheck(
+                itemID: itemID, frameID: frameID, selector: selector,
+                checked: checked, timeout: timeout
+            )
+    }
+
     public func agentSetField(
         itemID: SidebarItemID,
         frameID: String?,

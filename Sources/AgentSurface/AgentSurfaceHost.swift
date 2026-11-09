@@ -2322,6 +2322,31 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             result = ToolResult(tool: name, provenance: .pageContent, data: Self.encode(SelectOptionPayload(tabID: raw, selection: selection)),
                 note: "Selection verification covers the element only. Inspect a fresh page read to verify website persistence.")
 
+        case "check":
+            guard let raw = arguments["tab_id"], let selector = arguments["selector"],
+                  let checkedRaw = arguments["checked"] else {
+                throw ToolArgumentError.missing("tab_id, selector or checked")
+            }
+            guard let actor = pageActor else { throw ToolCallError.stateUnavailable }
+            let checked = checkedRaw == "true"
+            let write = try blockingMainActorRead {
+                try await actor.agentCheck(
+                    itemID: SidebarItemID(rawValue: raw),
+                    frameID: arguments["frame_id"],
+                    selector: selector,
+                    checked: checked,
+                    timeout: Self.pageReadTimeout
+                )
+            }
+            result = ToolResult(
+                tool: "check",
+                provenance: .pageContent,
+                data: Self.encode(CheckPayload(tabID: raw, checked: checked, write: write)),
+                note: write.verified
+                    ? "Verified the checkbox's state after input/change. Website persistence was not checked; verify it through a fresh page read."
+                    : "Set the checkbox and dispatched input and change, but the page did not keep that state. \(write.reason ?? "Do not claim the page accepted it.")"
+            )
+
         case "set_field":
             guard let raw = arguments["tab_id"], let selector = arguments["selector"],
                   let value = arguments["value"] else {
@@ -5264,6 +5289,40 @@ private struct FieldPayload: Encodable {
 }
 
 /// The answer to `set_field`. `verified` is the read-back, not a framework's model write.
+/// The answer to `check`.
+///
+/// The requested boolean rides beside the read-back rather than being folded into it: `checked` is
+/// what the caller asked for, `verified` is whether the page kept it, and `events` is what was
+/// dispatched between the two. A caller that sees `verified: false` knows the page overrode the
+/// state, which is a different fact from the write never landing.
+private struct CheckPayload: Encodable {
+    var tabID: String
+    var selector: String
+    var checked: Bool
+    var tag: String
+    var type: String?
+    var events: [String]
+    var verified: Bool
+    var reason: String?
+    var verificationScope = "element_checked"
+
+    init(tabID: String, checked: Bool, write: AgentPageFieldWrite) {
+        self.tabID = tabID
+        self.checked = checked
+        selector = write.selector
+        tag = write.tag
+        type = write.type
+        events = write.events
+        verified = write.verified
+        reason = write.reason
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tabID = "tab_id", selector, checked, tag, type, events, verified, reason
+        case verificationScope = "verification_scope"
+    }
+}
+
 private struct FieldWritePayload: Encodable {
     var tabID: String
     var selector: String

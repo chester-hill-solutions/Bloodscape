@@ -389,8 +389,8 @@ final class ToolCatalogTests: XCTestCase {
             "46 core tools are declared (12 read-only + 34 acting, including the run executor, read_table and grep_page)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 63,
-            "63 tools are served; the run executor, read_table, grep_page, upload_file, cycle_pane_width and scroll_into_view are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 64,
+            "64 tools are served; the run executor, read_table, grep_page, upload_file, cycle_pane_width, scroll_into_view and check are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -1513,6 +1513,36 @@ final class ToolCatalogTests: XCTestCase {
             ),
             .failure(.missing("key")),
             "whitespace that is not a single space is still an absent key, not the space bar"
+        )
+    }
+
+    /// `FIELD-NOTES-16.md` §4: `check` takes a boolean, not a string spelling of one. `true`/`false`
+    /// are normalised to the same wire form; anything that is not a boolean is refused by name.
+    func testCheckTakesABooleanAndNothingElse() {
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent", "checked": "true"]
+            ),
+            .success(["tab_id": "si_1", "selector": "#consent", "checked": "true"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent", "checked": "false"]
+            ),
+            .success(["tab_id": "si_1", "selector": "#consent", "checked": "false"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent"]
+            ),
+            .failure(.missing("checked"))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent", "checked": "yes"]
+            ),
+            .failure(.unknownValue("checked", "yes")),
+            "a string form of truth is exactly the guessing this verb exists to remove"
         )
     }
 }

@@ -105,12 +105,20 @@ contain). It reads the current mode from the workspace and applies the next thro
 `agentSetPaneWidth` action as the explicit verb; it adds no endpoint, file or authority beyond
 `act:tabs(own)`.
 
+<<<<<<< HEAD
 `scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
 reports the element's re-derived box, whether its centre is in the tab viewport, and that document's
 own scroll offsets. It is the same reach as `scroll` — `act:page` — and adds no endpoint, file,
 entitlement or authority; the re-derivation writes no node and returns only what the page already
 reports. `scroll` itself now includes that document scroll read in its result, likewise under
 `act:page`.
+=======
+`check` sets one checkbox or radio's boolean state through the same fixed scripted
+`input`/`change` write as `set_field`, guarded so a selector matching anything but a checkbox
+or radio is refused **before** any mutation. It adds no endpoint, file, entitlement or authority
+beyond `act:page`, and its payload carries the selector plus the read-back state — never a value
+the page did not author.
+>>>>>>> feat/check-verb
 
 `upload_file` puts a file the person placed in `<support>/agent-uploads` into an
 `<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:
@@ -256,6 +264,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `search_history`
 - `select_page_session`
 - `set_field`
+- `check`
 - `select_option`
 - `set_pane_width`
 - `cycle_pane_width`

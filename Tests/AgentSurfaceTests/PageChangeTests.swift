@@ -166,6 +166,19 @@ struct PageChangeTests {
             onInput?()
             return AgentPageClick(handle: "", role: "button", point: point, clickCount: clickCount)
         }
+
+        var checkWrite = AgentPageFieldWrite(
+            selector: "#consent", tag: "input", type: "checkbox", valueLength: 0,
+            events: ["input", "change"], verified: true, reason: nil
+        )
+        private(set) var checkRequests: [(selector: String, checked: Bool)] = []
+        func agentCheck(
+            itemID: SidebarItemID, frameID: String?, selector: String,
+            checked: Bool, timeout: Duration
+        ) async throws -> AgentPageFieldWrite {
+            checkRequests.append((selector, checked))
+            return checkWrite
+        }
     }
 
     private func element(_ handle: String, _ role: String, _ text: String) -> EngineElementHandles.Element {
@@ -672,5 +685,29 @@ struct PageChangeTests {
         #expect(entries.first?.tool == "click")
         #expect(entries.first?.outcome == .allowed,
                 "the envelope's verified level does not rewrite the audit: allowed means the call dispatched")
+    }
+
+    /// `FIELD-NOTES-16.md` §4: the boolean is the request and `verified` is the page's answer. Both
+    /// ride in the payload, so "asked to check" cannot be mistaken for "is checked".
+    @Test("check reports the requested boolean beside the read-back")
+    func checkReportsTheBoolean() async throws {
+        let world = World()
+        defer { try? FileManager.default.removeItem(at: world.directory) }
+
+        let reply = try await world.call(
+            "check", ["tab_id": "si_menu", "selector": "#consent", "checked": "true"]
+        )
+
+        #expect(world.page.checkRequests.count == 1)
+        #expect(world.page.checkRequests.first?.checked == true)
+        #expect(reply["provenance"] as? String == "pageContent")
+        let raw = try #require(reply["data"] as? String)
+        let data = try #require(
+            try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        #expect(data["checked"] as? Bool == true)
+        #expect(data["verified"] as? Bool == true)
+        #expect(data["verification_scope"] as? String == "element_checked")
+        #expect(data["events"] as? [String] == ["input", "change"])
     }
 }
