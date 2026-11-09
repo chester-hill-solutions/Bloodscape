@@ -1306,4 +1306,29 @@ final class BrowserSnapshotTests: XCTestCase {
         ))
         XCTAssertEqual((healthyObject["live"] as? [String: Any])?["unresponsive"] as? Bool, false)
     }
+
+    /// `FIELD-NOTES-16.md` §9: when an empty read's text names a challenge, the payload carries the
+    /// classification and the action, so a caller is not left with an empty list and no explanation.
+    func testAnEmptyReadCarriesTheChallenge() throws {
+        let page = AgentPageElements(
+            elements: [],
+            isTruncated: false,
+            challenge: PageChallenge(
+                kind: .interactive,
+                signal: "verify you are human",
+                action: "Ask a person to complete it, then read again."
+            )
+        )
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles", itemID: SidebarItemID(rawValue: "si_a"), page: page, note: "note"
+        )
+
+        let payload = try object(from: result)
+        let challenge = try XCTUnwrap(payload["challenge"] as? [String: Any])
+        XCTAssertEqual(challenge["kind"] as? String, "interactive")
+        XCTAssertEqual(challenge["signal"] as? String, "verify you are human")
+        XCTAssertEqual(challenge["waited_ms"] as? Int, nil)
+        XCTAssertEqual((payload["elements"] as? [Any])?.count, 0)
+    }
 }

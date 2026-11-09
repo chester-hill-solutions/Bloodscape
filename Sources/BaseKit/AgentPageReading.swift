@@ -174,17 +174,26 @@ public struct AgentPageElements: Sendable, Equatable {
     /// pixels beside point-space boxes would be a rect the page does not have, and on a zoomed-in page it
     /// would be smaller than the boxes it contains.
     public var viewport: EngineViewport?
+    /// A challenge or refusal the page looks like, when an **empty** read could not otherwise say
+    /// whether there was nothing to act on or nothing loaded yet (`FIELD-NOTES-16.md` §9).
+    ///
+    /// Absent means no evidence, not "an ordinary page": detection is conservative and the page's
+    /// own text remains authoritative. Only an interactive top-document read that found no elements
+    /// is classified, so this never contradicts a page that did offer controls.
+    public var challenge: PageChallenge?
 
     public init(
         elements: [EngineElementHandles.Element],
         isTruncated: Bool,
         mutationGen: Int = 0,
-        viewport: EngineViewport? = nil
+        viewport: EngineViewport? = nil,
+        challenge: PageChallenge? = nil
     ) {
         self.elements = elements
         self.isTruncated = isTruncated
         self.mutationGen = mutationGen
         self.viewport = viewport
+        self.challenge = challenge
     }
 }
 
