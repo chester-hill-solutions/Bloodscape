@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   browser:
-    runs-on: macos-27
+    runs-on: macos-15
     # Typical: bundle 3–8 min, boundary 10–25 s, task 10–20 s. The ceiling is far past a real run
     # so a wedged app fails the job instead of hanging it.
     timeout-minutes: 30

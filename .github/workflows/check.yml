@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-27
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
