@@ -522,7 +522,7 @@ struct RunToolTests {
             Set(stepTools) == Set(happyPathArguments.keys),
             "the happy-path table must cover every step tool, or the enumeration silently skips one"
         )
-        #expect(stepTools.count == 62, "the whole catalogue, minus run itself, is enumerated")
+        #expect(stepTools.count == 64, "the whole catalogue, minus run itself, is enumerated")
 
         for name in stepTools {
             let arguments = try #require(happyPathArguments[name])

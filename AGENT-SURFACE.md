@@ -294,9 +294,9 @@ The whole list is **68,511 bytes** with `title` and `annotations` on every tool,
 The whole list is **68,284 bytes** with `title` and `annotations` on every tool, measured on the wire
 >>>>>>> feat/element-challenge-guidance
 =======
-The whole list is **69,478 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **73,256 bytes** with `title` and `annotations` on every tool, measured on the wire
 >>>>>>> feat/get-console
-and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
+and about 12.2k tokens. A test fails at 75,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
 **Search is the host's job; the server marks the core.** Claude Code, OpenAI and Copilot defer MCP

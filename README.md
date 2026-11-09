@@ -70,7 +70,7 @@ split came from. The evidence is in the repo.
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
-| **Delivery discipline** | `./scripts/check.sh` → **2246 tests (999 XCTest + 1247 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **2278 tests (1006 XCTest + 1272 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 =======
 | **Delivery discipline** | `./scripts/check.sh` → **2230 tests (999 XCTest + 1231 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 >>>>>>> feat/set-field-commit
@@ -413,7 +413,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
-./scripts/check.sh                      # engine seam + build + 2246 tests
+./scripts/check.sh                      # engine seam + build + 2278 tests
 =======
 ./scripts/check.sh                      # engine seam + build + 2230 tests
 >>>>>>> feat/set-field-commit
