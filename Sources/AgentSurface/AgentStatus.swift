@@ -240,12 +240,26 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         public var number: String
         public var toolCount: Int
         public var toolDigest: String
+        /// The `.app` the running process was launched from, when the app could report it.
+        ///
+        /// A stale-bundle warning is only actionable if it names **which** bundle is stale: several
+        /// development bundles share one bundle identifier, so `open` on another one just activates
+        /// the running app (`FIELD-NOTES-16.md` §8). Optional because an older record has no answer,
+        /// and an empty string is treated as absent rather than printed as a directory.
+        public var bundlePath: String?
 
-        public init(version: String, number: String, toolCount: Int, toolDigest: String) {
+        public init(
+            version: String,
+            number: String,
+            toolCount: Int,
+            toolDigest: String,
+            bundlePath: String? = nil
+        ) {
             self.version = version
             self.number = number
             self.toolCount = toolCount
             self.toolDigest = toolDigest
+            self.bundlePath = bundlePath
         }
 
         enum CodingKeys: String, CodingKey {
@@ -253,6 +267,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             case number
             case toolCount = "tool_count"
             case toolDigest = "tool_digest"
+            case bundlePath = "bundle_path"
         }
     }
 

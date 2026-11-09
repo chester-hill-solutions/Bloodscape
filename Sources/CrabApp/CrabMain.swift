@@ -383,6 +383,10 @@ struct CrabMain: CefSwiftApp {
                 agentHTTPToken: Self.agentHTTPTokenOverride,
                 appVersion: Self.appVersion,
                 buildVersion: Self.buildVersion,
+                // Named so a stale-bundle warning can say *which* `.app` is stale; several
+                // development bundles share one identifier and `open`ing another just activates
+                // the running one (`FIELD-NOTES-16.md` §8).
+                bundlePath: Bundle.main.bundlePath,
                 catalogueProfile: Self.resolvedCatalogueProfile,
                 debugUploadGrant: Self.debugUploadGrantRequested
             ),
