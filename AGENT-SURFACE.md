@@ -283,7 +283,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **68,130 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **68,511 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 

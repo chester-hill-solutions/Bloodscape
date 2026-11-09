@@ -136,6 +136,25 @@ struct CefFieldScriptTests {
         #expect(context.evaluateScript("matches['#model'][0].events.join(',')")?.toString() == "input,change")
     }
 
+    /// `FIELD-NOTES-16.md` §5: a form can validate only on **blur**. `commit` dispatches it after
+    /// change and before the read-back, so the verification describes the committed state.
+    @Test("commit dispatches blur after change, and the read-back comes after both")
+    func commitDispatchesBlur() throws {
+        let context = context()
+        context.evaluateScript("""
+            matches['#zip'] = [makeField({ tagName: 'INPUT', value: '' })];
+            """)
+        context.evaluateScript(
+            CefInjectedScripts.fieldWriteScript(
+                nonce: "n5-blur", selector: "#zip", value: "H0H 0H0", commit: true
+            )
+        )
+        let body = try #require(report(context, sentinel: EngineFieldWriteReport.sentinel))
+        #expect(body["events"] as? [String] == ["input", "change", "blur"])
+        #expect(body["verified"] as? Bool == true)
+        #expect(context.evaluateScript("matches['#zip'][0].events.join(',')")?.toString() == "input,change,blur")
+    }
+
     @Test("a page that rewrites the field yields verified false, not a false success")
     func reportsARewrite() throws {
         let context = context()

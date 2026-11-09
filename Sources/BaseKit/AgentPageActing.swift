@@ -254,6 +254,20 @@ public protocol AgentPageActing: AnyObject {
         timeout: Duration
     ) async throws -> AgentPageFieldWrite
 
+    /// The same write, with an optional `blur` after `change`.
+    ///
+    /// `commit: true` is for a form whose validity is only set by its blur handler: the write cannot
+    /// make it valid otherwise (`FIELD-NOTES-16.md` §5). A backend that cannot blur must throw
+    /// ``AgentPageActionError/unsupported`` rather than silently dropping the request.
+    func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        commit: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite
+
     /// Puts a file into a page's `<input type=file>` and reports whether the page kept it.
     ///
     /// The caller has already resolved `fileName` against the person-controlled upload inbox; this
@@ -321,6 +335,21 @@ public extension AgentPageActing {
     func agentElementAtPoint(itemID: SidebarItemID, point: EnginePoint) async throws -> EngineElementAtPoint? {
         nil
     }
+    /// Default: a backend that cannot blur can still write, but **must not pretend** it committed.
+    func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        commit: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        guard !commit else { throw AgentPageActionError.unsupported }
+        return try await agentSetField(
+            itemID: itemID, frameID: frameID, selector: selector, value: value, timeout: timeout
+        )
+    }
+
     /// Default: **this backend cannot write a form field**, and says so.
     func agentSetField(
         itemID: SidebarItemID,

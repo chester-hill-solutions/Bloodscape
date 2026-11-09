@@ -635,8 +635,8 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "set_field", title: "Write one form field",
-            summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. A selector-addressed write is a scripted DOM update, not pointer input, so it does not wait for pointer actionability; disabled, password, file, button-like and contenteditable fields are refused, and the write is read back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","selector","value"]}"#,
+            summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. commit=true also dispatches blur after change, for forms whose validity is only set by their blur handler; the read-back is then taken after blur. A selector-addressed write is a scripted DOM update, not pointer input, so it does not wait for pointer actionability; disabled, password, file, button-like and contenteditable fields are refused, and the write is read back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"commit":{"type":"boolean","default":false,"description":"Dispatch blur after change, then read the value back. Use it for a form that validates on blur; a backend that cannot blur refuses the call rather than dropping the request."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","selector","value"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "upload_file", title: "Upload a file from the person's inbox",
             summary: "Put a file the person placed in the app's agent-uploads inbox into a page's file input by CSS selector. Name a file, never a path: only a plain file directly in the inbox is read, up to 1 MiB. Assigns input.files, dispatches input and change, then reports the read-back. The native chooser stays person-owned. Requires upload:file; ask the person with request_permission.",
@@ -1139,11 +1139,17 @@ public enum ToolCatalog {
                         guard bytes <= 256 * 1024 else {
                             return .failure(.outOfRange("value", bytes, 0...(256 * 1024)))
                         }
-                        return optionalDiffMode(arguments["diff"]).map { mode in
-                            addFrame(
-                                arguments["frame_id"],
-                                to: ["tab_id": id, "selector": selector, "value": value, "diff": mode]
-                            )
+                        return optionalBool("commit", arguments["commit"]).flatMap { rawCommit in
+                            let commit = rawCommit ?? "false"
+                            return optionalDiffMode(arguments["diff"]).map { mode in
+                                addFrame(
+                                    arguments["frame_id"],
+                                    to: [
+                                        "tab_id": id, "selector": selector, "value": value,
+                                        "commit": commit, "diff": mode,
+                                    ]
+                                )
+                            }
                         }
                     }
                 }

@@ -442,6 +442,18 @@ final class FakeEngineTab: EngineTab {
         return fieldReports[selector] ?? fieldReport
     }
 
+    /// The `(selector, commit)` pairs the controller asked to write, so a test can prove the blur
+    /// request reached the engine rather than being dropped on the way.
+    private(set) var requestedFieldCommits: [(selector: String, commit: Bool)] = []
+
+    func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        guard frameID == nil else { return nil }
+        requestedFieldCommits.append((selector, commit))
+        return await setField(selector: selector, value: value, timeout: timeout)
+    }
+
     func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
         requestedFieldWrites.append((selector, value))
         if stallsReads {

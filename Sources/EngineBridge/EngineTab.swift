@@ -372,6 +372,16 @@ public protocol EngineTab: AnyObject, Identifiable {
     func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
     func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport?
     func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport?
+    /// The same write, with an optional `blur` after `change`.
+    ///
+    /// Forms that validate on blur keep their validity flag in the blur handler, so a value written
+    /// through `input`/`change` alone can never become valid (`FIELD-NOTES-16.md` §5). `commit: true`
+    /// dispatches `blur` after `change` and **before** the read-back, so `verified` describes the
+    /// state tabbing away would have produced. A backend that cannot blur the field must return `nil`
+    /// for `commit: true` rather than silently dropping it.
+    func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport?
     /// Assigns a file to a page's `<input type=file>` and reports whether the page kept it.
     ///
     /// A scripted DOM write, not a native chooser: the bytes are bounded by the caller, the page
@@ -693,6 +703,14 @@ extension EngineTab {
 
     /// Default: **this backend cannot write a form field**, and says so with `nil`.
     public func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? { nil }
+
+    /// Default: a backend that cannot blur can still write, but **must not pretend** it committed.
+    public func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        guard !commit else { return nil }
+        return await setField(frameID: frameID, selector: selector, value: value, timeout: timeout)
+    }
 
     /// Default: **this backend cannot put a file into a page**, and says so with `nil`.
     public func uploadFile(

@@ -2299,16 +2299,21 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     frameID: arguments["frame_id"],
                     selector: selector,
                     value: value,
+                    commit: arguments["commit"] == "true",
                     timeout: Self.pageReadTimeout
                 )
             }
+            let commitNote = arguments["commit"] == "true"
+                ? " Blur was dispatched after change, and the read-back is after blur."
+                : ""
             result = ToolResult(
                 tool: "set_field",
                 provenance: .pageContent,
                 data: Self.encode(FieldWritePayload(tabID: raw, write: write)),
-                note: write.verified
+                note: (write.verified
                     ? "Verified the element value after input/change. Website persistence was not checked; verify it through a fresh page read."
-                    : "Wrote the field and dispatched input and change, but the page did not keep the value. \(write.reason ?? "Do not claim the page accepted it.")"
+                    : "Wrote the field and dispatched input and change, but the page did not keep the value. \(write.reason ?? "Do not claim the page accepted it.")")
+                    + commitNote
             )
 
         case "upload_file":

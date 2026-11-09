@@ -1476,4 +1476,35 @@ final class ToolCatalogTests: XCTestCase {
             .failure(.missing("tab_id"))
         )
     }
+
+    /// `FIELD-NOTES-16.md` §5: `commit` is a boolean that defaults to false and refuses a string
+    /// spelling of truth, the same rule `check` follows.
+    func testFieldCommitIsABooleanDefaultingToFalse() {
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "set_field", arguments: ["tab_id": "si_1", "selector": "#a", "value": "v"]
+            ),
+            .success([
+                "tab_id": "si_1", "selector": "#a", "value": "v",
+                "commit": "false", "diff": "summary",
+            ])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "set_field",
+                arguments: ["tab_id": "si_1", "selector": "#a", "value": "v", "commit": "true"]
+            ),
+            .success([
+                "tab_id": "si_1", "selector": "#a", "value": "v",
+                "commit": "true", "diff": "summary",
+            ])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "set_field",
+                arguments: ["tab_id": "si_1", "selector": "#a", "value": "v", "commit": "yes"]
+            ),
+            .failure(.unknownValue("commit", "yes"))
+        )
+    }
 }
