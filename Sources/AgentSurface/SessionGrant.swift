@@ -53,6 +53,14 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         /// saved credential to any origin it is already on, so it is granted per
         /// session, by the person, through `request_permission`.
         case useSecret = "use:secret"
+        /// Put a file the **person** placed in the agent uploads inbox into a page's file input.
+        ///
+        /// Deliberately not part of the acting grant. The agent chooses the name, never a path:
+        /// only files directly in `<support>/agent-uploads` are readable, so a page cannot talk an
+        /// agent into exfiltrating an arbitrary local file. The person controls the inbox, grants
+        /// this per session, and the bytes never enter the agent wire — the tool reports the name,
+        /// size and MIME type, not the content.
+        case uploadFile = "upload:file"
     }
 
     public enum Transport: String, Codable, Sendable { case stdio, http, person }
@@ -161,7 +169,7 @@ public struct SessionGrant: Codable, Sendable, Equatable {
     /// exact failure ``isReadOnly`` was fixed for once already.
     public static let mutating: Set<Capability> = [
         .actTabsOwn, .actPage, .actProfile, .navigateFile, .executeScript, .askUser,
-        .useSecret,
+        .useSecret, .uploadFile,
     ]
 
     /// Whether this session can only read. True when it holds no ``mutating`` capability.
@@ -193,7 +201,8 @@ extension SessionGrant.Capability {
     public var isRequestable: Bool {
         switch self {
         case .actProfile, .executeScript: false
-        case .readSidebar, .readPage, .actTabsOwn, .actPage, .askUser, .navigateFile, .useSecret:
+        case .readSidebar, .readPage, .actTabsOwn, .actPage, .askUser, .navigateFile,
+             .useSecret, .uploadFile:
             true
         }
     }

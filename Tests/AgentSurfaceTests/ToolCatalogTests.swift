@@ -387,8 +387,8 @@ final class ToolCatalogTests: XCTestCase {
             "45 core tools are declared (12 read-only + 33 acting, including the run executor, read_table and grep_page)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 60,
-            "60 tools are served; the run executor, read_table and grep_page are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 61,
+            "61 tools are served; the run executor, read_table, grep_page and upload_file are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -1427,5 +1427,39 @@ final class ToolCatalogTests: XCTestCase {
         guard case .failure = ToolCatalog.validate(
             "select_page_session", arguments: ["page_session_id": "ps_one", "tab_id": "si_two"]
         ) else { return XCTFail("two identifiers must be refused rather than one silently winning") }
+    }
+
+    // MARK: upload_file
+
+    func testUploadFileNormalisesItsArguments() {
+        XCTAssertEqual(
+            ToolCatalog.validate("upload_file", arguments: [
+                "tab_id": "si_1", "selector": "#file", "name": "gate.txt",
+            ]),
+            .success(["tab_id": "si_1", "selector": "#file", "name": "gate.txt"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("upload_file", arguments: [
+                "tab_id": "si_1", "selector": "#file", "name": "gate.txt", "frame_id": "f_1",
+            ]),
+            .success(["tab_id": "si_1", "selector": "#file", "name": "gate.txt", "frame_id": "f_1"])
+        )
+    }
+
+    /// The name is the boundary: a path is refused at the catalogue, before the host builds a URL.
+    func testUploadFileRefusesPathShapedNames() {
+        for name in ["../secret", "a/b", "a\\b", "..", ".hidden"] {
+            XCTAssertThrowsError(
+                try ToolCatalog.validate("upload_file", arguments: [
+                    "tab_id": "si_1", "selector": "#file", "name": name,
+                ]).get(),
+                name
+            )
+        }
+        XCTAssertEqual(
+            ToolCatalog.validate("upload_file", arguments: ["tab_id": "si_1", "selector": "#file"])
+                .mapError { $0 },
+            .failure(.missing("name"))
+        )
     }
 }

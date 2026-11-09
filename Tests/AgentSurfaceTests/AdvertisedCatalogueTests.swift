@@ -171,4 +171,28 @@ final class AdvertisedCatalogueTests: XCTestCase {
             ToolCatalog.advertised(readOnly: true).map(\.name)
         )
     }
+
+    // MARK: The upload capability
+
+    /// The tool is visible only to a grant that holds `upload:file`. The acting grant deliberately
+    /// does not, so an agent must ask the person; a grant that holds it sees the verb.
+    func testUploadIsAdvertisedOnlyWhenTheGrantHoldsIt() {
+        let profile = EngineProfileID(rawValue: "pf_upload")
+        let acting = SessionGrant.acting(profileID: profile, transport: .stdio)
+        XCTAssertFalse(ToolCatalog.advertised(for: acting).contains { $0.name == "upload_file" })
+
+        let withUpload = SessionGrant(
+            capabilities: acting.capabilities.union([.uploadFile]),
+            profileID: profile, transport: .stdio
+        )
+        XCTAssertTrue(ToolCatalog.advertised(for: withUpload).contains { $0.name == "upload_file" })
+    }
+
+    func testUploadIsMutatingAndRequestable() {
+        XCTAssertTrue(SessionGrant.mutating.contains(.uploadFile))
+        XCTAssertTrue(SessionGrant.Capability.uploadFile.isRequestable)
+        XCTAssertEqual(SessionGrant.Capability.uploadFile.rawValue, "upload:file")
+        XCTAssertEqual(PolicyEngine.capability(forTool: "upload_file"), .uploadFile)
+        XCTAssertFalse(SessionGrant.acting(profileID: .mint(), transport: .stdio).permits(.uploadFile))
+    }
 }

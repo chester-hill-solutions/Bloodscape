@@ -215,7 +215,7 @@ pane and the research about it in the other, built by the agent without touching
 ### The catalogue on the wire (as built, 2026-11)
 
 The list above is the design's first cut and remains a roadmap; what a client actually receives is
-`ToolCatalog.all` — **60 tools**, with `unimplemented` empty, which is the rule that keeps the
+`ToolCatalog.all` — **61 tools**, with `unimplemented` empty, which is the rule that keeps the
 catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
 are pinned by tests.
 
@@ -242,7 +242,7 @@ let a client skip the approval those steps need. A tool with no capability mappi
 annotations at all rather than the protocol defaults, because "we do not know" is the honest answer.
 
 **What a connection is offered is part of its authority.** A read-only connection receives
-`ToolCatalog.advertised(readOnly: true)` — **28 of the 60**, with the withheld 32 being exactly the
+`ToolCatalog.advertised(readOnly: true)` — **28 of the 61**, with the withheld 32 being exactly the
 tools whose capability is mutating. The enforcement already refused those calls; advertising them
 spent a caller's context on verbs that could only fail and told a client that trusted the list that
 the session could do more than it could. `run` stays advertised, since a reader may run reads.
@@ -265,8 +265,8 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **49,225 bytes** with `title` and `annotations` on every tool, measured on the wire
-and about 12.2k tokens. A test fails at 50,000: the catalogue is per-request context, so growth is
+The whole list is **50,337 bytes** with `title` and `annotations` on every tool, measured on the wire
+and about 12.2k tokens. A test fails at 52,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
 **Tool names and arguments are published API.** A name in `tools/list` is hard-coded by clients, and
@@ -617,6 +617,16 @@ with `username` is the repair.
 
 A framework can ignore the events while leaving the DOM value unchanged. The field read-back alone
 cannot detect that; it is not evidence that the website saved the change.
+
+**Uploads.** `upload_file(tab_id, selector, name, frame_id?)` puts a file the **person** placed in
+`<support>/agent-uploads` into an `<input type=file>`. The agent names a file, never a path: only a
+plain file directly in the inbox is read, symlinks and directories are refused, and the read is
+capped at 1 MiB. The page receives a real `File` — the name, the MIME type inferred from the
+extension, and the bytes — through a `DataTransfer` assignment to `input.files`, with `input` and
+`change` dispatched once each; the local path never reaches the page. The result reports the name,
+size and MIME type, and whether the input kept the file — not that the site accepted an upload.
+`upload:file` is deliberately not in the acting grant, so a person grants it per session with
+`request_permission`; the native file chooser remains person-owned and `cancel_surface`-only.
 
 **Native controls.** `select_option(tab_id, handle|selector, label|value, frame_id?)` chooses one
 native `<select>` option without opening its OS menu. Supply exactly one target and one choice.

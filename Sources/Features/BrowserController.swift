@@ -5676,6 +5676,74 @@ extension BrowserController: AgentPageActing {
         )
     }
 
+    /// Puts a file the person placed in the agent uploads inbox into a page's file input.
+    ///
+    /// The host has already resolved the name against the inbox and read the bytes; this method
+    /// never sees a path. It is a scripted DOM write, like ``agentSetField``: no native panel opens,
+    /// and `verified` is the page's own `input.files` read-back, not a claim that the site accepted
+    /// the upload.
+    public func agentUploadFile(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        fileName: String,
+        mimeType: String,
+        data: Data,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        let tab = try agentActableTab(itemID)
+        if let frameID, let frames = tab.requestFrames(),
+           !frames.contains(where: { $0.id == frameID }) {
+            throw AgentPageActionError.noSuchFrame(frameID)
+        }
+        // A backstop, not the boundary: the host's inbox has already bounded the file. This keeps a
+        // future caller from handing the engine an unbounded string.
+        guard data.count <= 1 * 1024 * 1024 else {
+            throw AgentPageActionError.fieldTooLarge(1 * 1024 * 1024)
+        }
+        let documentVersion = tab.documentVersion
+        guard let report = await tab.uploadFile(
+            frameID: frameID, selector: selector, fileName: fileName,
+            mimeType: mimeType, data: data, timeout: timeout
+        ) else {
+            try validateAgentOperation(itemID: itemID, writing: true)
+            throw AgentPageActionError.timedOut(itemID)
+        }
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+
+        switch report.status {
+        case .noSuchField:
+            throw AgentPageActionError.noSuchField(selector)
+        case .ambiguousField:
+            throw AgentPageActionError.ambiguousField(selector, report.count ?? 0)
+        case .refused:
+            throw AgentPageActionError.fieldRefused(report.reason ?? "the page refused this file input")
+        case .unsupported:
+            throw AgentPageActionError.unsupported
+        case .written:
+            break
+        }
+
+        try didObserveAgentPage(itemID)
+        reportAgentAction(
+            tool: "upload_file",
+            itemID: itemID,
+            summary: report.verified
+                ? "put a file into a file input and read it back"
+                : "put a file into a file input; the page did not keep it"
+        )
+        return AgentPageFieldWrite(
+            selector: report.selector,
+            tag: report.tag ?? "input",
+            type: report.type ?? "file",
+            valueLength: report.valueLength ?? data.count,
+            events: report.events,
+            verified: report.verified,
+            reason: report.reason
+        )
+    }
+
     /// Clicks the element a handle addresses.
     ///
     /// **The box is re-derived immediately before the click**, never taken from the read that handed out

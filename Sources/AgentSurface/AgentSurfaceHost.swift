@@ -47,6 +47,14 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
     case secretUnavailable(String)
     /// More than one saved credential matches; the caller must name a username.
     case secretAmbiguous(String)
+    /// The person's upload inbox could not be created or read.
+    case uploadUnavailable
+    /// No file with that name is in the person's upload inbox.
+    case uploadNotFound(String)
+    /// The file is larger than the upload limit.
+    case uploadTooLarge(Int)
+    /// The name is not a plain file, or the path resolves outside the inbox.
+    case uploadRefused(String)
 
     public var description: String {
         switch self {
@@ -65,6 +73,14 @@ public enum ToolCallError: Error, CustomStringConvertible, Equatable {
             "No saved credential for \(origin). The person must save one in the browser first."
         case .secretAmbiguous(let origin):
             "More than one saved credential for \(origin). Pass the username to choose one."
+        case .uploadUnavailable:
+            "The agent uploads inbox is unavailable. The person must make it readable; the agent cannot read files without it."
+        case .uploadNotFound(let name):
+            "No file named \(name) in the agent uploads inbox. The person must place it there; the name must match exactly."
+        case .uploadTooLarge(let limit):
+            "The file is over the \(limit)-byte upload limit. Ask the person for a smaller file."
+        case .uploadRefused(let reason):
+            "The file cannot be uploaded: \(reason). Only a plain file directly in the agent uploads inbox can be uploaded."
         case .cooperationRefused(let tabID, let state, let reason, let cause):
             "\(cause.description) Tab \(tabID): authority=\(state), reason=\(reason). Inspect get_cooperation before retrying."
         }
@@ -235,6 +251,13 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         /// launch-wide narrowing for a caller that wants the core loop only. It changes what is
         /// advertised and never what is permitted, so it is not a decision the policy engine makes.
         public var catalogueProfile: ToolCatalog.CatalogueProfile
+        /// Test-only: add `upload:file` to an acting session's grant at launch.
+        ///
+        /// The real path is a person approving the capability with `request_permission`. A CI gate
+        /// has no person, so a **debug** bundle may opt in at launch with `CRAB_AGENT_UPLOAD=1`.
+        /// `CrabMain` only reads that variable inside `#if DEBUG`, and a release build therefore
+        /// cannot set this. It is a fixture, not a product grant.
+        public var debugUploadGrant: Bool
 
         public init(
             supportDirectory: URL,
@@ -246,7 +269,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             agentHTTPPort: UInt16 = 0,
             appVersion: String = "",
             buildVersion: String = "",
-            catalogueProfile: ToolCatalog.CatalogueProfile = .full
+            catalogueProfile: ToolCatalog.CatalogueProfile = .full,
+            debugUploadGrant: Bool = false
         ) {
             self.supportDirectory = supportDirectory
             self.socketPath = socketPath
@@ -258,6 +282,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             self.appVersion = appVersion
             self.buildVersion = buildVersion
             self.catalogueProfile = catalogueProfile
+            self.debugUploadGrant = debugUploadGrant
         }
     }
 
@@ -524,6 +549,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // after the authority that was allowed to read it went away, and this is the only moment we
         // can be certain no live session owns any of it.
         AgentOutSpill.sweep(support: configuration.supportDirectory)
+        // The person's upload inbox is persistent, not a spill: it is created once and never swept.
+        // A failure is not fatal — the upload tool refuses with `upload_unavailable` — because a
+        // missing folder must not take the rest of the surface down with it.
+        do {
+            try AgentUploadInbox.ensure(support: configuration.supportDirectory)
+        } catch {
+            log("agent uploads inbox unavailable: \(error)")
+        }
         // Journals outlive the sessions that wrote them only for the retention window. Startup is
         // the one moment no writer can own a file, because a session id does not survive a relaunch.
         journal.prune()
@@ -1313,10 +1346,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // A read-only session never merges approvals: it cannot call `request_permission` (that is
         // `ask:user`, which it does not hold), and even a stale approval from a reused id must not
         // turn the observer into a writer.
+        var grantedCapabilities = readOnly
+            ? baseGrant.capabilities
+            : baseGrant.capabilities.union(sessions.approvedCapabilities(for: sessionID))
+        // Test fixture only: a debug launch may pre-grant upload for the real-browser gate, which
+        // has no person to approve `request_permission`. `CrabMain` can only set this in a debug
+        // build; the release path always needs the person's approval.
+        if !readOnly, configuration.debugUploadGrant { grantedCapabilities.insert(.uploadFile) }
         let grant = SessionGrant(
-            capabilities: readOnly
-                ? baseGrant.capabilities
-                : baseGrant.capabilities.union(sessions.approvedCapabilities(for: sessionID)),
+            capabilities: grantedCapabilities,
             profileID: Self.sharedCallProfile(tool: name, arguments: arguments) ?? baseGrant.profileID,
             transport: baseGrant.transport
         )
@@ -2255,6 +2293,45 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 note: write.verified
                     ? "Verified the element value after input/change. Website persistence was not checked; verify it through a fresh page read."
                     : "Wrote the field and dispatched input and change, but the page did not keep the value. \(write.reason ?? "Do not claim the page accepted it.")"
+            )
+
+        case "upload_file":
+            guard let raw = arguments["tab_id"], let selector = arguments["selector"],
+                  let name = arguments["name"] else {
+                throw ToolArgumentError.missing("tab_id, selector or name")
+            }
+            let file: AgentUploadInbox.File
+            do {
+                file = try AgentUploadInbox.read(
+                    name: name, support: configuration.supportDirectory
+                )
+            } catch let error as AgentUploadError {
+                switch error {
+                case .unavailable: throw ToolCallError.uploadUnavailable
+                case .notFound(let name): throw ToolCallError.uploadNotFound(name)
+                case .tooLarge(let limit): throw ToolCallError.uploadTooLarge(limit)
+                case .refused(let reason): throw ToolCallError.uploadRefused(reason)
+                }
+            }
+            guard let actor = pageActor else { throw ToolCallError.stateUnavailable }
+            let write = try blockingMainActorRead {
+                try await actor.agentUploadFile(
+                    itemID: SidebarItemID(rawValue: raw),
+                    frameID: arguments["frame_id"],
+                    selector: selector,
+                    fileName: file.name,
+                    mimeType: file.mimeType,
+                    data: file.data,
+                    timeout: Self.pageReadTimeout
+                )
+            }
+            result = ToolResult(
+                tool: "upload_file",
+                provenance: .appState,
+                data: Self.encode(UploadFilePayload(tabID: raw, file: file, write: write)),
+                note: write.verified
+                    ? "Put \(file.name) (\(file.data.count) bytes) into the file input and read its files back. This is the input's state, not the site's acceptance; read the page again to verify the upload."
+                    : "Put \(file.name) into the file input, but the page did not keep it. \(write.reason ?? "Do not claim the upload ran.")"
             )
 
         case "press_key":
@@ -3897,6 +3974,20 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 ToolFailure(code: "secret_ambiguous", retryable: true,
                             hint: "Pass username to choose one saved credential for \(origin).",
                             target: origin)
+            case .uploadUnavailable:
+                // The person's inbox is the control; the agent cannot create or populate it.
+                ToolFailure(code: "upload_unavailable", retryable: false,
+                            hint: "The person must make the agent uploads inbox readable; a retry cannot create it.")
+            case .uploadNotFound(let name):
+                ToolFailure(code: "upload_not_found", retryable: false,
+                            hint: "Ask the person to place the file in the agent uploads inbox; the name must match exactly.",
+                            target: name)
+            case .uploadTooLarge(let limit):
+                ToolFailure(code: "upload_too_large", retryable: false,
+                            hint: "Ask the person for a file under \(limit) bytes.")
+            case .uploadRefused(let reason):
+                ToolFailure(code: "upload_refused", retryable: false,
+                            hint: "Only a plain file directly in the agent uploads inbox can be uploaded: \(reason).")
             case .cooperationRefused(let tabID, _, _, let cause):
                 // No repair of its own — the cause is the repair, and the prose already leads with
                 // it, so the code is the cause's code and the tab is the target.
@@ -4617,9 +4708,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         let base = session.readOnly
             ? SessionGrant.observer(profileID: session.profileID, transport: session.transport)
             : SessionGrant.acting(profileID: session.profileID, transport: session.transport)
-        let capabilities = session.readOnly
+        var capabilities = session.readOnly
             ? base.capabilities
             : base.capabilities.union(sessions.approvedCapabilities(for: sessionID))
+        if !session.readOnly, configuration.debugUploadGrant { capabilities.insert(.uploadFile) }
         return ToolCatalog.advertised(for: SessionGrant(
             capabilities: capabilities,
             profileID: session.profileID,
@@ -5052,6 +5144,38 @@ private struct FieldWritePayload: Encodable {
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id", selector, tag, type, events, verified, reason
         case valueLength = "value_length"
+        case verificationScope = "verification_scope"
+    }
+}
+
+/// The answer to `upload_file`. The file name and MIME type are the caller's, `bytes` is ours, and
+/// `verified` is the page's `input.files` read-back. No page-authored text and never the file's bytes.
+private struct UploadFilePayload: Encodable {
+    var tabID: String
+    var selector: String
+    var name: String
+    var mimeType: String
+    var bytes: Int
+    var events: [String]
+    var verified: Bool
+    var reason: String?
+    var verificationScope = "element_files"
+
+    init(tabID: String, file: AgentUploadInbox.File, write: AgentPageFieldWrite) {
+        self.tabID = tabID
+        selector = write.selector
+        name = file.name
+        mimeType = file.mimeType
+        bytes = file.data.count
+        events = write.events
+        verified = write.verified
+        reason = write.reason
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tabID = "tab_id", selector, name, events, verified, reason
+        case mimeType = "mime_type"
+        case bytes
         case verificationScope = "verification_scope"
     }
 }

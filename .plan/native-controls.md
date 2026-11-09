@@ -56,6 +56,10 @@ person-owned; this work does not auto-accept them or claim a generic OS-dialog a
 - Native file/print/authentication/OS-permission/passkey flows remain person-owned. There is no
   generic native-menu automation or browser-wide cancellation guarantee. A site button that invokes
   another native API may still need a person. Existing CLI transport deadlines remain a final bound.
+- **Update 2026-11-08:** the agent may put a file the person placed in
+  `<support>/agent-uploads` into a file input with `upload:file`; it still cannot answer a native
+  chooser or supply a path. The inbox is the person's control, the tool reads only a plain file
+  directly in it (no symlinks, no directories, 1 MiB cap), and the page never sees the local path.
 
 ## Follow-up — 2026-11-02: one surface contract
 

@@ -46,10 +46,14 @@ struct ToolFailureTests {
             (.noAgentProfile, "noAgentProfile", "no_agent_profile", false),
             (.readOnMainThread, "readOnMainThread", "read_on_main_thread", false),
             (.sessionEnded, "sessionEnded", "session_ended", false),
+            (.uploadUnavailable, "uploadUnavailable", "upload_unavailable", false),
+            (.uploadNotFound("gate.txt"), "uploadNotFound", "upload_not_found", false),
+            (.uploadTooLarge(1_048_576), "uploadTooLarge", "upload_too_large", false),
+            (.uploadRefused("a path"), "uploadRefused", "upload_refused", false),
             (.cooperationRefused(tabID: "tb_1", state: "held", reason: "paused", cause: .paused),
              "cooperationRefused", "paused", false),
         ]
-        #expect(table.count == 8, "8 cases; a new one moves this count — and breaks the build until classified")
+        #expect(table.count == 12, "12 cases; a new one moves this count — and breaks the build until classified")
         assertClassified(table, exemptFromSpelling: ["cooperationRefused"])
     }
 
@@ -295,6 +299,7 @@ struct ToolFailureTests {
         let expectations: [(error: any Error, target: String?)] = [
             (ToolCallError.noSuchTab("tb_missing"), "tb_missing"),
             (ToolCallError.unknownTool("nope"), "nope"),
+            (ToolCallError.uploadNotFound("gate.txt"), "gate.txt"),
             (ToolCallError.stateUnavailable, nil),
             (ToolArgumentError.missing("tab_id"), "tab_id"),
             (AgentPageReadError.noSuchItem(id), "si_1"),

@@ -244,6 +244,37 @@ public protocol AgentPageActing: AnyObject {
         value: String,
         timeout: Duration
     ) async throws -> AgentPageFieldWrite
+
+    /// Puts a file into a page's `<input type=file>` and reports whether the page kept it.
+    ///
+    /// The caller has already resolved `fileName` against the person-controlled upload inbox; this
+    /// method never sees a path. `data` is the file's bytes, bounded by the host before it gets
+    /// here. Like ``agentSetField`` it is a scripted DOM write, not a native chooser: it assigns
+    /// `input.files` and dispatches `input`/`change` without opening the person's panel.
+    func agentUploadFile(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        fileName: String,
+        mimeType: String,
+        data: Data,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite
+}
+
+extension AgentPageActing {
+    /// A backend that cannot put a file into a page refuses rather than silently doing nothing.
+    public func agentUploadFile(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        fileName: String,
+        mimeType: String,
+        data: Data,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        throw AgentPageActionError.unsupported
+    }
 }
 
 public struct AgentPageScroll: Sendable, Equatable {
