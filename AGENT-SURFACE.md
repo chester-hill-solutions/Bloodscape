@@ -276,9 +276,18 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **66,926 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **67,121 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
+
+**Search is the host's job; the server marks the core.** Claude Code, OpenAI and Copilot defer MCP
+tools and load schemas on demand. A server cannot perform that search, and a `search_tools` verb
+would be a second, worse one: it would need to be loaded itself, and a host that validates calls
+against the advertised list would still refuse the discovered tool. Crab instead marks five
+first-turn tools with `_meta["anthropic/alwaysLoad"]` — `get_cooperation`, `list_tabs`,
+`get_page_text`, `get_element_handles`, `click` — so a host that honours the hint loads them up
+front and defers the rest. Hosts that do not know the key ignore it; the slim profile remains the
+answer for a host with no tool search at all.
 
 **Tool names and arguments are published API.** A name in `tools/list` is hard-coded by clients, and
 deleting it surfaces on the other side as "tool not found", which reads as a transport fault rather
