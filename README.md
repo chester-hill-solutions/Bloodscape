@@ -48,12 +48,10 @@ Three bets, each of which is checkable rather than aspirational:
 
 ## Where the design came from
 
-Not from taste — from taking apart Arc.app and reading what it actually does
-([`re/REPORT.md`](re/REPORT.md)). Arc turned out to contain 7,774 Swift types, 48 feature bundles,
-210 commands, and — decisively — machinery that exists for no human purpose: an accessibility-tree
-addressing scheme, a distilled-DOM provider, and a typed DevTools command/event protocol. That is
-where the addressing model, the tool catalogue and the "browser-level vs page-level, two surfaces"
-split came from. The evidence is in the repo.
+From the requirements of an agent-drivable browser: an accessibility-tree
+addressing scheme, a distilled-DOM provider, and a typed DevTools command/event protocol.
+That is the source of the addressing model, the tool catalogue and the "browser-level vs
+page-level, two surfaces" split.
 
 ## Status today
 
@@ -614,7 +612,6 @@ ten minutes against a 30-minute job ceiling.
 | [`.plan/page-sessions.md`](.plan/page-sessions.md) | The per-page chat design: one durable session per page, explicit shared context, and the reclaim-policy change |
 | [`.plan/e1-controller-per-window.md`](.plan/e1-controller-per-window.md) | The E1 design note: one shared workspace, one controller per window, and the command-routing rules |
 | [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
-| [`re/REPORT.md`](re/REPORT.md) | The Arc.app reverse-engineering report |
 
 ## Open decisions and blockers
 

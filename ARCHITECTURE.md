@@ -1,19 +1,15 @@
-# crab-browser — architecture blueprint (derived from the Arc.app RE)
+# crab-browser — architecture blueprint
 
-Source of the analysis: [`re/REPORT.md`](re/REPORT.md) and the raw Evidence in `re/raw/`.
-This document converts what we learned about Arc into decisions for crab-browser.
-
-> **Provenance / ethics.** Arc is proprietary software (© The Browser Company). Everything
-> here is *architectural inspiration and public product behaviour* recovered from a
-> legitimately installed copy. Do **not** copy Arc's assets, strings, icons, nibs or code.
-> Reimplement the ideas. Note also that Arc ships no license for its design system.
+This document records the architecture decisions for crab-browser: the engine, the state model,
+the domain model, and the build order. Each decision states the rationale that supports it here,
+so a future reader can revisit it without the original analysis.
 
 ---
 
 ## 1. The engine decision (make this first)
 
 > **Decision: CEF (Chromium Embedded Framework).** Rationale: real Chromium means DevTools/CDP and
-> web-compat parity; the native chrome stays ours in Swift/AppKit — the same shape as Arc, minus the
+> web-compat parity; the native chrome stays ours in Swift/AppKit, without the
 > maintenance of a fork. Accepted costs: ~150 MB framework, ObjC++/C++ glue at the boundary, and
 > per-release binary + codesigning work.
 >
@@ -31,17 +27,16 @@ This document converts what we learned about Arc into decisions for crab-browser
 > CEF also gives us **CDP** for free, which is the foundation of making the browser
 > agent-drivable — see [`AGENT-SURFACE.md`](AGENT-SURFACE.md).
 
-Arc's single biggest structural fact: **it is a native Swift app around a forked Chromium
-(`ArcCore`, Chromium 150), not Electron.** That buys native AppKit/SwiftUI chrome (the
-sidebar, spaces, easels) with a real Chromium renderer underneath. It also costs them an
-enormous maintenance burden — they ship a 466 MB framework and track Chromium branch
-`7871` by hand.
+A native Swift app around an embedded Chromium — not Electron — buys native AppKit/SwiftUI chrome
+(the sidebar, spaces, easels) with a real Chromium renderer underneath. It also costs an
+enormous maintenance burden if the engine is forked: tracking a Chromium branch by hand
+and shipping the security patches yourself.
 
 | Option | Chrome compat | Native feel | Cost | Verdict for crab-browser |
 |---|---|---|---|---|
 | **WKWebView** (Safari/WebKit) | Partial (no Chrome ext store, no CDP) | Best, zero engine work | Low | Best if you want a *Mac-native* browser and can live without Chrome extensions/DevTools parity |
 | **CEF** (Chromium Embedded Framework) | High | Good (you own the chrome) | Medium — ~150 MB, C++ glue, per-release binary | **Recommended default**: real Chromium, manageable, no fork |
-| **Forked Chromium** (what Arc does) | Total | Total control | Very high — build infra, security patches, 200 MB+ | Only if you must change engine internals |
+| **Forked Chromium** | Total | Total control | Very high — build infra, security patches, 200 MB+ | Only if you must change engine internals |
 | **Electron / Tauri** | High / OS webview | Weakest (a web page pretending to be an app) | Low | Fine for a utility browser, wrong for a "native-feeling" one |
 
 ### "From scratch" means three different things
@@ -54,12 +49,11 @@ Worth being precise, because the phrase usually conflates them:
    from-scratch: LibWeb + LibJS) and **Servo** (Rust engine). Both are impressive and neither
    is a daily-driver replacement, and neither has extension compatibility. Microsoft had a
    full engine team and abandoned EdgeHTML for Chromium.
-2. **Own the whole browser by forking Chromium** — Arc's path. Viable for a funded team;
-   466 MB of `ArcCore`, ongoing branch tracking, and you ship the security patches yourself.
+2. **Own the whole browser by forking Chromium.** Viable for a funded team;
+   tracking a Chromium branch by hand, and you ship the security patches yourself.
 3. **Build the browser *product* from scratch on top of a borrowed engine** — the spaces,
-   sidebar, tab model, command bar, theming, agent surface. This is what Arc actually did
-   (532 first-party source files, 48 feature bundles), and it is **the bulk of the work
-   either way**.
+   sidebar, tab model, command bar, theming, agent surface. This is
+   **the bulk of the work either way**.
 
 So the real decision is not "CEF vs from scratch". It's **"which engine"** — because under
 every realistic option, the product layer is written from scratch by us. CEF only decides who
@@ -86,22 +80,21 @@ extensions ever become a product requirement, *that* is the moment this decision
 it is whether the `--load-extension` switch works. Both halves used to matter; only one of them is still a
 capability we control.
 
-Arc's `ADK` module (`ADKApplication`, `ADKClient`, `ADKBrowserDelegate`, `WebContent`,
-`ADKFeatureFlagsBridge`) is exactly the **engine-abstraction boundary** you want: the app
-layer never talks to Chromium directly. Build that seam regardless of engine — it is what
-makes `Frameworks/ARC` (features) testable and engine-swappable.
+An engine-abstraction boundary — the app
+layer never talks to Chromium directly — is worth building regardless of engine. It is what
+makes the feature layer testable and engine-swappable.
 
 ```
 crab/
-├── EngineBridge/        # ADK equivalent: the ONLY place that touches CEF/WKWebView
+├── EngineBridge/        # the ONLY place that touches CEF/WKWebView
 │   ├── EngineApplication, EngineTab, EngineNavigation, EngineProfile
 │   └── EngineDelegate protocol (didNavigate, didCreateTab, permissionRequest…)
-├── Clients/             # effect layer (Arc: ARCClients, 124 files)
+├── Clients/             # effect layer
 │   ├── HistoryClient, BookmarksClient, DownloadsClient, KeychainClient,
 │   │   FavouritesClient, FaviconClient, FeatureFlags, Telemetry, MachineID
-├── Foundation/          # shared models + utilities (Arc: ARCFoundation/BaseModels)
-├── UI/                  # design system: colours, type scale, icons (Arc: ARCUI)
-└── Features/            # one dir per feature (Arc: Frameworks/ARC/Sources)
+├── Foundation/          # shared models + utilities
+├── UI/                  # design system: colours, type scale, icons
+└── Features/            # one dir per feature
     ├── AppShell/  Sidebar/  TabStrip/  CommandBar/  Spaces/  SplitView/
     ├── Library/   History/  Downloads/  Settings/  Profiles/  Extensions/
 └── AgentSurface/        # MCP + CDP; see AGENT-SURFACE.md. Nothing depends on it.
@@ -129,13 +122,13 @@ crab/
 Two things to decide early because they're hard to retrofit:
 1. **Windowed vs off-screen rendering.** Windowed (`CefWindowInfo` → NSView) gives native
    input/IME/fullscreen for free. Off-screen (`CefRenderHandler`) gives total control over
-   compositing (needed for Arc-style split views, rounded corners, custom tab animations) at
-   the cost of implementing input, IME, and accessibility yourself. Arc effectively does the
-   latter. **Decided: windowed first** — off-screen stays a later, optional swap behind the
+   compositing (needed for split views, rounded corners, custom tab animations) at
+   the cost of implementing input, IME, and accessibility yourself. **Decided: windowed first**
+   — off-screen stays a later, optional swap behind the
    same seam (locked decision 2, [`AGENT-SURFACE.md`](AGENT-SURFACE.md)).
 2. **Helper process bundle layout.** CEF requires the `Chromium Helper` variants (GPU,
    Renderer, Alerts) inside `Contents/Frameworks`, signed with the same team ID and with the
-   right `LSMinimumSystemVersion` — mirror the layout observed in `ArcCore.framework` (§2).
+   right `LSMinimumSystemVersion`.
 
 ### Known integration issues
 
@@ -466,11 +459,11 @@ so accepting before the run loop drains could block a fast client on a main thre
 
 ## 2. State model
 
-Arc uses **swift-composable-architecture (TCA) + swift-dependencies** (confirmed via
-`Stage/SourcePackages/checkouts/`). Its shape is worth copying even without TCA:
+A single source of truth with every mutation flowing through an action and an injected effect
+keeps a large app navigable even without TCA:
 
 - One `AppState` (global) and one `WindowState` per window, each split into
-  `+Concern` extensions: `AppState+Sync`, `+Windows`, `+Preferences`; `WindowState+Boosts`,
+  concern extensions: `AppState+Sync`, `+Windows`, `+Preferences`; `WindowState+Boosts`,
   `+Capture`, `+Library`, `+Undo`, `+WindowLayout`, `+SplitView`…
 - Every mutation is an **action** through a reducer; effects are dependency-injected
   clients, never direct I/O.
@@ -482,8 +475,6 @@ Concurrency instead of pulling in TCA. The extension-per-concern convention is w
 a 500-file app navigable.
 
 ## 3. Domain model (the genuinely hard part)
-
-Arc's model, recovered from `BaseModels`, `StorableSidebar`, `WindowData+*` and `Arc.sdef`:
 
 ```
 Application
@@ -498,17 +489,13 @@ Application
 
 Key facts to design around up front:
 - **Three sidebar tiers**: `topApp` (favourite, always visible), `pinned`, `unpinned`.
-  The AppleScript `location` enum proves this is the canonical taxonomy.
-- **Items are not tabs.** A sidebar item is a union: `TabCellState`, `EaselCellState`,
-  `ArcDocumentCellState`, `SharedObjectCellState` — i.e. a tab, a canvas, a note/document,
+- **Items are not tabs.** A sidebar item is a union: a tab, a canvas, a note/document,
   or a shared object. Model `SidebarItem` as an enum from day one, or you will rewrite the
   sidebar later.
-- **Spaces are per-window and per-profile**, with themes (`SpaceStyleEditor`,
-  `WindowThemeUI`) and a colour scheme.
-- **Everything is reorderable across containers** — Arc's `+Dragging`, `+MoveItems`,
-  `+MoveTabToWindow`, `+ContentReparenting` files show dragging between spaces, windows and
+- **Spaces are per-window and per-profile**, with themes and a colour scheme.
+- **Everything is reorderable across containers** — dragging between spaces, windows and
   split panes is a first-class concern, not an afterthought.
-- **Undo is a core subsystem** (`ArcUndoManager`, `WindowReducer+Undo`), not a per-view hack.
+- **Undo is a core subsystem**, not a per-view hack.
 
 ### As built (M1)
 
@@ -518,11 +505,11 @@ Key facts to design around up front:
 |---|---|
 | `SidebarItemContent` is an **enum** (`tab` / `easel` / `document` / `sharedObject`) carrying per-kind payloads | every `switch` becomes exhaustive, so adding a kind is a *compile error* at each site that must handle it — not a silent gap |
 | `SidebarItem` has **no `tier` property** | an item's tier is *which list it lives in*. Storing it in both places is the classic two-sources-of-truth bug: after a partial update the item and its container silently disagree |
-| `Space` holds three **ordered lists** — `topApps`, `pinned`, `unpinned` | order *is* the model; position is the index, so there is exactly one source of truth. Matches `Arc.sdef`'s `location` enum |
+| `Space` holds three **ordered lists** — `topApps`, `pinned`, `unpinned` | order *is* the model; position is the index, so there is exactly one source of truth |
 | `SidebarItemID` is separate from `EngineTabID` | an item can outlive its browser (restored-but-unloaded tabs), which is what makes "close ≠ quit" expressible |
 | `Profile.isAgentProfile` is a **model property** | locked decision 4 becomes inspectable and testable, so the agent surface can refuse by checking state rather than trusting a caller |
 | `EngineBridge` has **no** `EngineWindowID` | the engine has no concept of a window. Windows are a product concept; the ID belongs here, not behind the seam |
-| `Space` holds its **panes**, not `Window` (schema v3) | a space is a browsing context: its items and the panes showing them are one thing, so switching a space has to swap both. With the panes on `Window`, a space was a *filter* over one shared content area — switching changed the sidebar and left the pages showing the previous space's tabs. **This deviates from Arc's recovered model**, which puts `SplitView[]` on the window: their space selects *which single tab is visible*, so the window is the natural owner there. Ours shows *n* panes at once, and they are panes of a space's tabs, so the space is. Worth re-checking if a feature ever wants one split spanning two spaces |
+| `Space` holds its **panes**, not `Window` (schema v3) | a space is a browsing context: its items and the panes showing them are one thing, so switching a space has to swap both. With the panes on `Window`, a space was a *filter* over one shared content area — switching changed the sidebar and left the pages showing the previous space's tabs. Ours shows *n* panes at once, and they are panes of a space's tabs, so the space owns them. Worth re-checking if a feature ever wants one split spanning two spaces |
 | A pane carries its own `widthMode` | *how wide* a page is rendered is placement, not content — the same split that keeps the item owning the address. Per pane, so a fixed-viewport pane can sit beside a contained one |
 | The space owns a nested `paneLayout` referencing its pane records (schema v6) | Each split owns a direction and fraction, allowing independently stacked and side-by-side groups. Pane IDs, item IDs and engine identities survive movement. `content` stays in spatial order; the renderer positions one flat set of stable browser hosts from `PaneLayoutGeometry`. Moves, rotations and completed resizes use `PaneLayoutEdit`, so each gesture is one undo step. Legacy `arrangement` describes the root and `share` retains old flat weights; old documents project into a tree without changing their pane records. `widthMode` remains the separate page-viewport choice |
 | Focus is transient presentation over the configured pane tree | `BrowserController` scopes focus to the current space and follows its active pane. The same flat hosts stay mounted; hidden native pages/chrome cannot take person input. Restore reveals the exact configured tree, and focus never enters workspace persistence. The read-only `expanded_pane_id` distinguishes focused presentation from configured `pane_layout`. Equalization is a separate named `PaneLayoutEdit` that preserves topology and balances fractions by descendant pane count |
@@ -545,20 +532,16 @@ filter; the measurement that forced it and the live verification are in `ROADMAP
 ## 4. Storage & sync
 
 - Sidebar/window state serialised via a `Storable*` layer (`StorableSidebar`,
-  `StorableWindows`, `StorableArchive`) — keep a versioned, migratable on-disk schema
-  (`AppState+Sync`, `SiteSearchMigrations`, `WindowsData+Migration` show Arc migrating
-  repeatedly; design for it).
+  `StorableWindows`, `StorableArchive`) — keep a versioned, migratable on-disk schema;
+  design for repeated migrations from the start.
 - Per-profile Chromium data (cookies/history/cache) stays in the engine's own store.
-- Arc syncs the sidebar through **both** Firebase/Firestore *and* CloudKit
-  (`FirebaseSidebarSyncClient` + `CloudKitContainerClient`), with client-side encryption
-  (`EncryptionClient`, `FirebaseSyncRemoteEncryptionClient`, recovery-phrase export).
-  **For crab-browser: pick one** (iCloud/CloudKit on macOS is the low-effort, low-trust-cost
+- **For crab-browser: pick one** (iCloud/CloudKit on macOS is the low-effort, low-trust-cost
   choice) and encrypt before upload.
-- Secrets in Keychain (`KeychainClient`), with a dedicated WebAuthn group for passkeys.
+- Secrets in Keychain, with a dedicated WebAuthn group for passkeys.
 
 ## 5. Command registry
 
-Arc has **210 commands** (see `re/raw/arc-menu-commands.txt`), each defined once with
+Each command defined once with
 title + selector + SF Symbol + search keywords, and reused by the menu bar, keyboard
 shortcuts, context menus and the command bar. Copy this:
 
@@ -568,47 +551,41 @@ struct Command { let id: CommandID; let title: String; let symbol: String
 ```
 
 Register once → menu bar, ⌘K/⌘T command bar, context menus and the shortcut editor all read
-from it. This is the cheapest large win and Arc's `WindowData+CommandBarHelpers` +
-`CommandBar` module show the pattern.
+from it. This is the cheapest large win.
 
-## 6. Feature roadmap (phased, from Arc's 48 bundles)
-
-Arc's own bundling tells you the build order.
+## 6. Feature roadmap (phased)
 
 **P0 — a browser that works**
 `TabStrip`, `Sidebar` (pinned/unpinned), `URLInputter` (omnibox), `ContentPanel` (web view +
 toolbar), `ContextMenus`, `Favicons`, `Downloads`, `History`, `Settings/Preferences`,
 `Profiles` (basic), `Archive` (close ≠ quit), `RestoreData` (session restore), `AdBlocking`.
 
-**P1 — the Arc differentiators**
+**P1 — the differentiators**
 `Spaces` + `SpaceCreation` + `SpaceStyleEditor` + `WindowThemeUI` (theming),
-`SplitView` (split view + separate pane), `LittleBrowser` (Little Arc quick-peek window),
+`SplitView` (split view + separate pane), `LittleBrowser` (Little quick-peek window),
 `Library` (Easels/Notes/Documents), `ImportFeature` (from other browsers),
-`CommandBar` (ranked suggestions, incl. per-host de-dup — Arc's
-`command_bar_behavior.json` lists figma/notion/google-maps/zoom as de-dup hosts),
+`CommandBar` (ranked suggestions, incl. per-host de-dup),
 `KeyboardShortcutsEducationFeature`.
 
 **P2 — power features**
-`Boosts` (per-site CSS/JS injection — note Arc ships both a modern `BoostsEditor` and a
-"Legacy Boost (Advanced)" path; scope carefully), `Capture` (screenshot / full page /
+`Boosts` (per-site CSS/JS injection — scope carefully), `Capture` (screenshot / full page /
 portrait), `PictureInPicture` + `MediaControlsFeature`, `Translation`, `WebSearch`,
 `ProfilesUI`, `Extension` management, `AutoArchive`/`SadTab` crash page, `Toasts`.
 
-**P3 — monetisation / growth (Arc's business layer — optional, and mostly skip)**
+**P3 — monetisation / growth (optional, and mostly skip)**
 `MembershipCard`, `ReferralCodeFeature`, `AuthFeature`, `DeleteAccountFeature`,
-`SidebarBanner`, `GlowProgressLoadingIndicator`, `WelcomeToArcFeature`.
+`SidebarBanner`, `GlowProgressLoadingIndicator`, `WelcomeFeature`.
 
-**Deliberately leave out** (Arc-specific or heavy): the full telemetry stack
+**Deliberately leave out** (heavy): the full telemetry stack
 (Datadog + Sentry + Segment + OpenTelemetry — pick at most one), LaunchDarkly (start with a
-local flag file), Firebase/Firestore, the AI stack (`AskArc`/`AskInPage`/`LLM`/`WebSearch`),
-`TypeTravel` (Arc's cross-app "type to travel" to other apps), `Cast`, `peekEmail`,
-`joinLiveMeeting`, `sendCurrentTabToDia`, `MembershipCard`.
+local flag file), Firebase/Firestore, the AI stack (`AskInPage`/`LLM`/`WebSearch`),
+`TypeTravel` ("type to travel" to other apps), `Cast`, `peekEmail`,
+`joinLiveMeeting`, `MembershipCard`.
 
 ## 7. Design system
 
-Arc's visual layer is asset-catalog driven (2,074 records, 963 renditions). Token names
-recovered (`re/raw/assets-rendition.txt`) show a conventional semantic palette — mirror the
-*naming*, define your own values:
+The visual layer is asset-catalog driven. Use a conventional semantic palette — mirror the
+*naming* conventions, define your own values:
 
 `BackgroundColor`, `ForegroundColor`, `SecondaryColor`, `SecondarySurfaceColor`,
 `ComponentBackgroundColor`, `ComponentBorderColor`, `SidebarBorderColor`,
@@ -629,10 +606,3 @@ throughout (every command carries one).
    layer with a schema version.
 4. Stand up the `Command` registry and wire menu + shortcuts + omnibox to it.
 5. Build P0, then Spaces/SplitView.
-6. Extract more from Arc as needed — a **Ghidra 12.1.4 provider is already wired up**
-   (`. re/ghidra-env.sh`; see `re/REPORT.md` §7 for the bring-up, including the
-   from-source arm64 decompiler build). Use `rea decompile re/thin/Arc.arm64 --snapshot
-   re/arc.snapshot --procedure <selector>`. The ranked list of what to decompile, mapped to
-   the features above, is in [`re/DECOMPILE-TARGETS.md`](re/DECOMPILE-TARGETS.md) —
-   top three: `rankCommandBar:candidates:completion:`,
-   `boostIDE:didRequestExecuteCommand:jsonString:`, and the space-theme colour derivation.

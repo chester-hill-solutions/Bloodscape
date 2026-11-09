@@ -17,7 +17,6 @@ author has stopped noticing.
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | The **register** of boundary findings, open and fixed |
 | [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) / [`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) | What happened when an outside agent actually drove it over CDP |
-| `re/REPORT.md` | The Arc.app reverse-engineering the design came from |
 | **This file** | The **inventory by area**, the risks, and the operating rules |
 
 This file and `PIPELINE.md` describe the same work on two axes: *by area* (here — what a complete browser
@@ -35,7 +34,7 @@ you are signed into. So the agent surface and its authorization boundary were de
 before the first feature — a deterministic policy engine, per-session capability grants, an append-only
 audit log, and a **separate profile and space for the agent, verified isolated in both directions**. The
 engine is quarantined behind a seam that a script enforces (`nothing above EngineBridge may import CEF`),
-so the most expensive decision stays reversible. The human side is an Arc-style browser: a sidebar in three
+so the most expensive decision stays reversible. The human side is a browser with a sidebar in three
 tiers, **spaces as separate instances** (their own tabs *and* their own panes *and* their own profile),
 split panes, archive-on-close, session restore. It runs, it is testable, an outside agent has driven it for
 an hour against a live authenticated app — and it is **not shippable**, for reasons in §5 and §7.
@@ -278,7 +277,7 @@ gaps below remain the historical inventory.
   path. No placeholder was revived and no hidden tab was removed from the workspace model.
 - **Needs:** model work for folders; undoable reorder edits; a theming surface; a tab-search overlay
   (the palette's plumbing already searches tabs).
-- **Bar:** the sidebar should be *better than a tab strip* — which is Arc's whole bet — or it is just an
+- **Bar:** the sidebar should be *better than a tab strip* — or it is just an
   unfamiliar tab strip.
 
 ### C. Windows
@@ -441,7 +440,7 @@ gaps below remain the historical inventory.
 ### M. Distribution
 
 - **Now:** `dist/CrabScape.app` with a real bundle id (`com.chesterhillsolutions.crabscape`), icon, and an
-  **ad-hoc signature**; App Sandbox decided **off** (like Arc); no hardened runtime; no notarization; no
+  **ad-hoc signature**; App Sandbox decided **off**; no hardened runtime; no notarization; no
   updates; CEF vendored through SwiftPM.
 - **Missing:** the **certificate** (blocker #1 — `SIGNING.md` has the two-minute step and the long tail);
   hardened runtime + notarization; DMG/PKG; Homebrew cask; **Sparkle**-style updates; crash reporting
@@ -706,7 +705,7 @@ Every one of these was measured the hard way. They are here so they are not re-l
 | 4 | **The agent gets a dedicated profile by default**; reaching the user's identity is an explicit escalation. |
 | — | **CEF, quarantined behind the seam**; a script enforces it. |
 | — | **D1** ephemeral CDP port read from CEF's own file. **D2** in-house deterministic L0 in Swift (no OPA/Cedar). **D3** provenance on every result. |
-| — | **App Sandbox off** (like Arc). Bundle id `com.chesterhillsolutions.crabscape`. |
+| — | **App Sandbox off**. Bundle id `com.chesterhillsolutions.crabscape`. |
 | — | **No telemetry.** (Which is also why §5.4 — nothing is measured — is a problem to solve another way.) |
 | — | **⌃⇥/⌃⇧⇥ and ⌘1…⌘9 both address the sidebar's unpinned tabs.** The unit of "tab" is therefore what a person can *see*, and the cost is stated: with a split open, ⌃⇥ switches the tab the active pane shows rather than moving focus between panes. Pane **focus** now has its own binding — **⌥⌘↑/↓** move the active pane in layout order and wrap (resolved in Wave 4's SP5; `CommandCatalog.cmd.nextPane` carries why the *vertical* siblings of the space switcher, rather than iTerm's ⌥⌘←/→, which this app spent on spaces). ⌃⇥ is unchanged. |
 | — | **A browser chord that is also a text field's editing key defers to the field.** ⌘Z/⇧⌘Z carry the requirement `noEditableTextFocus`, which `BrowserController` now reports from the real first responder (an `NSTextView`, i.e. a focused field editor). It is a **requirement, not a branch inside the dispatcher**, because the dispatcher already declines an *unavailable* chord — "the command is unavailable" is its rule for letting a key through — so a special case would be a second place deciding what a key means. |

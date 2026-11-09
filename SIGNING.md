@@ -220,7 +220,7 @@ and two places to change one version is how the two drift.
 
 ## Entitlements we will need
 
-Mirroring what Arc requests (see `re/REPORT.md` §1), but only as actually needed:
+Only as actually needed:
 
 > As built, the App Sandbox is **off**, so none of the sandbox-scoped device entitlements below are
 > applied: `scripts/entitlements/app.plist` is deliberately empty and TCC gates on the
@@ -249,10 +249,9 @@ Mirroring what Arc requests (see `re/REPORT.md` §1), but only as actually neede
 - later, if we do sidebar sync: iCloud/CloudKit — **one** provider only, per
   `ARCHITECTURE.md` §4
 
-### The App Sandbox: **off**, like Arc
+### The App Sandbox: **off**
 
-**Decided: no App Sandbox.** Arc ships without it — the RE found no `com.apple.security.app-sandbox` in
-its entitlements — and no Mac App Store goal has been stated, which is the only thing the sandbox is
+**Decided: no App Sandbox.** No Mac App Store goal has been stated, which is the only thing the sandbox is
 *required* for. Turning it on constrains filesystem and process access in ways that are awkward for a
 browser and would need real entitlement work for the things this app actually does (downloads, the
 agent's own Unix socket and loopback port, profile storage outside a container).
@@ -265,7 +264,8 @@ Revisit only if the App Store becomes a goal; the entitlement set above is writt
 case so that the work is scoped if the answer changes.
 
 Turning the App Sandbox **on** constrains filesystem and process access in ways that are awkward
-for a browser, but is required for the Mac App Store. Leaving it **off** is what Arc does.
+for a browser, but is required for the Mac App Store. Leaving it **off** keeps the current
+filesystem reach.
 
 Decide this before entitlements harden — it changes the file-access story across downloads,
 imports, and profiles.

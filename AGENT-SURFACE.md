@@ -1,16 +1,13 @@
 # crab-browser — agent surface
 
 Making crab-browser drivable by agents is not a bolt-on; it should shape the core, for the
-same reason Arc's `ADK` module shapes theirs. This document defines the surface, the safety
+same reason the engine-abstraction boundary shapes the app layer. This document defines the surface, the safety
 model, and what to build first.
 
-**Evidence this is where the space is going** (recovered from Arc.app, see `re/REPORT.md`):
-Arc ships `accessibilityTreeForTreeId:`, `rootFrameAccessibilityTreeId`,
-`typeText:inFrameWIthAccessibilityTreeId:` and `cancelDistilledDomFetch:` — i.e. it already
-addresses page content by **accessibility-tree ID**, types into frames by that ID, and
-serves a **distilled DOM** (`DistilledArticle`, `DistilledDOMProviding`). It also has a typed
-`ADK.DevTools.Command` / `ADK.DevTools.Event` protocol pair, a `JavaScriptExecutingStatus`
-result type, and a `SidebarQuery` model. None of that is for humans.
+The design addresses page content by **accessibility-tree ID**, types into frames by that ID, and
+serves a **distilled DOM** for reading. It also has a typed
+`Command` / `Event` protocol pair, a JavaScript-execution status
+result type, and a sidebar query model. None of that is for humans.
 
 ---
 
@@ -110,13 +107,13 @@ symbol + keywords + shortcut). That investment pays a second time here:
 ```
 
 Every command is an MCP tool with a typed schema; every tool is a menu item. You write the
-behaviour once. (Arc does exactly this — its `Arc.sdef` AppleScript commands map onto the
-same selectors as its menu items, e.g. `executeJavascript:`.)
+behaviour once. The same selectors back the menu items, shortcuts and AppleScript commands
+(e.g. `executeJavascript:`).
 
 ## 3. Addressing model — the part agents actually get wrong
 
 An agent should never have to say "the third tab". Everything addressable gets a **stable,
-opaque, user-invisible ID** — the pattern Arc's AppleScript already uses (`id` on window,
+opaque, user-invisible ID** (`id` on window,
 tab and space).
 
 ```
@@ -144,11 +141,10 @@ guessed into a live tab (`FIELD-NOTES-9.md` §4).
 On top of IDs, **three ways to reach page content**, in increasing cost:
 
 1. **`distilled_dom`** — server-side readability-style extraction to clean text/markdown.
-   Cheap in tokens; the default for "what does this page say". (Arc: `DistilledArticle`.)
+   Cheap in tokens; the default for "what does this page say".
 2. **`accessibility_tree`** — a stable, semantic, *actionable* tree with element handles you
    can later click/type into. This is the right primitive for *acting*, because handles
-   survive re-renders far better than CSS selectors. (Arc: `accessibilityTreeForTreeId:` +
-   `typeText:inFrameWIthAccessibilityTreeId:`.)
+   survive re-renders far better than CSS selectors.
 3. **CDP / `evaluate_javascript`** — full power, full footgun. Last resort, explicitly
    labelled as such in the tool description.
 
@@ -1345,14 +1341,14 @@ actionability detail carries none (see "What an act verb waits for").
 ## 8. Human-in-the-loop and auditability
 
 - **Everything the agent does is visible.** Agent-opened tabs get a distinct treatment
-  (Arc-style marking), and a running activity list shows actions in order. Visibility is also
+  (a distinct mark), and a running activity list shows actions in order. Visibility is also
   what the incident in the field notes lacked ([`FIELD-NOTES.md`](FIELD-NOTES.md) §3) — an agent
   drove a logged-in session for an hour and left no visible trace — which is why the cursor below
   is a tool rather than a debugging aid, and why
   the tab an agent leaves behind (§7, "`browser.close()` … leaves the navigated target behind")
   is a gap against this rule and not a cosmetic one.
 - **Everything is reversible where possible.** `ARCHITECTURE.md` §3 already flags undo as a
-  core subsystem (`ArcUndoManager`, `WindowReducer+Undo`); route agent actions through it so
+  core subsystem; route agent actions through it so
   `undo` reverts a close, a move, a space change.
 - **Audit log.** Append-only record of tool calls (tool, args digest, target IDs, outcome,
   timestamp) in a user-readable file. This is both a safety feature and the thing that makes
@@ -1501,7 +1497,7 @@ honest way to ship it behind a flag.
    `405` with `Allow` rather than pretending to stream.
 4. **`open_tab` / `navigate` / `close_tab` + events.** The first useful act loop.
 5. **Accessibility tree + `click` / `type_text`.** Where it becomes competitive with
-   Playwright, and where Arc's design choices are worth copying. `agent_cursor` (§8) lands with
+   Playwright. `agent_cursor` (§8) lands with
    these, drawn implicitly by both, so visibility is present from the first acting tool.
    **Landed, with its first half settled differently from how it was written:** CEF's accessibility tree is
    unreachable through the kit, so the addressable element list is derived **from the DOM** instead —

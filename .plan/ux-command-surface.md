@@ -26,7 +26,7 @@ Per category, total / implemented:
 | boosts | 3 | **0** | a whole menu of nothing |
 | profile | 2 | **0** | a whole menu of nothing |
 
-The disabled entries are the shape of the original Arc-like vision: Boosts, Easel, Notes, Library,
+The disabled entries are the shape of the original vision: Boosts, Easel, Notes, Library,
 Import from Another Browser, New Little Window, Manage Spaces, folders. None of them exist. They were
 drawn disabled on the macOS convention of "this exists, not yet" — which is honest, but it means the
 File menu is two-thirds roadmap and two entire menus open onto nothing.
