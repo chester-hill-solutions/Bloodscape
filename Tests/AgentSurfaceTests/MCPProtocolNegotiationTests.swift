@@ -25,13 +25,14 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
     private func makeServer(
         revision: MCPProtocolRevision = .floor,
-        tools: [ToolDescriptor] = ToolCatalog.all
+        tools: [ToolDescriptor] = ToolCatalog.all,
+        call: @escaping @Sendable (String, [String: String]) -> String = { _, _ in "{}" }
     ) -> MCPServer {
         let server = MCPServer(
             identity: .init(name: "crab-browser", version: "0.1.0", tools: true),
             tools: tools,
             revision: revision,
-            call: { _, _ in "{}" }
+            call: call
         )
         retained.append(server)
         return server
@@ -140,6 +141,7 @@ final class MCPProtocolNegotiationTests: XCTestCase {
         for tool in tools {
             XCTAssertNotNil(tool["title"], "\(tool["name"] ?? "?") has no title")
             XCTAssertNotNil(tool["annotations"], "\(tool["name"] ?? "?") has no annotations")
+            XCTAssertNotNil(tool["outputSchema"], "\(tool["name"] ?? "?") has no outputSchema")
         }
     }
 
@@ -151,6 +153,7 @@ final class MCPProtocolNegotiationTests: XCTestCase {
         let tools = try tools(channel)
         XCTAssertNotNil(tools.first?["annotations"])
         XCTAssertNil(tools.first?["title"], "title arrived in 2025-06, not 2025-03")
+        XCTAssertNil(tools.first?["outputSchema"], "structured output arrived in 2025-06, not 2025-03")
     }
 
     // MARK: - The annotations themselves
@@ -169,6 +172,10 @@ final class MCPProtocolNegotiationTests: XCTestCase {
                 XCTAssertEqual(hints.readOnlyHint, reads, "\(tool.name) reads=\(reads) but hint is \(hints.readOnlyHint)")
             }
             XCTAssertEqual(hints.idempotentHint, hints.readOnlyHint, "\(tool.name): only reads claim idempotence")
+            XCTAssertEqual(
+                hints.openWorldHint, ToolAnnotations.openWorldTools.contains(tool.name),
+                "\(tool.name): openWorldHint disagrees with the open-world table"
+            )
         }
     }
 
@@ -204,6 +211,70 @@ final class MCPProtocolNegotiationTests: XCTestCase {
                           "\(slimPayload.utf8.count) vs \(fullPayload.utf8.count): not materially smaller")
     }
 
+    // MARK: - Structured output (2025-06 and later)
+
+    private var envelope: String { #"{"tool":"list_tabs","provenance":"pageContent","data":"{\"count\":0}","note":"ok","call_id":"c_1"}"# }
+
+    /// A revision that advertises `outputSchema` owes the host the matching `structuredContent` on a
+    /// successful call. The schema and the payload are asserted together, because either alone can
+    /// pass while the other is missing.
+    func testStructuredOutputIsAdvertisedAndEmitted() throws {
+        let channel = RecordingChannel()
+        let envelope = envelope
+        makeServer(revision: .november2025, call: { _, _ in envelope }).attach(channel)
+        channel.feed(line(["jsonrpc": "2.0", "id": 1, "method": "tools/list"]))
+        let schema = try XCTUnwrap(tools(channel).first?["outputSchema"] as? [String: Any])
+        XCTAssertEqual(schema["required"] as? [String], ["tool", "provenance", "data"])
+
+        channel.feed(line([
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": ["name": "list_tabs", "arguments": [String: Any]()],
+        ]))
+        let response = try json(try XCTUnwrap(channel.sent.last))
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        let structured = try XCTUnwrap(result["structuredContent"] as? [String: Any])
+        XCTAssertEqual(structured["tool"] as? String, "list_tabs")
+        XCTAssertEqual(structured["provenance"] as? String, "pageContent")
+        XCTAssertEqual(structured["data"] as? String, #"{"count":0}"#)
+        XCTAssertEqual(structured["call_id"] as? String, "c_1")
+    }
+
+    /// The floor predates structured output, so it gets neither half.
+    func testStructuredOutputIsAbsentOnTheFloor() throws {
+        let channel = RecordingChannel()
+        let envelope = envelope
+        makeServer(revision: .november2024, call: { _, _ in envelope }).attach(channel)
+        channel.feed(line(["jsonrpc": "2.0", "id": 1, "method": "tools/list"]))
+        XCTAssertNil(try tools(channel).first?["outputSchema"])
+
+        channel.feed(line([
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": ["name": "list_tabs", "arguments": [String: Any]()],
+        ]))
+        let response = try json(try XCTUnwrap(channel.sent.last))
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertNil(result["structuredContent"], "2024-11-05 has no structured output to match")
+    }
+
+    /// The negotiated revision is the server's own state, not an inference: a future request gets
+    /// the newest we speak, and a missing one gets the floor.
+    func testTheServerRecordsTheRevisionItNegotiated() {
+        let future = makeServer(revision: .floor)
+        let futureChannel = RecordingChannel()
+        future.attach(futureChannel)
+        futureChannel.feed(line([
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": ["protocolVersion": "2099-01-01"],
+        ]))
+        XCTAssertEqual(future.negotiatedRevision, .november2025)
+
+        let floor = makeServer(revision: .november2025)
+        let floorChannel = RecordingChannel()
+        floor.attach(floorChannel)
+        floorChannel.feed(line(["jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [String: Any]()]))
+        XCTAssertEqual(floor.negotiatedRevision, .november2024)
+    }
+
     /// The catalogue is per-request context. This is a budget, not a report: growth has to be a diff
     /// somebody chose, because the alternative is what happened last time — four thousand characters
     /// of prose accumulating one summary at a time until the list cost more than the task.
@@ -214,11 +285,12 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
         let payload = try XCTUnwrap(channel.sent.last)
         let bytes = payload.utf8.count
-        // 50,337 bytes as measured after `upload_file` landed, with `title` and
-        // `annotations` on every tool. The old 48,000 budget was raised here deliberately, as its
-        // comment required: the catalogue is per-request context, so growth is a decision.
+        // 66,926 bytes as measured after structured output landed, with `title`,
+        // `annotations` and a repeated `outputSchema` on every tool. MCP has no shared definition to
+        // reference, so the envelope schema costs its bytes once per tool; the budget is raised here
+        // deliberately, as its comment requires. The catalogue is per-request context.
         XCTAssertLessThan(
-            bytes, 52_000,
+            bytes, 70_000,
             "tools/list is \(bytes) bytes; if this grew on purpose, raise the budget deliberately"
         )
     }

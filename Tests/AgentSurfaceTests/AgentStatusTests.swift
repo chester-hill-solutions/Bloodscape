@@ -1007,7 +1007,7 @@ final class AgentStatusTests: XCTestCase {
 
         let queue = DispatchQueue(label: "crab.test.status-client")
         let client = try UnixSocketListener.connect(path: socketPath, queue: queue)
-        client.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"crab repl"}}}"#)
+        client.send(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"crab repl"}}}"#)
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(5))
@@ -1025,6 +1025,8 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertNotNil(published.peerExecutable)
         XCTAssertEqual(published.transport, "stdio")
         XCTAssertTrue(published.capabilities.contains("read:page"))
+        XCTAssertEqual(published.protocolVersion, "2025-11-25",
+                       "the negotiated revision is observable on the live session, not only in the initialize reply")
 
         client.close()
         let clearDeadline = clock.now.advanced(by: .seconds(5))

@@ -236,10 +236,21 @@ of the capability object whatever revision is in play.
 would admit the call under a read capability, because both read `PolicyEngine.capability(forTool:)`;
 `idempotentHint` follows it, since repeating a read changes nothing and repeating a click is a second
 click. `destructiveHint` is true only for `close_tab` and `close_split` — both removals, both
-undoable, and the description says so. `run` is **never** read-only despite its deliberately weak
-capability mapping: its own reach is its steps', each judged separately, and a read-only hint would
-let a client skip the approval those steps need. A tool with no capability mapping gets no
-annotations at all rather than the protocol defaults, because "we do not know" is the honest answer.
+undoable, and the description says so. `openWorldHint` is true only for the tools that can reach
+beyond the browser's own state (`open_tab`, `navigate`, and `run`, whose steps can). `run` is
+**never** read-only despite its deliberately weak capability mapping: its own reach is its steps',
+each judged separately, and a read-only hint would let a client skip the approval those steps need. A
+tool with no capability mapping gets no annotations at all rather than the protocol defaults,
+because "we do not know" is the honest answer.
+
+**Structured output is declared only where it is delivered.** From 2025-06-18 a tool entry also
+carries `outputSchema`, and every successful result carries the matching `structuredContent`: the
+uniform `ToolResult` envelope (`tool`, `provenance`, `data`, and the optional `note`/`call_id`, with
+`data` remaining a JSON-encoded string). The schema is repeated per tool because MCP has no shared
+definition to reference, which is why the full 2025-11-25 catalogue is larger than the floor's. A
+client on 2024-11-05 gets neither half. The revision this connection settled on is recorded as
+`protocol_version` on its `agent-status.json` entry, so a silent downgrade is visible rather than
+inferred.
 
 **What a connection is offered is part of its authority.** A read-only connection receives
 `ToolCatalog.advertised(readOnly: true)` — **28 of the 61**, with the withheld 32 being exactly the
@@ -265,8 +276,8 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **50,337 bytes** with `title` and `annotations` on every tool, measured on the wire
-and about 12.2k tokens. A test fails at 52,000: the catalogue is per-request context, so growth is
+The whole list is **66,926 bytes** with `title` and `annotations` on every tool, measured on the wire
+and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
 **Tool names and arguments are published API.** A name in `tools/list` is hard-coded by clients, and
