@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   notarize:
-    runs-on: macos-27
+    runs-on: macos-15
     timeout-minutes: 120
     env:
       CRAB_VERSION: ${{ inputs.version || github.ref_name }}
