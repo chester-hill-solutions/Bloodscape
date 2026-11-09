@@ -283,7 +283,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **68,130 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **68,257 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -607,6 +607,14 @@ in **CSS pixels**; `get_element_handles` and `element_at_point` report **native 
 page zoom, because that is the space a handle click is delivered in. At 100% they are equal; at any other
 zoom they differ by the zoom factor. Use an outline box to *build a selector*, not as a `click_at` point:
 `click_at` takes CSS pixels, while a handle read's box is already native.
+
+**A framed row is in its frame's space.** Every element row carries `coordinates` — `document` for the
+top document, `frame` for a row that also carries `frame_id` — and a framed row's `box` and
+`in_viewport` are measured in **that frame's own viewport**, not the tab's. The same element one call
+apart therefore reads `y: 392` here and `y: 2106` from `click`, which composes the frame offset into
+the tab viewport (`FIELD-NOTES-16.md` §2). The label is deliberate: composing the row into tab space
+would need a frame offset this read does not fetch, and naming the space is more honest than a guessed
+number.
 
 Like every other read it carries `provenance: pageContent` and is gated by `read:page`.
 

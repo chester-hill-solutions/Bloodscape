@@ -1067,8 +1067,8 @@ final class BrowserSnapshotTests: XCTestCase {
         let elements = try XCTUnwrap(try object(from: result)["elements"] as? [[String: Any]])
         XCTAssertEqual(
             Set(try XCTUnwrap(elements.first).keys),
-            Set(["handle", "role", "text", "box", "native_control", "tag", "id", "name", "in_viewport", "is_clipped"]),
-            "an element row is this set and no more; a row never carries the result's viewport"
+            Set(["handle", "role", "text", "box", "native_control", "tag", "id", "name", "in_viewport", "is_clipped", "coordinates"]),
+            "an element row is this set and no more; a top-document row has no frame_id and never carries the result's viewport"
         )
     }
 
@@ -1305,5 +1305,27 @@ final class BrowserSnapshotTests: XCTestCase {
             BrowserSnapshot.tab(workspace, itemID: SidebarItemID(rawValue: "si_a"), live: healthy)
         ))
         XCTAssertEqual((healthyObject["live"] as? [String: Any])?["unresponsive"] as? Bool, false)
+    }
+
+    /// `FIELD-NOTES-16.md` §2: a frame row's box and `in_viewport` are the **frame's**, not the tab's.
+    /// The row says which space it is in, and carries the frame that reported it, so a caller cannot
+    /// read a frame-local `y` as a click point by accident.
+    func testAFramedElementRowNamesItsCoordinateSpace() throws {
+        let page = AgentPageElements(
+            elements: [.init(handle: "eh_frame", role: "link", text: "Docs",
+                             box: .init(x: 10, y: 392, width: 30, height: 20),
+                             frameID: "frame-child", inViewport: true)],
+            isTruncated: false
+        )
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles", itemID: SidebarItemID(rawValue: "si_a"), page: page, note: "note"
+        )
+
+        let elements = try XCTUnwrap(try object(from: result)["elements"] as? [[String: Any]])
+        let row = try XCTUnwrap(elements.first)
+        XCTAssertEqual(row["frame_id"] as? String, "frame-child")
+        XCTAssertEqual(row["coordinates"] as? String, "frame")
+        XCTAssertEqual(row["in_viewport"] as? Bool, true, "the flag is the frame's own viewport, and says so")
     }
 }

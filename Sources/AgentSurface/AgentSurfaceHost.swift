@@ -2083,6 +2083,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             // caller-derived text into a trusted channel buys nothing and invites injection-shaped
             // strings into a message that reads as ours.
             let scopeNote = arguments["selector"] == nil ? "" : "Scoped read. "
+            // The coordinate space is the one thing a framed row can be read wrong: its `box` and
+            // `in_viewport` are the frame's, while a click composes the offset into the tab's space
+            // (`FIELD-NOTES-16.md` §2). `coordinates` labels the row; this says what the label means.
+            let coordinateNote = "`coordinates` is `document` or `frame`: a framed row's `box` and `in_viewport` are measured in that frame's own viewport and carry its `frame_id`, not the tab's; `click` re-derives the element and composes the frame offset."
             let widthNote: String
             if let width = page.viewport?.width, width > 0, width < 480 {
                 widthNote = " The viewport is \(Int(width)) px wide; pages often collapse their layout at this size. Use cycle_pane_width to try contain → 1024 → 1280 → 1440."
@@ -2096,7 +2100,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 note: (page.isTruncated
                     ? "\(scopeNote)Read the first \(maxHandles) addressable elements of this page; it had more. \(stability)"
                     : "\(scopeNote)Read the whole addressable element list. \(stability)")
-                    + " " + Self.clippingCaveat + widthNote
+                    + " " + Self.clippingCaveat + " " + coordinateNote + widthNote
             )
 
         case "read_table":
