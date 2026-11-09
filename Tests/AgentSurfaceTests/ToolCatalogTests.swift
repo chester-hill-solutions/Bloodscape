@@ -1476,4 +1476,26 @@ final class ToolCatalogTests: XCTestCase {
             .failure(.missing("tab_id"))
         )
     }
+
+    /// `FIELD-NOTES-16.md` §7: the space bar is a printable character, so trimming it to nothing made
+    /// keyboard activation of a checkbox impossible. Both spellings are accepted and normalised to the
+    /// one character the controller already handles.
+    func testPressKeyAcceptsBothSpaceSpellings() {
+        for raw in [" ", "Space", " Space "] {
+            XCTAssertEqual(
+                ToolCatalog.validate(
+                    "press_key", arguments: ["tab_id": "si_1", "handle": "eh_1", "key": raw]
+                ),
+                .success(["tab_id": "si_1", "handle": "eh_1", "key": " ", "diff": "summary"]),
+                "the space bar must survive validation as a character, not read as a missing argument"
+            )
+        }
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "press_key", arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "  "]
+            ),
+            .failure(.missing("key")),
+            "whitespace that is not a single space is still an absent key, not the space bar"
+        )
+    }
 }
