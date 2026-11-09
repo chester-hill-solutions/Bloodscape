@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# The PR tier's real-browser task: read a page, act on it, verify by re-reading, close it, and
-# prove nothing leaked.
+# The PR tier's real-browser task: read a page, act on it, verify by re-reading, reach an upload
+# control and leave the file to the person, close it, and prove nothing leaked.
 #
 #   ./scripts/browser-task-smoke.sh
 #   CRAB_BUNDLE=dist/CrabScape.app ./scripts/browser-task-smoke.sh
@@ -130,6 +130,22 @@ def call(name, **arguments):
 def page_text(tab):
     return call("get_page_text", tab_id=tab, limit=4096).get("text", "")
 
+def surfaces(tab):
+    data = call("get_surfaces", tab_id=tab)
+    assert "__error__" not in data, data
+    return data["surfaces"]
+
+def wait_for_surface(tab, kind):
+    deadline = time.time() + 30
+    last = []
+    while time.time() < deadline:
+        last = surfaces(tab)
+        for surface in last:
+            if surface.get("kind") == kind:
+                return surface
+        time.sleep(0.2)
+    raise SystemExit(f"no {kind} surface; last={last}")
+
 def wait_for(tab, marker, label):
     # A hang detector, not a latency budget: the local page answers in milliseconds, and 30 s is
     # far past any honest answer while still failing a page that never renders.
@@ -160,6 +176,35 @@ act = handles[0]["handle"]
 call("click", tab_id=tab, handle=act)
 wait_for(tab, "BROWSER-GATE-ACTED", "verify by re-reading")
 print("   clicked, and the page's own marker changed on a fresh read")
+
+# The upload control. The click is real input and the page opens a file chooser; the chooser is
+# person-owned, blocks page work while it is open, and is cancellable. The agent never gets to
+# choose a file — that is the boundary this asserts.
+pick = call("get_element_handles", tab_id=tab, selector="#pick", max_handles=5)["elements"]
+assert len(pick) == 1, pick
+call("click", tab_id=tab, handle=pick[0]["handle"])
+surface = wait_for_surface(tab, "file_chooser")
+assert surface["owner"] == "person", surface
+assert surface["is_blocking"] is True, surface
+assert surface["id"].startswith("ns_file_"), surface
+print("   the upload control raised a blocking person-owned file chooser")
+
+blocked = call("get_page_text", tab_id=tab, limit=1024)
+assert "__error__" in blocked, blocked
+assert "waiting for the person" in blocked["__error__"], blocked
+assert surface["id"] in blocked["__error__"], blocked
+print("   page work names the surface instead of timing out")
+
+cancelled = call("cancel_surface", tab_id=tab, surface_id=surface["id"])
+assert "__error__" not in cancelled, cancelled
+deadline = time.time() + 30
+while time.time() < deadline:
+    if not surfaces(tab):
+        break
+    time.sleep(0.2)
+assert surfaces(tab) == [], surfaces(tab)
+assert "BROWSER-GATE-ACTED" in page_text(tab)
+print("   cancelled without choosing a file; the page is readable again")
 
 call("close_tab", tab_id=tab)
 tabs = call("list_tabs")["tabs"]
@@ -229,4 +274,4 @@ trap - EXIT
 [ ! -e "$SCRATCH" ] || fail "the scratch support directory was not removed"
 [ ! -e "$FIXTURE" ] || fail "the fixture directory was not removed"
 
-printf '\n\033[32mPASS\033[0m — read, act, verify, close, and no leaked tab, process or page text\n'
+printf '\n\033[32mPASS\033[0m — read, act, verify, upload control left to the person, close, and no leaked tab, process or page text\n'

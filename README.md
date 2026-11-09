@@ -576,8 +576,9 @@ There is one command to run before believing anything:
 `check.sh` is deliberately **offline**: no app launch, no network, no GUI. The blocking
 real-browser tier is separate — `.github/workflows/browser.yml` runs on every PR and push to
 `main`, builds a disposable debug bundle, runs the existing boundary smoke, and runs
-`browser-task-smoke.sh`: a local page is read, clicked, verified by re-reading, closed, and checked
-for leaked tabs, processes and page text. It is blocking, has no retries, and typically takes about
+`browser-task-smoke.sh`: a local page is read, clicked, verified by re-reading, an upload control
+is reached and left to the person, the tab is closed, and the run is checked for leaked tabs,
+processes and page text. It is blocking, has no retries, and typically takes about
 ten minutes against a 30-minute job ceiling.
 
 ## The docs

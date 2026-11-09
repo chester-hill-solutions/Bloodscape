@@ -13,5 +13,11 @@
     Act
   </button>
   <p id="result">BROWSER-GATE-IDLE</p>
+  <!-- An upload control: the page opens the file chooser, and only a person may choose a file. -->
+  <button id="pick" type="button"
+          onclick="document.getElementById('upload').click()">
+    Choose file
+  </button>
+  <input id="upload" type="file" aria-label="Upload a file">
 </body>
 </html>
