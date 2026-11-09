@@ -106,6 +106,7 @@ contain). It reads the current mode from the workspace and applies the next thro
 `act:tabs(own)`.
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 `scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
 reports the element's re-derived box, whether its centre is in the tab viewport, and that document's
 own scroll offsets. It is the same reach as `scroll` — `act:page` — and adds no endpoint, file,
@@ -119,6 +120,12 @@ or radio is refused **before** any mutation. It adds no endpoint, file, entitlem
 beyond `act:page`, and its payload carries the selector plus the read-back state — never a value
 the page did not author.
 >>>>>>> feat/check-verb
+=======
+`get_console` reads the tab's own console messages from a per-tab ring capped at 200 messages and
+64 KiB, each message at 2 KiB, cleared when a new document starts loading. It adds no endpoint, file
+or entitlement, and maps to `read:page`. The messages are page content — page-authored, flagged
+`returnsPageContent`, and never treated as instructions.
+>>>>>>> feat/get-console
 
 `upload_file` puts a file the person placed in `<support>/agent-uploads` into an
 `<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:
@@ -224,6 +231,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `get_active_context`
 - `get_cooperation`
 - `get_dialog`
+- `get_console`
 - `get_distilled_dom`
 - `get_dom_outline`
 - `get_element_handles`

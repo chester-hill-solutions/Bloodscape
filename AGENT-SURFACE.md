@@ -285,6 +285,7 @@ pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiatio
 
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 The whole list is **69,864 bytes** with `title` and `annotations` on every tool, measured on the wire
 =======
 The whole list is **68,511 bytes** with `title` and `annotations` on every tool, measured on the wire
@@ -292,6 +293,9 @@ The whole list is **68,511 bytes** with `title` and `annotations` on every tool,
 =======
 The whole list is **68,284 bytes** with `title` and `annotations` on every tool, measured on the wire
 >>>>>>> feat/element-challenge-guidance
+=======
+The whole list is **69,478 bytes** with `title` and `annotations` on every tool, measured on the wire
+>>>>>>> feat/get-console
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -593,6 +597,15 @@ Three things about it are deliberate:
   rather than text derived from the page. That is a real widening of what leaves this Mac, which is why
   it exists only under an explicit `read:page` grant, why every call is in the audit log, and why it is
   never automatic: a session that never asks for a screenshot never sends one.
+
+**A page's console, bounded and page-labelled.** `get_console(tab_id, limit, level)` returns the
+tab's own console messages since the document loaded, oldest first, filtered to `level` and above.
+The buffer is per tab, capped at **200 messages / 64 KiB**, each message at 2 KiB, and cleared when
+a new document starts loading — a console that outlived its document would let one page's output
+answer for another. `dropped` says how many older messages the ring discarded and `matched` how many
+the filter found, so a returned tail is never mistaken for the whole history. Every message is
+`pageContent`: a script's claim, never an instruction. This is the first of #6's behaviour reads;
+network and performance remain open because CefSwift exposes no resource-load signal.
 
 **Aiming at a surface: `get_dom_outline`.** An image shows *where* a control is; an outline says *what*
 it is. The verb walks the top document in order and returns, for each element, its tag, id, classes,

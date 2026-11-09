@@ -69,6 +69,7 @@ split came from. The evidence is in the repo.
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 | **Delivery discipline** | `./scripts/check.sh` → **2246 tests (999 XCTest + 1247 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 =======
 | **Delivery discipline** | `./scripts/check.sh` → **2230 tests (999 XCTest + 1231 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
@@ -76,6 +77,9 @@ split came from. The evidence is in the repo.
 =======
 | **Delivery discipline** | `./scripts/check.sh` → **2230 tests (999 XCTest + 1231 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 >>>>>>> feat/element-challenge-guidance
+=======
+| **Delivery discipline** | `./scripts/check.sh` → **2240 tests (998 XCTest + 1242 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+>>>>>>> feat/get-console
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -408,6 +412,7 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 ./scripts/check.sh                      # engine seam + build + 2246 tests
 =======
 ./scripts/check.sh                      # engine seam + build + 2230 tests
@@ -415,6 +420,9 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 =======
 ./scripts/check.sh                      # engine seam + build + 2230 tests
 >>>>>>> feat/element-challenge-guidance
+=======
+./scripts/check.sh                      # engine seam + build + 2240 tests
+>>>>>>> feat/get-console
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

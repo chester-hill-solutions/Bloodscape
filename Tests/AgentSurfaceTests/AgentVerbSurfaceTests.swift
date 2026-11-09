@@ -123,6 +123,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
 
         let nonMutation: Set<String> = [
             "get_page_text",
+            "get_console",
             "screenshot",
             "get_distilled_dom",
             "get_dom_outline",

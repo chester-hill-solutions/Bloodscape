@@ -58,7 +58,7 @@ final class ToolCatalogTests: XCTestCase {
     /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
-        "get_page_text", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
+        "get_page_text", "get_console", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
         "read_table",
         "grep_page",
         "get_dialog", "get_surfaces", "get_field",
@@ -76,6 +76,7 @@ final class ToolCatalogTests: XCTestCase {
     /// and to cross-check that the validator only normalises keys the schema declares.
     private let actingHappyPath: [String: [String: String]] = [
         "get_page_text": ["tab_id": "si_1", "limit": "1024"],
+        "get_console": ["tab_id": "si_1", "limit": "50", "level": "all"],
         "screenshot": ["tab_id": "si_1", "max_pixel_size": "1200"],
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
         "get_dom_outline": ["tab_id": "si_1", "max_nodes": "100"],
@@ -385,12 +386,12 @@ final class ToolCatalogTests: XCTestCase {
     /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 46,
-            "46 core tools are declared (12 read-only + 34 acting, including the run executor, read_table and grep_page)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 47,
+            "47 core tools are declared (12 read-only + 35 acting, including the run executor, read_table, grep_page and the console read)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 64,
-            "64 tools are served; the run executor, read_table, grep_page, upload_file, cycle_pane_width, scroll_into_view and check are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 65,
+            "65 tools are served; the run executor, read_table, grep_page, get_console, upload_file, cycle_pane_width, scroll_into_view and check are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -449,6 +450,7 @@ final class ToolCatalogTests: XCTestCase {
             "cycle_pane_width": ["tab_id"],
             "restore_last_closed": [],
             "get_page_text": ["tab_id"],
+            "get_console": ["tab_id"],
             "screenshot": ["tab_id"],
             "get_distilled_dom": ["tab_id"],
             "get_dom_outline": ["tab_id"],

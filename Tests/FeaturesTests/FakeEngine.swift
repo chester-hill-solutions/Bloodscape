@@ -156,6 +156,14 @@ final class FakeEngineTab: EngineTab {
     /// against "the read was never attempted".
     var pageText: String?
     var pageTextRead: (@MainActor () async -> EnginePageText?)?
+    /// The console snapshot the fake returns. Default `nil` is "this backend keeps no buffer".
+    var consoleLogResult: EngineConsoleLog?
+    private(set) var consoleLogRequests: [(limit: Int, level: EngineConsoleLevel?)] = []
+
+    func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog? {
+        consoleLogRequests.append((limit, level))
+        return consoleLogResult
+    }
     /// Whether this page burns the clock instead of answering, which is how the timeout path is
     /// exercised without waiting for a real 5-second budget.
     var stallsReads = false

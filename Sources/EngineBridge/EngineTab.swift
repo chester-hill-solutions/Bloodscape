@@ -262,6 +262,14 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// A reported `passage` is text context, not a guessed interactive control.
     func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport?
 
+    /// The tab's bounded console ring, oldest entry first.
+    ///
+    /// A pull, not a page script: the engine already receives every console message, so this asks the
+    /// buffer it kept. `level` filters to that severity and above; `limit` is the newest N. `nil`
+    /// means the backend has no buffer, which is a different answer from an empty one. The buffer is
+    /// per tab and cleared on navigation, so entries never outlive the document that wrote them.
+    func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog?
+
     /// Clicks an arbitrary viewport point given in **CSS pixels**.
     ///
     /// Separate from ``sendClick(at:clickCount:)`` on purpose: that one takes the native space a view
@@ -721,6 +729,9 @@ extension EngineTab {
     public func requestScrollPosition(timeout: Duration) async -> EngineScrollPosition? { nil }
 
     public func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? { nil }
+
+    /// Default: **this backend keeps no console buffer**, and says so with `nil`.
+    public func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog? { nil }
 
     /// Default: **this backend cannot match a selector**, and says so by returning `nil`.
     ///
