@@ -77,7 +77,7 @@ public final class MCPServer {
     /// The transport uses it to *name* a session for the person; this server never interprets it, and
     /// it never reaches a decision — it is the client's label for itself, not a credential. That
     /// distinction is §11's rule applied to the handshake: an agent's own words are shown, not trusted.
-    public var onInitialize: (@Sendable (String?) -> Void)?
+    public var onInitialize: (@Sendable (String?, MCPProtocolRevision) -> Void)?
 
     /// The revision this connection settled on, and the only mutable state the server holds.
     ///
@@ -86,6 +86,11 @@ public final class MCPServer {
     /// rebuilt per request (which this one is) has no memory to consult instead. `initialize` then
     /// fixes it from the handshake, which is the authoritative statement.
     private var revision: MCPProtocolRevision
+
+    /// The revision this connection settled on, for diagnostics. It is the value sent in
+    /// `initialize` and the one that gates `title`, `annotations` and `outputSchema`; a host or a
+    /// status reader can compare it with what it asked for instead of guessing.
+    public var negotiatedRevision: MCPProtocolRevision { revision }
 
     public init(
         identity: Identity,
@@ -151,7 +156,7 @@ public final class MCPServer {
             // human label rather than a bare id. Announced before the reply so the person sees "Claude
             // Desktop connected" as the first thing, not a session that renames itself a moment later.
             revision = MCPProtocolRevision.negotiate(requested: Self.requestedRevision(from: request.params))
-            onInitialize?(Self.clientName(from: request.params))
+            onInitialize?(Self.clientName(from: request.params), revision)
             channel.send(MCPResponse.result(initializeResult(), id: request.id).jsonLine)
 
         case "ping":
@@ -258,7 +263,12 @@ public final class MCPServer {
                     "readOnlyHint": .bool(hints.readOnlyHint),
                     "destructiveHint": .bool(hints.destructiveHint),
                     "idempotentHint": .bool(hints.idempotentHint),
+                    "openWorldHint": .bool(hints.openWorldHint),
                 ])
+            }
+            if revision.advertisesToolOutputSchema,
+               let schema = MCPValue(jsonText: MCPToolWire.resultOutputSchema) {
+                entry["outputSchema"] = schema
             }
             wire.append(.object(entry))
         }
@@ -319,7 +329,10 @@ public final class MCPServer {
 
         do {
             let payload = try MCPToolWire.$requestID.withValue(request.id) { try call(name, arguments) }
-            channel.send(MCPToolWire.boundedLine(text: payload, isError: false, id: request.id))
+            channel.send(MCPToolWire.boundedLine(
+                text: payload, isError: false,
+                structuredSuccess: revision.advertisesToolOutputSchema, id: request.id
+            ))
         } catch {
             // `String(describing:)` rather than `localizedDescription`: a Swift error enum has no
             // localized text, and `localizedDescription` for one reads "The operation couldn't be

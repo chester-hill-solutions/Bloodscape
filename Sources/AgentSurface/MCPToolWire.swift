@@ -5,6 +5,16 @@ enum MCPToolWire {
     static let maximumMessageBytes = 4 * 1024 * 1024 - 16 * 1024
     @TaskLocal static var requestID: MCPID?
 
+    /// The one `outputSchema` every tool publishes: the uniform `ToolResult` envelope.
+    ///
+    /// `data` is a JSON-encoded string, deliberately: a per-tool payload schema would be a second
+    /// contract to maintain for every read, and the envelope is the part a host actually needs to
+    /// type. `additionalProperties` stays true so `outcome`/`change` and any later envelope field do
+    /// not invalidate a result the schema was never asked to describe.
+    static let resultOutputSchema = """
+    {"type":"object","properties":{"tool":{"type":"string"},"provenance":{"type":"string"},"data":{"type":"string"},"note":{"type":"string"},"call_id":{"type":"string"}},"required":["tool","provenance","data"],"additionalProperties":true}
+    """
+
     /// One encoding path for a tool reply, including its text wrapper, the caller's request ID and
     /// — for a failure — the machine-readable classification.
     ///
@@ -12,12 +22,22 @@ enum MCPToolWire {
     /// failure's prose stays in `content[0].text` unchanged. The classification itself is never
     /// derived here; `AgentSurfaceHost.toolFailure(for:)` decides it once, and this is only the
     /// encoding of what it decided.
-    static func result(text: String, isError: Bool = false, failure: ToolFailure? = nil, id: MCPID?) -> MCPResponse {
+    static func result(
+        text: String, isError: Bool = false, failure: ToolFailure? = nil,
+        structuredSuccess: Bool = false, id: MCPID?
+    ) -> MCPResponse {
         var result: [String: MCPValue] = ["content": .array([
             .object(["type": .string("text"), "text": .string(text)])
         ])]
         if isError { result["isError"] = .bool(true) }
-        if let failure { result["structuredContent"] = structuredContent(failure) }
+        if let failure {
+            result["structuredContent"] = structuredContent(failure)
+        } else if structuredSuccess, let envelope = MCPValue(jsonText: text),
+                  case .object = envelope {
+            // A success under a revision that advertises `outputSchema` owes the host the matching
+            // `structuredContent`. It is the same object the text carries, not a second rendering.
+            result["structuredContent"] = envelope
+        }
         return .result(.object(result), id: id)
     }
 
@@ -59,8 +79,14 @@ enum MCPToolWire {
         try self.result(text: text(result), id: id).jsonLine.utf8.count + 1
     }
 
-    static func boundedLine(text: String, isError: Bool, failure: ToolFailure? = nil, id: MCPID?) -> String {
-        let line = result(text: text, isError: isError, failure: failure, id: id).jsonLine
+    static func boundedLine(
+        text: String, isError: Bool, failure: ToolFailure? = nil,
+        structuredSuccess: Bool = false, id: MCPID?
+    ) -> String {
+        let line = result(
+            text: text, isError: isError, failure: failure,
+            structuredSuccess: structuredSuccess, id: id
+        ).jsonLine
         guard line.utf8.count + 1 > maximumMessageBytes else { return line }
         let message = "Tool response exceeds the wire limit. Request a smaller page or read budget."
         // The backstop's refusal is itself a classified failure: the call was fine, the reply was

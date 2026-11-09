@@ -87,6 +87,9 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         public var lastRequestAt: Date?
         public var capabilities: [String]
         public var readOnly: Bool
+        /// The MCP revision this connection negotiated at `initialize`. `nil` before the handshake or
+        /// when the record predates the field; a silent downgrade is exactly what this makes visible.
+        public var protocolVersion: String?
 
         public init(
             sessionID: String,
@@ -98,7 +101,8 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             connectedAt: Date,
             lastRequestAt: Date? = nil,
             capabilities: [String] = [],
-            readOnly: Bool = true
+            readOnly: Bool = true,
+            protocolVersion: String? = nil
         ) {
             self.sessionID = sessionID
             self.name = name
@@ -110,6 +114,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             self.lastRequestAt = lastRequestAt
             self.capabilities = capabilities
             self.readOnly = readOnly
+            self.protocolVersion = protocolVersion
         }
 
         enum CodingKeys: String, CodingKey {
@@ -123,6 +128,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             case lastRequestAt = "last_request_at"
             case capabilities
             case readOnly = "read_only"
+            case protocolVersion = "protocol_version"
         }
 
         /// Whether the kernel-reported peer process is gone.
@@ -145,6 +151,9 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         public var lastRequestAt: Date?
         public var capabilities: [String]
         public var readOnly: Bool
+        /// The MCP revision this connection negotiated at `initialize`. `nil` before the handshake or
+        /// when the record predates the field; a silent downgrade is exactly what this makes visible.
+        public var protocolVersion: String?
 
         public init(
             sessionID: String,
@@ -153,7 +162,8 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             connectedAt: Date,
             lastRequestAt: Date? = nil,
             capabilities: [String] = [],
-            readOnly: Bool = true
+            readOnly: Bool = true,
+            protocolVersion: String? = nil
         ) {
             self.sessionID = sessionID
             self.name = name

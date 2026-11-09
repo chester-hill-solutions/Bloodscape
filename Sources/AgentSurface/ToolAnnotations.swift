@@ -20,6 +20,10 @@ public struct ToolAnnotations: Equatable, Sendable {
     public var readOnlyHint: Bool
     public var destructiveHint: Bool
     public var idempotentHint: Bool
+    /// Whether the tool can reach the open world — a network fetch, or a composite whose steps can.
+    /// Reads of an already-loaded page are not open-world; `open_tab` and `navigate` are, and `run`
+    /// can be because its steps are judged individually.
+    public var openWorldHint: Bool
 
     /// Tools that remove something from the workspace. Both are undoable — `close_tab` archives
     /// rather than deletes, and `close_split` archives the pane — so this hint is about *removal*,
@@ -29,6 +33,9 @@ public struct ToolAnnotations: Equatable, Sendable {
 
     /// See the type's comment: the composite's reach is its steps'.
     static let neverReadOnly: Set<String> = ["run"]
+
+    /// The tools that can cause a fetch or otherwise reach beyond the browser's own state.
+    static let openWorldTools: Set<String> = ["open_tab", "navigate", "run"]
 
     /// The capabilities a call cannot change anything by holding.
     static let readingCapabilities: Set<SessionGrant.Capability> = [.readSidebar, .readPage]
@@ -47,7 +54,8 @@ public struct ToolAnnotations: Equatable, Sendable {
             destructiveHint: destructiveTools.contains(tool),
             // Repeating a read changes nothing. Repeating an action can, even when it usually does
             // not — a second click is a second click — so nothing here claims otherwise.
-            idempotentHint: readOnly
+            idempotentHint: readOnly,
+            openWorldHint: openWorldTools.contains(tool)
         )
     }
 }

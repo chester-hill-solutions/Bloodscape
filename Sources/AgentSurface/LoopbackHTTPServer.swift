@@ -373,7 +373,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
     /// Called when a session sends `initialize`, with the id the transport gave it and the name the
     /// client gave itself (or `nil`). This is the moment a session becomes *nameable* to the person,
     /// which is why the surface reports it as opened here rather than when the socket was accepted.
-    public var onSessionInitialize: (@Sendable (String, String?) -> Void)?
+    public var onSessionInitialize: (@Sendable (String, String?, MCPProtocolRevision) -> Void)?
 
     /// Called when a live session ends, however it ends — `DELETE`, the idle reap, or the kill switch.
     ///
@@ -708,9 +708,9 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         ) { [weak self] name, arguments in
             try self?.call(name, arguments, callSessionID) ?? "{}"
         }
-        server.onInitialize = { [weak self] clientName in
+        server.onInitialize = { [weak self] clientName, revision in
             guard let callSessionID else { return }
-            self?.onSessionInitialize?(callSessionID, clientName)
+            self?.onSessionInitialize?(callSessionID, clientName, revision)
         }
         server.attach(capture)
         server.receive(line, from: capture)

@@ -69,4 +69,11 @@ public enum MCPProtocolRevision: String, CaseIterable, Sendable {
     var advertisesToolAnnotations: Bool {
         self != .november2024
     }
+
+    /// Structured tool output — `outputSchema` plus a matching `structuredContent` — arrived in
+    /// 2025-06-18. Declaring the schema without emitting the content would be a promise the result
+    /// breaks, so both are gated by this one property.
+    var advertisesToolOutputSchema: Bool {
+        self == .november2025 || self == .june2025
+    }
 }

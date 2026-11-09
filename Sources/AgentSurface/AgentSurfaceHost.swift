@@ -334,6 +334,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         var peer: PeerIdentity?
         var connectedAt: Date
         var name: String?
+        var protocolVersion: String?
     }
     private let connectionLock = NSLock()
     private var stdioConnections: [String: StdioConnection] = [:]
@@ -667,7 +668,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             // client names itself, ended however the session ends (DELETE, the idle reap, the kill
             // switch). Without this a tier-2 client would act invisibly, which is the state §8 exists
             // to end.
-            server.onSessionInitialize = { [weak self, weak server] sessionID, clientName in
+            server.onSessionInitialize = { [weak self, weak server] sessionID, clientName, _ in
                 self?.sessionDidInitialize(id: sessionID, name: clientName, transport: .http) { [weak server] in
                     server?.liveSessionIDs.contains(sessionID) == true
                 }
@@ -867,7 +868,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
         // The session becomes visible to the person at `initialize`, when the client's own name is
         // known — not at accept, when it would be a bare id with a guessed label.
-        server.onInitialize = { [weak self] clientName in
+        server.onInitialize = { [weak self] clientName, revision in
             guard let self else { return }
             // DEC-28: the provisional fifth connection is decided *here*, the first moment its
             // name exists — confirm a one-shot CLI verb as the reserved slot, close anything else
@@ -877,6 +878,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 return
             }
             self.setClientName(clientName, sessionID: sessionID)
+            self.setProtocolVersion(revision.rawValue, sessionID: sessionID)
             self.sessionDidInitialize(
                 id: sessionID, name: clientName, transport: .stdio, readOnly: readOnly
             ) { [weak self] in
@@ -1011,6 +1013,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private func setClientName(_ name: String?, sessionID: String) {
         connectionLock.lock()
         stdioConnections[sessionID]?.name = name.map { AgentStatus.displayName($0) }
+        connectionLock.unlock()
+    }
+
+    /// Records the revision the connection negotiated at `initialize`, so `agent-status.json` can
+    /// show a silent downgrade instead of leaving it invisible.
+    private func setProtocolVersion(_ version: String?, sessionID: String) {
+        connectionLock.lock()
+        stdioConnections[sessionID]?.protocolVersion = version
         connectionLock.unlock()
     }
 
@@ -4628,7 +4638,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 connectedAt: connection.connectedAt,
                 lastRequestAt: requestTimes[connection.sessionID],
                 capabilities: granted.capabilities.map(\.rawValue).sorted(),
-                readOnly: granted.isReadOnly
+                readOnly: granted.isReadOnly,
+                protocolVersion: connection.protocolVersion
             )
         }
         // The reserved one-shot client is published **beside** the harness list, not inside it:
