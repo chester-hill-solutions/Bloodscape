@@ -954,7 +954,9 @@ public enum BrowserSnapshot {
                     id: element.id,
                     name: element.name,
                     in_viewport: element.inViewport,
-                    is_clipped: element.isClipped
+                    is_clipped: element.isClipped,
+                    frame_id: element.frameID,
+                    coordinates: element.frameID == nil ? "document" : "frame"
                 )
             },
             truncated: page.isTruncated,
@@ -1009,6 +1011,21 @@ public enum BrowserSnapshot {
         /// Whether any part of the element's box lies outside the viewport. The complement of
         /// `in_viewport` in v1; see the note on that field.
         var is_clipped: Bool
+        /// The frame that reported this row; absent for the top document.
+        ///
+        /// When present, `box` and `in_viewport` are measured in **that frame's own viewport**, not the
+        /// tab's. A click on the handle re-derives the element and composes the frame offset, so its
+        /// result is in tab space — the same element can therefore report a small `y` here and a
+        /// large one there (`FIELD-NOTES-16.md` §2). `coordinates` says which space a row is in
+        /// without the caller having to infer it from this key.
+        var frame_id: String?
+        /// The space `box` and `in_viewport` are in: `document` for the top document, `frame` for a
+        /// row carrying `frame_id`.
+        ///
+        /// A label rather than a second set of numbers: composing a frame row into the tab viewport
+        /// would need a frame offset this read does not fetch, and guessing one would be worse than
+        /// naming the space. `click` is the call that composes it.
+        var coordinates: String
     }
 
     private struct ElementBoxPayload: Encodable {
