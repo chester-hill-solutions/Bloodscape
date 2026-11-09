@@ -5265,6 +5265,20 @@ extension BrowserController: AgentPageReading {
                 handleFrames.removeValue(forKey: element.handle)
             }
         }
+        // An empty interactive read cannot tell "nothing to act on" from "nothing loaded yet". A
+        // challenge is the one case where the page's own text can say which; the read is best-effort
+        // and never turns a successful element read into a failed one (`FIELD-NOTES-16.md` §9).
+        var challenge: PageChallenge?
+        if handles.elements.isEmpty, frameID == nil, scopeSelector == nil,
+           let text = await tab.requestPageText(
+               frameID: nil, offset: 0, expectedMutationGen: nil, maxBytes: 4_096,
+               includeOptionLists: false, timeout: timeout
+           ) {
+            guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+            challenge = PageChallengeDetector.detect(
+                title: live(itemID).title, text: text.text, totalBytes: text.totalBytes
+            )
+        }
         // `mutationGen` passes through untouched: the page reported it, this seam's job is scope and
         // authority, and the change diff above compares what the page said, not a value we derived.
         // The viewport passes through for the same reason: it is the rect the page's own flags were
@@ -5273,7 +5287,8 @@ extension BrowserController: AgentPageReading {
             elements: handles.elements,
             isTruncated: handles.isTruncated,
             mutationGen: handles.mutationGen,
-            viewport: handles.viewport
+            viewport: handles.viewport,
+            challenge: challenge
         )
     }
 

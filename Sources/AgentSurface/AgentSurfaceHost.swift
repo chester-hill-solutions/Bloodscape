@@ -2124,14 +2124,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             } else {
                 widthNote = ""
             }
+            let base: String
+            if let challenge = page.challenge {
+                // The text already said what this is; the empty handle list is what made it
+                // ambiguous. Name it once, and do not dress an interstitial up as a normal page.
+                base = "This page looks like a \(challenge.kind.rawValue) challenge (matched '\(challenge.signal)'). \(challenge.action) It offers no addressable elements to act on."
+            } else if page.elements.isEmpty {
+                base = "\(scopeNote)No addressable elements. It may still be loading, be genuinely empty, or render only pixels; read the text or wait for the page to settle before concluding there is nothing to act on."
+            } else if page.isTruncated {
+                base = "\(scopeNote)Read the first \(maxHandles) addressable elements of this page; it had more. \(stability)"
+            } else {
+                base = "\(scopeNote)Read the whole addressable element list. \(stability)"
+            }
             result = BrowserSnapshot.elementHandles(
                 tool: "get_element_handles",
                 itemID: itemID,
                 page: page,
-                note: (page.isTruncated
-                    ? "\(scopeNote)Read the first \(maxHandles) addressable elements of this page; it had more. \(stability)"
-                    : "\(scopeNote)Read the whole addressable element list. \(stability)")
-                    + " " + Self.clippingCaveat + " " + coordinateNote + widthNote
+                note: base + " " + Self.clippingCaveat + " " + coordinateNote + widthNote
             )
 
         case "read_table":

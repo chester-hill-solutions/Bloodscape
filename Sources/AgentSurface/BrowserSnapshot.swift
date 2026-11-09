@@ -961,7 +961,8 @@ public enum BrowserSnapshot {
             },
             truncated: page.isTruncated,
             // `nil` maps to `nil`, so the key is omitted rather than encoded as a zero rect.
-            viewport: page.viewport.map(ViewportPayload.init)
+            viewport: page.viewport.map(ViewportPayload.init),
+            challenge: page.challenge.map(ChallengePayload.init)
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -979,6 +980,9 @@ public enum BrowserSnapshot {
         /// intersection only; this rect is what makes a clipped element diagnosable without a screenshot,
         /// and it does not widen that claim.
         var viewport: ViewportPayload?
+        /// Present when an empty read's page text names a challenge or refusal. Absent means no
+        /// evidence — not "loaded": a still-loading page also has no elements (`FIELD-NOTES-16.md` §9).
+        var challenge: ChallengePayload?
     }
 
     private struct ElementHandlePayload: Encodable {

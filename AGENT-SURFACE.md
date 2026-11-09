@@ -284,10 +284,14 @@ pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiatio
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 The whole list is **69,864 bytes** with `title` and `annotations` on every tool, measured on the wire
 =======
 The whole list is **68,511 bytes** with `title` and `annotations` on every tool, measured on the wire
 >>>>>>> feat/set-field-commit
+=======
+The whole list is **68,284 bytes** with `title` and `annotations` on every tool, measured on the wire
+>>>>>>> feat/element-challenge-guidance
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
