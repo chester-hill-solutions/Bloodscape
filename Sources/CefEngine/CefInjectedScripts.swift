@@ -1341,7 +1341,9 @@ enum CefInjectedScripts {
         """
     }
 
-    static func fieldWriteScript(nonce: String, selector: String, value: String) -> String {        """
+    static func fieldWriteScript(
+        nonce: String, selector: String, value: String, commit: Bool = false
+    ) -> String {        """
         (function () {
           try {
             var wanted = \(jsStringLiteral(selector));
@@ -1451,6 +1453,11 @@ enum CefInjectedScripts {
                 };
                 fire('input');
                 fire('change');
+                // `commit` is for forms that validate on **blur**, not on change: their validity flag
+                // is only ever set by the blur handler, so a write that never blurs can never become
+                // valid (`FIELD-NOTES-16.md` §5). Dispatched after `change` and before the read-back,
+                // so `verified` describes the state a focused person's tab-away would have produced.
+                if (\(commit ? "true" : "false")) fire('blur');
 
                 var actual;
                 if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {

@@ -420,6 +420,28 @@ struct AgentPageActionTests {
         }
     }
 
+    /// `FIELD-NOTES-16.md` §5: `commit` must reach the engine as a blur request, not be dropped at
+    /// the controller. A backend that cannot blur refuses instead of reporting a clean write.
+    @Test("set_field with commit asks the engine to blur")
+    func setFieldCommitReachesTheEngine() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.fieldWriteReport = EngineFieldWriteReport(
+            status: .written, selector: "#zip", tag: "input", type: "text",
+            events: ["input", "change", "blur"], verified: true
+        )
+
+        _ = try await harness.controller.agentSetField(
+            itemID: harness.agentTab, frameID: nil, selector: "#zip",
+            value: "H0H 0H0", commit: true, timeout: .seconds(1)
+        )
+
+        #expect(tab.requestedFieldCommits.count == 1)
+        #expect(tab.requestedFieldCommits.first?.commit == true)
+        #expect(tab.requestedFieldCommits.first?.selector == "#zip")
+    }
+
     @Test("a named key with a modifier is delivered, and an unknown modifier is refused")
     func namedKeyModifiersAndRefusal() async throws {
         let harness = makeController()

@@ -482,12 +482,25 @@ final class CefEngineTab: EngineTab {
     }
 
     func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
+        await setField(
+            frameID: frameID, selector: selector, value: value, commit: false, timeout: timeout
+        )
+    }
+
+    func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         let nonce = UUID().uuidString
         CefFieldWriteRelay.shared.expect(nonce, from: id)
         nativeInterruptions[nonce] = { CefFieldWriteRelay.shared.abandon(nonce) }
         defer { nativeInterruptions[nonce] = nil }
-        evaluateJavaScript(CefInjectedScripts.fieldWriteScript(nonce: nonce, selector: selector, value: value), frameID: frameID)
+        evaluateJavaScript(
+            CefInjectedScripts.fieldWriteScript(
+                nonce: nonce, selector: selector, value: value, commit: commit
+            ),
+            frameID: frameID
+        )
         return await CefFieldWriteRelay.shared.wait(for: nonce, timeout: timeout)
     }
 

@@ -5625,6 +5625,20 @@ extension BrowserController: AgentPageActing {
         value: String,
         timeout: Duration
     ) async throws -> AgentPageFieldWrite {
+        try await agentSetField(
+            itemID: itemID, frameID: frameID, selector: selector, value: value,
+            commit: false, timeout: timeout
+        )
+    }
+
+    public func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        commit: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
         let tab = try agentActableTab(itemID)
         if let frameID, let frames = tab.requestFrames(),
            !frames.contains(where: { $0.id == frameID }) {
@@ -5636,7 +5650,7 @@ extension BrowserController: AgentPageActing {
         }
         let documentVersion = tab.documentVersion
         guard let report = await tab.setField(
-            frameID: frameID, selector: selector, value: value, timeout: timeout
+            frameID: frameID, selector: selector, value: value, commit: commit, timeout: timeout
         ) else {
             try validateAgentOperation(itemID: itemID, writing: true)
             throw AgentPageActionError.timedOut(itemID)
