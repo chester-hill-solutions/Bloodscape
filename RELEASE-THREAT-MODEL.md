@@ -105,27 +105,23 @@ contain). It reads the current mode from the workspace and applies the next thro
 `agentSetPaneWidth` action as the explicit verb; it adds no endpoint, file or authority beyond
 `act:tabs(own)`.
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-`scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
+<`scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
 reports the element's re-derived box, whether its centre is in the tab viewport, and that document's
 own scroll offsets. It is the same reach as `scroll` — `act:page` — and adds no endpoint, file,
 entitlement or authority; the re-derivation writes no node and returns only what the page already
 reports. `scroll` itself now includes that document scroll read in its result, likewise under
 `act:page`.
-=======
+
 `check` sets one checkbox or radio's boolean state through the same fixed scripted
 `input`/`change` write as `set_field`, guarded so a selector matching anything but a checkbox
 or radio is refused **before** any mutation. It adds no endpoint, file, entitlement or authority
 beyond `act:page`, and its payload carries the selector plus the read-back state — never a value
 the page did not author.
->>>>>>> feat/check-verb
-=======
+
 `get_console` reads the tab's own console messages from a per-tab ring capped at 200 messages and
 64 KiB, each message at 2 KiB, cleared when a new document starts loading. It adds no endpoint, file
 or entitlement, and maps to `read:page`. The messages are page content — page-authored, flagged
 `returnsPageContent`, and never treated as instructions.
->>>>>>> feat/get-console
 
 `upload_file` puts a file the person placed in `<support>/agent-uploads` into an
 `<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:

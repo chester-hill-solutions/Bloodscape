@@ -283,19 +283,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-The whole list is **69,864 bytes** with `title` and `annotations` on every tool, measured on the wire
-=======
-The whole list is **68,511 bytes** with `title` and `annotations` on every tool, measured on the wire
->>>>>>> feat/set-field-commit
-=======
-The whole list is **68,284 bytes** with `title` and `annotations` on every tool, measured on the wire
->>>>>>> feat/element-challenge-guidance
-=======
-The whole list is **73,256 bytes** with `title` and `annotations` on every tool, measured on the wire
->>>>>>> feat/get-console
+<The whole list is **73,256 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 75,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -1025,6 +1013,37 @@ are policy, not mechanics:
   agent that crashes or never says it is done leaves its tabs in `unclaimed`. Idle reclamation would
   need exemptions for a running script, a waited-on person and an in-progress recording, none of
   which the surface can identify today, so it is deliberately not implemented rather than guessed.
+
+### Concurrency model, stated once
+
+A second in-flight writer is **queued on its own session, concurrent with other sessions** — and the
+two axes must not be confused, because `#73` conflated them:
+
+* **Across sessions, calls are interleaved.** Each stdio session keeps its own ordering (one
+  channel, one thread, in order — responses never reorder within a session), but sessions do not
+  share a dispatch queue. A page read that blocks its connection thread for up to 5 s, or a
+  `wait_for_navigation` up to its budget, blocks only its own session. Two builds on two tabs
+  therefore run at once rather than serializing, and a third in-flight build is not starved by
+  the longest read. The model is main-actor state plus lock-guarded tables (registry, audit,
+  journal, broadcaster), so the parallelism is real and the ordering that matters — per-session
+  and per-tab — is untouched.
+* **Within a tab, there is one writer.** The second axis is `TabAuthority` above: only the owning
+  (or lent) session may write a tab. That is not a queue; it is a refusal, and it is named —
+  `other-session` in `get_cooperation` / `authority`, `foreign_item` on a write, rechecked on
+  every action. A caller that wants to wait must poll `get_cooperation` for `can_write`; there is
+  no hidden wait that a timeout budget could mistake for slowness.
+* **Timeout budgets therefore do not depend on another session's load** through our queue.
+  A `timed_out` failure means the *page* did not answer within its budget (5 s for most reads,
+  10 s for a table walk, 20 s for a full-page capture) while other sessions ran concurrently on
+  their own threads. It is `retryable: true` precisely because a loaded page answers in
+  milliseconds and a loading one needs another attempt or a reload. A `foreign_item` refusal is
+  `retryable: false` — no retry changes whose tab it is.
+
+What this does *not* promise: the main actor and CEF's message loop are still shared, so a wedged
+renderer wedges every session's main hop (that is `#69`, a health signal, not a queue), and the
+Agent profile and space are still shared across acting sessions (per-session spaces are the next
+slice, not this one). The claim here is narrower and is the one `#73` asked for: interleave across
+sessions, refuse within a tab, and say which is which.
 
 ### The read-only observer socket
 

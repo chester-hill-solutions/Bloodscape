@@ -300,6 +300,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
             var line = "\(name), pid \(client.peerPid.map(String.init) ?? "unknown")"
             line += ", connected \(AgentStatus.displayDate(client.connectedAt))"
             line += " (\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
+            line += ", \(AgentStatus.idleDescription(lastRequestAt: client.lastRequestAt, connectedAt: client.connectedAt, to: now))"
             if let last = client.lastRequestAt {
                 line += "; last request \(AgentStatus.displayDate(last))"
             }

@@ -231,6 +231,44 @@ final class UnixSocketChannelTests: XCTestCase {
         XCTAssertTrue(true, "second close returned without incident")
     }
 
+    // MARK: Concurrency
+
+    /// A handler that blocks on one connection must not block another: each connection gets its
+    /// own serial queue. This is the transport half of `#73` — two tabs driven at once failed
+    /// together because every session's `blockingMainActorRead` (a page read waits up to 5 s)
+    /// ran on the one shared listener queue. Per-connection queues keep one channel's order
+    /// while letting different channels interleave, exactly as the tier-2 HTTP path already does.
+    func testABlockingHandlerOnOneConnectionDoesNotBlockAnother() throws {
+        let path = temporaryPath()
+        let queue = DispatchQueue(label: "crab.test.uds.concurrent")
+        let fast = expectation(description: "second connection served while first is blocked")
+        let slow = expectation(description: "blocked connection eventually served")
+        let entered = expectation(description: "blocking handler entered")
+
+        let listener = try UnixSocketListener(path: path, queue: queue) { channel in
+            channel.onLine = { line in
+                if line.contains("\"slow\"") {
+                    entered.fulfill()
+                    Thread.sleep(forTimeInterval: 1.5)
+                    slow.fulfill()
+                } else {
+                    fast.fulfill()
+                }
+            }
+        }
+        listener.start()
+        defer { listener.stop() }
+
+        let blockingClient = try UnixSocketListener.connect(path: path, queue: queue)
+        let fastClient = try UnixSocketListener.connect(path: path, queue: queue)
+        blockingClient.send(#"{"slow":true}"#)
+        wait(for: [entered], timeout: 5)
+        fastClient.send(#"{"fast":true}"#)
+
+        wait(for: [fast], timeout: 1, enforceOrder: false)
+        wait(for: [slow], timeout: 5)
+    }
+
     // MARK: Path validation
 
     /// `sockaddr_un.sun_path` is 104 bytes on Darwin. Truncating would bind a *different* path than

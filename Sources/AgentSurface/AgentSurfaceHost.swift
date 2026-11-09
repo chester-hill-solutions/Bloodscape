@@ -431,6 +431,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// replaced by a store the app did not choose.
     private let secretStore: (any SecretStore)?
     private let identity: MCPServer.Identity
+    /// Accept + person-turn delivery only. Tool dispatch does *not* run here: every stdio
+    /// connection gets its own serial queue in `UnixSocketListener.acceptOne`, so a call that
+    /// blocks its thread waiting on the main actor (a page read, a navigation wait) blocks only
+    /// its own session. Sharing this queue across connections serialized all sessions behind the
+    /// longest in-flight call — the starvation `#73` reports. Per-session ordering is what the
+    /// protocol needs; cross-session concurrency is what lets two tabs be driven at once.
     private let queue = DispatchQueue(label: "crab.agent-surface")
     /// History replay has its own queue rather than sharing the global utility pool: the replay is
     /// deliberately off the handshake's path, but it is still a bounded read whose result the person

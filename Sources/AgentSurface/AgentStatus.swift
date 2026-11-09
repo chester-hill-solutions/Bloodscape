@@ -543,6 +543,26 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         return formatter.string(from: date)
     }
 
+    /// Idle time since the last request, or since connect when no request has arrived. Reuses
+    /// `ageDescription` so a report reads one vocabulary; `#71` asked for last-activity to be
+    /// surfaced so a reclaim choice names the idle holder rather than being a pid lottery.
+    public static func idleDescription(
+        lastRequestAt: Date?, connectedAt: Date, to now: Date = Date()
+    ) -> String {
+        let baseline = max(connectedAt, lastRequestAt ?? connectedAt)
+        let seconds = max(0, Int(now.timeIntervalSince(baseline)))
+        if seconds < 5 { return "idle just now" }
+        if seconds < 60 { return "idle \(seconds)s" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "idle \(minutes)m" }
+        let hours = minutes / 60
+        if hours < 48 {
+            let remainder = minutes % 60
+            return remainder == 0 ? "idle \(hours)h" : "idle \(hours)h \(remainder)m"
+        }
+        return "idle \(hours / 24)d"
+    }
+
     // MARK: Refusal and reclaim
 
     /// The message a client should see when the writer socket is **truly full** — every harness
@@ -574,6 +594,7 @@ public struct AgentStatus: Codable, Sendable, Equatable {
             let pidText = client.peerPid.map { "pid \($0)" } ?? "pid unknown"
             var detail = "  \(name), \(pidText), connected \(AgentStatus.displayDate(client.connectedAt))"
                 + " (\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
+            detail += ", \(AgentStatus.idleDescription(lastRequestAt: client.lastRequestAt, connectedAt: client.connectedAt, to: now))"
             if let last = client.lastRequestAt {
                 detail += "; last request \(AgentStatus.displayDate(last))"
             }
