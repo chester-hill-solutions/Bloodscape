@@ -654,9 +654,15 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"key":{"type":"string","description":"A named key or one printable character."},"modifiers":{"type":"string","description":"Optional comma-separated modifiers: cmd, shift, option, control. Aliases command/alt/ctrl are accepted."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","key"]}"#,
             returnsPageContent: true),
         ToolDescriptor(name: "scroll", title: "Scroll a tab",
-            summary: "Deliver a bounded scroll to an agent-owned or explicitly shared tab. Positive delta_y scrolls down. Read the page again to observe the result.",
+            summary: "Deliver a bounded wheel scroll to an agent-owned or explicitly shared tab. Positive delta_y scrolls down. The result reports the top document's scroll offsets afterwards, so a scroll that moved nothing is visible; an inner scroller can move without changing them. To reach a specific element, prefer scroll_into_view.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"delta_x":{"type":"number","minimum":-5000,"maximum":5000,"default":0},"delta_y":{"type":"number","minimum":-5000,"maximum":5000,"default":0}},"required":["tab_id"]}"#,
             returnsPageContent: false),
+        ToolDescriptor(name: "scroll_into_view", title: "Scroll an element into view",
+            summary: "Ask the document that owns an element handle to scroll it into view, then report the box it ended at, whether its centre is in the tab viewport, and that document's scroll position. Use it instead of guessing deltas when the target is below the fold or in a frame: a wheel event can be absorbed by a scroller that moves nothing the caller sees. The handle is re-derived to perform the scroll, so a stale handle is refused.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string","description":"The element's eh_* handle from a fresh element read."}},"required":["tab_id","handle"]}"#,
+            // The role, the handle and the resulting box are the page's own, so the result is page
+            // content even though the scroll itself was ours.
+            returnsPageContent: true),
 
         // Point addressing, acting half. Every other acting verb needs the page to offer an *element*
         // address — a handle on a link, button or field. A canvas application offers none, so without
@@ -1163,6 +1169,15 @@ public enum ToolCatalog {
 
         case "fill", "press_key", "scroll":
             return validatePageAction(tool, arguments)
+
+        case "scroll_into_view":
+            // Two ids and nothing else: the scroll is addressed at the element, not at a delta, so
+            // there is no bounded number for the caller to get wrong here.
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { tabID in
+                    requireID("handle", arguments["handle"], prefixes: [elementHandlePrefix])
+                        .map { handle in ["tab_id": tabID, "handle": handle] }
+                }
 
         case "fill_secret":
             return validateFillSecret(arguments)

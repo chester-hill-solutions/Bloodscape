@@ -381,6 +381,10 @@ extension PolicyEngine {
         "upload_file": .uploadFile,
         "press_key": .actPage,
         "scroll": .actPage,
+        // Same reach as `scroll`: it moves the page's own viewport, and the re-derivation behind it
+        // changes no node. It is `act:page` because a page that moves under a person is an action,
+        // not a read, even when the caller only wanted to see something.
+        "scroll_into_view": .actPage,
         // Point addressing. `element_at_point` is a read — it observes what the page renders at a
         // coordinate and acts on nothing. `click_at` is the acting counterpart, and it is the only
         // verb that can drive a surface with no addressable controls, so it takes exactly the same

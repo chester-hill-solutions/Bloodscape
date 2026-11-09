@@ -2398,8 +2398,29 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 try await actor.agentScroll(itemID: SidebarItemID(rawValue: raw), deltaX: x, deltaY: y)
             }
             result = ToolResult(tool: name, provenance: .appState,
-                data: Self.encode(ScrollToolPayload(tabID: raw, deltaX: scroll.deltaX, deltaY: scroll.deltaY)),
-                note: "Scroll input delivered. Read the page again to observe the result.")
+                data: Self.encode(ScrollToolPayload(
+                    tabID: raw, deltaX: scroll.deltaX, deltaY: scroll.deltaY, scroll: scroll.position
+                )),
+                note: scroll.position == nil
+                    ? "Scroll input delivered. This backend cannot report a scroll position, so read the page again to observe the result."
+                    : "Scroll input delivered, and `scroll` is the top document's own offsets afterwards. A value that did not move means the wheel was absorbed elsewhere — an inner scroll container, or a frame. For one specific element, use scroll_into_view.")
+
+        case "scroll_into_view":
+            guard let raw = arguments["tab_id"], let handle = arguments["handle"] else {
+                throw ToolArgumentError.missing("tab_id or handle")
+            }
+            guard let actor = pageActor else { throw ToolCallError.stateUnavailable }
+            let scrolled = try blockingMainActorRead {
+                try await actor.agentScrollIntoView(
+                    itemID: SidebarItemID(rawValue: raw), handle: handle
+                )
+            }
+            result = ToolResult(
+                tool: name,
+                provenance: .pageContent,
+                data: Self.encode(ScrollIntoViewPayload(tabID: raw, result: scrolled)),
+                note: "Asked the element's own document to scroll it into view. The box was measured afterwards, with any frame offset composed into the tab viewport, so it is the space a click uses; `in_viewport` judges its centre against the tab viewport and is absent when this backend cannot measure it. `scroll` is the reporting document's own window offsets, so an inner scroll container can move without changing them. The role and box are the page's own: the element is now in view, not necessarily clickable."
+            )
 
         case "element_at_point":
             guard let raw = arguments["tab_id"], let x = arguments["x"].flatMap(Double.init),
@@ -4909,9 +4930,53 @@ private struct ScrollToolPayload: Encodable {
     var tabID: String
     var deltaX: Double
     var deltaY: Double
+    /// The top document's own scroll after the event, when the backend can report it. Omitted rather
+    /// than sent as zeros when it cannot: zero is a real position.
+    var scroll: EngineScrollPosition?
 
     enum CodingKeys: String, CodingKey {
-        case tabID = "tab_id", deltaX = "delta_x", deltaY = "delta_y"
+        case tabID = "tab_id", deltaX = "delta_x", deltaY = "delta_y", scroll
+    }
+}
+
+/// What `scroll_into_view` observed after the page scrolled the element.
+///
+/// The box is re-derived *after* the scroll and has its frame offset composed in, so `x`/`y` are in
+/// the tab viewport's space, the same one `click_at` takes. `in_viewport` is optional because a
+/// backend that cannot measure its viewport must not report `false` — that would say the element is
+/// still off screen when the truth is that the question could not be answered.
+private struct ScrollIntoViewPayload: Encodable {
+    struct Box: Encodable {
+        var x: Double
+        var y: Double
+        var width: Double
+        var height: Double
+    }
+
+    var tabID: String
+    var handle: String
+    var role: String
+    var box: Box
+    var inViewport: Bool?
+    var frameID: String?
+    var scroll: EngineScrollPosition?
+
+    init(tabID: String, result: AgentPageScrollIntoView) {
+        self.tabID = tabID
+        self.handle = result.handle
+        self.role = result.role
+        self.box = Box(
+            x: result.box.x, y: result.box.y, width: result.box.width, height: result.box.height
+        )
+        self.inViewport = result.isInViewport
+        self.frameID = result.frameID
+        self.scroll = result.position
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case tabID = "tab_id", handle, role, box, scroll
+        case inViewport = "in_viewport"
+        case frameID = "frame_id"
     }
 }
 

@@ -192,6 +192,17 @@ public protocol AgentPageActing: AnyObject {
         itemID: SidebarItemID, handle: String, key: String, modifiers: String
     ) async throws -> AgentPageClick
     func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll
+
+    /// Scrolls the element a handle addresses into the viewport, and reports where it ended.
+    ///
+    /// `agentScroll` delivers a wheel event into the browser's input target; on a long page whose
+    /// target sits in a frame or an inner scroll container, that event can be absorbed by a scroller
+    /// that moves nothing the caller can see (`FIELD-NOTES-16.md` §3). This verb asks the **element's
+    /// own document** to run `scrollIntoView`, so the scroll is addressed at the node rather than
+    /// guessed from a wheel. The handle is re-derived in the same call, so the reported box is the
+    /// position the element actually holds afterwards — the evidence a click can then rely on.
+    func agentScrollIntoView(itemID: SidebarItemID, handle: String) async throws -> AgentPageScrollIntoView
+
     /// Clicks the element a handle addresses, re-deriving its box immediately before the click.
     ///
     /// The re-derivation is the correctness step, not an optimisation: the box the read reported may be
@@ -289,7 +300,52 @@ extension AgentPageActing {
 public struct AgentPageScroll: Sendable, Equatable {
     public var deltaX: Double
     public var deltaY: Double
-    public init(deltaX: Double, deltaY: Double) { self.deltaX = deltaX; self.deltaY = deltaY }
+    /// Where the document's own scroll is **after** the wheel was delivered, when the backend could
+    /// measure it. `nil` means the backend has no scroll read, not that the document is at zero —
+    /// `0` is a real position and must not be invented.
+    public var position: EngineScrollPosition?
+
+    public init(deltaX: Double, deltaY: Double, position: EngineScrollPosition? = nil) {
+        self.deltaX = deltaX
+        self.deltaY = deltaY
+        self.position = position
+    }
+}
+
+/// What `agentScrollIntoView` observed after asking the page to scroll a handle into view.
+///
+/// The box is the element's **re-derived** viewport rectangle after the scroll, composed with its
+/// frame offset when the handle belongs to a frame — the same space a click uses. `isInViewport`
+/// judges the box's centre against the tab viewport, so a scroll that moved a document but left the
+/// element off screen is distinguishable from one that succeeded. `position` is the scroll read of
+/// the document that owns the element, when the backend can report one.
+public struct AgentPageScrollIntoView: Sendable, Equatable {
+    public var handle: String
+    public var role: String
+    public var box: EngineElementHandles.Box
+    /// Whether the element's centre is inside the tab viewport after the scroll. `nil` when the
+    /// backend cannot measure its viewport — a different claim from `false`, which says it did and
+    /// the element is still outside.
+    public var isInViewport: Bool?
+    /// The frame that owns the handle; `nil` for the top document.
+    public var frameID: String?
+    public var position: EngineScrollPosition?
+
+    public init(
+        handle: String,
+        role: String,
+        box: EngineElementHandles.Box,
+        isInViewport: Bool?,
+        frameID: String? = nil,
+        position: EngineScrollPosition? = nil
+    ) {
+        self.handle = handle
+        self.role = role
+        self.box = box
+        self.isInViewport = isInViewport
+        self.frameID = frameID
+        self.position = position
+    }
 }
 
 public extension AgentPageActing {
@@ -308,6 +364,13 @@ public extension AgentPageActing {
         return try await agentPressKey(itemID: itemID, handle: handle, key: key)
     }
     func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll {
+        throw AgentPageActionError.unsupported
+    }
+    /// Default: **this backend cannot scroll an element into view**, and says so rather than
+    /// reporting a position it never measured.
+    func agentScrollIntoView(
+        itemID: SidebarItemID, handle: String
+    ) async throws -> AgentPageScrollIntoView {
         throw AgentPageActionError.unsupported
     }
     /// Default: **this backend cannot send input at a point**, and says so.

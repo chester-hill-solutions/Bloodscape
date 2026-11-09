@@ -377,6 +377,14 @@ extension WindowRegistry: AgentPageActing {
             .agentScroll(itemID: itemID, deltaX: deltaX, deltaY: deltaY)
     }
 
+    public func agentScrollIntoView(
+        itemID: SidebarItemID,
+        handle: String
+    ) async throws -> AgentPageScrollIntoView {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentScrollIntoView(itemID: itemID, handle: handle)
+    }
+
     public func agentClick(
         itemID: SidebarItemID,
         handle: String,

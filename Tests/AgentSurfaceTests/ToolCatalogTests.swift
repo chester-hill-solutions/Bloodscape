@@ -389,8 +389,8 @@ final class ToolCatalogTests: XCTestCase {
             "46 core tools are declared (12 read-only + 34 acting, including the run executor, read_table and grep_page)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 62,
-            "62 tools are served; the run executor, read_table, grep_page, upload_file and cycle_pane_width are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 63,
+            "63 tools are served; the run executor, read_table, grep_page, upload_file, cycle_pane_width and scroll_into_view are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -1474,6 +1474,23 @@ final class ToolCatalogTests: XCTestCase {
         XCTAssertEqual(
             ToolCatalog.validate("cycle_pane_width", arguments: [:]),
             .failure(.missing("tab_id"))
+        )
+    }
+
+    func testScrollIntoViewTakesATabAndAHandle() {
+        XCTAssertEqual(
+            ToolCatalog.validate("scroll_into_view", arguments: ["tab_id": "si_1", "handle": "eh_1"]),
+            .success(["tab_id": "si_1", "handle": "eh_1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("scroll_into_view", arguments: ["tab_id": "si_1"]),
+            .failure(.missing("handle"))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "scroll_into_view", arguments: ["tab_id": "si_1", "handle": "not-a-handle"]
+            ),
+            .failure(.notAnID("handle", "not-a-handle"))
         )
     }
 }

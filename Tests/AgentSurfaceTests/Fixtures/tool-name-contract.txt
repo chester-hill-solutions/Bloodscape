@@ -47,6 +47,7 @@ restore_last_closed
 run
 screenshot
 scroll
+scroll_into_view
 search_history
 select_option
 select_page_session
