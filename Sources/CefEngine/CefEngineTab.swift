@@ -689,6 +689,23 @@ final class CefEngineTab: EngineTab {
 
     /// CSS-pixel point addressing. The engine owns the one place that converts: everything above this
     /// seam speaks the page's CSS pixels, and `sendClick(at:)` below speaks the view's native space.
+    /// The tab view's size in native content-view points. A frame's element box is composed with
+    /// its frame offset into this same space, so one bound answers "is the point on screen?" for
+    /// both a top-document element and one inside an iframe.
+    var viewportSize: EngineViewport? {
+        guard view.bounds.width > 0, view.bounds.height > 0 else { return nil }
+        return EngineViewport(width: view.bounds.width, height: view.bounds.height)
+    }
+
+    var cssViewportSize: EngineViewport? {
+        guard let coordinates = viewportCoordinates,
+              view.bounds.width > 0, view.bounds.height > 0 else { return nil }
+        return EngineViewport(
+            width: view.bounds.width / coordinates.scale,
+            height: view.bounds.height / coordinates.scale
+        )
+    }
+
     func sendClick(cssPoint: EnginePoint, clickCount: Int) -> Bool {
         // No view is consulted: input travels over CEF's own dispatcher as CSS pixels, so rendering is
         // irrelevant. Whether the event is accepted depends on the programmatic-input session, and the

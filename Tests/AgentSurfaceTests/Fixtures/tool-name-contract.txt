@@ -4,6 +4,7 @@ cancel_surface
 capabilities
 click
 click_at
+cycle_pane_width
 close_split
 close_tab
 element_at_point

@@ -99,6 +99,11 @@ It maps to `read:sidebar` and resolves only the calling transport's file — nev
 and never the audit log. Its payload can carry page text the call already read, so it is flagged
 `returnsPageContent` and a caller must treat previews as data.
 
+`cycle_pane_width` advances a pane through the four presets (contain → 1024 → 1280 → 1440 →
+contain). It reads the current mode from the workspace and applies the next through the same
+`agentSetPaneWidth` action as the explicit verb; it adds no endpoint, file or authority beyond
+`act:tabs(own)`.
+
 `upload_file` puts a file the person placed in `<support>/agent-uploads` into an
 `<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:
 the normal path is `request_permission`, a person's decision. The tool accepts a **plain file name**,
@@ -106,7 +111,7 @@ never a path; it refuses symlinks, directories and names with a separator, reads
 reports the name, size and MIME type — never the bytes and never the local path to the page. The
 native chooser remains person-owned.
 
-Tool count: 61
+Tool count: 62
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -242,6 +247,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `set_field`
 - `select_option`
 - `set_pane_width`
+- `cycle_pane_width`
 - `set_zoom`
 - `stop`
 - `submit_work`

@@ -337,6 +337,7 @@ final class PolicyEngineTests: XCTestCase {
         "go_forward": .actTabsOwn,
         "set_zoom": .actTabsOwn,
         "set_pane_width": .actTabsOwn,
+        "cycle_pane_width": .actTabsOwn,
         "restore_last_closed": .actTabsOwn,
         "get_page_text": .readPage,
         // Pixels are the same reach as text: the page's own rendering, handed back instead of

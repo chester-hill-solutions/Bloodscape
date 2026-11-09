@@ -116,6 +116,13 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
     case fieldTooLarge(Int)
     /// A frame id no longer exists in this tab. Never a silent fallback to the top document.
     case noSuchFrame(String)
+    /// The target's centre is outside the browser viewport, so no input was dispatched.
+    ///
+    /// This is the refusal `FIELD-NOTES-16.md` §1 asks for: a document-coordinate box can be
+    /// hundreds of pixels below the viewport, and sending a click at it used to report `delivered`
+    /// with no change. The coordinates and the viewport are named so a caller can scroll or widen
+    /// the pane and try again.
+    case outsideViewport(x: Double, y: Double, width: Double, height: Double)
 
     public var description: String {
         switch self {
@@ -148,6 +155,8 @@ public enum AgentPageActionError: Error, Equatable, Sendable, CustomStringConver
             "The value is over the \(limit)-byte write limit."
         case .noSuchFrame(let frameID):
             "No frame with id \(frameID) in this tab any more. Call list_frames to read the current frames; a navigation replaces ids."
+        case .outsideViewport(let x, let y, let width, let height):
+            "The target is at (\(Int(x)), \(Int(y))), outside the \(Int(width))×\(Int(height)) viewport. Nothing was dispatched. Scroll it into view or use cycle_pane_width to try contain → 1024 → 1280 → 1440, then read the page again."
         }
     }
 }

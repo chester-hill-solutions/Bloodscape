@@ -476,6 +476,7 @@ struct RunToolTests {
         "stop": ["tab_id": "si_1"], "go_back": ["tab_id": "si_1"], "go_forward": ["tab_id": "si_1"],
         "set_zoom": ["tab_id": "si_1", "level": "1"],
         "set_pane_width": ["tab_id": "si_1", "width": "1280"],
+        "cycle_pane_width": ["tab_id": "si_1"],
         "restore_last_closed": [:],
         // the person-facing verbs
         "ask_user": ["question": "Proceed?"],
@@ -518,7 +519,7 @@ struct RunToolTests {
             Set(stepTools) == Set(happyPathArguments.keys),
             "the happy-path table must cover every step tool, or the enumeration silently skips one"
         )
-        #expect(stepTools.count == 60, "the whole catalogue, minus run itself, is enumerated")
+        #expect(stepTools.count == 61, "the whole catalogue, minus run itself, is enumerated")
 
         for name in stepTools {
             let arguments = try #require(happyPathArguments[name])

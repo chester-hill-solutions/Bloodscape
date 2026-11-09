@@ -108,6 +108,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "go_forward": "agentGoForward",
             "set_zoom": "agentSetZoom",
             "set_pane_width": "agentSetPaneWidth",
+            "cycle_pane_width": "agentSetPaneWidth",
             "restore_last_closed": "agentRestoreLastClosed",
         ]
 

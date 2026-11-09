@@ -398,7 +398,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "click",
             title: "Click an element",
-            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. \(actionabilityGuarantee) The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
+            summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. \(actionabilityGuarantee) A target whose centre is outside the tab's viewport is refused with its coordinates, never dispatched into empty space. The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to act on: its durable `si_*` id (preferred) or a live `tb_*` handle. It must be a tab this session opened; it may be in the offscreen host, and the app need not be frontmost — input is delivered through the engine to the tab's browser."},"handle":{"type":"string","description":"The element to click, by the `eh_*` handle get_element_handles reported. Handles are stable only while the page's DOM is unchanged."},"click_count":{"type":"integer","minimum":1,"maximum":2,"default":1,"description":"1 for a single click, 2 for a double click."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle"]}"#,
             // The result echoes the page's own handle and the element's role as re-derived at click time,
             // so a mis-click is diagnosable — and both are page-authored, which is why this is flagged.
@@ -509,6 +509,10 @@ public enum ToolCatalog {
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."},"width":{"type":"string","enum":["contain","1024","1280","1440"],"description":"contain fits the pane; 1024/1280/1440 render a fixed viewport width and let the pane scroll horizontally."},"width_px":{"type":"integer","minimum":320,"maximum":2400,"description":"An exact viewport width in points, rendered instead of the preset. Absent means the preset governs; choosing a preset later drops the override. Refused outside 320–2400, not clamped."}},"required":["tab_id","width"]}"#,
             returnsPageContent: false
         ),
+        ToolDescriptor(name: "cycle_pane_width", title: "Cycle pane width",
+            summary: "Advance the pane showing a tab through contain → 1024 → 1280 → 1440 → contain. Use it when a page renders a collapsed layout at a narrow width and controls do not behave; the result names the mode now in effect. Any custom width_px override is dropped.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"A tab in this session's own space, addressed by durable `si_*` id or live `tb_*` handle."}},"required":["tab_id"]}"#,
+            returnsPageContent: false),
         ToolDescriptor(
             name: "restore_last_closed",
             title: "Restore last closed tab",
@@ -1226,6 +1230,10 @@ public enum ToolCatalog {
 
         case "set_pane_width":
             return validateSetPaneWidth(arguments)
+
+        case "cycle_pane_width":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .map { id in ["tab_id": id] }
 
         case "ask_user":
             return requireString("question", arguments["question"])
