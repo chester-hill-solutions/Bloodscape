@@ -194,13 +194,20 @@ allowlist — never arbitrary prefs).
 **Built so far.** The catalogue above is the first cut, not a promise that every name is served. This
 pass added a navigation/view batch, all gated by `act:tabs(own)`: `reload`, `stop`, `go_back`,
 `go_forward`, `set_zoom` (an explicit level, 0 = 100%), `set_pane_width`
-(`contain|1024|1280|1440`, own-space panes only), and `restore_last_closed` (only tabs this session
-closed). `get_tab` now carries the live engine half — `is_loading`, `can_go_back`, `can_go_forward`,
+(`contain|1024|1280|1440`, own-space panes only), `cycle_pane_width` (the same four presets in one
+call, dropping a custom override), and `restore_last_closed` (only tabs this session closed). `get_tab` now carries the live engine half — `is_loading`, `can_go_back`, `can_go_forward`,
 `progress`, `zoom_factor`, `is_muted`, `failure`, and `unresponsive` (with
 `last_page_read_timed_out_at`) — and every pane payload carries `item_id` and `width_mode`, so "what
 is that pane showing, and at what width" is answerable without a guess. `unresponsive` is set when a
 page read actually timed out, so a wedged renderer that still reports `is_loading: false` is not
 presented as healthy; a later successful read clears it.
+
+**A narrow viewport says so, and offers the cycle.** A pane can be 158 px wide, where a page renders
+a collapsed layout and a control that looks present does nothing. `get_element_handles` appends a
+note when its viewport is under 480 px and recommends `cycle_pane_width`
+(`contain → 1024 → 1280 → 1440`). A click whose composed point is outside the viewport is refused
+with `outside_viewport`, naming the point and the viewport size, and nothing is dispatched — the
+same recommendation is in that failure's hint.
 
 Navigation commands report the state **immediately after delivery**, never that a navigation finished;
 `wait_for_navigation` (or a later `get_tab`) remains the way to observe the result.
@@ -215,7 +222,7 @@ pane and the research about it in the other, built by the agent without touching
 ### The catalogue on the wire (as built, 2026-11)
 
 The list above is the design's first cut and remains a roadmap; what a client actually receives is
-`ToolCatalog.all` — **61 tools**, with `unimplemented` empty, which is the rule that keeps the
+`ToolCatalog.all` — **62 tools**, with `unimplemented` empty, which is the rule that keeps the
 catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
 are pinned by tests.
 
@@ -253,7 +260,7 @@ client on 2024-11-05 gets neither half. The revision this connection settled on 
 inferred.
 
 **What a connection is offered is part of its authority.** A read-only connection receives
-`ToolCatalog.advertised(readOnly: true)` — **28 of the 61**, with the withheld 32 being exactly the
+`ToolCatalog.advertised(readOnly: true)` — **28 of the 62**, with the withheld 32 being exactly the
 tools whose capability is mutating. The enforcement already refused those calls; advertising them
 spent a caller's context on verbs that could only fail and told a client that trusted the list that
 the session could do more than it could. `run` stays advertised, since a reader may run reads.
@@ -276,7 +283,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **67,121 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **68,130 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -311,6 +318,14 @@ a control that only becomes actionable on hover.
 
 A failure names the predicates it could not get — `hidden`, `disabled`, `covered at its centre`,
 `moving between measurements` — so a caller knows whether to scroll, wait, or pick another element.
+
+**A target outside the viewport is refused, never clicked into empty space.** The element read
+scrolls a top-document target into view when it is below the fold; the acting verbs then compose any
+frame offset and check the centre against the tab's viewport. If it is still outside — a long page
+whose iframe never reaches the screen, or a caller-chosen `click_at` point — the call fails with
+`outside_viewport`, naming the point and the viewport size, and **nothing is dispatched**. Before
+this, the click was sent at the document coordinate and returned `delivered` with no change, which
+reads exactly like a click the page ignored (`FIELD-NOTES-16.md` §1).
 
 **The detail carries no page-authored text, on purpose.** Naming the element that covers the target
 would be more useful and is refused: an error string is the one place a caller is least primed to

@@ -5771,6 +5771,14 @@ extension BrowserController: AgentPageActing {
     public func agentClickAt(itemID: SidebarItemID, point: EnginePoint,
                              clickCount: Int) async throws -> AgentPageClick {
         let tab = try agentActableTab(itemID)
+        if let viewport = tab.cssViewportSize {
+            guard point.x >= 0, point.y >= 0,
+                  point.x < viewport.width, point.y < viewport.height else {
+                throw AgentPageActionError.outsideViewport(
+                    x: point.x, y: point.y, width: viewport.width, height: viewport.height
+                )
+            }
+        }
         // The same activation every other acting verb performs. Without it CEF's dispatcher drops the
         // event (`prepareProgrammaticInput()` is false) — which is why a point click used to work only
         // as a side effect of a handle click having run first in the same tab.
@@ -6108,7 +6116,9 @@ extension BrowserController: AgentPageActing {
     ) async throws -> EngineElementBox {
         let first = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
         if let kind = first.nativeControl { throw NativeControlError.picker(kind) }
-        guard !first.isActionable else { return first }
+        guard !first.isActionable else {
+            return try Self.checkedInViewport(first, tab: tab)
+        }
         _ = tab.sendPointerMove(at: Self.centre(of: first.box))
         try await Task.sleep(for: .milliseconds(140))
         try Task.checkCancellation()
@@ -6117,7 +6127,29 @@ extension BrowserController: AgentPageActing {
         guard second.isActionable else {
             throw AgentPageActionError.notActionableDetail(Self.actionabilityDetail(second))
         }
-        return second
+        return try Self.checkedInViewport(second, tab: tab)
+    }
+
+    /// Refuses a target whose centre is outside the browser viewport, where input cannot land.
+    ///
+    /// A box is a document coordinate composed with its frame offset. On a long page, or an iframe
+    /// below the fold, the centre can be hundreds of pixels past the bottom; sending the click
+    /// anyway used to return `delivered` with no change, which reads exactly like a click the page
+    /// ignored (`FIELD-NOTES-16.md` §1). A backend that cannot measure its viewport reports `nil`
+    /// and keeps the old behaviour rather than inventing a bound.
+    private static func checkedInViewport(
+        _ element: EngineElementBox,
+        tab: any EngineTab
+    ) throws -> EngineElementBox {
+        guard let viewport = tab.viewportSize else { return element }
+        let point = centre(of: element.box)
+        guard point.x >= 0, point.y >= 0,
+              point.x < viewport.width, point.y < viewport.height else {
+            throw AgentPageActionError.outsideViewport(
+                x: point.x, y: point.y, width: viewport.width, height: viewport.height
+            )
+        }
+        return element
     }
 
     /// The preconditions that failed, in the acting vocabulary. No page-authored text: these are the

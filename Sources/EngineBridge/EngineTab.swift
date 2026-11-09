@@ -429,6 +429,14 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// see the extension.
     func sendClick(at point: EnginePoint, clickCount: Int)
 
+    /// The browser view's size in the **same native points** as an element box, or `nil` when the
+    /// backend cannot measure it. The acting verbs use it to refuse a dispatch that would land
+    /// outside the viewport instead of reporting a click that never reached the page.
+    var viewportSize: EngineViewport? { get }
+
+    /// The same viewport in the **CSS pixels** a point-addressed verb speaks.
+    var cssViewportSize: EngineViewport? { get }
+
     /// Waits for engine-local page activation before programmatic input. Callers must revalidate
     /// document identity and authority after awaiting. Other backends default to immediate readiness.
     func beginProgrammaticInput(timeout: Duration) async -> Bool
@@ -789,6 +797,11 @@ extension EngineTab {
         guard frameID == nil else { return nil }
         return await setField(selector: selector, value: value, timeout: timeout)
     }
+
+    /// Default: **this backend cannot measure its viewport**, so the acting verbs do not refuse on
+    /// a bound they do not have. A real backend overrides it.
+    public var viewportSize: EngineViewport? { nil }
+    public var cssViewportSize: EngineViewport? { nil }
 
     /// Default: **this backend cannot send input**, so the event is dropped.
     ///

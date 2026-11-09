@@ -316,6 +316,7 @@ extension PolicyEngine {
         "go_forward": .actTabsOwn,
         "set_zoom": .actTabsOwn,
         "set_pane_width": .actTabsOwn,
+        "cycle_pane_width": .actTabsOwn,
         "restore_last_closed": .actTabsOwn,
         "get_page_text": .readPage,
         // A screenshot is the same reach as the text read: the page's own rendering, returned to the

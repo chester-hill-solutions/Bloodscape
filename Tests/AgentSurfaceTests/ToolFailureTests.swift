@@ -109,8 +109,10 @@ struct ToolFailureTests {
             (.fieldRefused("password"), "fieldRefused", "field_refused", false),
             (.fieldTooLarge(4096), "fieldTooLarge", "field_too_large", false),
             (.noSuchFrame("f_1"), "noSuchFrame", "no_such_frame", false),
+            (.outsideViewport(x: 110, y: 1028, width: 1024, height: 713),
+             "outsideViewport", "outside_viewport", true),
         ]
-        #expect(table.count == 16, "16 cases; a new one moves this count — and breaks the build until classified")
+        #expect(table.count == 17, "17 cases; a new one moves this count — and breaks the build until classified")
         assertClassified(table)
     }
 

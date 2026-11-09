@@ -2083,6 +2083,12 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             // caller-derived text into a trusted channel buys nothing and invites injection-shaped
             // strings into a message that reads as ours.
             let scopeNote = arguments["selector"] == nil ? "" : "Scoped read. "
+            let widthNote: String
+            if let width = page.viewport?.width, width > 0, width < 480 {
+                widthNote = " The viewport is \(Int(width)) px wide; pages often collapse their layout at this size. Use cycle_pane_width to try contain → 1024 → 1280 → 1440."
+            } else {
+                widthNote = ""
+            }
             result = BrowserSnapshot.elementHandles(
                 tool: "get_element_handles",
                 itemID: itemID,
@@ -2090,7 +2096,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 note: (page.isTruncated
                     ? "\(scopeNote)Read the first \(maxHandles) addressable elements of this page; it had more. \(stability)"
                     : "\(scopeNote)Read the whole addressable element list. \(stability)")
-                    + " " + Self.clippingCaveat
+                    + " " + Self.clippingCaveat + widthNote
             )
 
         case "read_table":
@@ -2658,6 +2664,22 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 try $0.agentSetPaneWidth(itemID: SidebarItemID(rawValue: id), width: width, customWidth: customWidth)
             }
             result = BrowserSnapshot.paneWidth("set_pane_width", pane)
+
+        case "cycle_pane_width":
+            guard let id = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            let itemID = SidebarItemID(rawValue: id)
+            // The next preset is read from the model, then applied through the same action the
+            // explicit width uses. A preset choice drops any custom override, exactly as
+            // `set_pane_width` documents.
+            guard let space = state.workspace.spaceContaining(item: itemID),
+                  let pane = space.content.first(where: { $0.itemID == itemID }) else {
+                throw AgentActionError.notOpenInPane(itemID)
+            }
+            let next = pane.widthMode.next
+            let paneResult = try performAction {
+                try $0.agentSetPaneWidth(itemID: itemID, width: next, customWidth: nil)
+            }
+            result = BrowserSnapshot.paneWidth("cycle_pane_width", paneResult)
 
         case "restore_last_closed":
             let restored = try performAction { try $0.agentRestoreLastClosed() }
@@ -4156,6 +4178,11 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 ToolFailure(code: "no_such_frame", retryable: false,
                             hint: "Call list_frames; a navigation replaces frame ids.", target: frameID,
                             loss: ToolLoss(resource: "frame ids", extent: .total))
+            case .outsideViewport:
+                // The call can succeed after a scroll or a wider pane, so it is retryable; nothing
+                // was dispatched, which is the fact the old silent no-op hid.
+                ToolFailure(code: "outside_viewport", retryable: true,
+                            hint: "Scroll the target into view, or use cycle_pane_width to try contain → 1024 → 1280 → 1440; nothing was dispatched.")
             }
 
         case let menu as AgentActionError:

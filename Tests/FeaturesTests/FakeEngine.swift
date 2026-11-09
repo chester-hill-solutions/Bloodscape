@@ -63,6 +63,10 @@ final class FakeEngine: EngineApplication {
 /// would otherwise report back.
 @MainActor
 final class FakeEngineTab: EngineTab {
+    /// Set by a test that wants the acting verbs to enforce a viewport bound. `nil` is the default,
+    /// which keeps the fake's older "cannot measure" behaviour.
+    var viewportSize: EngineViewport?
+    var cssViewportSize: EngineViewport?
     var pageDialogState: EnginePageDialogState? = .init(dialog: nil)
     private(set) var dialogResponses: [(String, Bool, String?)] = []
     var surfaceSlots: [EngineNativeSurface] = []

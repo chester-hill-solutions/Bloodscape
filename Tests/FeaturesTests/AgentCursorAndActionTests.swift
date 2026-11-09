@@ -276,4 +276,42 @@ struct AgentCursorAndActionTests {
         #expect(harness.controller.agentCursor != nil)
         #expect(harness.recorder.actions.isEmpty)
     }
+
+    /// `FIELD-NOTES-16.md` §1: a box can be hundreds of pixels below the viewport, and the click
+    /// used to be dispatched there and reported as delivered. It must refuse instead, and a refused
+    /// action announces nothing.
+    @Test("a click whose target is outside the viewport is refused, not reported as delivered")
+    func clickOutsideViewportIsRefused() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        let tab = harness.engine.createdTabs[0]
+        tab.viewportSize = EngineViewport(width: 1024, height: 713)
+        tab.elementBoxSlots = [
+            .init(found: true, role: "button", box: .init(x: 100, y: 1018, width: 20, height: 20))
+        ]
+
+        await #expect(throws: AgentPageActionError.outsideViewport(
+            x: 110, y: 1028, width: 1024, height: 713
+        )) {
+            _ = try await harness.controller.agentClick(
+                itemID: harness.agentTab, handle: "eh_1", clickCount: 1
+            )
+        }
+        #expect(harness.recorder.actions.isEmpty, "a refused click must not be announced as completed")
+    }
+
+    @Test("click_at refuses a CSS point outside the viewport")
+    func clickAtOutsideViewportIsRefused() async throws {
+        let harness = makeController()
+        giveTheTabABrowser(harness)
+        harness.engine.createdTabs[0].cssViewportSize = EngineViewport(width: 713, height: 713)
+
+        await #expect(throws: AgentPageActionError.outsideViewport(
+            x: 720, y: 100, width: 713, height: 713
+        )) {
+            _ = try await harness.controller.agentClickAt(
+                itemID: harness.agentTab, point: EnginePoint(x: 720, y: 100), clickCount: 1
+            )
+        }
+    }
 }

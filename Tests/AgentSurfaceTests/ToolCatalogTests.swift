@@ -66,7 +66,8 @@ final class ToolCatalogTests: XCTestCase {
         "element_at_point",
         "wait_for_selector",
         "click", "type_text", "open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
-        "reload", "stop", "go_back", "go_forward", "set_zoom", "set_pane_width", "restore_last_closed",
+        "reload", "stop", "go_back", "go_forward", "set_zoom", "set_pane_width", "cycle_pane_width",
+        "restore_last_closed",
         "ask_user", "request_permission", "report_activity",
         "run",
     ]
@@ -102,6 +103,7 @@ final class ToolCatalogTests: XCTestCase {
         "go_forward": ["tab_id": "si_1"],
         "set_zoom": ["tab_id": "si_1", "level": "1"],
         "set_pane_width": ["tab_id": "si_1", "width": "1280"],
+        "cycle_pane_width": ["tab_id": "si_1"],
         "restore_last_closed": [:],
         // `options` is a **string holding a JSON array**, not a JSON array: the transport passes every
         // argument as a scalar (`MCPServer`), so the tool's wire shape has to be a string and the
@@ -383,12 +385,12 @@ final class ToolCatalogTests: XCTestCase {
     /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 45,
-            "45 core tools are declared (12 read-only + 33 acting, including the run executor, read_table and grep_page)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 46,
+            "46 core tools are declared (12 read-only + 34 acting, including the run executor, read_table and grep_page)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 61,
-            "61 tools are served; the run executor, read_table, grep_page and upload_file are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 62,
+            "62 tools are served; the run executor, read_table, grep_page, upload_file and cycle_pane_width are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -444,6 +446,7 @@ final class ToolCatalogTests: XCTestCase {
             "go_forward": ["tab_id"],
             "set_zoom": ["tab_id", "level"],
             "set_pane_width": ["tab_id", "width"],
+            "cycle_pane_width": ["tab_id"],
             "restore_last_closed": [],
             "get_page_text": ["tab_id"],
             "screenshot": ["tab_id"],
@@ -489,8 +492,8 @@ final class ToolCatalogTests: XCTestCase {
             PolicyEngine.capability(forTool: descriptor.name) == .actTabsOwn
         }
         XCTAssertEqual(
-            mutating.count, 14,
-            "this filter must actually find the fourteen tab-model verbs, or it proves nothing"
+            mutating.count, 15,
+            "this filter must actually find the fifteen tab-model verbs, or it proves nothing"
         )
         XCTAssertEqual(
             mutating.filter(\.returnsPageContent).map(\.name), [],
@@ -498,7 +501,7 @@ final class ToolCatalogTests: XCTestCase {
         )
         for name in ["open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
                      "reload", "stop", "go_back", "go_forward", "set_zoom",
-                     "set_pane_width", "restore_last_closed"] {
+                     "set_pane_width", "cycle_pane_width", "restore_last_closed"] {
             let descriptor = try actingDescriptor(name)
             XCTAssertFalse(
                 descriptor.returnsPageContent,
@@ -1460,6 +1463,17 @@ final class ToolCatalogTests: XCTestCase {
             ToolCatalog.validate("upload_file", arguments: ["tab_id": "si_1", "selector": "#file"])
                 .mapError { $0 },
             .failure(.missing("name"))
+        )
+    }
+
+    func testCyclePaneWidthTakesOnlyATabID() {
+        XCTAssertEqual(
+            ToolCatalog.validate("cycle_pane_width", arguments: ["tab_id": "si_1"]),
+            .success(["tab_id": "si_1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("cycle_pane_width", arguments: [:]),
+            .failure(.missing("tab_id"))
         )
     }
 }
