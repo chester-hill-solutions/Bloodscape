@@ -5676,6 +5676,65 @@ extension BrowserController: AgentPageActing {
         )
     }
 
+    /// Sets a checkbox or radio's boolean state through the page's own events.
+    ///
+    /// The same authority and frame rules as ``agentSetField`` (which this deliberately does not call:
+    /// the engine guard that refuses a non-checkbox before mutating is the whole reason for the verb).
+    /// `verified` is the page's checked state read back after `input`/`change`, not the value asked for.
+    public func agentCheck(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        checked: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        let tab = try agentActableTab(itemID)
+        if let frameID, let frames = tab.requestFrames(),
+           !frames.contains(where: { $0.id == frameID }) {
+            throw AgentPageActionError.noSuchFrame(frameID)
+        }
+        let documentVersion = tab.documentVersion
+        guard let report = await tab.setChecked(
+            frameID: frameID, selector: selector, checked: checked, timeout: timeout
+        ) else {
+            try validateAgentOperation(itemID: itemID, writing: true)
+            throw AgentPageActionError.timedOut(itemID)
+        }
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+
+        switch report.status {
+        case .noSuchField:
+            throw AgentPageActionError.noSuchField(selector)
+        case .ambiguousField:
+            throw AgentPageActionError.ambiguousField(selector, report.count ?? 0)
+        case .refused:
+            throw AgentPageActionError.fieldRefused(report.reason ?? "the page refused this field")
+        case .unsupported:
+            throw AgentPageActionError.unsupported
+        case .written:
+            break
+        }
+
+        try didObserveAgentPage(itemID)
+        reportAgentAction(
+            tool: "check",
+            itemID: itemID,
+            summary: report.verified
+                ? "set a checkbox and read its state back"
+                : "set a checkbox; the page rewrote its state"
+        )
+        return AgentPageFieldWrite(
+            selector: report.selector,
+            tag: report.tag ?? "",
+            type: report.type,
+            valueLength: report.valueLength ?? 0,
+            events: report.events,
+            verified: report.verified,
+            reason: report.reason
+        )
+    }
+
     /// Puts a file the person placed in the agent uploads inbox into a page's file input.
     ///
     /// The host has already resolved the name against the inbox and read the bytes; this method

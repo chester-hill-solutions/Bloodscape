@@ -634,6 +634,10 @@ public enum ToolCatalog {
             summary: "Replace an editable field's contents with the supplied text, including Unicode. An empty string clears the field. \(actionabilityGuarantee) The element must also be editable. The result reports input delivery, not a verified website outcome.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"handle":{"type":"string"},"text":{"type":"string"},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","handle","text"]}"#,
             returnsPageContent: true),
+        ToolDescriptor(name: "check", title: "Check or uncheck a checkbox",
+            summary: "Set a checkbox or radio's boolean state by CSS selector, dispatch input and change once each, then read the state back. checked=true selects, checked=false clears. Unlike set_field(value=\"true\"), this refuses a selector that matches anything but a checkbox or radio, so aiming at a text field cannot write the string \"true\". verified covers the element's checked state only; verify website persistence with a fresh page read.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one checkbox or radio."},"checked":{"type":"boolean","description":"true selects, false clears."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector","checked"]}"#,
+            returnsPageContent: true),
         ToolDescriptor(name: "set_field", title: "Write one form field",
             summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. A selector-addressed write is a scripted DOM update, not pointer input, so it does not wait for pointer actionability; disabled, password, file, button-like and contenteditable fields are refused, and the write is read back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","selector","value"]}"#,
@@ -1124,6 +1128,22 @@ public enum ToolCatalog {
                     requireSelector("selector", arguments["selector"]).flatMap { selector in
                         optionalFieldBytes(arguments["max_bytes"]).map { bytes in
                             addFrame(arguments["frame_id"], to: ["tab_id": id, "selector": selector, "max_bytes": String(bytes)])
+                        }
+                    }
+                }
+
+        case "check":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    requireSelector("selector", arguments["selector"]).flatMap { selector in
+                        optionalBool("checked", arguments["checked"]).flatMap { rawChecked in
+                            guard let checked = rawChecked else {
+                                return .failure(.missing("checked"))
+                            }
+                            return .success(addFrame(
+                                arguments["frame_id"],
+                                to: ["tab_id": id, "selector": selector, "checked": checked]
+                            ))
                         }
                     }
                 }

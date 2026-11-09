@@ -635,7 +635,14 @@ a click can reach it. Two verbs cover exactly that shape:
   before the page is touched if larger. On a `<select>`, a value **no option holds** is refused before
   the control is touched: writing it would leave the select with no selection and the page would post
   back an empty field (`FIELD-NOTES-9.md` §2). Use `select_option` with the visible label for a choice
-  a person would recognise.
+  a person would recognise. For a checkbox or radio, prefer `check`.
+- `check` (`act:page`) is the **boolean** form: `check(tab_id, selector, checked: true|false)` selects
+  or clears one checkbox/radio, dispatches `input` and `change` once each, and reads the state back.
+  The element is checked to **be** a checkbox or radio *before* anything is mutated, so aiming it at a
+  text field is refused instead of writing the string `"true"` into it. The payload carries the
+  requested `checked` beside `verified` and `verification_scope: "element_checked"`, so "asked to
+  check" and "is checked" are separate facts. `set_field(value: "true")` still works; `check` exists
+  because discovering that through an error message is not a contract (`FIELD-NOTES-16.md` §4).
 - The audit record for `set_field` carries the selector and a **SHA-256 of the value**, never the
   value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
   are interpolated, so this is not a JavaScript execution verb by another name.

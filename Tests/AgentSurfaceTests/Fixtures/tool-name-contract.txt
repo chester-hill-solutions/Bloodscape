@@ -1,6 +1,7 @@
 answer_turn
 ask_user
 cancel_surface
+check
 capabilities
 click
 click_at

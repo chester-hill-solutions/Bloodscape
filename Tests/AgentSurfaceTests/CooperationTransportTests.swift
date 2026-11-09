@@ -516,7 +516,7 @@ struct AgentNavigationSchemeTests {
     @Test("cooperation tools have explicit capabilities and work text is bounded")
     func cooperationContractsAreExplicit() {
         #expect(ToolCatalog.cooperation.map(\.name) == ["get_cooperation", "list_work", "submit_work"])
-        #expect(ToolCatalog.pageActions.map(\.name) == ["cancel_surface", "handle_dialog", "select_option", "fill", "set_field", "upload_file", "fill_secret", "press_key", "scroll", "click_at"])
+        #expect(ToolCatalog.pageActions.map(\.name) == ["cancel_surface", "handle_dialog", "select_option", "fill", "check", "set_field", "upload_file", "fill_secret", "press_key", "scroll", "click_at"])
         #expect(PolicyEngine.capability(forTool: "get_cooperation") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "list_work") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "submit_work") == .askUser)

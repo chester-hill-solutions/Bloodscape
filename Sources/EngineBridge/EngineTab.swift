@@ -372,6 +372,16 @@ public protocol EngineTab: AnyObject, Identifiable {
     func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
     func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport?
     func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport?
+    /// Sets one checkbox or radio's **boolean** state, by selector, and reports whether the page kept it.
+    ///
+    /// The same scripted event sequence as ``setField(frameID:selector:value:timeout:)`` — `input` and
+    /// `change` once each, then a read-back — but the target is checked **before** anything is
+    /// mutated: a selector that matches a text field, a button or nothing is refused rather than having
+    /// the string `"true"` written into it. That guard is why this is a separate seam rather than a
+    /// spelling of `setField` (`FIELD-NOTES-16.md` §4).
+    func setChecked(
+        frameID: String?, selector: String, checked: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport?
     /// Assigns a file to a page's `<input type=file>` and reports whether the page kept it.
     ///
     /// A scripted DOM write, not a native chooser: the bytes are bounded by the caller, the page
@@ -693,6 +703,11 @@ extension EngineTab {
 
     /// Default: **this backend cannot write a form field**, and says so with `nil`.
     public func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? { nil }
+
+    /// Default: **this backend cannot set a checkbox**, and says so with `nil`.
+    public func setChecked(
+        frameID: String?, selector: String, checked: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? { nil }
 
     /// Default: **this backend cannot put a file into a page**, and says so with `nil`.
     public func uploadFile(

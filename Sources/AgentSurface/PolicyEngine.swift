@@ -373,6 +373,9 @@ extension PolicyEngine {
         // The field write is a page action like fill, but by selector rather than handle: it changes
         // the page's own state and has no undo entry, so it takes `act:page`.
         "set_field": .actPage,
+        // A checkbox write is the same reach as `set_field`: it changes the page's own state and
+        // has no undo entry. The guard that it is a checkbox is the engine's, not an extra grant.
+        "check": .actPage,
         // A saved credential is spent under its own capability, never under the
         // acting grant. The host additionally requires the credential's origin to
         // equal the live tab's origin, so `use:secret` widens *what* a session may
