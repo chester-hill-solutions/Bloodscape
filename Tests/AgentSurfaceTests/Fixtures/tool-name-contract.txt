@@ -55,6 +55,7 @@ set_zoom
 stop
 submit_work
 type_text
+upload_file
 wait_for_load_state
 wait_for_navigation
 wait_for_selector

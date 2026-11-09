@@ -433,6 +433,22 @@ extension WindowRegistry: AgentPageActing {
             .agentSetField(itemID: itemID, frameID: frameID, selector: selector,
                            value: value, timeout: timeout)
     }
+
+    public func agentUploadFile(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        fileName: String,
+        mimeType: String,
+        data: Data,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentUploadFile(
+                itemID: itemID, frameID: frameID, selector: selector, fileName: fileName,
+                mimeType: mimeType, data: data, timeout: timeout
+            )
+    }
 }
 
 // MARK: - Waits

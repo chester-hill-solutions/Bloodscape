@@ -372,6 +372,15 @@ public protocol EngineTab: AnyObject, Identifiable {
     func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
     func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport?
     func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport?
+    /// Assigns a file to a page's `<input type=file>` and reports whether the page kept it.
+    ///
+    /// A scripted DOM write, not a native chooser: the bytes are bounded by the caller, the page
+    /// sees a `File` with `fileName`/`mimeType`, and `input`/`change` are dispatched once each. A
+    /// backend with no path refuses with `nil`.
+    func uploadFile(
+        frameID: String?, selector: String, fileName: String, mimeType: String,
+        data: Data, timeout: Duration
+    ) async -> EngineFieldWriteReport?
 
     /// Writes one form field's value and reports whether the page kept it.
     ///
@@ -676,6 +685,12 @@ extension EngineTab {
 
     /// Default: **this backend cannot write a form field**, and says so with `nil`.
     public func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? { nil }
+
+    /// Default: **this backend cannot put a file into a page**, and says so with `nil`.
+    public func uploadFile(
+        frameID: String?, selector: String, fileName: String, mimeType: String,
+        data: Data, timeout: Duration
+    ) async -> EngineFieldWriteReport? { nil }
 
     /// Default: **this backend cannot enumerate frames**, and says so with `nil` rather than a
     /// single fake main frame.

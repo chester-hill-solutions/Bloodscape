@@ -377,6 +377,7 @@ extension PolicyEngine {
         // equal the live tab's origin, so `use:secret` widens *what* a session may
         // type, not *where* it may type it.
         "fill_secret": .useSecret,
+        "upload_file": .uploadFile,
         "press_key": .actPage,
         "scroll": .actPage,
         // Point addressing. `element_at_point` is a read — it observes what the page renders at a

@@ -97,6 +97,17 @@ struct CrabMain: CefSwiftApp {
         .resolve(environment: ProcessInfo.processInfo.environment["CRAB_AGENT_CATALOGUE"])
     }
 
+    /// Test-only: `CRAB_AGENT_UPLOAD=1` pre-grants `upload:file` for the real-browser gate, which
+    /// has no person to approve `request_permission`. The variable does nothing in a release build:
+    /// the branch is compiled out, so the shipped grant still needs the person's approval.
+    static var debugUploadGrantRequested: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["CRAB_AGENT_UPLOAD"] == "1"
+        #else
+        false
+        #endif
+    }
+
     /// The bundle's version, for the launch line. A log that cannot say which build produced it is
     /// not a log a support engineer can act on.
     @MainActor private static var appVersion: String {
@@ -372,7 +383,8 @@ struct CrabMain: CefSwiftApp {
                 agentHTTPToken: Self.agentHTTPTokenOverride,
                 appVersion: Self.appVersion,
                 buildVersion: Self.buildVersion,
-                catalogueProfile: Self.resolvedCatalogueProfile
+                catalogueProfile: Self.resolvedCatalogueProfile,
+                debugUploadGrant: Self.debugUploadGrantRequested
             ),
             stateProvider: {
                 let key = registry.keyWindowID ?? built.windowID

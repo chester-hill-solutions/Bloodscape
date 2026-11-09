@@ -69,6 +69,10 @@ Reviewed: 2026-11-07
   holding a file of mode `0600` whose body is the same bounded match list the inline form returns.
   Deleted when the session ends and swept whole at startup, so nothing a previous process wrote
   survives into a session that never asked for it.
+- `agent-uploads/` — **new with `upload_file`**: the person's inbox for files the agent may put
+  into a page. Created `0700` at launch, never swept, never written by the agent. The tool resolves a
+  **plain file name** inside it (no path, no symlink, bounded at 1 MiB) and reads the bytes; the page
+  receives a `File`, never the local path, and the agent wire reports the name, size and MIME type.
 - `crash-reports/` (`session.json`, `collected.json`, `crash-*.json`) — opt-in and local; app
   version, build, OS, exception and symbolized stack only, never page content.
 
@@ -95,7 +99,14 @@ It maps to `read:sidebar` and resolves only the calling transport's file — nev
 and never the audit log. Its payload can carry page text the call already read, so it is flagged
 `returnsPageContent` and a caller must treat previews as data.
 
-Tool count: 60
+`upload_file` puts a file the person placed in `<support>/agent-uploads` into an
+`<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:
+the normal path is `request_permission`, a person's decision. The tool accepts a **plain file name**,
+never a path; it refuses symlinks, directories and names with a separator, reads at most 1 MiB, and
+reports the name, size and MIME type — never the bytes and never the local path to the page. The
+native chooser remains person-owned.
+
+Tool count: 61
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -204,6 +215,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `go_back`
 - `go_forward`
 - `fill_secret`
+- `upload_file`
 - `list_downloads`
 - `list_frames`
 - `list_profiles`

@@ -634,6 +634,10 @@ public enum ToolCatalog {
             summary: "Write one form field by CSS selector, dispatch input and change once each, then read it back. A selector-addressed write is a scripted DOM update, not pointer input, so it does not wait for pointer actionability; disabled, password, file, button-like and contenteditable fields are refused, and the write is read back. verified covers the element value only (verification_scope=element_value); verify website persistence with a fresh page read.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string"},"selector":{"type":"string","description":"A CSS selector that must match exactly one writable input, textarea or select."},"value":{"type":"string","description":"The value to write. Up to 262144 UTF-8 bytes. For a checkbox or radio use true or false; for a multiple select use a JSON array of option values."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."},"diff":\#(pageDiffSchemaProperty)},"required":["tab_id","selector","value"]}"#,
             returnsPageContent: true),
+        ToolDescriptor(name: "upload_file", title: "Upload a file from the person's inbox",
+            summary: "Put a file the person placed in the app's agent-uploads inbox into a page's file input by CSS selector. Name a file, never a path: only a plain file directly in the inbox is read, up to 1 MiB. Assigns input.files, dispatches input and change, then reports the read-back. The native chooser stays person-owned. Requires upload:file; ask the person with request_permission.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"selector":{"type":"string","description":"A CSS selector that must match exactly one <input type=file>."},"name":{"type":"string","description":"A file name in the person's agent-uploads inbox — not a path. The person places the file there."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id","selector","name"]}"#,
+            returnsPageContent: false),
         ToolDescriptor(name: "fill_secret", title: "Fill a saved credential",
             summary: "Type a credential the person saved for this tab's origin into an editable field. The value is never returned. The credential's origin must equal the tab's current origin, and the username must match exactly one saved entry; a different origin, no match or more than one match is refused. Requires use:secret, which is not part of the acting grant — ask the person for it with request_permission. Reports input delivery, not a website outcome; read the page again if you need to verify.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"An owned or explicitly shared tab, addressed by durable si_* ID or live tb_* handle."},"handle":{"type":"string","description":"The editable element's eh_* handle from a fresh element read."},"username":{"type":"string","description":"Optional. The saved entry's username when the origin has more than one; omit only when it is unambiguous."}},"required":["tab_id","handle"]}"#,
@@ -1128,6 +1132,9 @@ public enum ToolCatalog {
                         }
                     }
                 }
+
+        case "upload_file":
+            return validateUploadFile(arguments)
 
         case "click":
             return validateClick(arguments)
@@ -1794,6 +1801,44 @@ public enum ToolCatalog {
     /// `select_option`, `wait_for_selector`, `get_element_handles`). A selector is caller input that
     /// reaches the page's parser, and a per-tool cap would make the contract disagree with itself.
     private static let selectorByteLimit = 4_096
+
+    private static func validateUploadFile(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+            .flatMap { id in
+                requireSelector("selector", arguments["selector"]).flatMap { selector in
+                    requireInboxName("name", arguments["name"]).map { name in
+                        addFrame(
+                            arguments["frame_id"],
+                            to: ["tab_id": id, "selector": selector, "name": name]
+                        )
+                    }
+                }
+            }
+    }
+
+    /// A name, not a path: the inbox is the person's, and a caller that can name a path can name
+    /// any path. A slash, a backslash, `..`, a leading dot or a component that is not the whole
+    /// string is refused here, before the host builds a URL.
+    private static func requireInboxName(
+        _ field: String,
+        _ raw: String?
+    ) -> Result<String, ToolArgumentError> {
+        requireString(field, raw).flatMap { name in
+            guard name.utf8.count <= AgentUploadInbox.maximumNameBytes else {
+                return .failure(.outOfRange(
+                    field, name.utf8.count, 1...AgentUploadInbox.maximumNameBytes
+                ))
+            }
+            guard !name.hasPrefix("."), !name.contains("/"), !name.contains("\\"),
+                  (name as NSString).lastPathComponent == name
+            else {
+                return .failure(.unknownValue(field, name))
+            }
+            return .success(name)
+        }
+    }
 
     private static func requireSelector(_ field: String, _ raw: String?) -> Result<String, ToolArgumentError> {
         requireString(field, raw).flatMap { selector in

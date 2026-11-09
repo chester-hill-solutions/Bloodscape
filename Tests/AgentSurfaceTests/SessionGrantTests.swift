@@ -27,6 +27,7 @@ final class SessionGrantTests: XCTestCase {
             .navigateFile: "navigate:file",
             .executeScript: "execute:javascript",
             .useSecret: "use:secret",
+            .uploadFile: "upload:file",
         ]
         XCTAssertEqual(
             SessionGrant.Capability.allCases.count, expected.count,

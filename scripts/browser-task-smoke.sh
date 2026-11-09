@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# The PR tier's real-browser task: read a page, act on it, verify by re-reading, reach an upload
-# control and leave the file to the person, close it, and prove nothing leaked.
+# The PR tier's real-browser task: read a page, act on it, verify by re-reading, upload a file from
+# the person's inbox, reach the native chooser and leave that file to the person, close it, and
+# prove nothing leaked.
 #
 #   ./scripts/browser-task-smoke.sh
 #   CRAB_BUNDLE=dist/CrabScape.app ./scripts/browser-task-smoke.sh
@@ -54,6 +55,14 @@ trap cleanup EXIT
 
 step "fixture"
 cp scripts/fixtures/browser-gate.html "$FIXTURE/index.html" || fail "could not copy the fixture"
+# The person's half of an upload: put the file in the inbox before the app starts. The debug bundle
+# pre-grants `upload:file` for this gate (`CRAB_AGENT_UPLOAD=1`); a release bundle ignores it and
+# the call is denied, which is the honest failure this smoke reports.
+UPLOAD_NAME="gate.txt"
+UPLOAD_CONTENT="BROWSER-GATE-FILE-CONTENT"
+mkdir -p "$SCRATCH/agent-uploads" || fail "could not make the upload inbox"
+printf '%s\n' "$UPLOAD_CONTENT" > "$SCRATCH/agent-uploads/$UPLOAD_NAME" || fail "could not write the upload fixture"
+UPLOAD_BYTES=$(wc -c < "$SCRATCH/agent-uploads/$UPLOAD_NAME" | tr -d ' ') || fail "could not measure the upload fixture"
 PORT=$(python3 - <<'PY'
 import socket
 s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()
@@ -65,6 +74,9 @@ printf '   fixture on 127.0.0.1:%s\n' "$PORT"
 
 step "launch with a disposable support directory"
 export CRAB_SUPPORT_DIR="$SCRATCH"
+# The debug-only pre-grant the gate uses instead of a person approving `request_permission`. A
+# release build cannot read it; the workflow builds a debug bundle deliberately.
+export CRAB_AGENT_UPLOAD=1
 # An inherited opt-in must not change what this gate is testing: CDP would be a second driving
 # path, tier-2 would bind a port, and the slim catalogue would remove verbs the task needs.
 unset CRAB_CDP CRAB_AGENT_HTTP CRAB_AGENT_HTTP_TOKEN CRAB_AGENT_CATALOGUE || true
@@ -88,10 +100,11 @@ fi
 printf '   app pid %s, discovery in %s\n' "$APP_PID" "$SCRATCH"
 
 step "read, act, verify, close"
-python3 - "$SCRATCH" "$PORT" <<'PY' || fail "the browser task failed"
+python3 - "$SCRATCH" "$PORT" "$UPLOAD_NAME" "$UPLOAD_BYTES" <<'PY' || fail "the browser task failed"
 import json, os, socket, sys, time
 
 support, port = sys.argv[1], int(sys.argv[2])
+upload_name, upload_bytes = sys.argv[3], int(sys.argv[4])
 discovery = json.load(open(os.path.join(support, "agent-surface.json")))
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(discovery["mcpSocketPath"])
@@ -116,9 +129,9 @@ def request(method, params=None):
             raise SystemExit(obj["error"])
         return obj["result"]
 
-def call(name, **arguments):
+def call(tool, **arguments):
     result = request("tools/call", {
-        "name": name,
+        "name": tool,
         "arguments": {k: str(v) for k, v in arguments.items()},
     })
     text = result["content"][0]["text"]
@@ -177,9 +190,19 @@ call("click", tab_id=tab, handle=act)
 wait_for(tab, "BROWSER-GATE-ACTED", "verify by re-reading")
 print("   clicked, and the page's own marker changed on a fresh read")
 
-# The upload control. The click is real input and the page opens a file chooser; the chooser is
-# person-owned, blocks page work while it is open, and is cancellable. The agent never gets to
-# choose a file — that is the boundary this asserts.
+# The agent-driven upload: a file the person placed in the inbox, named by the agent, assigned to
+# the page's file input. The page's own change handler is the evidence.
+upload = call("upload_file", tab_id=tab, selector="#upload", name=upload_name)
+assert "__error__" not in upload, upload
+assert upload["verified"] is True, upload
+assert upload["name"] == upload_name, upload
+assert upload["bytes"] == upload_bytes, upload
+assert "input" in upload["events"] and "change" in upload["events"], upload
+wait_for(tab, f"BROWSER-GATE-UPLOADED: {upload_name}:{upload_bytes}", "upload")
+print(f"   uploaded {upload_name} ({upload_bytes} bytes) from the inbox; the page saw it")
+
+# The native chooser is still person-owned. The click is real input and the page opens the
+# chooser; it blocks page work while open, and is cancellable. The agent never supplies this path.
 pick = call("get_element_handles", tab_id=tab, selector="#pick", max_handles=5)["elements"]
 assert len(pick) == 1, pick
 call("click", tab_id=tab, handle=pick[0]["handle"])
@@ -247,7 +270,7 @@ support = sys.argv[1]
 path = os.path.join(support, "audit.jsonl")
 assert os.path.exists(path), "no audit log was written"
 raw = open(path, encoding="utf-8").read()
-for forbidden in ("BROWSER-GATE-PAGE", "BROWSER-GATE-ACTED", "127.0.0.1"):
+for forbidden in ("BROWSER-GATE-PAGE", "BROWSER-GATE-ACTED", "BROWSER-GATE-FILE-CONTENT", "127.0.0.1"):
     assert forbidden not in raw, f"the audit leaked {forbidden}"
 assert '"argumentsDigest"' in raw, "the audit has no argument digest"
 entries = [json.loads(line) for line in raw.splitlines() if line.strip()]
@@ -274,4 +297,4 @@ trap - EXIT
 [ ! -e "$SCRATCH" ] || fail "the scratch support directory was not removed"
 [ ! -e "$FIXTURE" ] || fail "the fixture directory was not removed"
 
-printf '\n\033[32mPASS\033[0m — read, act, verify, upload control left to the person, close, and no leaked tab, process or page text\n'
+printf '\n\033[32mPASS\033[0m — read, act, verify, upload from the inbox, decline the native chooser, close, and no leaked tab, process or page text\n'

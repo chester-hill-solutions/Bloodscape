@@ -8,6 +8,9 @@ import UniformTypeIdentifiers
 /// The page asks, the person chooses, and only the chosen path goes back to CEF. The agent sees a
 /// `file_chooser` surface and may cancel it — it can never supply a path, because a page that can
 /// talk an agent into uploading a file is a data-egress path the person did not open.
+///
+/// The separate `upload_file` path is not this callback: it assigns a `File` built from a file the
+/// person placed in `<support>/agent-uploads`, never a chooser answer and never a path.
 @MainActor
 final class CefFileDialogSession {
     private(set) var pending: EngineNativeSurface?

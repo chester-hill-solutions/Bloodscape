@@ -516,12 +516,13 @@ struct AgentNavigationSchemeTests {
     @Test("cooperation tools have explicit capabilities and work text is bounded")
     func cooperationContractsAreExplicit() {
         #expect(ToolCatalog.cooperation.map(\.name) == ["get_cooperation", "list_work", "submit_work"])
-        #expect(ToolCatalog.pageActions.map(\.name) == ["cancel_surface", "handle_dialog", "select_option", "fill", "set_field", "fill_secret", "press_key", "scroll", "click_at"])
+        #expect(ToolCatalog.pageActions.map(\.name) == ["cancel_surface", "handle_dialog", "select_option", "fill", "set_field", "upload_file", "fill_secret", "press_key", "scroll", "click_at"])
         #expect(PolicyEngine.capability(forTool: "get_cooperation") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "list_work") == .readSidebar)
         #expect(PolicyEngine.capability(forTool: "submit_work") == .askUser)
         #expect(PolicyEngine.capability(forTool: "fill_secret") == .useSecret)
-        for tool in ToolCatalog.pageActions where tool.name != "fill_secret" {
+        #expect(PolicyEngine.capability(forTool: "upload_file") == .uploadFile)
+        for tool in ToolCatalog.pageActions where !["fill_secret", "upload_file"].contains(tool.name) {
             #expect(PolicyEngine.capability(forTool: tool.name) == .actPage)
         }
         guard case .failure = ToolCatalog.validate("submit_work", arguments: ["title": "Result", "summary": String(repeating: "x", count: 32_769)]) else {

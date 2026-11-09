@@ -478,6 +478,25 @@ final class CefEngineTab: EngineTab {
         return await CefFieldWriteRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
+    func uploadFile(
+        frameID: String?, selector: String, fileName: String, mimeType: String,
+        data: Data, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        guard let timeout = await readyReadBudget(timeout), !Task.isCancelled else { return nil }
+        let nonce = UUID().uuidString
+        CefFieldWriteRelay.shared.expect(nonce, from: id)
+        nativeInterruptions[nonce] = { CefFieldWriteRelay.shared.abandon(nonce) }
+        defer { nativeInterruptions[nonce] = nil }
+        evaluateJavaScript(
+            CefInjectedScripts.fileUploadScript(
+                nonce: nonce, selector: selector, fileName: fileName,
+                mimeType: mimeType, base64: data.base64EncodedString()
+            ),
+            frameID: frameID
+        )
+        return await CefFieldWriteRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
     func requestFrames() -> [EngineFrame]? {
         browser.frames().map { frame in
             EngineFrame(

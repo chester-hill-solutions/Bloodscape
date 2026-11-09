@@ -1439,4 +1439,80 @@ enum CefInjectedScripts {
         })();
         """
     }
+
+    /// Assigns a file to one `<input type=file>` and reports whether the page kept it.
+    ///
+    /// The bytes are base64 in the injected source because the bridge carries text; the page sees a
+    /// real `File` with the caller's name and MIME type and a `DataTransfer` assignment to
+    /// `input.files`, then `input`/`change` once each. It is deliberately **not** `input.click()`:
+    /// that would open the person's native panel, which the agent may not answer.
+    static func fileUploadScript(
+        nonce: String, selector: String, fileName: String, mimeType: String, base64: String
+    ) -> String {
+        """
+        (function () {
+          try {
+            var wanted = \(jsStringLiteral(selector));
+            var name = \(jsStringLiteral(fileName));
+            var mime = \(jsStringLiteral(mimeType));
+            var b64 = \(jsStringLiteral(base64));
+            var all;
+            try {
+              all = document.querySelectorAll(wanted);
+            } catch (e) {
+              console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: 'refused', selector: wanted, events: [], verified: false,
+                reason: 'invalid CSS selector'
+              }));
+              return;
+            }
+            var slot = { status: 'written', selector: wanted, count: all.length, events: [], verified: false };
+            if (all.length === 0) {
+              slot.status = 'noSuchField';
+            } else if (all.length > 1) {
+              slot.status = 'ambiguousField';
+            } else {
+              var el = all[0];
+              var tag = (el.tagName || '').toLowerCase();
+              var type = tag === 'input' ? String(el.type || '').toLowerCase() : null;
+              slot.tag = tag;
+              slot.type = type;
+              if (tag !== 'input' || type !== 'file') {
+                slot.status = 'refused';
+                slot.reason = 'not a file input';
+              } else {
+                try {
+                  var binary = atob(b64);
+                  var bytes = new Uint8Array(binary.length);
+                  for (var i = 0; i < binary.length; i++) { bytes[i] = binary.charCodeAt(i); }
+                  var file = new File([bytes], name, { type: mime });
+                  var transfer = new DataTransfer();
+                  transfer.items.add(file);
+                  el.files = transfer.files;
+                  var fire = function (eventName) {
+                    var event;
+                    try { event = new Event(eventName, { bubbles: true, composed: true }); }
+                    catch (e) { event = document.createEvent('Event'); event.initEvent(eventName, true, true); }
+                    el.dispatchEvent(event);
+                    slot.events.push(eventName);
+                  };
+                  fire('input');
+                  fire('change');
+                  var got = el.files && el.files[0];
+                  slot.value_length = got ? got.size : 0;
+                  slot.verified = !!got && got.name === name && got.size === bytes.length;
+                  if (!slot.verified) { slot.reason = 'the page did not keep the file'; }
+                } catch (e) {
+                  slot.status = 'refused';
+                  slot.reason = 'the page refused the file input';
+                }
+              }
+            }
+            console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // A page that throws does not report; the upload times out rather than claiming success.
+          }
+        })();
+        """
+    }
 }
