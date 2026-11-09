@@ -67,7 +67,7 @@ split came from. The evidence is in the repo.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent panel's connection controls name the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **2227 tests (998 XCTest + 1229 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **2240 tests (998 XCTest + 1242 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -398,7 +398,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 2227 tests
+./scripts/check.sh                      # engine seam + build + 2240 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app

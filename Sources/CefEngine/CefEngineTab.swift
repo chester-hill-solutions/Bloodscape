@@ -22,6 +22,9 @@ final class CefEngineTab: EngineTab {
     private var askAgentContextMenu = CefAskAgentContextMenu()
     private var askAgentContextMenuDocument: UInt64?
     private var programmaticInput: CefProgrammaticInputSession?
+    /// The page's own console, bounded and cleared with its document. Ours only: sentinel-framed
+    /// reports are the engine's traffic and are never stored.
+    private var consoleBuffer = CefConsoleBuffer()
     private let pageDialogs = CefPageDialogSession()
     private let authSession = CefAuthSession()
     private let fileDialogSession = CefFileDialogSession()
@@ -280,6 +283,19 @@ final class CefEngineTab: EngineTab {
     /// through the console channel and this waits for it. Everything about the exchange that is not the
     /// script — the nonce, the timeout, the entry a late report must not find — belongs to
     /// ``CefElementHandlesRelay``.
+    func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog? {
+        consoleBuffer.snapshot(limit: limit, level: level)
+    }
+
+    static func consoleLevel(_ severity: CefLogSeverity) -> EngineConsoleLevel {
+        switch severity {
+        case .warning: .warning
+        case .error, .fatal: .error
+        case .info: .info
+        case .default, .verbose, .debug, .disable: .debug
+        }
+    }
+
     func requestElementHandles(
         _ query: EngineElementQuery,
         timeout: Duration
@@ -936,6 +952,9 @@ extension CefEngineTab: CefBrowserDelegate {
         if isLoading && !state.isLoading {
             endProgrammaticInput()
             documentVersion &+= 1
+            // A new document starts a new console: keeping the old one would let a page's messages
+            // outlive the page that wrote them, and the next document never asked for that history.
+            consoleBuffer.clear()
         }
         mutate {
             $0.isLoading = isLoading
@@ -1029,7 +1048,17 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineTableReport.sentinel,
                 EngineGrepReport.sentinel,
             ]
-        ) else { return }
+        ) else {
+            // Not one of ours: this is the page's own console, and the one place it is kept. Bounded
+            // by `CefConsoleBuffer`, cleared with the document, and never mixed with engine traffic.
+            consoleBuffer.append(
+                level: Self.consoleLevel(level),
+                message: message,
+                source: source,
+                line: line
+            )
+            return
+        }
 
         switch frame.sentinel {
         case EngineDistilledDOMReport.sentinel:

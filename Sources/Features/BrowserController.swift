@@ -5277,6 +5277,33 @@ extension BrowserController: AgentPageReading {
         )
     }
 
+    /// Reads a tab's bounded console buffer.
+    ///
+    /// The same scope rule as every other page read (`read:page`, the session's own or a shared tab,
+    /// a real page with a live browser). There is no page script here: the engine already heard every
+    /// message and kept a bounded ring, and this only fetches it — so a console read cannot perturb
+    /// the page it describes.
+    public func agentConsoleLog(
+        itemID: SidebarItemID,
+        limit: Int,
+        level: EngineConsoleLevel?,
+        timeout: Duration
+    ) async throws -> EngineConsoleLog {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        let identity = tab.pageContextIdentity
+        guard let log = tab.consoleLog(limit: limit, level: level) else {
+            throw AgentPageReadError.unsupported
+        }
+        try Task.checkCancellation()
+        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
+        return log
+    }
+
     /// Reads one table's data rows from a tab's page.
     ///
     /// The same scope rule, kind check, frame check and "a read will not create a browser" decision as

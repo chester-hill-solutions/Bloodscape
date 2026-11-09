@@ -444,7 +444,8 @@ struct RunToolTests {
         "wait_for_load_state": ["tab_id": "si_1", "state": "settled"],
         "capabilities": [:],
         // page reads
-        "get_page_text": ["tab_id": "si_1"], "screenshot": ["tab_id": "si_1"],
+        "get_page_text": ["tab_id": "si_1"], "get_console": ["tab_id": "si_1"],
+        "screenshot": ["tab_id": "si_1"],
         "get_distilled_dom": ["tab_id": "si_1"], "get_dom_outline": ["tab_id": "si_1"],
         "get_element_handles": ["tab_id": "si_1"], "get_field": ["tab_id": "si_1", "selector": "#a"],
         "read_table": ["tab_id": "si_1"],
@@ -519,7 +520,7 @@ struct RunToolTests {
             Set(stepTools) == Set(happyPathArguments.keys),
             "the happy-path table must cover every step tool, or the enumeration silently skips one"
         )
-        #expect(stepTools.count == 61, "the whole catalogue, minus run itself, is enumerated")
+        #expect(stepTools.count == 62, "the whole catalogue, minus run itself, is enumerated")
 
         for name in stepTools {
             let arguments = try #require(happyPathArguments[name])

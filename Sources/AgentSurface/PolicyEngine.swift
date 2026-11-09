@@ -350,6 +350,9 @@ extension PolicyEngine {
         // mode 0600, and it dies with the session — a write into our own directory is not a change to
         // the browser, a page, or anyone else's data.
         "grep_page": .readPage,
+        // The page's own console output is page content: every line a script wrote, with no more
+        // authority than the text read beside it. It observes and cannot act, so `read:page`.
+        "get_console": .readPage,
         "get_dialog": .readPage,
         "get_surfaces": .readPage,
         "handle_dialog": .actPage,

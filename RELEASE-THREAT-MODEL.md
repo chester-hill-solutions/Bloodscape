@@ -104,6 +104,11 @@ contain). It reads the current mode from the workspace and applies the next thro
 `agentSetPaneWidth` action as the explicit verb; it adds no endpoint, file or authority beyond
 `act:tabs(own)`.
 
+`get_console` reads the tab's own console messages from a per-tab ring capped at 200 messages and
+64 KiB, each message at 2 KiB, cleared when a new document starts loading. It adds no endpoint, file
+or entitlement, and maps to `read:page`. The messages are page content — page-authored, flagged
+`returnsPageContent`, and never treated as instructions.
+
 `upload_file` puts a file the person placed in `<support>/agent-uploads` into an
 `<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:
 the normal path is `request_permission`, a person's decision. The tool accepts a **plain file name**,
@@ -111,7 +116,7 @@ never a path; it refuses symlinks, directories and names with a separator, reads
 reports the name, size and MIME type — never the bytes and never the local path to the page. The
 native chooser remains person-owned.
 
-Tool count: 62
+Tool count: 63
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -206,6 +211,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `get_active_context`
 - `get_cooperation`
 - `get_dialog`
+- `get_console`
 - `get_distilled_dom`
 - `get_dom_outline`
 - `get_element_handles`

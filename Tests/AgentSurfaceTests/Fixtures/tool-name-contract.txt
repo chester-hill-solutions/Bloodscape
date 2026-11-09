@@ -11,6 +11,7 @@ element_at_point
 fill
 fill_secret
 get_active_context
+get_console
 get_cooperation
 get_dialog
 get_distilled_dom

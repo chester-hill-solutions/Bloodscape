@@ -317,7 +317,7 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
         let payload = try XCTUnwrap(channel.sent.last)
         let bytes = payload.utf8.count
-        // 68,130 bytes as measured after cycle_pane_width landed, with `title`,
+        // 69,478 bytes as measured after get_console landed, with `title`,
         // `annotations` and a repeated `outputSchema` on every tool. MCP has no shared definition to
         // reference, so the envelope schema costs its bytes once per tool; the budget is raised here
         // deliberately, as its comment requires. The catalogue is per-request context.
