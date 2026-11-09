@@ -211,6 +211,38 @@ final class MCPProtocolNegotiationTests: XCTestCase {
                           "\(slimPayload.utf8.count) vs \(fullPayload.utf8.count): not materially smaller")
     }
 
+    // MARK: - Tool search and the always-load core
+
+    /// A hint, not a protocol claim: the core is small, every name is real, and a non-core tool is
+    /// not marked. The host does the searching; this is only what it should not make the model search
+    /// for on the first turn.
+    func testTheAlwaysLoadCoreIsSmallAndReal() {
+        XCTAssertGreaterThanOrEqual(ToolCatalog.coreNames.count, 3)
+        XCTAssertLessThanOrEqual(ToolCatalog.coreNames.count, 5)
+        let names = Set(ToolCatalog.all.map(\.name))
+        for name in ToolCatalog.coreNames {
+            XCTAssertTrue(names.contains(name), "\(name) is in the core but not in the catalogue")
+        }
+    }
+
+    func testCoreToolsCarryTheAlwaysLoadHint() throws {
+        let channel = RecordingChannel()
+        makeServer(revision: .november2025).attach(channel)
+        channel.feed(line(["jsonrpc": "2.0", "id": 1, "method": "tools/list"]))
+
+        let entries = try tools(channel)
+        let byName = Dictionary(uniqueKeysWithValues: entries.compactMap { entry -> (String, [String: Any])? in
+            guard let name = entry["name"] as? String else { return nil }
+            return (name, entry)
+        })
+        for name in ToolCatalog.coreNames {
+            let entry = try XCTUnwrap(byName[name], "\(name) is not listed")
+            let meta = try XCTUnwrap(entry["_meta"] as? [String: Any], "\(name) has no _meta")
+            XCTAssertEqual(meta["anthropic/alwaysLoad"] as? Bool, true, name)
+        }
+        XCTAssertNil(byName["screenshot"]?["_meta"], "a non-core tool stays deferred")
+    }
+
     // MARK: - Structured output (2025-06 and later)
 
     private var envelope: String { #"{"tool":"list_tabs","provenance":"pageContent","data":"{\"count\":0}","note":"ok","call_id":"c_1"}"# }
@@ -285,7 +317,7 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
         let payload = try XCTUnwrap(channel.sent.last)
         let bytes = payload.utf8.count
-        // 66,926 bytes as measured after structured output landed, with `title`,
+        // 67,121 bytes as measured after the always-load core landed, with `title`,
         // `annotations` and a repeated `outputSchema` on every tool. MCP has no shared definition to
         // reference, so the envelope schema costs its bytes once per tool; the budget is raised here
         // deliberately, as its comment requires. The catalogue is per-request context.

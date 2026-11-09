@@ -784,6 +784,17 @@ public enum ToolCatalog {
         }
     }
 
+    /// The tools every session is likely to use in its first turn, for hosts that defer the rest.
+    ///
+    /// Claude Code's tool search defers every MCP tool by default and loads a schema only when the
+    /// model asks for it. A server cannot perform that search — the host owns it — but it can say
+    /// which few tools a session should not have to search for. This is that list: cooperation,
+    /// address, read, find, click. It is five, the top of the documented 3–5 range, and it is a
+    /// **hint**: a host that does not know `_meta["anthropic/alwaysLoad"]` ignores it.
+    public static let coreNames: Set<String> = [
+        "get_cooperation", "list_tabs", "get_page_text", "get_element_handles", "click",
+    ]
+
     /// The verbs the slim profile keeps: the loop a caller needs to reach, read, find, act and wait.
     ///
     /// Ten names, deliberately: discovery (`list_tabs`), arrival (`open_tab`, `navigate`), reading
