@@ -283,7 +283,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **68,130 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **68,627 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -546,6 +546,13 @@ acting.
 screenshot shows one. The verb captures the tab's rendered viewport as PNG, downscaled so its long edge
 is at most `max_pixel_size` (1 200 by default, 4 000 at most), and returns the image as base64 beside
 its dimensions and the page's own title.
+
+`output=file` replaces that base64 with an absolute `path` under the session's own `agent-out`
+directory and the same `bytes` count, so a large capture need not enter the conversation at all
+(`FIELD-NOTES-16.md` §6). The file is the same already-downscaled PNG, created `0600` in a `0700`
+directory, and deleted when the session ends — exactly `grep_page`'s spill, with `screenshot-<uuid>.png`
+as the host-minted name. The inline form says the alternative exists in its note, because the base64
+is the largest single context cost on the surface.
 
 `screenshot` also takes `full_page` (default `false`). A full-page capture measures the document with
 `Page.getLayoutMetrics`, overrides the device metrics to the document's CSS height (clamped at 16 000

@@ -814,11 +814,11 @@ final class ToolCatalogTests: XCTestCase {
 
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "1"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "1", "full_page": "false"])
+            .success(["tab_id": "si_1", "max_pixel_size": "1", "full_page": "false", "output": "inline"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4000"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "4000", "full_page": "false"])
+            .success(["tab_id": "si_1", "max_pixel_size": "4000", "full_page": "false", "output": "inline"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4001"]),
@@ -827,7 +827,7 @@ final class ToolCatalogTests: XCTestCase {
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "1200", "full_page": "false"]),
+            .success(["tab_id": "si_1", "max_pixel_size": "1200", "full_page": "false", "output": "inline"]),
             "an absent size normalises to the advertised default, so the host never sees an absent one"
         )
 
