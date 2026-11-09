@@ -222,7 +222,7 @@ pane and the research about it in the other, built by the agent without touching
 ### The catalogue on the wire (as built, 2026-11)
 
 The list above is the design's first cut and remains a roadmap; what a client actually receives is
-`ToolCatalog.all` — **62 tools**, with `unimplemented` empty, which is the rule that keeps the
+`ToolCatalog.all` — **63 tools**, with `unimplemented` empty, which is the rule that keeps the
 catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
 are pinned by tests.
 
@@ -283,7 +283,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **68,627 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **69,864 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -1814,6 +1814,18 @@ modifiers, is refused rather than sent unmodified. Browser-owned text insertion 
 in-process `Input.insertText` call and never exposes arbitrary DevTools methods, JavaScript, a CDP
 listener, the system clipboard, or native window focus. A tool's acknowledgment reports input
 submitted, not proof that an external website completed a transaction.
+
+**Scrolling says where it ended, and can address the element.** `scroll` delivers a bounded wheel
+event and now reports the top document's own `scroll` offsets afterwards (`x`, `y`, `scroll_width`,
+`scroll_height`, `viewport_width`, `viewport_height`) — omitted, not zeroed, when a backend cannot
+measure. A wheel event can be absorbed by an inner scroll container or a frame, so a position that did
+not move is the evidence that the scroll went somewhere the caller did not see
+(`FIELD-NOTES-16.md` §3). `scroll_into_view(handle)` is the primitive for a specific target: it asks
+the document that owns the handle to run `scrollIntoView`, then reports the re-derived box (frame
+offset composed into the tab viewport), whether its centre is in that viewport, and the owning
+document's scroll position. The re-derivation is what performs the scroll, so a stale handle is
+refused rather than scrolled to a guessed place. Both verbs take `act:page`; neither adds an endpoint,
+file or grant.
 
 **Point addressing is what makes an arbitrary surface reachable.** Handle addressing depends on the
 page offering elements as handles — links, buttons, fields — and a canvas application (design editor,

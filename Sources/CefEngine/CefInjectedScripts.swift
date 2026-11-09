@@ -590,6 +590,39 @@ enum CefInjectedScripts {
         """
     }
 
+    /// The script that reads one document's own scroll position, in its own CSS pixels.
+    ///
+    /// No input, no scrolling and no page mutation: this is a measurement, and it exists because a
+    /// delivered wheel event cannot report whether it moved anything (`FIELD-NOTES-16.md` §3). The
+    /// offsets are the document's `window`; an inner scroll container can move without changing them,
+    /// which is why the result names the document it measured rather than claiming the whole page moved.
+    ///
+    /// Every number is coerced through `isFinite`, so a page that has replaced `window.scrollY` with
+    /// something odd yields `0` rather than a JSON `null` that would fail the whole decode. `scrollingElement`
+    /// is the standards-correct scroller; the two document elements are only a fallback for pages that
+    /// predate it.
+    static func scrollPositionScript(nonce: String) -> String {
+        """
+        (function () {
+          try {
+            var el = document.scrollingElement || document.documentElement || document.body;
+            function finite(n) { return (typeof n === 'number' && isFinite(n)) ? n : 0; }
+            console.log('\(EngineScrollPositionReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+              x: finite(Number(window.scrollX || window.pageXOffset || 0)),
+              y: finite(Number(window.scrollY || window.pageYOffset || 0)),
+              scroll_width: finite(el ? Number(el.scrollWidth || 0) : 0),
+              scroll_height: finite(el ? Number(el.scrollHeight || 0) : 0),
+              viewport_width: finite(Number(window.innerWidth || 0)),
+              viewport_height: finite(Number(window.innerHeight || 0))
+            }));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports, and the read times
+            // out. Letting it escape would tell the page that we measured it and how.
+          }
+        })();
+        """
+    }
+
     /// A bounded ancestor walk finds a semantic control or the nearest passage. No input event,
     /// scrolling, field value, or guessed generic button is used to create this context.
     static func elementAtPointScript(nonce: String, point: EnginePoint) -> String {

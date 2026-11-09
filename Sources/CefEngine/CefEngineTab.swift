@@ -406,6 +406,19 @@ final class CefEngineTab: EngineTab {
         return EngineElementBoxReport(nonce: nonce, slot: slot)
     }
 
+    func requestScrollPosition(timeout: Duration) async -> EngineScrollPosition? {
+        await requestScrollPosition(frameID: nil, timeout: timeout)
+    }
+
+    func requestScrollPosition(frameID: String?, timeout: Duration) async -> EngineScrollPosition? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
+        let nonce = UUID().uuidString
+        CefScrollPositionRelay.shared.expect(nonce, from: id)
+        // Fire-and-forget, like the other reads: the answer arrives at the console callback.
+        evaluateJavaScript(CefInjectedScripts.scrollPositionScript(nonce: nonce), frameID: frameID)
+        return await CefScrollPositionRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
     func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? {
         guard point.x.isFinite, point.y.isFinite, point.x >= 0, point.y >= 0,
               let timeout = await readyReadBudget(timeout),
@@ -1020,6 +1033,7 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineDistilledDOMReport.sentinel,
                 EngineElementHandlesReport.sentinel,
                 EngineElementBoxReport.sentinel,
+                EngineScrollPositionReport.sentinel,
                 EngineElementAtPointReport.sentinel,
                 EngineSelectorMatchReport.sentinel,
                 EngineFieldReport.sentinel,
@@ -1043,6 +1057,12 @@ extension CefEngineTab: CefBrowserDelegate {
         case EngineElementBoxReport.sentinel:
             if let report = EngineElementBoxReport.decode(frame), let coordinates = viewportCoordinates {
                 CefElementBoxRelay.shared.deliver(coordinates.native(report), from: id)
+            }
+        case EngineScrollPositionReport.sentinel:
+            // No coordinate transform: a scroll offset is CSS pixels by definition and never reaches
+            // an input API, unlike the boxes this handler converts.
+            if let report = EngineScrollPositionReport.decode(frame) {
+                CefScrollPositionRelay.shared.deliver(report, from: id)
             }
         case EngineElementAtPointReport.sentinel:
             if let report = EngineElementAtPointReport.decode(frame), let coordinates = viewportCoordinates {

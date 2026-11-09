@@ -105,6 +105,13 @@ contain). It reads the current mode from the workspace and applies the next thro
 `agentSetPaneWidth` action as the explicit verb; it adds no endpoint, file or authority beyond
 `act:tabs(own)`.
 
+`scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
+reports the element's re-derived box, whether its centre is in the tab viewport, and that document's
+own scroll offsets. It is the same reach as `scroll` — `act:page` — and adds no endpoint, file,
+entitlement or authority; the re-derivation writes no node and returns only what the page already
+reports. `scroll` itself now includes that document scroll read in its result, likewise under
+`act:page`.
+
 `upload_file` puts a file the person placed in `<support>/agent-uploads` into an
 `<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:
 the normal path is `request_permission`, a person's decision. The tool accepts a **plain file name**,
@@ -112,7 +119,7 @@ never a path; it refuses symlinks, directories and names with a separator, reads
 reports the name, size and MIME type — never the bytes and never the local path to the page. The
 native chooser remains person-owned.
 
-Tool count: 62
+Tool count: 63
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -245,6 +252,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `run`
 - `screenshot`
 - `scroll`
+- `scroll_into_view`
 - `search_history`
 - `select_page_session`
 - `set_field`

@@ -5964,7 +5964,49 @@ extension BrowserController: AgentPageActing {
         let tab = try agentActableTab(itemID)
         try await beginAgentPageInput(tab: tab, itemID: itemID)
         guard tab.scroll(by: EnginePoint(x: deltaX, y: deltaY)) else { throw AgentPageActionError.unsupported }
-        return AgentPageScroll(deltaX: deltaX, deltaY: deltaY)
+        // Delivery evidence only, unless the backend can also report the document's own offset. A
+        // wheel event has no answer, so this read is what turns "sent 800 px" into "the document moved
+        // 800 px" — or shows that it did not (`FIELD-NOTES-16.md` §3). Best effort: a backend with no
+        // scroll read reports `nil` and the result keeps the old shape.
+        let position = await tab.requestScrollPosition(timeout: Self.agentPageActionTimeout)
+        return AgentPageScroll(deltaX: deltaX, deltaY: deltaY, position: position)
+    }
+
+    /// Scrolls a handle-addressed element into view by asking its **own document** to do it.
+    ///
+    /// The handle is re-derived first, and that re-derivation is also what scrolls: the page's box
+    /// script runs `scrollIntoView` when the element is not already visible. Unlike a click, no
+    /// actionability or viewport gate applies — a scroll is the thing that makes an out-of-view target
+    /// reachable, so refusing it for being out of view would be circular. What comes back is the box
+    /// measured *after* the scroll, which is the fact a following click needs.
+    public func agentScrollIntoView(
+        itemID: SidebarItemID,
+        handle: String
+    ) async throws -> AgentPageScrollIntoView {
+        let tab = try agentActableTab(itemID)
+        let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        let frameID = handleFrames[handle]
+        // The position is read from the document that owns the handle, not the top document: a
+        // frame's scroller is the one that moved.
+        let position = await tab.requestScrollPosition(
+            frameID: frameID, timeout: Self.agentPageActionTimeout
+        )
+        let isInViewport: Bool?
+        if let viewport = tab.viewportSize {
+            let point = Self.centre(of: element.box)
+            isInViewport = point.x >= 0 && point.y >= 0
+                && point.x < viewport.width && point.y < viewport.height
+        } else {
+            isInViewport = nil
+        }
+        return AgentPageScrollIntoView(
+            handle: handle,
+            role: element.role,
+            box: element.box,
+            isInViewport: isInViewport,
+            frameID: frameID,
+            position: position
+        )
     }
 
     private static func isControlCharacter(_ character: Character) -> Bool {

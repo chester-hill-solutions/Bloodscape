@@ -73,6 +73,13 @@ final class FakeEngineTab: EngineTab {
     private(set) var cancelledSurfaces: [String] = []
     var selectReport: EngineSelectOptionReport?
     var pointReport: EngineElementAtPointReport?
+    /// Whether the fake accepts a wheel scroll, and what its document reports afterwards. The default
+    /// `false`/`nil` models a backend that cannot deliver or cannot measure, which is why the older
+    /// tests did not need to set them.
+    var acceptsScroll = false
+    var scrollPosition: EngineScrollPosition?
+    private(set) var scrollDeltas: [EnginePoint] = []
+    private(set) var requestedScrollPositionFrames: [String?] = []
     var beforeSelectResponse: (() -> Void)?
     private(set) var selectRequests: [(String?, EngineSelectOptionRequest)] = []
 
@@ -509,6 +516,21 @@ final class FakeEngineTab: EngineTab {
         guard !elementBoxSlots.isEmpty else { return nil }
         let slot = elementBoxSlots.count == 1 ? elementBoxSlots[0] : elementBoxSlots.removeFirst()
         return EngineElementBoxReport(nonce: "fake-box", slot: slot)
+    }
+
+    func scroll(by delta: EnginePoint) -> Bool {
+        scrollDeltas.append(delta)
+        return acceptsScroll
+    }
+
+    func requestScrollPosition(timeout: Duration) async -> EngineScrollPosition? {
+        requestedScrollPositionFrames.append(nil)
+        return scrollPosition
+    }
+
+    func requestScrollPosition(frameID: String?, timeout: Duration) async -> EngineScrollPosition? {
+        requestedScrollPositionFrames.append(frameID)
+        return scrollPosition
     }
 
     /// What this page reports for each selector probe, in order; the last one repeats.
