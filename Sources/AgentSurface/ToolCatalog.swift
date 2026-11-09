@@ -286,8 +286,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "screenshot",
             title: "Capture the page's pixels",
-            summary: "A PNG of the tab as it currently renders, downscaled to at most max_pixel_size on the long edge. Use it where text and structure are not enough: a canvas editor, a chart, a layout. For a viewport capture the result reports css_width/css_height — the captured area in the CSS points click_at takes — so a point read off the image converts with css_width / width. For a full-page capture those describe the document: x still converts, but y is document-relative and is not a click_at point. The tab must be displayed — a tab with no view has no pixels and is refused rather than answered with a blank image.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to capture: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_pixel_size":{"type":"integer","minimum":1,"maximum":4000,"default":1200,"description":"Longest edge of the returned image, in pixels. The image is downscaled to fit and never enlarged."},"full_page":{"type":"boolean","default":false,"description":"Capture the whole document instead of the viewport. The result reports page_height, captured_height and is_truncated; the source is clamped at 20000 CSS pixels."}},"required":["tab_id"]}"#,
+            summary: "A PNG of the tab as it currently renders, downscaled to at most max_pixel_size on the long edge. Use it where text and structure are not enough: a canvas editor, a chart, a layout. output=file writes the PNG to this session's own directory and returns path and bytes instead of inline base64, which keeps a large capture out of the conversation — for a small viewport capture the inline form is fine. For a viewport capture the result reports css_width/css_height — the captured area in the CSS points click_at takes — so a point read off the image converts with css_width / width. For a full-page capture those describe the document: x still converts, but y is document-relative and is not a click_at point. The tab must be displayed — a tab with no view has no pixels and is refused rather than answered with a blank image.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to capture: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_pixel_size":{"type":"integer","minimum":1,"maximum":4000,"default":1200,"description":"Longest edge of the returned image, in pixels. The image is downscaled to fit and never enlarged."},"full_page":{"type":"boolean","default":false,"description":"Capture the whole document instead of the viewport. The result reports page_height, captured_height and is_truncated; the source is clamped at 20000 CSS pixels."},"output":{"type":"string","enum":["inline","file"],"default":"inline","description":"inline returns the PNG as base64 in the result. file writes the same PNG to a file this session owns and returns path and bytes — use it whenever the image would crowd the conversation."}},"required":["tab_id"]}"#,
             // Every pixel is the page's own: it decided what to draw. An image is not more trustworthy
             // than text — it is the same untrusted surface, rendered (`AGENT-SURFACE.md` §11).
             returnsPageContent: true
@@ -972,10 +972,14 @@ public enum ToolCatalog {
                     // above: the host never has to interpret "absent", and a caller that asked for
                     // nothing gets the documented default rather than an engine-sized image.
                     optionalScreenshotSize(arguments["max_pixel_size"]).flatMap { size in
-                        optionalBool("full_page", arguments["full_page"]).map { fullPage in
-                            var fields = ["tab_id": id, "max_pixel_size": String(size)]
-                            fields["full_page"] = fullPage ?? "false"
-                            return fields
+                        optionalBool("full_page", arguments["full_page"]).flatMap { fullPage in
+                            optionalReadOutput(arguments["output"]).map { output in
+                                var fields = [
+                                    "tab_id": id, "max_pixel_size": String(size), "output": output
+                                ]
+                                fields["full_page"] = fullPage ?? "false"
+                                return fields
+                            }
                         }
                     }
                 }
@@ -1061,7 +1065,7 @@ public enum ToolCatalog {
                     // with a defaulted argument follows.
                     requireGrepQuery(arguments["query"]).flatMap { query in
                         optionalGrepMatchLimit(arguments["max_matches"]).flatMap { maxMatches in
-                            optionalGrepOutput(arguments["output"]).map { output in
+                            optionalReadOutput(arguments["output"]).map { output in
                                 addFrame(arguments["frame_id"], to: [
                                     "tab_id": id,
                                     "query": query,
@@ -1439,8 +1443,10 @@ public enum ToolCatalog {
     /// A closed set with one spelling each, like `moveTabTargets`: `file:` or `to_file` would
     /// otherwise be a silent fall back to inline, which is the one thing a caller asking for a file
     /// must not get by accident.
-    private static let grepOutputs = ["inline", "file"]
-    private static let defaultGrepOutput = "inline"
+    /// The `output` argument shared by the two reads that can spill: `grep_page` and `screenshot`.
+    /// One set, because a caller should not have to learn two spellings of "write it to a file".
+    private static let readOutputs = ["inline", "file"]
+    private static let defaultReadOutput = "inline"
 
     private static let limitRange = 1...200
     /// Chosen to match the `default` advertised in the `limit` schema, and asserted equal by
@@ -2097,15 +2103,15 @@ public enum ToolCatalog {
         return .success(number)
     }
 
-    /// The `output` argument of `grep_page`: `inline` or `file`, and nothing else.
+    /// The `output` argument of `grep_page` and `screenshot`: `inline` or `file`, and nothing else.
     ///
     /// A near-miss (`file:`, `to_file`, `stdout`) is `.unknownValue` rather than a fall back to the
-    /// default: a caller that asked for a file and silently received an inline list would conclude the
+    /// default: a caller that asked for a file and silently received an inline body would conclude the
     /// file form is broken, and a caller that asked for inline and silently received a path would go
     /// looking for content that is not in the reply.
-    private static func optionalGrepOutput(_ raw: String?) -> Result<String, ToolArgumentError> {
-        guard let value = trimmed(raw) else { return .success(defaultGrepOutput) }
-        guard grepOutputs.contains(value) else { return .failure(.unknownValue("output", value)) }
+    private static func optionalReadOutput(_ raw: String?) -> Result<String, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(defaultReadOutput) }
+        guard readOutputs.contains(value) else { return .failure(.unknownValue("output", value)) }
         return .success(value)
     }
 

@@ -64,11 +64,12 @@ Reviewed: 2026-11-07
   credential. It is not a file this app parses, no tool returns it, and the audit surface records
   only `origin/username` (a `SecretRef`), never the value.
 - `agent-status.json`, `agent-surface.json` — endpoints and session metadata; the token is absent.
-- `agent-out/` — **new with `grep_page`'s file form**, and the only place this app writes page
-  content. One directory per agent session (`agent-out/<session>/grep-<uuid>.json`), mode `0700`,
-  holding a file of mode `0600` whose body is the same bounded match list the inline form returns.
-  Deleted when the session ends and swept whole at startup, so nothing a previous process wrote
-  survives into a session that never asked for it.
+- `agent-out/` — **new with `grep_page`'s file form, extended to `screenshot`**, and the only place
+  this app writes page content. One directory per agent session
+  (`agent-out/<session>/grep-<uuid>.json`, `screenshot-<uuid>.png`), mode `0700`, holding a file of
+  mode `0600` whose body is the same bounded answer the inline form returns — the match list, or the
+  PNG already limited by `max_pixel_size`. Deleted when the session ends and swept whole at startup,
+  so nothing a previous process wrote survives into a session that never asked for it.
 - `agent-uploads/` — **new with `upload_file`**: the person's inbox for files the agent may put
   into a page. Created `0700` at launch, never swept, never written by the agent. The tool resolves a
   **plain file name** inside it (no path, no symlink, bounded at 1 MiB) and reads the bytes; the page
@@ -159,18 +160,20 @@ checked before a match is appended — while `total` stays the document's own co
 never be mistaken for a short one. The query is caller data, carried as a JSON-encoded string literal
 and never spliced into script; the page's text travels back inside a nonce-matched JSON body.
 
-Its `output: "file"` form is the **only** place this surface writes page content, and it is the part
-of this change that needed the most care. Location: `<support>/agent-out/<session>/grep-<uuid>.json`
-and nothing outside it — the session id is host-minted but treated as untrusted anyway (a small
+Its `output: "file"` form — and `screenshot`'s, which shares the same boundary — is the **only**
+place this surface writes page content, and it is the part of this change that needed the most care.
+Location: `<support>/agent-out/<session>/grep-<uuid>.json` or
+`<support>/agent-out/<session>/screenshot-<uuid>.png` and nothing outside it — the session id is host-minted but treated as untrusted anyway (a small
 character set, then a resolved-path containment check, so a traversal is refused rather than
 clamped), and the filename is host-minted so no caller string reaches it. Mode: the directory is
 `0700` and the file is created `0600`, because page text is often a person's private data and another
 account on a shared machine must not read it. Lifetime: the directory is deleted when the session
 ends and the whole tree is swept at startup — a session id does not survive the process, so a file
 that outlived its session would be page content left on disk after the authority that was allowed to
-read it went away. Body: the same bounded match list the inline form returns, not an unbounded dump
-that happens to be on disk. The reply is `{path, bytes, truncated}` and the path is absolute and
-inside that directory, so a caller can read the file and nothing else. No new endpoint, entitlement
+read it went away. Body: the same bounded answer the inline form returns — the match list, or the PNG already limited
+by `max_pixel_size` — not an unbounded dump that happens to be on disk. The reply is
+`{path, bytes, truncated}` for `grep_page` and `{path, bytes, …dimensions}` for `screenshot`; the
+path is absolute and inside that directory, so a caller can read the file and nothing else. No new endpoint, entitlement
 or grant is added — a write into the session's own scratch directory is not a change to the browser,
 a page, or anyone else's data, which is why the capability stays `read:page` — and no page text
 reaches the audit log.
