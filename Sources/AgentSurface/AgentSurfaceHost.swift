@@ -247,6 +247,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         /// bundle is visible (`FIELD-NOTES-9.md` §1). Empty in tests that do not care.
         public var appVersion: String
         public var buildVersion: String
+        /// Where the running `.app` lives. Empty in tests and for a command-line host; a real
+        /// launch passes `Bundle.main.bundlePath`, which is what `crab status` names.
+        public var bundlePath: String
         /// Which catalogue every connection is offered. `full` is the default; `slim` is an opt-in
         /// launch-wide narrowing for a caller that wants the core loop only. It changes what is
         /// advertised and never what is permitted, so it is not a decision the policy engine makes.
@@ -269,6 +272,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             agentHTTPPort: UInt16 = 0,
             appVersion: String = "",
             buildVersion: String = "",
+            bundlePath: String = "",
             catalogueProfile: ToolCatalog.CatalogueProfile = .full,
             debugUploadGrant: Bool = false
         ) {
@@ -281,6 +285,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             self.agentHTTPPort = agentHTTPPort
             self.appVersion = appVersion
             self.buildVersion = buildVersion
+            self.bundlePath = bundlePath
             self.catalogueProfile = catalogueProfile
             self.debugUploadGrant = debugUploadGrant
         }
@@ -4774,7 +4779,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 version: configuration.appVersion,
                 number: configuration.buildVersion,
                 toolCount: ToolCatalog.all.count,
-                toolDigest: AgentStatus.toolDigest(ToolCatalog.all.map(\.name))
+                toolDigest: AgentStatus.toolDigest(ToolCatalog.all.map(\.name)),
+                bundlePath: configuration.bundlePath.isEmpty ? nil : configuration.bundlePath
             )
         )
     }
