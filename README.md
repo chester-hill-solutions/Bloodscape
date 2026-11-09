@@ -406,6 +406,7 @@ open dist/CrabScape.app
 ./scripts/install-page-smoke.sh         # walks INSTALL.md against the bundle you just built
 ./scripts/read-only-smoke.sh            # writer + read-only observer, denial and reclaim path
 ./scripts/local-smoke.sh                # all local acceptance checks against one bundle
+./scripts/browser-task-smoke.sh          # read, act, verify, close against a built bundle
 
 # A separate preview bundle for native QA and real quit/relaunch verification:
 CRAB_CONFIGURATION=debug CRAB_BUNDLE_PATH=dist/CrabScape-Preview.app ./scripts/bundle.sh
@@ -571,6 +572,14 @@ There is one command to run before believing anything:
 ```sh
 ./scripts/check.sh      # fails if anything above the seam imports CEF; then builds; then tests
 ```
+
+`check.sh` is deliberately **offline**: no app launch, no network, no GUI. The blocking
+real-browser tier is separate — `.github/workflows/browser.yml` runs on every PR and push to
+`main`, builds a disposable debug bundle, runs the existing boundary smoke, and runs
+`browser-task-smoke.sh`: a local page is read, clicked, verified by re-reading, an upload control
+is reached and left to the person, the tab is closed, and the run is checked for leaked tabs,
+processes and page text. It is blocking, has no retries, and typically takes about
+ten minutes against a 30-minute job ceiling.
 
 ## The docs
 

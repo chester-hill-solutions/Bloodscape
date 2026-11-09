@@ -1,0 +1,78 @@
+name: browser
+
+# The blocking real-browser tier: a PR gate that launches the app, drives the real agent surface,
+# and fails when the plumbing does. It is deliberately **separate from `check.yml`**:
+#
+#   * `check.sh` is the offline gate and stays that way — no app launch, no network, no GUI
+#     (`.plan/agent-benchmark.md` §10). Adding a bundle build and a running app to it would make
+#     every unit-test run pay for a browser and would make a CEF launch problem look like a test
+#     failure.
+#   * A separate job gets its own timeout and its own runner, so a slow bundle build cannot eat
+#     the unit-test budget.
+#
+# It is **blocking**: there is no `continue-on-error` and no retry. A red `browser` run is a red
+# PR. If a fixture cannot be made deterministic, exclude it and link the issue; do not weaken it.
+# (`.plan/browse-learnings.md:398–405`; `HANDOVER.md:670–671`.)
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: browser-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: macos-15
+    # Typical: bundle 3–8 min, boundary 10–25 s, task 10–20 s. The ceiling is far past a real run
+    # so a wedged app fails the job instead of hanging it.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Show toolchain and OS
+        run: |
+          swift --version
+          xcodebuild -version
+          sw_vers
+
+      # The same pin as `check.yml`: the CEF distribution changes rarely, and a cache miss is
+      # slow but correct.
+      - name: Cache CEF runtime
+        uses: actions/cache@v6
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ hashFiles('Vendor/CefSwift/CEF_VERSION.json', 'Package.resolved') }}
+
+      # A **debug** bundle is deliberate. The PR tier is about the real app's plumbing, not release
+      # optimisation, and the release workflow already drives the signed release bundle. Debug
+      # keeps the job inside its timeout without changing the surface under test.
+      - name: Build a disposable bundle
+        run: CRAB_CONFIGURATION=debug ./scripts/bundle.sh
+
+      # The existing release gate, unchanged: default posture, the agent boundary, the audit, and
+      # the loopback HTTP auth. Reusing it is what keeps release coverage intact; a second copy of
+      # those assertions would be a fork that drifts.
+      - name: Boundary smoke
+        run: ./scripts/release-boundary-smoke.sh
+
+      # The user task: read, act, verify by re-reading, close, and prove nothing leaked.
+      - name: Read, act, verify, close
+        env:
+          CRAB_BROWSER_GATE_EVIDENCE: ${{ runner.temp }}/crab-browser-gate
+        run: ./scripts/browser-task-smoke.sh
+
+      # The scripts remove their scratch directories on success; on failure the task smoke copies
+      # the app and audit logs out first. Upload only then, so a green run uploads nothing.
+      - name: Keep the evidence when something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-gate-evidence
+          path: ${{ runner.temp }}/crab-browser-gate
+          if-no-files-found: ignore

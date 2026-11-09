@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser gate</title>
+</head>
+<body>
+  <h1 id="heading">BROWSER-GATE-PAGE</h1>
+  <p>The gate reads this page, clicks the button, and verifies the change by reading it again.</p>
+  <button id="act" type="button"
+          onclick="document.getElementById('result').textContent = 'BROWSER-GATE-ACTED'">
+    Act
+  </button>
+  <p id="result">BROWSER-GATE-IDLE</p>
+  <!-- An upload control: the page opens the file chooser, and only a person may choose a file. -->
+  <button id="pick" type="button"
+          onclick="document.getElementById('upload').click()">
+    Choose file
+  </button>
+  <input id="upload" type="file" aria-label="Upload a file">
+</body>
+</html>
