@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser gate</title>
+</head>
+<body>
+  <h1 id="heading">BROWSER-GATE-PAGE</h1>
+  <p>The gate reads this page, clicks the button, and verifies the change by reading it again.</p>
+  <button id="act" type="button"
+          onclick="document.getElementById('result').textContent = 'BROWSER-GATE-ACTED'">
+    Act
+  </button>
+  <p id="result">BROWSER-GATE-IDLE</p>
+</body>
+</html>

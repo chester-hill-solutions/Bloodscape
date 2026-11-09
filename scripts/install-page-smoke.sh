@@ -83,7 +83,10 @@ grep -q "the browser is healthy" "$SUPPORT/doctor.txt" || fail "doctor did not r
 step "capabilities name the server and its tools"
 run exec capabilities > "$SUPPORT/capabilities.txt" 2>&1 || fail "capabilities failed"
 grep -q '"server" : "crab-browser"' "$SUPPORT/capabilities.txt" || fail "server is not crab-browser"
-grep -q '"tool_count" : 55' "$SUPPORT/capabilities.txt" || fail "unexpected tool count"
+# The exact count lives in one place: `crab doctor` compares the running app's count and digest
+# with the CLI's own expectation. A literal here went stale (55 against a 60-tool catalogue) and
+# would fail for the wrong reason; this checks the field is present, not what the number is.
+grep -q '"tool_count"' "$SUPPORT/capabilities.txt" || fail "capabilities did not report a tool count"
 
 step "open, wait and read one page"
 run exec open_tab url=https://example.com > "$SUPPORT/open.txt" 2>&1 || fail "open_tab failed"

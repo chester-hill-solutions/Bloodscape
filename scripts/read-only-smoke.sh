@@ -116,8 +116,17 @@ step "a mutating call on the reader is denied before dispatch"
 DENIED_STATUS=0
 run exec --read-only open_tab url=https://example.com > "$SUPPORT/denied.txt" 2>&1 || DENIED_STATUS=$?
 [ "$DENIED_STATUS" -ne 0 ] || fail "the reader was allowed to open a tab"
-grep -q "act:tabs(own)" "$SUPPORT/denied.txt" || fail "the denial did not name the missing capability"
-printf '   %s\n' "$(head -1 "$SUPPORT/denied.txt")"
+# Two honest refusals are correct here. The app's boundary denies the call and names
+# `act:tabs(own)`; since the read-only catalogue filters mutating verbs (#18), the client also
+# refuses an unadvertised `open_tab` before dispatch. Neither is a pass we should hide: an
+# advertised mutating verb would be the bug.
+if grep -q "act:tabs(own)" "$SUPPORT/denied.txt"; then
+    printf '   %s\n' "$(head -1 "$SUPPORT/denied.txt")"
+elif grep -q "Unknown tool: open_tab" "$SUPPORT/denied.txt"; then
+    printf '   open_tab is not advertised to a reader; the client refused it before dispatch\n'
+else
+    fail "the reader was refused, but not with a denial or an unadvertised tool"
+fi
 
 step "status names the writer and a reader"
 ( sleep 60 | CRAB_SUPPORT_DIR="$SUPPORT" "$CLI" repl --read-only > "$SUPPORT/reader-repl.log" 2>&1 ) &
