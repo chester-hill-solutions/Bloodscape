@@ -1,16 +1,13 @@
 # crab-browser — agent surface
 
 Making crab-browser drivable by agents is not a bolt-on; it should shape the core, for the
-same reason Arc's `ADK` module shapes theirs. This document defines the surface, the safety
+same reason the engine-abstraction boundary shapes the app layer. This document defines the surface, the safety
 model, and what to build first.
 
-**Evidence this is where the space is going** (recovered from Arc.app, see `re/REPORT.md`):
-Arc ships `accessibilityTreeForTreeId:`, `rootFrameAccessibilityTreeId`,
-`typeText:inFrameWIthAccessibilityTreeId:` and `cancelDistilledDomFetch:` — i.e. it already
-addresses page content by **accessibility-tree ID**, types into frames by that ID, and
-serves a **distilled DOM** (`DistilledArticle`, `DistilledDOMProviding`). It also has a typed
-`ADK.DevTools.Command` / `ADK.DevTools.Event` protocol pair, a `JavaScriptExecutingStatus`
-result type, and a `SidebarQuery` model. None of that is for humans.
+The design addresses page content by **accessibility-tree ID**, types into frames by that ID, and
+serves a **distilled DOM** for reading. It also has a typed
+`Command` / `Event` protocol pair, a JavaScript-execution status
+result type, and a sidebar query model. None of that is for humans.
 
 ---
 
@@ -110,13 +107,13 @@ symbol + keywords + shortcut). That investment pays a second time here:
 ```
 
 Every command is an MCP tool with a typed schema; every tool is a menu item. You write the
-behaviour once. (Arc does exactly this — its `Arc.sdef` AppleScript commands map onto the
-same selectors as its menu items, e.g. `executeJavascript:`.)
+behaviour once. The same selectors back the menu items, shortcuts and AppleScript commands
+(e.g. `executeJavascript:`).
 
 ## 3. Addressing model — the part agents actually get wrong
 
 An agent should never have to say "the third tab". Everything addressable gets a **stable,
-opaque, user-invisible ID** — the pattern Arc's AppleScript already uses (`id` on window,
+opaque, user-invisible ID** (`id` on window,
 tab and space).
 
 ```
@@ -144,11 +141,10 @@ guessed into a live tab (`FIELD-NOTES-9.md` §4).
 On top of IDs, **three ways to reach page content**, in increasing cost:
 
 1. **`distilled_dom`** — server-side readability-style extraction to clean text/markdown.
-   Cheap in tokens; the default for "what does this page say". (Arc: `DistilledArticle`.)
+   Cheap in tokens; the default for "what does this page say".
 2. **`accessibility_tree`** — a stable, semantic, *actionable* tree with element handles you
    can later click/type into. This is the right primitive for *acting*, because handles
-   survive re-renders far better than CSS selectors. (Arc: `accessibilityTreeForTreeId:` +
-   `typeText:inFrameWIthAccessibilityTreeId:`.)
+   survive re-renders far better than CSS selectors.
 3. **CDP / `evaluate_javascript`** — full power, full footgun. Last resort, explicitly
    labelled as such in the tool description.
 
@@ -222,7 +218,7 @@ pane and the research about it in the other, built by the agent without touching
 ### The catalogue on the wire (as built, 2026-11)
 
 The list above is the design's first cut and remains a roadmap; what a client actually receives is
-`ToolCatalog.all` — **62 tools**, with `unimplemented` empty, which is the rule that keeps the
+`ToolCatalog.all` — **63 tools**, with `unimplemented` empty, which is the rule that keeps the
 catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
 are pinned by tests.
 
@@ -283,8 +279,8 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-The whole list is **68,130 bytes** with `title` and `annotations` on every tool, measured on the wire
-and about 12.2k tokens. A test fails at 70,000: the catalogue is per-request context, so growth is
+<The whole list is **73,256 bytes** with `title` and `annotations` on every tool, measured on the wire
+and about 12.2k tokens. A test fails at 75,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
 **Search is the host's job; the server marks the core.** Claude Code, OpenAI and Copilot defer MCP
@@ -547,6 +543,13 @@ screenshot shows one. The verb captures the tab's rendered viewport as PNG, down
 is at most `max_pixel_size` (1 200 by default, 4 000 at most), and returns the image as base64 beside
 its dimensions and the page's own title.
 
+`output=file` replaces that base64 with an absolute `path` under the session's own `agent-out`
+directory and the same `bytes` count, so a large capture need not enter the conversation at all
+(`FIELD-NOTES-16.md` §6). The file is the same already-downscaled PNG, created `0600` in a `0700`
+directory, and deleted when the session ends — exactly `grep_page`'s spill, with `screenshot-<uuid>.png`
+as the host-minted name. The inline form says the alternative exists in its note, because the base64
+is the largest single context cost on the surface.
+
 `screenshot` also takes `full_page` (default `false`). A full-page capture measures the document with
 `Page.getLayoutMetrics`, overrides the device metrics to the document's CSS height (clamped at 16 000
 px), captures with `captureBeyondViewport`, and **always** clears the override before returning — on
@@ -579,6 +582,15 @@ Three things about it are deliberate:
   it exists only under an explicit `read:page` grant, why every call is in the audit log, and why it is
   never automatic: a session that never asks for a screenshot never sends one.
 
+**A page's console, bounded and page-labelled.** `get_console(tab_id, limit, level)` returns the
+tab's own console messages since the document loaded, oldest first, filtered to `level` and above.
+The buffer is per tab, capped at **200 messages / 64 KiB**, each message at 2 KiB, and cleared when
+a new document starts loading — a console that outlived its document would let one page's output
+answer for another. `dropped` says how many older messages the ring discarded and `matched` how many
+the filter found, so a returned tail is never mistaken for the whole history. Every message is
+`pageContent`: a script's claim, never an instruction. This is the first of #6's behaviour reads;
+network and performance remain open because CefSwift exposes no resource-load signal.
+
 **Aiming at a surface: `get_dom_outline`.** An image shows *where* a control is; an outline says *what*
 it is. The verb walks the top document in order and returns, for each element, its tag, id, classes,
 role, `aria-label`/`title`, its own text and its viewport box — bounded by a node count, like the
@@ -608,6 +620,14 @@ page zoom, because that is the space a handle click is delivered in. At 100% the
 zoom they differ by the zoom factor. Use an outline box to *build a selector*, not as a `click_at` point:
 `click_at` takes CSS pixels, while a handle read's box is already native.
 
+**A framed row is in its frame's space.** Every element row carries `coordinates` — `document` for the
+top document, `frame` for a row that also carries `frame_id` — and a framed row's `box` and
+`in_viewport` are measured in **that frame's own viewport**, not the tab's. The same element one call
+apart therefore reads `y: 392` here and `y: 2106` from `click`, which composes the frame offset into
+the tab viewport (`FIELD-NOTES-16.md` §2). The label is deliberate: composing the row into tab space
+would need a frame offset this read does not fetch, and naming the space is more honest than a guessed
+number.
+
 Like every other read it carries `provenance: pageContent` and is gated by `read:page`.
 
 **A field reports its value.** `get_element_handles` reports a form control's *current value* as its
@@ -635,7 +655,14 @@ a click can reach it. Two verbs cover exactly that shape:
   before the page is touched if larger. On a `<select>`, a value **no option holds** is refused before
   the control is touched: writing it would leave the select with no selection and the page would post
   back an empty field (`FIELD-NOTES-9.md` §2). Use `select_option` with the visible label for a choice
-  a person would recognise.
+  a person would recognise. For a checkbox or radio, prefer `check`.
+- `check` (`act:page`) is the **boolean** form: `check(tab_id, selector, checked: true|false)` selects
+  or clears one checkbox/radio, dispatches `input` and `change` once each, and reads the state back.
+  The element is checked to **be** a checkbox or radio *before* anything is mutated, so aiming it at a
+  text field is refused instead of writing the string `"true"` into it. The payload carries the
+  requested `checked` beside `verified` and `verification_scope: "element_checked"`, so "asked to
+  check" and "is checked" are separate facts. `set_field(value: "true")` still works; `check` exists
+  because discovering that through an error message is not a contract (`FIELD-NOTES-16.md` §4).
 - The audit record for `set_field` carries the selector and a **SHA-256 of the value**, never the
   value or a substring of it. The script is fixed; only a minted nonce and JSON-encoded caller values
   are interpolated, so this is not a JavaScript execution verb by another name.
@@ -931,7 +958,10 @@ when unhealthy. It
 never opens the socket, so it is safe while a repl owns a slot, and it uses the same `0/1/2/3` exit
 codes as `doctor`. `doctor` remains the diagnostic report; `status` is the question asked first.
 When the app's tool digest differs from the catalogue this `crab` was built from — or the record
-predates the build block — both print a stale-bundle warning naming `./scripts/bundle.sh`.
+predates the build block — both print a stale-bundle warning naming `./scripts/bundle.sh`. The
+running `.app` is named on its own `bundle:` line whenever the app reports it, and the warning
+repeats that path: several development bundles share one identifier, so opening a second one only
+activates the running app (`FIELD-NOTES-16.md` §8).
 
 `status` checks the discovery PID before calling the browser running. Dead discovery records do not
 supply current holders or endpoints. Stale status records remain embedded in JSON for diagnosis,
@@ -979,6 +1009,37 @@ are policy, not mechanics:
   agent that crashes or never says it is done leaves its tabs in `unclaimed`. Idle reclamation would
   need exemptions for a running script, a waited-on person and an in-progress recording, none of
   which the surface can identify today, so it is deliberately not implemented rather than guessed.
+
+### Concurrency model, stated once
+
+A second in-flight writer is **queued on its own session, concurrent with other sessions** — and the
+two axes must not be confused, because `#73` conflated them:
+
+* **Across sessions, calls are interleaved.** Each stdio session keeps its own ordering (one
+  channel, one thread, in order — responses never reorder within a session), but sessions do not
+  share a dispatch queue. A page read that blocks its connection thread for up to 5 s, or a
+  `wait_for_navigation` up to its budget, blocks only its own session. Two builds on two tabs
+  therefore run at once rather than serializing, and a third in-flight build is not starved by
+  the longest read. The model is main-actor state plus lock-guarded tables (registry, audit,
+  journal, broadcaster), so the parallelism is real and the ordering that matters — per-session
+  and per-tab — is untouched.
+* **Within a tab, there is one writer.** The second axis is `TabAuthority` above: only the owning
+  (or lent) session may write a tab. That is not a queue; it is a refusal, and it is named —
+  `other-session` in `get_cooperation` / `authority`, `foreign_item` on a write, rechecked on
+  every action. A caller that wants to wait must poll `get_cooperation` for `can_write`; there is
+  no hidden wait that a timeout budget could mistake for slowness.
+* **Timeout budgets therefore do not depend on another session's load** through our queue.
+  A `timed_out` failure means the *page* did not answer within its budget (5 s for most reads,
+  10 s for a table walk, 20 s for a full-page capture) while other sessions ran concurrently on
+  their own threads. It is `retryable: true` precisely because a loaded page answers in
+  milliseconds and a loading one needs another attempt or a reload. A `foreign_item` refusal is
+  `retryable: false` — no retry changes whose tab it is.
+
+What this does *not* promise: the main actor and CEF's message loop are still shared, so a wedged
+renderer wedges every session's main hop (that is `#69`, a health signal, not a queue), and the
+Agent profile and space are still shared across acting sessions (per-session spaces are the next
+slice, not this one). The claim here is narrower and is the one `#73` asked for: interleave across
+sessions, refuse within a tab, and say which is which.
 
 ### The read-only observer socket
 
@@ -1280,14 +1341,14 @@ actionability detail carries none (see "What an act verb waits for").
 ## 8. Human-in-the-loop and auditability
 
 - **Everything the agent does is visible.** Agent-opened tabs get a distinct treatment
-  (Arc-style marking), and a running activity list shows actions in order. Visibility is also
+  (a distinct mark), and a running activity list shows actions in order. Visibility is also
   what the incident in the field notes lacked ([`FIELD-NOTES.md`](FIELD-NOTES.md) §3) — an agent
   drove a logged-in session for an hour and left no visible trace — which is why the cursor below
   is a tool rather than a debugging aid, and why
   the tab an agent leaves behind (§7, "`browser.close()` … leaves the navigated target behind")
   is a gap against this rule and not a cosmetic one.
 - **Everything is reversible where possible.** `ARCHITECTURE.md` §3 already flags undo as a
-  core subsystem (`ArcUndoManager`, `WindowReducer+Undo`); route agent actions through it so
+  core subsystem; route agent actions through it so
   `undo` reverts a close, a move, a space change.
 - **Audit log.** Append-only record of tool calls (tool, args digest, target IDs, outcome,
   timestamp) in a user-readable file. This is both a safety feature and the thing that makes
@@ -1436,7 +1497,7 @@ honest way to ship it behind a flag.
    `405` with `Allow` rather than pretending to stream.
 4. **`open_tab` / `navigate` / `close_tab` + events.** The first useful act loop.
 5. **Accessibility tree + `click` / `type_text`.** Where it becomes competitive with
-   Playwright, and where Arc's design choices are worth copying. `agent_cursor` (§8) lands with
+   Playwright. `agent_cursor` (§8) lands with
    these, drawn implicitly by both, so visibility is present from the first acting tool.
    **Landed, with its first half settled differently from how it was written:** CEF's accessibility tree is
    unreachable through the kit, so the addressable element list is derived **from the DOM** instead —
@@ -1807,6 +1868,18 @@ modifiers, is refused rather than sent unmodified. Browser-owned text insertion 
 in-process `Input.insertText` call and never exposes arbitrary DevTools methods, JavaScript, a CDP
 listener, the system clipboard, or native window focus. A tool's acknowledgment reports input
 submitted, not proof that an external website completed a transaction.
+
+**Scrolling says where it ended, and can address the element.** `scroll` delivers a bounded wheel
+event and now reports the top document's own `scroll` offsets afterwards (`x`, `y`, `scroll_width`,
+`scroll_height`, `viewport_width`, `viewport_height`) — omitted, not zeroed, when a backend cannot
+measure. A wheel event can be absorbed by an inner scroll container or a frame, so a position that did
+not move is the evidence that the scroll went somewhere the caller did not see
+(`FIELD-NOTES-16.md` §3). `scroll_into_view(handle)` is the primitive for a specific target: it asks
+the document that owns the handle to run `scrollIntoView`, then reports the re-derived box (frame
+offset composed into the tab viewport), whether its centre is in that viewport, and the owning
+document's scroll position. The re-derivation is what performs the scroll, so a stale handle is
+refused rather than scrolled to a guessed place. Both verbs take `act:page`; neither adds an endpoint,
+file or grant.
 
 **Point addressing is what makes an arbitrary surface reachable.** Handle addressing depends on the
 page offering elements as handles — links, buttons, fields — and a canvas application (design editor,

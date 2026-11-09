@@ -377,6 +377,14 @@ extension WindowRegistry: AgentPageActing {
             .agentScroll(itemID: itemID, deltaX: deltaX, deltaY: deltaY)
     }
 
+    public func agentScrollIntoView(
+        itemID: SidebarItemID,
+        handle: String
+    ) async throws -> AgentPageScrollIntoView {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentScrollIntoView(itemID: itemID, handle: handle)
+    }
+
     public func agentClick(
         itemID: SidebarItemID,
         handle: String,
@@ -422,6 +430,20 @@ extension WindowRegistry: AgentPageActing {
             .agentSetField(itemID: itemID, selector: selector, value: value, timeout: timeout)
     }
 
+    public func agentCheck(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        checked: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentCheck(
+                itemID: itemID, frameID: frameID, selector: selector,
+                checked: checked, timeout: timeout
+            )
+    }
+
     public func agentSetField(
         itemID: SidebarItemID,
         frameID: String?,
@@ -432,6 +454,21 @@ extension WindowRegistry: AgentPageActing {
         try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
             .agentSetField(itemID: itemID, frameID: frameID, selector: selector,
                            value: value, timeout: timeout)
+    }
+
+    public func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        commit: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        try await requireController(for: itemID, error: AgentPageActionError.noSuchItem(itemID))
+            .agentSetField(
+                itemID: itemID, frameID: frameID, selector: selector,
+                value: value, commit: commit, timeout: timeout
+            )
     }
 
     public func agentUploadFile(

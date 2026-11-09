@@ -590,6 +590,39 @@ enum CefInjectedScripts {
         """
     }
 
+    /// The script that reads one document's own scroll position, in its own CSS pixels.
+    ///
+    /// No input, no scrolling and no page mutation: this is a measurement, and it exists because a
+    /// delivered wheel event cannot report whether it moved anything (`FIELD-NOTES-16.md` §3). The
+    /// offsets are the document's `window`; an inner scroll container can move without changing them,
+    /// which is why the result names the document it measured rather than claiming the whole page moved.
+    ///
+    /// Every number is coerced through `isFinite`, so a page that has replaced `window.scrollY` with
+    /// something odd yields `0` rather than a JSON `null` that would fail the whole decode. `scrollingElement`
+    /// is the standards-correct scroller; the two document elements are only a fallback for pages that
+    /// predate it.
+    static func scrollPositionScript(nonce: String) -> String {
+        """
+        (function () {
+          try {
+            var el = document.scrollingElement || document.documentElement || document.body;
+            function finite(n) { return (typeof n === 'number' && isFinite(n)) ? n : 0; }
+            console.log('\(EngineScrollPositionReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+              x: finite(Number(window.scrollX || window.pageXOffset || 0)),
+              y: finite(Number(window.scrollY || window.pageYOffset || 0)),
+              scroll_width: finite(el ? Number(el.scrollWidth || 0) : 0),
+              scroll_height: finite(el ? Number(el.scrollHeight || 0) : 0),
+              viewport_width: finite(Number(window.innerWidth || 0)),
+              viewport_height: finite(Number(window.innerHeight || 0))
+            }));
+          } catch (e) {
+            // Swallowed on purpose: a page that throws here simply never reports, and the read times
+            // out. Letting it escape would tell the page that we measured it and how.
+          }
+        })();
+        """
+    }
+
     /// A bounded ancestor walk finds a semantic control or the nearest passage. No input event,
     /// scrolling, field value, or guessed generic button is used to create this context.
     static func elementAtPointScript(nonce: String, point: EnginePoint) -> String {
@@ -1308,7 +1341,9 @@ enum CefInjectedScripts {
         """
     }
 
-    static func fieldWriteScript(nonce: String, selector: String, value: String) -> String {        """
+    static func fieldWriteScript(
+        nonce: String, selector: String, value: String, commit: Bool = false
+    ) -> String {        """
         (function () {
           try {
             var wanted = \(jsStringLiteral(selector));
@@ -1418,6 +1453,11 @@ enum CefInjectedScripts {
                 };
                 fire('input');
                 fire('change');
+                // `commit` is for forms that validate on **blur**, not on change: their validity flag
+                // is only ever set by the blur handler, so a write that never blurs can never become
+                // valid (`FIELD-NOTES-16.md` §5). Dispatched after `change` and before the read-back,
+                // so `verified` describes the state a focused person's tab-away would have produced.
+                if (\(commit ? "true" : "false")) fire('blur');
 
                 var actual;
                 if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
@@ -1430,6 +1470,70 @@ enum CefInjectedScripts {
                 slot.value_length = byteLength(wantedValue);
                 slot.verified = actual === expected;
                 if (!slot.verified) slot.reason = 'the page rewrote the field after input/change';
+              }
+            }
+            console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));
+          } catch (e) {
+            // A page that throws does not report; the write times out rather than claiming success.
+          }
+        })();
+        """
+    }
+
+    /// Sets one checkbox/radio's boolean state, refusing anything that is not one.
+    ///
+    /// The guard is the point: `set_field(value: "true")` also works on a checkbox, but on a text
+    /// field it would write the string `"true"`. This script resolves the selector, checks the tag and
+    /// type **before** mutating, then dispatches `input`/`change` once each and reads the state back.
+    /// The report is ``EngineFieldWriteReport``'s, so the wire shape is the one callers already know
+    /// (`FIELD-NOTES-16.md` §4).
+    static func checkFieldScript(nonce: String, selector: String, checked: Bool) -> String {
+        return """
+        (function () {
+          try {
+            var wanted = \(jsStringLiteral(selector));
+            var want = \(checked);
+            var all;
+            try {
+              all = document.querySelectorAll(wanted);
+            } catch (e) {
+              console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify({
+                status: 'refused', selector: wanted, events: [], verified: false,
+                reason: 'invalid CSS selector'
+              }));
+              return;
+            }
+            var slot = { status: 'written', selector: wanted, count: all.length, events: [], verified: false };
+            if (all.length === 0) {
+              slot.status = 'noSuchField';
+            } else if (all.length > 1) {
+              slot.status = 'ambiguousField';
+            } else {
+              var el = all[0];
+              var tag = (el.tagName || '').toLowerCase();
+              var type = tag === 'input' ? String(el.type || 'text').toLowerCase() : null;
+              slot.tag = tag;
+              slot.type = type;
+              if (tag !== 'input' || (type !== 'checkbox' && type !== 'radio')) {
+                slot.status = 'refused';
+                slot.reason = 'not a checkbox or radio; use set_field for a text field';
+              } else {
+                // `want` is a boolean literal, not the string "true"/"false": assigning a string
+                // would coerce "false" to truthy.
+                el.checked = want;
+                var fire = function (name) {
+                  var event;
+                  try { event = new Event(name, { bubbles: true, composed: true }); }
+                  catch (e) { event = document.createEvent('Event'); event.initEvent(name, true, true); }
+                  el.dispatchEvent(event);
+                  slot.events.push(name);
+                };
+                fire('input');
+                fire('change');
+                slot.verified = !!el.checked === want;
+                if (!slot.verified) {
+                  slot.reason = 'the page rewrote the checked state after input/change';
+                }
               }
             }
             console.log('\(EngineFieldWriteReport.sentinel)' + '\(nonce)' + ':' + JSON.stringify(slot));

@@ -39,7 +39,7 @@ working code.
 ```
 M0 EngineBridge ──► M1 Domain ──► M2 Commands ──► M3 P0 browser ──► M4 Agent T1 ──► M5 Agent T2 + L0
                         │                                                   │
-                        └───────────────────────────────────────────────────┴──► M6 Arc differentiators
+                        └───────────────────────────────────────────────────┴──► M6 Differentiators
                                                                                 └──► M7 Safety L1–L3
 ```
 
@@ -87,15 +87,15 @@ now an explicit `{"kind": …, "value": …}` shape, and `testSidebarItemContent
 pins it so it cannot silently revert.
 
 **Deliverables**
-- `SidebarItem` as an **enum** from day one (`tab | easel | document | sharedObject`) — Arc's
-  `TabCellState`/`EaselCellState`/`ArcDocumentCellState` split is the lesson.
+- `SidebarItem` as an **enum** from day one (`tab | easel | document | sharedObject`) — modeling
+  an item as a union from the start avoids rewriting the sidebar later.
 - `Space`, `Window` (`normal | incognito | little`), `Profile`, `Tab`; three sidebar tiers
-  (`topApp | pinned | unpinned`, per the `Arc.sdef` evidence).
+  (`topApp | pinned | unpinned`).
 - Stable opaque IDs: `ws_`, `sp_`, `tb_`, `pf_` — the addressing scheme `AGENT-SURFACE.md` §3
   needs, decided now rather than after the MCP tools exist.
-- `Storable*` persistence with a schema version and a migration entry point. Arc needed
-  `WindowsData+Migration` and `SiteSearchMigrations`; assume we will too.
-- Undo as a core subsystem, not a per-view hack (Arc: `ArcUndoManager`).
+- `Storable*` persistence with a schema version and a migration entry point; assume migrations
+  will be needed.
+- Undo as a core subsystem, not a per-view hack.
 
 **Exit criteria:** state round-trips to disk; a migration test exists; reordering an item
 across containers is undoable.
@@ -133,8 +133,7 @@ Injecting the engine (or a protocol) behind it should happen in M3, before the l
 
 **Deliverables**
 - `Command { id, title, symbol, keywords, shortcut, args }`.
-- Seed from the 210 recovered commands in `re/raw/arc-menu-commands.txt` — that's a ready-made
-  inventory of what a browser's command surface actually contains.
+- A command inventory covering what a browser's command surface actually contains.
 - Menu bar + keyboard shortcut wiring; a ⌘K palette with keyword search.
 
 **Exit criteria:** adding a command makes it appear in the menu, the palette and the shortcut
@@ -400,7 +399,7 @@ global, so layout and workspace logic is now covered by tests. The suite is **15
   yet routine.** `openTab` always adds a pane and `restoreArchived` calls `addPane`, so no ordinary
   command leaves a tab without one. The state is reachable only because the model *permits* it (an
   item in a space with no pane), which is exactly how axis 3 was verified. It becomes routine when
-  panes stop being 1:1 with sidebar tabs — the Arc-style split already planned for M6.
+  panes stop being 1:1 with sidebar tabs — the split already planned for M6.
 
 Two real bugs the new tests caught, neither visible in the UI:
 
@@ -725,7 +724,7 @@ before the first mutating tool exists, which is the whole reason the work was sp
 
 ---
 
-## M6 — Arc differentiators
+## M6 — Differentiators
 
 **Completed: pane workspace (2026-10-26).** Move and swap live panes by dragging within a space/window,
 drop tabs beside a page to create a split, and orient each split group independently. One large
@@ -735,7 +734,7 @@ page state. The local preview is `dist/CrabScape-Panes.app`; 1,411 tests, packag
 native gestures pass. Execution and evidence: [`.plan/pane-workspace.md`](.plan/pane-workspace.md).
 
 Split view · **Space theming** (`SpaceStyleEditor`/`WindowThemeUI` — spaces themselves, with their own
-tabs and panes and a switcher, landed early with schema v3, above) · Little Arc · Library
+tabs and panes and a switcher, landed early with schema v3, above) · Little quick-peek window · Library
 (Easels/Notes/Documents) · Import from another browser · accessibility-tree addressing +
 `click`/`type_text` · distilled DOM · Boosts · Command Bar ranking · shortcuts education.
 
@@ -765,8 +764,7 @@ tabs and panes and a switcher, landed early with schema v3, above) · Little Arc
   and Spaces, floating over fullscreen apps, and returning to the prior tab/pane layout without
   losing state.
 
-This is where the Arc deep-dive pays off — see `re/DECOMPILE-TARGETS.md`. The three
-decompilations feed: command-bar ranking, the Boost execution contract, and space-theme colour
+Three areas drive M6: command-bar ranking, the Boost execution contract, and space-theme colour
 derivation.
 
 **Depends on:** M3 (M4/M5 for the a11y + distilled-DOM tools).
@@ -807,7 +805,7 @@ with the rule that every payload that ever works becomes a permanent test.
 - **CEF update cadence.** We own engine security patches now — the cost we accepted in
   `ARCHITECTURE.md` §1. Define a rebase cadence and a way to see how far behind `CEF_VERSION` we
   are. This is a standing obligation, not a task.
-- **Design system.** Semantic tokens (own values, Arc's naming), SF Symbols throughout.
+- **Design system.** Semantic tokens (own values), SF Symbols throughout.
 - **Tests.** The `Storable*` migrations and the agent policy both need real test coverage;
   both are things that silently rot.
 
@@ -885,5 +883,5 @@ window-loss** bug is closed by removing the capability instead of guarding the k
 ## Explicitly not now
 
 WKWebView (revisit only if extensions/CDP drop off — `ARCHITECTURE.md` §1) · remote MCP
-transport (deferred by locked decision 3) · Electron/Tauri · a Chromium fork · Arc's telemetry
-stack · Ask Arc / LLM features.
+transport (deferred by locked decision 3) · Electron/Tauri · a Chromium fork · the full telemetry
+stack · LLM features.

@@ -22,6 +22,9 @@ final class CefEngineTab: EngineTab {
     private var askAgentContextMenu = CefAskAgentContextMenu()
     private var askAgentContextMenuDocument: UInt64?
     private var programmaticInput: CefProgrammaticInputSession?
+    /// The page's own console, bounded and cleared with its document. Ours only: sentinel-framed
+    /// reports are the engine's traffic and are never stored.
+    private var consoleBuffer = CefConsoleBuffer()
     private let pageDialogs = CefPageDialogSession()
     private let authSession = CefAuthSession()
     private let fileDialogSession = CefFileDialogSession()
@@ -280,6 +283,19 @@ final class CefEngineTab: EngineTab {
     /// through the console channel and this waits for it. Everything about the exchange that is not the
     /// script — the nonce, the timeout, the entry a late report must not find — belongs to
     /// ``CefElementHandlesRelay``.
+    func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog? {
+        consoleBuffer.snapshot(limit: limit, level: level)
+    }
+
+    static func consoleLevel(_ severity: CefLogSeverity) -> EngineConsoleLevel {
+        switch severity {
+        case .warning: .warning
+        case .error, .fatal: .error
+        case .info: .info
+        case .default, .verbose, .debug, .disable: .debug
+        }
+    }
+
     func requestElementHandles(
         _ query: EngineElementQuery,
         timeout: Duration
@@ -406,6 +422,19 @@ final class CefEngineTab: EngineTab {
         return EngineElementBoxReport(nonce: nonce, slot: slot)
     }
 
+    func requestScrollPosition(timeout: Duration) async -> EngineScrollPosition? {
+        await requestScrollPosition(frameID: nil, timeout: timeout)
+    }
+
+    func requestScrollPosition(frameID: String?, timeout: Duration) async -> EngineScrollPosition? {
+        guard let timeout = await readyReadBudget(timeout) else { return nil }
+        let nonce = UUID().uuidString
+        CefScrollPositionRelay.shared.expect(nonce, from: id)
+        // Fire-and-forget, like the other reads: the answer arrives at the console callback.
+        evaluateJavaScript(CefInjectedScripts.scrollPositionScript(nonce: nonce), frameID: frameID)
+        return await CefScrollPositionRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
     func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? {
         guard point.x.isFinite, point.y.isFinite, point.x >= 0, point.y >= 0,
               let timeout = await readyReadBudget(timeout),
@@ -469,12 +498,40 @@ final class CefEngineTab: EngineTab {
     }
 
     func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
+        await setField(
+            frameID: frameID, selector: selector, value: value, commit: false, timeout: timeout
+        )
+    }
+
+    func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
         guard let timeout = await readyReadBudget(timeout) else { return nil }
         let nonce = UUID().uuidString
         CefFieldWriteRelay.shared.expect(nonce, from: id)
         nativeInterruptions[nonce] = { CefFieldWriteRelay.shared.abandon(nonce) }
         defer { nativeInterruptions[nonce] = nil }
-        evaluateJavaScript(CefInjectedScripts.fieldWriteScript(nonce: nonce, selector: selector, value: value), frameID: frameID)
+        evaluateJavaScript(
+            CefInjectedScripts.fieldWriteScript(
+                nonce: nonce, selector: selector, value: value, commit: commit
+            ),
+            frameID: frameID
+        )
+        return await CefFieldWriteRelay.shared.wait(for: nonce, timeout: timeout)
+    }
+
+    func setChecked(
+        frameID: String?, selector: String, checked: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        guard let timeout = await readyReadBudget(timeout), !Task.isCancelled else { return nil }
+        let nonce = UUID().uuidString
+        CefFieldWriteRelay.shared.expect(nonce, from: id)
+        nativeInterruptions[nonce] = { CefFieldWriteRelay.shared.abandon(nonce) }
+        defer { nativeInterruptions[nonce] = nil }
+        evaluateJavaScript(
+            CefInjectedScripts.checkFieldScript(nonce: nonce, selector: selector, checked: checked),
+            frameID: frameID
+        )
         return await CefFieldWriteRelay.shared.wait(for: nonce, timeout: timeout)
     }
 
@@ -936,6 +993,9 @@ extension CefEngineTab: CefBrowserDelegate {
         if isLoading && !state.isLoading {
             endProgrammaticInput()
             documentVersion &+= 1
+            // A new document starts a new console: keeping the old one would let a page's messages
+            // outlive the page that wrote them, and the next document never asked for that history.
+            consoleBuffer.clear()
         }
         mutate {
             $0.isLoading = isLoading
@@ -1020,6 +1080,7 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineDistilledDOMReport.sentinel,
                 EngineElementHandlesReport.sentinel,
                 EngineElementBoxReport.sentinel,
+                EngineScrollPositionReport.sentinel,
                 EngineElementAtPointReport.sentinel,
                 EngineSelectorMatchReport.sentinel,
                 EngineFieldReport.sentinel,
@@ -1029,7 +1090,17 @@ extension CefEngineTab: CefBrowserDelegate {
                 EngineTableReport.sentinel,
                 EngineGrepReport.sentinel,
             ]
-        ) else { return }
+        ) else {
+            // Not one of ours: this is the page's own console, and the one place it is kept. Bounded
+            // by `CefConsoleBuffer`, cleared with the document, and never mixed with engine traffic.
+            consoleBuffer.append(
+                level: Self.consoleLevel(level),
+                message: message,
+                source: source,
+                line: line
+            )
+            return
+        }
 
         switch frame.sentinel {
         case EngineDistilledDOMReport.sentinel:
@@ -1043,6 +1114,12 @@ extension CefEngineTab: CefBrowserDelegate {
         case EngineElementBoxReport.sentinel:
             if let report = EngineElementBoxReport.decode(frame), let coordinates = viewportCoordinates {
                 CefElementBoxRelay.shared.deliver(coordinates.native(report), from: id)
+            }
+        case EngineScrollPositionReport.sentinel:
+            // No coordinate transform: a scroll offset is CSS pixels by definition and never reaches
+            // an input API, unlike the boxes this handler converts.
+            if let report = EngineScrollPositionReport.decode(frame) {
+                CefScrollPositionRelay.shared.deliver(report, from: id)
             }
         case EngineElementAtPointReport.sentinel:
             if let report = EngineElementAtPointReport.decode(frame), let coordinates = viewportCoordinates {

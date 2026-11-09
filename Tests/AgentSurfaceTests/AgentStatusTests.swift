@@ -288,12 +288,16 @@ final class AgentStatusTests: XCTestCase {
         var status = sampleStatus()
         status.build = .init(
             version: "0.9", number: "7",
-            toolCount: ToolCatalog.all.count - 1, toolDigest: "deadbeef"
+            toolCount: ToolCatalog.all.count - 1, toolDigest: "deadbeef",
+            bundlePath: "/Users/person/dist/CrabScape-W1.app"
         )
         let report = report(health: .healthy, status: status, discovery: nil)
         let warning = report.buildWarning ?? ""
         XCTAssertTrue(warning.contains("older than the CLI"), warning)
+        XCTAssertTrue(warning.contains("/Users/person/dist/CrabScape-W1.app"),
+                      "a stale warning must name which bundle is stale, or a person cannot switch builds")
         XCTAssertTrue(report.statusText().contains("warning:"))
+        XCTAssertTrue(report.statusText().contains("bundle:    /Users/person/dist/CrabScape-W1.app"))
         XCTAssertTrue(report.jsonString().contains("build_warning"))
     }
 
@@ -1622,4 +1626,24 @@ final class AgentStatusTests: XCTestCase {
         XCTAssertFalse(endpoint.observedMethods().contains("tools/list"), "A timed-out write must not release later buffered commands")
     }
 
+
+    /// The running `.app` is named on the one-screen answer, so a person debugging two development
+    /// bundles can tell which one is actually serving (`FIELD-NOTES-16.md` §8).
+    func testStatusNamesTheRunningBundle() {
+        var status = sampleStatus()
+        status.build?.bundlePath = "/Users/person/dist/CrabScape.app"
+        let text = report(health: .healthy, status: status, discovery: nil).statusText()
+        XCTAssertTrue(text.contains("bundle:    /Users/person/dist/CrabScape.app"), text)
+    }
+
+    /// A record written before the field existed decodes with no bundle rather than failing the whole
+    /// status read: the absence is honest, and the rest of the record is still useful.
+    func testAnOlderBuildRecordWithoutABundlePathStillDecodes() throws {
+        let json = #"{"version":"1.0","number":"1","tool_count":1,"tool_digest":"abc"}"#
+        let decoded = try JSONDecoder().decode(
+            AgentStatus.Build.self, from: Data(json.utf8)
+        )
+        XCTAssertNil(decoded.bundlePath)
+        XCTAssertEqual(decoded.toolCount, 1)
+    }
 }

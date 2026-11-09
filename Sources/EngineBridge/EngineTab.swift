@@ -243,9 +243,32 @@ public protocol EngineTab: AnyObject, Identifiable {
     /// element, so there is nothing to truncate.
     func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport?
 
+    /// Where a document's own scroll is, right now.
+    ///
+    /// `scroll` delivers a wheel event and cannot know whether the document moved (`FIELD-NOTES-16.md`
+    /// §3). This is the read that answers it: the offsets and the scrollable extent of the document the
+    /// report came from, bounded to what a caller needs to tell "scrolled 600 px" from "did not move".
+    ///
+    /// These are **CSS pixels**, and they are the reported document's own `window` — not a point and not
+    /// a viewport rect, so no coordinate conversion applies. An inner scroll container, or a scroller in
+    /// another frame, can move without changing these values; the answer is deliberately about the
+    /// document that reported, and the caller is told which one that was.
+    ///
+    /// `nil` means the page did not answer. A backend that cannot report returns `nil` from the default
+    /// below rather than inventing zeros, because `0` is a real scroll position.
+    func requestScrollPosition(timeout: Duration) async -> EngineScrollPosition?
+
     /// Reads the visible node beneath a person's viewport point without moving the page or focus.
     /// A reported `passage` is text context, not a guessed interactive control.
     func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport?
+
+    /// The tab's bounded console ring, oldest entry first.
+    ///
+    /// A pull, not a page script: the engine already receives every console message, so this asks the
+    /// buffer it kept. `level` filters to that severity and above; `limit` is the newest N. `nil`
+    /// means the backend has no buffer, which is a different answer from an empty one. The buffer is
+    /// per tab and cleared on navigation, so entries never outlive the document that wrote them.
+    func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog?
 
     /// Clicks an arbitrary viewport point given in **CSS pixels**.
     ///
@@ -369,9 +392,31 @@ public protocol EngineTab: AnyObject, Identifiable {
     func requestDistilledDOM(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
     func requestDOMOutline(frameID: String?, maxNodes: Int, timeout: Duration) async -> EngineDistilledDOM?
     func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport?
+    /// The frame-addressed scroll position. `frameID == nil` is the top document.
+    func requestScrollPosition(frameID: String?, timeout: Duration) async -> EngineScrollPosition?
     func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport?
     func requestField(frameID: String?, selector: String, timeout: Duration) async -> EngineFieldReport?
     func setField(frameID: String?, selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport?
+    /// Sets one checkbox or radio's **boolean** state, by selector, and reports whether the page kept it.
+    ///
+    /// The same scripted event sequence as ``setField(frameID:selector:value:timeout:)`` — `input` and
+    /// `change` once each, then a read-back — but the target is checked **before** anything is
+    /// mutated: a selector that matches a text field, a button or nothing is refused rather than having
+    /// the string `"true"` written into it. That guard is why this is a separate seam rather than a
+    /// spelling of `setField` (`FIELD-NOTES-16.md` §4).
+    func setChecked(
+        frameID: String?, selector: String, checked: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport?
+    /// The same write, with an optional `blur` after `change`.
+    ///
+    /// Forms that validate on blur keep their validity flag in the blur handler, so a value written
+    /// through `input`/`change` alone can never become valid (`FIELD-NOTES-16.md` §5). `commit: true`
+    /// dispatches `blur` after `change` and **before** the read-back, so `verified` describes the
+    /// state tabbing away would have produced. A backend that cannot blur the field must return `nil`
+    /// for `commit: true` rather than silently dropping it.
+    func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport?
     /// Assigns a file to a page's `<input type=file>` and reports whether the page kept it.
     ///
     /// A scripted DOM write, not a native chooser: the bytes are bounded by the caller, the page
@@ -677,7 +722,16 @@ extension EngineTab {
     /// the distinct, successful answer described on the requirement.
     public func requestElementBox(handle: String, timeout: Duration) async -> EngineElementBoxReport? { nil }
 
+    /// Default: **this backend cannot report a scroll position**, and returns `nil` rather than zeros.
+    ///
+    /// Same reason as every other default here: a scroll position of `0` is a real answer ("the document
+    /// is at its top"), so a backend with no way to measure must not be made to say it.
+    public func requestScrollPosition(timeout: Duration) async -> EngineScrollPosition? { nil }
+
     public func requestElementAtPoint(_ point: EnginePoint, timeout: Duration) async -> EngineElementAtPointReport? { nil }
+
+    /// Default: **this backend keeps no console buffer**, and says so with `nil`.
+    public func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog? { nil }
 
     /// Default: **this backend cannot match a selector**, and says so by returning `nil`.
     ///
@@ -693,6 +747,19 @@ extension EngineTab {
 
     /// Default: **this backend cannot write a form field**, and says so with `nil`.
     public func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? { nil }
+
+    /// Default: **this backend cannot set a checkbox**, and says so with `nil`.
+    public func setChecked(
+        frameID: String?, selector: String, checked: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? { nil }
+
+    /// Default: a backend that cannot blur can still write, but **must not pretend** it committed.
+    public func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        guard !commit else { return nil }
+        return await setField(frameID: frameID, selector: selector, value: value, timeout: timeout)
+    }
 
     /// Default: **this backend cannot put a file into a page**, and says so with `nil`.
     public func uploadFile(
@@ -781,6 +848,12 @@ extension EngineTab {
     public func requestElementBox(frameID: String?, handle: String, timeout: Duration) async -> EngineElementBoxReport? {
         guard frameID == nil else { return nil }
         return await requestElementBox(handle: handle, timeout: timeout)
+    }
+
+    /// Default: the frame-addressed form forwards to the top-document read, and refuses a frame.
+    public func requestScrollPosition(frameID: String?, timeout: Duration) async -> EngineScrollPosition? {
+        guard frameID == nil else { return nil }
+        return await requestScrollPosition(timeout: timeout)
     }
 
     public func requestSelectorMatch(frameID: String?, selector: String, timeout: Duration) async -> EngineSelectorMatchReport? {
@@ -1056,6 +1129,50 @@ public struct EngineViewport: Sendable, Equatable, Decodable {
     public init(width: Double, height: Double) {
         self.width = width
         self.height = height
+    }
+}
+
+/// Where one document's own scroll is, as the page measured it.
+///
+/// Carried by ``EngineTab/requestScrollPosition(timeout:)`` and returned by `scroll` and
+/// `scroll_into_view`. Every value is in **CSS pixels of the document that reported** and needs no
+/// coordinate conversion: `x`/`y` are the window's own scroll offsets, `scrollWidth`/`scrollHeight`
+/// the scrollable extent, and `viewportWidth`/`viewportHeight` the visual viewport. They say whether
+/// the document moved and whether there is anywhere left to go — not which inner scroller a wheel
+/// event reached, which no read can know (`FIELD-NOTES-16.md` §3).
+///
+/// `Encodable` as well as `Decodable` because the tool payload carries it back out; the coding keys
+/// are the agreement between the injected script and this type.
+public struct EngineScrollPosition: Sendable, Equatable, Codable {
+    public var x: Double
+    public var y: Double
+    public var scrollWidth: Double
+    public var scrollHeight: Double
+    public var viewportWidth: Double
+    public var viewportHeight: Double
+
+    public init(
+        x: Double,
+        y: Double,
+        scrollWidth: Double,
+        scrollHeight: Double,
+        viewportWidth: Double,
+        viewportHeight: Double
+    ) {
+        self.x = x
+        self.y = y
+        self.scrollWidth = scrollWidth
+        self.scrollHeight = scrollHeight
+        self.viewportWidth = viewportWidth
+        self.viewportHeight = viewportHeight
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case x, y
+        case scrollWidth = "scroll_width"
+        case scrollHeight = "scroll_height"
+        case viewportWidth = "viewport_width"
+        case viewportHeight = "viewport_height"
     }
 }
 
@@ -1800,6 +1917,41 @@ public struct EngineElementBoxReport: Sendable, Equatable {
               let slot = try? JSONDecoder().decode(EngineElementBoxSlot.self, from: data)
         else { return nil }
         return EngineElementBoxReport(nonce: frame.nonce, slot: slot)
+    }
+}
+
+/// A page's report of where its own scroll is, as the page sends it.
+///
+/// The same transport as the other JSON-bodied reads — a sentinel, a nonce, then the body — and the
+/// body needs **no** coordinate transform, because a scroll position is CSS pixels by definition and
+/// is never passed to an input API. That is also why this report is delivered without the viewport
+/// conversion the element reports use.
+public struct EngineScrollPositionReport: Sendable, Equatable {
+    /// The marker the injected script prefixes its reports with.
+    public static let sentinel = "__crab_scroll_position__"
+
+    /// The nonce the read minted, so a report can be matched to the read that asked for it.
+    public var nonce: String
+    /// The document's scroll offsets and extent at the moment of the read.
+    public var position: EngineScrollPosition
+
+    public init(nonce: String, position: EngineScrollPosition) {
+        self.nonce = nonce
+        self.position = position
+    }
+
+    /// Parses one report, or `nil` for anything that is not one of ours.
+    public static func parse(_ message: String) -> EngineScrollPositionReport? {
+        guard let frame = EngineConsoleReport.parse(message, sentinel: sentinel) else { return nil }
+        return decode(frame)
+    }
+
+    /// Decodes the body of a frame that already matched ``sentinel``.
+    public static func decode(_ frame: EngineConsoleReport) -> EngineScrollPositionReport? {
+        guard let data = frame.body.data(using: .utf8),
+              let position = try? JSONDecoder().decode(EngineScrollPosition.self, from: data)
+        else { return nil }
+        return EngineScrollPositionReport(nonce: frame.nonce, position: position)
     }
 }
 

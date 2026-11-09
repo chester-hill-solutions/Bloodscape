@@ -5265,6 +5265,20 @@ extension BrowserController: AgentPageReading {
                 handleFrames.removeValue(forKey: element.handle)
             }
         }
+        // An empty interactive read cannot tell "nothing to act on" from "nothing loaded yet". A
+        // challenge is the one case where the page's own text can say which; the read is best-effort
+        // and never turns a successful element read into a failed one (`FIELD-NOTES-16.md` §9).
+        var challenge: PageChallenge?
+        if handles.elements.isEmpty, frameID == nil, scopeSelector == nil,
+           let text = await tab.requestPageText(
+               frameID: nil, offset: 0, expectedMutationGen: nil, maxBytes: 4_096,
+               includeOptionLists: false, timeout: timeout
+           ) {
+            guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+            challenge = PageChallengeDetector.detect(
+                title: live(itemID).title, text: text.text, totalBytes: text.totalBytes
+            )
+        }
         // `mutationGen` passes through untouched: the page reported it, this seam's job is scope and
         // authority, and the change diff above compares what the page said, not a value we derived.
         // The viewport passes through for the same reason: it is the rect the page's own flags were
@@ -5273,8 +5287,36 @@ extension BrowserController: AgentPageReading {
             elements: handles.elements,
             isTruncated: handles.isTruncated,
             mutationGen: handles.mutationGen,
-            viewport: handles.viewport
+            viewport: handles.viewport,
+            challenge: challenge
         )
+    }
+
+    /// Reads a tab's bounded console buffer.
+    ///
+    /// The same scope rule as every other page read (`read:page`, the session's own or a shared tab,
+    /// a real page with a live browser). There is no page script here: the engine already heard every
+    /// message and kept a bounded ring, and this only fetches it — so a console read cannot perturb
+    /// the page it describes.
+    public func agentConsoleLog(
+        itemID: SidebarItemID,
+        limit: Int,
+        level: EngineConsoleLevel?,
+        timeout: Duration
+    ) async throws -> EngineConsoleLog {
+        guard let item = workspace.item(itemID) else { throw AgentPageReadError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentPageReadError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
+        let identity = tab.pageContextIdentity
+        guard let log = tab.consoleLog(limit: limit, level: level) else {
+            throw AgentPageReadError.unsupported
+        }
+        try Task.checkCancellation()
+        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+        try didObserveAgentPage(itemID)
+        return log
     }
 
     /// Reads one table's data rows from a tab's page.
@@ -5625,6 +5667,20 @@ extension BrowserController: AgentPageActing {
         value: String,
         timeout: Duration
     ) async throws -> AgentPageFieldWrite {
+        try await agentSetField(
+            itemID: itemID, frameID: frameID, selector: selector, value: value,
+            commit: false, timeout: timeout
+        )
+    }
+
+    public func agentSetField(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        value: String,
+        commit: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
         let tab = try agentActableTab(itemID)
         if let frameID, let frames = tab.requestFrames(),
            !frames.contains(where: { $0.id == frameID }) {
@@ -5636,7 +5692,7 @@ extension BrowserController: AgentPageActing {
         }
         let documentVersion = tab.documentVersion
         guard let report = await tab.setField(
-            frameID: frameID, selector: selector, value: value, timeout: timeout
+            frameID: frameID, selector: selector, value: value, commit: commit, timeout: timeout
         ) else {
             try validateAgentOperation(itemID: itemID, writing: true)
             throw AgentPageActionError.timedOut(itemID)
@@ -5670,6 +5726,65 @@ extension BrowserController: AgentPageActing {
             tag: report.tag ?? "",
             type: report.type,
             valueLength: report.valueLength ?? byteCount,
+            events: report.events,
+            verified: report.verified,
+            reason: report.reason
+        )
+    }
+
+    /// Sets a checkbox or radio's boolean state through the page's own events.
+    ///
+    /// The same authority and frame rules as ``agentSetField`` (which this deliberately does not call:
+    /// the engine guard that refuses a non-checkbox before mutating is the whole reason for the verb).
+    /// `verified` is the page's checked state read back after `input`/`change`, not the value asked for.
+    public func agentCheck(
+        itemID: SidebarItemID,
+        frameID: String?,
+        selector: String,
+        checked: Bool,
+        timeout: Duration
+    ) async throws -> AgentPageFieldWrite {
+        let tab = try agentActableTab(itemID)
+        if let frameID, let frames = tab.requestFrames(),
+           !frames.contains(where: { $0.id == frameID }) {
+            throw AgentPageActionError.noSuchFrame(frameID)
+        }
+        let documentVersion = tab.documentVersion
+        guard let report = await tab.setChecked(
+            frameID: frameID, selector: selector, checked: checked, timeout: timeout
+        ) else {
+            try validateAgentOperation(itemID: itemID, writing: true)
+            throw AgentPageActionError.timedOut(itemID)
+        }
+        try Task.checkCancellation()
+        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+
+        switch report.status {
+        case .noSuchField:
+            throw AgentPageActionError.noSuchField(selector)
+        case .ambiguousField:
+            throw AgentPageActionError.ambiguousField(selector, report.count ?? 0)
+        case .refused:
+            throw AgentPageActionError.fieldRefused(report.reason ?? "the page refused this field")
+        case .unsupported:
+            throw AgentPageActionError.unsupported
+        case .written:
+            break
+        }
+
+        try didObserveAgentPage(itemID)
+        reportAgentAction(
+            tool: "check",
+            itemID: itemID,
+            summary: report.verified
+                ? "set a checkbox and read its state back"
+                : "set a checkbox; the page rewrote its state"
+        )
+        return AgentPageFieldWrite(
+            selector: report.selector,
+            tag: report.tag ?? "",
+            type: report.type,
+            valueLength: report.valueLength ?? 0,
             events: report.events,
             verified: report.verified,
             reason: report.reason
@@ -5964,7 +6079,49 @@ extension BrowserController: AgentPageActing {
         let tab = try agentActableTab(itemID)
         try await beginAgentPageInput(tab: tab, itemID: itemID)
         guard tab.scroll(by: EnginePoint(x: deltaX, y: deltaY)) else { throw AgentPageActionError.unsupported }
-        return AgentPageScroll(deltaX: deltaX, deltaY: deltaY)
+        // Delivery evidence only, unless the backend can also report the document's own offset. A
+        // wheel event has no answer, so this read is what turns "sent 800 px" into "the document moved
+        // 800 px" — or shows that it did not (`FIELD-NOTES-16.md` §3). Best effort: a backend with no
+        // scroll read reports `nil` and the result keeps the old shape.
+        let position = await tab.requestScrollPosition(timeout: Self.agentPageActionTimeout)
+        return AgentPageScroll(deltaX: deltaX, deltaY: deltaY, position: position)
+    }
+
+    /// Scrolls a handle-addressed element into view by asking its **own document** to do it.
+    ///
+    /// The handle is re-derived first, and that re-derivation is also what scrolls: the page's box
+    /// script runs `scrollIntoView` when the element is not already visible. Unlike a click, no
+    /// actionability or viewport gate applies — a scroll is the thing that makes an out-of-view target
+    /// reachable, so refusing it for being out of view would be circular. What comes back is the box
+    /// measured *after* the scroll, which is the fact a following click needs.
+    public func agentScrollIntoView(
+        itemID: SidebarItemID,
+        handle: String
+    ) async throws -> AgentPageScrollIntoView {
+        let tab = try agentActableTab(itemID)
+        let element = try await reDeriveBox(tab: tab, itemID: itemID, handle: handle)
+        let frameID = handleFrames[handle]
+        // The position is read from the document that owns the handle, not the top document: a
+        // frame's scroller is the one that moved.
+        let position = await tab.requestScrollPosition(
+            frameID: frameID, timeout: Self.agentPageActionTimeout
+        )
+        let isInViewport: Bool?
+        if let viewport = tab.viewportSize {
+            let point = Self.centre(of: element.box)
+            isInViewport = point.x >= 0 && point.y >= 0
+                && point.x < viewport.width && point.y < viewport.height
+        } else {
+            isInViewport = nil
+        }
+        return AgentPageScrollIntoView(
+            handle: handle,
+            role: element.role,
+            box: element.box,
+            isInViewport: isInViewport,
+            frameID: frameID,
+            position: position
+        )
     }
 
     private static func isControlCharacter(_ character: Character) -> Bool {

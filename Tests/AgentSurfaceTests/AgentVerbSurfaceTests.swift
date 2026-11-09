@@ -65,7 +65,8 @@ final class AgentVerbSurfaceTests: XCTestCase {
         XCTAssertEqual(
             Set(try agentVerbs(in: "Sources/BaseKit/AgentPageActing.swift")),
             Set(["agentClick", "agentTypeText", "agentFill", "agentPressKey", "agentScroll",
-                 "agentClickAt", "agentElementAtPoint", "agentSetField", "agentUploadFile"]),
+                 "agentScrollIntoView", "agentClickAt", "agentElementAtPoint", "agentSetField",
+                 "agentCheck", "agentUploadFile"]),
             "A page-acting verb was added, renamed, or removed."
         )
     }
@@ -96,8 +97,10 @@ final class AgentVerbSurfaceTests: XCTestCase {
             "fill": "agentFill",
             "press_key": "agentPressKey",
             "scroll": "agentScroll",
+            "scroll_into_view": "agentScrollIntoView",
             "click_at": "agentClickAt",
             "set_field": "agentSetField",
+            "check": "agentCheck",
             "upload_file": "agentUploadFile",
             "select_option": "agentSelectOption",
             "handle_dialog": "agentHandleDialog",
@@ -120,6 +123,7 @@ final class AgentVerbSurfaceTests: XCTestCase {
 
         let nonMutation: Set<String> = [
             "get_page_text",
+            "get_console",
             "screenshot",
             "get_distilled_dom",
             "get_dom_outline",

@@ -119,4 +119,43 @@ struct AgentFrameTests {
         #expect(click.handle == "eh_frame")
         #expect(harness.tab.requestedElementBoxHandles == ["eh_frame"])
     }
+
+    /// `FIELD-NOTES-16.md` §9: an empty handle list is also what a loading page and a challenge look
+    /// like. When the page's own text names a challenge, the read says so instead of leaving the
+    /// caller to guess why there is nothing to click.
+    @Test("an empty element read names a challenge from the page's text")
+    func emptyReadDetectsAChallenge() async throws {
+        let harness = makeHarness()
+        harness.tab.elementHandles = EngineElementHandles(elements: [], isTruncated: false)
+        harness.tab.pageText = "One more step. Please verify you are a human."
+
+        let elements = try await harness.controller.agentPageElements(
+            itemID: harness.itemID, maxHandles: 10, timeout: .seconds(1)
+        )
+
+        #expect(elements.elements.isEmpty)
+        #expect(elements.challenge != nil, "the text named a challenge, so the empty read must say so")
+        #expect(elements.challenge?.kind == .interactive)
+        #expect(harness.tab.requestedPageTextBudgets == [4_096], "the classifier gets a bounded prefix, not the page")
+    }
+
+    /// The classifier runs only for an empty interactive top read: a page that offered elements is
+    /// not re-read as text, and a frame read is not classified as the tab.
+    @Test("a non-empty read does not spend a second read on challenge detection")
+    func nonEmptyReadSkipsClassification() async throws {
+        let harness = makeHarness()
+        harness.tab.elementHandles = EngineElementHandles(
+            elements: [.init(handle: "eh_1", role: "button", text: "Go", box: .init(x: 0, y: 0, width: 10, height: 10))],
+            isTruncated: false
+        )
+        harness.tab.pageText = "Please verify you are a human."
+
+        let elements = try await harness.controller.agentPageElements(
+            itemID: harness.itemID, maxHandles: 10, timeout: .seconds(1)
+        )
+
+        #expect(elements.elements.count == 1)
+        #expect(elements.challenge == nil)
+        #expect(harness.tab.requestedPageTextBudgets.isEmpty, "a page with controls is not re-read")
+    }
 }

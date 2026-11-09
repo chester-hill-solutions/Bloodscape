@@ -1,6 +1,7 @@
 answer_turn
 ask_user
 cancel_surface
+check
 capabilities
 click
 click_at
@@ -11,6 +12,7 @@ element_at_point
 fill
 fill_secret
 get_active_context
+get_console
 get_cooperation
 get_dialog
 get_distilled_dom
@@ -47,6 +49,7 @@ restore_last_closed
 run
 screenshot
 scroll
+scroll_into_view
 search_history
 select_option
 select_page_session

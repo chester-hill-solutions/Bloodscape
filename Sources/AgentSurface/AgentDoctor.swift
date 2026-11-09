@@ -233,6 +233,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
             lines.append("status:    schema \(status.schemaVersion), listener \(status.listener.state)")
             if let build = status.build {
                 lines.append("build:     \(build.version) (\(build.number)), \(build.toolCount) tools")
+                if let path = build.bundlePath, !path.isEmpty {
+                    lines.append("bundle:    \(path)")
+                }
             }
         }
         if let warning = buildWarning {
@@ -297,6 +300,7 @@ public struct AgentDoctorReport: Sendable, Equatable {
             var line = "\(name), pid \(client.peerPid.map(String.init) ?? "unknown")"
             line += ", connected \(AgentStatus.displayDate(client.connectedAt))"
             line += " (\(AgentStatus.ageDescription(from: client.connectedAt, to: now)))"
+            line += ", \(AgentStatus.idleDescription(lastRequestAt: client.lastRequestAt, connectedAt: client.connectedAt, to: now))"
             if let last = client.lastRequestAt {
                 line += "; last request \(AgentStatus.displayDate(last))"
             }
@@ -374,6 +378,9 @@ public struct AgentDoctorReport: Sendable, Equatable {
         } else if let status {
             if let build = status.build {
                 lines.append("build:     \(build.version) (\(build.number)), \(build.toolCount) tools")
+                if let path = build.bundlePath, !path.isEmpty {
+                    lines.append("bundle:    \(path)")
+                }
             }
             lines.append(contentsOf: clientLines(
                 status.stdioClients, label: "clients", capacity: status.stdioCapacity,
@@ -425,8 +432,13 @@ public struct AgentDoctorReport: Sendable, Equatable {
                 + "Rebuild with ./scripts/bundle.sh."
         }
         guard build.toolDigest != expectedDigest || build.toolCount != expectedCount else { return nil }
-        return "The running app advertises \(build.toolCount) tools; this crab expects \(expectedCount). "
-            + "The app bundle is older than the CLI — rebuild with ./scripts/bundle.sh."
+        // Naming the bundle is the actionable half: several development bundles share one identifier,
+        // and `open`ing a newer one only activates the running app (`FIELD-NOTES-16.md` §8).
+        let which = (build.bundlePath?.isEmpty == false)
+            ? "The running app (\(build.bundlePath!)) advertises"
+            : "The running app advertises"
+        return "\(which) \(build.toolCount) tools; this crab expects \(expectedCount). "
+            + "That bundle is older than the CLI — quit it and rebuild with ./scripts/bundle.sh."
     }
 
     /// One JSON object for scripts and agents. The same facts as ``text(now:)``, with dates as

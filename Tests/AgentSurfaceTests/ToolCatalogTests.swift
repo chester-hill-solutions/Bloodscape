@@ -58,7 +58,7 @@ final class ToolCatalogTests: XCTestCase {
     /// `testNoToolThatActsReturnsPageContent` states its rule in terms of **capability** rather than in
     /// terms of which array a tool happens to sit in.
     private let actingNames = [
-        "get_page_text", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
+        "get_page_text", "get_console", "screenshot", "get_distilled_dom", "get_dom_outline", "get_element_handles",
         "read_table",
         "grep_page",
         "get_dialog", "get_surfaces", "get_field",
@@ -76,6 +76,7 @@ final class ToolCatalogTests: XCTestCase {
     /// and to cross-check that the validator only normalises keys the schema declares.
     private let actingHappyPath: [String: [String: String]] = [
         "get_page_text": ["tab_id": "si_1", "limit": "1024"],
+        "get_console": ["tab_id": "si_1", "limit": "50", "level": "all"],
         "screenshot": ["tab_id": "si_1", "max_pixel_size": "1200"],
         "get_distilled_dom": ["tab_id": "si_1", "max_nodes": "100"],
         "get_dom_outline": ["tab_id": "si_1", "max_nodes": "100"],
@@ -385,12 +386,12 @@ final class ToolCatalogTests: XCTestCase {
     /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 46,
-            "46 core tools are declared (12 read-only + 34 acting, including the run executor, read_table and grep_page)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 47,
+            "47 core tools are declared (12 read-only + 35 acting, including the run executor, read_table, grep_page and the console read)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 62,
-            "62 tools are served; the run executor, read_table, grep_page, upload_file and cycle_pane_width are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 65,
+            "65 tools are served; the run executor, read_table, grep_page, get_console, upload_file, cycle_pane_width, scroll_into_view and check are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -449,6 +450,7 @@ final class ToolCatalogTests: XCTestCase {
             "cycle_pane_width": ["tab_id"],
             "restore_last_closed": [],
             "get_page_text": ["tab_id"],
+            "get_console": ["tab_id"],
             "screenshot": ["tab_id"],
             "get_distilled_dom": ["tab_id"],
             "get_dom_outline": ["tab_id"],
@@ -814,11 +816,11 @@ final class ToolCatalogTests: XCTestCase {
 
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "1"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "1", "full_page": "false"])
+            .success(["tab_id": "si_1", "max_pixel_size": "1", "full_page": "false", "output": "inline"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4000"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "4000", "full_page": "false"])
+            .success(["tab_id": "si_1", "max_pixel_size": "4000", "full_page": "false", "output": "inline"])
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1", "max_pixel_size": "4001"]),
@@ -827,7 +829,7 @@ final class ToolCatalogTests: XCTestCase {
         )
         XCTAssertEqual(
             ToolCatalog.validate("screenshot", arguments: ["tab_id": "si_1"]),
-            .success(["tab_id": "si_1", "max_pixel_size": "1200", "full_page": "false"]),
+            .success(["tab_id": "si_1", "max_pixel_size": "1200", "full_page": "false", "output": "inline"]),
             "an absent size normalises to the advertised default, so the host never sees an absent one"
         )
 
@@ -1474,6 +1476,106 @@ final class ToolCatalogTests: XCTestCase {
         XCTAssertEqual(
             ToolCatalog.validate("cycle_pane_width", arguments: [:]),
             .failure(.missing("tab_id"))
+        )
+    }
+
+    func testScrollIntoViewTakesATabAndAHandle() {
+        XCTAssertEqual(
+            ToolCatalog.validate("scroll_into_view", arguments: ["tab_id": "si_1", "handle": "eh_1"]),
+            .success(["tab_id": "si_1", "handle": "eh_1"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate("scroll_into_view", arguments: ["tab_id": "si_1"]),
+            .failure(.missing("handle"))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "scroll_into_view", arguments: ["tab_id": "si_1", "handle": "not-a-handle"]
+            ),
+            .failure(.notAnID("handle", "not-a-handle"))
+        )
+    }
+
+    /// `FIELD-NOTES-16.md` §7: the space bar is a printable character, so trimming it to nothing made
+    /// keyboard activation of a checkbox impossible. Both spellings are accepted and normalised to the
+    /// one character the controller already handles.
+    func testPressKeyAcceptsBothSpaceSpellings() {
+        for raw in [" ", "Space", " Space "] {
+            XCTAssertEqual(
+                ToolCatalog.validate(
+                    "press_key", arguments: ["tab_id": "si_1", "handle": "eh_1", "key": raw]
+                ),
+                .success(["tab_id": "si_1", "handle": "eh_1", "key": " ", "diff": "summary"]),
+                "the space bar must survive validation as a character, not read as a missing argument"
+            )
+        }
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "press_key", arguments: ["tab_id": "si_1", "handle": "eh_1", "key": "  "]
+            ),
+            .failure(.missing("key")),
+            "whitespace that is not a single space is still an absent key, not the space bar"
+        )
+    }
+
+    /// `FIELD-NOTES-16.md` §4: `check` takes a boolean, not a string spelling of one. `true`/`false`
+    /// are normalised to the same wire form; anything that is not a boolean is refused by name.
+    func testCheckTakesABooleanAndNothingElse() {
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent", "checked": "true"]
+            ),
+            .success(["tab_id": "si_1", "selector": "#consent", "checked": "true"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent", "checked": "false"]
+            ),
+            .success(["tab_id": "si_1", "selector": "#consent", "checked": "false"])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent"]
+            ),
+            .failure(.missing("checked"))
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "check", arguments: ["tab_id": "si_1", "selector": "#consent", "checked": "yes"]
+            ),
+            .failure(.unknownValue("checked", "yes")),
+            "a string form of truth is exactly the guessing this verb exists to remove"
+        )
+    }
+
+    /// `FIELD-NOTES-16.md` §5: `commit` is a boolean that defaults to false and refuses a string
+    /// spelling of truth, the same rule `check` follows.
+    func testFieldCommitIsABooleanDefaultingToFalse() {
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "set_field", arguments: ["tab_id": "si_1", "selector": "#a", "value": "v"]
+            ),
+            .success([
+                "tab_id": "si_1", "selector": "#a", "value": "v",
+                "commit": "false", "diff": "summary",
+            ])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "set_field",
+                arguments: ["tab_id": "si_1", "selector": "#a", "value": "v", "commit": "true"]
+            ),
+            .success([
+                "tab_id": "si_1", "selector": "#a", "value": "v",
+                "commit": "true", "diff": "summary",
+            ])
+        )
+        XCTAssertEqual(
+            ToolCatalog.validate(
+                "set_field",
+                arguments: ["tab_id": "si_1", "selector": "#a", "value": "v", "commit": "yes"]
+            ),
+            .failure(.unknownValue("commit", "yes"))
         )
     }
 }

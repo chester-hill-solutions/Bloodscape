@@ -317,12 +317,14 @@ final class MCPProtocolNegotiationTests: XCTestCase {
 
         let payload = try XCTUnwrap(channel.sent.last)
         let bytes = payload.utf8.count
-        // 68,130 bytes as measured after cycle_pane_width landed, with `title`,
-        // `annotations` and a repeated `outputSchema` on every tool. MCP has no shared definition to
-        // reference, so the envelope schema costs its bytes once per tool; the budget is raised here
-        // deliberately, as its comment requires. The catalogue is per-request context.
+        // 73,256 bytes as measured on the combined field-note branch, with `title`, `annotations` and
+        // a repeated `outputSchema` on every tool. Each verb added there fit the old budget alone;
+        // together (`scroll_into_view`, `check`, `get_console`, `screenshot output=file`) they do not,
+        // so the budget is raised **deliberately** to 75,000 — about 1.7 KB of headroom — rather than
+        // by trimming the contract prose that tells a caller how to use them. MCP has no shared
+        // definition to reference, so the envelope schema costs its bytes once per tool.
         XCTAssertLessThan(
-            bytes, 70_000,
+            bytes, 75_000,
             "tools/list is \(bytes) bytes; if this grew on purpose, raise the budget deliberately"
         )
     }

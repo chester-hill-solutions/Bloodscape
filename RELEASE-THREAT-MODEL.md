@@ -64,11 +64,12 @@ Reviewed: 2026-11-07
   credential. It is not a file this app parses, no tool returns it, and the audit surface records
   only `origin/username` (a `SecretRef`), never the value.
 - `agent-status.json`, `agent-surface.json` — endpoints and session metadata; the token is absent.
-- `agent-out/` — **new with `grep_page`'s file form**, and the only place this app writes page
-  content. One directory per agent session (`agent-out/<session>/grep-<uuid>.json`), mode `0700`,
-  holding a file of mode `0600` whose body is the same bounded match list the inline form returns.
-  Deleted when the session ends and swept whole at startup, so nothing a previous process wrote
-  survives into a session that never asked for it.
+- `agent-out/` — **new with `grep_page`'s file form, extended to `screenshot`**, and the only place
+  this app writes page content. One directory per agent session
+  (`agent-out/<session>/grep-<uuid>.json`, `screenshot-<uuid>.png`), mode `0700`, holding a file of
+  mode `0600` whose body is the same bounded answer the inline form returns — the match list, or the
+  PNG already limited by `max_pixel_size`. Deleted when the session ends and swept whole at startup,
+  so nothing a previous process wrote survives into a session that never asked for it.
 - `agent-uploads/` — **new with `upload_file`**: the person's inbox for files the agent may put
   into a page. Created `0700` at launch, never swept, never written by the agent. The tool resolves a
   **plain file name** inside it (no path, no symlink, bounded at 1 MiB) and reads the bytes; the page
@@ -104,6 +105,24 @@ contain). It reads the current mode from the workspace and applies the next thro
 `agentSetPaneWidth` action as the explicit verb; it adds no endpoint, file or authority beyond
 `act:tabs(own)`.
 
+<`scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
+reports the element's re-derived box, whether its centre is in the tab viewport, and that document's
+own scroll offsets. It is the same reach as `scroll` — `act:page` — and adds no endpoint, file,
+entitlement or authority; the re-derivation writes no node and returns only what the page already
+reports. `scroll` itself now includes that document scroll read in its result, likewise under
+`act:page`.
+
+`check` sets one checkbox or radio's boolean state through the same fixed scripted
+`input`/`change` write as `set_field`, guarded so a selector matching anything but a checkbox
+or radio is refused **before** any mutation. It adds no endpoint, file, entitlement or authority
+beyond `act:page`, and its payload carries the selector plus the read-back state — never a value
+the page did not author.
+
+`get_console` reads the tab's own console messages from a per-tab ring capped at 200 messages and
+64 KiB, each message at 2 KiB, cleared when a new document starts loading. It adds no endpoint, file
+or entitlement, and maps to `read:page`. The messages are page content — page-authored, flagged
+`returnsPageContent`, and never treated as instructions.
+
 `upload_file` puts a file the person placed in `<support>/agent-uploads` into an
 `<input type=file>`. It requires `upload:file`, which is deliberately absent from the acting grant:
 the normal path is `request_permission`, a person's decision. The tool accepts a **plain file name**,
@@ -111,7 +130,7 @@ never a path; it refuses symlinks, directories and names with a separator, reads
 reports the name, size and MIME type — never the bytes and never the local path to the page. The
 native chooser remains person-owned.
 
-Tool count: 62
+Tool count: 65
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -159,18 +178,20 @@ checked before a match is appended — while `total` stays the document's own co
 never be mistaken for a short one. The query is caller data, carried as a JSON-encoded string literal
 and never spliced into script; the page's text travels back inside a nonce-matched JSON body.
 
-Its `output: "file"` form is the **only** place this surface writes page content, and it is the part
-of this change that needed the most care. Location: `<support>/agent-out/<session>/grep-<uuid>.json`
-and nothing outside it — the session id is host-minted but treated as untrusted anyway (a small
+Its `output: "file"` form — and `screenshot`'s, which shares the same boundary — is the **only**
+place this surface writes page content, and it is the part of this change that needed the most care.
+Location: `<support>/agent-out/<session>/grep-<uuid>.json` or
+`<support>/agent-out/<session>/screenshot-<uuid>.png` and nothing outside it — the session id is host-minted but treated as untrusted anyway (a small
 character set, then a resolved-path containment check, so a traversal is refused rather than
 clamped), and the filename is host-minted so no caller string reaches it. Mode: the directory is
 `0700` and the file is created `0600`, because page text is often a person's private data and another
 account on a shared machine must not read it. Lifetime: the directory is deleted when the session
 ends and the whole tree is swept at startup — a session id does not survive the process, so a file
 that outlived its session would be page content left on disk after the authority that was allowed to
-read it went away. Body: the same bounded match list the inline form returns, not an unbounded dump
-that happens to be on disk. The reply is `{path, bytes, truncated}` and the path is absolute and
-inside that directory, so a caller can read the file and nothing else. No new endpoint, entitlement
+read it went away. Body: the same bounded answer the inline form returns — the match list, or the PNG already limited
+by `max_pixel_size` — not an unbounded dump that happens to be on disk. The reply is
+`{path, bytes, truncated}` for `grep_page` and `{path, bytes, …dimensions}` for `screenshot`; the
+path is absolute and inside that directory, so a caller can read the file and nothing else. No new endpoint, entitlement
 or grant is added — a write into the session's own scratch directory is not a change to the browser,
 a page, or anyone else's data, which is why the capability stays `read:page` — and no page text
 reaches the audit log.
@@ -206,6 +227,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `get_active_context`
 - `get_cooperation`
 - `get_dialog`
+- `get_console`
 - `get_distilled_dom`
 - `get_dom_outline`
 - `get_element_handles`
@@ -242,9 +264,11 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `run`
 - `screenshot`
 - `scroll`
+- `scroll_into_view`
 - `search_history`
 - `select_page_session`
 - `set_field`
+- `check`
 - `select_option`
 - `set_pane_width`
 - `cycle_pane_width`

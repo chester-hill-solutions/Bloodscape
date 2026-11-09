@@ -342,7 +342,30 @@ public final class UnixSocketListener {
     private func acceptOne() {
         let client = Darwin.accept(listenFD, nil, nil)
         guard client >= 0 else { return }
-        onConnection(UnixSocketChannel(fd: client, queue: queue))
+        // One serial queue *per connection*, not the listener's queue. Sharing the listener's
+        // queue (and through it every connection's `onLine` handler) meant a tool call that blocks
+        // its thread — a page read waits up to 5 s on the main actor (`blockingMainActorRead`),
+        // a `wait_for_navigation` up to its budget — blocked *every* other session's calls behind
+        // it. Two tabs driven at once therefore failed together (`#73`): the second build never
+        // got to run.
+        //
+        // Per-connection queues keep the guarantee `MCPServer` actually needs — one channel, one
+        // thread, in order, so responses never reorder within a session — while letting different
+        // sessions interleave. Cross-session shared state (the registry, the audit log, the
+        // journal, the broadcaster, the model on the main actor) is already lock-guarded or
+        // main-actor-isolated, so it does not need the socket queue to be global. This matches the
+        // tier-2 path, which already gives every HTTP connection its own queue.
+        //
+        // The new queue is suspended until `onConnection` has registered the session: registration
+        // (`stdioConnections` insert, reserved-slot claim) must happen-before the first `receive`
+        // on that connection, or a fast `initialize` can race it and be answered as an
+        // uninitialized session. Suspending the connection queue — not the listener's — restores
+        // that ordering without serializing different connections.
+        let connectionQueue = DispatchQueue(label: "crab.agent-surface.conn.\(client)")
+        connectionQueue.suspend()
+        let channel = UnixSocketChannel(fd: client, queue: connectionQueue)
+        onConnection(channel)
+        connectionQueue.resume()
     }
 
     /// Connects to a listener. Used by the `crab-mcp` proxy, which is why it lives here rather than

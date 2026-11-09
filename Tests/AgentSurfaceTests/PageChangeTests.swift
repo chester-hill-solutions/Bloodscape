@@ -142,14 +142,42 @@ struct PageChangeTests {
             onInput?()
             return AgentPageTyping(handle: handle, role: "textbox", characterCount: text.count)
         }
+        /// The position the fake's document reports after a scroll, and the scroll-into-view result a
+        /// test scripts. Both are `nil` by default: "this backend cannot answer" is the honest default.
+        var scrollPosition: EngineScrollPosition?
+        var scrollIntoViewResult: AgentPageScrollIntoView?
+        /// The handles `agentScrollIntoView` was asked about, so a test can prove the caller's handle
+        /// reached the action rather than a normalised placeholder.
+        private(set) var scrollIntoViewHandles: [String] = []
+
         /// `scroll` succeeds so the whitelist's *negative* is observable: a verb that is not on the
         /// list must return a result with no envelope, not a failure that hides the question.
         func agentScroll(itemID: SidebarItemID, deltaX: Double, deltaY: Double) async throws -> AgentPageScroll {
-            AgentPageScroll(deltaX: deltaX, deltaY: deltaY)
+            AgentPageScroll(deltaX: deltaX, deltaY: deltaY, position: scrollPosition)
+        }
+        func agentScrollIntoView(
+            itemID: SidebarItemID, handle: String
+        ) async throws -> AgentPageScrollIntoView {
+            scrollIntoViewHandles.append(handle)
+            guard let scrollIntoViewResult else { throw AgentPageActionError.unsupported }
+            return scrollIntoViewResult
         }
         func agentClickAt(itemID: SidebarItemID, point: EnginePoint, clickCount: Int) async throws -> AgentPageClick {
             onInput?()
             return AgentPageClick(handle: "", role: "button", point: point, clickCount: clickCount)
+        }
+
+        var checkWrite = AgentPageFieldWrite(
+            selector: "#consent", tag: "input", type: "checkbox", valueLength: 0,
+            events: ["input", "change"], verified: true, reason: nil
+        )
+        private(set) var checkRequests: [(selector: String, checked: Bool)] = []
+        func agentCheck(
+            itemID: SidebarItemID, frameID: String?, selector: String,
+            checked: Bool, timeout: Duration
+        ) async throws -> AgentPageFieldWrite {
+            checkRequests.append((selector, checked))
+            return checkWrite
         }
     }
 
@@ -501,6 +529,81 @@ struct PageChangeTests {
         #expect(world.page.elementReadCount == 0, "no envelope means no reads, even though a reader is wired")
     }
 
+    /// `FIELD-NOTES-16.md` §3: a delivered wheel event used to be the whole answer. The result now
+    /// carries the top document's own offsets, so "sent 800 px" and "the document moved 800 px" are
+    /// different facts a caller can see.
+    @Test("scroll reports the document's own position after the event")
+    func scrollReportsItsPosition() async throws {
+        let world = World()
+        world.page.scrollPosition = EngineScrollPosition(
+            x: 0, y: 1_600, scrollWidth: 1280, scrollHeight: 4_400, viewportWidth: 1280, viewportHeight: 713
+        )
+        defer { try? FileManager.default.removeItem(at: world.directory) }
+
+        let reply = try await world.call("scroll", ["tab_id": "si_menu", "delta_y": "800"])
+        let raw = try #require(reply["data"] as? String)
+        let data = try #require(
+            try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        let scroll = try #require(data["scroll"] as? [String: Any])
+        #expect(scroll["y"] as? Double == 1_600)
+        #expect(scroll["scroll_height"] as? Double == 4_400)
+        #expect(scroll["viewport_height"] as? Double == 713)
+        #expect(data["delta_y"] as? Double == 800)
+    }
+
+    /// A backend with no scroll read must omit the key rather than send zeros: zero is a real
+    /// position, and a fabricated one would read as "the document did not move".
+    @Test("scroll omits the position when the backend cannot report one")
+    func scrollWithoutAPositionOmitsIt() async throws {
+        let world = World()
+        defer { try? FileManager.default.removeItem(at: world.directory) }
+
+        let reply = try await world.call("scroll", ["tab_id": "si_menu", "delta_y": "10"])
+        let raw = try #require(reply["data"] as? String)
+        let data = try #require(
+            try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        #expect(data["scroll"] == nil)
+        #expect((reply["note"] as? String)?.contains("cannot report a scroll position") == true)
+    }
+
+    /// `scroll_into_view` addresses the element rather than a delta: the action's handle reaches the
+    /// actor, and the result is page content because the re-derived box and role are the page's own.
+    @Test("scroll_into_view reports the re-derived box and the owning document's position")
+    func scrollIntoViewReportsTheBox() async throws {
+        let world = World()
+        world.page.scrollIntoViewResult = AgentPageScrollIntoView(
+            handle: "eh_field",
+            role: "textbox",
+            box: EngineElementHandles.Box(x: 100, y: 240, width: 200, height: 32),
+            isInViewport: true,
+            frameID: "frame-2",
+            position: EngineScrollPosition(
+                x: 0, y: 900, scrollWidth: 1000, scrollHeight: 3000, viewportWidth: 1000, viewportHeight: 700
+            )
+        )
+        defer { try? FileManager.default.removeItem(at: world.directory) }
+
+        let reply = try await world.call(
+            "scroll_into_view", ["tab_id": "si_menu", "handle": "eh_field"]
+        )
+        #expect(world.page.scrollIntoViewHandles == ["eh_field"])
+        #expect(reply["provenance"] as? String == "pageContent")
+        let raw = try #require(reply["data"] as? String)
+        let data = try #require(
+            try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        #expect(data["handle"] as? String == "eh_field")
+        #expect(data["role"] as? String == "textbox")
+        #expect(data["in_viewport"] as? Bool == true)
+        #expect(data["frame_id"] as? String == "frame-2")
+        let box = try #require(data["box"] as? [String: Any])
+        #expect(box["y"] as? Double == 240)
+        let scroll = try #require(data["scroll"] as? [String: Any])
+        #expect(scroll["y"] as? Double == 900)
+    }
+
     /// `type_text` shares the click path's envelope (`pageClick` is shared with `press_key` too, per
     /// DEC-18): typing into a field changes the element's reported text, which the keyed diff sees.
     @Test("type_text reports the value change through the shared pageClick path")
@@ -582,5 +685,29 @@ struct PageChangeTests {
         #expect(entries.first?.tool == "click")
         #expect(entries.first?.outcome == .allowed,
                 "the envelope's verified level does not rewrite the audit: allowed means the call dispatched")
+    }
+
+    /// `FIELD-NOTES-16.md` §4: the boolean is the request and `verified` is the page's answer. Both
+    /// ride in the payload, so "asked to check" cannot be mistaken for "is checked".
+    @Test("check reports the requested boolean beside the read-back")
+    func checkReportsTheBoolean() async throws {
+        let world = World()
+        defer { try? FileManager.default.removeItem(at: world.directory) }
+
+        let reply = try await world.call(
+            "check", ["tab_id": "si_menu", "selector": "#consent", "checked": "true"]
+        )
+
+        #expect(world.page.checkRequests.count == 1)
+        #expect(world.page.checkRequests.first?.checked == true)
+        #expect(reply["provenance"] as? String == "pageContent")
+        let raw = try #require(reply["data"] as? String)
+        let data = try #require(
+            try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        )
+        #expect(data["checked"] as? Bool == true)
+        #expect(data["verified"] as? Bool == true)
+        #expect(data["verification_scope"] as? String == "element_checked")
+        #expect(data["events"] as? [String] == ["input", "change"])
     }
 }

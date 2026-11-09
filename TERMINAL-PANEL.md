@@ -199,7 +199,7 @@ actor inside a **language-mode-v5** module, so those callbacks are not strict-co
 which is why the `Coordinator` is `@MainActor` and nothing Sendable crosses the seam.
 
 **Codesigning and the sandbox are *for* this, and already decided.** `SIGNING.md` decided **no App
-Sandbox** (like Arc). That is what makes a real local PTY possible at all: a sandboxed app cannot freely
+Sandbox**. That is what makes a real local PTY possible at all: a sandboxed app cannot freely
 `fork`/`exec` a login shell. So this feature is enabled by a decision already made. The flip side is
 worth writing down: the shell is a child **in the app's own TCC context**, so anything the person
 approves for CrabScape (Documents, network, etc.) is reachable from the shell too — and vice versa.
@@ -280,7 +280,7 @@ corrected, so the agent path would stand on machinery that exists (see §7 item 
 *person's* half of that is owed. A terminal is the person's surface for the same class of power the agent
 has through MCP: inspect the agent surface with `crab tools` / `crab exec`; run a dev server and then
 browse `localhost` in the pane next to it; `git`, `gh`, `pnpm` without leaving the browser; read the
-audit log the day something looks wrong. It is differentiating — Arc, Chrome and Dia do not have it — and
+audit log the day something looks wrong. It is differentiating — Chrome and Dia do not have it — and
 it composes with the existing split panes (server on the left, page on the right).
 
 **Not:**

@@ -73,6 +73,13 @@ final class FakeEngineTab: EngineTab {
     private(set) var cancelledSurfaces: [String] = []
     var selectReport: EngineSelectOptionReport?
     var pointReport: EngineElementAtPointReport?
+    /// Whether the fake accepts a wheel scroll, and what its document reports afterwards. The default
+    /// `false`/`nil` models a backend that cannot deliver or cannot measure, which is why the older
+    /// tests did not need to set them.
+    var acceptsScroll = false
+    var scrollPosition: EngineScrollPosition?
+    private(set) var scrollDeltas: [EnginePoint] = []
+    private(set) var requestedScrollPositionFrames: [String?] = []
     var beforeSelectResponse: (() -> Void)?
     private(set) var selectRequests: [(String?, EngineSelectOptionRequest)] = []
 
@@ -149,6 +156,14 @@ final class FakeEngineTab: EngineTab {
     /// against "the read was never attempted".
     var pageText: String?
     var pageTextRead: (@MainActor () async -> EnginePageText?)?
+    /// The console snapshot the fake returns. Default `nil` is "this backend keeps no buffer".
+    var consoleLogResult: EngineConsoleLog?
+    private(set) var consoleLogRequests: [(limit: Int, level: EngineConsoleLevel?)] = []
+
+    func consoleLog(limit: Int, level: EngineConsoleLevel?) -> EngineConsoleLog? {
+        consoleLogRequests.append((limit, level))
+        return consoleLogResult
+    }
     /// Whether this page burns the clock instead of answering, which is how the timeout path is
     /// exercised without waiting for a real 5-second budget.
     var stallsReads = false
@@ -432,6 +447,10 @@ final class FakeEngineTab: EngineTab {
     private(set) var requestedFieldSelectors: [String] = []
     /// The `(selector, value)` pairs the controller asked to write, in order.
     private(set) var requestedFieldWrites: [(selector: String, value: String)] = []
+    /// What this page reports after a checkbox write, or `nil` for a page that never answers.
+    var checkReport: EngineFieldWriteReport?
+    /// The checkbox writes the controller asked for, in order.
+    private(set) var checkRequests: [(frameID: String?, selector: String, checked: Bool)] = []
 
     func requestField(selector: String, timeout: Duration) async -> EngineFieldReport? {
         requestedFieldSelectors.append(selector)
@@ -440,6 +459,25 @@ final class FakeEngineTab: EngineTab {
             return nil
         }
         return fieldReports[selector] ?? fieldReport
+    }
+
+    func setChecked(
+        frameID: String?, selector: String, checked: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        checkRequests.append((frameID, selector, checked))
+        return checkReport
+    }
+
+    /// The `(selector, commit)` pairs the controller asked to write, so a test can prove the blur
+    /// request reached the engine rather than being dropped on the way.
+    private(set) var requestedFieldCommits: [(selector: String, commit: Bool)] = []
+
+    func setField(
+        frameID: String?, selector: String, value: String, commit: Bool, timeout: Duration
+    ) async -> EngineFieldWriteReport? {
+        guard frameID == nil else { return nil }
+        requestedFieldCommits.append((selector, commit))
+        return await setField(selector: selector, value: value, timeout: timeout)
     }
 
     func setField(selector: String, value: String, timeout: Duration) async -> EngineFieldWriteReport? {
@@ -509,6 +547,21 @@ final class FakeEngineTab: EngineTab {
         guard !elementBoxSlots.isEmpty else { return nil }
         let slot = elementBoxSlots.count == 1 ? elementBoxSlots[0] : elementBoxSlots.removeFirst()
         return EngineElementBoxReport(nonce: "fake-box", slot: slot)
+    }
+
+    func scroll(by delta: EnginePoint) -> Bool {
+        scrollDeltas.append(delta)
+        return acceptsScroll
+    }
+
+    func requestScrollPosition(timeout: Duration) async -> EngineScrollPosition? {
+        requestedScrollPositionFrames.append(nil)
+        return scrollPosition
+    }
+
+    func requestScrollPosition(frameID: String?, timeout: Duration) async -> EngineScrollPosition? {
+        requestedScrollPositionFrames.append(frameID)
+        return scrollPosition
     }
 
     /// What this page reports for each selector probe, in order; the last one repeats.

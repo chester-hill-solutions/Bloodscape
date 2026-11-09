@@ -340,6 +340,8 @@ final class PolicyEngineTests: XCTestCase {
         "cycle_pane_width": .actTabsOwn,
         "restore_last_closed": .actTabsOwn,
         "get_page_text": .readPage,
+        // Console output is the page's own script output, read without touching it.
+        "get_console": .readPage,
         // Pixels are the same reach as text: the page's own rendering, handed back instead of
         // described. Not a lesser authority, and not an acting one.
         "screenshot": .readPage,

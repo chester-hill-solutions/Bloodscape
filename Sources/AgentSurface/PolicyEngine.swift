@@ -350,6 +350,9 @@ extension PolicyEngine {
         // mode 0600, and it dies with the session — a write into our own directory is not a change to
         // the browser, a page, or anyone else's data.
         "grep_page": .readPage,
+        // The page's own console output is page content: every line a script wrote, with no more
+        // authority than the text read beside it. It observes and cannot act, so `read:page`.
+        "get_console": .readPage,
         "get_dialog": .readPage,
         "get_surfaces": .readPage,
         "handle_dialog": .actPage,
@@ -373,6 +376,9 @@ extension PolicyEngine {
         // The field write is a page action like fill, but by selector rather than handle: it changes
         // the page's own state and has no undo entry, so it takes `act:page`.
         "set_field": .actPage,
+        // A checkbox write is the same reach as `set_field`: it changes the page's own state and
+        // has no undo entry. The guard that it is a checkbox is the engine's, not an extra grant.
+        "check": .actPage,
         // A saved credential is spent under its own capability, never under the
         // acting grant. The host additionally requires the credential's origin to
         // equal the live tab's origin, so `use:secret` widens *what* a session may
@@ -381,6 +387,10 @@ extension PolicyEngine {
         "upload_file": .uploadFile,
         "press_key": .actPage,
         "scroll": .actPage,
+        // Same reach as `scroll`: it moves the page's own viewport, and the re-derivation behind it
+        // changes no node. It is `act:page` because a page that moves under a person is an action,
+        // not a read, even when the caller only wanted to see something.
+        "scroll_into_view": .actPage,
         // Point addressing. `element_at_point` is a read — it observes what the page renders at a
         // coordinate and acts on nothing. `click_at` is the acting counterpart, and it is the only
         // verb that can drive a surface with no addressable controls, so it takes exactly the same
