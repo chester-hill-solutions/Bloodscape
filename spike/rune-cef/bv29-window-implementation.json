@@ -1,0 +1,80 @@
+{
+  "recorded_at": "2026-11-11T21:33:38.247786-05:00",
+  "scope": "BV-15 opt-in multiple native windows implementation draft",
+  "status": "blocked-before-linked-build-and-live-acceptance",
+  "implementation": [
+    "Separate stable window owners and owner-first local ABI",
+    "Dynamic Rune windows, owner-scoped tabs/navigation/commands and pending-attention selectors",
+    "Ordered global quit, Stay cancellation, queued local close, final-owner shutdown",
+    "Quiet cross-window dialog/auth receipt with explicit foreground-owner evidence",
+    "Strict provenance-bound windows/quit live verifier"
+  ],
+  "checks": {
+    "window_lifetime_model": {
+      "passed": true,
+      "test_count": 6,
+      "scope": "Byte-identical canonical model/tests compiled in dependency-free temporary Swift package; excludes CEF host",
+      "input_sha256": {
+        "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/cef-host/Sources/CrabRuneCEF/ProbeWindowLifetime.swift": "1158f7054a6d21a7c40366365c83fd8fbb99ffeb0e44c98054d950df5a9183d4",
+        "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/cef-host/Tests/CrabRuneCEFTests/ProbeWindowLifetimeTests.swift": "ac64bbacf10cbf7c48bc43a25c05aff2f98d781c0b99882e7cd5bf18e827ced1"
+      },
+      "log": ".cache/bv29-model-tests.log",
+      "log_sha256": "fec208192d3d6e48bbeb75ec64bc9cff37c1ac94e2a858088b337e3de48026cc"
+    },
+    "native_typecheck": {
+      "passed": true,
+      "scope": "All canonical CrabRuneCEF Swift sources against preserved CEF150 modules; no emitted library or linking",
+      "command": ".cache/bv29-typecheck-command.json",
+      "log": ".cache/bv29-native-typecheck.log"
+    },
+    "rust_metadata_typecheck": {
+      "passed": true,
+      "scope": "Canonical main.rs with cef feature against preserved Rune dependencies; metadata only, no linking",
+      "command": ".cache/bv29-rust-typecheck-command.json",
+      "log": ".cache/bv29-rust-typecheck.log"
+    },
+    "provenance_synthetic_tests": {
+      "passed": true,
+      "test_count": 5,
+      "executed_by": "browser_validation_worker"
+    },
+    "shell_syntax": true,
+    "python_syntax": true,
+    "whitespace": true
+  },
+  "source_file_sha256": {
+    "src/main.rs": "131cd0ad18648a78d47c194832fc836ad1d6bd0898518244b20ebd43b8050a5c",
+    "run.sh": "99da151e2536675bb3e19a30a670215c0cc98b191be09fe0ecff6a404a43f2fd",
+    "cef-host/Sources/CrabRuneCEF/Host.swift": "2f16862b75c1fd578c7a0b35487299a893218e99d95bce7fb2317cbc6beb76ea",
+    "cef-host/Sources/CrabRuneCEF/ProbeWindowLifetime.swift": "1158f7054a6d21a7c40366365c83fd8fbb99ffeb0e44c98054d950df5a9183d4",
+    "cef-host/Tests/CrabRuneCEFTests/ProbeWindowLifetimeTests.swift": "ac64bbacf10cbf7c48bc43a25c05aff2f98d781c0b99882e7cd5bf18e827ced1",
+    "verify-windows.py": "d4f348b761d20abf152c397d902a858847860d847c69bd8b75786f964d77f987",
+    "capture_provenance.py": "70878def2032a47c90a47cba0b630d0c3616994f345daa53bd7aee12c4c973e4",
+    "test_capture_provenance.py": "6dbb3ea142b81ce97bbfcac16970785bbcc026b9fb79b015c7cdc25f1cbcbdef",
+    "verify-tabs.py": "d62ad18b49a65d91923d76216209ac5497f95e92897b18ae89788464001e46a4"
+  },
+  "blocker": {
+    "reason": "Free disk below existing incremental-build preflight",
+    "observed_free_bytes": 155648000,
+    "incremental_build_required_bytes": 2147483648,
+    "requested_free_capacity_bytes": 5368709120
+  },
+  "not_run": [
+    "Linked Swift/CEF and Rust app build",
+    "Full integrated native test suite on new implementation",
+    "Live multi-window windows/quit acceptance",
+    "Legacy one-window UI regressions on new implementation"
+  ],
+  "preserved_previous_candidate": {
+    "verified_source_and_binary_provenance": true,
+    "source_sha256": "7c614f7c8dc73ed7b408afde19d5427395fc03b3b57a5f396731113485864820",
+    "signed_binary_sha256": "f47bdbd4c1e8942b682d5df02fd0d85183da6f643de09a340b3964a10f7700dd",
+    "native_library_sha256": "747da2e65c15291fd9dd53bdd94325e60ff9fbe40e2b5c3400a0cc10cf14b79f",
+    "source_snapshot": ".cache/bv28-source-snapshot",
+    "new_sources_refreshed_into_candidate": false
+  },
+  "production_dependency_updated": false,
+  "multiple_windows_validated": false,
+  "full_TAB04_passed": false,
+  "production_migration_gate_passed": false
+}

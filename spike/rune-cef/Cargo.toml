@@ -1,0 +1,26 @@
+[package]
+name = "crab-rune-bootstrap-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+# A disposable consumer workspace, separate from the browser and agent service.
+[workspace]
+exclude = [".cache/rune"]
+
+[dependencies]
+rune = { path = ".cache/rune/crates/rune" }
+raw-window-handle = "0.6.2"
+serde_json = "=1.0.154"
+
+[features]
+cef = []
+
+# Rune's dependency-level patch does not propagate to this workspace.
+[patch.crates-io]
+wgpu-hal = { path = ".cache/rune/vendor/wgpu-hal" }
+
+[profile.dev]
+debug = 0
+incremental = false

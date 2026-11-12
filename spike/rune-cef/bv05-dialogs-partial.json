@@ -1,0 +1,162 @@
+{
+  "status": "partial_live_validation_reload_repair_required",
+  "scope": "two-pane quiet JS dialogs",
+  "observed_in_CUA": [
+    "Alert OK; confirm OK/Cancel; prompt prototype-response/Cancel all resumed correctly",
+    "Each arrival preserved right editor final-character selection; subsequent typing Z replaced selected t producing rune-cef-tesZ",
+    "Deliberate Review sheets returned to right editor in observed UI",
+    "Close pending left removed only that pane; right selection/typing remained usable",
+    "Finish exited with no prototype/helper processes"
+  ],
+  "known_failure": "Reload while alert pending issued no new load/reset; needs explicit navigation cancellation behavior.",
+  "verification_limitation": "Immediate focus-return audit ran while parent window was not key and correctly skipped forced focus; strict verifier rejected restored=false. Timing/conditional assertion repair pending.",
+  "dialog_results": [
+    {
+      "accepted": true,
+      "browser_id": 1,
+      "focus": {
+        "active_id": "schedule-alert",
+        "active_tag": "BUTTON",
+        "selection_end": null,
+        "selection_start": null
+      },
+      "kind": "alert",
+      "slot": "left",
+      "value": null
+    },
+    {
+      "accepted": true,
+      "browser_id": 1,
+      "focus": {
+        "active_id": "schedule-confirm",
+        "active_tag": "BUTTON",
+        "selection_end": null,
+        "selection_start": null
+      },
+      "kind": "confirm",
+      "slot": "left",
+      "value": null
+    },
+    {
+      "accepted": false,
+      "browser_id": 1,
+      "focus": {
+        "active_id": "schedule-confirm",
+        "active_tag": "BUTTON",
+        "selection_end": null,
+        "selection_start": null
+      },
+      "kind": "confirm",
+      "slot": "left",
+      "value": null
+    },
+    {
+      "accepted": true,
+      "browser_id": 1,
+      "focus": {
+        "active_id": "schedule-prompt",
+        "active_tag": "BUTTON",
+        "selection_end": null,
+        "selection_start": null
+      },
+      "kind": "prompt",
+      "slot": "left",
+      "value": "prototype-response"
+    },
+    {
+      "accepted": false,
+      "browser_id": 1,
+      "focus": {
+        "active_id": "schedule-prompt",
+        "active_tag": "BUTTON",
+        "selection_end": null,
+        "selection_start": null
+      },
+      "kind": "prompt",
+      "slot": "left",
+      "value": null
+    }
+  ],
+  "arrival_focus_checks": [
+    {
+      "app_active_after": true,
+      "app_active_before": true,
+      "browser_id": 1,
+      "epoch": 1,
+      "request_id": "B3FF47B4-C5E2-45D2-AEB5-EA489FA1432A",
+      "responder_after": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "responder_before": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "same_responder": true,
+      "slot": "left",
+      "window_key_after": true,
+      "window_key_before": true
+    },
+    {
+      "app_active_after": true,
+      "app_active_before": true,
+      "browser_id": 1,
+      "epoch": 2,
+      "request_id": "97628CFC-457A-4181-A2BC-D58D0A422F21",
+      "responder_after": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "responder_before": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "same_responder": true,
+      "slot": "left",
+      "window_key_after": true,
+      "window_key_before": true
+    },
+    {
+      "app_active_after": true,
+      "app_active_before": true,
+      "browser_id": 1,
+      "epoch": 3,
+      "request_id": "9ED0F663-22D4-49C2-9C41-60B64EB85936",
+      "responder_after": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "responder_before": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "same_responder": true,
+      "slot": "left",
+      "window_key_after": true,
+      "window_key_before": true
+    },
+    {
+      "app_active_after": true,
+      "app_active_before": true,
+      "browser_id": 1,
+      "epoch": 4,
+      "request_id": "ACA0BC75-C3A6-48EA-8731-63DD148BB901",
+      "responder_after": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "responder_before": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "same_responder": true,
+      "slot": "left",
+      "window_key_after": true,
+      "window_key_before": true
+    },
+    {
+      "app_active_after": true,
+      "app_active_before": true,
+      "browser_id": 1,
+      "epoch": 5,
+      "request_id": "8F444898-97C5-497A-947D-13A3C7C4A3B2",
+      "responder_after": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "responder_before": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "same_responder": true,
+      "slot": "left",
+      "window_key_after": true,
+      "window_key_before": true
+    },
+    {
+      "app_active_after": true,
+      "app_active_before": true,
+      "browser_id": 1,
+      "epoch": 6,
+      "request_id": "E672355C-41D0-4B07-AF00-5675625C906F",
+      "responder_after": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "responder_before": "Optional(<RenderWidgetHostViewCocoa: 0x12c002ad000>)",
+      "same_responder": true,
+      "slot": "left",
+      "window_key_after": true,
+      "window_key_before": true
+    }
+  ],
+  "gate_passed": false,
+  "log_sha256": "b317040ec309bf77964f919d4e300845a0152e3cbeceb6e59b74c5c3e110a22b"
+}

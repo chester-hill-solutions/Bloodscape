@@ -1,0 +1,39 @@
+{
+  "tested_at": "2026-11-11T13:09:52-05:00",
+  "rune_rev": "cfd4340f700f4534bfd56af4923cde925a512682",
+  "scope": "single-window-single-page-live-accessibility",
+  "log_checks_passed": true,
+  "trusted_input_events": 13,
+  "trusted_click_events": 1,
+  "cef_shutdown_complete": true,
+  "ax_audit": {
+    "attached": true,
+    "combined_has_page_button": 1,
+    "combined_has_rune_button": 1,
+    "content_view_preserved": 1,
+    "native_has_page_button": 1,
+    "page_hit_test": true,
+    "page_parent_chain": true,
+    "rune_hit_test": true,
+    "rune_parent_chain": true
+  },
+  "expected_omission_reproduced": false,
+  "mixed_accessibility_passed": true,
+  "production_migration_gate_passed": false,
+  "remaining_work": "Complete basic-browser validation, including real VoiceOver, IME, multiple panes and overlays",
+  "source_sha256": {
+    "src/main.rs": "8105caa54f00b4716cdcf0b2a459b034e7177991190761885e31e083f9dee3f2",
+    "build.rs": "5ac9176f77a0dc986bed9d237187ad7e993d4e9c5892f564547bbe757e55a2ce",
+    "Cargo.toml": "0527a559120c7a756a9570d1f77c77dc676ceb5a499490f1dc85ea6ac5cbd5cb",
+    "Cargo.lock": "65ce0c6f7e8b5b8320785cbe0d1631295070cc2347b9418902f0759689b4c10f",
+    "fixture.html": "697fa23f3e5ba86b3fcdb1d8493f5f9c1a84ee48f7ab4710da75f39f0165bcb0",
+    "cef-host/Package.swift": "ffe80b192dd15282b36e13d4ee641be7e5c77d7b7b2d8816bc0308802a212995",
+    "cef-host/Sources/CrabRuneCEF/Host.swift": "a181faee251341cf5947a68dd1b6a9612dce78b71d44253451310229681a1a1e",
+    "cef-host/Sources/RuneCEFHelper/main.swift": "49fc676d0dc20daa2b185bc640c63b7710e4d7eac3c20011e31dfb3d95e83d0a",
+    "cef-host/Sources/NativeAXBridge/NativeAXBridge.m": "8218a183f74426e576061c69e508b5a121c6567e6012a859339a0975bf31ac48",
+    "cef-host/Sources/NativeAXBridge/include/NativeAXBridge.h": "7235bd4768798f2ff50c1d28bc6fc5c3dc24924fb63e60c7b60de309b079fbe7"
+  },
+  "binary_sha256": "9453647816a91cb71314cd83aad08e305047d4e5875b2b605ec8b36870906069",
+  "build_binary_sha256": "4ff63c9443d8dd3445c24c425affe7efbc419064d0185975d18304ffd4fa6144",
+  "native_library_sha256": "63700bb1711cbbed95555e282b97d70235f070a4ec4acbbc4552b43b703ec61e"
+}

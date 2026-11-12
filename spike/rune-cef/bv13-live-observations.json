@@ -1,0 +1,63 @@
+{
+  "tested_at": "2026-11-11T17:36:56.366558-05:00",
+  "scope": "bounded-browser-live-observations",
+  "compiled_source_sha256": "b966b8efa36530c8feeef7560b192e269399292f4de69c9c54fcb14ed134f099",
+  "navigation_and_accessibility_evidence_sha256": {
+    "bv13-navigation.json": "f2022d88e055e17a6a5aa52165d0537a60d7d042bba5cbb5810536d522057d16",
+    "bv13-paused-alert-accessibility.json": "cb3967a52be71d9d6d3124e55718aa888d2be10939545603a54deeb589501b08"
+  },
+  "observed_checks": {
+    "rapid_cmd_l_then_typing_after_left_and_right_pane_switch": true,
+    "unsubmitted_address_draft_survived_background_polls": true,
+    "escape_restored_committed_address": true,
+    "failed_load_showed_attempted_address_and_error": true,
+    "peer_multiline_unicode_draft_survived_spa_history_and_peer_reload": true,
+    "paused_alert_hide_show_preserved_peer_selection_and_subsequent_typing": true,
+    "alert_review_returned_focus_to_peer_editor": true,
+    "download_bytes_and_isolated_destination_verified": true,
+    "popup_denial_notice_without_new_window": true,
+    "cross_origin_frame_field_exposed_in_native_tree": true,
+    "file_chooser_escape_recovered_responsiveness": true
+  },
+  "download": {
+    "browser_id": 1,
+    "cancelled": false,
+    "complete": true,
+    "destination": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/support/downloads/B1E4E4BC-5B9B-4930-8E1E-AD70E93C741B/browser-1-download-1/fixture-download.txt",
+    "download_id": 1,
+    "monotonic_time": 371237.5423122917,
+    "received_bytes": 49,
+    "slot": "left",
+    "sha256": "7d9877fa3c07e02febe977565174817c7736904aa602d3d3585d99e2abe90a39"
+  },
+  "not_verified": [
+    "file-chooser completion and upload",
+    "cross-origin frame final typed value",
+    "OS notifications",
+    "VoiceOver navigation and spoken output",
+    "physical titlebar close pointer action"
+  ],
+  "close_run": {
+    "appkit_perform_close_via_test_control_left_stay_kept_both_drafts": true,
+    "left_draft": "left-unsaved-draft",
+    "right_draft": "right-unsaved-draft",
+    "cmd_w_menu_close_and_quit_retries_pending": false,
+    "blocker": null,
+    "log_checkpoint": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv13-close-complete.log",
+    "log_checkpoint_sha256": "15ef9cf0b25e87d3cf623036ad3f45c06b5bdeb728d11107a4e6a7a1123fcb69",
+    "native_close_request_id": "C409E852-75D7-4857-A52E-63AB5E9D0EDB",
+    "cef_callbacks_reviewed_once": 6,
+    "native_early_veto_verified": true,
+    "cmd_w_stay_kept_both_drafts": true,
+    "rune_close_menu_stay_kept_both_drafts": true,
+    "quit_left_leave_then_right_stay_preserved_right_draft": true,
+    "quit_retry_right_leave_completed": true,
+    "no_owned_browser_processes_remained": true,
+    "close_verifier_evidence": "bv13-close.json",
+    "close_verifier_sha256": "47d80052715c672b119762cbe5687a1b313a1d68d1a21f6a7cef96d8682d157d",
+    "limitation": "Sequential close: pages already accepted with Leave stay closed if a later page chooses Stay. Physical titlebar pointer action remains unverified.",
+    "completed_at": "2026-11-11T17:54:16-05:00"
+  },
+  "production_migration_gate_passed": false,
+  "temporary_keep_awake_assertion_stopped_after_tests": true
+}

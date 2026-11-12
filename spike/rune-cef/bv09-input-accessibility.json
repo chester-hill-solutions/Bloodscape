@@ -1,0 +1,48 @@
+{
+  "tested_at": "2026-11-11T16:32:11-05:00",
+  "scope": "bounded live CUA Japanese input and paused-alert composition in disposable Rune/CEF prototype",
+  "page_ime": {
+    "physical_romaji_keys": true,
+    "hiragana_and_kanji_conversion_observed": true,
+    "candidate_cycling_and_escape_observed": true,
+    "committed_value": "日本"
+  },
+  "rune_address_ime": {
+    "marked_text_visible": true,
+    "hiragana_commit_observed": "にほん",
+    "commit_did_not_submit_navigation": true,
+    "escape_outside_composition_restored_current_url": true,
+    "full_candidate_panel_geometry_verified": false
+  },
+  "quiet_alert_composition": {
+    "peer_value_before_arrival": "日本か",
+    "peer_value_after_arrival": "日本か",
+    "continued_marked_text_value": "日本かな",
+    "same_editor_focused": true,
+    "request_remained_pending_through_hide_show": true,
+    "requesting_page_ax_restored_before_review": true,
+    "review_deliberate": true
+  },
+  "voiceover": {
+    "temporarily_enabled": true,
+    "navigation_passed": false,
+    "status": "blocked",
+    "reason": "Desktop tooling did not expose VoiceOver search/navigation panel or spoken output; control attempts were not independently observable."
+  },
+  "settings_restored": {
+    "voiceover": false,
+    "input_sources": [
+      "Canadian"
+    ],
+    "show_input_menu": false,
+    "globe_key": "Show Emoji & Symbols",
+    "dictation_languages": [
+      "English (Canada)"
+    ],
+    "settings_page": "General"
+  },
+  "full_input_05_passed": false,
+  "full_ax_02_passed": false,
+  "binary_sha256": "c82b7307835c6bfe07dce487de31d1003f5736aef0bb01414d782d06dac1f90b",
+  "native_library_sha256": "7b956c2226f3f605b00430a1684d478b52c6e251ca4ff5d408195b95683e4367"
+}

@@ -1,0 +1,61 @@
+{
+  "batch": "BV-01",
+  "status": "bounded_live_validation_complete",
+  "source": {
+    "head": "b727c4b6dfdd0d9bf799291302e6ed834474f9be",
+    "dirty_worktree_fingerprint": "26804b64c181497df4db3b43a7424af58edcc05d1449ab4729f4ea91517d9de4",
+    "fingerprint_file": "spike/rune-cef/.cache/baseline-source-fingerprint.txt",
+    "note": "Fingerprint covers git diff --binary and hashes of untracked files at build preparation time. The worktree was already dirty; existing changes were left untouched."
+  },
+  "toolchain": {
+    "developer_dir": "/Applications/Xcode.app/Contents/Developer",
+    "xcode": "Xcode 16.2 (16C5032a)",
+    "swift": "Apple Swift version 6.0.3 (swiftlang-6.0.3.1.10 clang-1600.0.30.1)",
+    "sdk": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk",
+    "architecture": "arm64"
+  },
+  "build": {
+    "command": "CRAB_CONFIGURATION=debug CRAB_BUNDLE_PATH=dist/CrabScape-RuneBaseline.app CRAB_SIGNING_IDENTITY=- CRAB_SUPPORT_DIR=$PWD/spike/rune-cef/baseline-support ./scripts/bundle.sh",
+    "configuration": "debug",
+    "signing_mode": "ad-hoc (--sign -); signature verification passed. Note: bundle.sh treats the literal CRAB_SIGNING_IDENTITY=- as nonempty, sets CrabSystemKeychain=true, and re-signs with identity '-'; codesign reports an empty entitlements dictionary. No credentials were read or changed.",
+    "cef_version": "148.0.10+g7ee53f5 (Chromium 148.0.7778.218)",
+    "cef_archive": "cef_binary_148.0.10+g7ee53f5+chromium-148.0.7778.218_macosarm64_minimal.tar.bz2",
+    "cef_archive_source": "existing local cache; no download required",
+    "app_bundle": "dist/CrabScape-RuneBaseline.app",
+    "executable": "dist/CrabScape-RuneBaseline.app/Contents/MacOS/CrabApp",
+    "support_directory": "spike/rune-cef/baseline-support",
+    "module_caches": {
+      "clang": "spike/rune-cef/.cache/baseline-clang-modules",
+      "swiftpm": "spike/rune-cef/.cache/baseline-swiftpm"
+    },
+    "build_log": "spike/rune-cef/.cache/baseline-build.log"
+  },
+  "case_evidence": {
+    "BV01_BUILD": {
+      "status": "Pass",
+      "actual": "bundle.sh completed; app, crab and crab-mcp built; bundle names, privacy strings, ad-hoc signature and codesign verification passed.",
+      "evidence": "spike/rune-cef/.cache/baseline-build.log"
+    },
+    "LIFE01_LAUNCH_NAVIGATE_QUIT": {
+      "status": "Pass (bounded)",
+      "actual": "Parent CUA launched unique baseline, navigated via address field to http://127.0.0.1:18796/browser-gate.html; Browser gate title and BROWSER-GATE-PAGE rendered. Cmd-Q exited; targeted pgrep returned exit 1 (no app/helpers).",
+      "limitation": "Page controls absent from OS AX tree; two coordinate Act clicks did not change rendered result. No broad interaction/AX pass claimed."
+    }
+  },
+  "initial_attempt": {
+    "status": "Blocked",
+    "log": "spike/rune-cef/.cache/baseline-build.log",
+    "excerpt": "sandbox-exec: sandbox_apply: Operation not permitted",
+    "resolution": "Reran the same authorized build with sandbox escalation after SwiftPM's manifest compiler was blocked by the restricted sandbox."
+  },
+  "launch_configuration": {
+    "CRAB_SUPPORT_DIR": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/baseline-support",
+    "note": "Parent adjusted only the generated Info.plist and re-signed ad-hoc before launch; LSEnvironment points to disposable support. Product sources unchanged.",
+    "bundle_id": "com.chesterhillsolutions.crabscape.rune-baseline",
+    "display_name": "Crab Swift Baseline",
+    "CrabSystemKeychain": false,
+    "CRAB_CDP": "0",
+    "CRAB_AGENT_HTTP": "0"
+  },
+  "artifact_sha256": "dc35252679d112115012f7d2fdea1d2eeb0c3cb293d3e455436780f105517fe2"
+}

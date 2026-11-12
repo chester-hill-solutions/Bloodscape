@@ -1,0 +1,44 @@
+{
+  "tested_at": "2026-11-11T19:33:19.936700-05:00",
+  "scope": "isolated-cef150-live-file-navigation-accessibility",
+  "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+  "native_tests_passed": 14,
+  "file_picker_cancel_single_and_multiple": true,
+  "generated_uploads_passed": true,
+  "upload_receipts": [
+    {
+      "files": [
+        {
+          "filename": "crab-upload-fixture.txt",
+          "byte_count": 50,
+          "sha256": "8a9c7226fb0c221b2216b4b031fbf91c2469362f493ad7085f7a35e7eb9f546d"
+        }
+      ]
+    },
+    {
+      "files": [
+        {
+          "filename": "crab-upload-fixture.txt",
+          "byte_count": 50,
+          "sha256": "8a9c7226fb0c221b2216b4b031fbf91c2469362f493ad7085f7a35e7eb9f546d"
+        },
+        {
+          "filename": "café-日本.txt",
+          "byte_count": 45,
+          "sha256": "b66a9e7f2fbd5e2d2c6a40b7d684e5e05db1cf5fb4b69e321e5f7688cbcd1602"
+        }
+      ]
+    }
+  ],
+  "navigation_strict_passed": true,
+  "paused_alert_accessibility_strict_passed": true,
+  "cross_origin_keyboard_and_unicode_paste_observed": true,
+  "peer_selection_and_typing_survived_paused_alert_hide_show": true,
+  "native_window_resize_retested": false,
+  "clean_exit_no_helpers": true,
+  "auth_candidate_regression_pending": true,
+  "beforeunload_candidate_regression_pending": true,
+  "production_migration_gate_passed": false,
+  "log_sha256": "ec6feef8ffca2d8e9d34021096ae8f834c4b48b1d2c6d78dafe775025127a923",
+  "http_log_sha256": "9b48f9a73234565db7a4bfae1227bdfbf27c647440664de4af8b5997934d1292"
+}

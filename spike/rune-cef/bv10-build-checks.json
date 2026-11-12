@@ -1,0 +1,45 @@
+{
+  "tested_at": "2026-11-11T16:54:46-05:00",
+  "scope": "compiled browser validation candidate; live acceptance interrupted by locked Mac",
+  "cef_build_passed": true,
+  "rune_only_check_passed": true,
+  "python_syntax_passed": true,
+  "shell_syntax_passed": true,
+  "diff_check_passed": true,
+  "native_close_hook_protocol": {
+    "scope": "native-window-close-hook-protocol",
+    "installed": true,
+    "repeat_did_not_stack": true,
+    "callback_no_vetoed_before_original": true,
+    "callback_yes_forwarded_original": true,
+    "original_no_result_preserved": true,
+    "remove_restored_class": true,
+    "removed_handler_inactive": true,
+    "independent_windows": true,
+    "later_subclass_preserved": true,
+    "inert_forwarder_calls_original": true,
+    "passed": true
+  },
+  "provenance_helper_checks_passed": 3,
+  "candidate_binary_sha256": "db5a3f957c4d45154306bd00fee0d1788fd42b9ade6a680404958ea05ced811a",
+  "candidate_native_library_sha256": "f7ca9e01789626655ca5153ea69e6d1eecf33e25f6eb3545f58daf2588822fee",
+  "compiled_source_sha256": "fbd970ea463cdbe4f4aeee0d2cdf9a95e68f8347a7f798cfbf5c1509f9fe813e",
+  "candidate_live_acceptance_passed": false,
+  "blocked_by": "Mac locked; manual unlock requested",
+  "pending_live_checks": [
+    "startup provenance record",
+    "final navigation/error-address regression",
+    "cancelable beforeunload Stay/Leave",
+    "native window close and Cmd-Q with pending decisions"
+  ],
+  "voiceover_gate_passed": false,
+  "system_settings_restored_before_lock": true,
+  "full_browser_gate_passed": false,
+  "bridge_control_and_default_packaging_passed": true,
+  "final_package_configuration": {
+    "ax_bridge": true,
+    "panes": 2
+  },
+  "isolated_fixture_server_stopped": true,
+  "no_prototype_app_or_helpers_remaining": true
+}

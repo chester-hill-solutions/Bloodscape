@@ -1,0 +1,74 @@
+{
+  "tested_at": "2026-11-11T20:30:39.466779-05:00",
+  "scope": "opt-in-retained-two-pane-tabs-and-pending-quit-repair",
+  "bounded_work_passed": true,
+  "native_tests_passed": 17,
+  "provenance_tests_passed": 5,
+  "component_results": {
+    "bv23-tabs.json": {
+      "passed": true,
+      "source_sha256": "d08db89a90944dec0275746037e33d6ec7e1a5ce5807790df83e370e14bf94e4",
+      "artifact_sha256": "560394ba07974f20d461b9fc763e559b667f09e6a9d5f5a55ec25ec064b66bc4"
+    },
+    "bv24-tabs-quit.json": {
+      "passed": true,
+      "source_sha256": "d08db89a90944dec0275746037e33d6ec7e1a5ce5807790df83e370e14bf94e4",
+      "artifact_sha256": "957157b3d088d29902672d88e258617b95c6f9a899953c24fbeaaf3d016bc2ea"
+    },
+    "bv26-queued-quit-fix.json": {
+      "passed": true,
+      "source_sha256": "7c614f7c8dc73ed7b408afde19d5427395fc03b3b57a5f396731113485864820",
+      "artifact_sha256": "559b61ebecf6524f548f7dea39a9243edab30bcc377531323e84bf01186b1b96"
+    },
+    "bv27-legacy-two-pane.json": {
+      "passed": true,
+      "source_sha256": "7c614f7c8dc73ed7b408afde19d5427395fc03b3b57a5f396731113485864820",
+      "artifact_sha256": "ff7707fd28ebf6b18e0f3be29b6b656cb90d0937af7a6875a4547b0590c45259"
+    }
+  },
+  "provenance_boundary": "BV23/BV24 establish retained-tab behavior before the isolated Command-Q monitor correction. BV26 verifies the repaired quit routing and both queued outcomes; BV27 checks legacy mode on that final compiled source. Earlier records were not relabeled with final hashes.",
+  "reproduced_failure": "bv25-pending-quit-failure.json",
+  "final_source_sha256": "7c614f7c8dc73ed7b408afde19d5427395fc03b3b57a5f396731113485864820",
+  "final_native_library_sha256": "747da2e65c15291fd9dd53bdd94325e60ff9fbe40e2b5c3400a0cc10cf14b79f",
+  "final_signed_binary_sha256": "f47bdbd4c1e8942b682d5df02fd0d85183da6f643de09a340b3964a10f7700dd",
+  "framework_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+  "helper_sha256": "8c40c8dc5b7b4a6cfa961f4b8dfd4a69a5b3474d91239c7532c7bdb5f1d67779",
+  "tabs_enabled_after_test": true,
+  "observed": [
+    "Command-T, visible New tab, Control-Shift-Tab and Command-W worked through native UI",
+    "Three sequential tab identities owned six distinct browsers; no switch reattached browsers",
+    "All four initial pane drafts survived repeated tab selection",
+    "Only selected-tab native hosts appeared in combined accessibility and pointer routing",
+    "Background alert updated its tab label without changing active tab or peer editor focus; typing continued",
+    "Switching to paused requesting tab restored its real native AX subtree before Review",
+    "Review did not restore focus to a now-concealed editor",
+    "Second-tab Basic authentication succeeded for the correct browser identity",
+    "Beforeunload Stay preserved tab and drafts; Leave removed only the requested tab with predecessor fallback",
+    "Whole-app quit handled hidden-tab requests without activating them on arrival",
+    "Stay canceled overlapping tab-close/quit; Leave continued queued quit to remaining tabs",
+    "Command-Q from a closing renderer was reproduced as lost and repaired by native interception",
+    "Last-tab close and all-tab quit shut CEF down with zero browsers/helpers",
+    "Original two-pane mode remained interactive and quit cleanly"
+  ],
+  "checks_not_passed": [
+    "Multiple native Rune windows and owner routing (BV15)",
+    "Reopen/restore, pin/mute, tab reordering, space/window movement and persistence",
+    "Full keyboard/focus timing, VoiceOver and OS notification behavior",
+    "Full 75-case browser migration gate"
+  ],
+  "full_TAB01_passed": false,
+  "full_TAB03_passed": false,
+  "full_TAB04_passed": false,
+  "multiple_windows_validated": false,
+  "production_migration_gate_passed": false,
+  "production_dependency_updated": false,
+  "shared_cef_pin": "148.0.10+g7ee53f5+chromium-148.0.7778.218",
+  "setup_script_sha256": "497e1eb7926f9e9236ee787d786a3ee43cf24b545886845b459a389da3e91e89",
+  "logs_sha256": {
+    "bv23-tabs.log": "5a165e6cf29523a57c79f138cf5718177617bd9d9c96865628e381d41f0a1eee",
+    "bv24-tabs-quit.log": "6c62034c058a92c52746e87ff5085bf435ab6257880f2f823959fc5931c02419",
+    "bv25-pending-quit.log": "c28440fa1ff9b353c511c7b60954c7f68e9564f7dd09d8cceb1181ffc5eef639",
+    "bv26-queued-quit-fix.log": "18519af6f2962f2a299f6dfc27477a71bd3034f88a41fc4c4f147b6dcc9ec0c5",
+    "bv27-legacy-two-pane.log": "a6323c3b44e9506f92183a5f72b857559643d73a1dbefde06178b478253474c3"
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "candidate": {
+    "cef_version": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "chromium_version": "150.0.7871.46",
+    "channel": "stable",
+    "selection_basis": "Smallest checked stable CEF candidate whose exact Chromium source contains the file chooser cancellation correction d5961ec93358bb5a7f4cae6aa77c56f9007524a7. CEF 149.0.6 / Chromium 149.0.7827.201 was checked and does not contain the correction. This is not a claim that every intervening CEF branch or revision was exhaustively tested.",
+    "chromium_fix_commit": "d5961ec93358bb5a7f4cae6aa77c56f9007524a7"
+  },
+  "archive": {
+    "filename": "cef_binary_150.0.9+g81b0088+chromium-150.0.7871.46_macosarm64_minimal.tar.bz2",
+    "url": "https://cef-builds.spotifycdn.com/cef_binary_150.0.9+g81b0088+chromium-150.0.7871.46_macosarm64_minimal.tar.bz2",
+    "size_bytes": 124475076,
+    "official_sha1": "58fdb066135cd8eb5ed072f73d2968f9057ef7a9",
+    "official_index_last_modified": "2026-07-08T02:07:28.283000Z",
+    "official_index_url": "https://cef-builds.spotifycdn.com/index.json",
+    "downloaded_copy": {
+      "path": "spike/rune-cef/.cache/cef150-evaluation/downloads/cef_binary_150.0.9+g81b0088+chromium-150.0.7871.46_macosarm64_minimal.tar.bz2",
+      "size_bytes": 124475076,
+      "sha256": "9213ce42550a18a6c4983d9dfd6c389cda88fbb204912441e441c31c9e052d71",
+      "verified_against_official_size_and_sha1": true
+    }
+  },
+  "source_verification": {
+    "chromium_file_chooser_source": {
+      "url": "https://chromium.googlesource.com/chromium/src/+/refs/tags/150.0.7871.46/third_party/blink/renderer/core/html/forms/file_chooser.cc?format=TEXT",
+      "proof": "When the picker result is null and FilePickerEventsFix is enabled, the code calls client_->FileChooserCanceled(); the legacy branch sends an empty FilesChosen result."
+    },
+    "chromium_runtime_feature_source": {
+      "url": "https://chromium.googlesource.com/chromium/src/+/refs/tags/150.0.7871.46/third_party/blink/renderer/platform/runtime_enabled_features.json5?format=TEXT",
+      "proof": "FilePickerEventsFix is declared with status stable and a comment specifying retention of selected files when the picker is canceled."
+    },
+    "checked_149_absence": {
+      "cef_version": "149.0.6+g0d0eeb6+chromium-149.0.7827.201",
+      "file_chooser_url": "https://chromium.googlesource.com/chromium/src/+/refs/tags/149.0.7827.201/third_party/blink/renderer/core/html/forms/file_chooser.cc?format=TEXT",
+      "runtime_feature_url": "https://chromium.googlesource.com/chromium/src/+/refs/tags/149.0.7827.201/third_party/blink/renderer/platform/runtime_enabled_features.json5?format=TEXT",
+      "proof": "Checked source lacked FileChooserCanceled and FilePickerEventsFix; null result followed the legacy empty FilesChosen path."
+    }
+  },
+  "upgrade_constraints": {
+    "headers_and_binaries_must_match": true,
+    "wrapper_review_required": "CEF 148 to 150 is a major version transition. Pair the 150 binary distribution with matching headers and review/update Vendor/CefSwift wrappers and any generated bindings before integration; do not replace only the framework.",
+    "official_versioning_reference": "https://chromiumembedded.github.io/cef/branches_and_building",
+    "runtime_status": "The isolated CEF 150 candidate was built and runtime-tested. BV-22 records passing strict provenance-bound file-picker cancellation retention (single and multiple), navigation, paused-alert accessibility, authentication and close checks, plus 14 native tests. Stable CEF API 14800/header-wrapper alignment was verified. Shared production Vendor/CefSwift remains on CEF 148; this was not a production dependency migration or migration ratification."
+  },
+  "bounded_runtime_evaluation": {
+    "combined_evidence": "bv22-engine-update.json",
+    "passed": true,
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "stable_cef_api": 14800,
+    "native_tests_passed": 14,
+    "production_vendor_unchanged": true,
+    "production_cef_version": "148.0.10+g7ee53f5+chromium-148.0.7778.218",
+    "strict_live_components": {
+      "file_picker": {
+        "path": "bv19-file-picker.json",
+        "passed": true,
+        "sha256": "b83e611ede35781ea5dd266b9e9c0659a98a87d5acf2c9505cdd4cfbdf2b54e0"
+      },
+      "navigation": {
+        "path": "bv19-navigation.json",
+        "passed": true,
+        "sha256": "33053d44691c2142052da432132eb0e00c3b0bfa949c61def42d9b1327e683c8"
+      },
+      "paused_alert_accessibility": {
+        "path": "bv19-paused-alert-accessibility.json",
+        "passed": true,
+        "sha256": "ad16740b967d300ac725ba23726143bbf22e6436ba88ca353bf3423b1fa26103"
+      },
+      "authentication": {
+        "path": "bv20-authentication.json",
+        "passed": true,
+        "sha256": "c377f8430ef042f9d9e294f6ee8b36e1a555b4ecbd32cc33e407935233824562"
+      },
+      "close": {
+        "path": "bv21-close.json",
+        "passed": true,
+        "sha256": "050566f662c8d5e52394933f496fefb6ba1cf4d5d6f6ebe720308f00c5ceccfb"
+      }
+    },
+    "compiled_source_sha256": "fea1f48feb312c94351c7baf28e9a1fa2b7e8a1fff1abb9450d531e272780b3f",
+    "full_FILE03_passed": false,
+    "full_AUTH01_passed": false,
+    "full_AX02_passed": false,
+    "production_migration_gate_passed": false,
+    "physical_titlebar_close_pointer_verified": false,
+    "remaining": [
+      "Full 75-case browser matrix",
+      "Independent VoiceOver navigation and spoken-output validation",
+      "OS notifications/background activation",
+      "Tabs and multiple windows",
+      "Broader file/auth/permission/media/persistence cases",
+      "Physical titlebar close pointer action",
+      "Rapid keyboard delivery around native focus changes/quit"
+    ]
+  }
+}

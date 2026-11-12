@@ -1,0 +1,38 @@
+{
+  "tested_at": "2026-11-11T18:37:20-05:00",
+  "scope": "bounded-native-file-frame-and-authentication-observations",
+  "compiled_source_sha256": "040f1b96c35f0bd033f876ec0771645fd245942c4687e4b1416267486670731c",
+  "binary_sha256": "c6fb40c1489d0ec4eb8690d4ad96558cb2bc976c0d4e348843e91f268227242b",
+  "native_library_sha256": "ef71356c7ef5281d76035398ed2954bb3d5bbf76e75ba6a409703c8168c5e045",
+  "authentication": {
+    "log_verifier": "bv16-authentication.json",
+    "quiet_arrival_preserved_peer_text_and_focus": true,
+    "peer_typing_continued_while_request_waited": true,
+    "cancel_restored_peer_editor": true,
+    "wrong_credentials_produced_quiet_retry": true,
+    "valid_synthetic_credentials_reached_accepted_page": true,
+    "navigation_stop_and_close_invalidated_callbacks": true,
+    "callback_count": 6
+  },
+  "file_selection": {
+    "single_selected_name": "crab-upload-fixture.txt",
+    "multiple_selected_names": [
+      "café-日本.txt",
+      "crab-upload-fixture.txt"
+    ],
+    "browser_reported_multiple_count": 2,
+    "peer_text_unchanged": true,
+    "after_multiple_chooser_cancel_browser_ax_label": "No file chosen",
+    "cancel_preserved_prior_selection_verified": false,
+    "dom_cancellation_discriminator_pending": true,
+    "upload_submitted": false,
+    "upload_approval_pending": true,
+    "initial_native_chooser_ax_inspection_timed_out_but_visible_controls_worked": true
+  },
+  "cross_origin_frame": {
+    "origin": "http://localhost:18796",
+    "keyboard_ascii_input_verified": true,
+    "unicode_paste_final_value": "Frame input confirmed — こんにちは 🌊"
+  },
+  "production_migration_gate_passed": false
+}

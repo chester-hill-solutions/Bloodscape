@@ -1,0 +1,154 @@
+{
+  "tested_at": "2026-11-11T18:45:56-05:00",
+  "scope": "native-multiple-file-chooser-cancel",
+  "selection_cancellation_passed": false,
+  "regression_reproduced": true,
+  "expected": "Cancel retains both selected files and fires cancel rather than clearing the selection.",
+  "actual": "Cancel cleared the DOM FileList and fired another input/change; no cancel event was observed.",
+  "before_cancel": {
+    "input_id": "upload-files",
+    "event": "manual-read",
+    "trusted": true,
+    "event_counts": {
+      "input": 1,
+      "change": 1,
+      "cancel": 0
+    },
+    "files": [
+      {
+        "name": "crab-upload-fixture.txt",
+        "size": 50
+      },
+      {
+        "name": "café-日本.txt",
+        "size": 45
+      }
+    ]
+  },
+  "after_cancel": {
+    "input_id": "upload-files",
+    "event": "manual-read",
+    "trusted": true,
+    "event_counts": {
+      "input": 2,
+      "change": 2,
+      "cancel": 0
+    },
+    "files": []
+  },
+  "all_file_events": [
+    {
+      "input_id": "upload-files",
+      "event": "input",
+      "trusted": true,
+      "event_counts": {
+        "input": 1,
+        "change": 0,
+        "cancel": 0
+      },
+      "files": [
+        {
+          "name": "crab-upload-fixture.txt",
+          "size": 50
+        },
+        {
+          "name": "café-日本.txt",
+          "size": 45
+        }
+      ]
+    },
+    {
+      "input_id": "upload-files",
+      "event": "change",
+      "trusted": true,
+      "event_counts": {
+        "input": 1,
+        "change": 1,
+        "cancel": 0
+      },
+      "files": [
+        {
+          "name": "crab-upload-fixture.txt",
+          "size": 50
+        },
+        {
+          "name": "café-日本.txt",
+          "size": 45
+        }
+      ]
+    },
+    {
+      "input_id": "upload-files",
+      "event": "manual-read",
+      "trusted": true,
+      "event_counts": {
+        "input": 1,
+        "change": 1,
+        "cancel": 0
+      },
+      "files": [
+        {
+          "name": "crab-upload-fixture.txt",
+          "size": 50
+        },
+        {
+          "name": "café-日本.txt",
+          "size": 45
+        }
+      ]
+    },
+    {
+      "input_id": "upload-files",
+      "event": "input",
+      "trusted": true,
+      "event_counts": {
+        "input": 2,
+        "change": 1,
+        "cancel": 0
+      },
+      "files": []
+    },
+    {
+      "input_id": "upload-files",
+      "event": "change",
+      "trusted": true,
+      "event_counts": {
+        "input": 2,
+        "change": 2,
+        "cancel": 0
+      },
+      "files": []
+    },
+    {
+      "input_id": "upload-files",
+      "event": "manual-read",
+      "trusted": true,
+      "event_counts": {
+        "input": 2,
+        "change": 2,
+        "cancel": 0
+      },
+      "files": []
+    }
+  ],
+  "log_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv17-file-cancel-and-alert.log",
+  "source_sha256": "040f1b96c35f0bd033f876ec0771645fd245942c4687e4b1416267486670731c",
+  "binary_sha256": "c6fb40c1489d0ec4eb8690d4ad96558cb2bc976c0d4e348843e91f268227242b",
+  "native_library_sha256": "ef71356c7ef5281d76035398ed2954bb3d5bbf76e75ba6a409703c8168c5e045",
+  "runtime_source_sha256": {
+    "spike/rune-cef/beforeunload-fixture.html": "6c2a6f397322afedf101c137a316b0c825714ef7e2411aaf825aa254ac54f4c9",
+    "spike/rune-cef/capabilities-fixture.html": "9730f1cbb4f332a6ecd01af7ab5cb88a563b8c25bfa39386b98132f1eafcb321",
+    "spike/rune-cef/fixture_server.py": "dbe2ffcd24f3b5f7847cbe983b905de48cdb9f1a2bf7e6c829fa44b6cd19f282",
+    "spike/rune-cef/fixture.html": "c2d676e4c5fec9d9d43bdeaa4c37dc133ecda762d629d1eeae812392fe9b6ffc",
+    "spike/rune-cef/navigation-fixture.html": "10d12d0fd077f167ef0d9fc2c3cc0c5607e12f8353dfdb5c0d69a7de43552d87",
+    "spike/rune-cef/verify-auth.py": "777f156692a7535382c31171b4ec2e44ecce720f74a7d6226720369d6ed9d063",
+    "spike/rune-cef/verify-close.py": "d7f7e06c5d928d852a5a375212fb6b407dad39676e3601529d2c0b52b5265900",
+    "spike/rune-cef/verify-navigation.py": "23734f25b070a7fbd659645b2de4036f9b53f7a614c5aa7baf6d267e981e1f1f",
+    "spike/rune-cef/verify.py": "638751ba298ee5582d3122c46a6cf932cb3592831b2734f8dbc96a920c71815b"
+  },
+  "engine": "Chromium 148.0.7778.218 / CEF 148.0.10",
+  "classification": "CEF/renderer cancellation defect; upstream backport/update requires evaluation",
+  "upload_submitted": false,
+  "upload_approval_pending": true,
+  "production_migration_gate_passed": false
+}
