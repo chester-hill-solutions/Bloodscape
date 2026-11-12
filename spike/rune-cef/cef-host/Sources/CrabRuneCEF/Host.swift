@@ -1070,6 +1070,7 @@ private final class Probe: NSObject, CefBrowserDelegate {
             } else if cancelledSequence, closeOrigin == .window {
                 closeOrigin = nil
                 closingAllTabs = false
+                closingTabs.removeAll()
                 coordinator?.localOwnerStayed(ownerID)
             } else if cancelledSequence, let tabID = closeTargetTabID {
                 closeTargetTabID = nil
@@ -1082,7 +1083,7 @@ private final class Probe: NSObject, CefBrowserDelegate {
             }
             logDialogMarker("RUNE_CEF_CLOSE_CANCELLED", fields: [
                 "slot": slotName, "browser_id": browserID, "request_id": requestID.uuidString,
-                "window_close_cancelled": cancelledSequence
+                "window_close_cancelled": cancelledSequence, "tabs_state": tabsState()
             ])
         }
         logDialogMarker("RUNE_CEF_DIALOG_REVIEWED", fields: [

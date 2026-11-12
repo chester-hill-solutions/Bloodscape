@@ -1,7 +1,7 @@
 # Basic browser functionality — required validation gate
 
 **Requested:** 2026-11-11.\
-**Status:** BV-01–BV-14 have bounded passes with documented limitations; isolated CEF 150 evaluation is complete; the full 75-case browser validation gate remains open.\
+**Status:** BV-01–BV-15 have bounded passes with documented limitations; BV-38 verifies two native windows and the Stay repair on one final source snapshot. The full 75-case browser validation gate remains open.\
 **Applies to:** the macOS Rune/CEF candidate, compared with the current Swift browser.\
 **Rule:** complete this gate before further migration, UI redesign, or new feature work. Work needed to build the validation harness and fix failures in this checklist is allowed.
 
@@ -288,7 +288,7 @@ outside this batch.
 | ID | Owner / model | Depends on | Deliverable and acceptance |
 |---|---|---|---|
 | BV-14 | `auth_surface`: native ownership/tests; `browser_validation_worker`: Rune controls. Parent: contracts, review and live acceptance. | BV-13 | **Bounded prototype pass.** Opt-in tabs retain two real panes; visible and keyboard create/select/close preserve browser IDs and drafts. Only selected-tab hosts appear in AX/input. Background requests stay passive while peer editing continues; Review resolves the correct browser. Scoped Stay/Leave and queued all-tab quit pass; legacy two-pane mode remains usable. Full TAB-01/02/04 remain open for reopen, pin/mute, organization, persistence and window/space movement. See `spike/rune-cef/bv28-tabs-validation.json`. |
-| BV-15 | Parent owns window contract after BV-14; bounded worker assignments follow that contract. | BV-14 | Separate per-window ownership and close from process quit, then create/switch/close two native Rune windows and verify commands, AX and requests route to the intended owner. The opt-in implementation builds successfully; all 23 integrated native tests and 12 Python tests pass. Live multiple-window and legacy acceptance remain pending (BV-30). |
+| BV-15 | Parent owns window contract after BV-14; bounded worker assignments follow that contract. | BV-14 | Separate per-window ownership and close from process quit, then create/switch/close two native Rune windows and verify commands, AX and requests route to the intended owner. Bounded two-window ownership, quiet background requests, independent navigation/tabs, local/global closing and legacy regressions pass (BV-38). The reproduced window-Stay tab-control defect is repaired; full window/lifecycle matrices remain open. |
 
 Backout is limited to prototype sources and the disposable CEF 150 workspace.
 Do not change CEF/Rune revisions, real profiles, hosted notifications or production
@@ -356,7 +356,7 @@ and finishes with zero browsers/helpers. New-window/quit ordering and legacy
 one-window behavior receive focused regressions. Broader LIFE/TAB/75-case gates
 remain open until their complete matrices have current evidence.
 
-BV-15 implementation status (2026-11-11): canonical sources now have explicit
+BV-29 historical implementation status (2026-11-11): canonical sources now have explicit
 window ownership, dynamic Rune windows, per-window tabs and commands, quiet
 cross-window request evidence, and ordered global quit. Independent review repaired
 the Boolean window-focus JSON contract, switching to a closing window for Review,
@@ -385,7 +385,7 @@ earlier disk blocker; BV-28 is preserved in its source/binary snapshot, while th
 active isolated app is now the untested-live BV-30 candidate. No live acceptance
 or migration gate is passed by a build.
 
-Pending BV-15 live sequence (use one current provenance record per session):
+BV-15 live sequence reference (executed for the bounded BV-38 result; retain for regression):
 
 1. Common prelude for both verifier modes: create Window 2, including Command-N
    from native page focus; enter trusted drafts `window-one-left-kept`,
@@ -408,6 +408,35 @@ Pending BV-15 live sequence (use one current provenance record per session):
    end. Full native tests now pass for BV-30; execute the remaining live sequences
    without changing source during a session.
 
+BV-38 current outcome: bounded two-window acceptance and focused legacy regressions
+pass on final source `717e195323ee5782149dbafdcb8931009e1ae7bf8cf9d635b9b1f60764573ff5`.
+Two owners retain independent drafts, tabs and navigation. A background alert
+surfaces Needs response without changing the foreground key window, editor,
+selected range or trusted typing. Each real mixed AX tree exposes its own two
+native hosts; deliberate Review alone presents the requesting owner's sheet.
+Native local Close preserves the peer; global Quit serializes owners, cancels on
+Stay, preserves explicitly queued local Close, and does not reopen accepted owners.
+
+Live testing reproduced a defect twice: local window-close Stay left tabs marked
+closing, disabling Close tab. The one-line cleanup fix is covered by actual
+window/tab/global Stay flows, five clean native tabs-state snapshots, and negative
+controls rejecting missing snapshots or stale closing flags. New tab and another
+tab-close request work after Stay. All 23 native tests pass. The two final window
+runs (BV-34/BV-35) and both legacy configurations (BV-36/BV-37) share the final
+compiled source; package signatures differ by feature flags. The exact tested
+multi-window/tab manifest was restored. The fixture server and prototype/helpers
+are stopped; the user's keep-awake process remains running. See
+`spike/rune-cef/bv38-window-validation.json`; the original failure and pre-fix runs
+remain historical records, not final-source passes.
+
+The AX verifier was corrected to accept Objective-C NSNumber flag integers as well
+as JSON booleans, while rejecting strings/floats/missing values. The first attempt
+also recorded an unattributed extra Command-W event; an explicit short keypress
+rerun closed one tab once and left both windows intact. No product workaround was
+introduced for that input event. More than two windows, minimize/fullscreen/spaces/
+displays, persistence/reopen, permission surfaces, VoiceOver and the complete
+75-case gate remain open. Continue the checklist before any UI migration/redesign.
+
 Execution update:
 
 * BV-11/BV-13: the CEF 148 cancellation failure (`spike/rune-cef/bv17-file-cancel-failure.json`) is retained as historical evidence. In the isolated CEF 150 candidate, the strict single/multiple file-picker verifier passed: Cancel preserved each selected DOM FileList, fired the trusted cancel event, and did not add input/change events. The two generated uploads also matched expected names, byte counts and hashes. Cross-origin keyboard input and Unicode paste passed. See `spike/rune-cef/bv19-file-picker.json` and `bv18-upload-results.json`.
@@ -422,7 +451,7 @@ Execution update:
 * Live CEF 150 tests completed with a temporary keep-awake assertion. Candidate helpers and fixture server were stopped; the task-created assertion was stopped, while the user's own caffeine process was left untouched. No candidate helper remained. The complete 75-case gate remains open.
 * BV-14/BV-28: bounded opt-in retained-tabs acceptance passed. Three sequential tabs owned six stable browser IDs; four initial pane drafts survived switches. A background alert remained passive while the selected peer retained focus and accepted typing; returning to the paused tab restored its AX subtree before Review. The correct second-tab browser handled Basic authentication. Scoped Stay preserved the tab; Leave closed only the requested tab with predecessor fallback. Last-tab close and queued Cmd-Q Stay/Leave paths shut down cleanly; original two-pane mode passed again. Evidence: `spike/rune-cef/bv28-tabs-validation.json`. BV-23/BV-24 used source fingerprint `d08db89a…`; BV-26/BV-27 used final fingerprint `7c614f7c…`, so these component passes are not attributed to one binary. The isolated tab-enabled manifest was restored to the BV-26 candidate. Seventeen native and five provenance tests passed. Three tabs were exercised live. Model tests cover the eight-live-tab limit; the UI at that limit and broader tab features remain unvalidated.
 
-Remaining work continues through broader tab workflows, multiple windows, file/auth/permission
+Remaining work continues through broader tab/window workflows, file/auth/permission
 surfaces and the rest of the checklist. This batch does not close those cases.
 
 ## Exit rule

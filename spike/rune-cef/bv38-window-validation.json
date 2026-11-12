@@ -1,0 +1,75 @@
+{
+  "tested_at": "2026-11-11T22:15:22.738130-05:00",
+  "scope": "bounded multiple native Rune windows, quiet requests, closing and legacy regression",
+  "bounded_work_passed": true,
+  "native_tests_passed": 23,
+  "component_results": {
+    "bv34-windows.json": {
+      "passed": true,
+      "source_sha256": "717e195323ee5782149dbafdcb8931009e1ae7bf8cf9d635b9b1f60764573ff5",
+      "artifact_sha256": "3446fe1dc17f72c5121d314f80b5b7f2aee5180335447c1a95f577f48269ae59"
+    },
+    "bv35-global-quit.json": {
+      "passed": true,
+      "source_sha256": "717e195323ee5782149dbafdcb8931009e1ae7bf8cf9d635b9b1f60764573ff5",
+      "artifact_sha256": "515a17b9deac18af4f57c51e40e7c1f138e5922ff343e306abe96c23379cba31"
+    },
+    "bv36-legacy-tabs.json": {
+      "passed": true,
+      "source_sha256": "717e195323ee5782149dbafdcb8931009e1ae7bf8cf9d635b9b1f60764573ff5",
+      "artifact_sha256": "27fc011268abb9c91aba13b4d3a49a6f2b44677ac15d464f6bac03856b882193"
+    },
+    "bv37-legacy-two-pane.json": {
+      "passed": true,
+      "source_sha256": "717e195323ee5782149dbafdcb8931009e1ae7bf8cf9d635b9b1f60764573ff5",
+      "artifact_sha256": "a188c22c9ed79aeeaae7d9b750adcafe71e2574e636759173bc5c542ba84a4a3"
+    }
+  },
+  "final_source_sha256": "717e195323ee5782149dbafdcb8931009e1ae7bf8cf9d635b9b1f60764573ff5",
+  "final_native_library_sha256": "9ebbd90511105b12af435101c60809558852ff2200b644fe42fd6abe9d352b5a",
+  "final_signed_binary_sha256": "2aea2c82103358d9148b3b77f01891521bb633e86d3493831e8e1cf7f8c192d4",
+  "tabs_enabled_after_test": true,
+  "windows_enabled_after_test": true,
+  "exact_tested_manifest_restored": true,
+  "stay_snapshots_verified": 5,
+  "negative_controls": {
+    "missing_stay_snapshot_rejected": true,
+    "stale_tab_closing_flag_rejected": true
+  },
+  "reproduced_and_repaired_failure": "bv33-window-stay-failure.json",
+  "verifier_correction": "Native AX NSNumber flag values serialize as integer1; positive_flag accepts only true or exact integer1. BV32 retains its original build manifest and separately records the corrected verifier hash.",
+  "observed": [
+    "Two native windows retained independent pane drafts, tabs and routes",
+    "Command-N from renderer focus created a second owner; one short Command-W closed only owner2 Tab2",
+    "A background owner1 alert kept owner2 key window, same editor, selected range0..21 and continued trusted typing",
+    "Window and tab Needs response labels surfaced pending work without taking focus",
+    "Both real mixed AX trees included only their own two native hosts; requesting paused page AX remained available before Review",
+    "Review answered the correct owner and did not activate the now-background receipt window",
+    "Native Close drained owner1 while owner2 remained editable; last local Close shut CEF down",
+    "Shift-Command-W -> Review Stay preserved drafts and restored New tab and Close tab",
+    "Creating and closing Tab2 then requesting original Tab1 close after window Stay succeeded; scoped Stay retained original draft",
+    "Global Quit Stay canceled quit while an explicit queued local owner2 Close survived",
+    "Owner1 Leave drained it before owner2 received Quit; owner2 Stay canceled the remainder",
+    "Retry closed only surviving owner2; no owner reopened and all CEF callbacks completed once",
+    "Legacy windows-off retained tabs and original two-pane input/click/quit passed"
+  ],
+  "cleanup": {
+    "prototype_running": false,
+    "helpers_remaining": false,
+    "fixture_server_stopped": true,
+    "user_caffeinate_4062_left_running": true,
+    "voiceover_or_input_settings_changed": false
+  },
+  "remaining_gates": [
+    "More than two live windows and limit UI",
+    "Minimize/fullscreen/spaces/displays, reopen/restore and persistence",
+    "Broader auth/file/permission surfaces and OS notifications",
+    "Independently observable VoiceOver and full keyboard/focus/IME matrices",
+    "Complete 75-case basic-browser migration gate"
+  ],
+  "full_TAB04_passed": false,
+  "full_LIFE02_passed": false,
+  "production_migration_gate_passed": false,
+  "production_dependency_updated": false,
+  "provenance_tests_passed": 5
+}

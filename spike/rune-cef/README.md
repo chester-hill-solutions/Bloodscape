@@ -46,14 +46,17 @@ remains at 148; this experiment changed neither that dependency nor the primary
 Vendor/CefSwift copy. FILE-03, AUTH-01, AX-02 and the full 75-case gate remain
 open; this is not a production UI replacement or migration approval.
 
-Multiple native windows are a **built implementation draft** behind
+Multiple native windows now have **bounded live acceptance** behind
 `CRAB_RUNE_WINDOWS=1` (default `0`), separate from `CRAB_RUNE_TABS=1`.
-The isolated CEF 150 app builds, all 23 integrated native tests pass, and the five
-provenance plus seven fixture-server tests pass. **Live multiple-window acceptance
-remains pending.** The current isolated app is the BV-30 multi-window/tab candidate;
-the previously tested BV-28 app is preserved in its source/binary snapshot.
-See [BV-30 build evidence](bv30-window-build.json) and the BV-15 execution status
-in the validation plan before interpreting these sources as a live pass.
+The final CEF 150 candidate passes independent window/tab/navigation/draft checks,
+quiet background-alert focus/selection/typing, both real AX trees, native local
+Close, serialized global Quit and focused legacy regressions. Live testing found
+and repaired stale tab closing flags after window-close Stay; five native Stay
+snapshots and subsequent tab actions verify the fix. All 23 native tests pass.
+See [BV-38 consolidated evidence](bv38-window-validation.json), including the
+historical failure and final-source fingerprints. The tested multi-window/tab
+configuration is restored; the app, helpers and fixture server are stopped.
+Broader window workflows and the full 75-case migration gate remain open.
 
 Further work is governed by the [75-case basic-browser validation gate](../../.plan/basic-browser-validation.md).
 Complete that gate before further migration or redesign; the narrow passes here
@@ -344,8 +347,8 @@ place. Rebuild the refreshed sources before launching the candidate.
 
 ## Next evidence, in order
 
-1. Continue the full browser matrix with multiple windows, permission
-   surfaces, broader file/auth cases and persistence workflows.
+1. Continue the full browser matrix with permission surfaces, broader file/auth
+   cases, persistence and window workflows beyond the two-window BV-38 sequence.
 2. Extend mixed AX validation to independently observable VoiceOver navigation,
    OS notifications/background activation, and remaining modal combinations.
 3. Do not casually replace winit's `contentView` with a wrapper: winit 0.30.13's

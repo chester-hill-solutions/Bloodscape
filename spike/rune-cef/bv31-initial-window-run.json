@@ -1,0 +1,15 @@
+{
+  "scope": "initial multi-window diagnostic attempt",
+  "source_sha256": "26f28c13573bea566627f7f7f4fb3226de8cac99c50c54b29576e9b9da289112",
+  "status": "incomplete-repeat-needed",
+  "observed": [
+    "Command-N from page focus created a second native Rune window",
+    "Both windows accepted independent trusted initial pane drafts",
+    "Window2 Tab2 scoped close revealed its original retained drafts",
+    "A second native Command-W record 2.74 seconds later closed Window2 Tab1; source of the extra input is undetermined",
+    "Remaining owner quit cleanly with zero browser/runtime audit"
+  ],
+  "log_sha256": "1e6806c3a26fd9c5f981b69df6ee44cf57ed2d7a8e1fe6094beadfa784c5c85f",
+  "multiple_windows_validated": false,
+  "production_migration_gate_passed": false
+}

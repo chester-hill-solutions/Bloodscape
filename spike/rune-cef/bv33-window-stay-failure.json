@@ -1,0 +1,15 @@
+{
+  "scope": "native window-close Stay tab-control state",
+  "source_sha256": "26f28c13573bea566627f7f7f4fb3226de8cac99c50c54b29576e9b9da289112",
+  "reproduced": true,
+  "attempts": 2,
+  "trigger": "Shift-Command-W (then queued local Close) -> Review left -> Stay",
+  "expected": "Selected retained tab no longer closing; Close active tab enabled",
+  "actual": "Drafts retained and New tab enabled, but Close active tab remains disabled after another page interaction",
+  "cause": "Window cancellation branch omitted clearing closingTabs although closeSequence had been canceled",
+  "native_ax_observation": "113 button (disabled) Close active tab, ID: close-active-tab-button",
+  "source_log_sha256": "bebb406195e81f630d1e6b4211be97c67c561c10440e10d6cf4cee07fd9346d3",
+  "fixed": false,
+  "followup": "Clear closingTabs in .window Stay and log tabs_state at cancellation; rerun actual native flow",
+  "production_migration_gate_passed": false
+}

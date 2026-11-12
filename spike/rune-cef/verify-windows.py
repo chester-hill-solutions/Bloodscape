@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--log", type=Path, default=ROOT / ".cache/cef-window.log")
 parser.add_argument("--lifecycle", choices=("windows", "quit"), default="windows")
+parser.add_argument("--require-clean-stay-tabs", action="store_true",
+                    help="require each Stay cancellation to include a clean owner tab-state snapshot")
 args = parser.parse_args()
 log = args.log.read_text(encoding="utf-8")
 ready = "RUNE_CEF_RUNTIME_READY cdp=off profile=incognito"
@@ -39,6 +41,11 @@ def integer(record, name):
     value = record.get(name)
     assert isinstance(value, int) and not isinstance(value, bool), f"Missing integer {name}: {record}"
     return value
+
+
+def positive_flag(record, name):
+    value = record.get(name)
+    return value is True or (type(value) is int and value == 1)
 
 
 attached = events("OWNER_ATTACHED")
@@ -149,12 +156,12 @@ for owner_id in owners:
     assert any(record.get("live_host_count") == 2
                and record.get("direct_native_host_occurrences") == 2
                and record.get("this_host_occurrences") == 1
-               and record.get("native_has_page_button") is True
-               and record.get("combined_contains_this_host_page_button") is True
-               and record.get("combined_has_rune_button") is True
-               and record.get("page_hit_test") is True and record.get("rune_hit_test") is True
-               and record.get("content_view_preserved") is True
-               and record.get("page_parent_chain") is True and record.get("rune_parent_chain") is True
+               and positive_flag(record, "native_has_page_button")
+               and positive_flag(record, "combined_contains_this_host_page_button")
+               and positive_flag(record, "combined_has_rune_button")
+               and positive_flag(record, "page_hit_test") and positive_flag(record, "rune_hit_test")
+               and positive_flag(record, "content_view_preserved")
+               and positive_flag(record, "page_parent_chain") and positive_flag(record, "rune_parent_chain")
                for record in owner_audits), f"Owner {owner_id} lacks a two-host native AX audit"
 
 background = [(index, record) for index, record in received
@@ -329,6 +336,30 @@ else:
     assert not any(record["owner_id"] in already_drained for _, record in accepted_after_retry), \
         "Retry reopened an owner that had already drained"
     checks["global_quit_stay_cancels_and_retry_closes_owners_sequentially"] = True
+
+if args.require_clean_stay_tabs:
+    stay_cancellations = [(index, record) for index, record in events("RUNE_CEF_CLOSE_CANCELLED")
+                          if record.get("window_close_cancelled") is True]
+    assert stay_cancellations, "No Stay cancellation with a tab-state snapshot was observed"
+    for _, record in stay_cancellations:
+        owner_id = integer(record, "owner_id")
+        state = record.get("tabs_state")
+        assert isinstance(state, dict), "Stay cancellation is missing tabs_state"
+        assert integer(state, "owner_id") == owner_id, "Stay tab-state snapshot belongs to another owner"
+        assert state.get("close_in_progress") is False, "Stay left close_in_progress set"
+        tabs = state.get("tabs")
+        assert isinstance(tabs, list) and tabs, "Stay tab-state snapshot has no tabs"
+        active_tab_id = state.get("active_tab_id")
+        assert isinstance(active_tab_id, int) and not isinstance(active_tab_id, bool), \
+            "Stay tab-state snapshot has no active tab"
+        tab_ids = []
+        for tab in tabs:
+            assert isinstance(tab, dict), "Malformed tab entry in Stay snapshot"
+            tab_ids.append(integer(tab, "id"))
+            assert tab.get("closing") is False, "Stay left a tab marked closing"
+        assert len(tab_ids) == len(set(tab_ids)) and active_tab_id in tab_ids, \
+            "Stay active tab is absent or duplicated"
+    checks["stay_cancellation_restores_clean_owner_tab_state"] = True
 
 print(json.dumps({
     "tested_at": datetime.now().astimezone().isoformat(),
