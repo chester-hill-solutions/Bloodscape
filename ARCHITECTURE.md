@@ -1,12 +1,14 @@
 # crab-browser — architecture blueprint
 
+> **Architecture decision, 2026-11-15:** CrabScape’s application-owned implementation moves fully to Rust: Rune/Harbour UI, state and stores, CEF host/helpers/platform lifecycle, agent service and CLI. [MASTER-PLAN.md](MASTER-PLAN.md) owns current architecture, sequencing and acceptance. Retain CEF/Chromium and the engine/authority boundaries. Swift ownership diagrams, SwiftPM layering and implementation choices below are historical contract references; they do not prescribe a retained Swift owner, bridge or live fallback. Rust work is validated through Cargo and actual Rust behavior, without a Swift build/test prerequisite. Replaced Swift paths are retired as their Rust replacements are accepted.
+
 This document records the architecture decisions for crab-browser: the engine, the state model,
 the domain model, and the build order. Each decision states the rationale that supports it here,
 so a future reader can revisit it without the original analysis.
 
 ---
 
-## 1. The engine decision (make this first)
+## 1. Historical engine rationale; CEF retained
 
 > **Decision: CEF (Chromium Embedded Framework).** Rationale: real Chromium means DevTools/CDP and
 > web-compat parity; the native chrome stays ours in Swift/AppKit, without the

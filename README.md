@@ -1,16 +1,12 @@
 # crab-browser
 
-**The application is called CrabScape.** Only the app is renamed: the repository, the SwiftPM
-targets, the Application Support directory and the `CRAB_*` environment variables keep their original
-names deliberately, so `pkill -9 -f CrabApp`, AppleScript's process name, and every path in these
-docs stay correct.
+**The application is called CrabScape.** The repository remains `crab-browser`. The active product direction is fully Rust with Rune and the Harbour redesign; [MASTER-PLAN.md](MASTER-PLAN.md) owns the implementation order. Preserve data/schema/ID and `CRAB_*` compatibility while replacing legacy entrypoints. SwiftPM target and process names below describe the historical Swift implementation.
 
 A macOS browser built so that **agents can drive it safely** — not a browser with an automation
 bolt-on, but one where the agent surface and the safety boundary were designed into the structure
 before the first feature.
 
-Status: it runs, it is testable, and an external agent has driven it for an hour against a live
-authenticated web app. It is not shippable — see [Open decisions](#open-decisions-and-blockers).
+Status: Rust/Rune development is active with bounded V25 acceptance. Full product replacement, Swift retirement and release remain open; see [MASTER-PLAN.md](MASTER-PLAN.md). Older live-app reports below describe historical Swift evidence.
 
 ---
 
@@ -55,7 +51,13 @@ page-level, two surfaces" split.
 
 ## Status today
 
-For the reconciled baseline, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. Product capabilities below describe the Swift browser; bounded Rune candidate results are recorded separately. The destination is a fully Rust application, including the CEF host/helper and stores. The current Rust/Rune preview uses a Rust-owned CEF host and helpers, with bounded agent, Find, permission and download acceptance. The shipping Swift application remains the behavior reference until full replacement acceptance passes.
+For the baseline, ownership, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. Rust/Rune is the primary engineering target; the complete application, CEF host/helpers, state/stores and agent service/CLI must become Swift-free. V25 records bounded Rust browsing, agent/Find, permissions/downloads, authentication and private-session acceptance. Next is productizing the existing consumer in the Cargo workspace and combining agent/profile journeys, while Harbour work advances. Full product cutover and Swift retirement remain open. Historical Swift capabilities below supply behavior references; maintaining or rebuilding Swift does not gate Rust work.
+
+V25’s recorded Rust checks are 170 Rust tests and 45 fixture tests. Its provider advertises 69 descriptors and executes eleven tools; complete application/service parity is still open.
+
+### Historical Swift capability inventory
+
+The following inventory and interaction descriptions record the legacy Swift implementation. They are behavior references for Rust migration, not claims that every feature or tool already executes in Rust.
 
 | Area | State |
 |---|---|
@@ -67,10 +69,9 @@ For the reconciled baseline, remaining work and next action, use **[MASTER-PLAN.
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent panel's connection controls name the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **2373 tests (1028 XCTest + 1345 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Historical Swift verification** | `./scripts/check.sh` recorded **2373 tests (1028 XCTest + 1345 swift-testing)** with legacy gates. These are not Rust acceptance or a Rust shipping prerequisite; Rust checks and packaged acceptance are defined in MASTER-PLAN.md. |
 
-**Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
-asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
+**Historical Swift command catalogue:** its unimplemented ledger was empty. This does not describe the current Rust feature/tool coverage. The legacy catalogue test asserted that status: multi-window, Little Window and Close Window all landed, and `View Library` was
 **removed** rather than left disabled because there is no Library content to show (the Easels and
 Notes that would fill it were removed with E10). **Close Window** is separate from ⌘W: with another
 window it closes only that window and archives its tabs; as the last window it quits rather than
@@ -78,8 +79,7 @@ leaving a windowless app. Boosts,
 notes, easels, and space-theme editing were **removed from the command catalogue**
 rather than left as disabled menu items: none has a model/editor surface yet, so there is nothing for a
 menu row to do. Website permissions can be saved in cooperation controls and applied when the site asks again. Find in page **has** landed (`⌘F` / `⌘G` / `⇧⌘G`) — with **no match
-count**, because the engine kit exposes no find-result callback, and a fabricated "2 of 7" would be worse
-than none. An agent can read a page
+count** in that historical Swift snapshot. The Rust CEF host now has actual Find-result callbacks and bounded live count/highlight acceptance. An agent can read a page
 (`get_page_text` returns what the page renders, labelled `pageContent`), and can **wait** rather than
 poll — by subscribing to the event stream, or with `wait_for_navigation` for a client that has no
 stream. `wait_for_selector` / `wait_for_load_state` have since landed — with a vocabulary of only the two
@@ -395,7 +395,11 @@ The pinned SDK source lives in `Vendor/CefSwift`; `PATCHES.md` records the upstr
 profile-path, asynchronous profile startup, and actor-isolation fixes. These preserve isolated
 persistent storage across clean builds without modifying SwiftPM checkouts.
 
-## Try it
+## Rust development
+
+Current Rust setup, crates and accepted preview commands are in [rust/README.md](rust/README.md) and the [Rust consumer reference](spike/rune-cef/README.md). R1 in [MASTER-PLAN.md](MASTER-PLAN.md) promotes that consumer into the clean-checkout product build/package/CI path. The commands below are retained legacy instructions, not a Swift prerequisite for Rust development.
+
+## Historical Swift setup
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -555,7 +559,7 @@ CRAB_CDP=1 open dist/CrabScape.app
 # the port is published to ~/Library/Application Support/crab-browser/DevToolsActivePort
 ```
 
-## How it is structured
+## Historical Swift module layout
 
 The dependency graph *is* the architecture, and it is enforced rather than documented:
 
@@ -569,7 +573,7 @@ CefEngine      the ONLY module that may import CEF
 CrabApp        composition root — the one place that picks an engine
 ```
 
-There is one command to run before believing anything:
+The legacy Swift graph was checked with:
 
 ```sh
 ./scripts/check.sh      # fails if anything above the seam imports CEF; then builds; then tests

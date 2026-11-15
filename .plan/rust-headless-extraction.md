@@ -1,14 +1,14 @@
 # Rust headless extraction — historical contract reference
 
-> **Authority update, 2026-11-14:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan and controls architecture, ownership, ordering, and acceptance. The user-directed end state is a complete Swift-free Rust application, including state/store ownership, UI, CEF host, helper lifecycle, and agent service. Rust/Rune/Harbour work proceeds now; browser acceptance gates replacement/cutover, not implementation start. The current workspace has protocol, state, and native CEF-loader foundations, but no complete browser host or daemon cutover.
+> **Authority update, 2026-11-15:** [MASTER-PLAN.md](../MASTER-PLAN.md) owns the complete Swift-free Rust product and R1–R7 delivery milestones. The former agent-only extraction with a retained Swift browser/bridge is superseded. V25 already has Rust CEF browser/helper lifecycle, state/store ownership, profile/private/auth flows and an owned-tab/read agent provider. Product application promotion, integrated profiles/agents, the full service/CLI and complete replacement remain open. No Swift build, maintained fallback or Swift test pass gates Rust work.
 
-**Status:** Historical design and agent-contract reference; initial Rust protocol/state/CEF-loader foundations exist. Full replacement remains open.
+**Status:** Historical design and agent-contract reference. Extend the current `crab-agent`, `crab-protocol`, `crab-state`, `crab-cef` and Rune consumer; the active milestones and current evidence are in MASTER-PLAN.md.
 
 **Supersession, 2026-11-14:** the earlier decision to keep the Swift browser as permanent owner, the proposed Swift `BrowserBridge`, AppKit-purge prerequisite, staffing lane, and T0/T1 sequence below are historical only. They are not implementation instructions. Do not create a new Swift-owned store, UI, or browser callback bridge. The old private bridge in §5 is a withdrawn intermediate architecture; its timeout, cancellation, error, and correlation requirements may inform Rust-owned boundaries, but it does not prescribe a Swift endpoint. Use [MASTER-PLAN.md](../MASTER-PLAN.md) for the active Rust-owned architecture and queue.
 
 **Still useful:** source-derived agent-visible wire, tool, policy, grant, audit, discovery, transport, and safety contracts remain reference material, subject to verification against current source and the canonical plan. Historical line counts, staffing estimates, and task schedules are not current facts.
 
-Use §4 and relevant appendices as agent compatibility references. Sections describing the old Swift-owned browser, private Swift bridge, extraction sequence, and rollout are historical. Verify every contract against current Swift source and tests before porting; the active implementation plan is MASTER-PLAN.md.
+Use §4 and relevant appendices as agent compatibility references. Sections describing the old Swift-owned browser, private Swift bridge, extraction sequence, and rollout are historical. Validate retained contracts using existing fixtures, recorded behavior and Rust implementations. Historical Swift source can clarify semantics; executing or refreshing it is optional investigation, never a prerequisite. The active implementation plan is MASTER-PLAN.md.
 
 ---
 

@@ -1,14 +1,14 @@
 # Rune UI migration and product improvement plan
 
-> **Authority update, 2026-11-14:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. Active migration specification and historical feasibility evidence. The 2026-11-14 user priority activates implementation now; G0 remains incomplete acceptance evidence, not a blanket start prerequisite. Scheduling and actual completion are maintained in the canonical plan.
+> **Authority update, 2026-11-15:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan and its R1–R7 milestones control this specification. Rust/Rune is the primary product engineering target now, including native CEF, state/stores, agent service and CLI. Old Swift-owner/adapter/fallback architectures, Swift regression prerequisites and gate-first task dependencies below are superseded. V25 already runs on the Rust CEF host; remaining work productizes and completes that implementation. Browser/AX/store/security cases qualify the Rust product for cutover/release; they do not require rebuilding Swift.
 
 **Status:** active migration specification; implementation is underway, while cutover/release acceptance remains open.\
-**Reviewed:** 2026-11-14; current sequencing follows [MASTER-PLAN.md](../MASTER-PLAN.md).\
+**Reviewed:** 2026-11-15; current sequencing follows [MASTER-PLAN.md](../MASTER-PLAN.md).\
 **Target:** the complete application in Rust using Rune, starting on macOS: UI, application/state, agent service, CEF integration and platform lifecycle. Retain Chromium/CEF; remove the app-owned Swift build/runtime dependency.\
 **Companion:** [Rune framework research](rune-framework-research.md).\
 **Predecessor:** [Rust headless extraction](rust-headless-extraction.md).
 
-**Updated user direction, 2026-11-14:** fully replace Swift with Rust, including application/state ownership, agent service and CEF/platform integration. The in-process Swift-owner UI adapter described in the older architecture below is superseded as an implementation priority; new callback scaffolding was stopped. Build Rust-owned state and direct Rust CEF integration now, using the existing Swift app for behavior comparison/fallback only. Complete the browser checklist for cutover/release, but do not make it a prerequisite for development. The final app must build and run without Swift targets or `libCrabRuneCEF`; CEF backend replacement is required scope. [MASTER-PLAN.md](../MASTER-PLAN.md) owns current sequencing.
+**Updated user direction, 2026-11-14:** fully replace Swift with Rust, including application/state ownership, agent service and CEF/platform integration. The in-process Swift-owner UI adapter described in the older architecture below is superseded as an implementation priority; new callback scaffolding was stopped. Build Rust-owned state and direct Rust CEF integration now, using existing fixtures, recorded behavior and historical Swift source for contract reference only. Complete the browser checklist for cutover/release, but do not make it a prerequisite for development. The final app must build and run without Swift targets or `libCrabRuneCEF`; CEF backend replacement is required scope. [MASTER-PLAN.md](../MASTER-PLAN.md) owns current sequencing.
 
 **2026-11-11 feasibility update:** the isolated [live spike](../spike/rune-cef/README.md)
 now builds pinned Rune and renders a real windowed CEF page under Rune's ordinary
@@ -24,25 +24,25 @@ resize/display scaling and performance remain unproven.
 
 ## 1. Recommendation and boundaries
 
-Build the Rust application in vertical slices: Rune UI, Rust-owned state and agent service, and direct Rust CEF/platform integration. Validate each slice against the existing Swift app and browser checklist, then move production ownership and remove Swift after the packaged Rust application passes cutover/release acceptance. The checklist governs cutover and release; it does not gate implementation.
+Build the Rust application in vertical slices: Rune UI, Rust-owned state and agent service, and direct Rust CEF/platform integration. Validate each slice against retained behavior contracts and the Rust-native checklist journeys. Retire accepted replacement families incrementally; move real stores and distribution only after the packaged Rust product passes their acceptance. The checklist governs cutover and release; it does not gate implementation.
 
 The intended result is a quieter, adaptive browser: page content keeps useful space; navigation stays predictable; one agent panel contains chat and review; status and control ownership are visible in words; decisions remain reachable at the smallest supported window. A new renderer alone does not deliver those improvements.
 
-The user selected Rune and the first Harbour page is running in the ordinary Rune/winit shell with the transitional Swift CEF host. Keep Rune pinned and isolate platform APIs behind Rust-owned application components. The remaining work is replacing the Swift CEF/application host and proving its native lifecycle; do not reopen the UI-framework or Swift-backend decision.
+The user selected Rune; the current Harbour consumer already runs on the Rust CEF host/helpers with Rust-owned state. Keep Rune pinned and extend those accepted modules. The remaining work is promoting the consumer into the product workspace and completing UI, native/store and agent journeys; do not repeat feasibility or reopen the language/framework/engine decision.
 
 ### Relationship to the existing Rust work
 
-**Historical predecessor context (2026-11-11):** the earlier headless extraction plan scoped `crab-agentd` while the Swift app retained CEF, browser control, persistence and UI. The 2026-11-14 user direction supersedes that sequencing: Rust UI, state/application ownership, agent service, CEF and platform lifecycle are one required Rust destination. The existing Swift app is a behavior reference and temporary fallback during replacement.
+**Historical predecessor context (2026-11-11):** the earlier headless extraction plan scoped `crab-agentd` while the Swift app retained CEF, browser control, persistence and UI. The 2026-11-14 user direction supersedes that sequencing: Rust UI, state/application ownership, agent service, CEF and platform lifecycle are one required Rust destination. Existing fixtures, recorded behavior and historical Swift source supply contract references; no running Swift fallback is required.
 
 * Preserve discovery formats, tool semantics, capability checks, audit formats and the agent-service failure boundary. Reuse timeout/cancellation/error contracts at Rust-owned boundaries; the old Swift browser-bridge implementation proposal is withdrawn.
 * Rust UI, Rust-owned state, the Rust agent service and native Rust CEF work proceed in parallel as independently verifiable slices. Keep the public tool/store behavior compatible through fixtures and acceptance; daemon completion and the full browser checklist do not block unrelated implementation.
 * Keep CEF/Chromium as the browser engine, but replace `libCrabRuneCEF`, the Swift CEF application host, helper/bootstrap and app-owned Swift lifecycle with Rust integration. This is required scope, not an optional backend follow-up.
-* Rune owns views and local presentation state; Rust owns application/state and agent-service implementations. Native OS APIs remain valid behind Rust-owned platform modules. The Swift app can remain a temporary comparison/fallback until acceptance, but no Swift product/runtime dependency is part of the destination.
+* Rune owns views and local presentation state; Rust owns application/state and agent-service implementations. Native OS APIs remain valid behind Rust-owned platform modules. No Swift build/test or maintained-fallback dependency belongs to Rust development. Final retirement removes all active app-owned Swift paths.
 * macOS is the first shipping target. Rune's platform list does not establish that CrabScape's CEF, profile encryption, menus, PTY, installer or agent transport work on another OS.
 
 ### Non-goals for the first cutover
 
-No new browser engine, automatic off-screen CEF conversion, public protocol redesign, generic JavaScript tool, bundled model, cloud agent service, new sync system or simultaneous Windows/Linux release. Do not combine migration with new product capabilities such as Print/PDF that the current engine seam cannot deliver.
+No new browser engine, automatic off-screen CEF conversion, public protocol redesign, generic JavaScript tool, bundled model, cloud agent service, new sync system or simultaneous Windows/Linux release. Harbour and the approved Snip journey are part of this Rust program. Print/PDF belong to retained native behavior; historical missing-seam claims must be rechecked rather than treated as current blockers.
 
 ## 2. Evidence: current product and framework
 
@@ -222,14 +222,14 @@ Do not split every feature into its own crate. Enforce dependency rules with che
 
 | Stage | Product views | Browser/application state | CEF/platform | Agent service |
 |---|---|---|---|---|
-| Current fallback | SwiftUI/AppKit remains available | Swift production owner; Rust model/reducer foundation is under test | Existing Swift CEF host; Rust bootstrap foundation is in progress | Existing Swift service; Rust contract/wire foundation exists, daemon implementation is not claimed |
-| Active replacement | Rune Harbour preview and vertical slices | Rust-owned typed state is built and integrated incrementally; one writer per store | Rust loader/bootstrap and native CEF host progress toward replacing `libCrabRuneCEF` | Rust implementation advances against the existing wire contract |
+| Historical Swift reference | Recorded SwiftUI/AppKit behavior | Historical schema and transition contracts | Historical Swift host evidence | Historical service/tool semantics |
+| Active Rust product | Accepted Rune consumer, promoted under R1; Harbour journeys advance | Rust owns accepted v7 transitions/persistence; complete remaining stores under one writer | Rust host/helpers, browser lifecycle, profiles/auth/native slices already run; complete remaining acceptance | Rust owned-tab/read provider exists; combine profiles and complete service/CLI under R2/R5 |
 | Cutover candidate | Rune product surfaces | Rust application owns state and stores after differential/one-writer acceptance | Rust CEF and platform lifecycle; no app-owned Swift host | Rust agent service |
 | Final application | Rune, including terminal and remaining native surfaces | Rust | Rust CEF/platform integration; CEF/Chromium retained | Rust |
 
-Keep the Swift app as an isolated behavior comparison and recovery fallback only while the Rust candidate is incomplete. It is not an active production owner for the Rune UI. Cutover is a single-writer operation; never run both applications against the same writable store.
+Historical sources and fixtures supply contract reference. A maintained or running Swift app is not required. Protect data migration with a verified, schema-compatible recovery artifact; never run two writers against the same store.
 
-**Historical adapter proposal, superseded 2026-11-14:** an earlier pilot proposed an in-process, UI-only Swift↔Rust snapshot/intent C ABI. Do not implement or resume that Swift-owner callback bridge. Its old ownership/length/version guidance is retained only as historical context; the current UI consumes Rust-owned state directly. The Rust agent service remains a separate process (`crab-agentd`), not an in-process FFI projection.
+**Historical adapter proposal, superseded 2026-11-14:** an earlier pilot proposed an in-process, UI-only Swift↔Rust snapshot/intent C ABI. Do not implement or resume that Swift-owner callback bridge. Its old ownership/length/version guidance is retained only as historical context; the current UI consumes Rust-owned state directly. The target Rust agent service is a separate process (`crab-agentd`); today’s accepted provider runs in-process, and daemon completion remains open. Neither arrangement introduces a Swift FFI projection.
 
 ## 5. First gate: prove Rune and windowed CEF together
 
@@ -249,7 +249,7 @@ Embedding bypasses parts of Rune's normal shell. Budget native menu/dialog reque
 
 At the inspected revision, `LayerHost::frame` cancels native popup requests and refuses native file dialogs; the native accessibility adapter is internal and tied to winit windows. Completing this route may require exposing/patching host-service boundaries in Rune. Calling the embedding API alone will not restore those facilities. See the [embedding implementation](https://github.com/anomalyco/rune/blob/cfd4340f700f4534bfd56af4923cde925a512682/crates/rune/src/platform/embed.rs) and companion assessment before estimating this as a thin wrapper.
 
-**Historical decision rule:** the earlier five-day Route A / ten-day Route B exploration is complete as an integration-path selection; ordinary Rune/winit is the selected shell. Do not restart the Swift-host route decision. Remaining blockers belong to direct Rust CEF/platform integration and the still-open browser acceptance matrix. Keep the Swift app available as a fallback; do not substitute off-screen rendering as an incidental workaround.
+**Historical decision rule:** the earlier five-day Route A / ten-day Route B exploration is complete as an integration-path selection; ordinary Rune/winit is the selected shell. Do not restart the Swift-host route decision. Remaining blockers belong to direct Rust CEF/platform integration and the still-open browser acceptance matrix. No maintained Swift fallback is required; do not substitute off-screen rendering as an incidental workaround.
 
 ### Mandatory integration tests for either route
 
@@ -302,7 +302,7 @@ Sizes: **S** ≈1–2 engineer-days, **M** ≈3–5, **L** ≈6–10; discovery/
 | U0.2 | Pin Rune/toolchain/dependencies and root `wgpu-hal` patch; build hello/settings and an app-owned component gallery | UI / M | — | Reproducible clean macOS consumer build; patched sources vendored/pinned with notices; reconcile Rust 1.99.1 with daemon CI; representative fields/buttons/list/dialog render and accept scripts; no dependency on moving `dev`. |
 | U0.3 | Ordinary Rune/winit CEF host feasibility (historical Swift-host proof) | Platform / M | U0.2 | Existing evidence covers a real page, trusted input and shutdown in the transitional host; it does not pass the Rust CEF or Swift-free cutover requirement. |
 | U0.4 | Route B fallback / route ADR (not selected) | Platform / L | U0.3 | Historical fallback only. Ordinary Rune/winit is selected; no new LayerHost migration is planned absent a concrete blocker. |
-| U0.5 | Freeze migration fixtures and capture/performance protocol | Application + QA / M | U0.1 | Swift produces sanitized representative snapshots/intents/store fixtures; accepted commands, IDs, authority and event semantics have a baseline. |
+| U0.5 | Freeze migration fixtures and capture/performance protocol | Application + QA / M | U0.1 | Existing sanitized snapshots/intents/store fixtures and recorded behavior anchor Rust compatibility; extend fixtures for new requirements without requiring a live Swift build. |
 
 Gate G0 records the pinned framework/CEF revisions, selected ordinary Rune/winit shell, real-browser evidence and remaining Rust host work. The full [basic-browser checklist](basic-browser-validation.md) remains cutover/release acceptance; current Swift-host evidence does not count as Swift-free Rust host evidence. Under the 2026-11-14 priority decision, incomplete G0 does not prevent scoped Rust/Rune development; satisfy each slice's technical prerequisites and keep unproven behavior visible.
 
@@ -392,11 +392,11 @@ Required final milestone under the 2026-11-14 user clarification: replace the Sw
 3. **Live native integration:** real CEF pages, trusted input, IME, VoiceOver, dialogs/menu loops, scale changes, overlapping layers, PTY and multiwindow lifetime. Run both host application and helper processes in a disposable support directory.
 4. **Packaged application:** stable signing, credential access, app reopen, update/rollback, permissions, daemon crash/restart, fresh install and quit. Retain current browser/agent smokes and release boundaries.
 
-During coexistence run existing `./scripts/check.sh` and the appropriate current smoke scripts. Extend checks for Cargo and new architectural boundaries; proposed future entry points are `scripts/check-rust-ui.sh` (pure + Rune headless) and `scripts/rune-native-smoke.sh` (real host/CEF). They do not exist as a result of this planning work. Preserve the current `check-engine-seam`, log-hygiene, no-ambush, eval static and release-threat gates; adapt their scopes as Swift modules are retired.
+Run Cargo/core/application checks and the affected Rust-native smoke journeys. The legacy `./scripts/check.sh` is not a Rust prerequisite. Extend Rust architectural checks; proposed future entry points are `scripts/check-rust-ui.sh` (pure + Rune headless) and `scripts/rune-native-smoke.sh` (real host/CEF). They do not exist as a result of this planning work. Preserve the current `check-engine-seam`, log-hygiene, no-ambush, eval static and release-threat gates; adapt their scopes as Swift modules are retired.
 
 ### Capture and state matrix
 
-Freeze fixture data, fonts, scale, clock, cursor/animation state, host route and Rune revision for each comparison. Use current Swift build as baseline, then Rune at 900×650, 1280×800, 1600×1000 and little-window 360×420; 1×/2×, light/dark, reduced motion and 200% UI text scale in selected critical cases. Test boundary widths for each adaptive layout mode.
+Freeze fixture data, fonts, scale, clock, cursor/animation state, host route and Rune revision for each comparison. Use the pinned current Rust build and approved design captures as the baseline; a live Swift comparison is optional only for a concrete question. Exercise Rune at 900×650, 1280×800, 1600×1000 and little-window 360×420; 1×/2×, light/dark, reduced motion and 200% UI text scale in selected critical cases. Test boundary widths for each adaptive layout mode.
 
 Required states: first run; ordinary browsing; empty space; many tabs/folders; long URL; omnibox composition/suggestions; split/fixed-width page; hidden sidebar; empty/draft/reply/long/restored/disconnected chat; task running; multiple pending requests; review waiting; native prompt; paused/revoked/unavailable agent; download; save failure; corrupt-store recovery; terminal; renderer failure.
 
@@ -409,7 +409,7 @@ These are proposed acceptance budgets to measure against U0; they are not claims
 | Measure | Gate |
 |---|---|
 | Primary UI action feedback | p95 ≤100 ms on the reference machine; progress visible ≤400 ms if still running. |
-| Active resize/scroll/chrome interaction | Aim p95 frame time ≤16.7 ms at 60 Hz; record stalls and CEF workloads separately. No sustained regression relative to Swift baseline. |
+| Active resize/scroll/chrome interaction | Aim p95 frame time ≤16.7 ms at 60 Hz; record stalls and CEF workloads separately. Compare against pinned Rust measurements and explicit budgets; a refreshed Swift build is not required. |
 | Quiet idle | Event-driven sleep; no permanent redraw/poll loop. Same-fixture application/helper idle CPU no worse than baseline beyond measurement noise. |
 | Memory | Record app + CEF/helper RSS/footprint separately. Initial gate ≤10% aggregate regression on identical tab/trace fixtures; justify any exception explicitly before release. |
 | Large lists/transcripts | Fixture with 1,000 tabs/history results and long chat; keyboard selection and scrolling stay responsive. Rune virtual rows still construct views for rows, so measure CPU before assuming virtualization solves it. |
@@ -419,16 +419,16 @@ These are proposed acceptance budgets to measure against U0; they are not claims
 
 ### Agent contract and trust invariants
 
-Run golden protocol fixtures and the current policy, scope, cooperation, provenance, no-ambush, session, actionability and timeout tests against both UI configurations. Keep CDP off by default, dedicated agent profile isolation, person-owned surface rules, fresh-read/authority generation rules, typed refusals and digest-only production logging. The Rune inspector/tree/script facilities must not become a bypass around `crab-agentd` or a newly advertised agent capability.
+Run golden protocol fixtures and the current policy, scope, cooperation, provenance, no-ambush, session, actionability and timeout tests against the Rust product/provider and relevant presentation states; legacy UI execution is not required. Keep CDP off by default, dedicated agent profile isolation, person-owned surface rules, fresh-read/authority generation rules, typed refusals and digest-only production logging. The Rune inspector/tree/script facilities must not become a bypass around `crab-agentd` or a newly advertised agent capability.
 
 ## 9. Rollout, persistence and rollback
 
-* A temporary development selector may choose the Swift fallback or Rune candidate at startup; it is independent from `CRAB_AGENT_BACKEND` and is not part of the final product. Keep Rust candidate profiles/support roots isolated from the Swift app. A single candidate store has exactly one writer.
+* Rust is the primary development target. Do not introduce a Swift/Rune runtime selector or Swift backend dependency. Use disposable/copied stores until real-store migration is qualified, and scope provider/discovery paths to the Rust support root. One store has exactly one writer.
 * Before general use, use disposable profiles and copied sanitized stores. Never run two app instances that write the same real support directory. Scope daemon discovery/socket paths consistently to the selected support root.
 * Keep the same durable formats through UI cutover if possible. When a schema change is necessary, separate it into a reviewed migration, keep a verified pre-upgrade backup and define an explicit backward-compatible rollback/export strategy. Do not tell users to restore an old backup over newly created work.
 * Rollback means close the new app gracefully, quiesce writers/engine/daemon, launch the last known-good signed bundle, and verify it reads the current files. Same-schema rollback preserves work made during the pilot. If older code cannot read a new schema, offer a validated export/restore choice before writing anything.
 * Daemon loss disables agent actions and shows Unavailable; browsing remains usable. Rust UI failure may terminate the app: do not promise process isolation that does not exist. Save/recovery and restart are the recovery path. Do not silently switch engines/UI inside a crashed native view tree.
-* Keep the Swift fallback only until the Rust candidate passes G5 and release soak; remove its selector and build paths in U6.3. A proposed soak is five full daily-driver days plus repeated restart/update/rollback cycles with no critical data, authority, input or lifecycle defect.
+* Retire obsolete Swift paths per accepted replacement family under R7; retain a tested, offline recovery artifact where data migration needs it. Release soak and repeated restart/update/rollback cycles qualify the Rust product, not a maintained Swift fallback. The historical five-day proposal is not evidence of completed soak.
 
 ## 10. Risks and decisions
 
@@ -439,7 +439,7 @@ Run golden protocol fixtures and the current policy, scope, cooperation, provena
 | Embedded Rune loses AX/IME/menus/file dialogs/drag behavior | High | Explicit U1.5 host completion; real assistive tech and native prompt gates. |
 | Focus shortcut routing changes trusted page typing | High | Preserve historical regression scenarios and real DOM event evidence; no duplicate dispatch. |
 | Dual state/store ownership during transition | Critical | Stage table, read-only shadow, single writer and atomic ownership switch. |
-| Rust CEF scope is mistaken for completed browser hosting | High | The existing loader/bootstrap probe is not browser hosting. Complete helper execution, initialization, pump, host callbacks, AX, and lifecycle in Rust; Swift-host evidence does not satisfy this gate. |
+| Bounded Rust acceptance is mistaken for full product completion | High | V25 already includes real Rust browser/helper lifecycle and native journeys. Preserve that evidence while completing remaining store/native/AX/IME/release scope; a preview or historical Swift receipt does not satisfy full product acceptance. |
 | Framework API churn and external contribution limits | High | Exact pin, narrow adapter/fork, recorded patches, compatibility gate per revision. |
 | New renderer consumes more battery/memory | Medium/high | Browser-specific performance budgets; no upstream benchmark extrapolation. |
 | Terminal work underestimated | High | Compatibility spike and separate parser/PTY/rendering/lifecycle slices before calling UI complete. |
@@ -468,10 +468,10 @@ Historical planning estimate for **one experienced engineer**, excluding the pre
 
 These historical ranges are not a delivery promise. Rust state, agent service and CEF integration now proceed alongside UI work in verified slices; acceptance gates remain for production ownership and release. Do not equate automation throughput with validated native integration throughput.
 
-The first useful milestone has been reached as a transitional Swift-host preview, not as a Swift-free browser. The next native milestone is Rust helper/process startup, browser initialization and pump, followed by one real CEF page with trusted input and clean shutdown. G5/U6 still require Rust-owned app/state/service/CEF and release acceptance; additional OS releases have separate estimates and acceptance matrices.
+Rust helper startup, browser initialization/pump, real page input and clean shutdown are already accepted in bounded builds. The next integrated milestone is R1/R2: product application promotion and combined agent/profile journeys, with Harbour work in parallel. Complete the remaining product/store/service/native/release scope under MASTER-PLAN.md; additional OS releases need separate acceptance.
 
 ## 12. Definition of done
 
 The program is complete when all current user journeys and OS integrations have a reviewed Rune replacement; the adaptive design demonstrably improves the baseline; keyboard, IME and native accessibility work across page/chrome/terminal; browser state and stores have one Rust owner with safe migrations; the Rust agent service preserves trust boundaries; the packaged macOS app uses Rust CEF/platform integration and can install/update/rollback and quit cleanly; and obsolete Swift product/build/runtime paths are deleted.
 
-The current Harbour preview still uses the transitional Swift native host, and the Rust loader/bootstrap foundation is not a full browser host. Do not label the preview or an API probe as the completed Swift-free application. Rust CEF/platform replacement is part of this program's required final milestone.
+V25 already runs real browsing and accepted native/auth/profile journeys through Rust CEF host/helpers and Rust state. That bounded acceptance is not complete product replacement. Finish the remaining product/store/service/native/release milestones and delete obsolete Swift ownership under MASTER-PLAN.md; do not restart host feasibility or retain Swift as a dependency.

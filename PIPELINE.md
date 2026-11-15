@@ -1,6 +1,6 @@
 # crab-browser — the build pipeline
 
-**Authority update, 2026-11-14:** Rust, Rune and Harbour implementation are active now under the latest user direction; the browser checklist is cutover/release acceptance, superseding the older gate-first schedule below. [MASTER-PLAN.md](MASTER-PLAN.md) is the sole active execution plan. This file retains pipeline rules, slice specifications and a historical ledger. Its local priority lists and “next” rows are historical; consult the canonical plan before dispatch. In particular, old Library/multi-window/Print/screenshots blockers below do not describe the current product.
+**Authority update, 2026-11-15:** [MASTER-PLAN.md](MASTER-PLAN.md) is the sole active execution plan for the complete Rust/Rune/Harbour product. Its R1–R7 milestones supersede the older queues and Swift ownership/fallback assumptions below. Rust is the primary engineering target; Cargo/core/application checks and affected native journeys gate Rust work. Rules requiring `./scripts/check.sh`, a refreshed Swift baseline or a live Swift comparison apply only to historical legacy work and cannot block Rust progress. Browser cases remain Rust cutover/release acceptance. Retain useful contracts, pipeline principles and evidence; do not treat old Library/multi-window/Print/screenshots blockers as current product facts.
 
 Use [AGENT-SURFACE.md](AGENT-SURFACE.md) for the agent contract, [ROADMAP.md](ROADMAP.md) for milestone history, and [HANDOVER.md](HANDOVER.md) for subsystem reference. Update execution status and dependencies in the master plan as work lands; update affected contracts and evidence alongside it.
 
@@ -14,9 +14,9 @@ contextual sidebar, central page, open right-hand chat, neutral chrome with blue
 compact tactile controls, and a Crab mark below native window controls. **Snip uses a crab
 claw** and captures a region for person-reviewed attachment and explicit agent delivery.
 
-Future slices HAR-1–HAR-6 are recorded in that plan and mapped to the Rune migration. The
-[basic-browser validation gate](.plan/basic-browser-validation.md) still precedes redesign,
-migration and new feature implementation. This is a recorded goal, not a landed milestone;
+HAR-1–HAR-6 supply design contracts for the active Rust/Rune milestones in MASTER-PLAN.md. The
+[basic-browser checklist](.plan/basic-browser-validation.md) qualifies Rust cutover/release;
+it does not precede redesign or Rust implementation. Some Harbour behavior is accepted in V25;
 the mockup's DOM crop is not proof of native pixel capture or person-turn image delivery.
 Further visual iterations remain one page at a time unless the user requests broader coverage.
 
@@ -27,14 +27,14 @@ The [source research](.plan/ardia-benchmark-research.md) and
 define pending ARD slices. They reuse our existing evals, read/action tools and onboarding;
 they do not reopen completed batching, action-diff, table-paging or stop-control work.
 
-The **basic-browser validation gate still runs first**. ARD-03a is measurement support for
-its REL-04 and may run during it. The remaining implementation follows that gate. Priority
-below is within this follow-up; release/security P0 obligations keep their priority.
+The table below retains research/dependency specifications, not an active gate-first queue.
+Rust productization and Harbour work proceed under MASTER-PLAN.md. ARD-03a supports REL-04;
+a new live Swift baseline is optional investigation, not a Rust prerequisite.
 
 | Sequence | Slice | Gate / dependency |
 |---|---|---|
-| During browser validation | **ARD-03a (P1): paired Swift/Rune performance baseline** | REL-04: matched local fixtures/build identities, interleaved launch/session runs, latency + CPU/wakeups + full-process memory; distinguish CEF version/pump/signing/occlusion effects. Baseline before thresholds. |
-| First agent-measurement work after the gate | **ARD-01a → ARD-01b (P1): eval verdict integrity, then records/model metrics** | Independently failing negative controls for budgets, denial codes, absent audit/state evidence; immutable expanded-batch metrics, UTF-8 bytes, elapsed vs tool time, full call records and model usage/config. Mocked/offline tests first. |
+| Supporting measurement when needed | **ARD-03a (P1): pinned Rust performance baseline; paired comparison optional** | REL-04: matched local fixtures/build identities, interleaved launch/session runs, latency + CPU/wakeups + full-process memory; distinguish CEF version/pump/signing/occlusion effects. Baseline before thresholds. |
+| Before relying on agent-measurement results | **ARD-01a → ARD-01b (P1): eval verdict integrity, then records/model metrics** | Independently failing negative controls for budgets, denial codes, absent audit/state evidence; immutable expanded-batch metrics, UTF-8 bytes, elapsed vs tool time, full call records and model usage/config. Mocked/offline tests first. |
 | Next | **ARD-02 (P1): local Ardia task adapter — S37's first stage** | After ARD-01: pinned calendar/research/multitab fixtures through existing `evals`, independent server check/reset timestamps, fresh profiles, deadlines and teardown; scripted controls before opt-in model trials. Serial first; bounded MCP only. |
 | Next | **ARD-04 (P1): compact agent skill/recipes** | Extend existing WS-N, prove pagination/batching/diff/wait/stale-read/multi-page recipes on ARD-02; no new scripting/orchestration API. |
 | Measured gaps only | **ARD-05 → ARD-06 (P2): scoped text, then bounded virtualized collection** | Existing read family first. ARD-06 additionally needs a grid failure and bounded scroll/read control; report incomplete/no-progress rather than infer completeness. |
@@ -98,9 +98,7 @@ open reliability issue. Physical interaction QA is pending while the Mac is lock
 
 ## The rules of the pipeline
 
-1. **One slice, one gate.** A slice is not done until `./scripts/check.sh` is green *and* it names how it
-   was verified beyond the tests — a live check, a measurement, or the specific test that would fail if
-   the slice regressed. A slice that cannot name its gate is not a slice; it is a mood.
+1. **One slice, one relevant acceptance gate.** Rust slices require Cargo/core/application checks and the affected native or service journey evidence. Legacy `./scripts/check.sh` is relevant only to legacy Swift changes; it cannot block Rust work. Name the regression or observed behavior that establishes completion.
 2. **A slice that changes a contract updates the doc in the same commit.** The docs are the product here,
    and a doc that lags its code is the failure mode this repo has found in itself twice.
 3. **Prefer deleting a lie to adding a feature.** A dead shortcut, an advertised-but-unbuilt command, a
@@ -310,10 +308,6 @@ target" note was accurate about the code and wrong about the conclusion; saying 
 
 ## How it is enforced
 
-`./scripts/check.sh` — one command: the engine-seam check, the build, and the tests. That is the gate for
-every slice above, run by whoever commits.
+Rust enforcement follows [MASTER-PLAN.md](MASTER-PLAN.md): workspace and application checks, fixtures, native/service journeys and packaged acceptance. [Rust CI](.github/workflows/rust.yml) is configured; R1 extends it to the promoted product application and clean-checkout recipe. Configured CI is not evidence of a successful remote run.
 
-**Not now: CI.** This is still a proof of concept, so the gate is a command a person runs rather than a
-pipeline that runs itself. The tradeoff is real and understood — the gate is only as good as the person
-running it — and a CI job is one file whenever it starts being worth the ceremony. It is deliberately
-*not* a slice in the queue above, which is product work.
+`./scripts/check.sh` and its Swift counts are legacy verification. They do not gate Rust progress or replace Rust product acceptance.
