@@ -67,6 +67,24 @@ public enum Omnibox {
         }
     }
 
+    /// Ranked suggestion entries from history + open tabs for the given query.
+    ///
+    /// This mirrors the same ranking used by ``BrowserQuickSearch`` (the quick‑switch
+    /// palette) so that the omnibox and the palette share identical suggestion
+    /// behaviour — typing “three characters of a site visited yesterday” should
+    /// surface the same match in both places. An empty query has nothing to rank
+    /// and yields no suggestions; the view owns the "show recents when focused"
+    /// concern rather than this pure resolver.
+    public static func suggest(
+        _ query: String,
+        entries: [BrowserQuickSearchEntry],
+        limit: Int = BrowserQuickSearch.maximumResults
+    ) -> [BrowserQuickSearchEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return BrowserQuickSearch.search(trimmed, entries: entries, limit: limit)
+    }
+
     /// The text to show in the address bar for a URL — schemes and trailing slashes are noise.
     public static func displayString(for url: URL?) -> String {
         guard let url else { return "" }

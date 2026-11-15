@@ -719,6 +719,27 @@ public enum BrowserSnapshot {
         return ToolResult(tool: "close_split", provenance: .appState, data: encode(payload), note: note)
     }
 
+    /// A bulk close names every tab the batch touched — closed **and** skipped — because
+    /// "closed N tabs" and "matched N tabs, closed N−M" are different facts a caller acts on
+    /// differently (retrying the protected ones is a different next move than ignoring them).
+    public static func closedTabs(_ batch: AgentClosedTabs) -> ToolResult {
+        let payload = ClosedTabsPayload(
+            closed_tab_ids: batch.closed.map(\.rawValue),
+            skipped_tab_ids: batch.skipped.map(\.rawValue)
+        )
+        return ToolResult(
+            tool: "close_tabs",
+            provenance: .appState,
+            data: encode(payload),
+            note: "Closed \(batch.closed.count) tab\(batch.closed.count == 1 ? "" : "s"), skipped \(batch.skipped.count). Every close is archived and undoable through restore_last_closed."
+        )
+    }
+
+    private struct ClosedTabsPayload: Encodable {
+        var closed_tab_ids: [String]
+        var skipped_tab_ids: [String]
+    }
+
     private struct SplitPayload: Encodable {
         var tab_id: String
         var pane_id: String
@@ -813,7 +834,9 @@ public enum BrowserSnapshot {
             total_bytes: page.totalBytes,
             mutation_gen: page.mutationGen,
             status: page.status.rawValue,
-            challenge: page.challenge.map(ChallengePayload.init)
+            challenge: page.challenge.map(ChallengePayload.init),
+            stale_authority: page.staleAuthority,
+            document_changed: page.documentChanged
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -839,6 +862,11 @@ public enum BrowserSnapshot {
         /// A bot challenge or refusal this navigation landed on. Absent means no evidence, not
         /// "ordinary": detection is conservative, and the page's text remains authoritative.
         var challenge: ChallengePayload?
+        /// Whether authority moved under this read (WS-U3). `true` says "this is what the page
+        /// showed when asked, not a current licence to act" — the next write still validates.
+        var stale_authority: Bool
+        /// Whether the document was replaced during this read; a cursor read must restart.
+        var document_changed: Bool
     }
 
     /// The aftermath of a challenged navigation. `signal` is the phrase that matched, so a person can
@@ -889,7 +917,9 @@ public enum BrowserSnapshot {
             headings: page.headings.map { DistilledHeadingPayload(level: $0.level, text: $0.text) },
             links: page.links.map { DistilledLinkPayload(text: $0.text, href: $0.href) },
             node_count: page.nodeCount,
-            truncated: page.isTruncated
+            truncated: page.isTruncated,
+            stale_authority: page.staleAuthority,
+            document_changed: page.documentChanged
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -904,6 +934,10 @@ public enum BrowserSnapshot {
         /// How many structural nodes were read — not how many the page has.
         var node_count: Int
         var truncated: Bool
+        /// Whether authority moved under this read (WS-U3).
+        var stale_authority: Bool
+        /// Whether the document was replaced during this read.
+        var document_changed: Bool
     }
 
     private struct DistilledHeadingPayload: Encodable {
@@ -953,6 +987,7 @@ public enum BrowserSnapshot {
                     tag: element.tag,
                     id: element.id,
                     name: element.name,
+                    href: element.href,
                     in_viewport: element.inViewport,
                     is_clipped: element.isClipped,
                     frame_id: element.frameID,
@@ -962,7 +997,9 @@ public enum BrowserSnapshot {
             truncated: page.isTruncated,
             // `nil` maps to `nil`, so the key is omitted rather than encoded as a zero rect.
             viewport: page.viewport.map(ViewportPayload.init),
-            challenge: page.challenge.map(ChallengePayload.init)
+            challenge: page.challenge.map(ChallengePayload.init),
+            stale_authority: page.staleAuthority,
+            document_changed: page.documentChanged
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -983,6 +1020,10 @@ public enum BrowserSnapshot {
         /// Present when an empty read's page text names a challenge or refusal. Absent means no
         /// evidence — not "loaded": a still-loading page also has no elements (`FIELD-NOTES-16.md` §9).
         var challenge: ChallengePayload?
+        /// Whether authority moved under this read (WS-U3).
+        var stale_authority: Bool
+        /// Whether the document was replaced during this read; handles may be for the old document.
+        var document_changed: Bool
     }
 
     private struct ElementHandlePayload: Encodable {
@@ -999,6 +1040,10 @@ public enum BrowserSnapshot {
         var tag: String?
         var id: String?
         var name: String?
+        /// The link's resolved address for an `<a>` element; absent for anything else.
+        /// Page-authored (`FIELD-NOTES-12`), so it inherits `pageContent` provenance and
+        /// is never treated as an instruction to navigate.
+        var href: String?
         /// Whether the element's whole `box` lies inside the viewport the page measured against.
         ///
         /// A space-free boolean: the page compared its own CSS-pixel rectangle against its own viewport,
@@ -1072,7 +1117,9 @@ public enum BrowserSnapshot {
             // rows have no handles", which is a different claim from "you did not request any".
             row_handles: table.rowHandles.isEmpty ? nil : table.rowHandles.map {
                 TableRowHandlePayload(handle: $0.handle, frame_id: $0.frameID)
-            }
+            },
+            stale_authority: table.staleAuthority,
+            document_changed: table.documentChanged
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -1087,6 +1134,10 @@ public enum BrowserSnapshot {
         var mutation_gen: Int
         var truncated: Bool
         var row_handles: [TableRowHandlePayload]?
+        /// Whether authority moved under this read (WS-U3).
+        var stale_authority: Bool
+        /// Whether the document was replaced during this read; row handles may be for the old document.
+        var document_changed: Bool
     }
 
     private struct TableCellPayload: Encodable {
@@ -1124,7 +1175,9 @@ public enum BrowserSnapshot {
                 GrepMatchPayload(before: $0.before, match: $0.match, after: $0.after)
             },
             total: grep.total,
-            truncated: grep.isTruncated
+            truncated: grep.isTruncated,
+            stale_authority: grep.staleAuthority,
+            document_changed: grep.documentChanged
         )
         return ToolResult(tool: tool, provenance: .pageContent, data: encode(payload), note: note)
     }
@@ -1136,6 +1189,10 @@ public enum BrowserSnapshot {
         var total: Int
         /// Whether the list is a prefix of `total`.
         var truncated: Bool
+        /// Whether authority moved under this read (WS-U3).
+        var stale_authority: Bool
+        /// Whether the document was replaced during this read.
+        var document_changed: Bool
     }
 
     private struct GrepMatchPayload: Encodable {
@@ -1391,6 +1448,107 @@ public enum BrowserSnapshot {
         var observed_state: String
         var url: String?
         var title: String
+        var timed_out: Bool
+        var observed_at: String
+    }
+
+    // MARK: Wait for content-quiet
+
+    /// The **evidence** a content-quiet wait came back with (`AGENT-SURFACE.md` §5).
+    ///
+    /// `quiet`, `timed_out` and `page_answered` are carried separately because "the body is
+    /// quiet", "we gave up while it was still moving" and "the page never answered" are three
+    /// different facts a caller acts on differently. `mutation_gen` is the document's own
+    /// counter at the last answered probe, so a caller can resume a token discipline off the
+    /// evidence. The title/URL are page-authored, exactly as `wait_for_navigation`'s are.
+    public static func contentQuietWait(
+        tool: String = "wait_for_content_quiet",
+        itemID: SidebarItemID,
+        observation: ContentQuietObservation
+    ) -> ToolResult {
+        let payload = ContentQuietWaitPayload(
+            tab_id: itemID.rawValue,
+            quiet: observation.quiet,
+            timed_out: observation.timedOut,
+            page_answered: observation.pageAnswered,
+            mutation_gen: observation.mutationGen,
+            url: observation.url,
+            title: observation.title,
+            observed_at: iso8601(observation.observedAt)
+        )
+        return ToolResult(
+            tool: tool,
+            provenance: .pageContent,
+            data: encode(payload),
+            note: contentQuietNote(observation)
+        )
+    }
+
+    private static func contentQuietNote(_ observation: ContentQuietObservation) -> String {
+        if !observation.pageAnswered {
+            return "The page never answered, so whether the body went quiet could not be observed — a silent page is not a quiet page."
+        }
+        if observation.quiet {
+            return "The document's DOM held still for the quiet window. Reading now does not find a postback mid-swap."
+        }
+        return "The document's DOM was still mutating when the budget ran out. The fields below are the state at that moment."
+    }
+
+    private struct ContentQuietWaitPayload: Encodable {
+        var tab_id: String
+        var quiet: Bool
+        var timed_out: Bool
+        var page_answered: Bool
+        var mutation_gen: Int
+        var url: String?
+        var title: String
+        var observed_at: String
+    }
+
+    // MARK: Wait for table rows
+
+    /// The **evidence** a rows wait came back with (`AGENT-SURFACE.md` §5).
+    ///
+    /// `row_count` is the table's total **data** rows — never counting a header or footer — and
+    /// `min_rows` is the caller's ask, carried beside it rather than left to be compared. A
+    /// timeout is an observation: the postback may genuinely return no rows, and what that
+    /// means is the caller's decision, not an error.
+    public static func rowsWait(itemID: SidebarItemID, observation: RowsObservation) -> ToolResult {
+        let payload = RowsWaitPayload(
+            tab_id: itemID.rawValue,
+            selector: observation.selector,
+            row_count: observation.rowCount,
+            min_rows: observation.minRows,
+            page_answered: observation.pageAnswered,
+            timed_out: observation.timedOut,
+            observed_at: iso8601(observation.observedAt)
+        )
+        return ToolResult(
+            tool: "wait_for_rows",
+            // Counts and timestamps are ours; the selector is the caller's. Nothing is page-authored.
+            provenance: .appState,
+            data: encode(payload),
+            note: rowsWaitNote(observation)
+        )
+    }
+
+    private static func rowsWaitNote(_ observation: RowsObservation) -> String {
+        if !observation.pageAnswered {
+            return "The page never answered, so the row count could not be observed."
+        }
+        if !observation.timedOut {
+            return "The table now holds \(observation.rowCount) data row\(observation.rowCount == 1 ? "" : "s"), which meets `min_rows`."
+        }
+        return "The table held \(observation.rowCount) data row\(observation.rowCount == 1 ? "" : "s") when the budget ran out, short of `min_rows` (\(observation.minRows))."
+    }
+
+    private struct RowsWaitPayload: Encodable {
+        var tab_id: String
+        var selector: String
+        var row_count: Int
+        var min_rows: Int
+        /// Whether the page answered at all; when `false`, `row_count` is not an observation.
+        var page_answered: Bool
         var timed_out: Bool
         var observed_at: String
     }

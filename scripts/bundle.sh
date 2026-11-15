@@ -127,6 +127,21 @@ swift build --configuration "$CONFIGURATION" --product crab
 swift build --configuration "$CONFIGURATION" --product crab-mcp
 BIN_DIR=$(swift build --configuration "$CONFIGURATION" --show-bin-path)
 
+# AppleScript surface (§10 step 9): copy the sdef into the bundle and inject plist keys.
+SDEF_SOURCE="applescript/CrabScape.sdef"
+SDEF_DEST="$RESOURCES/CrabScape.sdef"
+cp "$SDEF_SOURCE" "$SDEF_DEST"
+/usr/libexec/PlistBuddy -c 'Delete :NSAppleScriptEnabled' "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c 'Add :NSAppleScriptEnabled bool true' "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Delete :OSAScriptingDefinition' "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c 'Add :OSAScriptingDefinition string CrabScape.sdef' "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Delete :NSScriptCommandSupported' "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c 'Add :NSScriptCommandSupported bool true' "$APP/Contents/Info.plist"
+printf '   sdef = %s\n' "$SDEF_DEST"
+printf '   NSAppleScriptEnabled = true\n'
+printf '   OSAScriptingDefinition = CrabScape.sdef\n'
+printf '   NSScriptCommandSupported = true\n'
+
 # Signing identity: an explicit CRAB_SIGNING_IDENTITY wins; otherwise the first valid codesigning
 # identity, so a renewed developer certificate is picked up with no extra setup. Falling back to
 # ad-hoc is supported and normal — it just cannot carry keychain-access-groups (see `sign`).

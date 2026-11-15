@@ -775,6 +775,13 @@ enum CefInjectedScripts {
               var tag = String(el.tagName || '').toLowerCase();
               return { tag: tag || null, id: attribute('id'), name: attribute('name') };
             }
+            function hrefOf(el) {
+              if (String(el.tagName || '').toLowerCase() !== 'a') return null;
+              try {
+                var v = String(el.href || '');
+                return v ? v.slice(0, 2048) : null;
+              } catch (e) { return null; }
+            }
             var nodes;
             try {
               nodes = doc.querySelectorAll(selector);
@@ -803,7 +810,7 @@ enum CefInjectedScripts {
               elements.push({
                 handle: handleFor(el), role: roleOf(el), text: textOf(el), box: box,
                 nativeControl: nativeControlOf(el),
-                tag: identity.tag, id: identity.id, name: identity.name,
+                tag: identity.tag, id: identity.id, name: identity.name, href: hrefOf(el),
                 in_viewport: fit.inViewport, is_clipped: fit.isClipped
               });
             }

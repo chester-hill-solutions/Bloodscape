@@ -26,6 +26,7 @@ struct WorkspaceStartupTests {
                                  content: [.init(itemID: secret.id)])
         var saved = Workspace(profiles: [profile, privateProfile],
                               windows: [Window(spaces: [personal, privateSpace], activeSpaceID: privateSpace.id)])
+        saved.retainedAgentTabIDs.insert(secret.id) // An invalid marker must not make private data durable.
         let work = try saved.submitWork(sessionID: "author", title: "Kept answer", summary: "Durable evidence")
         let store = WorkspaceStore(url: root.appendingPathComponent("workspace.json"))
         try store.save(saved)
@@ -41,6 +42,7 @@ struct WorkspaceStartupTests {
         #expect(!restored.unpinned.contains { $0.id == ordinary.id })
         #expect(result.archive.map(\.id).contains(ordinary.id))
         #expect(!result.archive.map(\.id).contains(secret.id))
+        #expect(!result.retainedAgentTabIDs.contains(secret.id))
         #expect(result.space(privateSpace.id)?.content.isEmpty == true)
         #expect(restored.content.count == 1)
         let freshItem = try #require(restored.content.first.flatMap { result.item($0.itemID) })
@@ -106,5 +108,35 @@ struct WorkspaceStartupTests {
         #expect(startup.workspace.workItems == [work])
         #expect(!startup.workspace.windows.isEmpty)
         #expect(startup.workspace.profiles == saved.profiles)
+    }
+
+    @Test("agent tabs are ephemeral at load: neither restored nor archived")
+    func agentTabsAreEphemeralAtLoad() throws {
+        let root = directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let profile = Profile(name: "Default")
+        let agentProfile = Profile(name: "Agent", isIncognito: true, isAgentProfile: true)
+        let personal = SidebarItem(content: .tab(.init(url: URL(string: "https://personal.example"))))
+        let agent = SidebarItem(content: .tab(.init(url: URL(string: "https://agent.example/heavy"))))
+        let personalSpace = Space(title: "Personal", profileID: profile.id, unpinned: [personal],
+                                  content: [.init(itemID: personal.id)])
+        let agentSpace = Space(title: "Agent", profileID: agentProfile.id, unpinned: [agent],
+                               content: [.init(itemID: agent.id)])
+        let saved = Workspace(profiles: [profile, agentProfile],
+                              windows: [Window(spaces: [personalSpace, agentSpace], activeSpaceID: personalSpace.id)])
+        let store = WorkspaceStore(url: root.appendingPathComponent("workspace.json"))
+        try store.save(saved)
+
+        let startup = WorkspaceStartup.load(store: store, restoringTabs: true)
+        let result = startup.workspace
+        #expect(result.item(personal.id) != nil, "the person's tab still restores")
+        #expect(result.item(agent.id) == nil, "the agent's tab does not restore")
+        #expect(result.space(agentSpace.id)?.unpinned.isEmpty == true)
+        #expect(result.space(agentSpace.id)?.content.isEmpty == true)
+        // The agent space itself still exists (the group header counts it), just empty.
+        #expect(result.space(agentSpace.id) != nil)
+
+        let noRestore = WorkspaceStartup.load(store: store, restoringTabs: false)
+        #expect(!noRestore.workspace.archive.map(\.id).contains(agent.id), "the agent tab is not archived either")
     }
 }

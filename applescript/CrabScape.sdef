@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+
+<dictionary title="CrabScape">
+ <suite name="CrabScape Suite" code="CRBS" description="CrabScape scripting commands.">
+
+  <class name="application" code="capp" inherits="NSApplication">
+   <property name="name" code="pnam" type="text" access="r"/>
+   <property name="frontmost" code="pisf" type="boolean" access="r"/>
+   <property name="version" code="vers" type="text" access="r"/>
+   <element type="document"><cocoa key="orderedDocuments"/></element>
+   <element type="window" access="r"><cocoa key="orderedWindows"/></element>
+   <responds-to command="open">
+     <cocoa method="handleOpenScriptCommand:"/>
+   </responds-to>
+  </class>
+
+  <class name="window" code="cwin" inherits="NSWindow">
+   <element type="document"><cocoa key="document"/></element>
+   <responds-to command="close">
+     <cocoa method="handleCloseScriptCommand:"/>
+   </responds-to>
+  </class>
+
+  <command name="open URL" code="CrbOpUr" description="Open a URL in a new tab in the front window.">
+    <direct-parameter name="URL" description="The URL to open." type="text"/>
+    <cocoa class="CrabOpenURLCommand"/>
+  </command>
+ </suite>
+</dictionary>

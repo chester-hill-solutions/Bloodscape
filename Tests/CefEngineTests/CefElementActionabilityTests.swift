@@ -144,6 +144,25 @@ struct CefElementActionabilityTests {
                 "a password field's value is a secret, not a label")
     }
 
+    @Test("a link reports its resolved href and a non-link reports none")
+    func linkReportsHref() throws {
+        let c = try context()
+        c.evaluateScript("""
+        var link = document.elements[0];
+        link.tagName = 'A';
+        link.innerText = 'Docs';
+        link.textContent = 'Docs';
+        link.href = 'https://example.com/docs';
+        link.attrs = { href: '/docs' };
+        """)
+        let link = try #require(try handles(c).first)
+        #expect(link.href == "https://example.com/docs")
+
+        let fresh = try context()
+        fresh.evaluateScript("window.innerWidth = 800; window.innerHeight = 600;")
+        #expect(try handles(fresh).first?.href == nil)
+    }
+
     @Test("a read-only field cannot receive text even when it can receive a click")
     func readOnlyField() throws {
         let context = try context()

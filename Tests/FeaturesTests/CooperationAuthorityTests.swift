@@ -95,6 +95,69 @@ struct CooperationAuthorityTests {
         }
     }
 
+    /// WS-U3: a read that is *already waiting* when authority moves keeps its data and says so,
+    /// rather than throwing `staleAuthority` and discarding a call that waited.
+    @Test("a takeover during a page read returns the data with stale_authority set")
+    func takeoverDuringPageReadReturnsLeasedData() async throws {
+        let harness = makeHarness()
+        _ = try await shareAndRead(harness)
+        let controller = harness.controller
+        let tab = try #require(controller.tab(for: harness.userTab) as? FakeEngineTab)
+        tab.pageTextRead = {
+            controller.takeOverTab(harness.userTab)
+            return EnginePageText(text: "late answer", isTruncated: false, mutationGen: 7)
+        }
+        let context = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "get_page_text", itemID: harness.userTab)
+        let read = try await AgentOperationContext.$current.withValue(context) {
+            try await controller.agentPageText(itemID: harness.userTab, maxBytes: 1_024, timeout: .seconds(1))
+        }
+        #expect(read.text.contains("late answer"))
+        #expect(read.staleAuthority)
+        // The lease never launders into authority: after a takeover the tab stays person-held.
+        #expect(throws: CooperationError.takenOver) {
+            _ = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "click", itemID: harness.userTab)
+        }
+    }
+
+    /// WS-U3 sibling: a navigation during the read flags `document_changed` rather than discarding.
+    @Test("a document replacement during a page read returns the data with document_changed set")
+    func documentReplacementDuringPageReadFlagsChanged() async throws {
+        let harness = makeHarness()
+        _ = try await shareAndRead(harness)
+        let controller = harness.controller
+        let tab = try #require(controller.tab(for: harness.userTab) as? FakeEngineTab)
+        tab.pageTextRead = {
+            tab.documentVersion &+= 1
+            return EnginePageText(text: "old document", isTruncated: false, mutationGen: 7)
+        }
+        let context = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "get_page_text", itemID: harness.userTab)
+        let read = try await AgentOperationContext.$current.withValue(context) {
+            try await controller.agentPageText(itemID: harness.userTab, maxBytes: 1_024, timeout: .seconds(1))
+        }
+        #expect(read.documentChanged)
+    }
+
+    /// WS-U3: the fresh-read requirement survives a leased read. A read that started before a
+    /// takeover and ended after it must not clear `needsFreshRead` for the next write.
+    @Test("a leased read does not clear the fresh-read requirement")
+    func leasedReadKeepsFreshReadRequirement() async throws {
+        let harness = makeHarness()
+        _ = try await shareAndRead(harness)
+        let controller = harness.controller
+        let tab = try #require(controller.tab(for: harness.userTab) as? FakeEngineTab)
+        tab.pageTextRead = {
+            controller.takeOverTab(harness.userTab)
+            controller.resumeSharedTab(harness.userTab)
+            return EnginePageText(text: "mid-takeover", isTruncated: false, mutationGen: 7)
+        }
+        let context = try controller.agentAuthorizeOperation(sessionID: "session-a", tool: "get_page_text", itemID: harness.userTab)
+        let read = try await AgentOperationContext.$current.withValue(context) {
+            try await controller.agentPageText(itemID: harness.userTab, maxBytes: 1_024, timeout: .seconds(1))
+        }
+        #expect(read.staleAuthority)
+        #expect(controller.agentCooperationSnapshot(sessionID: "session-a").sharedTabs.first?.needsFreshRead == true)
+    }
+
     @Test("pause blocks new page operations while cooperation state stays readable")
     func pauseEnforcesControllerAccess() async throws {
         let harness = makeHarness()

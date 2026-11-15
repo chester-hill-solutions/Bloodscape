@@ -47,6 +47,21 @@ public struct AgentPageText: Sendable, Equatable {
     /// Reported on the read rather than as an error: the page answered, and its text is still what
     /// the page says. The caller decides whether to wait, hand off, or stop.
     public var challenge: PageChallenge?
+    /// Whether this session's authority over the tab changed while the read was waiting (WS-U3).
+    ///
+    /// A read that this flag is `false` for was the read it authorised: authority held for the
+    /// whole call. `true` means the person took over (or paused, or handed the tab back) *during*
+    /// the read, so the data is what the page showed when asked, not a licence to act next — the
+    /// next write still validates fresh (`freshReadRequired` included). Present as a fact on the
+    /// value, never as an error: losing the data because a person focused the tab is the failure
+    /// `FIELD-NOTES-12.md` §7 names.
+    public var staleAuthority: Bool
+    /// Whether the document was replaced (a navigation) while the read was waiting.
+    ///
+    /// `true` means the bytes may describe the document that just left, so a cursor read must
+    /// restart from offset 0 rather than resume — the document token (`mutationGen` mismatch)
+    /// already refuses that loudly; this flag says it on reads with no token too.
+    public var documentChanged: Bool
 
     public init(
         text: String,
@@ -58,7 +73,9 @@ public struct AgentPageText: Sendable, Equatable {
         totalBytes: Int = 0,
         mutationGen: Int = 0,
         staleMutationGen: Int? = nil,
-        challenge: PageChallenge? = nil
+        challenge: PageChallenge? = nil,
+        staleAuthority: Bool = false,
+        documentChanged: Bool = false
     ) {
         self.text = text
         self.isTruncated = isTruncated
@@ -70,6 +87,8 @@ public struct AgentPageText: Sendable, Equatable {
         self.mutationGen = mutationGen
         self.staleMutationGen = staleMutationGen
         self.challenge = challenge
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 
     /// The four outcomes a caller must be able to tell apart without guessing.
@@ -112,6 +131,8 @@ public struct AgentDistilledPage: Sendable, Equatable {
     /// Whether the page had more structure than the bound allowed, so `headings` and `links` are a
     /// **prefix**.
     public var isTruncated: Bool
+    public var staleAuthority: Bool
+    public var documentChanged: Bool
 
     public init(
         title: String,
@@ -120,7 +141,9 @@ public struct AgentDistilledPage: Sendable, Equatable {
         headings: [EngineDistilledDOM.Heading],
         links: [EngineDistilledDOM.Link],
         nodeCount: Int,
-        isTruncated: Bool
+        isTruncated: Bool,
+        staleAuthority: Bool = false,
+        documentChanged: Bool = false
     ) {
         self.title = title
         self.lang = lang
@@ -129,6 +152,8 @@ public struct AgentDistilledPage: Sendable, Equatable {
         self.links = links
         self.nodeCount = nodeCount
         self.isTruncated = isTruncated
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 }
 
@@ -181,19 +206,25 @@ public struct AgentPageElements: Sendable, Equatable {
     /// own text remains authoritative. Only an interactive top-document read that found no elements
     /// is classified, so this never contradicts a page that did offer controls.
     public var challenge: PageChallenge?
+    public var staleAuthority: Bool
+    public var documentChanged: Bool
 
     public init(
         elements: [EngineElementHandles.Element],
         isTruncated: Bool,
         mutationGen: Int = 0,
         viewport: EngineViewport? = nil,
-        challenge: PageChallenge? = nil
+        challenge: PageChallenge? = nil,
+        staleAuthority: Bool = false,
+        documentChanged: Bool = false
     ) {
         self.elements = elements
         self.isTruncated = isTruncated
         self.mutationGen = mutationGen
         self.viewport = viewport
         self.challenge = challenge
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 }
 
@@ -227,6 +258,8 @@ public struct AgentTable: Sendable, Equatable {
     public var isTruncated: Bool
     /// One handle per returned row, aligned with ``rows``; empty unless the caller asked for them.
     public var rowHandles: [EngineTable.RowHandle]
+    public var staleAuthority: Bool
+    public var documentChanged: Bool
 
     public init(
         headers: [String],
@@ -235,7 +268,9 @@ public struct AgentTable: Sendable, Equatable {
         nextOffset: Int,
         mutationGen: Int = 0,
         isTruncated: Bool,
-        rowHandles: [EngineTable.RowHandle] = []
+        rowHandles: [EngineTable.RowHandle] = [],
+        staleAuthority: Bool = false,
+        documentChanged: Bool = false
     ) {
         self.headers = headers
         self.rows = rows
@@ -244,6 +279,8 @@ public struct AgentTable: Sendable, Equatable {
         self.mutationGen = mutationGen
         self.isTruncated = isTruncated
         self.rowHandles = rowHandles
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 }
 
@@ -266,11 +303,15 @@ public struct AgentGrep: Sendable, Equatable {
     public var total: Int
     /// Whether more occurrences exist than this call returned.
     public var isTruncated: Bool
+    public var staleAuthority: Bool
+    public var documentChanged: Bool
 
-    public init(matches: [EngineGrepMatch], total: Int, isTruncated: Bool) {
+    public init(matches: [EngineGrepMatch], total: Int, isTruncated: Bool, staleAuthority: Bool = false, documentChanged: Bool = false) {
         self.matches = matches
         self.total = total
         self.isTruncated = isTruncated
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 }
 
@@ -399,6 +440,8 @@ public struct AgentDOMOutline: Sendable, Equatable {
     ///
     /// `nil` when the page reported none, which is a different claim from a `0×0` viewport.
     public var viewport: EngineViewport?
+    public var staleAuthority: Bool
+    public var documentChanged: Bool
 
     public init(
         nodes: [EngineDistilledDOM.OutlineNode],
@@ -406,7 +449,9 @@ public struct AgentDOMOutline: Sendable, Equatable {
         isTruncated: Bool,
         title: String,
         url: String?,
-        viewport: EngineViewport? = nil
+        viewport: EngineViewport? = nil,
+        staleAuthority: Bool = false,
+        documentChanged: Bool = false
     ) {
         self.nodes = nodes
         self.nodeCount = nodeCount
@@ -414,6 +459,8 @@ public struct AgentDOMOutline: Sendable, Equatable {
         self.title = title
         self.url = url
         self.viewport = viewport
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 }
 
@@ -440,6 +487,8 @@ public struct AgentPageScreenshot: Sendable, Equatable {
     public var pageHeight: Int?
     /// The CSS height actually captured, after the clamp.
     public var capturedHeight: Int?
+    public var staleAuthority: Bool
+    public var documentChanged: Bool
     /// Whether the document was taller than the capture.
     public var isTruncated: Bool
     /// The captured area's size in **CSS pixels**, when the engine measured it.
@@ -461,7 +510,9 @@ public struct AgentPageScreenshot: Sendable, Equatable {
         capturedHeight: Int? = nil,
         isTruncated: Bool = false,
         cssWidth: Int? = nil,
-        cssHeight: Int? = nil
+        cssHeight: Int? = nil,
+        staleAuthority: Bool = false,
+        documentChanged: Bool = false
     ) {
         self.png = png
         self.pixelWidth = pixelWidth
@@ -473,6 +524,8 @@ public struct AgentPageScreenshot: Sendable, Equatable {
         self.isTruncated = isTruncated
         self.cssWidth = cssWidth
         self.cssHeight = cssHeight
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 }
 
@@ -491,6 +544,8 @@ public struct AgentPageField: Sendable, Equatable {
     public var isTruncated: Bool
     public var checked: Bool?
     public var selected: [String]?
+    public var staleAuthority: Bool
+    public var documentChanged: Bool
 
     public init(
         selector: String,
@@ -500,7 +555,9 @@ public struct AgentPageField: Sendable, Equatable {
         valueLength: Int,
         isTruncated: Bool,
         checked: Bool?,
-        selected: [String]?
+        selected: [String]?,
+        staleAuthority: Bool = false,
+        documentChanged: Bool = false
     ) {
         self.selector = selector
         self.tag = tag
@@ -510,6 +567,8 @@ public struct AgentPageField: Sendable, Equatable {
         self.isTruncated = isTruncated
         self.checked = checked
         self.selected = selected
+        self.staleAuthority = staleAuthority
+        self.documentChanged = documentChanged
     }
 }
 
@@ -588,6 +647,15 @@ public struct AgentFrame: Sendable, Equatable {
 /// renders is to *ask the page*, and the answer arrives later. That is why the timeout is a
 /// parameter rather than the implementation's business: the caller knows what it is willing to wait,
 /// and §12's boundary wants failures bounded.
+///
+/// **Reads are leased, writes are not** (WS-U3, `FIELD-NOTES-12.md` §7). A read captures the
+/// cooperation generation and the tab's authority at authorisation; if either moves *while the
+/// read is waiting* — the person focuses the tab, pauses, or a navigation replaces the document —
+/// the read still returns its data, with `staleAuthority`/`documentChanged` on the value, instead
+/// of throwing `staleAuthority` and discarding a call that already waited. A *write* during a
+/// takeover still throws: a person's control stops the next mutation, not just labels it. And the
+/// lease never launders into authority: `staleAuthority == true` means the next write must
+/// re-validate, fresh-read included.
 @MainActor
 public protocol AgentPageReading: AnyObject {
     /// The rendered text of a tab, capped at `maxBytes` **UTF-8 bytes**.

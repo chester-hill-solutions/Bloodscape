@@ -7,7 +7,8 @@ public enum ToolCallDeadline {
         switch tool {
         case "ask_user", "request_permission":
             return 305 // the browser gives the person five minutes to answer
-        case "wait_for_navigation", "wait_for_load_state", "wait_for_selector":
+        case "wait_for_navigation", "wait_for_load_state", "wait_for_selector",
+             "wait_for_rows", "wait_for_content_quiet":
             let milliseconds = Int(arguments["timeout_ms"] ?? "") ?? 30_000
             return Double(min(120_000, max(1, milliseconds))) / 1_000 + 5
         case "run":

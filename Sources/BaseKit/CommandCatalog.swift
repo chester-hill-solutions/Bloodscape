@@ -399,6 +399,16 @@ public enum CommandCatalog {
             summary: "Pause every shared tab, or let the agent continue"
         ),
         Command(
+            id: CommandID("cmd.addBookmark"),
+            title: "Bookmark This Page",
+            category: .page,
+            symbol: "star",
+            keywords: ["bookmark", "save", "star", "favourite", "this page"],
+            shortcut: KeyChord("d", .command),
+            requirements: [.activeTab],
+            summary: "Save or unsave the current page"
+        ),
+        Command(
             id: CommandID("cmd.askAgent"),
             title: "Ask Agent About This Page",
             category: .page,
@@ -824,6 +834,21 @@ public enum CommandCatalog {
     // MARK: Library
 
     public static let library: [Command] = [
+        Command(
+            id: CommandID("cmd.viewAgentFeedback"),
+            title: "View Agent Feedback",
+            category: .library,
+            symbol: "text.bubble",
+            keywords: ["agent", "feedback", "report", "mcp", "tooling", "improve", "issues"],
+            summary: "Reports agents filed about the MCP surface, the tooling or the browser"
+        ),
+        Command(
+            id: CommandID("cmd.viewBookmarks"),
+            title: "View Bookmarks",
+            category: .library,
+            symbol: "book",
+            keywords: ["bookmarks", "saved", "library", "starred"]
+        ),
         Command(
             id: CommandID("cmd.viewHistory"),
             title: "View History",

@@ -27,8 +27,8 @@ final class SettingsTests: XCTestCase {
                       "the bundled list is the baseline; the user's list must start empty")
         XCTAssertTrue(settings.allowedHosts.isEmpty)
         XCTAssertTrue(settings.restoreSessionOnLaunch)
-        XCTAssertTrue(settings.persistSessionCookies,
-                      "a daily browser must remember logins by default; false is the explicit opt-out")
+        XCTAssertFalse(settings.persistSessionCookies,
+                       "session-only cookies must require an explicit opt-in")
     }
 
     // MARK: Search engines
@@ -91,8 +91,18 @@ final class SettingsTests: XCTestCase {
 
         XCTAssertEqual(snapshot.settings, .default,
                        "an empty settings object must decode to defaults, not throw and reset the browser")
-        XCTAssertTrue(snapshot.settings.persistSessionCookies,
-                      "a file written before the key existed must start persisting sessions, not forget logins")
+        XCTAssertFalse(snapshot.settings.persistSessionCookies,
+                       "a file written before the key existed uses the privacy-preserving off default")
+    }
+
+    func testExplicitSessionCookieOptInSurvivesRoundTrip() throws {
+        let original = BrowserSettings(persistSessionCookies: true)
+
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(BrowserSettings.self, from: data)
+
+        XCTAssertTrue(decoded.persistSessionCookies,
+                      "an explicitly saved opt-in must remain enabled across relaunch")
     }
 
     // MARK: Store

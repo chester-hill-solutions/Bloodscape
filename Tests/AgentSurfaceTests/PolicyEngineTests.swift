@@ -329,6 +329,7 @@ final class PolicyEngineTests: XCTestCase {
         "close_split": .actTabsOwn,
         "navigate": .actTabsOwn,
         "close_tab": .actTabsOwn,
+        "close_tabs": .actTabsOwn,
         "pin_tab": .actTabsOwn,
         "move_tab": .actTabsOwn,
         "reload": .actTabsOwn,
@@ -361,6 +362,10 @@ final class PolicyEngineTests: XCTestCase {
         "list_frames": .readPage,
         "element_at_point": .readPage,
         "wait_for_selector": .readPage,
+        // The postback waits are the same reach as the selector wait: ask the page repeatedly
+        // what it is doing, act on nothing. `read:page`, like `wait_for_selector`.
+        "wait_for_content_quiet": .readPage,
+        "wait_for_rows": .readPage,
         "click": .actPage,
         "type_text": .actPage,
         "set_field": .actPage,

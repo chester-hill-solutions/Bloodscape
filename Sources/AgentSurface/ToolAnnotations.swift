@@ -25,11 +25,11 @@ public struct ToolAnnotations: Equatable, Sendable {
     /// can be because its steps are judged individually.
     public var openWorldHint: Bool
 
-    /// Tools that remove something from the workspace. Both are undoable — `close_tab` archives
+    /// Tools that remove something from the workspace. All are undoable — `close_tab` archives
     /// rather than deletes, and `close_split` archives the pane — so this hint is about *removal*,
     /// not about irreversibility. A client that shows one extra confirmation is cheaper than a client
     /// that silently loses a tab.
-    static let destructiveTools: Set<String> = ["close_tab", "close_split"]
+    static let destructiveTools: Set<String> = ["close_tab", "close_tabs", "close_split"]
 
     /// See the type's comment: the composite's reach is its steps'.
     static let neverReadOnly: Set<String> = ["run"]

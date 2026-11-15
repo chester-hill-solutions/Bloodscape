@@ -1050,6 +1050,31 @@ final class BrowserSnapshotTests: XCTestCase {
         XCTAssertFalse(note.contains("Delete everything"), "the note must never carry page text")
     }
 
+    /// A link row carries its resolved `href`; a non-link row omits it. The href is page content
+    /// (FIELD-NOTES-12), so the result stays `pageContent` without the note ever carrying it.
+    func testLinkElementCarriesHrefAndNonLinkOmitsIt() throws {
+        let page = AgentPageElements(
+            elements: [
+                .init(handle: "eh_1", role: "link", text: "Docs",
+                     box: .init(x: 1, y: 2, width: 3, height: 4),
+                     tag: "a", href: "https://example.com/docs"),
+                .init(handle: "eh_2", role: "button", text: "Go",
+                     box: .init(x: 1, y: 2, width: 3, height: 4)),
+            ],
+            isTruncated: false
+        )
+
+        let result = BrowserSnapshot.elementHandles(
+            tool: "get_element_handles", itemID: SidebarItemID(rawValue: "si_a"), page: page, note: "note"
+        )
+
+        XCTAssertEqual(result.provenance, .pageContent)
+        let elements = try XCTUnwrap(try object(from: result)["elements"] as? [[String: Any]])
+        XCTAssertEqual(elements[0]["href"] as? String, "https://example.com/docs")
+        XCTAssertNil(elements[1]["href"], "a non-link omits href rather than an empty string")
+        XCTAssertFalse(try XCTUnwrap(result.note).contains("example.com"))
+    }
+
     /// The two flags are the whole of what `WS-R2` added to a row: the key set is asserted, so a renamed
     /// or dropped key fails here rather than in a client that quietly reads `nil` as "fine".
     func testElementHandleRowCarriesExactlyTheDocumentedKeys() throws {

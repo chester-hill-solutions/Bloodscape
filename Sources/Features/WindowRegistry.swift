@@ -22,6 +22,10 @@ public final class WindowRegistry {
     public let historyStore: SharedHistory
     public let downloadsStore: SharedDownloads
     public let settingsStore: SharedSettings
+    /// One bookmark list for every window, with the same sharing rule as ``historyStore``.
+    public let bookmarksStore: SharedBookmarks
+    /// One agent-feedback log for every window, with the same sharing rule as ``historyStore``.
+    public let feedbackStore: SharedFeedback
     public let conversationStore: ConversationStore?
     public let commandUsageStore: CommandUsageStore?
     public let pageSessionStore: PageSessionStore?
@@ -65,6 +69,8 @@ public final class WindowRegistry {
         sharedHistory: SharedHistory? = nil,
         sharedDownloads: SharedDownloads? = nil,
         sharedSettings: SharedSettings? = nil,
+        sharedBookmarks: SharedBookmarks? = nil,
+        sharedFeedback: SharedFeedback? = nil,
         pageSessions: SharedPageSessions? = nil,
         savedConversations: SharedConversations? = nil
     ) {
@@ -74,6 +80,9 @@ public final class WindowRegistry {
         self.historyStore = sharedHistory ?? SharedHistory(history)
         self.downloadsStore = sharedDownloads ?? SharedDownloads(downloads)
         self.settingsStore = sharedSettings ?? SharedSettings(store: settings)
+        self.bookmarksStore = sharedBookmarks ?? SharedBookmarks(BookmarkStore(fileURL: URL(fileURLWithPath: "/dev/null")))
+        self.feedbackStore = sharedFeedback
+            ?? SharedFeedback(AgentFeedbackStore(fileURL: URL(fileURLWithPath: "/dev/null")))
         self.conversationStore = conversationStore
         self.commandUsageStore = commandUsageStore
         self.pageSessionStore = pageSessionStore
@@ -173,7 +182,8 @@ public final class WindowRegistry {
             pageSessionStore: pageSessionStore, diagnostics: diagnostics,
             agentActivity: agentActivity, sharedHistory: historyStore,
             sharedDownloads: downloadsStore, sharedSettings: settingsStore,
-            sharedPageSessions: pageSessions, sharedConversations: savedConversations
+            sharedPageSessions: pageSessions, sharedConversations: savedConversations,
+            sharedBookmarks: bookmarksStore, sharedFeedback: feedbackStore
         )
     }
 

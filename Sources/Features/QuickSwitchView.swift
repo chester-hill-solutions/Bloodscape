@@ -58,7 +58,7 @@ public struct QuickSwitchView: View {
                                 .id(entry.id)
                                 .accessibilityElement(children: .combine)
                                 .accessibilityLabel(entry.title + ", " + entry.url.absoluteString)
-                                .accessibilityHint(entry.kind == .tab ? "Switch to this tab" : "Open this history page")
+                                .accessibilityHint(entry.kind.accessibilityHint)
                                 .accessibilityAddTraits(selectedEntryID == entry.id ? [.isSelected] : [])
                             }
                         }
@@ -102,7 +102,7 @@ public struct QuickSwitchView: View {
 
     private func row(_ entry: BrowserQuickSearchEntry, selected: Bool) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: entry.kind == .tab ? "rectangle.on.rectangle" : "clock")
+            Image(systemName: entry.kind.symbol)
                 .frame(width: 22).foregroundStyle(ChromeColors.secondaryText)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.title.isEmpty ? entry.url.absoluteString : entry.title).lineLimit(1)
@@ -112,7 +112,7 @@ public struct QuickSwitchView: View {
                 }
             }
             Spacer(minLength: 8)
-            Text(entry.kind == .tab ? "Switch tab" : "Open history")
+            Text(entry.kind.label)
                 .font(.caption2).foregroundStyle(ChromeColors.secondaryText)
         }
         .padding(.horizontal, 16).padding(.vertical, 9)

@@ -43,6 +43,20 @@ final class EngineElementHandlesReportTests: XCTestCase {
         XCTAssertEqual(second.role, "link")
         XCTAssertEqual(second.text, "Docs")
         XCTAssertEqual(second.box, EngineElementHandles.Box(x: 0, y: 0, width: 10, height: 10))
+        XCTAssertNil(second.href, "an older report without href decodes as absent, not a failure")
+    }
+
+    /// A link row's `href` round-trips; a report without the key (older engine) decodes as absent,
+    /// and the rest of the element still parses.
+    func testLinkHrefRoundTripsAndAbsentKeyDecodesAsNil() throws {
+        let withHref = #"{"elements":[{"handle":"1","role":"link","text":"Docs","box":{"x":0,"y":0,"width":10,"height":10},"tag":"a","href":"https://example.com/docs"}],"is_truncated":false}"#
+        let report = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: withHref)))
+        XCTAssertEqual(report.handles.elements.first?.href, "https://example.com/docs")
+
+        let withoutHref = #"{"elements":[{"handle":"1","role":"button","text":"Go","box":{"x":0,"y":0,"width":10,"height":10}}],"is_truncated":false}"#
+        let older = try XCTUnwrap(EngineElementHandlesReport.parse(frame("n", json: withoutHref)))
+        XCTAssertNil(older.handles.elements.first?.href)
+        XCTAssertEqual(older.handles.elements.first?.handle, "1")
     }
 
     /// `box` is optional, and the two spellings of "no box" — the key absent, and the key present but

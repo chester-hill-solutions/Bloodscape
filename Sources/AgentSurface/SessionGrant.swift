@@ -27,13 +27,16 @@ public struct SessionGrant: Codable, Sendable, Equatable {
         /// tab verbs are — the boundary ``actTabsOwn`` draws — so it widens *what* a session may do to its
         /// own page, not *whose* pages it can reach.
         case actPage = "act:page"
-        /// Ask the **person**: the three conversation tools — `ask_user`, `request_permission` and
-        /// `report_activity` (`AGENT-SURFACE.md` §8, human-in-the-loop).
+        /// Ask the **person**: the conversation tools — `ask_user`, `request_permission`,
+        /// `report_activity`, and `send_feedback` (`AGENT-SURFACE.md` §8, human-in-the-loop).
         ///
-        /// It is one capability for all three because they are one reach: talking to the person through
-        /// the app. Keeping it separate from the acting capabilities is the point — a session that may
-        /// drive its own tabs is not thereby a session that may interrupt the person, and vice versa:
-        /// a session that may only ask can change nothing on its own. `request_permission` is why this
+        /// It is one capability for all of them because they are one reach: talking out through the
+        /// app. `send_feedback` is product feedback to the app's operators rather than a question to
+        /// the person, but it is the same channel and the same absence of browser control — keeping
+        /// it separate would mint a capability for one tool. Keeping the family separate from the
+        /// acting capabilities is still the point — a session that may drive its own tabs is not
+        /// thereby a session that may interrupt the person, and vice versa: a session that may only
+        /// ask can change nothing on its own. `request_permission` is why this
         /// is not read-only in `isReadOnly`'s sense below: an approval it records widens what a *later*
         /// call may do, so a session holding it can end up changing the browser by the person's hand.
         case askUser = "ask:user"

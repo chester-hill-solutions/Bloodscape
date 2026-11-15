@@ -9,8 +9,10 @@ final class ToolCallDeadlineTests: XCTestCase {
     }
 
     func testAdvertisedNavigationBudgetsFitInsideTheTransportDeadline() {
-        for tool in ["wait_for_navigation", "wait_for_load_state", "wait_for_selector"] {
+        for tool in ["wait_for_navigation", "wait_for_load_state", "wait_for_selector",
+                     "wait_for_rows", "wait_for_content_quiet"] {
             XCTAssertEqual(ToolCallDeadline.seconds(tool: tool, arguments: [:]), 35)
+            XCTAssertEqual(ToolCallDeadline.seconds(tool: tool, arguments: ["timeout_ms": "40000"]), 45)
             XCTAssertEqual(ToolCallDeadline.seconds(tool: tool, arguments: ["timeout_ms": "120000"]), 125)
             XCTAssertEqual(ToolCallDeadline.seconds(tool: tool, arguments: ["timeout_ms": "999999999"]), 125)
         }

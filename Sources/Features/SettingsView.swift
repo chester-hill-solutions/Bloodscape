@@ -122,7 +122,7 @@ public struct SettingsView: View {
 
                 Toggle("Keep me signed in across launches", isOn: $controller.settings.persistSessionCookies)
 
-                Text("Saves cookies and site sessions for the ordinary profile. Takes effect after relaunch. A private space always uses an in-memory profile and is never written to disk.")
+                Text("New installs default to off; previously saved choices are preserved. When enabled, session-only cookies are kept for the ordinary profile after relaunch. Durable cookies and other site storage are unaffected. A private space always uses an in-memory profile and is never written to disk.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

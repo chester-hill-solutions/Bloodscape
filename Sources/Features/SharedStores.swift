@@ -1,4 +1,5 @@
 import BaseKit
+import EngineBridge
 import Foundation
 import Observation
 
@@ -35,6 +36,70 @@ public final class SharedDownloads {
 
     func replace(_ store: DownloadStore) {
         self.store = store
+    }
+}
+
+/// One bookmark list for every window — the same sharing rule and the same reason as ``SharedHistory``.
+///
+/// A bookmark saved in one window must appear in the other's omnibox suggestions and Bookmarks panel
+/// immediately, not after a relaunch; a value type handed to each controller would be two copies.
+@MainActor
+@Observable
+public final class SharedBookmarks {
+    public private(set) var store: BookmarkStore
+
+    public init(_ store: BookmarkStore) {
+        self.store = store
+    }
+
+    /// The write-back half of `BrowserController.bookmarks`'s computed setter.
+    func replace(_ store: BookmarkStore) {
+        self.store = store
+    }
+}
+
+/// One agent-feedback log for every window — the same sharing rule as ``SharedHistory``.
+///
+/// Feedback is product-level: a report filed by an agent connected in any window should appear in the
+/// panel in every window, and the registry records through this box without needing a controller.
+@MainActor
+@Observable
+public final class SharedFeedback {
+    public private(set) var store: AgentFeedbackStore
+
+    public init(_ store: AgentFeedbackStore) {
+        self.store = store
+    }
+
+    /// The write-back half of `BrowserController.feedback`'s computed setter.
+    func replace(_ store: AgentFeedbackStore) {
+        self.store = store
+    }
+
+    /// Appends and persists one report, returning the stored entry.
+    ///
+    /// One mutation path for both recorders (the registry in the app, a controller in tests): the
+    /// store's own validation throws before anything is written, and the file is only rewritten when
+    /// the append succeeded.
+    @discardableResult
+    func record(
+        sessionID: String,
+        profileID: EngineProfileID?,
+        area: AgentFeedback.Area,
+        severity: AgentFeedback.Severity,
+        message: String,
+        tool: String?,
+        suggestion: String?,
+        environment: String?
+    ) throws -> AgentFeedback {
+        var copy = store
+        let entry = try copy.append(
+            sessionID: sessionID, profileID: profileID, area: area, severity: severity,
+            message: message, tool: tool, suggestion: suggestion, environment: environment
+        )
+        try? copy.save()
+        replace(copy)
+        return entry
     }
 }
 

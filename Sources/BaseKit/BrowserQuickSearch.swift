@@ -2,7 +2,38 @@ import Foundation
 
 /// A searchable destination supplied by the current profile. Search never opens a destination.
 public struct BrowserQuickSearchEntry: Identifiable, Sendable, Equatable {
-    public enum Kind: String, Sendable, Equatable { case tab, history }
+    public enum Kind: String, Sendable, Equatable {
+        case tab
+        case history
+        case bookmark
+
+        /// The glyph both the omnibox and the palette draw for this kind.
+        public var symbol: String {
+            switch self {
+            case .tab: "rectangle.on.rectangle"
+            case .history: "clock"
+            case .bookmark: "book"
+            }
+        }
+
+        /// The one-word tag shown at the end of a row.
+        public var label: String {
+            switch self {
+            case .tab: "Tab"
+            case .history: "History"
+            case .bookmark: "Bookmark"
+            }
+        }
+
+        /// The spoken hint, which differs from the tag because it is a verb.
+        public var accessibilityHint: String {
+            switch self {
+            case .tab: "Switch to this tab"
+            case .history: "Open this history page"
+            case .bookmark: "Open this bookmark"
+            }
+        }
+    }
 
     public var id: String
     public var title: String

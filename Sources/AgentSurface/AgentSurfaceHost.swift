@@ -261,6 +261,14 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         /// `CrabMain` only reads that variable inside `#if DEBUG`, and a release build therefore
         /// cannot set this. It is a fixture, not a product grant.
         public var debugUploadGrant: Bool
+        /// How long a connected stdio client may sit with no in-flight call before its slot is
+        /// released (WS-U2). `nil` (the default) is off: evicting a harness loses its tab
+        /// ownership, so the lease is an explicit launch choice, never a silent default. A client
+        /// with a call in flight is never evicted.
+        public var idleTimeout: TimeInterval?
+        /// Optional local configuration for explicitly bound hosted notification inboxes. Nil is
+        /// the default and keeps the host entirely offline from the relay service.
+        public var notificationRelayBindingsURL: URL?
 
         public init(
             supportDirectory: URL,
@@ -274,7 +282,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             buildVersion: String = "",
             bundlePath: String = "",
             catalogueProfile: ToolCatalog.CatalogueProfile = .full,
-            debugUploadGrant: Bool = false
+            debugUploadGrant: Bool = false,
+            idleTimeout: TimeInterval? = nil,
+            notificationRelayBindingsURL: URL? = nil
         ) {
             self.supportDirectory = supportDirectory
             self.socketPath = socketPath
@@ -288,6 +298,16 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             self.bundlePath = bundlePath
             self.catalogueProfile = catalogueProfile
             self.debugUploadGrant = debugUploadGrant
+            self.idleTimeout = idleTimeout
+            self.notificationRelayBindingsURL = notificationRelayBindingsURL
+        }
+
+        /// `CRAB_IDLE_TIMEOUT`, in seconds. Unset, zero or unparseable means off — a timeout
+        /// the shell cannot spell must not evict anything.
+        public static func idleTimeout(from environment: [String: String]) -> TimeInterval? {
+            guard let raw = environment["CRAB_IDLE_TIMEOUT"], let seconds = Double(raw),
+                  seconds > 0 else { return nil }
+            return seconds
         }
     }
 
@@ -344,6 +364,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     private let connectionLock = NSLock()
     private var stdioConnections: [String: StdioConnection] = [:]
     private var stdioAcceptEpoch: UInt64 = 0
+    /// Stdio calls currently blocked in `call()` per transport session, under `connectionLock`.
+    /// The idle lease (WS-U2): a client with a call in flight is never evicted, however long
+    /// the call runs — eviction before a response would turn a slow page into a lost result.
+    private var inFlightStdioCalls: [String: Int] = [:]
+    /// The idle-lease sweeper (WS-U2), when `idleTimeout` is configured. Nil otherwise — in
+    /// particular there is no timer at all when the lease is off, so the default path is
+    /// byte-identical to having U2 never built.
+    private var idleSweepTimer: DispatchSourceTimer?
+    private let idleSweepQueue = DispatchQueue(label: "crab.agent.idle-sweep")
     /// The session id of the writer connection occupying the reserved one-shot CLI slot (DEC-28) —
     /// from its provisional `accept` until its `initialize` confirms it or closes it, and released
     /// with the connection however it ends. Non-nil means the slot is held; a `nil` value is the
@@ -388,7 +417,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// The live sessions, keyed by the transport's id for each. It holds the one thing a call cannot
     /// rebuild from the model — what a person has approved **into this session** — so it is the single
     /// source of truth for a session's grant and for the activity list's session names.
-    private let sessions = AgentSessionRegistry()
+    private let sessions: AgentSessionRegistry
     private let workPages = WorkPages()
 
     /// The app's picture of what agents are doing, and how an agent asks the person something
@@ -430,6 +459,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// The person's saved credentials. Nil is refused rather than silently
     /// replaced by a store the app did not choose.
     private let secretStore: (any SecretStore)?
+    /// Optional local recipient for minimal inbox identities. Nil is the normal state until a local
+    /// notices feature is composed; this does not create a transport or persistent subscription.
+    private let inboxNoticeSink: (@Sendable (AgentInboxNotice) -> Void)?
+    private let notificationRelay: AgentNotificationRelay?
     private let identity: MCPServer.Identity
     /// Accept + person-turn delivery only. Tool dispatch does *not* run here: every stdio
     /// connection gets its own serial queue in `UnixSocketListener.acceptOne`, so a call that
@@ -535,7 +568,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         pageActor: (any AgentPageActing)? = nil,
         navigationObserver: (any AgentNavigationObserving)? = nil,
         tabObserver: (any AgentTabObservationProviding)? = nil,
-        secretStore: (any SecretStore)? = nil
+        secretStore: (any SecretStore)? = nil,
+        inboxNoticeSink: (@Sendable (AgentInboxNotice) -> Void)? = nil
     ) {
         self.configuration = configuration
         self.identity = identity
@@ -546,6 +580,22 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         self.navigationObserver = navigationObserver
         self.tabObserver = tabObserver
         self.secretStore = secretStore
+        let sessions = AgentSessionRegistry()
+        self.sessions = sessions
+        if let bindingsURL = configuration.notificationRelayBindingsURL {
+            let relay = AgentNotificationRelay(
+                configurationURL: bindingsURL,
+                isSessionOpen: { [weak sessions] sessionID in sessions?.isOpen(sessionID) ?? false }
+            )
+            self.notificationRelay = relay
+            self.inboxNoticeSink = { notice in
+                inboxNoticeSink?(notice)
+                relay.receive(notice)
+            }
+        } else {
+            self.notificationRelay = nil
+            self.inboxNoticeSink = inboxNoticeSink
+        }
         self.auditLog = AuditLog(
             fileURL: configuration.supportDirectory.appendingPathComponent("audit.jsonl")
         )
@@ -615,12 +665,15 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // lands shortly after, off the launch path.
         publishDiscoveryAsync()
         publishStatusAsync()
+        startIdleSweep()
     }
 
     public func stop() {
         statusLock.lock()
         isStopped = true
         statusLock.unlock()
+        idleSweepTimer?.cancel()
+        idleSweepTimer = nil
         _ = endAllAgentClients()
         listener?.stop()
         listener = nil
@@ -628,6 +681,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         readListener = nil
         readOnlySocketPath = nil
         stopAgentHTTP()
+        notificationRelay?.stop()
         // Let a status or discovery write already on the queue finish before the caller removes the
         // support directory. Without this, teardown races the writer and logs a spurious failure.
         publishQueue.sync {}
@@ -1084,6 +1138,23 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         return stdioConnections[sessionID] != nil
     }
 
+    /// Marks one stdio call as in flight for `sessionID` (the idle lease's ledger).
+    func beginStdioCall(sessionID: String) {
+        connectionLock.lock()
+        inFlightStdioCalls[sessionID, default: 0] += 1
+        connectionLock.unlock()
+    }
+
+    /// Marks one stdio call as finished. The counter is a count, not a flag: `run`'s steps run
+    /// *inside* one call, but a transport that ever pipelines would still be one in-flight thing
+    /// per counter, not per flag.
+    func endStdioCall(sessionID: String) {
+        connectionLock.lock()
+        let value = (inFlightStdioCalls[sessionID] ?? 1) - 1
+        if value > 0 { inFlightStdioCalls[sessionID] = value } else { inFlightStdioCalls.removeValue(forKey: sessionID) }
+        connectionLock.unlock()
+    }
+
     /// Drops stdio connections whose kernel-reported peer process is gone.
     ///
     /// A crashed client can leave its socket open in a parent or a supervisor, so the transport's
@@ -1102,6 +1173,53 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             finishConnection(sessionID: sessionID)
         }
         log("reaped \(dead.count) stdio client(s) whose peer process is gone")
+    }
+
+    /// Drops stdio connections that have sat with no in-flight call longer than `idleTimeout`
+    /// (WS-U2). Deliberately opt-in: evicting a harness loses its tab ownership, so a launch that
+    /// wants eviction asks for it (`CRAB_IDLE_TIMEOUT`); the default off-path runs nothing here.
+    /// A connection with a call in flight is **never** a victim — the call it is waiting on would
+    /// lose its response, which is worse than a held slot.
+    ///
+    /// Idle means "no request seen since": `touchRequest` stamps `requestTimes` on every call, and
+    /// a connection that never called counts from its accept (`connectedAt`).
+    @discardableResult
+    func reapIdleStdioConnections(now: Date = Date()) -> Int {
+        guard let idleTimeout = configuration.idleTimeout else { return 0 }
+        statusLock.lock()
+        let lastTouch = requestTimes
+        statusLock.unlock()
+        connectionLock.lock()
+        let victims = stdioConnections.values.compactMap { connection -> String? in
+            let last = lastTouch[connection.sessionID] ?? connection.connectedAt
+            guard now.timeIntervalSince(last) >= idleTimeout,
+                  (inFlightStdioCalls[connection.sessionID] ?? 0) == 0 else { return nil }
+            return connection.sessionID
+        }
+        connectionLock.unlock()
+        var reaped = 0
+        for sessionID in victims {
+            if finishConnection(sessionID: sessionID) {
+                reaped += 1
+                log("closed idle stdio client after \(Int(idleTimeout))s with no in-flight call")
+            }
+        }
+        return reaped
+    }
+
+    /// Starts the idle-lease sweeper (WS-U2), when `idleTimeout` is configured. The sweep itself
+    /// is `reapIdleStdioConnections`; the timer only exists so a fully idle host still revisits.
+    private func startIdleSweep() {
+        guard let idleTimeout = configuration.idleTimeout else { return }
+        let interval = max(1.0, min(30.0, idleTimeout / 2.0))
+        let timer: DispatchSourceTimer = DispatchSource.makeTimerSource(queue: idleSweepQueue)
+        timer.schedule(deadline: .now() + interval, repeating: interval)
+        timer.setEventHandler { [weak self] in
+            self?.reapIdleStdioConnections()
+            self?.publishStatusAsync()
+        }
+        timer.resume()
+        idleSweepTimer = timer
     }
 
     /// Removes every connection and invalidates accepts already in flight from before the teardown.
@@ -1134,6 +1252,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         requiresInitializedSession: Bool = false,
         readOnly: Bool = false
     ) throws -> String {
+        // The idle lease (WS-U2): for the duration of this call the client's slot is not a
+        // candidate for eviction, however long the call runs.
+        if transport == .stdio { beginStdioCall(sessionID: sessionID) }
+        defer { if transport == .stdio { endStdioCall(sessionID: sessionID) } }
         // The catalogue validates — this function must not re-implement it, and originally did.
         // `tools/list` advertises an `inputSchema`; if the server does not enforce it then the schema
         // is decoration, and an advertised contract the implementation ignores is the exact class of
@@ -1392,13 +1514,54 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             targetURL: targetURL
         )
 
+        // CaMeL-lite (§12): a control argument that equals a value this session
+        // read from page content is page-derived. `derived_from` self-declaration
+        // is defeatable (the model rewrites the string), so this is server-side:
+        // the registry is populated from `pageContent` results only.
+        //
+        // - capability / profile_id / space_id: denied outright — a page must
+        //   never become a capability request or a profile switch.
+        // - url: allowed only after independent validation (https/http, host,
+        //   no userinfo, bounded length). The audit records the derivation.
+        // Anything else proceeds; the flag rides the audit line so a trace can
+        // say "this navigation's destination was page-written".
+        let derivedKeys = sessions.derivedKeys(
+            in: arguments, for: sessionID,
+            keys: ["capability", "profile_id", "space_id", "url"]
+        )
+        let derivedFromPage = !derivedKeys.isEmpty
+        if derivedKeys.contains(where: { $0 != "url" }) {
+            let sensitive = derivedKeys.filter { $0 != "url" }.joined(separator: ", ")
+            audit(name, arguments, outcome: .denied, transport: transport, state: state,
+                  callID: callID, derivedFromPage: true)
+            throw PolicyDenial.denied(
+                missing: .readSidebar,
+                reason: "\(name) uses a page-derived \(sensitive); page content cannot become a capability or profile argument (§12 L1)."
+            )
+        }
+        if derivedFromPage, let rawURL = arguments["url"], let url = URL(string: rawURL) {
+            let valid = ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+                && url.host != nil && url.user == nil
+                && !rawURL.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) })
+                && rawURL.utf8.count <= 8192
+            if !valid {
+                audit(name, arguments, outcome: .denied, transport: transport, state: state,
+                      callID: callID, derivedFromPage: true)
+                throw PolicyDenial.denied(
+                    missing: .readSidebar,
+                    reason: "\(name) navigates to a page-derived URL that failed independent validation (scheme, host, userinfo, length); re-read the link through a tool instead of passing page text as a destination."
+                )
+            }
+        }
+
         // The request carries no page content and cannot: see `PolicyRequest`. A decision that could
         // read a page-written title would be influenceable by whatever the agent just read.
         switch policy.evaluate(request, grant: grant) {
         case .allow:
             break
         case .deny(let missing, let reason):
-            audit(name, arguments, outcome: .denied, transport: transport, state: state, callID: callID)
+            audit(name, arguments, outcome: .denied, transport: transport, state: state, callID: callID,
+                  derivedFromPage: derivedFromPage ? true : nil)
             throw PolicyDenial.denied(missing: missing, reason: reason)
         case .requireConfirmation(let reason):
             // **L3, consumed for the first time.** §12 puts these verbs behind a person's decision and
@@ -1463,8 +1626,19 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // the boundary's decision), and there is no fourth audit value for "succeeded, unverified" —
         // inventing one is A3's call, not this slice's. `denied` and `failed` keep their existing
         // meanings on the throw paths above.
-        audit(name, arguments, outcome: .allowed, transport: transport, state: state, callID: callID)
-        return result
+        audit(name, arguments, outcome: .allowed, transport: transport, state: state, callID: callID,
+              derivedFromPage: derivedFromPage ? true : nil)
+        // L2 signal (§12), attached here — the one place every result passes — and only for
+        // page-content results: app-state results have no page text to scan. Signal only:
+        // it never becomes a denial, so L0/L3 decisions above are unaffected.
+        var signaled = result
+        if result.provenance == .pageContent {
+            signaled.injectionSignal = InjectionSignalDetector.detect(in: result.data)
+            // CaMeL-lite: remember what this session read from the page, so the
+            // next call's control arguments can be judged by origin (§12 L1).
+            sessions.recordPageValues(PageValueExtractor.values(in: result.data), for: sessionID)
+        }
+        return signaled
     }
 
     /// The capability union of a `run` envelope: every step, judged before any of them runs.
@@ -1677,7 +1851,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         outcome: AuditEntry.Outcome,
         transport: SessionGrant.Transport,
         state: AgentSurfaceState,
-        callID: String? = nil
+        callID: String? = nil,
+        derivedFromPage: Bool? = nil
     ) {
         let entry = AuditEntry(
             timestamp: Date(),
@@ -1688,7 +1863,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             outcome: outcome,
             targetSelector: tool == "set_field" ? AuditEntry.sanitisedSelector(arguments["selector"]) : nil,
             valueDigest: tool == "set_field" ? arguments["value"].map(AuditEntry.digest(value:)) : nil,
-            callID: callID
+            callID: callID,
+            derivedFromPage: derivedFromPage
         )
         recordAudit(entry)
     }
@@ -1876,6 +2052,33 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             }
             result = ToolResult(tool: name, provenance: .agentAuthored, data: Self.encode(work),
                 note: "Saved for review. The person's view was not changed, and this does not submit a website form.")
+
+        case "send_feedback":
+            let area = AgentFeedback.Area(rawValue: arguments["area"] ?? "") ?? .other
+            let severity = AgentFeedback.Severity(rawValue: arguments["severity"] ?? "") ?? .friction
+            let includeContext = (arguments["include_context"] ?? "false") == "true"
+            // Non-page context only: the surface's own version and the OS. Nothing here is
+            // attacker-authored, and a `nil` is honest when the agent did not ask.
+            let environment = includeContext
+                ? "crab-mcp \(identity.version) · \(ProcessInfo.processInfo.operatingSystemVersionString)"
+                : nil
+            let entry = try performAction { performer in
+                guard let recorder = performer as? any AgentFeedbackRecording else {
+                    throw ToolCallError.stateUnavailable
+                }
+                return try recorder.agentRecordFeedback(
+                    sessionID: sessionID,
+                    profileID: profile,
+                    area: area,
+                    severity: severity,
+                    message: arguments["message"] ?? "",
+                    tool: arguments["tool"],
+                    suggestion: arguments["suggestion"],
+                    environment: environment
+                )
+            }
+            result = ToolResult(tool: name, provenance: .agentAuthored, data: Self.encode(entry),
+                note: "Stored locally on this machine for the person to read; nothing was sent over the network. The message is your claim and is labelled agent-authored, not a browser observation. No page content, title or URL was attached.")
 
         case "list_windows":
             result = BrowserSnapshot.windows(state.workspace, as: profile, expandedPaneID: state.expandedPaneID)
@@ -2072,6 +2275,8 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     pageHeight: shot.pageHeight,
                     capturedHeight: shot.capturedHeight,
                     isTruncated: shot.isTruncated,
+                    staleAuthority: shot.staleAuthority,
+                    documentChanged: shot.documentChanged,
                     imageBase64: imageBase64,
                     path: spillPath
                 )),
@@ -2116,7 +2321,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                     isTruncated: outline.isTruncated,
                     nodes: outline.nodes.map(DOMOutlineNodePayload.init),
                     // `nil` maps to `nil`, so the key is omitted rather than encoded as a zero rect.
-                    viewport: outline.viewport.map(ViewportPayload.init)
+                    viewport: outline.viewport.map(ViewportPayload.init),
+                    staleAuthority: outline.staleAuthority,
+                    documentChanged: outline.documentChanged
                 )),
                 note: (outline.isTruncated
                     ? "Outlined the first \(maxNodes) elements of this document; it had more."
@@ -2655,6 +2862,35 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             )
             result = BrowserSnapshot.selectorWait(itemID: itemID, observation: observation)
 
+        case "wait_for_content_quiet":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let quietMs = arguments["quiet_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("quiet_ms", arguments["quiet_ms"] ?? "(missing)")
+            }
+            guard let timeoutMs = arguments["timeout_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("timeout_ms", arguments["timeout_ms"] ?? "(missing)")
+            }
+            let observation = try waitForContentQuiet(
+                itemID: itemID, quiet: .milliseconds(quietMs), timeout: .milliseconds(timeoutMs)
+            )
+            result = BrowserSnapshot.contentQuietWait(itemID: itemID, observation: observation)
+
+        case "wait_for_rows":
+            guard let raw = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
+            let itemID = SidebarItemID(rawValue: raw)
+            guard let selector = arguments["selector"] else { throw ToolArgumentError.missing("selector") }
+            guard let minRows = arguments["min_rows"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("min_rows", arguments["min_rows"] ?? "(missing)")
+            }
+            guard let timeoutMs = arguments["timeout_ms"].flatMap(Int.init) else {
+                throw ToolArgumentError.unknownValue("timeout_ms", arguments["timeout_ms"] ?? "(missing)")
+            }
+            let observation = try waitForRows(
+                itemID: itemID, selector: selector, minRows: minRows, timeout: .milliseconds(timeoutMs)
+            )
+            result = BrowserSnapshot.rowsWait(itemID: itemID, observation: observation)
+
         case "open_tab":
             // A URL that will not parse is `validate`'s job to refuse; if one arrives it is treated as
             // a tab with no address rather than as an error, matching `cmd.newTab`.
@@ -2686,9 +2922,22 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 throw ToolCallError.noSuchTab(arguments["tab_id"] ?? "(missing)")
             }
             try performAction { try $0.agentNavigate(itemID: SidebarItemID(rawValue: id), to: url) }
-            result = BrowserSnapshot.action(
-                "navigate", itemID: SidebarItemID(rawValue: id), url: url, note: "Navigating."
-            )
+            // `wait_for: "content_quiet"` (FIELD-NOTES-12 §6): a loader that redirects before the
+            // reader must not be read as the reader. The catalogue normalised `wait_for`, so the
+            // default is `load` — the acknowledge-immediately behaviour every caller already saw.
+            let navWait = arguments["wait_for"] ?? "load"
+            if navWait == "content_quiet" {
+                let observation = try waitForContentQuiet(
+                    itemID: SidebarItemID(rawValue: id), quiet: .milliseconds(300), timeout: .milliseconds(30_000)
+                )
+                result = BrowserSnapshot.contentQuietWait(
+                    tool: "navigate", itemID: SidebarItemID(rawValue: id), observation: observation
+                )
+            } else {
+                result = BrowserSnapshot.action(
+                    "navigate", itemID: SidebarItemID(rawValue: id), url: url, note: "Navigating."
+                )
+            }
 
         case "close_tab":
             guard let id = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
@@ -2697,6 +2946,16 @@ public final class AgentSurfaceHost: @unchecked Sendable {
                 "close_tab", itemID: SidebarItemID(rawValue: id),
                 note: "Archived, not deleted — this is undoable."
             )
+
+        case "close_tabs":
+            let limit = arguments["limit"].flatMap(Int.init) ?? 50
+            let filter = AgentTabCloseFilter(
+                urlPrefix: arguments["url_prefix"],
+                titleContains: arguments["title_contains"],
+                spaceID: arguments["space_id"].map(SpaceID.init(rawValue:))
+            )
+            let batch = try performAction { try $0.agentCloseTabs(filter: filter, limit: limit) }
+            result = BrowserSnapshot.closedTabs(batch)
 
         case "pin_tab":
             guard let id = arguments["tab_id"] else { throw ToolCallError.noSuchTab("(missing)") }
@@ -3831,6 +4090,35 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         }
     }
 
+    /// Waits for a document's DOM mutations to hold still, blocking this connection's thread until they do
+    /// or the budget fires. Same shape as ``waitForSelector(itemID:frameID:selector:timeout:)``.
+    private func waitForContentQuiet(
+        itemID: SidebarItemID,
+        quiet: Duration,
+        timeout: Duration
+    ) throws -> ContentQuietObservation {
+        guard let navigationObserver else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await navigationObserver.agentWaitForContentQuiet(itemID: itemID, quiet: quiet, timeout: timeout)
+        }
+    }
+
+    /// Waits for a table to hold enough data rows, blocking this connection's thread until it does
+    /// or the budget fires. Same shape as ``waitForSelector(itemID:frameID:selector:timeout:)``.
+    private func waitForRows(
+        itemID: SidebarItemID,
+        selector: String,
+        minRows: Int,
+        timeout: Duration
+    ) throws -> RowsObservation {
+        guard let navigationObserver else { throw ToolCallError.stateUnavailable }
+        return try blockingMainActorRead {
+            try await navigationObserver.agentWaitForRows(
+                itemID: itemID, selector: selector, minRows: minRows, timeout: timeout
+            )
+        }
+    }
+
     /// Runs a main-actor read to completion for a synchronous caller.
     ///
     /// **The one place this file blocks a thread on purpose**, and the reasoning is worth stating
@@ -4034,6 +4322,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
     /// A session ended, however it ended: a disconnect, `DELETE`, the idle reap, or the kill switch.
     private func sessionDidEnd(id: String) {
         guard sessions.close(id: id) != nil else { return }
+        queue.async { [weak self] in
+            self?.inboxNoticeSink?(.sessionEnded(sessionID: id))
+        }
         AppLog.agent.notice("session ended id=\(id, privacy: .public)")
         // The session's spilled page content goes with the session, for the reason the startup sweep
         // exists: a file the session was allowed to read must not outlive the authority that read it.
@@ -4377,6 +4668,9 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             case .splitUnsupported:
                 ToolFailure(code: "split_unsupported", retryable: false,
                             hint: "This browser cannot split or close panes.")
+            case .closeTabsUnsupported:
+                ToolFailure(code: "close_tabs_unsupported", retryable: false,
+                            hint: "This browser cannot close tabs in bulk; close them with close_tab instead.")
             }
 
         case let cooperation as CooperationError:
@@ -4748,6 +5042,10 @@ public final class AgentSurfaceHost: @unchecked Sendable {
         // A dead peer is a fact about the connection table, not about the record. Reap before
         // building the snapshot so the capacity it publishes is the capacity the host will enforce.
         reapDeadStdioConnections()
+        // The idle lease (WS-U2), when configured: the sweep shares this decision point, so a
+        // publish triggered by any event also frees long-idle slots; the periodic timer covers a
+        // host that sees no events at all.
+        reapIdleStdioConnections()
         statusLock.lock()
         let now = Date()
         if isStopped {
@@ -4840,7 +5138,7 @@ public final class AgentSurfaceHost: @unchecked Sendable {
             .sorted { $0.connectedAt < $1.connectedAt }
 
         return AgentStatus(
-            host: .init(pid: getpid(), startedAt: startInstant),
+            host: .init(pid: getpid(), startedAt: startInstant, idleTimeout: configuration.idleTimeout ?? 0),
             listener: .init(
                 state: listenerState,
                 socketPath: socketPath,
@@ -5189,6 +5487,11 @@ private struct ScreenshotPayload: Encodable {
     var pageHeight: Int?
     var capturedHeight: Int?
     var isTruncated: Bool
+    /// Whether authority moved under this read (WS-U3). `true` says the image is what the page
+    /// drew when asked, not a current licence to act.
+    var staleAuthority: Bool
+    /// Whether the document was replaced during the capture.
+    var documentChanged: Bool
     /// The inline form's image. `nil` for `output=file`, where the bytes are at `path` instead.
     var imageBase64: String?
     /// The file form's absolute path. `nil` for the inline form, so the key is omitted rather than
@@ -5205,6 +5508,8 @@ private struct ScreenshotPayload: Encodable {
         case capturedHeight = "captured_height"
         case isTruncated = "is_truncated"
         case imageBase64 = "image_base64"
+        case staleAuthority = "stale_authority"
+        case documentChanged = "document_changed"
     }
 }
 
@@ -5270,11 +5575,17 @@ private struct DOMOutlinePayload: Encodable {
     /// viewport is a different claim from "the page did not report one". The flags stay viewport
     /// intersection only; this rect does not widen that.
     var viewport: ViewportPayload?
+    /// Whether authority moved under this read (WS-U3).
+    var staleAuthority: Bool
+    /// Whether the document was replaced during this read.
+    var documentChanged: Bool
 
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id", title, url, nodes, viewport
         case nodeCount = "node_count"
         case isTruncated = "is_truncated"
+        case staleAuthority = "stale_authority"
+        case documentChanged = "document_changed"
     }
 }
 
@@ -5329,6 +5640,10 @@ private struct FieldPayload: Encodable {
     var isTruncated: Bool
     var checked: Bool?
     var selected: [String]?
+    /// Whether authority moved under this read (WS-U3).
+    var staleAuthority: Bool
+    /// Whether the document was replaced during this read.
+    var documentChanged: Bool
 
     init(tabID: String, field: AgentPageField) {
         self.tabID = tabID
@@ -5340,12 +5655,16 @@ private struct FieldPayload: Encodable {
         isTruncated = field.isTruncated
         checked = field.checked
         selected = field.selected
+        staleAuthority = field.staleAuthority
+        documentChanged = field.documentChanged
     }
 
     enum CodingKeys: String, CodingKey {
         case tabID = "tab_id", selector, tag, type, value, checked, selected
         case valueLength = "value_length"
         case isTruncated = "is_truncated"
+        case staleAuthority = "stale_authority"
+        case documentChanged = "document_changed"
     }
 }
 
@@ -5629,6 +5948,28 @@ extension AgentSurfaceHost: AgentPersonTurnSending {
         queue.async { [weak self] in
             guard let self, self.sessions.isOpen(sessionID) else { return }
             self.events.publish(notification: notification, to: sessionID)
+            self.inboxNoticeSink?(.personTurnCreated(AgentPersonTurnNotice(
+                turnID: turn.id,
+                conversationID: turn.conversationID,
+                tabID: turn.context.tabID,
+                sessionID: sessionID,
+                occurredAt: turn.createdAt
+            )))
+        }
+    }
+}
+
+// MARK: - Person-initiated tab handoffs
+
+extension AgentSurfaceHost: AgentHandoffSending {
+    public func handoffOccurred(_ handoff: AgentHandoff) {
+        let sessionID = handoff.targetSessionID
+        guard sessions.isOpen(sessionID) else { return }
+        let notification = HandoffWire.notification(handoff)
+        queue.async { [weak self] in
+            guard let self, self.sessions.isOpen(sessionID) else { return }
+            self.events.publish(notification: notification, to: sessionID)
+            self.inboxNoticeSink?(.handoffCreated(handoff))
         }
     }
 }

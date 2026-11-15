@@ -278,6 +278,11 @@ extension PolicyEngine {
         "get_cooperation": .readSidebar,
         "list_work": .readSidebar,
         "submit_work": .askUser,
+        // Product feedback is the same reach as `ask_user`/`report_activity`: a message from the
+        // session to the app's operator, not a change to the browser and not a page read. Reusing
+        // `ask:user` rather than minting a new capability keeps the grant a person approves honest —
+        // "this session may talk through the app" — and keeps a read-only observer from filing.
+        "send_feedback": .askUser,
         // Binding the transport to one page's chat is a **session-level change**, not a read: it
         // decides which thread every later call sees. It therefore needs an acting capability, so
         // the read-only observer socket cannot select a page (FIELD-NOTES-6 N5, I3). The acting
@@ -304,6 +309,9 @@ extension PolicyEngine {
         "open_split": .actTabsOwn,
         "navigate": .actTabsOwn,
         "close_tab": .actTabsOwn,
+        // The bulk form of `close_tab`: the same reach, a larger count. The limit (50) is the
+        // catalogue's; this mapping is what makes the reach visible (FIELD-NOTES-12 §8).
+        "close_tabs": .actTabsOwn,
         "close_split": .actTabsOwn,
         "pin_tab": .actTabsOwn,
         "move_tab": .actTabsOwn,
@@ -365,6 +373,12 @@ extension PolicyEngine {
         // appears: the handle, role and box it returns are the page's own, so it needs `read:page` and not
         // an acting capability — it only observes what is there, it does not act on it.
         "wait_for_selector": .readPage,
+        // The content-quiet and rows waits are the same reach as `wait_for_selector`: they ask
+        // the page repeatedly what it is doing and act on nothing. The quiet wait's evidence
+        // (title/URL) is page-authored exactly as the navigation wait's; the rows wait's counts
+        // are ours. Neither is an acting capability — a pure read-only grant may observe both.
+        "wait_for_content_quiet": .readPage,
+        "wait_for_rows": .readPage,
         // The page-acting verbs — click and type — reach the *page* rather than the browser's model, so
         // they need `act:page` and not `act:tabs(own)`. The two are separate authorities: a capability to
         // change which tab exists is not the same as a capability to drive the page in one. Like the tab

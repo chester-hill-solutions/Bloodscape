@@ -1505,6 +1505,14 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
         public var tag: String?
         public var id: String?
         public var name: String?
+        /// The link's resolved address for an `<a>` element, `nil` for anything else.
+        ///
+        /// Resolved absolute (`el.href`), capped at 2048 chars by the script — so an agent can
+        /// collect a table of links without a second `get_distilled_dom` read (`FIELD-NOTES-12`).
+        /// Page-authored, like the element's text: it rides `provenance: pageContent` for the
+        /// whole result and is never treated as an instruction. Absent in an older report
+        /// decodes as `nil` (an element with no address the page reported).
+        public var href: String?
         /// Whether the element's whole box lies inside the viewport rect, as the page measured both.
         ///
         /// Computed **in the page, in CSS pixels**, because that is the space the box is in. The engine
@@ -1536,6 +1544,7 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
             tag: String? = nil,
             id: String? = nil,
             name: String? = nil,
+            href: String? = nil,
             inViewport: Bool = true,
             isClipped: Bool = false
         ) {
@@ -1548,12 +1557,13 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
             self.tag = tag
             self.id = id
             self.name = name
+            self.href = href
             self.inViewport = inViewport
             self.isClipped = isClipped
         }
 
         enum CodingKeys: String, CodingKey {
-            case handle, role, text, box, frameID, nativeControl, tag, id, name
+            case handle, role, text, box, frameID, nativeControl, tag, id, name, href
             case inViewport = "in_viewport"
             case isClipped = "is_clipped"
         }
@@ -1575,6 +1585,7 @@ public struct EngineElementHandles: Sendable, Equatable, Decodable {
             tag = try container.decodeIfPresent(String.self, forKey: .tag)
             id = try container.decodeIfPresent(String.self, forKey: .id)
             name = try container.decodeIfPresent(String.self, forKey: .name)
+            href = try container.decodeIfPresent(String.self, forKey: .href)
             inViewport = try container.decodeIfPresent(Bool.self, forKey: .inViewport) ?? true
             isClipped = try container.decodeIfPresent(Bool.self, forKey: .isClipped) ?? false
         }

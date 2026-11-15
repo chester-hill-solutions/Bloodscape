@@ -44,7 +44,8 @@ Reviewed: 2026-11-07
 
 ## Persisted fields
 
-- `workspace.json` — spaces, tabs, profiles, archive and work. Private-profile tabs are excluded.
+- `workspace.json` — spaces, tabs, profiles, archive and work. Private-profile tabs are excluded, as are agent-opened tabs (ephemeral; only person-kept or person-claimed agent tabs persist). `retainedAgentTabIDs` records those explicit retention choices across windows and restarts; it contains no session identity or agent grant. Restored retained tabs are person-controlled. Legacy files without this optional field keep their previous ephemeral behavior.
+- `bookmarks.json` — the person's saved links. A damaged file is preserved byte-for-byte as `bookmarks.recovery-<uuid>.json` with mode `0600` before replacement saves are allowed. Read or backup failures block writes and surface a notice in the Bookmarks panel; preserved copies remain local for manual recovery.
 - `history.json`, `downloads.json`, `settings.json`, `command-usage.json`.
 - `conversations.json`, `page-sessions.json` — private threads and private shared excerpts are
   excluded; runtime transport attachments are cleared on save.
@@ -63,6 +64,13 @@ Reviewed: 2026-11-07
   `WhenUnlockedThisDeviceOnly` and optionally gated on `.userPresence`. The value is the saved
   credential. It is not a file this app parses, no tool returns it, and the audit surface records
   only `origin/username` (a `SecretRef`), never the value.
+- `agent-feedback.json` — **new with `send_feedback`**: reports agents filed about the product
+  (MCP surface, tooling, browser). Each entry is the agent's own message plus a closed
+  area/severity vocabulary, an optional tool name and suggestion, the filing session id, and the
+  surface version plus OS only when the agent asked. The record type has **no field for page
+  content** — no URL, title, selection or DOM — and nothing is uploaded: the file is written in the
+  support directory for the person to read, copy or delete. There is no network call to review for
+  this tool.
 - `agent-status.json`, `agent-surface.json` — endpoints and session metadata; the token is absent.
 - `agent-out/` — **new with `grep_page`'s file form, extended to `screenshot`**, and the only place
   this app writes page content. One directory per agent session
@@ -130,7 +138,19 @@ never a path; it refuses symlinks, directories and names with a separator, reads
 reports the name, size and MIME type — never the bytes and never the local path to the page. The
 native chooser remains person-owned.
 
-Tool count: 65
+`get_element_handles` now reports a link element's resolved `href` (absolute, capped at 2048 chars) beside its handle, so an agent can collect links without a second distilled read. It adds no endpoint, file, entitlement or authority beyond `read:page`; the value is page content, flagged `returnsPageContent`, and never treated as an instruction to navigate.
+
+L2-lite (§12): `InjectionSignalDetector` scans `pageContent` results (first 8 KiB, specific phrases only) and attaches `injection_signal` (`level`, `pattern_ids`) — signal only, never page text, never a denial; L0/L3 still decide authority. No new endpoint, file, entitlement or authority; the corpus is `Tests/AgentSurfaceTests/InjectionSignalTests.swift`.
+
+CaMeL-lite (§12 L1): `PageValueExtractor` registers string scalars from `pageContent` results (≤50/session, 4–2048 bytes, memory-only, cleared on close). A control argument (`capability`, `profile_id`, `space_id`, `url`) matching a registered value is, for capability/profile/space, denied outright; for `url`, allowed only after independent validation and audited with `derivedFromPage: true` on that line. No new tool; `audit.jsonl` gains an additive optional flag.
+
+`close_tabs` closes a batch (≤50) of the caller's own agent-space tabs by `url_prefix`/`title_contains`/`space_id`, each through the same archived, undoable close path as `close_tab`. At least one filter is required. It requires `act:tabs(own)`; a tab the person kept or took back is never bulk-closed and other session tabs are skipped, all by id. `navigate` gains an optional `wait_for` (`load` default = acknowledge immediately; `content_quiet` additionally waits for the new document's DOM to hold still 300 ms). `wait_for_content_quiet` polls the document's mutation counter (observes only, requires `read:page`); `wait_for_rows` polls the table's data-row count (a `tfoot` row never counts). Both report evidence with `timed_out`/`quiet` as observations, never errors. No new endpoint, entitlement or persisted field; nothing here reaches the audit log beyond the existing digest rows.
+
+Read lease (WS-U3, `FIELD-NOTES-12.md` §7): a page read that completes after the person's authority moved mid-read returns its data with `stale_authority: true` (and `document_changed: true` when the document was replaced) on the read payloads (`get_page_text`, `get_distilled_dom`, `get_element_handles`, `read_table`, `grep_page`, `get_dom_outline`, `screenshot`, `get_field`) instead of throwing `stale_authority` and discarding the call. A write during a takeover still throws; the flag never launders into write authority (the next write re-validates, fresh-read included). No new tool, endpoint, entitlement or persisted field.
+
+Ephemeral agent tabs (WS-U5, `FIELD-NOTES-12.md` §8): `workspace.json` stores an agent-opened tab only when the person kept it or took it back. The optional `retainedAgentTabIDs` field distinguishes these results from legacy unmarked agent tabs, which are still dropped at load. Retained results reopen under person control, or enter the archive when reopening tabs is disabled. Session identities, grants and agent ownership remain volatile.
+
+Tool count: 69
 
 `run` executes up to 50 existing catalogue calls in one round trip. It maps to `read:sidebar` —
 the weakest capability — and every step's own requirement (including the `file:`-destination
@@ -142,6 +162,13 @@ effect. A step failure stops the run and is reported in-band with the completed 
 envelope-time problems are denied and audited like any other call. One audit row and one
 activity pair cover the whole run — the audit digests the `steps` string, never step arguments
 in the clear; per-step audit rows are a later slice.
+
+`send_feedback` lets a session report friction in the MCP surface, the tooling or the browser. It
+maps to `ask:user` (the same reach as `report_activity`): a message out through the app, not page
+control and not a new browser authority. The stored `AgentFeedback` has no slot for a URL, title,
+selection or DOM; the only context it can add is the surface version and OS, and only when the caller
+passes `include_context`. It writes `agent-feedback.json` locally and sends nothing over the network;
+the envelope is `agentAuthored`, so the message is a claim rather than an observation.
 
 `read_table` reads one table's data rows and requires `read:page`, the same authority as
 `get_page_text` and `get_element_handles`: it observes the page and changes nothing. What it
@@ -222,6 +249,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `click_at`
 - `close_split`
 - `close_tab`
+- `close_tabs`
 - `element_at_point`
 - `fill`
 - `get_active_context`
@@ -267,6 +295,7 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `scroll_into_view`
 - `search_history`
 - `select_page_session`
+- `send_feedback`
 - `set_field`
 - `check`
 - `select_option`
@@ -278,6 +307,8 @@ are not retried automatically and are not claimed cancelled in the renderer.
 - `type_text`
 - `wait_for_load_state`
 - `wait_for_navigation`
+- `wait_for_content_quiet`
+- `wait_for_rows`
 - `wait_for_selector`
 
 ## Review checklist

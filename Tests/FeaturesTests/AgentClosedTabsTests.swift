@@ -55,8 +55,12 @@ struct AgentClosedTabsTests {
 
         #expect(controller.restoreAgentClosedTab(first, sessionID: "as_a"))
 
-        let agentSpace = try #require(controller.agentSpaceID)
-        #expect(controller.workspace.spaceContaining(item: first)?.id == agentSpace)
+        // The restore lands in the restoring session's own space (named by it), not the shared
+        // bootstrap space, and the other row's restore-ability is untouched.
+        let restoredSpace = try #require(controller.workspace.spaceContaining(item: first))
+        #expect(restoredSpace.title == "Agent")
+        let sharedSpace = try #require(controller.agentSpaceID)
+        #expect(restoredSpace.id != sharedSpace, "a session's restore lands in its own space")
         #expect(controller.closedAgentTabs(for: "as_a").map(\.id) == [second])
         #expect(!controller.workspace.archive.contains { $0.id == first },
                 "a restored tab must not also remain in the archive")

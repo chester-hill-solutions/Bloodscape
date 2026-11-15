@@ -133,6 +133,21 @@ public final class CooperationModel {
         if sharedTabs[itemID] != nil { sharedTabs[itemID]?.needsFreshRead = false }
     }
 
+    /// Tolerant observation for a read that completes under a **lease** (`FIELD-NOTES-12.md` §7).
+    ///
+    /// The throwing ``observed(_:context:url:)`` above makes a generation move mid-read into a
+    /// discarded call. A read is different: if authority moved while it waited, the returned
+    /// value carries `staleAuthority: true` and the data stays. This clears the fresh-read
+    /// requirement **only** when authority did not move — clearing it after a takeover would
+    /// launder a pre-takeover read into write authority, which is the exact escalation the
+    /// lease is careful not to grant.
+    public func observedLeased(_ itemID: SidebarItemID, context: AgentOperationContext, url: URL?) {
+        guard context.generation == generation, !isPaused,
+              let tab = sharedTabs[itemID], tab.control == .agent,
+              Self.origin(of: url) == tab.origin else { return }
+        sharedTabs[itemID]?.needsFreshRead = false
+    }
+
     public func snapshot(sessionID: String) -> CooperationSnapshot {
         CooperationSnapshot(isPaused: isPaused, sharedTabs: sharedTabs.values
             .filter { $0.sessionID == sessionID }

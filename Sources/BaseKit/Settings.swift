@@ -90,17 +90,17 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
     /// the right answer — those people have not seen this surface either.
     public var hasSeenWelcome: Bool = false
 
-    /// Whether profile storage (cookies, localStorage, sessions) survives a relaunch.
+    /// Whether session-only cookies in the ordinary profile survive a relaunch.
     ///
-    /// **On by default**, because a browser that forgets every login on quit is not a browser a
-    /// person can use daily. The engine reads this once at launch — CEF's profile storage is
-    /// process-global — so changing it takes effect on the next launch, which the settings overlay
+    /// **Off by default** as a privacy-preserving choice. Durable cookies and other profile storage
+    /// are unaffected. The engine reads this once at launch — CEF's profile configuration is
+    /// startup-only — so changing it takes effect on the next launch, which the settings overlay
     /// says plainly.
     ///
     /// It is a separate switch from a private space: a private space always uses an in-memory
     /// profile, so its cookies are gone whatever this says. This setting is about the *ordinary*
     /// profile.
-    public var persistSessionCookies: Bool = true
+    public var persistSessionCookies: Bool = false
 
     /// Whether the user asked for the DevTools (CDP) endpoint. **Off by default.** CDP is
     /// unauthenticated and cannot be made otherwise, so it is an explicit choice rather than
@@ -132,7 +132,7 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         additionalBlockedHosts: [String] = [],
         allowedHosts: [String] = [],
         restoreSessionOnLaunch: Bool = true,
-        persistSessionCookies: Bool = true,
+        persistSessionCookies: Bool = false,
         remoteDebuggingEnabled: Bool = false,
         agentHTTPEnabled: Bool = false,
         persistAgentSessions: Bool = false,
@@ -180,9 +180,9 @@ public struct BrowserSettings: Codable, Sendable, Equatable {
         additionalBlockedHosts = try container.decodeIfPresent([String].self, forKey: .additionalBlockedHosts) ?? []
         allowedHosts = try container.decodeIfPresent([String].self, forKey: .allowedHosts) ?? []
         restoreSessionOnLaunch = try container.decodeIfPresent(Bool.self, forKey: .restoreSessionOnLaunch) ?? true
-        // Defaults to **true** so a settings file written before this key existed starts persisting
-        // sessions, which is the daily-driver behaviour; `false` is the explicit opt-out.
-        persistSessionCookies = try container.decodeIfPresent(Bool.self, forKey: .persistSessionCookies) ?? true
+        // Older settings files that lack this key use the privacy-preserving off default. An
+        // explicitly saved value (including true) remains the person's persisted preference.
+        persistSessionCookies = try container.decodeIfPresent(Bool.self, forKey: .persistSessionCookies) ?? false
         // Without this line the property would keep its declaration default on every load and the
         // user's "on" would silently revert to "off" on the next save.
         remoteDebuggingEnabled = try container.decodeIfPresent(Bool.self, forKey: .remoteDebuggingEnabled) ?? false

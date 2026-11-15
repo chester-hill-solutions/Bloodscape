@@ -98,6 +98,26 @@ extension WindowRegistry: AgentActionPerforming {
         try requireController(for: itemID).agentCloseTab(itemID: itemID)
     }
 
+    /// Fan-out: a session can own tabs in more than one window, and each window's batch is its own.
+    /// A window with nothing matching contributes nothing; a refusal (paused, stale) is rethrown
+    /// only when no window closed anything, so a partial batch reports the partial success instead
+    /// of looking like nothing happened.
+    public func agentCloseTabs(filter: AgentTabCloseFilter, limit: Int) throws -> AgentClosedTabs {
+        var combined = AgentClosedTabs()
+        var firstError: Error?
+        for controller in controllers.values {
+            do {
+                let part = try controller.agentCloseTabs(filter: filter, limit: limit)
+                combined.closed += part.closed
+                combined.skipped += part.skipped
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if combined.closed.isEmpty, let firstError { throw firstError }
+        return combined
+    }
+
     public func agentSetPinned(itemID: SidebarItemID, pinned: Bool) throws {
         try requireController(for: itemID).agentSetPinned(itemID: itemID, pinned: pinned)
     }
@@ -528,6 +548,25 @@ extension WindowRegistry: AgentNavigationObserving {
         try await requireController(for: itemID, error: AgentWaitError.noSuchItem(itemID))
             .agentWaitForLoadState(itemID: itemID, state: state, timeout: timeout)
     }
+
+    public func agentWaitForContentQuiet(
+        itemID: SidebarItemID,
+        quiet: Duration,
+        timeout: Duration
+    ) async throws -> ContentQuietObservation {
+        try await requireController(for: itemID, error: AgentWaitError.noSuchItem(itemID))
+            .agentWaitForContentQuiet(itemID: itemID, quiet: quiet, timeout: timeout)
+    }
+
+    public func agentWaitForRows(
+        itemID: SidebarItemID,
+        selector: String,
+        minRows: Int,
+        timeout: Duration
+    ) async throws -> RowsObservation {
+        try await requireController(for: itemID, error: AgentWaitError.noSuchItem(itemID))
+            .agentWaitForRows(itemID: itemID, selector: selector, minRows: minRows, timeout: timeout)
+    }
 }
 
 // MARK: - Live tab observation
@@ -693,10 +732,33 @@ extension WindowRegistry: AgentPersonTurnHandling {
     }
 }
 
+// MARK: - Feedback
+
+extension WindowRegistry: AgentFeedbackRecording {
+    /// The registry is the app's `actionPerformer`, and feedback is product-level, so it answers
+    /// directly from the shared store instead of routing to a controller. No controller is needed:
+    /// this writes a report, not browser state.
+    @discardableResult
+    public func agentRecordFeedback(
+        sessionID: String,
+        profileID: EngineProfileID,
+        area: AgentFeedback.Area,
+        severity: AgentFeedback.Severity,
+        message: String,
+        tool: String?,
+        suggestion: String?,
+        environment: String?
+    ) throws -> AgentFeedback {
+        try feedbackStore.record(
+            sessionID: sessionID, profileID: profileID, area: area, severity: severity,
+            message: message, tool: tool, suggestion: suggestion, environment: environment
+        )
+    }
+}
+
 // MARK: - Work
 
 extension WindowRegistry: AgentWorkManaging {
-
     /// Work lives on the shared workspace, so any window can answer; the registry answers directly.
     public func agentListWork(sessionID: String) -> [WorkItem] {
         document.workspace.work(for: sessionID)

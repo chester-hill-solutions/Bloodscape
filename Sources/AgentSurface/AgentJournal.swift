@@ -498,8 +498,8 @@ enum JournalRedaction {
     /// entered, how many bytes, and where — never the characters. The person's own reading of the
     /// journal is not worth storing their password for.
     private static func isTextEntryValue(_ key: String, tool: String) -> Bool {
-        (key == "value" && (tool == "set_field" || tool == "fill"))
-            || (key == "text" && tool == "type_text")
+        (key == "value" && tool == "set_field")
+            || (key == "text" && (tool == "type_text" || tool == "fill"))
     }
 
     private static func isSecretKey(_ key: String) -> Bool {

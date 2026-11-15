@@ -62,6 +62,11 @@ public struct AuditEntry: Codable, Sendable, Equatable {
     /// itself — it is a correlation id, not a MAC — so a missing value is "written by an older
     /// build", never an accusation.
     public var callID: String?
+    /// CaMeL-lite (§12): true when a control argument equals a value this session
+    /// read from page content — a fact, not a judgement. Absent (the common case,
+    /// and every pre-field line) means not derived. Present `true` means the
+    /// page wrote the value the next call navigated to / requested with.
+    public var derivedFromPage: Bool?
     /// The selector a `set_field` call named, capped and stripped of control characters.
     ///
     /// A selector is caller-authored, not page-authored, so it is safe to keep verbatim within a
@@ -80,7 +85,8 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         initiator: Initiator = .agent,
         targetSelector: String? = nil,
         valueDigest: String? = nil,
-        callID: String? = nil
+        callID: String? = nil,
+        derivedFromPage: Bool? = nil
     ) {
         // Fractional seconds are truncated to the millisecond that the on-disk ISO-8601 form
         // actually carries. An entry that is *not* equal to itself after a round-trip is a
@@ -95,6 +101,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.targetSelector = targetSelector
         self.valueDigest = valueDigest
         self.callID = callID
+        self.derivedFromPage = derivedFromPage
     }
 
     // MARK: Digesting
@@ -160,6 +167,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         case targetSelector
         case valueDigest
         case callID = "call_id"
+        case derivedFromPage
     }
 
     public init(from decoder: Decoder) throws {
@@ -182,6 +190,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         self.targetSelector = try container.decodeIfPresent(String.self, forKey: .targetSelector)
         self.valueDigest = try container.decodeIfPresent(String.self, forKey: .valueDigest)
         self.callID = try container.decodeIfPresent(String.self, forKey: .callID)
+        self.derivedFromPage = try container.decodeIfPresent(Bool.self, forKey: .derivedFromPage)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -196,6 +205,7 @@ public struct AuditEntry: Codable, Sendable, Equatable {
         if let targetSelector { try container.encode(targetSelector, forKey: .targetSelector) }
         if let valueDigest { try container.encode(valueDigest, forKey: .valueDigest) }
         if let callID { try container.encode(callID, forKey: .callID) }
+        if derivedFromPage == true { try container.encode(true, forKey: .derivedFromPage) }
     }
 
     private static func formatISO8601(_ date: Date) -> String {

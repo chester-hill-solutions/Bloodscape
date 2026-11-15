@@ -138,4 +138,21 @@ final class OmniboxTests: XCTestCase {
         XCTAssertFalse(Omnibox.isSecure(URL(string: "data:text/html,hi")))
         XCTAssertFalse(Omnibox.isSecure(nil), "no address at all is not a secure one")
     }
+
+    // MARK: Suggestions
+
+    /// The omnibox suggestion list ranks the person's destinations (history + open tabs) with the
+    /// same ranking the quick-switch palette uses, so both surfaces agree.
+    func testSuggestRanksByRelevance() {
+        let entries = [
+            BrowserQuickSearchEntry(id: "a", title: "Alpha", url: URL(string: "https://alpha.example.com/")!, detail: "History", kind: .history),
+            BrowserQuickSearchEntry(id: "b", title: "Beta Blog", url: URL(string: "https://blog.example.org/beta")!, detail: "History", kind: .history),
+        ]
+        let results = Omnibox.suggest("beta", entries: entries)
+        XCTAssertEqual(results.map(\.id), ["b"])
+    }
+
+    func testSuggestReturnsEmptyForEmptyQuery() {
+        XCTAssertTrue(Omnibox.suggest("", entries: [BrowserQuickSearchEntry(id: "a", title: "Alpha", url: URL(string: "https://alpha.example.com/")!, detail: "History", kind: .history)]).isEmpty)
+    }
 }

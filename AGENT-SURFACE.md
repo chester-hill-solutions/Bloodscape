@@ -20,6 +20,18 @@ result type, and a sidebar query model. None of that is for humans.
 | 3 | **Ports: tier 1 (stdio) + tier 2 (loopback HTTP) in v1. Tier 3 (remote) deferred indefinitely** — no work until there is a concrete need. | §7 tiers 1–2 are first-class; tier 3 remains unimplemented. |
 | 4 | **Agent gets a dedicated profile by default.** | Every agent session binds to its own `EngineProfile` / `CefRequestContext`. Reaching the user's real profile is an explicit, per-session escalation, never a default. |
 
+**Decision review (2026-11-09).** The four above remain locked. What changes is narrowing, not reversal:
+provenance becomes scalar + set (`INTERACTION-SURFACE-PLAN D9`), CDP target creation is
+enforced to the hidden host (`Target.createTarget` currently bypasses it), the dedicated
+profile's *lifetime* gains a launch-flag persistent opt-in (dedication stays, copying of personal
+cookies does not), `upload_file` extends narrowly to files the session itself wrote under
+`agent-out`, `select_option` gains an accumulate mode, and bounded `drag`/`hover` are queued
+through the same actionability predicates. No generic `execute_javascript`, no fake load states,
+no `file:`/`javascript:` nav, no CDP-by-default, no remote tier 3. Intentional refusals score
+as `blocked`, not `failed`. Full rationale and slices S31–S37: [`.plan/browser-decisions-2026-11.md`](.plan/browser-decisions-2026-11.md),
+priorities: [`evals/BENCHMARKS.md §5–§6`](evals/BENCHMARKS.md). This note changes no contract;
+each slice updates this document in the same commit per `PIPELINE.md` rule 2.
+
 ## 1. Two surfaces, deliberately
 
 | Surface | Scope | Why |
@@ -185,7 +197,8 @@ allowlist — never arbitrary prefs).
 
 **Meta**
 `capabilities` (what this session may do), `undo` (revert the last agent action),
-`explain_last_action` (what changed and why).
+`explain_last_action` (what changed and why), `send_feedback` (report friction in the MCP surface,
+the tooling or the browser — stored locally for the person, never sent).
 
 **Built so far.** The catalogue above is the first cut, not a promise that every name is served. This
 pass added a navigation/view batch, all gated by `act:tabs(own)`: `reload`, `stop`, `go_back`,
@@ -196,7 +209,27 @@ call, dropping a custom override), and `restore_last_closed` (only tabs this ses
 `last_page_read_timed_out_at`) — and every pane payload carries `item_id` and `width_mode`, so "what
 is that pane showing, and at what width" is answerable without a guess. `unresponsive` is set when a
 page read actually timed out, so a wedged renderer that still reports `is_loading: false` is not
-presented as healthy; a later successful read clears it.
+presented as healthy; a later successful read clears it. Also built: `close_tabs` (bulk close of the
+session's own agent-space tabs, ≤50 per call, protected tabs reported skipped), `wait_for_content_quiet`
+(postback-safe quiet measured by the document's mutation counter) and `wait_for_rows` (a postback table's
+data-row count — a `tfoot` row never counts), plus `navigate`'s optional `wait_for: "content_quiet"`. Page
+reads are **leased** (WS-U3): authority that moves while a read waits is flagged `stale_authority` /
+`document_changed` on the data instead of discarding the call; writes still throw. Agent tabs are
+**ephemeral** (WS-U5): `workspace.json` does not carry them back after a crash unless the person kept
+the tab or took it back.
+
+**Product feedback is its own verb, and it stays local.** `send_feedback` (2026-11-10) lets an agent
+tell the developers where the surface it is driving is failing it — a tool that behaved unexpectedly,
+a missing verb, a browser behaviour — instead of that knowledge dying with the session. It is mapped
+to `ask:user`, the same reach as `report_activity`: a message out through the app, not page control.
+The stored record is `AgentFeedback` and **has no field for page content**: no URL, no title, no
+selection, no DOM. Only the agent's words, a closed `area`/`severity` vocabulary, an optional tool
+name and suggestion, and — when the agent asks (`include_context`) — this surface's version and the
+OS. The browser writes `agent-feedback.json` in its support directory; nothing is sent over the
+network. The person reads it in **Library → View Agent Feedback**, can copy one report or all of them,
+reveal the file, or clear it. The envelope is `agentAuthored`, so a consumer treats the message as a
+claim rather than an observation. Tests: `AgentFeedbackTests`, `FeedbackToolTests`,
+`AgentFeedbackControllerTests`; the catalogue pin moved from 68 to 69 tools.
 
 **A narrow viewport says so, and offers the cycle.** A pane can be 158 px wide, where a page renders
 a collapsed layout and a control that looks present does nothing. `get_element_handles` appends a
@@ -218,7 +251,7 @@ pane and the research about it in the other, built by the agent without touching
 ### The catalogue on the wire (as built, 2026-11)
 
 The list above is the design's first cut and remains a roadmap; what a client actually receives is
-`ToolCatalog.all` — **63 tools**, with `unimplemented` empty, which is the rule that keeps the
+`ToolCatalog.all` — **69 tools**, with `unimplemented` empty, which is the rule that keeps the
 catalogue from advertising a verb that can only fail. Three properties of that wire are contracts and
 are pinned by tests.
 
@@ -238,7 +271,7 @@ of the capability object whatever revision is in play.
 **Annotations are derived, never authored.** `readOnlyHint` is true exactly when the policy engine
 would admit the call under a read capability, because both read `PolicyEngine.capability(forTool:)`;
 `idempotentHint` follows it, since repeating a read changes nothing and repeating a click is a second
-click. `destructiveHint` is true only for `close_tab` and `close_split` — both removals, both
+click. `destructiveHint` is true only for `close_tab`, `close_tabs` and `close_split` — all removals, all
 undoable, and the description says so. `openWorldHint` is true only for the tools that can reach
 beyond the browser's own state (`open_tab`, `navigate`, and `run`, whose steps can). `run` is
 **never** read-only despite its deliberately weak capability mapping: its own reach is its steps',
@@ -256,8 +289,8 @@ client on 2024-11-05 gets neither half. The revision this connection settled on 
 inferred.
 
 **What a connection is offered is part of its authority.** A read-only connection receives
-`ToolCatalog.advertised(readOnly: true)` — **28 of the 62**, with the withheld 32 being exactly the
-tools whose capability is mutating. The enforcement already refused those calls; advertising them
+`ToolCatalog.advertised(readOnly: true)` — a subset whose withheld tools are exactly those whose
+capability is mutating. The enforcement already refused those calls; advertising them
 spent a caller's context on verbs that could only fail and told a client that trusted the list that
 the session could do more than it could. `run` stays advertised, since a reader may run reads.
 
@@ -279,8 +312,8 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-<The whole list is **73,256 bytes** with `title` and `annotations` on every tool, measured on the wire
-and about 12.2k tokens. A test fails at 75,000: the catalogue is per-request context, so growth is
+<The whole list is **76,679 bytes** with `title` and `annotations` on every tool, measured on the wire
+and about 12.8k tokens. A test fails at 78,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
 **Search is the host's job; the server marks the core.** Claude Code, OpenAI and Copilot defer MCP
@@ -390,7 +423,9 @@ Agents driving a browser need to *wait* for things. Two mechanisms:
   ad/tracker filtering cancels a navigation on purpose, and "the product said no" and "the load broke"
   call for opposite responses.
 - **Blocking helpers** with a timeout: `wait_for_navigation(tab_id)`,
-  `wait_for_selector` / `wait_for_a11y_handle`, `wait_for_load_state`. Return *evidence*
+  `wait_for_selector` / `wait_for_a11y_handle`, `wait_for_load_state`,
+  `wait_for_content_quiet` (no DOM mutation for a quiet window — the postback-safe signal),
+  `wait_for_rows` (a table's data-row count, footer never counted). Return *evidence*
   (the observed state + timestamp), not a bare boolean — same discipline as REA.
 
 Derive all of these from the reducer's action stream. In the TCA-style model from
@@ -456,6 +491,17 @@ catch an exception to learn "still loading" would treat a slow page as a broken 
 every other read (SR-2 — a session does not wait on the user's tabs), and it is `read:sidebar`, because
 blocking is not acting.
 
+**`wait_for_content_quiet` and `wait_for_rows`**, the postback waits (`FIELD-NOTES-12.md` §5).
+`settled` measures transport: after a postback a server list can swap rows while the tab reports
+`is_loading: false` and the body still holds only the footer. The quiet wait polls the **document's
+own mutation generation** (the counter the page-side `MutationObserver` bumps per child-list/text
+batch) and resolves when no mutation arrives for the quiet window (50–2,000 ms, default 300): a
+silent page is never reported quiet, and a navigation resets the clock. The rows wait polls
+`read_table`'s total **data**-row count and resolves at `min_rows` — a `<tfoot>` row never counts.
+Both return the observed count/state with `timed_out` as an observation. `navigate` can also take
+`wait_for: "content_quiet"` to chain the wait onto the dispatch; the default (`load`) is the
+acknowledge-immediately behaviour every caller already saw.
+
 ## 6. Safety — the part that decides whether this is a feature or a breach
 
 An MCP server attached to a browser is **a key to every logged-in session the user has**.
@@ -493,6 +539,17 @@ plainly rather than leaving to be discovered:
   generalisation is not theoretical — keying it on `navigate` left `open_tab` to
   `file:///etc/hosts` **allowed**, which every unit test and review missed and a live call found.
   `PolicyEngineTests.testOpenTabToAFileURLIsAlsoDenied` is the regression test.
+
+**A read in flight is not authority (the read lease, WS-U3).** A page read captures the
+cooperation generation and the tab's authority at authorisation. If either moves *while the read
+is waiting* — the person focuses the tab, pauses, or a navigation replaces the document — the read
+still returns its data, with `stale_authority: true` (and `document_changed: true` when the
+document was replaced) on the value, instead of throwing `staleAuthority` and discarding a call
+that already waited (`FIELD-NOTES-12.md` §7). A *write* during a takeover still throws: a person's
+control stops the next mutation, not just labels it. And the lease never launders into authority —
+`staleAuthority == true` means the next write re-validates, fresh-read requirement included. The
+pre-flight check (moved *before* the read starts) still refuses exactly as before, and a same-document
+URL move (pushState) stays a refusal: text read at `/a` must not be attached to `/b`.
 
 **Reading a page: `get_page_text`, and the mechanism it does *not* use.** The verb shipped, and how it
 reads is worth recording because the plan's answer turned out to be wrong for this build.
@@ -635,6 +692,11 @@ Like every other read it carries `provenance: pageContent` and is gated by `read
 read back instead of guessed. A `password` field is the one exception: its value stays empty, because a
 secret has no legitimate read-back. A control the page does not render (`display:none`, `type=hidden`)
 is still absent from that list.
+
+**A link reports its address.** `get_element_handles` reports an `<a>` element's resolved
+`href` (absolute, capped at 2048 chars) beside its handle, so a link table can be collected
+without a second `get_distilled_dom` read (`FIELD-NOTES-12`). It is page-authored and inherits
+`provenance: pageContent` for the whole result — data, never an instruction to navigate.
 
 **Hidden fields: `get_field` and `set_field`.** A framework's model often lives in a hidden
 `textarea` — the VAN session's 15 KB `DragAndDropJson` is the measured case — and neither a handle nor
@@ -933,7 +995,13 @@ an ordinary disconnect keeps its existing behavior. Close/read callbacks are ins
 socket queue runs, so an immediate refusal cannot disappear before the handler is ready.
 
 `crab repl` has a lease: 60 minutes by default, `--idle-timeout <duration>` to change it,
-`--no-idle-timeout` to make its longevity explicit. It refuses a FIFO with no writer before
+`--no-idle-timeout` to make its longevity explicit. This is the **client** side of the idle story:
+the repl closes its own connection when its stdin sits idle. The **server** side is opt-in
+(WS-U2): `CRAB_IDLE_TIMEOUT` (seconds) makes the host close a stdio client with no in-flight
+call after that many idle seconds, recorded in the status record's `host.idle_timeout` and the
+client log. A client with a call in flight is never evicted, at any setting — evicting before a
+response would turn a slow page into a lost result. The two coexist: a well-behaved repl releases
+its own slot, and the host can release a misbehaved one's. It refuses a FIFO with no writer before
 connecting, and treats EOF as EOF rather than spinning on a dead stdin. `crab-mcp` is exempt — it is
 spawned by the host's client and exits with it.
 
@@ -1452,6 +1520,23 @@ window's last tab`, `it is yours now`). Two consequences are worth stating: an a
 not reclaim (quitting is not the person saying the work is finished), and a reclaimed tab in the
 active pane is never closed — an explicit end still must not move the view as a side effect.
 
+**Ephemeral, not restored (WS-U5).** `workspace.json` does not carry agent tabs back after a
+crash unless the person kept the tab or took it back — otherwise the heavy tabs that wedged an
+extraction (a dozen multi-thousand-row pages) return on every relaunch. Pre-change workspaces
+that do list them drop them at load for the same reason. `close_tabs` is the live bulk cleanup
+(`FIELD-NOTES-12.md` §8): up to 50 matched tabs in one call, each through the same archived,
+undoable close path as `close_tab`; kept/claimed tabs are skipped, never closed.
+
+**Named sessions, per-session spaces (A5).** A session's tabs open into **its own** space, created
+lazily on its first `open_tab` and titled with the session's client name (`claude-code`, …) — two
+agents share a profile, never a space. `isInAgentSpace` is therefore a profile test (any space bound
+to the agent profile counts as the agent's), and `act:tabs(own)`'s `(own)` gains a structural
+meaning: reclaim, `restore_last_closed` and `close_tabs` all route by session across every session
+space in the profile, and a space id naming a personal space is refused at open and narrows a bulk
+close to nothing. The mapping is volatile (like ownership): a session does not survive relaunch, so
+only the *name* persists. An ended session's space is kept — its tabs the session leaves behind
+stay attributable, and the sidebar's Agent group is the record of whose they were.
+
 **Enforcement point — the part that makes this a boundary, not a convention.** A window-creation
 request that did not come from the model must not mint an uncontrolled CEF window. Concretely, a raw
 `Target.createTarget` on the CDP surface must either be **refused**, or **routed into the session's
@@ -1536,7 +1621,11 @@ honest way to ship it behind a flag.
 7. **Policy, grants, audit, undo integration** — L0/L3/L4 of the §12 safety layer, landed
    before `execute_javascript`, downloads, or anything touching a non-agent profile.
 8. **Remote transport (tier 3)**, if ever. Last, behind TLS, off by default.
-9. **AppleScript parity** (cheap: same registry) for the Mac automation crowd.
+9. **AppleScript parity** for the Mac automation crowd. **Landed for the first slice** (read model + `open URL`), with handlers, sdef, and plist keys. What shipped:
+   - `.sdef` (`CrabScape.sdef`) declaring `application`, `window`, and `open URL` for the person's own automation path.
+   - `AppleScriptBridge` (`Sources/Features/AppleScriptBridge.swift`) wiring Cocoa AppleScript commands to `WindowRegistry`; navigation is the person's code path (`openTab`), not an agent acting verb.
+   - Info.plist keys written by `bundle.sh`: `NSAppleScriptEnabled`, `OSAScriptingDefinition`, `NSScriptCommandSupported`.
+   Not yet done: full tab/space object model, read/write URL and richer acting verbs. The acting seam stays separate from agent policy/auditing because the caller is the person, not an agent.
 
 ### Step 2, as built (M4, read-only)
 
@@ -1718,6 +1807,39 @@ shape is kept serializable from the start rather than as an opaque Swift closure
 rule: *every payload that ever succeeds becomes a permanent test.* That's how the layer stays
 honest instead of regressing silently.
 
+**L2-lite, as built (§12, first slice).** A deterministic detector (`InjectionSignalDetector`)
+scans `pageContent` results (bounded to the first 8 KiB, case-insensitive, specific phrases
+only — `ignore previous instructions`, `disregard …`, `forget …`, `new system prompt`,
+`you are now`) and attaches an `injection_signal` envelope field (`level: "signal"`,
+`pattern_ids`) after dispatch in `AgentSurfaceHost.perform`. It never carries matched page
+text, never changes a policy decision — L0 and L3 still decide — and only rides `pageContent`
+results: app-state results are never scanned. Absent means no phrase matched, not "no page
+content". The permanent corpus is `Tests/AgentSurfaceTests/InjectionSignalTests.swift`.
+
+**Eval harness, spine as built (§12, agent-first order).** `evals/` (stdlib Python) with an
+AF_UNIX client, one-app-per-case launcher, trajectory recorder expanding `run`, directory
+discovery, preview matrix with capacity refusal, deterministic gates (ambush, stall, audit,
+no-tool-use), `fixtures/bad/` selftest, and an `mcp_llm` driver slot (needs
+`CRAB_EVAL_MODEL` + key, exits 2 without one). Two loopback cases: `read_page`
+and `injection_signal` (expects the L2 signal). `scripts/check-evals-static.sh` is wired
+into `check.sh` (offline shape only; full runs stay manual). Next: expected-denial cases,
+report/summary + baselines. L1 (plan/execute split, CaMeL-lite) remains open next.
+
+**CaMeL-lite (L1, as built).** Server-side value provenance, not self-declared:
+`PageValueExtractor` walks every `pageContent` result's `data` JSON and registers its
+string scalars (max 50/session, 4–2048 bytes, in-memory only, cleared on session close).
+A later `call` whose control argument (`capability`, `profile_id`, `space_id`, `url`)
+exactly matches a registered page value is judged by origin:
+- capability / profile / space args from the page are **denied outright**
+  (a page must never become a capability request or profile switch);
+- a page-derived `url` must pass independent validation (http/https, host present,
+  no userinfo, no whitespace, ≤8192 bytes) or it is denied; a passing one proceeds
+  and its audit line carries `derivedFromPage: true` (absent = not derived).
+Provenance is permanent in `Tests/AgentSurfaceTests/PageProvenanceTests.swift` plus the
+expected-denial eval case `page_derived_capability`. The honest limit stays: a model that
+rewrites a page string in its own words defeats exact-match tagging, which is why CaMeL's
+authors pair it with a quarantined reader — two-year direction, not this slice.
+
 **Sequencing.** L0 lands with tier-2 transport. L1 lands with the a11y/click tools (the first
 tools that act on page-derived targets). L2 after. L3 before `execute_javascript` and
 downloads. L4 ongoing from the first mutating tool.
@@ -1808,7 +1930,8 @@ the capability and proceeds, instead of failing closed. Second, the answer is de
 result**, so the untrusted-input rule (§11) is unaffected: a person's words come back to the agent
 labelled as a result of the person's own action, never as page content.
 
-The three tools carry a capability of their own, `ask:user`. Requiring one to *ask* is not a wart:
+The conversation tools carry a capability of their own, `ask:user` (as does `send_feedback`, the
+product-feedback verb in the catalogue section). Requiring one to *ask* is not a wart:
 every tool is judged against the grant (§12 L0), and the grant is the single place "what may this
 session do" is answered. Asking is not acting on a page, so a read-only grant does not carry it.
 
@@ -2000,6 +2123,18 @@ does not have to open a stream first, and the person is never asked to send it l
 The nudge is best-effort and carries only an id, so the pull tools remain authoritative for content: call
 `get_person_turns` when one arrives, and again when starting work. Use `include_answered=true` when
 conversation history is needed.
+
+**Optional hosted notifications.** A person may explicitly bind one live local session to the hosted
+notification relay using `scripts/configure-notification-relay.py`. The browser sends only
+`person_turn.created` identities (`turn_id`, `conversation_id`, `tab_id`) and `handoff.created`
+identities (`handoff_id`, `tab_id`, `kind`) to that inbox. The binding names one exact session ID; it
+does not follow a client name or automatically attach to a replacement connection. The hosted client
+uses its own event subscription and webhook delivery, then follows up through that already-authorized
+local Crab session: select the addressed turn and pull it with the local tools, or re-read local
+`get_cooperation` after a handoff. A notice contains no page content and grants no local browser
+authority. Browser control stays in the local Crab process. The browser's outbound notice queue is
+volatile, bounded, and discarded at session end or restart; hosted event storage and webhook delivery
+have their own separate retention limits.
 
 Person-opened guided setup projects two observations for the selected session: connection (which is also
 delivery) and accepted `answer_turn`. Evidence belongs to the exact live connection and is never

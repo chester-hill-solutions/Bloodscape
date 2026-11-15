@@ -49,6 +49,9 @@ final class AgentSessionRegistry: @unchecked Sendable {
     /// visibility rule stays "opened at initialize" — while `close` still clears both, so an approval
     /// can never outlive the connection it was given for.
     private var approvals: [String: Set<SessionGrant.Capability>] = [:]
+    /// CaMeL-lite (§12): page values each session has read, keyed like approvals.
+    /// In-memory only, bounded per session, cleared on `close` — never persisted.
+    private var pageValues: [String: Set<String>] = [:]
 
     /// A session id that is stable for a connection and unguessable, so one session cannot name
     /// another's approvals. Prefixed `as_` (agent session) so it is recognisable and cannot collide
@@ -81,6 +84,7 @@ final class AgentSessionRegistry: @unchecked Sendable {
     func close(id: String) -> Session? {
         lock.lock(); defer { lock.unlock() }
         approvals.removeValue(forKey: id)
+        pageValues.removeValue(forKey: id)
         return records.removeValue(forKey: id)
     }
 
@@ -98,6 +102,32 @@ final class AgentSessionRegistry: @unchecked Sendable {
     func approvedCapabilities(for id: String) -> Set<SessionGrant.Capability> {
         lock.lock(); defer { lock.unlock() }
         return approvals[id] ?? []
+    }
+
+    /// Record page values read from `pageContent` results for one session,
+    /// capped at `maxValues` entries (newest kept). Clearing happens on close.
+    func recordPageValues(_ values: Set<String>, for id: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard !values.isEmpty else { return }
+        var set = pageValues[id, default: []]
+        set.formUnion(values)
+        pageValues[id] = Set(set.prefix(PageValueExtractor.maxValues))
+    }
+
+    /// Whether `value` appeared in this session's page reads.
+    func isDerived(_ value: String, for id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pageValues[id]?.contains(value) == true
+    }
+
+    /// The derived values across these argument keys, for the CaMeL-lite check.
+    func derivedKeys(in arguments: [String: String], for id: String, keys: [String]) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        guard let values = pageValues[id] else { return [] }
+        return keys.filter { key in
+            guard let value = arguments[key] else { return false }
+            return values.contains(value)
+        }
     }
 
     func isOpen(_ id: String) -> Bool {

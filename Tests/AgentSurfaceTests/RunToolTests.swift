@@ -456,6 +456,8 @@ struct RunToolTests {
         "get_dialog": ["tab_id": "si_1"], "get_surfaces": ["tab_id": "si_1"],
         "list_frames": ["tab_id": "si_1"], "element_at_point": ["tab_id": "si_1", "x": "1", "y": "1"],
         "wait_for_selector": ["tab_id": "si_1", "selector": "#a"],
+        "wait_for_content_quiet": ["tab_id": "si_1"],
+        "wait_for_rows": ["tab_id": "si_1", "selector": "#a"],
         // page actions
         "click": ["tab_id": "si_1", "handle": "eh_1"],
         "type_text": ["tab_id": "si_1", "handle": "eh_1", "text": "x"],
@@ -474,7 +476,7 @@ struct RunToolTests {
         // tab verbs
         "open_tab": [:], "open_split": ["tab_id": "si_1"], "close_split": ["tab_id": "si_1"],
         "navigate": ["tab_id": "si_1", "url": "https://example.com/"],
-        "close_tab": ["tab_id": "si_1"], "pin_tab": ["tab_id": "si_1", "pinned": "true"],
+        "close_tab": ["tab_id": "si_1"], "close_tabs": ["url_prefix": "https://example.com/"], "pin_tab": ["tab_id": "si_1", "pinned": "true"],
         "move_tab": ["tab_id": "si_1", "to": "pinned"], "reload": ["tab_id": "si_1"],
         "stop": ["tab_id": "si_1"], "go_back": ["tab_id": "si_1"], "go_forward": ["tab_id": "si_1"],
         "set_zoom": ["tab_id": "si_1", "level": "1"],
@@ -485,6 +487,7 @@ struct RunToolTests {
         "ask_user": ["question": "Proceed?"],
         "request_permission": ["capability": "read:page", "reason": "to read the page"],
         "report_activity": ["status": "Working"],
+        "send_feedback": ["message": "The cursor jumps after a re-render", "area": "mcp"],
         // cooperation, work and page-session tools
         "get_cooperation": [:], "list_work": [:], "get_journal": [:],
         "submit_work": ["title": "Findings", "summary": "Three links checked."],
@@ -522,7 +525,7 @@ struct RunToolTests {
             Set(stepTools) == Set(happyPathArguments.keys),
             "the happy-path table must cover every step tool, or the enumeration silently skips one"
         )
-        #expect(stepTools.count == 64, "the whole catalogue, minus run itself, is enumerated")
+        #expect(stepTools.count == 68, "the whole catalogue, minus run itself, is enumerated")
 
         for name in stepTools {
             let arguments = try #require(happyPathArguments[name])

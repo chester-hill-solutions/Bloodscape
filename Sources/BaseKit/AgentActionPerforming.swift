@@ -55,6 +55,17 @@ public protocol AgentActionPerforming: AnyObject {
     /// close needs no confirmation prompt: §12's L3 is for the irreversible, and this is not.
     func agentCloseTab(itemID: SidebarItemID) throws
 
+    /// Closes every tab matching `filter` in the caller's own agent space, up to `limit`.
+    ///
+    /// The bulk form of `agentCloseTab` (`FIELD-NOTES-12.md` §8): a job that opened a dozen heavy
+    /// tabs can close them in one call instead of one `close_tab` per tab. Each close goes through
+    /// the same `closePane` path a single close takes, so the last-pane rule, archiving and the
+    /// `restore_last_closed` stack apply per tab. A tab the person kept (`kept`) or took back
+    /// (`claimedByPerson`) is never bulk-closed, and a tab owned by another session is skipped
+    /// rather than failing the batch. The matching + authority judgement happens in the owning
+    /// controller, because only it can see live titles, addresses and authority together.
+    func agentCloseTabs(filter: AgentTabCloseFilter, limit: Int) throws -> AgentClosedTabs
+
     /// Sets pinned state explicitly.
     ///
     /// **Idempotent, unlike the menu's Pin/Unpin toggle** — and the asymmetry is deliberate. A person
@@ -160,7 +171,59 @@ public struct AgentClosedSplit: Sendable, Equatable {
     }
 }
 
+/// Which tabs `agentCloseTabs` closes: every set field must match (AND).
+///
+/// At least one field is non-nil — enforced by the catalogue, not here — so a bare `close_tabs`
+/// with no filter cannot empty the agent's space by accident. Matching is against the tab's
+/// live address and title where a browser exists, falling back to the model's stored values,
+/// exactly as `get_tab` reports them.
+public struct AgentTabCloseFilter: Sendable, Equatable {
+    /// Only tabs whose address starts with this string.
+    public var urlPrefix: String?
+    /// Only tabs whose title contains this string (case-insensitive).
+    public var titleContains: String?
+    /// Only tabs in this space. The agent's own space is the usual value; a person's space is
+    /// refused by the controller's `isInAgentSpace` rule, exactly as `agentCloseTab` refuses it.
+    public var spaceID: SpaceID?
+
+    public init(urlPrefix: String? = nil, titleContains: String? = nil, spaceID: SpaceID? = nil) {
+        self.urlPrefix = urlPrefix
+        self.titleContains = titleContains
+        self.spaceID = spaceID
+    }
+
+    public var isEmpty: Bool {
+        urlPrefix == nil && titleContains == nil && spaceID == nil
+    }
+}
+
+/// The result of a bulk close: what closed, and what matched but was deliberately left alone.
+///
+/// `skipped` is not an error — it names the tabs the filter matched but the authority rules
+/// protected (kept, claimed by the person, owned by another session, the on-screen pane, or the
+/// last pane of the space on screen). Reporting the ids rather than a count is what lets a
+/// caller retry exactly those instead of ignoring the difference.
+public struct AgentClosedTabs: Sendable, Equatable {
+    /// Tabs actually closed, in the order they were closed (top of the `restore_last_closed` stack last).
+    public var closed: [SidebarItemID]
+    /// Tabs the filter matched but the batch left alone, and why not.
+    public var skipped: [SidebarItemID]
+
+    public init(closed: [SidebarItemID] = [], skipped: [SidebarItemID] = []) {
+        self.closed = closed
+        self.skipped = skipped
+    }
+}
+
 public extension AgentActionPerforming {
+    /// Default: a backend that can close one tab can close many, by closing them one at a time.
+    /// A test double that only records `agentCloseTab` inherits the bulk behaviour rather than
+    /// having to implement it; a throwing single close fails the batch the same way it fails the
+    /// single call. Controllers override this so matching and authority are judged in one place.
+    func agentCloseTabs(filter: AgentTabCloseFilter, limit: Int) throws -> AgentClosedTabs {
+        throw AgentActionError.closeTabsUnsupported
+    }
+
     /// Default: this backend cannot rearrange panes. A test double that only needs the tab verbs says
     /// so rather than implementing a lie.
     func agentOpenSplit(itemID: SidebarItemID, url: URL?) throws -> AgentSplitResult {
@@ -218,6 +281,8 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
     case restoreFailed
     /// This backend cannot split or close panes (the default on the seam's test doubles).
     case splitUnsupported
+    /// This backend cannot close tabs in bulk (the default on the seam's test doubles).
+    case closeTabsUnsupported
 
     public var description: String {
         switch self {
@@ -251,6 +316,8 @@ public enum AgentActionError: Error, Equatable, Sendable, CustomStringConvertibl
             "The tab could not be placed back into this session's space."
         case .splitUnsupported:
             "This browser cannot split or close panes."
+        case .closeTabsUnsupported:
+            "This browser cannot close tabs in bulk. Close them with close_tab instead."
         }
     }
 }

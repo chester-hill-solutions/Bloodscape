@@ -1,13 +1,14 @@
 answer_turn
 ask_user
 cancel_surface
-check
 capabilities
+check
 click
 click_at
-cycle_pane_width
 close_split
 close_tab
+close_tabs
+cycle_pane_width
 element_at_point
 fill
 fill_secret
@@ -53,6 +54,7 @@ scroll_into_view
 search_history
 select_option
 select_page_session
+send_feedback
 set_field
 set_pane_width
 set_zoom
@@ -60,6 +62,8 @@ stop
 submit_work
 type_text
 upload_file
+wait_for_content_quiet
 wait_for_load_state
 wait_for_navigation
+wait_for_rows
 wait_for_selector

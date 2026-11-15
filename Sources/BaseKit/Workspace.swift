@@ -26,13 +26,17 @@ public struct Workspace: Sendable, Codable, Equatable {
     public var windows: [Window]
     public var archive: [ArchivedItem]
     public var workItems: [WorkItem]
+    /// Tabs the person chose to retain in agent spaces. Session identities and agent control
+    /// never persist; restored retained tabs belong to the person until explicitly handed back.
+    public var retainedAgentTabIDs: Set<SidebarItemID>
 
     public init(profiles: [Profile] = [], windows: [Window] = [], archive: [ArchivedItem] = [],
-                workItems: [WorkItem] = []) {
+                workItems: [WorkItem] = [], retainedAgentTabIDs: Set<SidebarItemID> = []) {
         self.profiles = profiles
         self.windows = windows
         self.archive = archive
         self.workItems = workItems
+        self.retainedAgentTabIDs = retainedAgentTabIDs
     }
 
     // MARK: Lookup
@@ -287,15 +291,19 @@ public struct Workspace: Sendable, Codable, Equatable {
         windows = try container.decode([Window].self, forKey: .windows)
         archive = try container.decodeIfPresent([ArchivedItem].self, forKey: .archive) ?? []
         workItems = try container.decodeIfPresent([WorkItem].self, forKey: .workItems) ?? []
+        retainedAgentTabIDs = try container.decodeIfPresent(Set<SidebarItemID>.self, forKey: .retainedAgentTabIDs) ?? []
     }
 
-    private enum CodingKeys: String, CodingKey { case profiles, windows, archive, workItems }
+    private enum CodingKeys: String, CodingKey { case profiles, windows, archive, workItems, retainedAgentTabIDs }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(profiles, forKey: .profiles)
         try container.encode(windows, forKey: .windows)
         try container.encode(archive, forKey: .archive)
+        if !retainedAgentTabIDs.isEmpty {
+            try container.encode(retainedAgentTabIDs.sorted { $0.rawValue < $1.rawValue }, forKey: .retainedAgentTabIDs)
+        }
         // Private results never leave memory, including when a caller saves Workspace directly.
         let privateProfileIDs = Set(profiles.filter { $0.isIncognito && !$0.isAgentProfile }.map(\.id))
         let durableWork = workItems.filter { item in

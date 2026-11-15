@@ -130,6 +130,23 @@ struct AgentJournalTests {
         #expect(text.contains("redacted 7 bytes"), "and how much was entered")
     }
 
+    @Test("filled text is never journalled, including refused calls")
+    func filledTextIsNotStored() throws {
+        let dir = directory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let journal = AgentJournal(directory: dir)
+        for outcome in [AuditEntry.Outcome.allowed, .denied] {
+            try journal.record(entry(tool: "fill", arguments: ["handle": "eh_1", "text": "private draft 🦀"],
+                                     outcome: outcome))
+        }
+        let text = try stored(journal)
+        #expect(!text.contains("private draft"))
+        let records = journal.entries(sessionID: "as_test").entries
+        #expect(records.count == 2)
+        #expect(records.allSatisfy { $0.arguments["text"] == "[redacted 18 bytes]" })
+        #expect(records.allSatisfy { $0.arguments["handle"] == "eh_1" })
+    }
+
     @Test("a written field value is removed by key, not inspected")
     func redactsWrittenValues() throws {
         let dir = directory()

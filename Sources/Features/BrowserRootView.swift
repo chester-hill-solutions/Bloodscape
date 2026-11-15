@@ -106,6 +106,24 @@ public struct BrowserRootView: View {
                     .padding(.top, 56)
             }
 
+            if controller.isBookmarksPresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isBookmarksPresented = false }
+
+                BookmarksView(controller: controller)
+                    .padding(.top, 56)
+            }
+
+            if controller.isAgentFeedbackPresented {
+                Color.black.opacity(0.12)
+                    .ignoresSafeArea()
+                    .onTapGesture { controller.isAgentFeedbackPresented = false }
+
+                AgentFeedbackView(controller: controller)
+                    .padding(.top, 56)
+            }
+
             if controller.isDownloadsPresented {
                 Color.black.opacity(0.12)
                     .ignoresSafeArea()
@@ -561,9 +579,16 @@ public struct BrowserRootView: View {
         }
         // A failed load previously left CEF's own error page and a small red triangle in the status
         // bar, so the reason was one glance away from where the person was looking. Aborts do not
-        // reach here at all — see `headline(for:)`.
-        .overlay(alignment: .bottom) {
-            if let failure = live.failure { failureBanner(failure, itemID: pane.itemID) }
+        // reach here at all — see `failureBanner`'s replacement below. The designed error surface
+        // covers the pane so the engine's raw failure display never shows through.
+        .overlay {
+            if let failure = live.failure {
+                ErrorPageView(
+                    failure: failure,
+                    onRetry: { controller.reload(itemID: pane.itemID) },
+                    onBack: live.canGoBack ? { controller.goBack(itemID: pane.itemID) } : nil
+                )
+            }
         }
         // An app-owned target identifies the last action; it never implies current control. Keep
         // the existing visibility/clear rules and exact point, fitting only the label to the visible
@@ -631,34 +656,9 @@ public struct BrowserRootView: View {
         }
     }
 
-    private func failureBanner(_ failure: EngineLoadFailure, itemID: SidebarItemID) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(headline(for: failure))
-                    .font(.callout)
-                Text(failure.url)
-                    .font(.caption)
-                    .foregroundStyle(ChromeColors.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 12)
-            Button("Try Again") { controller.reload(itemID: itemID) }
-                .buttonStyle(.borderless)
-        }
-        .padding(10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
-        .padding(12)
-    }
-
-    /// Aborts never reach this banner: `engineTab(_:didFail:)` drops `ERR_ABORTED`, because it means
-    /// *we* stopped the load (a pane re-host, a newer navigation) rather than the page failing.
-    private func headline(for failure: EngineLoadFailure) -> String {
-        failure.message.isEmpty ? "This page could not be loaded" : failure.message
-    }
+    /// Aborts never reach the error surface: `engineTab(_:didFail:)` drops `ERR_ABORTED`, because it
+    /// means *we* stopped the load (a pane re-host, a newer navigation) rather than the page failing.
+    /// The designed page lives in `ErrorPageView`.
 
     /// The small action bar a selection raises — with **no AI in it**: copy, search, and (only when
     /// the text is an address) open. Three actions, each one a thing a person could have done

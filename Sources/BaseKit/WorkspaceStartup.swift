@@ -55,6 +55,38 @@ public struct WorkspaceStartup: Sendable {
             if workspace.profiles.isEmpty { workspace.profiles = bootstrap.profiles }
             workspace.windows = bootstrap.windows
         }
+        // Legacy agent tabs have no retention marker and remain ephemeral. Only an explicit
+        // person retention decision survives; no previous session receives authority at startup.
+        let agentProfileIDs = Set(workspace.profiles.filter(\.isAgentProfile).map(\.id))
+        let agentTabIDs = Set(workspace.windows.flatMap(\.spaces)
+            .filter { agentProfileIDs.contains($0.profileID) }
+            .flatMap(\.allItems).filter { $0.kind == .tab }.map(\.id))
+        let retainedIDs = workspace.retainedAgentTabIDs.intersection(agentTabIDs)
+        workspace.retainedAgentTabIDs = retainedIDs
+        if !agentProfileIDs.isEmpty {
+            for windowIndex in workspace.windows.indices {
+                for spaceIndex in workspace.windows[windowIndex].spaces.indices
+                    where agentProfileIDs.contains(workspace.windows[windowIndex].spaces[spaceIndex].profileID) {
+                    var space = workspace.windows[windowIndex].spaces[spaceIndex]
+                    let ephemeral = { (item: SidebarItem) -> Bool in
+                        if case .tab = item.content { return !retainedIDs.contains(item.id) }
+                        return false
+                    }
+                    space.topApps.removeAll(where: ephemeral)
+                    space.pinned.removeAll(where: ephemeral)
+                    space.unpinned.removeAll(where: ephemeral)
+                    let remainingIDs = Set(space.allItems.map(\.id))
+                    space.content = space.content.filter { remainingIDs.contains($0.itemID) }
+                    space.folders = space.folders.map { folder in
+                        var folder = folder
+                        folder.itemIDs = folder.itemIDs.filter(remainingIDs.contains)
+                        return folder
+                    }
+                    workspace.windows[windowIndex].spaces[spaceIndex] = space
+                }
+            }
+        }
+        workspace.retainedAgentTabIDs.formIntersection(workspace.allItems.map(\.id))
         guard !restoringTabs else { return Self(workspace: workspace, store: store, isFreshStart: false) }
 
         // Keep saved work, profiles, space organization, favorites, pins and closed-tab history.
@@ -63,10 +95,13 @@ public struct WorkspaceStartup: Sendable {
         for windowIndex in workspace.windows.indices {
             for spaceIndex in workspace.windows[windowIndex].spaces.indices {
                 let space = workspace.windows[windowIndex].spaces[spaceIndex]
-                let isPrivate = workspace.profile(space.profileID).map { $0.isIncognito && !$0.isAgentProfile } ?? true
+                // Retained agent results are durable even when reopening tabs is disabled.
+                let isPrivate = workspace.profile(space.profileID).map {
+                    ($0.isIncognito && !$0.isAgentProfile) || $0.isAgentProfile
+                } ?? true
                 let openTabs = space.unpinned.filter { if case .tab = $0.content { true } else { false } }
-                if !isPrivate {
-                    for item in openTabs where archived.insert(item.id).inserted { workspace.archive.append(ArchivedItem(item: item)) }
+                for item in openTabs where !isPrivate || retainedIDs.contains(item.id) {
+                    if archived.insert(item.id).inserted { workspace.archive.append(ArchivedItem(item: item)) }
                 }
                 workspace.windows[windowIndex].spaces[spaceIndex].unpinned.removeAll { if case .tab = $0.content { true } else { false } }
                 workspace.windows[windowIndex].spaces[spaceIndex].content = []
@@ -78,6 +113,7 @@ public struct WorkspaceStartup: Sendable {
                 _ = workspace.openTab(url: nil, in: space.id)
             }
         }
+        workspace.retainedAgentTabIDs.formIntersection(workspace.allItems.map(\.id))
         return Self(workspace: workspace, store: store, isFreshStart: true,
                     notice: "Started with a fresh tab. Saved work, pins and archived tabs are preserved.")
     }

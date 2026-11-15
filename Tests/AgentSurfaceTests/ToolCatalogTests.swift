@@ -64,8 +64,8 @@ final class ToolCatalogTests: XCTestCase {
         "get_dialog", "get_surfaces", "get_field",
         "list_frames",
         "element_at_point",
-        "wait_for_selector",
-        "click", "type_text", "open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
+        "wait_for_selector", "wait_for_content_quiet", "wait_for_rows",
+        "click", "type_text", "open_tab", "open_split", "close_split", "navigate", "close_tab", "close_tabs", "pin_tab", "move_tab",
         "reload", "stop", "go_back", "go_forward", "set_zoom", "set_pane_width", "cycle_pane_width",
         "restore_last_closed",
         "ask_user", "request_permission", "report_activity",
@@ -89,6 +89,8 @@ final class ToolCatalogTests: XCTestCase {
         "list_frames": ["tab_id": "si_1", "max_frames": "32"],
         "element_at_point": ["tab_id": "si_1", "x": "100", "y": "100"],
         "wait_for_selector": ["tab_id": "si_1", "selector": "#go", "timeout_ms": "5000"],
+        "wait_for_content_quiet": ["tab_id": "si_1", "quiet_ms": "300", "timeout_ms": "5000"],
+        "wait_for_rows": ["tab_id": "si_1", "selector": "#grid", "min_rows": "10", "timeout_ms": "5000"],
         "click": ["tab_id": "si_1", "handle": "eh_1", "click_count": "1"],
         "type_text": ["tab_id": "si_1", "handle": "eh_1", "text": "hello"],
         "open_tab": ["url": "https://example.com", "space_id": "sp_1"],
@@ -96,6 +98,7 @@ final class ToolCatalogTests: XCTestCase {
         "close_split": ["tab_id": "si_1"],
         "navigate": ["tab_id": "si_1", "url": "https://example.com"],
         "close_tab": ["tab_id": "si_1"],
+        "close_tabs": ["url_prefix": "https://example.com", "limit": "10"],
         "pin_tab": ["tab_id": "si_1", "pinned": "true"],
         "move_tab": ["tab_id": "si_1", "to": "pinned"],
         "reload": ["tab_id": "si_1", "ignore_cache": "true"],
@@ -349,7 +352,7 @@ final class ToolCatalogTests: XCTestCase {
         )
         for name in ToolCatalog.unimplemented {
             XCTAssertTrue(
-                (ToolCatalog.readOnly + ToolCatalog.acting + ToolCatalog.cooperation + ToolCatalog.pageActions + ToolCatalog.personTurns).contains { $0.name == name },
+                (ToolCatalog.readOnly + ToolCatalog.acting + ToolCatalog.cooperation + ToolCatalog.pageActions + ToolCatalog.personTurns + ToolCatalog.feedback).contains { $0.name == name },
                 "\(name) is in `unimplemented` but is not a declared tool — a typo would silently serve nothing"
             )
         }
@@ -360,14 +363,14 @@ final class ToolCatalogTests: XCTestCase {
     func testAllIsReadOnlyThenActingAndReadOnlyStaysReadOnly() {
         XCTAssertEqual(
             ToolCatalog.all.map(\.name),
-            (ToolCatalog.readOnly + ToolCatalog.acting + ToolCatalog.cooperation + ToolCatalog.pageActions + ToolCatalog.personTurns)
+            (ToolCatalog.readOnly + ToolCatalog.acting + ToolCatalog.cooperation + ToolCatalog.pageActions + ToolCatalog.personTurns + ToolCatalog.feedback)
                 .map(\.name)
                 .filter { !ToolCatalog.unimplemented.contains($0) },
             "all is the concatenation the server serves, in read-only-then-acting order, minus what is declared but not served"
         )
         XCTAssertEqual(
             ToolCatalog.all.count,
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count + ToolCatalog.cooperation.count + ToolCatalog.pageActions.count + ToolCatalog.personTurns.count - ToolCatalog.unimplemented.count,
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count + ToolCatalog.cooperation.count + ToolCatalog.pageActions.count + ToolCatalog.personTurns.count + ToolCatalog.feedback.count - ToolCatalog.unimplemented.count,
             "a duplicated name would appear twice in tools/list"
         )
         XCTAssertEqual(
@@ -386,12 +389,12 @@ final class ToolCatalogTests: XCTestCase {
     /// number a change to the surface must move deliberately rather than by accident.
     func testExposingThePaneStructureAddedNoTool() {
         XCTAssertEqual(
-            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 47,
-            "47 core tools are declared (12 read-only + 35 acting, including the run executor, read_table, grep_page and the console read)"
+            ToolCatalog.readOnly.count + ToolCatalog.acting.count, 50,
+            "50 core tools are declared (12 read-only + 38 acting, including the run executor, read_table, grep_page, the console read, close_tabs and the postback waits)"
         )
         XCTAssertEqual(
-            ToolCatalog.all.count, 65,
-            "65 tools are served; the run executor, read_table, grep_page, get_console, upload_file, cycle_pane_width, scroll_into_view and check are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
+            ToolCatalog.all.count, 69,
+            "69 tools are served; the run executor, read_table, grep_page, get_console, upload_file, cycle_pane_width, scroll_into_view, check, close_tabs and the postback waits are deliberate additions — one envelope over the existing catalogue, granting no authority its steps do not each carry, one row-aware page read under read:page, and one literal page search that runs page-side"
         )
         XCTAssertTrue(ToolCatalog.unimplemented.isEmpty, "no tool is withheld any more")
         XCTAssertTrue(ToolCatalog.all.contains { $0.name == "type_text" }, "type_text is served, and must stay so")
@@ -439,6 +442,7 @@ final class ToolCatalogTests: XCTestCase {
             "close_split": ["tab_id"],
             "navigate": ["tab_id", "url"],
             "close_tab": ["tab_id"],
+            "close_tabs": [],
             "pin_tab": ["tab_id", "pinned"],
             "move_tab": ["tab_id", "to"],
             "reload": ["tab_id"],
@@ -463,6 +467,8 @@ final class ToolCatalogTests: XCTestCase {
             "list_frames": ["tab_id"],
             "element_at_point": ["tab_id", "x", "y"],
             "wait_for_selector": ["tab_id", "selector"],
+            "wait_for_content_quiet": ["tab_id"],
+            "wait_for_rows": ["tab_id", "selector"],
             "click": ["tab_id", "handle"],
             "type_text": ["tab_id", "handle", "text"],
             "ask_user": ["question"],
@@ -494,14 +500,14 @@ final class ToolCatalogTests: XCTestCase {
             PolicyEngine.capability(forTool: descriptor.name) == .actTabsOwn
         }
         XCTAssertEqual(
-            mutating.count, 15,
-            "this filter must actually find the fifteen tab-model verbs, or it proves nothing"
+            mutating.count, 16,
+            "this filter must actually find the sixteen tab-model verbs, or it proves nothing"
         )
         XCTAssertEqual(
             mutating.filter(\.returnsPageContent).map(\.name), [],
             "a verb that changes a tab reports that it did, not what the page says"
         )
-        for name in ["open_tab", "open_split", "close_split", "navigate", "close_tab", "pin_tab", "move_tab",
+        for name in ["open_tab", "open_split", "close_split", "navigate", "close_tab", "close_tabs", "pin_tab", "move_tab",
                      "reload", "stop", "go_back", "go_forward", "set_zoom",
                      "set_pane_width", "cycle_pane_width", "restore_last_closed"] {
             let descriptor = try actingDescriptor(name)
@@ -1108,7 +1114,7 @@ final class ToolCatalogTests: XCTestCase {
     func testNavigateAcceptsAnAddressAndATabID() {
         XCTAssertEqual(
             ToolCatalog.validate("navigate", arguments: ["tab_id": " tb_7 ", "url": " https://example.com/path "]),
-            .success(["tab_id": "tb_7", "url": "https://example.com/path"])
+            .success(["tab_id": "tb_7", "url": "https://example.com/path", "wait_for": "load"])
         )
     }
 

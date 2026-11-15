@@ -35,15 +35,29 @@ public struct AgentStatus: Codable, Sendable, Equatable {
         /// discovery file, so a snapshot from a dead launch is not mistaken for the live one.
         public var pid: Int32
         public var startedAt: Date
+        /// The idle lease (WS-U2) in seconds, `0` when off. A reader seeing a host close clients
+        /// can tell whether the launch asked for eviction rather than guessing. Optional on
+        /// decode: an older record has no such key, and must still decode (`AgentStatusTests`
+        /// pins that shape).
+        public var idleTimeout: TimeInterval
 
-        public init(pid: Int32, startedAt: Date) {
+        public init(pid: Int32, startedAt: Date, idleTimeout: TimeInterval = 0) {
             self.pid = pid
             self.startedAt = startedAt
+            self.idleTimeout = idleTimeout
         }
 
         enum CodingKeys: String, CodingKey {
             case pid
             case startedAt = "started_at"
+            case idleTimeout = "idle_timeout"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.pid = try container.decode(Int32.self, forKey: .pid)
+            self.startedAt = try container.decode(Date.self, forKey: .startedAt)
+            self.idleTimeout = try container.decodeIfPresent(TimeInterval.self, forKey: .idleTimeout) ?? 0
         }
     }
 

@@ -51,8 +51,9 @@ for key in sorted(entitlements):
 
 # The product files this build persists. Smoke/test artifacts are deliberately excluded.
 persisted = [
-    "workspace.json", "history.json", "downloads.json", "settings.json",
+    "workspace.json", "bookmarks.json", "history.json", "downloads.json", "settings.json",
     "conversations.json", "page-sessions.json", "command-usage.json",
+    "agent-feedback.json",
     "audit.jsonl", "journal/", "agent-status.json", "agent-surface.json",
     "crash-reports", "session.json", "collected.json",
 ]

@@ -169,6 +169,14 @@ public final class BrowserController {
     /// same paths (`perform`, `dismissTopmostOverlay`, the Escape monitor) rather than a fourth way.
     public var isShortcutsPresented = false { didSet { if oldValue != isShortcutsPresented { personEditorIntentGeneration &+= 1 } } }
     public var historyQuery = ""
+    /// The Bookmarks panel and its query. A person-owned library, like History: the agent surface
+    /// reads a profile-scoped form of the store, never this view state.
+    public var isBookmarksPresented = false { didSet { if oldValue != isBookmarksPresented { personEditorIntentGeneration &+= 1 } } }
+    public var bookmarksQuery = ""
+    /// The panel that shows what connected agents told us about the product. Local-only data: the
+    /// tool writes it here, and nobody sends it anywhere without the person copying it out.
+    public var isAgentFeedbackPresented = false { didSet { if oldValue != isAgentFeedbackPresented { personEditorIntentGeneration &+= 1 } } }
+    public var agentFeedbackQuery = ""
     /// The import overlay and its dry run. `importProfiles` is scanned once when the overlay opens;
     /// `importPreview` is the plan the person is looking at, never the thing already written.
     public var isImportPresented = false { didSet { if oldValue != isImportPresented { personEditorIntentGeneration &+= 1 } } }
@@ -269,6 +277,9 @@ public final class BrowserController {
     /// provider, so a strong reference back would be a retain *cycle* rather than a second owner.
     /// The surface going away while the window stays open is the state `agentStatus` describes.
     public weak var agentSurface: (any AgentSurfaceControlling)?
+    /// The local inbox seam implemented by the same surface when present. Kept separate from the
+    /// broader controls protocol so feature tests and future notice publishers can remain focused.
+    @ObservationIgnored weak var agentHandoffSender: (any AgentHandoffSending)?
 
     /// The last state the surface reported, as a value, so the UI cannot render a listener that is
     /// being switched off underneath it.
@@ -298,6 +309,7 @@ public final class BrowserController {
 
     public func attachAgentSurface(_ surface: any AgentSurfaceControlling) {
         agentSurface = surface
+        agentHandoffSender = surface as? any AgentHandoffSending
         // The surface reports from its own queues; the UI is main-actor state.
         surface.onStatusChange = { [weak self] in
             Task { @MainActor in self?.refreshAgentStatus() }
@@ -454,6 +466,13 @@ public final class BrowserController {
     /// derived from `cooperation.sharedTabs`, which owns the origin and fresh-read state.
     private var tabAuthorities: [SidebarItemID: TabAuthority] = [:]
 
+    /// Session id → the space that session's tabs land in, per window (§8: named sessions).
+    ///
+    /// Volatile, like tab authority: a session does not survive relaunch, so a persisted mapping
+    /// would name a session that can never return. The **name** is what persists (the space's
+    /// title), which is what makes a session's tabs legible in the sidebar.
+    private var agentSessionSpaces: [String: SpaceID] = [:]
+
     /// The **one** reader of a tab's ownership (`#8`).
     ///
     /// Stored states win over the lent view: `keepAgentTab` and `takeOverTab` mark an agent-space tab
@@ -471,7 +490,10 @@ public final class BrowserController {
                 handbackNote: shared.handbackNote
             ))
         }
-        return TabAuthority(state: isInAgentSpace(itemID) ? .unclaimed : .personal)
+        if isInAgentSpace(itemID) {
+            return TabAuthority(state: workspace.retainedAgentTabIDs.contains(itemID) ? .kept(sessionID: nil) : .unclaimed)
+        }
+        return TabAuthority(state: .personal)
     }
 
     private func setAuthority(
@@ -483,10 +505,16 @@ public final class BrowserController {
         } else {
             tabAuthorities[itemID] = TabAuthority(state: state, handbackNote: note)
         }
+        let wasRetained = workspace.retainedAgentTabIDs.contains(itemID)
+        let retained = isInAgentSpace(itemID) && TabAuthority(state: state).survivesSessionEnd
+        if retained { workspace.retainedAgentTabIDs.insert(itemID) }
+        else { workspace.retainedAgentTabIDs.remove(itemID) }
+        if wasRetained != retained { persist() }
     }
 
     private func clearAuthority(for itemID: SidebarItemID) {
         tabAuthorities[itemID] = nil
+        if workspace.retainedAgentTabIDs.remove(itemID) != nil { persist() }
     }
 
     /// Whether an agent currently controls this tab in a way that permits acting.
@@ -515,6 +543,10 @@ public final class BrowserController {
     /// controllers really share one source rather than two equal copies.
     public let historyStore: SharedHistory
     public let downloadsStore: SharedDownloads
+    /// The one bookmark list for every window — same sharing rule as ``historyStore``.
+    public let bookmarksStore: SharedBookmarks
+    /// The one agent-feedback log for every window — same sharing rule as ``historyStore``.
+    public let feedbackStore: SharedFeedback
 
     /// The one page-session router and one saved-conversation archive for every window.
     ///
@@ -522,6 +554,19 @@ public final class BrowserController {
     /// registry adopts these two from it in `register(_:)` and hands them to every later window.
     public let sharedPageSessions: SharedPageSessions
     public let sharedConversations: SharedConversations
+
+    /// The person's bookmark list. A computed view over ``bookmarksStore`` so every window writes
+    /// to, and observes, one value.
+    public private(set) var bookmarks: BookmarkStore {
+        get { bookmarksStore.store }
+        set { bookmarksStore.replace(newValue) }
+    }
+
+    /// Reports agents filed about the product. A computed view over ``feedbackStore``.
+    public private(set) var feedback: AgentFeedbackStore {
+        get { feedbackStore.store }
+        set { feedbackStore.replace(newValue) }
+    }
 
     /// The person's visit log. A computed view over ``historyStore`` so every window writes to, and
     /// observes, one value; the private setter is what lets `history.record(…)` write back without
@@ -552,6 +597,16 @@ public final class BrowserController {
     /// reporter that does not exist and a new event site cannot forget the nil check.
     private func report(_ event: AgentEvent) {
         eventReporter?.agentEvent(event)
+    }
+
+    /// Reports only to the session already named by this successful state transition. This notice
+    /// carries no authority; the recipient rereads get_cooperation for current policy state.
+    private func reportHandoff(to sessionID: String?, tabID: SidebarItemID,
+                               kind: AgentHandoff.Kind) {
+        guard let sessionID,
+              agentActivity.sessions.contains(where: { $0.id == sessionID }),
+              let sender = agentHandoffSender else { return }
+        sender.handoffOccurred(AgentHandoff(targetSessionID: sessionID, tabID: tabID, kind: kind))
     }
 
     // MARK: The agent cursor (§8)
@@ -748,6 +803,85 @@ public final class BrowserController {
         navigateActive(to: entry.url)
     }
 
+    /// Bookmarks matching the current query, newest first.
+    public var bookmarkResults: [Bookmark] {
+        bookmarks.search(bookmarksQuery, limit: 200)
+    }
+
+    /// Whether the page the active pane is showing is already saved.
+    public var isActivePageBookmarked: Bool {
+        guard let url = activeItem?.url else { return false }
+        return bookmarks.contains(url)
+    }
+
+    /// Saves or unsaves the active page — what ⌘D and the star do.
+    ///
+    /// The title comes from the live page when it has one, because that is what the person will
+    /// recognise in the list; the address is the identity. A tab is never moved or closed: unlike the
+    /// Favourites tier, a bookmark outlives the tab (HANDOVER §F).
+    public func toggleBookmarkForActiveTab() {
+        guard let item = activeItem, let url = item.url, BookmarkStore.isBookmarkable(url) else {
+            note("Nothing to bookmark")
+            return
+        }
+        if bookmarks.contains(url) {
+            bookmarks.remove(url: url)
+            persistBookmarks()
+            note("Bookmark removed")
+        } else {
+            let title = displayTitle(for: item)
+            bookmarks.add(url, title: title, profileID: workspace.spaceContaining(item: item.id)?.profileID)
+            persistBookmarks()
+            note("Bookmarked")
+        }
+    }
+
+    /// Removes one bookmark by URL from the panel.
+    public func removeBookmark(_ bookmark: Bookmark) {
+        guard bookmarks.remove(id: bookmark.id) else { return }
+        persistBookmarks()
+        note("Bookmark removed")
+    }
+
+    /// Opens a bookmark in the active pane and closes the panel.
+    public func openBookmark(_ bookmark: Bookmark) {
+        isBookmarksPresented = false
+        navigateActive(to: bookmark.url)
+    }
+
+    private func persistBookmarks() {
+        do {
+            try bookmarks.save()
+        } catch {
+            note("Could not save bookmarks: \(error)")
+        }
+    }
+
+    /// Agent feedback matching the panel's query, newest first.
+    public var agentFeedbackResults: [AgentFeedback] {
+        feedback.search(agentFeedbackQuery, limit: 200)
+    }
+
+    /// Drops one report. The file is rewritten so a dismissal survives a relaunch.
+    public func removeAgentFeedback(_ entry: AgentFeedback) {
+        guard feedback.remove(id: entry.id) else { return }
+        persistFeedback()
+    }
+
+    public func clearAgentFeedback() {
+        feedback.removeAll()
+        persistFeedback()
+        note("Agent feedback cleared")
+    }
+
+    private func persistFeedback() {
+        do {
+            try feedback.save()
+        } catch {
+            note("Could not save agent feedback: \(error)")
+        }
+    }
+
     public func clearHistory() {
         history.removeAll()
         do {
@@ -930,7 +1064,11 @@ public final class BrowserController {
         sharedDownloads: SharedDownloads? = nil,
         sharedSettings: SharedSettings? = nil,
         sharedPageSessions: SharedPageSessions? = nil,
-        sharedConversations: SharedConversations? = nil
+        sharedConversations: SharedConversations? = nil,
+        bookmarks: BookmarkStore? = nil,
+        sharedBookmarks: SharedBookmarks? = nil,
+        feedback: AgentFeedbackStore? = nil,
+        sharedFeedback: SharedFeedback? = nil
     ) {
         self.engine = engine
         self.document = document
@@ -942,6 +1080,10 @@ public final class BrowserController {
         self.settingsStore = sharedSettings ?? SharedSettings(store: settings)
         self.historyStore = sharedHistory
             ?? SharedHistory(history ?? HistoryStore(fileURL: URL(fileURLWithPath: "/dev/null")))
+        self.bookmarksStore = sharedBookmarks
+            ?? SharedBookmarks(bookmarks ?? BookmarkStore(fileURL: URL(fileURLWithPath: "/dev/null")))
+        self.feedbackStore = sharedFeedback
+            ?? SharedFeedback(feedback ?? AgentFeedbackStore(fileURL: URL(fileURLWithPath: "/dev/null")))
         self.downloadsStore = sharedDownloads
             ?? SharedDownloads(downloads ?? DownloadStore(fileURL: URL(fileURLWithPath: "/dev/null")))
         // One model across every window: there is one agent surface, so there is one session
@@ -991,7 +1133,11 @@ public final class BrowserController {
         sharedDownloads: SharedDownloads? = nil,
         sharedSettings: SharedSettings? = nil,
         sharedPageSessions: SharedPageSessions? = nil,
-        sharedConversations: SharedConversations? = nil
+        sharedConversations: SharedConversations? = nil,
+        bookmarks: BookmarkStore? = nil,
+        sharedBookmarks: SharedBookmarks? = nil,
+        feedback: AgentFeedbackStore? = nil,
+        sharedFeedback: SharedFeedback? = nil
     ) {
         self.init(
             engine: engine, document: WorkspaceDocument(workspace), windowID: windowID,
@@ -1000,7 +1146,9 @@ public final class BrowserController {
             pageSessionStore: pageSessionStore, diagnostics: diagnostics, agentActivity: agentActivity,
             sharedHistory: sharedHistory, sharedDownloads: sharedDownloads,
             sharedSettings: sharedSettings, sharedPageSessions: sharedPageSessions,
-            sharedConversations: sharedConversations
+            sharedConversations: sharedConversations,
+            bookmarks: bookmarks, sharedBookmarks: sharedBookmarks,
+            feedback: feedback, sharedFeedback: sharedFeedback
         )
     }
 
@@ -1025,7 +1173,7 @@ public final class BrowserController {
 
         if origin == .engine,
            let itemID,
-           workspace.spaceContaining(item: itemID)?.id == agentSpaceID {
+           isInAgentSpace(itemID) {
             return
         }
 
@@ -1347,7 +1495,8 @@ public final class BrowserController {
         // Modal chrome lies over the native page's rectangle. Its clicks are person UI actions,
         // not page input, so closing the sharing panel must not immediately undo the handoff.
         guard !isPalettePresented, !isQuickSwitchPresented,
-              !isSettingsPresented, !isHistoryPresented, !isDownloadsPresented,
+              !isSettingsPresented, !isHistoryPresented, !isBookmarksPresented,
+              !isAgentFeedbackPresented, !isDownloadsPresented,
               !isArchivePresented, !isShortcutsPresented, !isUpdatePresented else { return }
 
         for pane in panes {
@@ -1512,6 +1661,12 @@ public final class BrowserController {
         }
     }
 
+    /// The person's own Go Back, addressed by item — what the error page and the toolbar both call.
+    /// No agent authority is involved: this is the same `tab.goBack()` the menu performs.
+    public func goBack(itemID: SidebarItemID) {
+        tabsByItem[itemID]?.goBack()
+    }
+
     /// Stops an item's load. Never creates a browser: there is nothing to stop in one that does not
     /// exist, and creating one purely to stop it would be absurd.
     public func stopLoading(itemID: SidebarItemID) {
@@ -1569,6 +1724,19 @@ public final class BrowserController {
         guard isOmniboxEditing else { return }
         isOmniboxEditing = false
         revertOmnibox()
+        omniboxBlurRequest += 1
+    }
+
+    /// Marks the field as clean after the person's own code path wrote it (a chosen suggestion,
+    /// a typed submission). Same rule as ``submitOmnibox``: the last write is the last thing the
+    /// controller did, so the next automatic refresh is allowed to follow.
+    public func markOmniboxClean(_ text: String) {
+        lastProgrammaticOmniboxWrite = text
+    }
+
+    /// Asks the view to blur the field. Bumped rather than set, for the same ask-don't-own
+    /// reason as ``omniboxFocusRequest``.
+    public func requestOmniboxBlur() {
         omniboxBlurRequest += 1
     }
 
@@ -1891,6 +2059,17 @@ public final class BrowserController {
         case "cmd.viewHistory":
             historyQuery = ""
             isHistoryPresented = true
+
+        case "cmd.addBookmark":
+            toggleBookmarkForActiveTab()
+
+        case "cmd.viewBookmarks":
+            bookmarksQuery = ""
+            isBookmarksPresented = true
+
+        case "cmd.viewAgentFeedback":
+            agentFeedbackQuery = ""
+            isAgentFeedbackPresented = true
 
         case "cmd.importFromBrowser":
             beginBrowserImport()
@@ -2963,11 +3142,15 @@ public final class BrowserController {
 
     /// The workspace as it may be written to disk: **little windows and private spaces are dropped**.
     ///
+    /// The workspace as it is written to disk (FIELD-NOTES-12 §8, WS-U5).
+    ///
     /// A private space's whole promise is that its URLs do not survive the session, and the
-    /// workspace file is exactly where they would survive. The agent's space is incognito too, but
-    /// it is not private — it is a visible surface whose tabs are meant to be restored — so it is
-    /// kept. Removing a space can leave the window's `activeSpaceID` naming it, so the persisted
-    /// copy re-points at the first space that remains.
+    /// workspace file is exactly where they would survive. The agent's space is incognito too,
+    /// and its tabs are **ephemeral**: an agent-opened tab is not written unless the person kept
+    /// it or took it back. Otherwise the workspace file restores exactly the heavy tabs that
+    /// wedged the app — after every crash. The agent's space itself still persists (a fresh
+    /// launch creates it, and the group header needs a space to count), just not the tabs it
+    /// held at the last save.
     ///
     /// A little window is dropped for a different reason: it is a peek, not a place. Restoring one at
     /// launch would turn "throwaway" into "surprise window", and a person who quit with a peek open
@@ -2975,6 +3158,34 @@ public final class BrowserController {
     private var persistableWorkspace: Workspace {
         var copy = workspace
         copy.windows.removeAll { $0.mode == .little }
+
+        if let agentProfileID = workspace.agentProfileID {
+            // Retention is shared workspace data: saving from another window must not depend
+            // on that window having this controller's volatile ownership entries.
+            let durableIDs = workspace.retainedAgentTabIDs
+            for wi in copy.windows.indices {
+                for si in copy.windows[wi].spaces.indices where copy.windows[wi].spaces[si].profileID == agentProfileID {
+                    var space = copy.windows[wi].spaces[si]
+                    let keep = { (item: SidebarItem) -> Bool in
+                        guard case .tab = item.content else { return true }
+                        return durableIDs.contains(item.id)
+                    }
+                    space.topApps = space.topApps.filter(keep)
+                    space.pinned = space.pinned.filter(keep)
+                    space.unpinned = space.unpinned.filter(keep)
+                    let remainingIDs = Set(space.allItems.map(\.id))
+                    space.content = space.content.filter { remainingIDs.contains($0.itemID) }
+                    space.folders = space.folders.map { folder in
+                        var folder = folder
+                        folder.itemIDs = folder.itemIDs.filter(remainingIDs.contains)
+                        return folder
+                    }
+                    copy.windows[wi].spaces[si] = space
+                }
+            }
+        }
+
+        copy.retainedAgentTabIDs.formIntersection(copy.allItems.map(\.id))
 
         let privateProfileIDs = Set(
             workspace.profiles
@@ -3147,12 +3358,16 @@ extension BrowserController {
             return
         }
         do {
+            let previousShare = cooperation.sharedTabs[itemID]
             try cooperation.share(itemID: itemID, sessionID: sessionID, profileID: profile, url: url, goal: goal)
             // The lent record is the authority now; a local claim or keep would mask it.
             clearAuthority(for: itemID)
             tabsByItem[itemID]?.endProgrammaticInput()
             ensureTab(for: itemID)
             cooperationMessage = "This tab is shared. The agent must read it before making changes."
+            if previousShare != cooperation.sharedTabs[itemID] {
+                reportHandoff(to: sessionID, tabID: itemID, kind: .shared)
+            }
         } catch { cooperationMessage = String(describing: error) }
     }
 
@@ -3185,6 +3400,8 @@ extension BrowserController {
     }
 
     public func takeOverTab(_ itemID: SidebarItemID) {
+        let previous = tabAuthority(for: itemID)
+        let recipient = previous.controllingSessionID
         pendingTakeoverItemID = nil
         tabsByItem[itemID]?.endProgrammaticInput()
         cooperation.takeOver(itemID)
@@ -3195,6 +3412,10 @@ extension BrowserController {
             setAuthority(.claimedByPerson(sessionID: owner), for: itemID)
         }
         clearAgentCursor()
+        let current = tabAuthority(for: itemID)
+        if previous.isAgentHeld && !current.isAgentHeld && previous != current {
+            reportHandoff(to: recipient, tabID: itemID, kind: .takenOver)
+        }
     }
 
     public func resumeSharedTab(_ itemID: SidebarItemID) {
@@ -3213,6 +3434,7 @@ extension BrowserController {
             return
         }
         do {
+            let wasPersonHeld = shared.control == .person
             let bounded = CooperationModel.boundedNote(note)
             try cooperation.resume(itemID, url: live(itemID).url ?? item(itemID)?.url, note: bounded)
             // The agent gets it back: any local claim or keep must stop masking the share.
@@ -3221,10 +3443,14 @@ extension BrowserController {
             cooperationMessage = bounded.isEmpty
                 ? "Handed back. The agent must read your latest changes first."
                 : "Handed back with your note. The agent must read your latest changes first."
+            if wasPersonHeld, cooperation.sharedTabs[itemID]?.control == .agent {
+                reportHandoff(to: shared.sessionID, tabID: itemID, kind: .resumed)
+            }
         } catch { cooperationMessage = String(describing: error) }
     }
 
     public func stopSharingTab(_ itemID: SidebarItemID) {
+        let previousShare = cooperation.sharedTabs[itemID]
         pendingTakeoverItemID = nil
         tabsByItem[itemID]?.endProgrammaticInput()
         if isInAgentSpace(itemID) {
@@ -3232,6 +3458,9 @@ extension BrowserController {
         }
         cooperation.revoke(itemID)
         clearAgentCursor()
+        if previousShare != nil, cooperation.sharedTabs[itemID] == nil {
+            reportHandoff(to: previousShare?.sessionID, tabID: itemID, kind: .revoked)
+        }
     }
 
     /// Agent-space tabs the person has taken control of, in sidebar order.
@@ -3268,7 +3497,8 @@ extension BrowserController {
     public func handAgentTabBack(_ itemID: SidebarItemID, note: String) {
         guard isInAgentSpace(itemID), cooperation.sharedTabs[itemID] == nil else { return }
         let bounded = CooperationModel.boundedNote(note)
-        let owner = tabAuthority(for: itemID).sessionID
+        let previousAuthority = tabAuthority(for: itemID)
+        let owner = previousAuthority.sessionID
         tabsByItem[itemID]?.endProgrammaticInput()
         // The agent acted on a page the person may have changed, so its next operation starts from a
         // clean session rather than an attribution it inherited from before the takeover.
@@ -3278,6 +3508,10 @@ extension BrowserController {
         answerPendingHandbackRequest(itemID: itemID, sessionID: owner, note: bounded)
         clearAgentCursor()
         cooperationMessage = bounded.isEmpty ? "Handed back to the agent." : "Handed back with your note."
+        if case .claimedByPerson = previousAuthority.state,
+           tabAuthority(for: itemID).state == .unclaimed {
+            reportHandoff(to: owner, tabID: itemID, kind: .returned)
+        }
     }
 
     /// The pane-header control's view of one tab: who to hand it to, and whether an agent is waiting.
@@ -3352,7 +3586,7 @@ extension BrowserController {
         // generation, and `resumeSharedTab` clears this state if the person hands it back.
         setAuthority(.kept(sessionID: nil), for: itemID)
         cooperation.takeOver(itemID)
-        cooperationMessage = "Tab kept. It will stay when the agent disconnects."
+        cooperationMessage = "Tab kept. It will stay after disconnecting or restarting."
     }
 
     public func personInteracted(with itemID: SidebarItemID) {
@@ -3429,6 +3663,46 @@ extension BrowserController {
         liveState[itemID]?.lastPageReadTimedOutAt = nil
         guard let context = AgentOperationContext.current else { return }
         try cooperation.observed(itemID, context: context, url: live(itemID).url ?? item(itemID)?.url)
+    }
+
+    /// Captures the lease baseline for a page read (WS-U3): the cooperation generation and the
+    /// tab's authority at authorisation.
+    ///
+    /// A read that completes with either moved returns its data with `staleAuthority: true`
+    /// instead of throwing and discarding a call that already waited (`FIELD-NOTES-12.md` §7:
+    /// a person focusing the agent tab mid-read must not burn the read's work). Authority
+    /// (the `TabAuthority`) moves without a generation bump when a person claims an agent tab
+    /// by interacting with it, which is why the baseline keeps both.
+    private func readLeaseBaseline(_ itemID: SidebarItemID) -> (generation: UInt64, authority: TabAuthority) {
+        (cooperation.generation, tabAuthority(for: itemID))
+    }
+
+    /// The flags a leased read reports on its value.
+    private func readLeaseFlags(
+        _ itemID: SidebarItemID,
+        started: (generation: UInt64, authority: TabAuthority),
+        documentChanged: Bool
+    ) -> (staleAuthority: Bool, documentChanged: Bool) {
+        let stale = cooperation.generation != started.generation || tabAuthority(for: itemID) != started.authority
+        return (stale, documentChanged)
+    }
+
+    /// **Leased observation** (WS-U3): the read-lease counterpart of ``didObserveAgentPage(_:)``.
+    ///
+    /// The throwing form makes an authority move mid-read into a discarded call. The leased form
+    /// records the move's facts on the return value and clears the fresh-read requirement only
+    /// when authority did not move — clearing it after a takeover would launder a pre-takeover
+    /// read into write authority. The tab's read-timeout marker is cleared either way.
+    private func didObserveAgentPageLeased(
+        _ itemID: SidebarItemID,
+        started: (generation: UInt64, authority: TabAuthority),
+        documentChanged: Bool
+    ) -> (staleAuthority: Bool, documentChanged: Bool) {
+        liveState[itemID]?.lastPageReadTimedOutAt = nil
+        if let context = AgentOperationContext.current {
+            cooperation.observedLeased(itemID, context: context, url: live(itemID).url ?? item(itemID)?.url)
+        }
+        return readLeaseFlags(itemID, started: started, documentChanged: documentChanged)
     }
 
     /// A page read was asked and did not answer. Record it on the tab so `get_tab` can distinguish a
@@ -3637,6 +3911,27 @@ extension BrowserController: AgentWorkManaging {
     }
 }
 
+extension BrowserController: AgentFeedbackRecording {
+    /// Records one report through the shared store. No browser state is read or changed: the tool's
+    /// whole payload is the agent's own words plus fixed-vocabulary metadata.
+    @discardableResult
+    public func agentRecordFeedback(
+        sessionID: String,
+        profileID: EngineProfileID,
+        area: AgentFeedback.Area,
+        severity: AgentFeedback.Severity,
+        message: String,
+        tool: String?,
+        suggestion: String?,
+        environment: String?
+    ) throws -> AgentFeedback {
+        try feedbackStore.record(
+            sessionID: sessionID, profileID: profileID, area: area, severity: severity,
+            message: message, tool: tool, suggestion: suggestion, environment: environment
+        )
+    }
+}
+
 extension BrowserController: EngineTabDelegate {
     public func engineTab(_ tab: any EngineTab, didResolveDialog id: String) {
         guard let itemID = itemByTab[tab.id] else { return }
@@ -3839,6 +4134,8 @@ extension BrowserController: EngineTabDelegate {
         if isPalettePresented { isPalettePresented = false; return true }
         if isSettingsPresented { isSettingsPresented = false; return true }
         if isHistoryPresented { isHistoryPresented = false; return true }
+        if isBookmarksPresented { isBookmarksPresented = false; return true }
+        if isAgentFeedbackPresented { isAgentFeedbackPresented = false; return true }
         if isDownloadsPresented { isDownloadsPresented = false; return true }
         if isImportPresented { isImportPresented = false; return true }
         if isProfileSwitcherPresented { isProfileSwitcherPresented = false; return true }
@@ -3978,6 +4275,7 @@ extension BrowserController {
         history: HistoryStore,
         downloads: DownloadStore,
         settings: SettingsStore?,
+        bookmarks: BookmarkStore = BookmarkStore(fileURL: URL(fileURLWithPath: "/dev/null")),
         conversationStore: ConversationStore? = nil,
         commandUsageStore: CommandUsageStore? = nil,
         pageSessionStore: PageSessionStore? = nil,
@@ -3985,7 +4283,10 @@ extension BrowserController {
         agentActivity: AgentActivityModel? = nil,
         sharedHistory: SharedHistory? = nil,
         sharedDownloads: SharedDownloads? = nil,
-        sharedSettings: SharedSettings? = nil
+        sharedSettings: SharedSettings? = nil,
+        sharedBookmarks: SharedBookmarks? = nil,
+        feedback: AgentFeedbackStore = AgentFeedbackStore(fileURL: URL(fileURLWithPath: "/dev/null")),
+        sharedFeedback: SharedFeedback? = nil
     ) -> BrowserController {
         // A **placeholder** identity, deliberately: `bootstrap` needs *an* id, but a real engine
         // profile can only be minted from the profile's *name*, which is a property of the model. Both
@@ -4016,6 +4317,7 @@ extension BrowserController {
         // with two-launches-ago's id.
         var history = history
         var downloads = downloads
+        var bookmarks = bookmarks
         if !profileRemap.isEmpty {
             if let sharedHistory {
                 var store = sharedHistory.store
@@ -4025,6 +4327,15 @@ extension BrowserController {
                 }
             } else if history.remapProfiles(profileRemap) > 0 {
                 try? history.save()
+            }
+            if let sharedBookmarks {
+                var store = sharedBookmarks.store
+                if store.remapProfiles(profileRemap) > 0 {
+                    try? store.save()
+                    sharedBookmarks.replace(store)
+                }
+            } else if bookmarks.remapProfiles(profileRemap) > 0 {
+                try? bookmarks.save()
             }
             if let sharedDownloads {
                 var store = sharedDownloads.store
@@ -4052,7 +4363,9 @@ extension BrowserController {
                 conversationStore: conversationStore, commandUsageStore: commandUsageStore,
                 pageSessionStore: pageSessionStore, diagnostics: diagnostics,
                 agentActivity: agentActivity, sharedHistory: sharedHistory,
-                sharedDownloads: sharedDownloads, sharedSettings: sharedSettings
+                sharedDownloads: sharedDownloads, sharedSettings: sharedSettings,
+                bookmarks: bookmarks, sharedBookmarks: sharedBookmarks,
+                feedback: feedback, sharedFeedback: sharedFeedback
             )
             controller.statusMessage = startup.notice
             controller.workspaceRecoveryMessage = startup.recoveryURL == nil ? nil : startup.notice
@@ -4145,7 +4458,40 @@ extension BrowserController {
         return window?.spaces.first { $0.profileID == agentProfileID }?.id
     }
 
-    /// How many items the agent's space holds — the number the collapsed AGENT group shows.
+    /// The agent's own profile (`nil` when the workspace has none yet), if the workspace has one.
+    private var agentProfileID: EngineProfileID? { workspace.agentProfileID }
+
+    /// The space a session's tabs open into: its own, created lazily and named after the session.
+    /// `nil` (no live session context — a unit test, or a menu path) falls back to the window's
+    /// shared agent space, so a context-less creator behaves exactly as before.
+    ///
+    /// Created on the first open, not at session start: sessions that never open a tab should not
+    /// mint spaces to be swept later. An ended session's space is kept — the sidebar's Agent group
+    /// is the record of whose tabs those were, and reclaim closes the tabs, not the name.
+    private func agentSpaceID(forSession sessionID: String?) -> SpaceID? {
+        if let sessionID, let mapped = agentSessionSpaces[sessionID], workspace.space(mapped) != nil {
+            return mapped
+        }
+        guard let sessionID, let profileID = agentProfileID,
+              let created = workspace.addSpace(title: sessionName(for: sessionID), profileID: profileID, to: windowID)
+        else {
+            return agentSpaceID
+        }
+        agentSessionSpaces[sessionID] = created
+        persist()
+        return created
+    }
+
+    private func sessionName(for sessionID: String) -> String {
+        agentActivity.sessions.first(where: { $0.id == sessionID })?.name ?? "Agent"
+    }
+
+    /// The session that owns a tab's space, if the tab lives in a per-session space.
+    func sessionID(for spaceID: SpaceID) -> String? {
+        agentSessionSpaces.first(where: { $0.value == spaceID })?.key
+    }
+
+    /// How many spaces the profile holds — the number the collapsed AGENT group shows.
     ///
     /// Zero when there is no agent space, so a count can never imply a space that does not exist.
     public var agentItemCount: Int {
@@ -4260,21 +4606,35 @@ extension BrowserController: AgentActionPerforming {
         // is exactly what the dedicated profile exists to prevent. Honouring the argument would make the
         // profile boundary advisory, and a boundary that can be argued around is not one.
         guard let agentSpace = agentSpaceID else { throw AgentActionError.noAgentSpace }
-        if let requested = spaceID, requested != agentSpace {
-            throw AgentActionError.foreignSpace(requested)
+        // The **session's** space unless the caller named one: tabs of one session must not land
+        // in another's, and selecting the shared "Agent" space wholesale is what made two agents
+        // close each other's tabs. An explicit `space_id` is honoured when it belongs to the agent
+        // profile (the caller's own session space, usually) and refused when it does not — the
+        // boundary decision 4 describes, made structural: a tab placed in the user's *profile*
+        // space would share the logged-in identity the dedicated profile exists to withhold.
+        let target: SpaceID
+        if let requested = spaceID {
+            guard workspace.space(requested)?.profileID == agentProfileID else {
+                throw AgentActionError.foreignSpace(requested)
+            }
+            target = requested
+        } else {
+            guard let routed = agentSpaceID(forSession: AgentOperationContext.current?.sessionID) else {
+                throw AgentActionError.noAgentSpace
+            }
+            target = routed
         }
-        let spaceID = agentSpace
         // Checked before opening, not after: `prev` diffing against a space that does not exist would
         // find the wrong item rather than fail, which is the kind of success worth refusing.
-        guard let space = workspace.space(spaceID) else { throw AgentActionError.noSuchSpace(spaceID) }
+        guard let space = workspace.space(target) else { throw AgentActionError.noSuchSpace(target) }
         let before = Set(space.allItems.map(\.id))
-        openTab(url: url, spaceID: spaceID)
+        openTab(url: url, spaceID: target)
 
         // `openTab` returns nothing, because it is a UI action and the UI does not need the id back —
         // while `Workspace.openTab` *does* return one, so the value exists and is simply dropped one
         // layer down. Recovered by diffing the space here, which is a wart: if `OpenTabEdit` ever
         // carries its id out through `UndoStack.perform`, this should use that instead of guessing.
-        guard let created = workspace.space(spaceID)?.allItems.map(\.id).first(where: { !before.contains($0) }) else {
+        guard let created = workspace.space(target)?.allItems.map(\.id).first(where: { !before.contains($0) }) else {
             throw AgentActionError.openFailed
         }
 
@@ -4372,6 +4732,96 @@ extension BrowserController: AgentActionPerforming {
                 agentClosedTabs[key]?.removeFirst(count - Self.agentClosedTabsLimit)
             }
         }
+    }
+
+    /// Closes every tab matching `filter` across the **agent's own profile**, up to `limit` tabs
+    /// considered.
+    ///
+    /// The batch sibling of ``agentCloseTab(itemID:)``: each close goes through the same
+    /// `closePane` path a single close takes, so archiving, the last-pane rule and the
+    /// `restore_last_closed` stack behave identically per tab.
+    ///
+    /// **The candidate set is every space in the agent's profile — the session spaces included.**
+    /// A `space_id` filter narrows within that set; a space outside the agent profile (a person's
+    /// space) narrows it to nothing, exactly as `agentCloseTab` refuses it.
+    /// Filters match the tab's live address and title where a browser exists — falling back to the
+    /// model's stored values — so a heavy page that never rendered still matches by its address.
+    ///
+    /// **Authority is per-tab, and a protected tab is a skip, not a batch failure.** A tab the
+    /// person kept or took back is never bulk-closed, a tab owned by another session is not this
+    /// session's to close, and the pane the person is looking at is never moved as a side effect
+    /// of a batch. Skips are reported by id so the caller can retry exactly those. The batch-level
+    /// `validateAgentOperation(itemID: nil, writing: true)` still refuses the whole batch when the
+    /// caller holds no authority at all (paused, stale generation).
+    public func agentCloseTabs(filter: AgentTabCloseFilter, limit: Int) throws -> AgentClosedTabs {
+        try validateAgentOperation(itemID: nil, writing: true)
+        let budget = min(max(limit, 1), 50)
+        let sessionID = AgentOperationContext.current?.sessionID
+        var result = AgentClosedTabs()
+        guard let profileID = agentProfileID,
+              let window = workspace.window(windowID),
+              !window.spaces.isEmpty else { return result }
+        let spaces = window.spaces.filter { $0.profileID == profileID }
+        guard !spaces.isEmpty else { return result }
+        var considered = 0
+        for item in spaces.flatMap(\.allItems) {
+            if considered >= budget { break }
+            guard case .tab = item.content else { continue }
+            let itemID = item.id
+            // A filter naming a space narrows the agent's own set to that space; a space outside
+            // the agent profile cannot contain a match, so it narrows to nothing.
+            if let wanted = filter.spaceID,
+               workspace.spaceContaining(item: itemID)?.id != wanted { continue }
+            let address = live(itemID).url ?? item.url
+            let title = live(itemID).title.isEmpty ? item.title : live(itemID).title
+            if let prefix = filter.urlPrefix,
+               !(address?.absoluteString.hasPrefix(prefix) ?? false) { continue }
+            if let needle = filter.titleContains,
+               !title.localizedCaseInsensitiveContains(needle) { continue }
+            considered += 1
+            let authority = tabAuthority(for: itemID)
+            switch authority.state {
+            case .kept, .claimedByPerson:
+                result.skipped.append(itemID)
+                continue
+            case .agentOwned(let owner):
+                if let sessionID, owner != sessionID { result.skipped.append(itemID); continue }
+            case .lent(let owner, _, _, _, _):
+                if let sessionID, owner != sessionID { result.skipped.append(itemID); continue }
+                if authority.isPersonHeld { result.skipped.append(itemID); continue }
+            default:
+                break
+            }
+            // Same guards as `agentCloseTab`, as skips rather than throws: the pane the person is
+            // looking at is never a side effect, and the last-pane rule binds the space on screen.
+            guard let hosting = workspace.spaceContaining(item: itemID),
+                  let pane = hosting.content.first(where: { $0.itemID == itemID }) else {
+                result.skipped.append(itemID)
+                continue
+            }
+            let enforcement = hosting.id == activeSpace?.id
+            if enforcement, hosting.activePaneID == pane.id {
+                result.skipped.append(itemID)
+                continue
+            }
+            guard !enforcement || workspace.canClosePane(pane.id) else {
+                result.skipped.append(itemID)
+                continue
+            }
+            let closing = workspace.item(itemID)
+            closePane(paneID: pane.id, enforcingLastPaneRule: enforcement, origin: .agent)
+            if let closing, workspace.item(itemID) == nil {
+                result.closed.append(itemID)
+                let key = agentClosedTabsKey
+                agentClosedTabs[key, default: []].append(closing)
+                if let count = agentClosedTabs[key]?.count, count > Self.agentClosedTabsLimit {
+                    agentClosedTabs[key]?.removeFirst(count - Self.agentClosedTabsLimit)
+                }
+            } else {
+                result.skipped.append(itemID)
+            }
+        }
+        return result
     }
 
     // MARK: Session reclaim (§8)
@@ -4674,7 +5124,10 @@ extension BrowserController: AgentActionPerforming {
     }
 
     private func restoreClosedAgentTab(_ itemID: SidebarItemID, sessionID: String) -> AgentRestoredTab? {
-        guard let agentSpace = agentSpaceID, workspace.space(agentSpace) != nil else { return nil }
+        // The restoring session's own space — a tab closed by one session must not resurrect in
+        // another's.
+        guard let agentSpace = agentSpaceID(forSession: sessionID.isEmpty ? nil : sessionID),
+              workspace.space(agentSpace) != nil else { return nil }
         guard let index = agentClosedTabs[sessionID]?.lastIndex(where: { $0.id == itemID }) else {
             return nil
         }
@@ -4731,7 +5184,13 @@ extension BrowserController: AgentActionPerforming {
         )
     }
 
-    /// Whether an item lives in the agent's **own** space — `act:tabs(own)`'s `(own)`, as a predicate.
+    /// Whether an item lives in the agent's **own profile** — `act:tabs(own)`'s `(own)`, as a
+    /// predicate.
+    ///
+    /// Multiple spaces may live in the agent profile (per-session spaces now; see
+    /// ``agentSpaceID(forSession:)``), so this is a profile check rather than "the" agent space:
+    /// any space bound to the agent profile is the agent's, and a personal-profile space is never
+    /// the agent's however it got named.
     ///
     /// Every acting verb but `open_tab` used to check only that the item *existed*, so a session
     /// holding the default acting grant could navigate, archive, pin or move a tab in the user's
@@ -4743,8 +5202,8 @@ extension BrowserController: AgentActionPerforming {
     /// different answers, and a caller has to be able to tell "not there" from "not yours". Callers
     /// check existence with their own vocabulary first, then this.
     private func isInAgentSpace(_ itemID: SidebarItemID) -> Bool {
-        guard let agentSpace = agentSpaceID else { return false }
-        return workspace.spaceContaining(item: itemID)?.id == agentSpace
+        guard let agentProfileID = workspace.agentProfileID else { return false }
+        return workspace.spaceContaining(item: itemID)?.profileID == agentProfileID
     }
 
     /// The two-step every acting verb performs: the item must exist, and it must be the agent's.
@@ -4982,6 +5441,150 @@ extension BrowserController: AgentNavigationObserving {
         )
     }
 
+    /// Waits until the document's **mutation counter holds still** for `quiet`, or the budget elapses.
+    ///
+    /// The postback wait (`FIELD-NOTES-12.md` §5): `settled` is transport, and a server round-trip
+    /// that swaps rows can leave the tab `settled` while its body still holds only the footer row.
+    /// This wait polls the **document's own mutation generation** — the counter the page's
+    /// `MutationObserver` bumps per child-list/text batch (`read_table` exposes it as
+    /// `mutation_gen`) — and resolves when no mutation arrives for the quiet window. Probing
+    /// through `requestPageText` with a one-byte budget is deliberate: it is the only engine read
+    /// that reports the counter, and the text it carries back is discarded.
+    ///
+    /// A document replacement (a navigation) resets the clock: the new document is still moving
+    /// by definition. A probe the page never answers means the page is not quiet — a silent page
+    /// must not be reported as one — so the wait runs to its budget instead of returning early.
+    public func agentWaitForContentQuiet(
+        itemID: SidebarItemID,
+        quiet: Duration,
+        timeout: Duration
+    ) async throws -> ContentQuietObservation {
+        guard let item = workspace.item(itemID) else { throw AgentWaitError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentWaitError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentWaitError.notATab(itemID) }
+        guard let tab = tabsByItem[itemID] else { throw AgentWaitError.noBrowser(itemID) }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        let probeBudget: Duration = .seconds(1)
+        var lastGen: Int?
+        var lastChange = clock.now
+        var lastIdentity = tab.pageContextIdentity
+        var answered = false
+        while true {
+            // One probe per pass; the probe's own budget bounds a page that never answers.
+            // This is the text read's own call with a one-byte budget: the only engine read
+            // that reports the document's mutation counter, and the text it carries back is
+            // discarded.
+            if let probe = await tab.requestPageText(
+                frameID: nil, offset: 0, expectedMutationGen: nil, maxBytes: 1,
+                includeOptionLists: false, timeout: min(probeBudget, clock.now.duration(to: deadline))
+            ) {
+                answered = true
+                let identity = tab.pageContextIdentity
+                if identity != lastIdentity {
+                    // A navigation replaced the document: nothing about the old quiet holds.
+                    lastIdentity = identity
+                    lastGen = probe.mutationGen
+                    lastChange = clock.now
+                } else if probe.mutationGen != lastGen {
+                    lastGen = probe.mutationGen
+                    lastChange = clock.now
+                }
+                if clock.now.duration(to: lastChange.advanced(by: quiet)) <= .zero {
+                    let observed = live(itemID)
+                    return ContentQuietObservation(
+                        tabID: itemID,
+                        quiet: true,
+                        timedOut: false,
+                        pageAnswered: true,
+                        mutationGen: probe.mutationGen,
+                        url: observed.url?.absoluteString ?? item.url?.absoluteString,
+                        title: observed.title.isEmpty ? item.title : observed.title,
+                        observedAt: Date()
+                    )
+                }
+            }
+            if clock.now >= deadline { break }
+            try Task.checkCancellation()
+            try validateAgentOperation(itemID: itemID)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let observed = live(itemID)
+        return ContentQuietObservation(
+            tabID: itemID,
+            quiet: false,
+            timedOut: true,
+            pageAnswered: answered,
+            mutationGen: lastGen ?? 0,
+            url: observed.url?.absoluteString ?? item.url?.absoluteString,
+            title: observed.title.isEmpty ? item.title : observed.title,
+            observedAt: Date()
+        )
+    }
+
+    /// Waits until the table `selector` holds at least `minRows` **data** rows, or the budget elapses.
+    ///
+    /// The targeted postback wait: polling `agentPageTable` with a one-row budget costs the page
+    /// one bounded table walk per pass and reports the table's **total** data-row count
+    /// (`rowCount`), so a `tfoot` row can never satisfy `minRows` — the exact misread
+    /// `FIELD-NOTES-12.md` §5 warns about. A probe that times out stalls the request, not the
+    /// wait: the observation carries the last count, and `timedOut` says the budget, not the
+    /// page, stopped the wait.
+    public func agentWaitForRows(
+        itemID: SidebarItemID,
+        selector: String,
+        minRows: Int,
+        timeout: Duration
+    ) async throws -> RowsObservation {
+        guard let item = workspace.item(itemID) else { throw AgentWaitError.noSuchItem(itemID) }
+        try validateAgentOperation(itemID: itemID)
+        guard isAgentAccessible(itemID) else { throw AgentWaitError.foreignItem(itemID) }
+        guard case .tab = item.content else { throw AgentWaitError.notATab(itemID) }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        let probeBudget: Duration = .seconds(1)
+        var lastCount = 0
+        var answered = false
+        while true {
+            let remaining = clock.now.duration(to: deadline)
+            if remaining <= .zero { break }
+            do {
+                let table = try await agentPageTable(
+                    itemID: itemID,
+                    query: EngineTableQuery(
+                        frameID: nil, selector: selector, rowSelector: nil,
+                        offset: 0, limit: 1, includeRowHandles: false
+                    ),
+                    timeout: min(probeBudget, remaining)
+                )
+                answered = true
+                lastCount = table.rowCount
+                if table.rowCount >= minRows {
+                    return RowsObservation(
+                        tabID: itemID, selector: selector, rowCount: table.rowCount,
+                        minRows: minRows, pageAnswered: true, observedAt: Date(), timedOut: false
+                    )
+                }
+            } catch let error as AgentPageReadError {
+                // An unanswered probe stalls this pass, not the wait. A refusal the caller must
+                // fix (invalid selector, no such table, no browser) can never be waited away,
+                // and authority loss must surface — so both rethrow, like the selector wait.
+                if error != .timedOut(itemID) { throw error }
+            }
+            if clock.now >= deadline { break }
+            try Task.checkCancellation()
+            try validateAgentOperation(itemID: itemID)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        return RowsObservation(
+            tabID: itemID, selector: selector, rowCount: lastCount,
+            minRows: minRows, pageAnswered: answered, observedAt: Date(), timedOut: true
+        )
+    }
+
     /// The engine's single loading bit, named in the wait's vocabulary. The only mapping there is, and it
     /// is deliberately total: nothing about a tab's load is observable beyond whether it is loading.
     private static func loadState(of state: LiveTabState) -> AgentLoadState {
@@ -5066,6 +5669,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
+        let lease = readLeaseBaseline(itemID)
         let identity = tab.pageContextIdentity
         var page: EnginePageText
         guard let first = await tab.requestPageText(
@@ -5081,7 +5685,19 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.timedOut(itemID)
         }
         page = first
-        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+        // Leased (WS-U3) only for the two moves where the data is still rescueable: authority
+        // generation moves flag `staleAuthority`, and a **document replacement** flags
+        // `documentChanged`. A same-document URL move (pushState: the document is the same but
+        // the address changed) stays a refusal — the text would be attached to the wrong
+        // address (/a's bytes under /b's URL), and no flag names that cleanly.
+        var documentChanged = false
+        do {
+            let now = tab.pageContextIdentity
+            if now != identity {
+                if now.documentVersion == identity.documentVersion { throw CooperationError.staleAuthority }
+                documentChanged = true
+            }
+        }
 
         // A first top-document read is where a navigation lands, so it is where a challenge is
         // classified. A non-interactive one (a JavaScript check) is given one bounded wait: the
@@ -5096,7 +5712,13 @@ extension BrowserController: AgentPageReading {
                 let started = DispatchTime.now().uptimeNanoseconds
                 try await Task.sleep(for: .milliseconds(750))
                 try Task.checkCancellation()
-                guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+                do {
+                    let now = tab.pageContextIdentity
+                    if now != identity {
+                        if now.documentVersion == identity.documentVersion { throw CooperationError.staleAuthority }
+                        documentChanged = true
+                    }
+                }
                 if let second = await tab.requestPageText(
                     frameID: frameID,
                     offset: offset,
@@ -5106,6 +5728,13 @@ extension BrowserController: AgentPageReading {
                     timeout: timeout
                 ) {
                     page = second
+                    do {
+                        let now = tab.pageContextIdentity
+                        if now != identity {
+                            if now.documentVersion == identity.documentVersion { throw CooperationError.staleAuthority }
+                            documentChanged = true
+                        }
+                    }
                     challenge = PageChallengeDetector.detect(
                         title: live(itemID).title, text: second.text, totalBytes: second.totalBytes
                     )
@@ -5117,7 +5746,7 @@ extension BrowserController: AgentPageReading {
             }
         }
 
-        try didObserveAgentPage(itemID)
+        let flags = didObserveAgentPageLeased(itemID, started: lease, documentChanged: documentChanged)
         return AgentPageText(
             text: page.text,
             isTruncated: page.isTruncated,
@@ -5130,7 +5759,9 @@ extension BrowserController: AgentPageReading {
             totalBytes: page.totalBytes,
             mutationGen: page.mutationGen,
             staleMutationGen: page.staleMutationGen,
-            challenge: challenge
+            challenge: challenge,
+            staleAuthority: flags.staleAuthority,
+            documentChanged: flags.documentChanged
         )
     }
 
@@ -5167,6 +5798,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
+        let lease = readLeaseBaseline(itemID)
         let identity = tab.pageContextIdentity
         guard let dom = await tab.requestDistilledDOM(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
@@ -5174,8 +5806,15 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.timedOut(itemID)
         }
 
-        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
-        try didObserveAgentPage(itemID)
+        do {
+            let now = tab.pageContextIdentity
+            if now != identity {
+                if now.documentVersion == identity.documentVersion { throw CooperationError.staleAuthority }
+            }
+        }
+        let flags = didObserveAgentPageLeased(
+            itemID, started: lease, documentChanged: tab.pageContextIdentity.documentVersion != identity.documentVersion
+        )
         return AgentDistilledPage(
             title: dom.title,
             lang: dom.lang,
@@ -5183,7 +5822,9 @@ extension BrowserController: AgentPageReading {
             headings: dom.headings,
             links: dom.links,
             nodeCount: dom.nodeCount,
-            isTruncated: dom.isTruncated
+            isTruncated: dom.isTruncated,
+            staleAuthority: flags.staleAuthority,
+            documentChanged: flags.documentChanged
         )
     }
 
@@ -5231,6 +5872,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
+        let lease = readLeaseBaseline(itemID)
         let identity = tab.pageContextIdentity
         let scope: EngineElementScope = scopeSelector.map { .matching($0) } ?? .interactive
         guard let read = await tab.requestElementHandles(
@@ -5254,8 +5896,17 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.invalidSelector(scopeSelector)
         }
 
-        guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
-        try didObserveAgentPage(itemID)
+        // Leased (WS-U3) only for a document replacement: a navigation during the read flags
+        // `documentChanged` instead of discarding the handles the caller already waited for.
+        // A same-document URL move stays a refusal (the text read's rule).
+        var documentChanged = false
+        do {
+            let now = tab.pageContextIdentity
+            if now != identity {
+                if now.documentVersion == identity.documentVersion { throw CooperationError.staleAuthority }
+                documentChanged = true
+            }
+        }
         // Remember which document each handle came from, so `click`/`type_text` can re-enter it. A
         // top-frame handle has no entry and resolves to the main frame, exactly as before.
         for element in handles.elements {
@@ -5274,7 +5925,13 @@ extension BrowserController: AgentPageReading {
                frameID: nil, offset: 0, expectedMutationGen: nil, maxBytes: 4_096,
                includeOptionLists: false, timeout: timeout
            ) {
-            guard tab.pageContextIdentity == identity else { throw CooperationError.staleAuthority }
+            do {
+                let now = tab.pageContextIdentity
+                if now != identity {
+                    if now.documentVersion == identity.documentVersion { throw CooperationError.staleAuthority }
+                    documentChanged = true
+                }
+            }
             challenge = PageChallengeDetector.detect(
                 title: live(itemID).title, text: text.text, totalBytes: text.totalBytes
             )
@@ -5283,12 +5940,15 @@ extension BrowserController: AgentPageReading {
         // authority, and the change diff above compares what the page said, not a value we derived.
         // The viewport passes through for the same reason: it is the rect the page's own flags were
         // judged against, already converted to content-view points with the boxes beside it.
+        let flags = didObserveAgentPageLeased(itemID, started: lease, documentChanged: documentChanged)
         return AgentPageElements(
             elements: handles.elements,
             isTruncated: handles.isTruncated,
             mutationGen: handles.mutationGen,
             viewport: handles.viewport,
-            challenge: challenge
+            challenge: challenge,
+            staleAuthority: flags.staleAuthority,
+            documentChanged: flags.documentChanged
         )
     }
 
@@ -5346,6 +6006,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(query.frameID, tab: tab)
 
+        let lease = readLeaseBaseline(itemID)
         let documentVersion = tab.documentVersion
         guard let read = await tab.requestTable(query, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
@@ -5374,8 +6035,9 @@ extension BrowserController: AgentPageReading {
             break
         }
 
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
-        try didObserveAgentPage(itemID)
+        let flags = didObserveAgentPageLeased(
+            itemID, started: lease, documentChanged: tab.documentVersion != documentVersion
+        )
         // Remember which document each row handle came from, so `click` can re-enter it. A top-frame
         // handle has no entry and resolves to the main frame, exactly as an element handle does.
         for row in table.rowHandles {
@@ -5392,7 +6054,9 @@ extension BrowserController: AgentPageReading {
             nextOffset: table.nextOffset,
             mutationGen: table.mutationGen,
             isTruncated: table.isTruncated,
-            rowHandles: table.rowHandles
+            rowHandles: table.rowHandles,
+            staleAuthority: flags.staleAuthority,
+            documentChanged: flags.documentChanged
         )
     }
 
@@ -5419,6 +6083,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(query.frameID, tab: tab)
 
+        let lease = readLeaseBaseline(itemID)
         let documentVersion = tab.documentVersion
         guard let read = await tab.requestGrep(query, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
@@ -5433,9 +6098,13 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.unsupported
         }
 
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
-        try didObserveAgentPage(itemID)
-        return AgentGrep(matches: grep.matches, total: grep.total, isTruncated: grep.isTruncated)
+        let flags = didObserveAgentPageLeased(
+            itemID, started: lease, documentChanged: tab.documentVersion != documentVersion
+        )
+        return AgentGrep(
+            matches: grep.matches, total: grep.total, isTruncated: grep.isTruncated,
+            staleAuthority: flags.staleAuthority, documentChanged: flags.documentChanged
+        )
     }
 
     /// Outlines the tab's top document.
@@ -5464,6 +6133,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
+        let lease = readLeaseBaseline(itemID)
         let documentVersion = tab.documentVersion
         guard let outline = await tab.requestDOMOutline(frameID: frameID, maxNodes: maxNodes, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
@@ -5471,8 +6141,9 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.timedOut(itemID)
         }
         try Task.checkCancellation()
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
-        try didObserveAgentPage(itemID)
+        let flags = didObserveAgentPageLeased(
+            itemID, started: lease, documentChanged: tab.documentVersion != documentVersion
+        )
         return AgentDOMOutline(
             nodes: outline.outline ?? [],
             nodeCount: outline.nodeCount,
@@ -5482,7 +6153,9 @@ extension BrowserController: AgentPageReading {
             // Passed through untouched: the distilled report is not converted on this path, so the
             // nodes' coordinates and the rect they were judged against stay in one space — CSS pixels.
             // Converting this one alone would be the mismatch, not the fix.
-            viewport: outline.viewport
+            viewport: outline.viewport,
+            staleAuthority: flags.staleAuthority,
+            documentChanged: flags.documentChanged
         )
     }
 
@@ -5573,6 +6246,7 @@ extension BrowserController: AgentPageReading {
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
         try validateReadFrame(frameID, tab: tab)
 
+        let lease = readLeaseBaseline(itemID)
         let documentVersion = tab.documentVersion
         guard let report = await tab.requestField(frameID: frameID, selector: selector, timeout: timeout) else {
             try validateAgentOperation(itemID: itemID)
@@ -5580,7 +6254,10 @@ extension BrowserController: AgentPageReading {
             throw AgentPageReadError.timedOut(itemID)
         }
         try Task.checkCancellation()
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        // Document replacement is `documentChanged` on the value (WS-U3), settled before the
+        // report's refusals: a refusal the page stated about the field is still the field's
+        // fact, and a replaced document only flags it.
+        var documentChanged = tab.documentVersion != documentVersion
 
         switch report.status {
         case .noSuchField:
@@ -5598,7 +6275,7 @@ extension BrowserController: AgentPageReading {
         let fullValue = report.value ?? ""
         let fullLength = report.valueLength ?? fullValue.utf8.count
         let bounded = Self.utf8Prefix(fullValue, maxBytes: max(1, maxBytes))
-        try didObserveAgentPage(itemID)
+        let flags = didObserveAgentPageLeased(itemID, started: lease, documentChanged: documentChanged)
         return AgentPageField(
             selector: report.selector,
             tag: report.tag ?? "",
@@ -5607,7 +6284,9 @@ extension BrowserController: AgentPageReading {
             valueLength: fullLength,
             isTruncated: bounded.utf8.count < fullLength,
             checked: report.checked,
-            selected: report.selected
+            selected: report.selected,
+            staleAuthority: flags.staleAuthority,
+            documentChanged: flags.documentChanged
         )
     }
 
@@ -6494,18 +7173,21 @@ extension BrowserController {
         guard case .tab = item.content else { throw AgentPageReadError.notAPage(itemID) }
         guard let tab = tabsByItem[itemID] else { throw AgentPageReadError.noBrowser(itemID) }
 
+        let lease = readLeaseBaseline(itemID)
         let documentVersion = tab.documentVersion
         guard let capture = await tab.capturePNG(fullPage: fullPage, timeout: timeout) else {
             throw AgentPageReadError.noPixels(itemID)
         }
         try Task.checkCancellation()
         // A navigation mid-capture would blend two documents into one image, which is worse than a
-        // refusal because it looks like a single coherent page.
-        guard tab.documentVersion == documentVersion else { throw CooperationError.staleAuthority }
+        // refusal because it looks like a single coherent page. Leased (WS-U3): the image still
+        // returns — better to know which document it was shot from (`documentChanged`) than to
+        // drop the evidence entirely.
+        let documentChanged = tab.documentVersion != documentVersion
         guard let bounded = Self.downscaledPNG(capture.png, maxPixelSize: max(1, maxPixelSize)) else {
             throw AgentPageReadError.noPixels(itemID)
         }
-        try didObserveAgentPage(itemID)
+        let flags = didObserveAgentPageLeased(itemID, started: lease, documentChanged: documentChanged)
         return AgentPageScreenshot(
             png: bounded.png,
             pixelWidth: bounded.width,
@@ -6516,7 +7198,9 @@ extension BrowserController {
             capturedHeight: capture.capturedHeight,
             isTruncated: capture.isTruncated,
             cssWidth: capture.cssWidth,
-            cssHeight: capture.cssHeight
+            cssHeight: capture.cssHeight,
+            staleAuthority: flags.staleAuthority,
+            documentChanged: flags.documentChanged
         )
     }
 

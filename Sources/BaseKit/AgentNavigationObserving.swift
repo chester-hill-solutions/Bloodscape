@@ -148,6 +148,104 @@ public struct SelectorObservation: Sendable, Equatable {
     }
 }
 
+/// What a **content-quiet wait** observed (`AGENT-SURFACE.md` §5).
+///
+/// `settled` measures transport, not content: after a postback the URL is unchanged and
+/// `is_loading` is false while the table body is briefly only the footer row. This wait's
+/// predicate is the **document's mutation counter holding still** for `quiet_ms` — no DOM
+/// child-list/text mutation for the window — which is the closest honest signal to "the
+/// postback has finished swapping rows" the page can give us.
+///
+/// `quiet` and `timedOut` are stated separately, on the same discipline as the other waits:
+/// "the body is quiet" and "we gave up while it was still moving" are different facts.
+/// `pageAnswered == false` means no probe ever got an answer, so neither fact was observed —
+/// a page that never answers is not quiet, and this wait must not report it as such.
+/// `mutationGen` is the last counter observed, so a caller can resume a token discipline off
+/// the evidence rather than guessing.
+///
+/// `url`/`title` are page-authored, so the result carries `provenance: pageContent`.
+public struct ContentQuietObservation: Sendable, Equatable {
+    public var tabID: SidebarItemID
+    /// Whether the document's mutation counter held still for the requested quiet window.
+    public var quiet: Bool
+    /// Whether the wait ended because its budget elapsed rather than because the body went quiet.
+    public var timedOut: Bool
+    /// Whether any probe was answered. `false` means the other observations were never measured.
+    public var pageAnswered: Bool
+    /// The document's mutation counter, as of the last answered probe.
+    public var mutationGen: Int
+    /// The address the engine last reported.
+    public var url: String?
+    /// The page's own title, falling back to the sidebar's stored label.
+    public var title: String
+    /// When this state was read.
+    public var observedAt: Date
+
+    public init(
+        tabID: SidebarItemID,
+        quiet: Bool,
+        timedOut: Bool,
+        pageAnswered: Bool,
+        mutationGen: Int,
+        url: String?,
+        title: String,
+        observedAt: Date
+    ) {
+        self.tabID = tabID
+        self.quiet = quiet
+        self.timedOut = timedOut
+        self.pageAnswered = pageAnswered
+        self.mutationGen = mutationGen
+        self.url = url
+        self.title = title
+        self.observedAt = observedAt
+    }
+}
+
+/// What a **rows wait** observed (`AGENT-SURFACE.md` §5).
+///
+/// The targeted form of content-quiet: "a postback that swaps rows does not resolve until the
+/// body holds at least `minRows` data rows". `rowCount` is the table's **total** data-row
+/// count (the `read_table` cursor's `row_count`), so a footer can never satisfy it, and the
+/// wait resolves at `minRows` rather than at a selector matching a footer row — the failure
+/// `FIELD-NOTES-12.md` §5 names.
+///
+/// `timedOut` is an observation, not an error: the postback may genuinely return no rows, and
+/// the caller deciding what that means is the point of returning evidence.
+public struct RowsObservation: Sendable, Equatable {
+    public var tabID: SidebarItemID
+    /// The table selector that was waited on, echoed so the evidence names what it is about.
+    public var selector: String
+    /// The data-row count the table reported at the last answered probe.
+    public var rowCount: Int
+    /// The minimum the caller asked for.
+    public var minRows: Int
+    /// Whether any probe was answered.
+    public var pageAnswered: Bool
+    /// When this state was read.
+    public var observedAt: Date
+    /// `true` when the wait ended because its budget elapsed rather than because the table held enough rows.
+    public var timedOut: Bool
+
+    public init(
+        tabID: SidebarItemID,
+        selector: String,
+        rowCount: Int,
+        minRows: Int,
+        pageAnswered: Bool,
+        observedAt: Date,
+        timedOut: Bool
+    ) {
+        self.tabID = tabID
+        self.selector = selector
+        self.rowCount = rowCount
+        self.minRows = minRows
+        self.pageAnswered = pageAnswered
+        self.observedAt = observedAt
+        self.timedOut = timedOut
+    }
+}
+
 /// What a **load-state wait** observed (`AGENT-SURFACE.md` §5).
 ///
 /// Both the requested and the observed state are carried, on the same argument `wait_for_navigation`
@@ -280,6 +378,21 @@ public protocol AgentNavigationObserving: AnyObject {
         timeout: Duration
     ) async throws -> SelectorObservation
 
+    /// Waits until the document's **mutation counter holds still** for `quiet` (no DOM mutation
+    /// for the window), or until `timeout` elapses, and reports what was observed either way.
+    /// `timedOut` is an observation, never an error.
+    func agentWaitForContentQuiet(itemID: SidebarItemID, quiet: Duration, timeout: Duration) async throws -> ContentQuietObservation
+
+    /// Waits until the table `selector` holds at least `minRows` **data** rows (a `tfoot` row
+    /// never counts), or until `timeout` elapses, and reports the count observed either way.
+    /// `timedOut` is an observation, never an error.
+    func agentWaitForRows(
+        itemID: SidebarItemID,
+        selector: String,
+        minRows: Int,
+        timeout: Duration
+    ) async throws -> RowsObservation
+
     /// Waits until the tab's load state is `state`, or until `timeout` elapses, and reports the state it
     /// observed (`AGENT-SURFACE.md` §5).
     ///
@@ -304,5 +417,20 @@ public extension AgentNavigationObserving {
     ) async throws -> SelectorObservation {
         guard frameID == nil else { throw AgentWaitError.noSuchFrame(frameID ?? "") }
         return try await agentWaitForSelector(itemID: itemID, selector: selector, timeout: timeout)
+    }
+
+    /// Default: a backend that cannot observe content must say so rather than claim a page is
+    /// quiet. Controllers override this; test doubles inherit the honest refusal.
+    func agentWaitForContentQuiet(
+        itemID: SidebarItemID, quiet: Duration, timeout: Duration
+    ) async throws -> ContentQuietObservation {
+        throw AgentWaitError.noBrowser(itemID)
+    }
+
+    /// Default: a backend that cannot read tables must say so rather than report zero rows.
+    func agentWaitForRows(
+        itemID: SidebarItemID, selector: String, minRows: Int, timeout: Duration
+    ) async throws -> RowsObservation {
+        throw AgentWaitError.noBrowser(itemID)
     }
 }

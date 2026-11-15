@@ -57,6 +57,10 @@ public struct ToolResult: Codable, Sendable, Equatable {
     /// it saves. `counts` carries the *true* totals, so a truncated list is a known prefix rather
     /// than a silently short one.
     public var change: PageChange?
+    /// L2 injection signal (`AGENT-SURFACE.md` §12). Present only on `pageContent` results
+    /// whose text matched an injection phrasing — signal only, never a denial. Absent means
+    /// either the result had no page content or no phrase matched; never matched page text.
+    public var injectionSignal: InjectionSignal?
 
     public init(
         tool: String,
@@ -65,7 +69,8 @@ public struct ToolResult: Codable, Sendable, Equatable {
         note: String? = nil,
         callID: String? = nil,
         outcome: ToolCallOutcome? = nil,
-        change: PageChange? = nil
+        change: PageChange? = nil,
+        injectionSignal: InjectionSignal? = nil
     ) {
         self.tool = tool
         self.provenance = provenance
@@ -74,6 +79,7 @@ public struct ToolResult: Codable, Sendable, Equatable {
         self.callID = callID
         self.outcome = outcome
         self.change = change
+        self.injectionSignal = injectionSignal
     }
 
     /// Hand-written for one spelling: `callID` is camelCase in Swift and `call_id` on the wire, and
@@ -82,6 +88,7 @@ public struct ToolResult: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case tool, provenance, data, note, outcome, change
         case callID = "call_id"
+        case injectionSignal = "injection_signal"
     }
 }
 
@@ -323,7 +330,7 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "get_element_handles",
             title: "Read interactive elements",
-            summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders. Pass selector to read **the elements it matches**, including plain-text rows that carry no interactive role (a file list or report table); it does not return the descendants of a matched container, so append a descendant selector (`#grid a`) to reach its children. Each element reports its tag and own id/name where it has them, and a `coordinates` label: a row with `frame_id` has its box and in_viewport measured in that frame's viewport, not the tab's. An empty read names a challenge when the page's text matches one, instead of leaving \"nothing to act on\" indistinguishable from \"nothing loaded yet\".",
+            summary: "The elements a tab's page offers to act on — links, buttons and form fields — each with a handle you can later click or type into; handles are stable only while the page's DOM is, so re-read after it re-renders. Pass selector to read **the elements it matches**, including plain-text rows that carry no interactive role (a file list or report table); it does not return the descendants of a matched container, so append a descendant selector (`#grid a`) to reach its children. Each element reports its tag and own id/name where it has them, and a link element reports its href; a `coordinates` label: a row with `frame_id` has its box and in_viewport measured in that frame's viewport, not the tab's. An empty read names a challenge when the page's text matches one, instead of leaving \"nothing to act on\" indistinguishable from \"nothing loaded yet\".",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to read: its durable `si_*` id (preferred) or a live `tb_*` handle."},"max_handles":{"type":"integer","minimum":1,"maximum":1000,"default":200,"description":"How many elements to read before stopping. The result says when it stopped early."},"selector":{"type":"string","description":"Optional CSS selector. When present, every visible element it matches becomes addressable — even one with no interactive role — so a repeated row gets one handle per row. A container matches as itself; append a descendant selector (`#grid a`) to reach its children. An invalid selector is refused, never reported as an empty page."},"frame_id":{"type":"string","description":"Optional frame id from list_frames; omit for the top document."}},"required":["tab_id"]}"#,
             // Every field is page-authored: an element's text is the page's, its role is what the page
             // declared (or what its tag implies), and its box is where the page laid it out — so none of
@@ -405,6 +412,22 @@ public enum ToolCatalog {
             returnsPageContent: true
         ),
         ToolDescriptor(
+            name: "wait_for_content_quiet",
+            title: "Wait for content to go quiet",
+            summary: "Wait until the document's DOM holds still for a quiet window — the postback-safe signal `settled` is not.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab: `si_*` (preferred) or `tb_*`."},"quiet_ms":{"type":"integer","minimum":50,"maximum":2000,"default":300,"description":"DOM-quiet window, whole document."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":30000,"description":"Budget; a timeout is an observation, never an error."}},"required":["tab_id"]}"#,
+            // The observed title/URL are page-authored, exactly as `wait_for_navigation`'s are.
+            returnsPageContent: true
+        ),
+        ToolDescriptor(
+            name: "wait_for_rows",
+            title: "Wait for table rows",
+            summary: "Wait until a table holds at least `min_rows` data rows; a `tfoot` row never counts.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab: `si_*` (preferred) or `tb_*`."},"selector":{"type":"string","description":"The table's CSS selector; invalid selectors are refused at once."},"min_rows":{"type":"integer","minimum":1,"maximum":500,"default":1,"description":"Data rows required (no header/footer)."},"timeout_ms":{"type":"integer","minimum":1,"maximum":120000,"default":30000}},"required":["tab_id","selector"]}"#,
+            // Counts and timestamps are ours; nothing here is page-authored.
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
             name: "click",
             title: "Click an element",
             summary: "Click an element a tab's page offers, by the handle get_element_handles reported — a real mouse event the page sees as trusted input. \(actionabilityGuarantee) A target whose centre is outside the tab's viewport is refused with its coordinates, never dispatched into empty space. The tab may be offscreen and the app need not be frontmost: input is delivered through the engine to the tab's browser.",
@@ -450,8 +473,8 @@ public enum ToolCatalog {
         ToolDescriptor(
             name: "navigate",
             title: "Navigate",
-            summary: "Send an existing tab to a URL, replacing what it shows.",
-            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to navigate: its durable `si_*` id (preferred) or a live `tb_*` handle."},"url":{"type":"string","description":"Address to load, as an absolute URL. A `file:` URL is gated by 'navigate:file'."}},"required":["tab_id","url"]}"#,
+            summary: "Send an existing tab to a URL, replacing what it shows. With `wait_for: \"content_quiet\"`, wait for the new document's DOM to hold still before returning.",
+            inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to navigate: its durable `si_*` id (preferred) or a live `tb_*` handle."},"url":{"type":"string","description":"Address to load, as an absolute URL. A `file:` URL is gated by 'navigate:file'."},"wait_for":{"type":"string","enum":["load","content_quiet"],"default":"load","description":"load acknowledges the navigation immediately (the behaviour callers have always seen); content_quiet additionally waits for the new document's DOM mutations to stop for 300 ms before returning."}},"required":["tab_id","url"]}"#,
             // A navigation is a verb, and its acknowledgement carries no page-authored value.
             returnsPageContent: false
         ),
@@ -460,6 +483,13 @@ public enum ToolCatalog {
             title: "Close tab",
             summary: "Close a tab this session opened.",
             inputSchema: #"{"type":"object","properties":{"tab_id":{"type":"string","description":"The tab to close: its durable `si_*` id (preferred) or a live `tb_*` handle."}},"required":["tab_id"]}"#,
+            returnsPageContent: false
+        ),
+        ToolDescriptor(
+            name: "close_tabs",
+            title: "Close tabs in bulk",
+            summary: "Close up to 50 tabs this session opened; each is archived like `close_tab`. At least one filter is required. The person's kept tab is never bulk-closed; protected matches are reported skipped.",
+            inputSchema: #"{"type":"object","properties":{"url_prefix":{"type":"string","maxLength":4096,"description":"Only tabs whose address starts with this."},"title_contains":{"type":"string","maxLength":1024,"description":"Only tabs whose title contains this (case-insensitive)."},"space_id":{"type":"string","description":"Only tabs in this space (`sp_*`)."},"limit":{"type":"integer","minimum":1,"maximum":50,"default":50}},"required":[]}"#,
             returnsPageContent: false
         ),
         ToolDescriptor(
@@ -708,8 +738,27 @@ public enum ToolCatalog {
             returnsPageContent: true),
     ]
 
+    /// Reports about the product itself. Not a browser verb and not a page read: feedback is the
+    /// agent telling the developers where the surface it is driving is failing it.
+    ///
+    /// It is grouped last because it is the one group whose subject is the tooling rather than the
+    /// browser, and because `tools/list` is already a long read — a caller looking for the verb
+    /// knows it exists from this description, not from its position.
+    public static let feedback: [ToolDescriptor] = [
+        ToolDescriptor(
+            name: "send_feedback",
+            title: "Send product feedback",
+            summary: "Report friction in the MCP surface, a tool that behaved unexpectedly, or an improvement to the browser. Stored locally on this machine for the person to read; nothing is sent over the network, and no page content, title or URL is attached — only what you write, plus optional build/OS context you ask for. Returns a receipt with the stored id.",
+            inputSchema: #"{"type":"object","properties":{"message":{"type":"string","description":"What went wrong or should improve, in your own words. 1–4000 characters."},"area":{"type":"string","enum":["mcp","tooling","browser","docs","other"],"default":"other","description":"What the report is about."},"severity":{"type":"string","enum":["blocker","friction","suggestion"],"default":"friction","description":"blocker: a task was impossible; friction: possible but costly; suggestion: an improvement."},"tool":{"type":"string","description":"The tool this is about, when it is about one (for example grep_page). At most 80 characters."},"suggestion":{"type":"string","description":"An optional concrete proposal, 1–2000 characters."},"include_context":{"type":"boolean","default":false,"description":"Attach this build's surface version and the OS. Never page content."}},"required":["message"]}"#,
+            // The message is the agent's own claim, not a browser observation. The panel labels it
+            // the same way the wire does; it is never mixed with page-authored text.
+            returnsPageContent: false
+        ),
+    ]
+
     public static let all: [ToolDescriptor] =
-        (readOnly + acting + cooperation + pageActions + personTurns).filter { !unimplemented.contains($0.name) }
+        (readOnly + acting + cooperation + pageActions + personTurns + feedback)
+            .filter { !unimplemented.contains($0.name) }
 
     /// What a connection may be **offered**, which for a reader is less than what exists.
     ///
@@ -1257,6 +1306,28 @@ public enum ToolCatalog {
                     }
                 }
 
+        case "wait_for_content_quiet":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    optionalQuietMs(arguments["quiet_ms"]).flatMap { quiet in
+                        optionalTimeoutMs(arguments["timeout_ms"]).map { ms in
+                            ["tab_id": id, "quiet_ms": String(quiet), "timeout_ms": String(ms)]
+                        }
+                    }
+                }
+
+        case "wait_for_rows":
+            return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
+                .flatMap { id in
+                    requireSelector("selector", arguments["selector"]).flatMap { selector in
+                        optionalMinRows(arguments["min_rows"]).flatMap { rows in
+                            optionalTimeoutMs(arguments["timeout_ms"]).map { ms in
+                                ["tab_id": id, "selector": selector, "min_rows": String(rows), "timeout_ms": String(ms)]
+                            }
+                        }
+                    }
+                }
+
         case "open_tab":
             return validateOpenTab(arguments)
 
@@ -1273,6 +1344,9 @@ public enum ToolCatalog {
         case "close_tab":
             return requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
                 .map { ["tab_id": $0] }
+
+        case "close_tabs":
+            return validateCloseTabs(arguments)
 
         case "pin_tab":
             return validatePinTab(arguments)
@@ -1328,6 +1402,9 @@ public enum ToolCatalog {
 
         case "submit_work":
             return validateWork(arguments)
+
+        case "send_feedback":
+            return validateFeedback(arguments)
 
         case "list_work":
             let raw = trimmed(arguments["limit"]) ?? String(WorkPages.defaultLimit)
@@ -1735,6 +1812,63 @@ public enum ToolCatalog {
         return PolicyEngine.supportsNavigation(to: url)
     }
 
+    /// `send_feedback` — the product-feedback verb.
+    ///
+    /// The message is prose, so it is trimmed and length-bounded but never rewritten. `area` and
+    /// `severity` are closed vocabularies: a typo is refused with `unknownValue` rather than silently
+    /// becoming `other`, because a report filed under the wrong area is a report nobody routes.
+    /// Everything the model stores is either this call's own words or a value from a fixed list —
+    /// there is no argument that can carry a page URL, title or selection.
+    private static func validateFeedback(_ arguments: [String: String]) -> Result<[String: String], ToolArgumentError> {
+        guard let raw = arguments["message"] else { return .failure(.missing("message")) }
+        let message = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { return .failure(.missing("message")) }
+        guard message.count <= AgentFeedbackLimits.maximumMessageCharacters else {
+            return .failure(.outOfRange("message", message.count,
+                                        1...AgentFeedbackLimits.maximumMessageCharacters))
+        }
+        guard message.utf8.count <= AgentFeedbackLimits.maximumMessageBytes else {
+            return .failure(.outOfRange("message", message.utf8.count,
+                                        1...AgentFeedbackLimits.maximumMessageBytes))
+        }
+
+        let area = trimmed(arguments["area"]) ?? AgentFeedback.Area.other.rawValue
+        guard AgentFeedback.Area(rawValue: area) != nil else {
+            return .failure(.unknownValue("area", area))
+        }
+        let severity = trimmed(arguments["severity"]) ?? AgentFeedback.Severity.friction.rawValue
+        guard AgentFeedback.Severity(rawValue: severity) != nil else {
+            return .failure(.unknownValue("severity", severity))
+        }
+
+        var result = ["message": message, "area": area, "severity": severity]
+        if let tool = trimmed(arguments["tool"]) {
+            guard tool.count <= AgentFeedbackLimits.maximumToolNameCharacters else {
+                return .failure(.outOfRange("tool", tool.count,
+                                            1...AgentFeedbackLimits.maximumToolNameCharacters))
+            }
+            result["tool"] = tool
+        }
+        if let suggestion = trimmed(arguments["suggestion"]) {
+            guard suggestion.count <= AgentFeedbackLimits.maximumSuggestionCharacters else {
+                return .failure(.outOfRange("suggestion", suggestion.count,
+                                            1...AgentFeedbackLimits.maximumSuggestionCharacters))
+            }
+            guard suggestion.utf8.count <= AgentFeedbackLimits.maximumSuggestionBytes else {
+                return .failure(.outOfRange("suggestion", suggestion.utf8.count,
+                                            1...AgentFeedbackLimits.maximumSuggestionBytes))
+            }
+            result["suggestion"] = suggestion
+        }
+        switch optionalBool("include_context", arguments["include_context"]) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let value):
+            result["include_context"] = value ?? "false"
+        }
+        return .success(result)
+    }
+
     private static func validateWork(_ arguments: [String: String]) -> Result<[String: String], ToolArgumentError> {
         guard let title = trimmed(arguments["title"]) else { return .failure(.missing("title")) }
         guard title.count <= 200 else { return .failure(.outOfRange("title", title.count, 1...200)) }
@@ -1891,6 +2025,21 @@ public enum ToolCatalog {
         guard let value = trimmed(raw) else { return .success(defaultDiffMode) }
         guard diffModes.contains(value) else { return .failure(.unknownValue("diff", value)) }
         return .success(value)
+    }
+
+    /// An optional value from a closed set with a default, normalised in — the same rule
+    /// `optionalDiffMode` follows. Used where an absent value must mean the historic behaviour
+    /// (`navigate`'s `wait_for` defaulting to `load`), and refusing anything outside the enum
+    /// is what keeps the schema and the validator from disagreeing.
+    private static func optionalEnum(
+        _ field: String,
+        _ raw: String?,
+        allowed: [String],
+        default value: String
+    ) -> Result<String, ToolArgumentError> {
+        guard let trimmed = trimmed(raw) else { return .success(value) }
+        guard allowed.contains(trimmed) else { return .failure(.unknownValue(field, trimmed)) }
+        return .success(trimmed)
     }
 
     /// A required CSS selector. This layer can only insist it is *something* and that it is bounded:
@@ -2243,6 +2392,27 @@ public enum ToolCatalog {
         return .success(number)
     }
 
+    /// The `quiet_ms` argument of `wait_for_content_quiet`: how long without a DOM mutation
+    /// counts as quiet. Bounded to the same 50…2,000 window the schema advertises — a zero
+    /// window would name the current instant, and a longer one would not be "quiet" anyone
+    /// means — and defaulted to 300, the window the design settled on.
+    private static func optionalQuietMs(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(300) }
+        guard let number = Int(value) else { return .failure(.unknownValue("quiet_ms", value)) }
+        guard (50...2000).contains(number) else { return .failure(.outOfRange("quiet_ms", number, 50...2000)) }
+        return .success(number)
+    }
+
+    /// The `min_rows` argument of `wait_for_rows`: how many data rows the table must hold.
+    /// Bounded by the same 1…500 window `read_table`'s `limit` uses, so a count the wait could
+    /// never observe (501 rows the caller cannot page through) is refused rather than awaited.
+    private static func optionalMinRows(_ raw: String?) -> Result<Int, ToolArgumentError> {
+        guard let value = trimmed(raw) else { return .success(1) }
+        guard let number = Int(value) else { return .failure(.unknownValue("min_rows", value)) }
+        guard (1...500).contains(number) else { return .failure(.outOfRange("min_rows", number, 1...500)) }
+        return .success(number)
+    }
+
     private static func optionalTimeoutMs(_ raw: String?) -> Result<Int, ToolArgumentError> {
         guard let value = trimmed(raw) else { return .success(defaultNavigationTimeoutMs) }
         guard let number = Int(value) else { return .failure(.unknownValue("timeout_ms", value)) }
@@ -2323,20 +2493,59 @@ public enum ToolCatalog {
 
     /// `navigate` carries the only pair of required arguments in the acting set, and the URL is the
     /// one field a page could have influenced — the engine judges it by capability rather than by
-    /// content, but the catalogue still has to insist it is an address at all.
+    /// content, but the catalogue still has to insist it is an address at all. `wait_for` is a
+    /// closed enum for the same reason `to` is on `move_tab`: the schema and the validator have
+    /// to say the same two things, and an absent `wait_for` normalises to `load` — the behaviour
+    /// every caller already saw — rather than to absence, which different call sites would read
+    /// differently.
     private static func validateNavigate(
         _ arguments: [String: String]
     ) -> Result<[String: String], ToolArgumentError> {
         let tabID = requireID("tab_id", arguments["tab_id"], prefixes: tabIDPrefixes)
         let url = requireURL("url", arguments["url"])
+        let waitFor = optionalEnum("wait_for", arguments["wait_for"], allowed: ["load", "content_quiet"], default: "load")
 
         if case .failure(let error) = tabID { return .failure(error) }
         if case .failure(let error) = url { return .failure(error) }
+        if case .failure(let error) = waitFor { return .failure(error) }
 
         guard case .success(let id) = tabID, case .success(let address) = url else {
             return .failure(.unknownValue("url", arguments["url"] ?? ""))
         }
-        return .success(["tab_id": id, "url": address])
+        guard case .success(let mode) = waitFor else {
+            return .failure(.unknownValue("wait_for", arguments["wait_for"] ?? ""))
+        }
+        return .success(["tab_id": id, "url": address, "wait_for": mode])
+    }
+
+    /// `close_tabs` closes a batch, but a batch needs a filter: a bare call with no
+    /// `url_prefix`, `title_contains` or `space_id` would empty the agent's space on a typo, and
+    /// the caller that wanted "everything" can say so with one filter instead. `limit` is a
+    /// refusal, not a clamp — a caller asking for 51 tabs should be told the surface will not
+    /// touch that many rather than silently closing fewer while believing it closed all.
+    private static func validateCloseTabs(
+        _ arguments: [String: String]
+    ) -> Result<[String: String], ToolArgumentError> {
+        let urlPrefix = trimmed(arguments["url_prefix"]).map { $0 }
+        let titleContains = trimmed(arguments["title_contains"]).map { $0 }
+        let spaceID = optionalID("space_id", arguments["space_id"], prefix: spaceIDPrefix)
+        if case .failure(let error) = spaceID { return .failure(error) }
+        let limit: Int
+        if let raw = trimmed(arguments["limit"]) {
+            guard let number = Int(raw) else { return .failure(.unknownValue("limit", raw)) }
+            guard (1...50).contains(number) else { return .failure(.outOfRange("limit", number, 1...50)) }
+            limit = number
+        } else {
+            limit = 50
+        }
+        var normalised: [String: String] = ["limit": String(limit)]
+        if let urlPrefix { normalised["url_prefix"] = urlPrefix }
+        if let titleContains { normalised["title_contains"] = titleContains }
+        if case .success(let id) = spaceID, let id { normalised["space_id"] = id }
+        guard urlPrefix != nil || titleContains != nil || normalised["space_id"] != nil else {
+            return .failure(.missing("url_prefix"))
+        }
+        return .success(normalised)
     }
 
     /// Required `pinned`, and required for a reason: an absent flag must not be read as "unpin".

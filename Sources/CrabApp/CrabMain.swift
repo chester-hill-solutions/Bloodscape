@@ -61,8 +61,7 @@ struct CrabMain: CefSwiftApp {
     ///
     /// Read here rather than through the controller for the same reason CDP is: CEF is configured
     /// **before** `init()` runs, so the engine is up before there is a controller to ask. Defaults
-    /// to `true` for a settings file that predates the key — a browser that forgets logins is not
-    /// one a person can use daily.
+    /// to `false` for a settings file that predates the key; an explicit saved opt-in is preserved.
     @MainActor private static var persistSessionCookiesRequested: Bool {
         SettingsStore.load(from: supportDirectory.appendingPathComponent("settings.json"))
             .settings.persistSessionCookies
@@ -171,6 +170,8 @@ struct CrabMain: CefSwiftApp {
 
         let workspaceStore = WorkspaceStore(url: support.appendingPathComponent("workspace.json"))
         let history = HistoryStore.load(from: support.appendingPathComponent("history.json"))
+        let bookmarks = BookmarkStore.load(from: support.appendingPathComponent("bookmarks.json"))
+        let feedback = AgentFeedbackStore.load(from: support.appendingPathComponent("agent-feedback.json"))
         let downloads = DownloadStore.load(from: support.appendingPathComponent("downloads.json"))
         let conversations = ConversationStore(url: support.appendingPathComponent("conversations.json"))
         let usage = CommandUsageStore(url: support.appendingPathComponent("command-usage.json"))
@@ -183,6 +184,8 @@ struct CrabMain: CefSwiftApp {
         let sharedHistory = SharedHistory(history)
         let sharedDownloads = SharedDownloads(downloads)
         let sharedSettings = SharedSettings(store: settingsStore)
+        let sharedBookmarks = SharedBookmarks(bookmarks)
+        let sharedFeedback = SharedFeedback(feedback)
         let built = BrowserController.make(
             engine: Engine.application,
             store: workspaceStore,
@@ -196,7 +199,9 @@ struct CrabMain: CefSwiftApp {
             agentActivity: agentActivity,
             sharedHistory: sharedHistory,
             sharedDownloads: sharedDownloads,
-            sharedSettings: sharedSettings
+            sharedSettings: sharedSettings,
+            sharedBookmarks: sharedBookmarks,
+            sharedFeedback: sharedFeedback
         )
         // DEC-5 shape 1: one shared document, one controller per window. Every window is AppKit-owned
         // by the registry; SwiftUI provides only the menu bar and Settings.
@@ -206,11 +211,16 @@ struct CrabMain: CefSwiftApp {
             settings: settingsStore, conversationStore: conversations,
             commandUsageStore: usage, pageSessionStore: pageSessions, diagnostics: diagnostics,
             agentActivity: agentActivity, sharedHistory: sharedHistory,
-            sharedDownloads: sharedDownloads, sharedSettings: sharedSettings
+            sharedDownloads: sharedDownloads, sharedSettings: sharedSettings,
+            sharedBookmarks: sharedBookmarks, sharedFeedback: sharedFeedback
         )
         registry.register(built)
         controller = built
         self.registry = registry
+
+        // Wire the AppleScript surface into the registry so `open URL` can drive navigation.
+        // Installed once here so the bridge is live before the run loop drains.
+        AppleScriptBridge.installScriptingBridge(registry: registry)
 
         // The launch line says what the app is and which optional surfaces came up. Counts and
         // booleans only: the workspace also holds page-authored titles and URLs, and none of them
@@ -388,7 +398,12 @@ struct CrabMain: CefSwiftApp {
                 // the running one (`FIELD-NOTES-16.md` §8).
                 bundlePath: Bundle.main.bundlePath,
                 catalogueProfile: Self.resolvedCatalogueProfile,
-                debugUploadGrant: Self.debugUploadGrantRequested
+                debugUploadGrant: Self.debugUploadGrantRequested,
+                // The idle lease (WS-U2): off unless `CRAB_IDLE_TIMEOUT` names seconds.
+                idleTimeout: AgentSurfaceHost.Configuration.idleTimeout(
+                    from: ProcessInfo.processInfo.environment
+                ),
+                notificationRelayBindingsURL: support.appendingPathComponent("notification-relay.json")
             ),
             stateProvider: {
                 let key = registry.keyWindowID ?? built.windowID
