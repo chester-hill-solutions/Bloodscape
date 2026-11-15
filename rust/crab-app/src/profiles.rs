@@ -773,6 +773,8 @@ fn select_profile_space_internal(
     if state.space == space_id {
         return Ok(());
     }
+    organization::close_for_context_change(state);
+    omnibox::dismiss(state, tx);
     let Some(window) = state.document.workspace().window(&state.window) else {
         return Err("Profile preview window is missing".into());
     };
@@ -804,6 +806,7 @@ fn select_profile_space_internal(
         .get(&space_id)
         .cloned()
         .unwrap_or_default();
+    clear_address_validation_error(state);
     state.address.replace_text(next_url);
     state.draft.replace_text(next_draft);
     state.address.focused = false;

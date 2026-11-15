@@ -9,6 +9,8 @@ mod find_ui;
 mod harbour;
 mod lifecycle;
 mod native_flows;
+mod omnibox;
+mod organization;
 mod persistence;
 mod profiles;
 use lifecycle::CloseFlow;
@@ -35,6 +37,23 @@ enum AttachmentState {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AddressValidationError {
+    Empty,
+    Invalid,
+    UnsupportedScheme,
+}
+
+impl AddressValidationError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "Enter an address.",
+            Self::Invalid => "Enter a valid address.",
+            Self::UnsupportedScheme => "This address type is unavailable in the preview.",
+        }
+    }
+}
+
 struct State {
     document: WorkspaceDocument,
     persistence: Option<persistence::Persistence>,
@@ -45,6 +64,9 @@ struct State {
     native_flows: native_flows::NativeFlows,
     auth_flows: auth_flows::AuthFlows,
     profile_ui: profiles::ProfileUi,
+    organization: organization::OrganizationState,
+    omnibox: omnibox::OmniboxState,
+    observed_titles: BTreeMap<SidebarItemID, String>,
     window: WindowID,
     space: SpaceID,
     next_id: u64,
@@ -52,6 +74,7 @@ struct State {
     attached: Attachment,
     browsers: BTreeMap<SidebarItemID, BrowserId>,
     address: TextEdit,
+    address_validation_error: Option<AddressValidationError>,
     draft: TextEdit,
     viewport: Rect,
     initial_url: String,
@@ -96,6 +119,9 @@ impl State {
             native_flows: native_flows::NativeFlows::default(),
             auth_flows: auth_flows::AuthFlows::default(),
             profile_ui: profiles::ProfileUi::default(),
+            organization: organization::OrganizationState::default(),
+            omnibox: omnibox::OmniboxState::default(),
+            observed_titles: BTreeMap::new(),
             window,
             space,
             next_id: 6,
@@ -103,6 +129,7 @@ impl State {
             attached,
             browsers: BTreeMap::new(),
             address,
+            address_validation_error: None,
             draft: TextEdit::default(),
             viewport: Rect {
                 x: 220.0,
@@ -196,6 +223,9 @@ impl State {
                             profile.id.as_str()
                         );
                         self.browsers.insert(tab.id.clone(), id);
+                        if tab.is_active && chrome_owns_focus(self) {
+                            let _ = runtime.focus(id, false);
+                        }
                         self.notice.clear();
                         changed = true;
                         id
@@ -233,6 +263,63 @@ fn initial_state() -> State {
     )
 }
 
+fn chrome_owns_focus(state: &State) -> bool {
+    state.address.focused
+        || state.draft.focused
+        || state.dialog_prompt.focused
+        || state.find.query.focused
+        || organization::is_open(state)
+        || native_flows::review_open(state)
+        || auth_flows::review_open(state)
+}
+
+fn resolve_tab_title(
+    custom_title: Option<&str>,
+    observed_title: Option<&str>,
+    fallback: &str,
+) -> String {
+    if let Some(title) = custom_title.filter(|title| !title.trim().is_empty()) {
+        return title.to_owned();
+    }
+    if let Some(title) = observed_title.filter(|title| !title.trim().is_empty()) {
+        return if title == "about:blank" {
+            "New Tab".into()
+        } else {
+            title.to_owned()
+        };
+    }
+    if fallback == "about:blank" {
+        "New Tab".into()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn display_tab_title(state: &State, item: &SidebarItemID, fallback: &str) -> String {
+    let custom = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+        .and_then(|space| space.item(item))
+        .and_then(|item| item.custom_title.as_deref())
+        .filter(|title| !title.trim().is_empty());
+    let observed = state
+        .observed_titles
+        .get(item)
+        .map(String::as_str)
+        .filter(|title| !title.trim().is_empty());
+    resolve_tab_title(custom, observed, fallback)
+}
+
+fn clear_address_validation_error(state: &mut State) {
+    if let Some(error) = state.address_validation_error.take() {
+        if state.notice == error.message() {
+            state.notice.clear();
+        }
+    }
+}
+
 fn window_has_tabs(state: &State) -> bool {
     state
         .document
@@ -249,6 +336,8 @@ fn window_has_tabs(state: &State) -> bool {
 }
 
 fn request_close(state: &mut State, tx: &mut Tx) {
+    organization::close_for_context_change(state);
+    omnibox::dismiss(state, tx);
     auth_flows::cancel_review(state, tx);
     if native_flows::guard_close(state, native_flows::CloseIntent::Window, tx) {
         return;
@@ -306,6 +395,7 @@ fn native_close(state: &mut State, tx: &mut Tx) {
 fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
     let active_closed = state.active_id().as_ref() == Some(item);
     state.browsers.remove(item);
+    state.observed_titles.remove(item);
     state.close_flow.closed(item);
     if let Some((window, space)) = state
         .document
@@ -322,8 +412,10 @@ fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
     let current = state
         .document
         .current_url(&state.window)
-        .unwrap_or("about:blank");
+        .unwrap_or("about:blank")
+        .to_owned();
     if (active_closed || !state.address.focused) && state.address.text != current {
+        clear_address_validation_error(state);
         state.address.replace_text(current);
     }
 }
@@ -351,11 +443,14 @@ fn select_tab(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
     if state.close_flow.window_closing() {
         return;
     }
+    organization::close_for_context_change(state);
+    omnibox::dismiss(state, tx);
     match state
         .document
         .select_item(&state.window, &state.space, &item)
     {
         Ok(_) => {
+            clear_address_validation_error(state);
             state.address.replace_text(
                 state
                     .document
@@ -398,11 +493,14 @@ fn new_tab(state: &mut State, tx: &mut Tx) {
         &state.space,
         pane,
         item.clone(),
-        Some(format!("Tab {}", state.browsers.len() + 1)),
-        Some(state.initial_url.clone()),
+        None,
+        Some("about:blank".into()),
         true,
     ) {
-        Ok(()) => select_tab(state, item, tx),
+        Ok(()) => {
+            select_tab(state, item, tx);
+            focus_location(state, tx);
+        }
         Err(error) => state.notice = error.to_string(),
     }
 }
@@ -417,6 +515,8 @@ fn close_tab(state: &mut State, tx: &mut Tx) {
     let Some(item) = state.active_id() else {
         return;
     };
+    organization::close_for_context_change(state);
+    omnibox::dismiss(state, tx);
     if native_flows::guard_close(state, native_flows::CloseIntent::Tab(item.clone()), tx) {
         return;
     }
@@ -443,17 +543,17 @@ fn close_tab_confirmed(state: &mut State, item: &SidebarItemID, tx: &mut Tx) {
     tx.wake_after(Duration::from_millis(1));
 }
 
-fn submitted_url(input: &str) -> Result<String, &'static str> {
+fn submitted_url(input: &str) -> Result<String, AddressValidationError> {
     let input = input.trim();
     if input.is_empty() {
-        return Err("Enter an address.");
+        return Err(AddressValidationError::Empty);
     }
-    let resolved = crab_state::resolve_address(input).ok_or("Enter a valid address.")?;
+    let resolved = crab_state::resolve_address(input).ok_or(AddressValidationError::Invalid)?;
     let scheme = resolved.url.split(':').next().unwrap_or("");
     if matches!(scheme, "http" | "https" | "file") || resolved.url == "about:blank" {
         Ok(resolved.url)
     } else {
-        Err("This address type is unavailable in the preview.")
+        Err(AddressValidationError::UnsupportedScheme)
     }
 }
 
@@ -462,15 +562,20 @@ fn navigate(state: &mut State, tx: &mut Tx) {
         return;
     }
     let url = match submitted_url(&state.address.text) {
-        Ok(url) => url,
+        Ok(url) => {
+            clear_address_validation_error(state);
+            url
+        }
         Err(error) => {
-            state.notice = error.into();
+            state.address_validation_error = Some(error);
+            state.notice = error.message().into();
             return;
         }
     };
     if state.close_flow.window_closing() {
         return;
     }
+    omnibox::dismiss(state, tx);
     if let Some(id) = state.active_browser() {
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
             match runtime.load_url(id, &url) {
@@ -492,6 +597,7 @@ fn focus_location(state: &mut State, tx: &mut Tx) {
     if auth_flows::review_open(state) {
         return;
     }
+    organization::close_for_context_change(state);
     state.draft.focused = false;
     state.address.focused = true;
     state.address.set_selection(0, state.address.text.len());
@@ -501,6 +607,7 @@ fn focus_location(state: &mut State, tx: &mut Tx) {
     }
     state.chrome_focused = true;
     tx.focus("rust-address", false);
+    omnibox::open(state);
 }
 
 fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -515,6 +622,9 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if native_flows::key(state, event, tx) {
+        return true;
+    }
+    if organization::key(state, event, tx) {
         return true;
     }
     if event.key == Key::Escape && dialogs::escape(state, tx) {
@@ -555,6 +665,7 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 .current_url(&state.window)
                 .unwrap_or("about:blank"),
         );
+        clear_address_validation_error(state);
         state.address.focused = false;
         state.chrome_focused = false;
         tx.blur();
@@ -675,6 +786,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed |= find_ui::poll(state, tx);
     changed |= auth_flows::refresh(state, tx);
     changed |= native_flows::refresh(state, tx);
+    changed |= organization::poll(state, tx);
     if state.close_flow.window_closing() && state.close_flow.drained() {
         agent::stop(state);
     }
@@ -701,6 +813,14 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     for (item, id) in &state.browsers {
         if let Ok(snapshot) = runtime.browser_state(*id) {
+            if snapshot.title.trim().is_empty() {
+                changed |= state.observed_titles.remove(item).is_some();
+            } else if state.observed_titles.get(item) != Some(&snapshot.title) {
+                state
+                    .observed_titles
+                    .insert(item.clone(), snapshot.title.clone());
+                changed = true;
+            }
             if !snapshot.url.is_empty() {
                 changed |= state
                     .document
@@ -728,6 +848,8 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             state.last_chrome_edit = dialogs::ReturnFocus::Page;
         }
         if native_page_focused && state.chrome_focused {
+            organization::close_for_context_change(state);
+            omnibox::dismiss(state, tx);
             state.address.focused = false;
             state.draft.focused = false;
             state.find.query.focused = false;
@@ -737,6 +859,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         let chrome_focused = state.address.focused
             || state.draft.focused
+            || organization::is_open(state)
             || state.dialog_prompt.focused
             || state.find.query.focused
             || native_flows::review_open(state)
@@ -749,8 +872,10 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     let url = state
         .document
         .current_url(&state.window)
-        .unwrap_or("about:blank");
+        .unwrap_or("about:blank")
+        .to_owned();
     if !state.address.focused && state.address.text != url {
+        clear_address_validation_error(state);
         state.address.replace_text(url);
         changed = true;
     }
@@ -778,7 +903,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .label(label)
             .focusable(true)
             .disabled(!enabled)
+            .center()
             .size(width, 34.0)
+            .border(1.0, p.line)
             .radius(5.0)
             .fill(p.control)
             .child(text(label).color(p.text))
@@ -811,6 +938,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .into_iter()
         .map(|tab| {
             let item = tab.id.clone();
+            let title = display_tab_title(state, &item, &tab.title);
             let needs_response = state.browsers.get(&item).is_some_and(|browser| {
                 state
                     .pending_dialogs
@@ -819,11 +947,13 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     || native_flows::needs_response(state, *browser)
                     || auth_flows::needs_response(state, *browser)
             });
-            let label = if needs_response {
-                format!("{} · Needs response", tab.title)
-            } else {
-                tab.title.clone()
-            };
+            let mut label = title.clone();
+            if tab.is_pinned {
+                label.push_str(" · Pinned");
+            }
+            if needs_response {
+                label.push_str(" · Needs response");
+            }
             el().key(format!("rust-tab-{}", item.as_str()))
                 .role("tab")
                 .label(label.clone())
@@ -832,10 +962,30 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .disabled(auth_flows::review_open(state))
                 .w_full()
                 .h(34.0)
+                .border(1.0, p.line)
                 .radius(5.0)
                 .fill(if tab.is_active { p.selected } else { p.control })
                 .on_press_tx(move |state: &mut State, tx| select_tab(state, item.clone(), tx))
-                .child(text(label).color(if tab.is_active { p.focus } else { p.text }))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(title)
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .single_line()
+                                .truncate()
+                                .color(if tab.is_active { p.focus } else { p.text }),
+                        )
+                        .child(if tab.is_pinned {
+                            text("Pinned").color(p.secondary)
+                        } else {
+                            text("")
+                        }),
+                )
         });
     let context = col()
         .key("rust-context")
@@ -871,24 +1021,40 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 })
                 .children(tabs),
         )
-        .child(
+        .child(if organization::is_open(state) {
+            el().h(0.0)
+        } else {
             button(
                 "rust-new-tab",
                 "+  New tab",
                 140.0,
                 !state.close_flow.window_closing() && !auth_flows::review_open(state),
             )
-            .on_press_tx(new_tab),
-        )
-        .child(
+            .on_press_tx(new_tab)
+        })
+        .child(if organization::is_open(state) {
+            el().h(0.0)
+        } else {
             button(
                 "rust-close-tab",
                 "Close tab",
                 140.0,
                 state.close_flow.idle() && !auth_flows::review_open(state),
             )
-            .on_press_tx(close_tab),
-        )
+            .on_press_tx(close_tab)
+        })
+        .child(organization::view(state))
+        .child(if organization::is_open(state) {
+            el().h(0.0)
+        } else {
+            button(
+                "rust-organize-tab",
+                "Organize tab",
+                140.0,
+                organization::can_open(state),
+            )
+            .on_press_tx(organization::open)
+        })
         .child(
             text(persistence::status(state))
                 .key("rust-save-status")
@@ -898,16 +1064,15 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .color(p.secondary),
         )
         .child(
-            button(
-                "rust-save-retry",
-                "Retry save",
-                140.0,
-                state
-                    .persistence
-                    .as_ref()
-                    .is_some_and(|p| p.error.is_some()),
-            )
-            .on_press_tx(persistence::retry),
+            if state
+                .persistence
+                .as_ref()
+                .is_some_and(|p| p.error.is_some())
+            {
+                button("rust-save-retry", "Retry save", 140.0, true).on_press_tx(persistence::retry)
+            } else {
+                el().h(0.0)
+            },
         );
     let address = text_input(&state.address, type_::BODY)
         .key("rust-address")
@@ -919,12 +1084,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .min_w(0.0)
         .h(34.0)
         .padding(8.0)
+        .border(1.0, p.line)
         .radius(5.0)
         .fill(p.control)
         .placeholder("Enter a URL", p.secondary)
         .on_edit(|s: &mut State| &mut s.address)
+        .on_input_change(omnibox::changed)
         .on_submit(navigate)
-        .on_input_key(key);
+        .on_input_key(|state, event, tx| omnibox::key(state, event, tx) || key(state, event, tx));
     let toolbar = row()
         .key("rust-toolbar")
         .w_full()
@@ -999,6 +1166,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(p.page)
         .child(toolbar)
+        .child(omnibox::view(state))
         .child(find_ui::view(state))
         .child(
             text(status)
@@ -1277,5 +1445,112 @@ mod tests {
         assert!(submitted_url("javascript:alert(1)").is_err());
         assert!(submitted_url("data:text/html,hello").is_err());
         assert!(submitted_url(" ").is_err());
+    }
+
+    #[test]
+    fn escape_clears_cancelled_validation_notice_but_keeps_other_notice() {
+        let event = KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        };
+        let mut tx = Tx::default();
+        let mut state = initial_state();
+        state.address.replace_text("javascript:alert(1)");
+        state.address.focused = true;
+        navigate(&mut state, &mut tx);
+        assert_eq!(
+            state.notice,
+            AddressValidationError::UnsupportedScheme.message()
+        );
+        assert!(key(&mut state, &event, &mut tx));
+        assert!(state.notice.is_empty());
+        assert_eq!(state.address.text, "about:blank");
+        assert!(state.address_validation_error.is_none());
+
+        state.address.focused = true;
+        state.address_validation_error = Some(AddressValidationError::UnsupportedScheme);
+        state.notice = "A separate native operation failed".into();
+        assert!(key(&mut state, &event, &mut tx));
+        assert_eq!(state.notice, "A separate native operation failed");
+        assert!(state.address_validation_error.is_none());
+    }
+
+    #[test]
+    fn selecting_a_tab_clears_only_the_abandoned_address_error() {
+        let mut state = initial_state();
+        let first = state.active_id().unwrap();
+        let second = SidebarItemID::new("00000000-0000-4000-8000-000000000007");
+        state
+            .document
+            .open_tab(
+                &state.window,
+                &state.space,
+                PaneID::new("00000000-0000-4000-8000-000000000008"),
+                second.clone(),
+                None,
+                Some("https://second.example/".into()),
+                false,
+            )
+            .unwrap();
+        let mut tx = Tx::default();
+        state.address.replace_text("javascript:alert(1)");
+        state.address.focused = true;
+        navigate(&mut state, &mut tx);
+
+        select_tab(&mut state, second, &mut tx);
+        assert_eq!(state.address.text, "https://second.example/");
+        assert!(state.notice.is_empty());
+        assert!(state.address_validation_error.is_none());
+
+        state.address_validation_error = Some(AddressValidationError::UnsupportedScheme);
+        state.notice = "A separate native operation failed".into();
+        select_tab(&mut state, first, &mut tx);
+        assert_eq!(state.address.text, "about:blank");
+        assert_eq!(state.notice, "A separate native operation failed");
+        assert!(state.address_validation_error.is_none());
+    }
+
+    #[test]
+    fn new_tab_is_untitled_blank_and_focuses_address() {
+        let mut state = initial_state();
+        let mut tx = Tx::default();
+        new_tab(&mut state, &mut tx);
+
+        let item_id = state.active_id().unwrap();
+        let item = state
+            .document
+            .workspace()
+            .window(&state.window)
+            .and_then(|window| window.space(&state.space))
+            .and_then(|space| space.item(&item_id))
+            .unwrap();
+        assert_eq!(item.url(), Some("about:blank"));
+        assert!(item.custom_title.is_none());
+        assert!(state.address.focused);
+        assert_eq!(state.address.text, "about:blank");
+    }
+
+    #[test]
+    fn tab_title_prefers_explicit_name_then_live_page_title() {
+        let mut state = initial_state();
+        let item = state.active_id().unwrap();
+        state
+            .observed_titles
+            .insert(item.clone(), "Live page title".into());
+        assert_eq!(display_tab_title(&state, &item, "fallback"), "Tab 1");
+
+        state
+            .document
+            .rename_tab(&state.window, &state.space, &item, None)
+            .unwrap();
+        assert_eq!(
+            display_tab_title(&state, &item, "fallback"),
+            "Live page title"
+        );
+
+        state
+            .observed_titles
+            .insert(item.clone(), "about:blank".into());
+        assert_eq!(display_tab_title(&state, &item, "about:blank"), "New Tab");
     }
 }

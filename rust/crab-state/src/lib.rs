@@ -9,7 +9,9 @@ mod model;
 mod omnibox;
 mod store;
 
-pub use document::{SelectionError, TabProjection, WorkspaceDocument, WORKSPACE_SCHEMA_VERSION};
+pub use document::{
+    SelectionError, TabMove, TabProjection, WorkspaceDocument, WORKSPACE_SCHEMA_VERSION,
+};
 pub use model::{
     ContentPane, EngineProfileID, ItemKind, PaneArrangement, PaneID, PaneWidthMode, SidebarItem,
     SidebarItemContent, SidebarItemID, Space, SpaceID, SpaceTheme, Window, WindowID, WindowMode,

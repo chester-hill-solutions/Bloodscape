@@ -31,7 +31,11 @@ impl std::fmt::Display for StoreError {
                 write!(f, "workspace schema version {version} is unsupported")
             }
             Self::Locked(path) => write!(f, "workspace already has a writer: {}", path.display()),
-            Self::UnsafePath(path) => write!(f, "refusing symlink or non-file store path: {}", path.display()),
+            Self::UnsafePath(path) => write!(
+                f,
+                "refusing symlink or non-file store path: {}",
+                path.display()
+            ),
             Self::RecoveryPathMustBeSameDirectory(path) => write!(
                 f,
                 "recovery target must share the primary directory: {}",
@@ -121,7 +125,7 @@ impl WorkspaceFileStore {
     ) -> Result<LoadOutcome, StoreError> {
         match fs::symlink_metadata(&self.primary_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(LoadOutcome::Missing)
+                return Ok(LoadOutcome::Missing);
             }
             Err(source) => return Err(io_error(&self.primary_path, source)),
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {

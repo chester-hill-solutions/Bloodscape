@@ -23,6 +23,9 @@ pub enum SelectionError {
     ItemIsNotOpen,
     DuplicateID,
     ItemIsNotTab,
+    ItemIsInFolder,
+    FolderIsNotTab,
+    TopAppIsUnsupported,
 }
 
 impl std::fmt::Display for SelectionError {
@@ -45,6 +48,13 @@ impl std::fmt::Display for SelectionError {
             Self::ItemIsNotOpen => f.write_str("sidebar item is not open in a pane"),
             Self::DuplicateID => f.write_str("stable ID is already in use"),
             Self::ItemIsNotTab => f.write_str("sidebar item is not a tab"),
+            Self::ItemIsInFolder => {
+                f.write_str("tabs inside folders are not supported by this operation")
+            }
+            Self::FolderIsNotTab => f.write_str("sidebar folder is not a tab"),
+            Self::TopAppIsUnsupported => {
+                f.write_str("top-app items are not supported by this operation")
+            }
         }
     }
 }
@@ -380,6 +390,200 @@ impl WorkspaceDocument {
         Err(SelectionError::UnknownItem)
     }
 
+    /// Renames a tab in the addressed active space. Whitespace is trimmed and
+    /// an absent or blank title clears the custom title.
+    pub fn rename_tab(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+        title: Option<&str>,
+    ) -> Result<bool, SelectionError> {
+        let (window_index, space_index, tier, item_index, _in_folder) =
+            self.organization_target(window_id, space_id, item_id)?;
+        let title = title.map(str::trim).filter(|title| !title.is_empty());
+        let items = match tier {
+            TabTier::Pinned => {
+                &mut self.envelope.document.windows[window_index].spaces[space_index].pinned
+            }
+            TabTier::Unpinned => {
+                &mut self.envelope.document.windows[window_index].spaces[space_index].unpinned
+            }
+        };
+        let normalized = title.map(str::to_owned);
+        if items[item_index].custom_title == normalized {
+            return Ok(false);
+        }
+        items[item_index].custom_title = normalized;
+        Ok(true)
+    }
+
+    /// Moves a supported tab to the start of the requested pinned tier while
+    /// keeping its typed item value, panes, and stable ID unchanged.
+    pub fn set_tab_pinned(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+        pinned: bool,
+    ) -> Result<bool, SelectionError> {
+        let (window_index, space_index, tier, item_index, in_folder) =
+            self.organization_target(window_id, space_id, item_id)?;
+        if in_folder {
+            return Err(SelectionError::ItemIsInFolder);
+        }
+        if pinned == (tier == TabTier::Pinned) {
+            return Ok(false);
+        }
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        let moved = match tier {
+            TabTier::Pinned => space.pinned.remove(item_index),
+            TabTier::Unpinned => space.unpinned.remove(item_index),
+        };
+        if pinned {
+            space.pinned.insert(0, moved);
+        } else {
+            space.unpinned.insert(0, moved);
+        }
+        Ok(true)
+    }
+
+    /// Reorders a supported tab inside its current tier. Moving past either
+    /// end is an exact no-op.
+    pub fn move_tab(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+        direction: TabMove,
+    ) -> Result<bool, SelectionError> {
+        let (window_index, space_index, tier, item_index, in_folder) =
+            self.organization_target(window_id, space_id, item_id)?;
+        if in_folder {
+            return Err(SelectionError::ItemIsInFolder);
+        }
+        let items = match tier {
+            TabTier::Pinned => {
+                &mut self.envelope.document.windows[window_index].spaces[space_index].pinned
+            }
+            TabTier::Unpinned => {
+                &mut self.envelope.document.windows[window_index].spaces[space_index].unpinned
+            }
+        };
+        let destination = match direction {
+            TabMove::Earlier => item_index.checked_sub(1),
+            TabMove::Later => (item_index + 1 < items.len()).then_some(item_index + 1),
+        };
+        let Some(destination) = destination else {
+            return Ok(false);
+        };
+        items.swap(item_index, destination);
+        Ok(true)
+    }
+
+    fn organization_target(
+        &self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+    ) -> Result<(usize, usize, TabTier, usize, bool), SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let window = &self.envelope.document.windows[window_index];
+        let Some(space_index) = window.spaces.iter().position(|space| &space.id == space_id) else {
+            return if self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .any(|other| other.spaces.iter().any(|space| &space.id == space_id))
+            {
+                Err(SelectionError::SpaceBelongsToAnotherWindow)
+            } else {
+                Err(SelectionError::UnknownSpace)
+            };
+        };
+        if window.active_space().map(|space| &space.id) != Some(space_id) {
+            return Err(SelectionError::SpaceIsNotActive);
+        }
+        let space = &window.spaces[space_index];
+        if space.folders.iter().any(|folder| {
+            folder
+                .get("id")
+                .and_then(|id| id.get("rawValue"))
+                .and_then(Value::as_str)
+                == Some(item_id.as_str())
+        }) {
+            return Err(SelectionError::FolderIsNotTab);
+        }
+        if space.top_apps.iter().any(|item| &item.id == item_id) {
+            return Err(SelectionError::TopAppIsUnsupported);
+        }
+        let tier_item = space
+            .pinned
+            .iter()
+            .position(|item| &item.id == item_id)
+            .map(|index| (TabTier::Pinned, index))
+            .or_else(|| {
+                space
+                    .unpinned
+                    .iter()
+                    .position(|item| &item.id == item_id)
+                    .map(|index| (TabTier::Unpinned, index))
+            });
+        let Some((tier, item_index)) = tier_item else {
+            return match self.envelope.document.item_location(item_id) {
+                Some((other_window, _)) if other_window != window_id => {
+                    Err(SelectionError::ItemBelongsToAnotherWindow)
+                }
+                Some((_, other_space)) if other_space != space_id => {
+                    Err(SelectionError::ItemIsNotInCurrentSpace)
+                }
+                Some(_) => Err(SelectionError::UnknownItem),
+                None if self.envelope.document.windows.iter().any(|candidate| {
+                    candidate.spaces.iter().any(|candidate_space| {
+                        candidate_space.folders.iter().any(|folder| {
+                            folder
+                                .get("id")
+                                .and_then(|id| id.get("rawValue"))
+                                .and_then(Value::as_str)
+                                == Some(item_id.as_str())
+                        })
+                    })
+                }) =>
+                {
+                    Err(SelectionError::FolderIsNotTab)
+                }
+                None => Err(SelectionError::UnknownItem),
+            };
+        };
+        let item = match tier {
+            TabTier::Pinned => &space.pinned[item_index],
+            TabTier::Unpinned => &space.unpinned[item_index],
+        };
+        if item.content.kind != ItemKind::Tab {
+            return Err(SelectionError::ItemIsNotTab);
+        }
+        let in_folder = space.folders.iter().any(|folder| {
+            folder
+                .get("itemIDs")
+                .and_then(Value::as_array)
+                .is_some_and(|ids| {
+                    ids.iter().any(|id| {
+                        id.get("rawValue").and_then(Value::as_str) == Some(item_id.as_str())
+                    })
+                })
+        });
+        Ok((window_index, space_index, tier, item_index, in_folder))
+    }
+
     /// Read-only UI projection in Swift sidebar tier order.
     pub fn tabs(&self, window_id: &WindowID, space_id: &SpaceID) -> Option<Vec<TabProjection>> {
         let window = self.envelope.document.window(window_id)?;
@@ -400,6 +604,7 @@ impl WorkspaceDocument {
                     title: item.title(),
                     url: item.url().map(str::to_owned),
                     is_active: active_item_id == Some(&item.id),
+                    is_pinned: space.pinned.iter().any(|pinned| pinned.id == item.id),
                 })
                 .collect(),
         )
@@ -546,6 +751,19 @@ pub struct TabProjection {
     pub title: String,
     pub url: Option<String>,
     pub is_active: bool,
+    pub is_pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TabMove {
+    Earlier,
+    Later,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TabTier {
+    Pinned,
+    Unpinned,
 }
 
 fn make_tab_item(id: SidebarItemID, title: Option<String>, url: Option<String>) -> SidebarItem {
