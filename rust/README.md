@@ -113,3 +113,13 @@ fixture is copied from `Tests/AgentSurfaceTests/Fixtures/tool-name-contract.txt`
 and tests compare the two files byte-for-byte. Neither fixture is a live capture.
 Tool and grant fixtures are source-derived sanitized Codable shapes; fixture
 provenance and generation limits are recorded in `crab-protocol/tests/fixtures/README.md`.
+
+## V21 native keyboard acceptance
+
+The [keyboard receipt](../spike/rune-cef/rust-keyboard-validation.json) records
+trusted Return/Space activation and Tab/Shift-Tab cycling within native reviews.
+Permission denial, simulated media, download Keep/Stop, captured-tab close and
+window quit pass with confirmed cancellation cleanup. The 16 consumer tests
+pass; unchanged core sources retain 129 passing tests (145 total). Broader
+IME, VoiceOver and keyboard stress remain open. Current scheduling lives only
+in `MASTER-PLAN.md`.

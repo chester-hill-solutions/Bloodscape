@@ -45,6 +45,19 @@ enum Confirmation {
     Close(CloseConfirmation),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModalAction {
+    Permission(PermissionRequestId, PermissionDecision),
+    Keep,
+    Confirm,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ModalControl {
+    key: String,
+    action: ModalAction,
+}
+
 pub(super) struct NativeFlows {
     permissions: Vec<PendingPermission>,
     review: Option<PermissionReview>,
@@ -52,6 +65,7 @@ pub(super) struct NativeFlows {
     download_error: Option<String>,
     download_order: Vec<DownloadKey>,
     confirmation: Option<Confirmation>,
+    focus_index: usize,
     deferred_focus: Option<DeferredFocus>,
     defer_focus_once: bool,
     fake_media: bool,
@@ -66,6 +80,7 @@ impl Default for NativeFlows {
             download_error: None,
             download_order: Vec::new(),
             confirmation: None,
+            focus_index: 0,
             deferred_focus: None,
             defer_focus_once: false,
             fake_media: std::env::var("CRAB_RUST_FAKE_MEDIA").as_deref() == Ok("1"),
@@ -188,6 +203,18 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
         changed = true;
     }
 
+    let controls = modal_controls(state);
+    if !controls.is_empty() {
+        let focused_is_current = tx
+            .focused()
+            .is_some_and(|focused| controls.iter().any(|control| control.key == focused));
+        if !focused_is_current {
+            state.native_flows.focus_index = state.native_flows.focus_index.min(controls.len() - 1);
+            tx.focus(controls[state.native_flows.focus_index].key.clone(), true);
+            changed = true;
+        }
+    }
+
     changed |= settle_deferred_focus(state, tx);
     changed
 }
@@ -222,6 +249,7 @@ fn focus_confirmation(state: &mut State, key: &'static str, tx: &mut Tx) {
     state.draft.focused = false;
     state.dialog_prompt.focused = false;
     state.chrome_focused = true;
+    state.native_flows.focus_index = 0;
     tx.focus(key, true);
     queue_rune_focus(state, key);
 }
@@ -362,6 +390,7 @@ fn open_permission_review(state: &mut State, id: PermissionRequestId, tx: &mut T
     state.address.focused = false;
     state.draft.focused = false;
     state.chrome_focused = true;
+    state.native_flows.focus_index = default_permission_control_index(request.kind);
     if let Some(window) = state.shell.borrow().as_ref() {
         window.open();
     }
@@ -377,6 +406,84 @@ fn open_permission_review(state: &mut State, id: PermissionRequestId, tx: &mut T
 
 fn permission_control_key(id: PermissionRequestId, action: &str) -> String {
     format!("rust-permission-{}-{action}", id.0)
+}
+
+fn modal_controls(state: &State) -> Vec<ModalControl> {
+    if let Some(review) = state.native_flows.review.as_ref() {
+        return permission_controls(review.request.id, review.request.kind);
+    }
+    match state.native_flows.confirmation.as_ref() {
+        Some(Confirmation::Download { key, .. }) => download_controls(
+            state
+                .native_flows
+                .downloads
+                .iter()
+                .find(|snapshot| snapshot.key == *key)
+                .is_some_and(active_download),
+        ),
+        Some(Confirmation::Close(_)) => download_controls(true),
+        None => Vec::new(),
+    }
+}
+
+fn download_controls(can_confirm: bool) -> Vec<ModalControl> {
+    let mut controls = vec![ModalControl {
+        key: "rust-download-cancel-keep".into(),
+        action: ModalAction::Keep,
+    }];
+    if can_confirm {
+        controls.push(ModalControl {
+            key: "rust-download-cancel-confirm".into(),
+            action: ModalAction::Confirm,
+        });
+    }
+    controls
+}
+
+fn permission_controls(id: PermissionRequestId, kind: PermissionKind) -> Vec<ModalControl> {
+    let mut controls = Vec::with_capacity(3);
+    if kind != PermissionKind::Geolocation {
+        controls.push(ModalControl {
+            key: permission_control_key(id, "allow"),
+            action: ModalAction::Permission(id, PermissionDecision::Allow),
+        });
+    }
+    controls.push(ModalControl {
+        key: permission_control_key(id, "deny"),
+        action: ModalAction::Permission(id, PermissionDecision::Deny),
+    });
+    controls.push(ModalControl {
+        key: permission_control_key(id, "dismiss"),
+        action: ModalAction::Permission(id, PermissionDecision::Dismiss),
+    });
+    controls
+}
+
+fn next_control_index(current: usize, count: usize, backwards: bool) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if backwards {
+        (current + count - 1) % count
+    } else {
+        (current + 1) % count
+    }
+}
+
+fn control_for_focused_key<'a>(
+    controls: &'a [ModalControl],
+    focused: Option<&str>,
+) -> Option<&'a ModalControl> {
+    let focused = focused?;
+    controls.iter().find(|control| control.key == focused)
+}
+
+fn default_permission_control_index(kind: PermissionKind) -> usize {
+    if kind == PermissionKind::Geolocation {
+        0
+    } else {
+        1
+    }
 }
 
 fn permission_kind_label(kind: &PermissionKind) -> &'static str {
@@ -439,23 +546,64 @@ fn finish_permission_review(state: &mut State, tx: &mut Tx, return_focus: dialog
 }
 
 pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if event.key != Key::Escape {
+    let controls = modal_controls(state);
+    if controls.is_empty() {
         return false;
     }
-    if let Some(id) = state
-        .native_flows
-        .review
-        .as_ref()
-        .map(|review| review.request.id)
-    {
-        resolve_permission(state, id, PermissionDecision::Dismiss, tx);
+    if event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo {
+        return false;
+    }
+    match &event.key {
+        Key::Escape if !event.mods.shift => {
+            if tx.key_repeat() {
+                return true;
+            }
+            if let Some(id) = state
+                .native_flows
+                .review
+                .as_ref()
+                .map(|review| review.request.id)
+            {
+                resolve_permission(state, id, PermissionDecision::Dismiss, tx);
+            } else {
+                dismiss_confirmation(state, tx);
+            }
+            true
+        }
+        Key::Tab => {
+            let current = tx
+                .focused()
+                .and_then(|focused| controls.iter().position(|control| control.key == focused))
+                .unwrap_or_else(|| state.native_flows.focus_index.min(controls.len() - 1));
+            let next = next_control_index(current, controls.len(), event.mods.shift);
+            state.native_flows.focus_index = next;
+            tx.focus(controls[next].key.clone(), true);
+            true
+        }
+        Key::Enter => activate_focused_control(state, &controls, event, tx),
+        Key::Text(text) if text == " " => activate_focused_control(state, &controls, event, tx),
+        _ => false,
+    }
+}
+
+fn activate_focused_control(
+    state: &mut State,
+    controls: &[ModalControl],
+    event: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if event.mods.shift || tx.key_repeat() {
         return true;
     }
-    if state.native_flows.confirmation.is_some() {
-        dismiss_confirmation(state, tx);
+    let Some(control) = control_for_focused_key(&controls, tx.focused()) else {
         return true;
+    };
+    match control.action {
+        ModalAction::Permission(id, decision) => resolve_permission(state, id, decision, tx),
+        ModalAction::Keep => dismiss_confirmation(state, tx),
+        ModalAction::Confirm => confirm_stop(state, tx),
     }
-    false
+    true
 }
 
 fn active_download(snapshot: &DownloadSnapshot) -> bool {
@@ -638,6 +786,74 @@ fn button(key: impl Into<String>, label: &str, enabled: bool) -> El {
         .child(text(label).color(p.text))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{
+        ModalAction, control_for_focused_key, default_permission_control_index, download_controls,
+        next_control_index, permission_controls,
+    };
+    use crab_cef::runtime::{PermissionDecision, PermissionKind, PermissionRequestId};
+
+    #[test]
+    fn permission_review_defaults_to_deny_and_tab_order_is_explicit() {
+        let id = PermissionRequestId(17);
+        let location = permission_controls(id, PermissionKind::Geolocation);
+        assert_eq!(location.len(), 2);
+        assert_eq!(
+            location[default_permission_control_index(PermissionKind::Geolocation)].action,
+            ModalAction::Permission(id, PermissionDecision::Deny)
+        );
+        assert_eq!(
+            location[0].action,
+            ModalAction::Permission(id, PermissionDecision::Deny)
+        );
+        assert_eq!(
+            location[1].action,
+            ModalAction::Permission(id, PermissionDecision::Dismiss)
+        );
+
+        let media = permission_controls(id, PermissionKind::CameraAndMicrophone);
+        assert_eq!(media.len(), 3);
+        assert_eq!(
+            media[0].action,
+            ModalAction::Permission(id, PermissionDecision::Allow)
+        );
+        assert_eq!(
+            media[default_permission_control_index(PermissionKind::CameraAndMicrophone)].action,
+            ModalAction::Permission(id, PermissionDecision::Deny)
+        );
+        assert_eq!(
+            media[2].action,
+            ModalAction::Permission(id, PermissionDecision::Dismiss)
+        );
+    }
+
+    #[test]
+    fn modal_tab_cycles_forward_and_backward_without_leaving_controls() {
+        assert_eq!(next_control_index(0, 3, false), 1);
+        assert_eq!(next_control_index(2, 3, false), 0);
+        assert_eq!(next_control_index(0, 3, true), 2);
+        assert_eq!(next_control_index(2, 3, true), 1);
+        assert_eq!(next_control_index(0, 0, false), 0);
+    }
+
+    #[test]
+    fn stale_cancel_confirmation_removes_stop_action_and_focus_never_defaults() {
+        let active = download_controls(true);
+        let finished = download_controls(false);
+        assert_eq!(active.len(), 2);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(
+            active[1].action,
+            ModalAction::Confirm,
+            "the second control is an explicit stop action"
+        );
+        assert_eq!(finished[0].action, ModalAction::Keep);
+        assert!(control_for_focused_key(&active, None).is_none());
+        assert!(control_for_focused_key(&active, Some("outside-modal")).is_none());
+    }
+}
+
 fn download_status(snapshot: &DownloadSnapshot) -> String {
     let bytes = match snapshot.total_bytes.filter(|total| *total > 0) {
         Some(total) => format!("{} of {total} bytes", snapshot.received_bytes),
@@ -791,6 +1007,7 @@ pub(super) fn panel(state: &State) -> El {
         return panel
             .role("dialog")
             .label(title.clone())
+            .on_key(key)
             .child(text(title).role("status").color(harbour::palette().text))
             .child(text(helper).wrap().color(harbour::palette().secondary))
             .child(
@@ -811,6 +1028,7 @@ pub(super) fn panel(state: &State) -> El {
             .key(permission_control_key(id, "form"))
             .role("dialog")
             .label(format!("{label} permission"))
+            .on_key(key)
             .child(text(format!("{label} permission request")).color(harbour::palette().text))
             .child(
                 text(if request.is_main_frame == Some(false) {
