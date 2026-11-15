@@ -76,6 +76,13 @@ impl JourneyProvider<'_> {
         if self.state.shutdown || self.state.close_flow.window_closing() {
             return Err(failed("state_unavailable", "The browser is closing."));
         }
+        if profiles::agent_profile_id(self.state) != Some(call.grant.profile_id.raw_value.as_str())
+        {
+            return Err(failed(
+                "no_agent_profile",
+                "The grant is not bound to this app's dedicated agent profile.",
+            ));
+        }
         let profile = self.state.document.workspace().profiles.iter().find(|p| {
             p.pointer("/id/rawValue")
                 .and_then(serde_json::Value::as_str)
@@ -193,9 +200,15 @@ impl JourneyProvider<'_> {
                 if !call.grant.capabilities.contains(&Capability::ActTabsOwn) {
                     return Err(failed("denied", "Missing act:tabs(own)."));
                 }
+                let agent_space = profiles::agent_space_id(self.state).ok_or_else(|| {
+                    failed(
+                        "state_unavailable",
+                        "The dedicated agent space is unavailable.",
+                    )
+                })?;
                 if space_id
                     .as_deref()
-                    .is_some_and(|id| id != self.state.space.as_str())
+                    .is_some_and(|id| id != agent_space.as_str())
                 {
                     return Err(failed(
                         "foreign_item",
@@ -207,7 +220,7 @@ impl JourneyProvider<'_> {
                     .document
                     .workspace()
                     .window(&self.state.window)
-                    .and_then(|w| w.spaces.iter().find(|s| s.id == self.state.space))
+                    .and_then(|w| w.spaces.iter().find(|s| &s.id == agent_space))
                     .ok_or_else(|| {
                         failed("state_unavailable", "The agent space is unavailable.")
                     })?;
@@ -223,13 +236,13 @@ impl JourneyProvider<'_> {
                         "The tab ID sequence is exhausted.",
                     ));
                 }
-                let item = SidebarItemID::new(agent::new_id(self.state, "si", self.state.next_id));
-                let pane = PaneID::new(agent::new_id(self.state, "pn", self.state.next_id + 1));
+                let item = SidebarItemID::new(agent::new_id("si", self.state.next_id));
+                let pane = PaneID::new(agent::new_id("pn", self.state.next_id + 1));
                 let mut staged = self.state.document.clone();
                 staged
                     .open_tab(
                         &self.state.window,
-                        &self.state.space,
+                        agent_space,
                         pane,
                         item.clone(),
                         None,
@@ -238,7 +251,7 @@ impl JourneyProvider<'_> {
                     )
                     .map_err(|e| failed("state_unavailable", e.to_string()))?;
                 let actual = url.as_deref().unwrap_or("about:blank");
-                let profile = profiles::spec_for_space(self.state, &self.state.space)
+                let profile = profiles::spec_for_space(self.state, agent_space)
                     .map_err(|error| failed("state_unavailable", error))?;
                 if profile.id.as_str() != call.grant.profile_id.raw_value {
                     return Err(failed(
@@ -543,5 +556,90 @@ impl BrowserProvider for JourneyProvider<'_> {
     }
     fn disconnected(&mut self, session_id: &str) {
         self.state.journey.owners.detach_session(session_id);
+    }
+}
+
+#[cfg(test)]
+mod mixed_profile_tests {
+    use super::*;
+    use crab_agent::{journey::own_tab_grant, provider::ProviderCall};
+    use crab_protocol::grant::{EngineProfileId, Transport};
+    use serde_json::Map;
+
+    fn state() -> State {
+        let mut state = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/".into(),
+        );
+        profiles::configure_product(&mut state, true, true).unwrap();
+        state
+    }
+
+    fn call(profile: String) -> ProviderCall {
+        ProviderCall {
+            session_id: "agent-session".into(),
+            grant: own_tab_grant(EngineProfileId { raw_value: profile }, Transport::Stdio),
+            call_id: "request-1".into(),
+            tool: "get_tab".into(),
+            arguments: Map::new(),
+        }
+    }
+
+    #[test]
+    fn journey_grant_is_bound_to_the_dedicated_nonprivate_agent_profile() {
+        let mut state = state();
+        let agent_profile = profiles::agent_profile_id(&state).unwrap().to_owned();
+        let private_profile = state.profile_ui.private_profile_id.clone().unwrap();
+        let a_profile = "pf_rust_profile_a".to_owned();
+        let provider = JourneyProvider { state: &mut state };
+        assert!(provider.verify_profile(&call(agent_profile)).is_ok());
+        assert_eq!(
+            provider.verify_profile(&call(a_profile)).unwrap_err().code,
+            "no_agent_profile"
+        );
+        assert_eq!(
+            provider
+                .verify_profile(&call(private_profile))
+                .unwrap_err()
+                .code,
+            "no_agent_profile"
+        );
+    }
+
+    #[test]
+    fn journey_item_scope_rejects_a_b_and_private_tabs() {
+        let mut state = state();
+        let a_item = state
+            .document
+            .tabs(&state.window, &SpaceID::new("sp_rust_profile_a"))
+            .unwrap()[0]
+            .id
+            .clone();
+        let private_item = state
+            .document
+            .tabs(
+                &state.window,
+                state.profile_ui.private_space_id.as_ref().unwrap(),
+            )
+            .unwrap()[0]
+            .id
+            .clone();
+        let grant = call(profiles::agent_profile_id(&state).unwrap().into());
+        let provider = JourneyProvider { state: &mut state };
+        assert_eq!(
+            provider
+                .owned(&grant, a_item.as_str(), false)
+                .unwrap_err()
+                .code,
+            "foreign_item"
+        );
+        assert_eq!(
+            provider
+                .owned(&grant, private_item.as_str(), false)
+                .unwrap_err()
+                .code,
+            "foreign_item"
+        );
     }
 }

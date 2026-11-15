@@ -38,6 +38,54 @@ fn document_without_custom_title() -> WorkspaceDocument {
     WorkspaceDocument::from_value(value).unwrap()
 }
 
+fn mixed_profile_document(active_space: &str) -> WorkspaceDocument {
+    let mut value = document().to_value().unwrap();
+    let profiles = value["document"]["profiles"].as_array_mut().unwrap();
+    let mut personal = profiles[0].clone();
+    personal["id"]["rawValue"] = json!("pf_personal");
+    personal["storageID"] = json!("personal-storage");
+    personal["name"] = json!("Personal");
+    personal["isAgentProfile"] = json!(false);
+    let mut private = personal.clone();
+    private["id"]["rawValue"] = json!("pf_private");
+    private["storageID"] = json!("private-storage");
+    private["name"] = json!("Private");
+    private["isIncognito"] = json!(true);
+    profiles.push(personal);
+    profiles.push(private);
+
+    let window = &mut value["document"]["windows"][0];
+    let template = window["spaces"][0].clone();
+    let mut personal_space = template.clone();
+    personal_space["id"]["rawValue"] = json!("sp_personal");
+    personal_space["title"] = json!("Personal workspace");
+    personal_space["profileID"]["rawValue"] = json!("pf_personal");
+    personal_space["unpinned"][0]["id"]["rawValue"] = json!("si_personal");
+    personal_space["unpinned"][0]["content"]["value"]["url"] =
+        json!("https://personal-secret.invalid/");
+    personal_space["content"][0]["itemID"]["rawValue"] = json!("si_personal");
+    personal_space["content"][0]["id"]["rawValue"] = json!("pn_personal");
+    personal_space["activePaneID"]["rawValue"] = json!("pn_personal");
+
+    let mut private_space = template;
+    private_space["id"]["rawValue"] = json!("sp_private");
+    private_space["title"] = json!("Private workspace");
+    private_space["profileID"]["rawValue"] = json!("pf_private");
+    private_space["unpinned"][0]["id"]["rawValue"] = json!("si_private");
+    private_space["unpinned"][0]["content"]["value"]["url"] =
+        json!("https://private-secret.invalid/");
+    private_space["content"][0]["itemID"]["rawValue"] = json!("si_private");
+    private_space["content"][0]["id"]["rawValue"] = json!("pn_private");
+    private_space["activePaneID"]["rawValue"] = json!("pn_private");
+
+    let spaces = window["spaces"].as_array_mut().unwrap();
+    spaces[0]["title"] = json!("Agent workspace");
+    spaces.push(personal_space);
+    spaces.push(private_space);
+    window["activeSpaceID"]["rawValue"] = json!(active_space);
+    WorkspaceDocument::from_json(&value.to_string()).unwrap()
+}
+
 fn grant(profile: &str) -> SessionGrant {
     SessionGrant {
         capabilities: BTreeSet::from([Capability::ReadSidebar]),
@@ -256,6 +304,118 @@ fn model_title_is_used_when_live_snapshot_is_absent_and_foreign_scope_fails_clos
     )
     .unwrap_err();
     assert_eq!(error.code(), "state_unavailable");
+}
+
+#[test]
+fn mixed_profiles_keep_topology_metadata_but_withhold_foreign_page_data() {
+    let doc = mixed_profile_document("sp_personal");
+    let live = BTreeMap::from([
+        (
+            "si_personal".into(),
+            LiveTab {
+                engine_tab_id: Some("tb_personal".into()),
+                title: "PERSONAL SECRET TITLE".into(),
+                url: "https://personal-secret.invalid/".into(),
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                progress: 1.0,
+                is_muted: false,
+                zoom_factor: None,
+                failure: None,
+                last_page_read_timed_out_at: None,
+            },
+        ),
+        (
+            "si_private".into(),
+            LiveTab {
+                engine_tab_id: Some("tb_private".into()),
+                title: "PRIVATE SECRET TITLE".into(),
+                url: "https://private-secret.invalid/".into(),
+                is_loading: false,
+                can_go_back: false,
+                can_go_forward: false,
+                progress: 1.0,
+                is_muted: false,
+                zoom_factor: None,
+                failure: None,
+                last_page_read_timed_out_at: None,
+            },
+        ),
+    ]);
+
+    let profiles = read("list_profiles", json!({}), &doc, &BTreeMap::new()).unwrap();
+    let profiles: Value = serde_json::from_str(&profiles.data).unwrap();
+    assert_eq!(profiles["count"], 3);
+    assert_eq!(profiles["profiles"][2]["id"], "pf_private");
+    for profile_id in ["pf_personal", "pf_private"] {
+        assert_eq!(
+            read("list_tabs", json!({"profile_id":profile_id}), &doc, &live)
+                .unwrap_err()
+                .code(),
+            "foreign_item"
+        );
+    }
+
+    let spaces = read("list_spaces", json!({}), &doc, &BTreeMap::new()).unwrap();
+    let spaces: Value = serde_json::from_str(&spaces.data).unwrap();
+    assert_eq!(spaces["count"], 3);
+    assert!(spaces.to_string().contains("sp_private"));
+    assert!(!spaces.to_string().contains("private-secret.invalid"));
+
+    let tabs = read("list_tabs", json!({}), &doc, &live).unwrap();
+    let tabs: Value = serde_json::from_str(&tabs.data).unwrap();
+    assert_eq!(tabs["count"], 1);
+    assert_eq!(tabs["tabs"][0]["profile_id"], "pf_agent");
+    assert!(!tabs.to_string().contains("PERSONAL SECRET"));
+    assert!(!tabs.to_string().contains("PRIVATE SECRET"));
+
+    let windows = read("list_windows", json!({}), &doc, &live).unwrap();
+    assert_eq!(windows.provenance, ToolProvenance::AppState);
+    let windows: Value = serde_json::from_str(&windows.data).unwrap();
+    assert_eq!(windows["windows"][0]["active_space_id"], "sp_personal");
+    assert_eq!(windows["windows"][0]["title"], "");
+    assert!(!windows.to_string().contains("PERSONAL SECRET"));
+    assert!(!windows.to_string().contains("personal-secret.invalid"));
+
+    for (space_id, tab_id) in [("sp_personal", "si_personal"), ("sp_private", "si_private")] {
+        let error = read("list_tabs", json!({"space_id":space_id}), &doc, &live).unwrap_err();
+        assert_eq!(error.code(), "foreign_space");
+        assert_eq!(
+            read("get_tab", json!({"tab_id":tab_id}), &doc, &live)
+                .unwrap_err()
+                .code(),
+            "foreign_item"
+        );
+    }
+    let unknown_space = read("list_tabs", json!({"space_id":"sp_missing"}), &doc, &live).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&unknown_space.data).unwrap()["count"],
+        0
+    );
+
+    let active = WindowID::new("ws_main");
+    let context = read("get_active_context", json!({}), &doc, &live).unwrap();
+    assert_eq!(context.provenance, ToolProvenance::AppState);
+    let context: Value = serde_json::from_str(&context.data).unwrap();
+    assert_eq!(context["space_id"], "sp_personal");
+    assert!(context.get("tab").is_none());
+    assert!(!context.to_string().contains("PERSONAL SECRET"));
+    assert!(!context.to_string().contains("personal-secret.invalid"));
+
+    let private_grant = grant("pf_private");
+    let unavailable = reads::read(
+        "list_profiles",
+        &Map::new(),
+        &private_grant,
+        &ReadContext {
+            document: &doc,
+            active_window: &active,
+            live: &live,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(unavailable.code(), "state_unavailable");
 }
 
 #[test]

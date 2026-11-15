@@ -16,7 +16,7 @@ permissions:
 jobs:
   rust:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -25,7 +25,18 @@ jobs:
           components: rustfmt
       - name: Format
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+      - name: Packaging boundary tests
+        run: python3 -m unittest scripts.test_prepare_rust_cef scripts.test_package_rust_app
       - name: Check workspace
         run: cargo check --manifest-path rust/Cargo.toml --workspace --all-features --all-targets --locked
       - name: Test workspace
         run: cargo test --manifest-path rust/Cargo.toml --workspace --all-features --locked
+      - name: Build app and CEF helper with pinned SDK
+        run: python3 scripts/build-rust-app.py --profile release --receipt "$RUNNER_TEMP/crab-rust-build.json"
+      - name: Package product app
+        run: >-
+          python3 scripts/package-rust-app.py
+          --build-receipt "$RUNNER_TEMP/crab-rust-build.json"
+          --output "$RUNNER_TEMP/CrabScape.app"
+          --disposable
+          --log-file "$RUNNER_TEMP/crabscape-runtime.log"

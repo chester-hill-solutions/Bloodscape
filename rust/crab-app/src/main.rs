@@ -1,29 +1,19 @@
 //! First Swift-free Rune browser consumer. The workspace is the domain owner;
 //! this module keeps only presentation edits and native browser resources.
-#[path = "rust_browser/agent.rs"]
 mod agent;
-#[path = "rust_browser/agent_journey.rs"]
 mod agent_journey;
-#[path = "rust_browser/auth_flows.rs"]
 mod auth_flows;
-#[path = "rust_browser/dialogs.rs"]
+mod config;
 mod dialogs;
-#[path = "rust_browser/find_ui.rs"]
 mod find_ui;
 mod harbour;
-#[path = "rust_browser/lifecycle.rs"]
 mod lifecycle;
-#[path = "rust_browser/native_flows.rs"]
 mod native_flows;
-#[path = "rust_browser/persistence.rs"]
 mod persistence;
-#[path = "rust_browser/profiles.rs"]
 mod profiles;
 use lifecycle::CloseFlow;
 
-use crab_cef::runtime::{
-    BrowserId, CefPaths, CefRuntime, PendingPageDialog, Rect, SafeStoragePolicy,
-};
+use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, Rect};
 use crab_state::{EngineProfileID, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument};
 use rune::tok::type_;
 use rune::{
@@ -31,7 +21,6 @@ use rune::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -50,7 +39,6 @@ struct State {
     document: WorkspaceDocument,
     persistence: Option<persistence::Persistence>,
     agent: Option<crab_agent::endpoint::ReadEndpoint>,
-    agent_mode: bool,
     agent_clients: usize,
     journey: agent::JourneyState,
     find: find_ui::FindState,
@@ -102,7 +90,6 @@ impl State {
             document,
             persistence: None,
             agent: None,
-            agent_mode: false,
             agent_clients: 0,
             journey: agent::JourneyState::default(),
             find: find_ui::FindState::default(),
@@ -402,9 +389,9 @@ fn new_tab(state: &mut State, tx: &mut Tx) {
         state.notice = "Workspace ID sequence is exhausted".into();
         return;
     }
-    let item = SidebarItemID::new(agent::new_id(state, "si", state.next_id));
+    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
     state.next_id += 1;
-    let pane = PaneID::new(agent::new_id(state, "pn", state.next_id));
+    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
     state.next_id += 1;
     match state.document.open_tab(
         &state.window,
@@ -1112,78 +1099,61 @@ fn redirect_log() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     redirect_log();
+    let config = match config::Command::parse_from(std::env::args_os())? {
+        config::Command::Run(config) => config,
+        config::Command::Help => {
+            print!("{}", config::HELP);
+            return Ok(());
+        }
+        config::Command::Version => {
+            println!("{}", config::version_text());
+            return Ok(());
+        }
+    };
+    if config.fake_media {
+        // CEF and the native permission disclosure share this explicit startup flag.
+        // It is set before the agent listener or CEF can start worker threads.
+        unsafe { std::env::set_var("CRAB_RUST_FAKE_MEDIA", "1") };
+    }
     let startup = std::time::Instant::now();
     eprintln!("RUST_BROWSER_MAIN_START pid={}", std::process::id());
-    let executable = std::env::current_exe()?;
-    let contents = executable
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or("missing app Contents")?;
-    let framework = std::env::var_os("CRAB_RUST_CEF_FRAMEWORK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| contents.join("Frameworks/Chromium Embedded Framework.framework"));
-    let helper = std::env::var_os("CRAB_RUST_CEF_HELPER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            contents
-                .join("Frameworks/CrabRustBrowser Helper.app/Contents/MacOS/CrabRustBrowser Helper")
-        });
-    let support = PathBuf::from(
-        std::env::var_os("CRAB_RUST_SUPPORT").ok_or("missing disposable support path")?,
-    );
+    let support = config.support_dir.clone();
+    std::fs::create_dir_all(&support)?;
     let cache = support.join("cef-cache");
     std::fs::create_dir_all(&cache)?;
-    let url = std::env::var("CRAB_RUST_URL").unwrap_or_else(|_| "about:blank".into());
     // Refuse unsupported/corrupt or concurrently owned storage before starting CEF.
     let engine = Rc::new(RefCell::new(None));
     let attached = Rc::new(RefCell::new(AttachmentState::Pending));
-    let mut startup_state = State::new(engine.clone(), attached.clone(), url.clone());
-    let profile_preview = std::env::var("CRAB_RUST_PROFILE_PREVIEW").as_deref() == Ok("1");
-    let private_preview = std::env::var("CRAB_RUST_PRIVATE_PROFILE_PREVIEW").as_deref() == Ok("1");
-    if private_preview && !profile_preview {
-        return Err("Private preview requires the dedicated profile preview.".into());
+    let mut startup_state = State::new(engine.clone(), attached.clone(), config.start_url.clone());
+    let profiles_enabled =
+        config.profiles || config.private_profiles || config.agent_mode.is_some();
+    if profiles_enabled {
+        profiles::configure_product(
+            &mut startup_state,
+            config.private_profiles,
+            config.agent_mode.is_some(),
+        )?;
     }
-    if profile_preview
-        && (std::env::var("CRAB_RUST_AGENT_READ").as_deref() == Ok("1")
-            || std::env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1"))
-    {
-        return Err("Select either the dedicated profile or agent preview.".into());
-    }
-    if std::env::var("CRAB_RUST_AGENT_READ").as_deref() == Ok("1")
-        || std::env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1")
-    {
-        agent::configure(&mut startup_state, &support)?;
-    } else {
-        if profile_preview {
-            if private_preview {
-                profiles::configure_private(&mut startup_state)?;
-            } else {
-                profiles::configure(&mut startup_state)?;
-            }
-        }
-        let store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
-        let restored = store.load()?;
-        persistence::attach(&mut startup_state, store, restored)?;
+    let store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
+    let restored = store.load()?;
+    persistence::attach(&mut startup_state, store, restored)?;
+    if let Some(agent_mode) = config.agent_mode {
+        agent::configure(&mut startup_state, &support, agent_mode)?;
     }
     crab_cef::macos_application::install_cef_application()?;
     let runtime = CefRuntime::initialize(CefPaths {
-        resources: framework.join("Resources"),
-        framework,
-        helper,
+        resources: config.framework.join("Resources"),
+        framework: config.framework,
+        helper: config.helper,
         cache,
-        safe_storage: SafeStoragePolicy::DisposableMockKeychain,
+        safe_storage: config.safe_storage,
     })?;
     eprintln!(
         "RUST_BROWSER_CEF_READY elapsed_ms={}",
         startup.elapsed().as_millis()
     );
     *engine.borrow_mut() = Some(runtime);
-    let mut spec = AppSpec::new(
-        "CrabScape · Rust preview",
-        (1280.0, 860.0),
-        initial_state,
-        view,
-    );
+    let mut spec = AppSpec::new("CrabScape", (1280.0, 860.0), initial_state, view);
     spec.min_size = Some((960.0, 640.0));
     spec.poll = Some(poll);
     spec.setup = Some(setup);

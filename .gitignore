@@ -4,6 +4,7 @@ dist/
 .cef/
 spike/.cef/
 spike/dist/
+/.cache/crab-rust/
 
 # A 75 MB binary slice of Arc.app. The part worth keeping is the report beside it
 # (`re/REPORT.md`), which records what was learned rather than the bytes it was learned from.

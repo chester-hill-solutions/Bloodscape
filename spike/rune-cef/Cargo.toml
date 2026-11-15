@@ -20,7 +20,7 @@ crab-protocol = { path = "../../rust/crab-protocol", optional = true }
 
 [[bin]]
 name = "crab-rust-browser"
-path = "src/rust_browser.rs"
+path = "../../rust/crab-app/src/main.rs"
 required-features = ["rust-cef"]
 
 [features]

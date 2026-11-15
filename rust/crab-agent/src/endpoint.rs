@@ -649,7 +649,7 @@ impl ReadEndpoint {
                 }
                 let outcome = if matches!(
                     failed.code.as_str(),
-                    "denied" | "foreign_item" | "session_ended"
+                    "denied" | "foreign_item" | "foreign_space" | "session_ended"
                 ) {
                     AuditOutcome::Denied
                 } else {

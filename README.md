@@ -397,7 +397,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 
 ## Rust development
 
-Current Rust setup, crates and accepted preview commands are in [rust/README.md](rust/README.md) and the [Rust consumer reference](spike/rune-cef/README.md). R1 in [MASTER-PLAN.md](MASTER-PLAN.md) promotes that consumer into the clean-checkout product build/package/CI path. The commands below are retained legacy instructions, not a Swift prerequisite for Rust development.
+The product application is [`rust/crab-app`](rust/crab-app), with the `crabscape` executable. [Rust development instructions](rust/README.md) cover the pinned Cargo dependencies, CEF acquisition, build, package and test commands. The spike retains historical fixtures and receipts. The commands below are retained legacy instructions; Rust development uses the Cargo product path.
 
 ## Historical Swift setup
 

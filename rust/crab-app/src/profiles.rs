@@ -15,6 +15,9 @@ const SPACE_B_ID: &str = "sp_rust_profile_b";
 const PROFILE_A_STORAGE: &str = "rust-profile-a-disposable";
 const PROFILE_B_STORAGE: &str = "rust-profile-b-disposable";
 const PRIVATE_STORAGE: &str = "rust-private-session";
+const AGENT_PROFILE_ID: &str = "pf_rust_agent_profile";
+const AGENT_SPACE_ID: &str = "sp_rust_agent_profile";
+const AGENT_STORAGE: &str = "rust-agent-profile";
 
 #[derive(Default)]
 pub(super) struct ProfileUi {
@@ -24,6 +27,9 @@ pub(super) struct ProfileUi {
     pub(super) private_preview: bool,
     pub(super) private_profile_id: Option<String>,
     pub(super) private_space_id: Option<SpaceID>,
+    pub(super) agent_enabled: bool,
+    pub(super) agent_profile_id: Option<String>,
+    pub(super) agent_space_id: Option<SpaceID>,
 }
 
 pub(super) fn enabled(state: &State) -> bool {
@@ -108,7 +114,31 @@ pub(super) fn configure(state: &mut State) -> Result<(), String> {
     state.profile_ui.private_preview = false;
     state.profile_ui.private_profile_id = None;
     state.profile_ui.private_space_id = None;
+    state.profile_ui.agent_enabled = false;
+    state.profile_ui.agent_profile_id = None;
+    state.profile_ui.agent_space_id = None;
     validate_document(&state.document)
+}
+
+/// Configure the product profile topology without replacing normal profiles.
+/// Agent tabs use a dedicated nonprivate profile and are projected out by the
+/// store unless explicitly retained. Private identity is always session-only.
+pub(super) fn configure_product(
+    state: &mut State,
+    include_private: bool,
+    include_agent: bool,
+) -> Result<(), String> {
+    configure(state)?;
+    state.profile_ui.private_preview = include_private;
+    state.profile_ui.agent_enabled = include_agent;
+    if include_private {
+        state.document =
+            append_fresh_private_entries(state, state.document.clone(), state.initial_url.clone())?;
+    }
+    if include_agent {
+        state.document = append_agent_entries(state, state.document.clone(), true)?;
+    }
+    validate_product_document(state, &state.document)
 }
 
 /// Enable the dedicated private-profile preview on top of the unchanged V23
@@ -120,6 +150,138 @@ pub(super) fn configure_private(state: &mut State) -> Result<(), String> {
     state.document =
         append_fresh_private_entries(state, state.document.clone(), state.initial_url.clone())?;
     validate_private_document(&state.document)
+}
+
+pub(super) fn agent_enabled(state: &State) -> bool {
+    state.profile_ui.agent_enabled
+}
+
+pub(super) fn agent_profile_id(state: &State) -> Option<&str> {
+    state.profile_ui.agent_profile_id.as_deref()
+}
+
+pub(super) fn agent_space_id(state: &State) -> Option<&SpaceID> {
+    state.profile_ui.agent_space_id.as_ref()
+}
+
+pub(super) fn validate_product_document(
+    state: &State,
+    document: &WorkspaceDocument,
+) -> Result<(), String> {
+    validate_topology(
+        document,
+        state.profile_ui.private_preview,
+        state.profile_ui.agent_enabled,
+        true,
+    )
+}
+
+pub(super) fn validate_product_persisted_document(
+    state: &State,
+    document: &WorkspaceDocument,
+) -> Result<(), String> {
+    validate_topology(document, false, state.profile_ui.agent_enabled, false)
+}
+
+fn validate_topology(
+    document: &WorkspaceDocument,
+    include_private: bool,
+    include_agent: bool,
+    live: bool,
+) -> Result<(), String> {
+    let workspace = document.workspace();
+    let expected_profiles = 2 + include_private as usize + include_agent as usize;
+    let expected_spaces = expected_profiles;
+    if workspace.windows.len() != 1
+        || workspace.windows[0].id.as_str() != WINDOW_ID
+        || workspace.windows[0].mode != crab_state::WindowMode::Normal
+        || workspace.profiles.len() != expected_profiles
+        || workspace.windows[0].spaces.len() != expected_spaces
+    {
+        return Err(
+            "This Rust profile workspace has an unsupported topology; the file was preserved."
+                .into(),
+        );
+    }
+    let base = persistent_projection_for_validation(document)?;
+    validate_document(&base)?;
+
+    if include_private {
+        let private = workspace
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile.get("isIncognito").and_then(Value::as_bool) == Some(true)
+                    && profile.get("isAgentProfile").and_then(Value::as_bool) == Some(false)
+            })
+            .ok_or_else(|| "Private profile metadata is missing".to_owned())?;
+        let id = private
+            .get("id")
+            .and_then(|value| value.get("rawValue"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Private profile identity is missing".to_owned())?;
+        if !id.starts_with("pf_rust_private_")
+            || profile_storage_id(private) != Some(PRIVATE_STORAGE)
+        {
+            return Err("Private profile metadata is malformed".into());
+        }
+        let space = workspace.windows[0]
+            .spaces
+            .iter()
+            .find(|space| space.profile_id.as_str() == id)
+            .ok_or_else(|| "Private profile space is missing".to_owned())?;
+        if !space.id.as_str().starts_with("sp_rust_private_")
+            || space.title != "Private · Session only"
+            || (live && space.content.len() != 1)
+        {
+            return Err("Private profile space is malformed".into());
+        }
+    }
+
+    if include_agent {
+        let agent = workspace
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile
+                    .get("id")
+                    .and_then(|value| value.get("rawValue"))
+                    .and_then(Value::as_str)
+                    == Some(AGENT_PROFILE_ID)
+            })
+            .ok_or_else(|| "Agent profile metadata is missing".to_owned())?;
+        if profile_storage_id(agent) != Some(AGENT_STORAGE)
+            || agent.get("isIncognito").and_then(Value::as_bool) != Some(false)
+            || agent.get("isAgentProfile").and_then(Value::as_bool) != Some(true)
+        {
+            return Err("Agent profile metadata is malformed".into());
+        }
+        let space = workspace.windows[0]
+            .space(&SpaceID::new(AGENT_SPACE_ID))
+            .ok_or_else(|| "Agent profile space is missing".to_owned())?;
+        if space.profile_id.as_str() != AGENT_PROFILE_ID
+            || space.title != "Agent session"
+            || (live && space.content.is_empty())
+        {
+            return Err("Agent profile space is malformed".into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn restore_product_document(
+    state: &mut State,
+    mut document: WorkspaceDocument,
+) -> Result<WorkspaceDocument, String> {
+    validate_product_persisted_document(state, &document)?;
+    if state.profile_ui.agent_enabled {
+        document = append_agent_entries(state, document, true)?;
+    }
+    if state.profile_ui.private_preview {
+        document = append_fresh_private_entries(state, document, "about:blank".into())?;
+    }
+    validate_product_document(state, &document)?;
+    Ok(document)
 }
 
 pub(super) fn private_preview_enabled(state: &State) -> bool {
@@ -194,7 +356,15 @@ fn persistent_projection_for_validation(
         .get_mut("profiles")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| "Profile preview list is malformed".to_owned())?
-        .retain(|profile| profile.get("isIncognito").and_then(Value::as_bool) != Some(true));
+        .retain(|profile| {
+            matches!(
+                profile
+                    .get("id")
+                    .and_then(|id| id.get("rawValue"))
+                    .and_then(Value::as_str),
+                Some(PROFILE_A_ID | PROFILE_B_ID)
+            )
+        });
     let window = workspace
         .get_mut("windows")
         .and_then(Value::as_array_mut)
@@ -206,20 +376,13 @@ fn persistent_projection_for_validation(
         .and_then(Value::as_array_mut)
         .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?
         .retain(|space| {
-            space
-                .get("profileID")
-                .and_then(|id| id.get("rawValue"))
-                .and_then(Value::as_str)
-                != Some(
-                    document
-                        .workspace()
-                        .profiles
-                        .get(2)
-                        .and_then(|profile| profile.get("id"))
-                        .and_then(|id| id.get("rawValue"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                )
+            matches!(
+                space
+                    .get("profileID")
+                    .and_then(|id| id.get("rawValue"))
+                    .and_then(Value::as_str),
+                Some(PROFILE_A_ID | PROFILE_B_ID)
+            )
         });
     window["activeSpaceID"] = json!({"rawValue": SPACE_A_ID});
     WorkspaceDocument::from_value(value).map_err(|error| error.to_string())
@@ -235,7 +398,9 @@ pub(super) fn restore_private_document(
         return Err("Private profile preview is not enabled".into());
     }
     validate_private_persisted_document(&document)?;
-    append_fresh_private_entries(state, document, "about:blank".into())
+    let document = append_fresh_private_entries(state, document, "about:blank".into())?;
+    validate_private_document(&document)?;
+    Ok(document)
 }
 
 pub(super) fn is_private_active(state: &State) -> bool {
@@ -246,16 +411,20 @@ pub(super) fn is_private_active(state: &State) -> bool {
         .is_some_and(|space| &state.space == space)
 }
 
+pub(super) fn is_agent_active(state: &State) -> bool {
+    state
+        .profile_ui
+        .agent_space_id
+        .as_ref()
+        .is_some_and(|space| &state.space == space)
+}
+
 fn append_fresh_private_entries(
     state: &mut State,
     document: WorkspaceDocument,
     initial_url: String,
 ) -> Result<WorkspaceDocument, String> {
-    let token = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| error.to_string())?
-        .as_nanos();
-    let nonce = format!("{token:x}-{}", std::process::id());
+    let nonce = fresh_nonce()?;
     let profile_id = format!("pf_rust_private_{nonce}");
     let space_id = SpaceID::new(format!("sp_rust_private_{nonce}"));
     let tab_id = format!("si_rust_private_{nonce}_tab");
@@ -309,9 +478,131 @@ fn append_fresh_private_entries(
 
     state.profile_ui.private_profile_id = Some(profile_id);
     state.profile_ui.private_space_id = Some(space_id);
-    let document = WorkspaceDocument::from_value(value).map_err(|error| error.to_string())?;
-    validate_private_document(&document)?;
+    WorkspaceDocument::from_value(value).map_err(|error| error.to_string())
+}
+
+fn append_agent_entries(
+    state: &mut State,
+    mut document: WorkspaceDocument,
+    fresh_tab: bool,
+) -> Result<WorkspaceDocument, String> {
+    let profile_exists = document
+        .workspace()
+        .profiles
+        .iter()
+        .any(|profile| profile_id(profile) == Some(AGENT_PROFILE_ID));
+    let space_exists = document
+        .workspace()
+        .windows
+        .iter()
+        .any(|window| window.space(&SpaceID::new(AGENT_SPACE_ID)).is_some());
+
+    if !profile_exists || !space_exists {
+        let nonce = fresh_nonce()?;
+        let tab_id = format!("si_rust_agent_{nonce}_tab");
+        let pane_id = format!("pn_rust_agent_{nonce}_pane");
+        let template = WorkspaceDocument::bootstrap_single_tab(
+            EngineProfileID::new(AGENT_PROFILE_ID),
+            "Agent session",
+            AGENT_STORAGE,
+            WindowID::new(WINDOW_ID),
+            SpaceID::new(AGENT_SPACE_ID),
+            PaneID::new(pane_id),
+            SidebarItemID::new(tab_id),
+            "Agent tab",
+            Some("about:blank".into()),
+        );
+        let mut template_value = template.to_value().map_err(|error| error.to_string())?;
+        let template_workspace = template_value
+            .get_mut("document")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| "Agent profile template is malformed".to_owned())?;
+        template_workspace["windows"][0]["spaces"][0]["title"] = json!("Agent session");
+        let mut value = document.to_value().map_err(|error| error.to_string())?;
+        let workspace = value
+            .get_mut("document")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| "Profile preview workspace is malformed".to_owned())?;
+        if !profile_exists {
+            let mut profile = template_workspace["profiles"][0].clone();
+            profile["name"] = json!("Agent session");
+            profile["isIncognito"] = json!(false);
+            profile["isAgentProfile"] = json!(true);
+            workspace
+                .get_mut("profiles")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| "Profile preview list is malformed".to_owned())?
+                .push(profile);
+        }
+        if !space_exists {
+            let space = template_workspace["windows"][0]["spaces"][0].clone();
+            let window = workspace
+                .get_mut("windows")
+                .and_then(Value::as_array_mut)
+                .and_then(|windows| {
+                    windows.iter_mut().find(|window| {
+                        window
+                            .get("id")
+                            .and_then(|id| id.get("rawValue"))
+                            .and_then(Value::as_str)
+                            == Some(WINDOW_ID)
+                    })
+                })
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| "Profile preview window is malformed".to_owned())?;
+            window
+                .get_mut("spaces")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?
+                .push(space);
+        }
+        document = WorkspaceDocument::from_value(value).map_err(|error| error.to_string())?;
+    }
+
+    let profile = document
+        .workspace()
+        .profiles
+        .iter()
+        .find(|profile| profile_id(profile) == Some(AGENT_PROFILE_ID))
+        .ok_or_else(|| "Agent profile metadata is missing".to_owned())?;
+    if profile_storage_id(profile) != Some(AGENT_STORAGE)
+        || profile.get("isIncognito").and_then(Value::as_bool) != Some(false)
+        || profile.get("isAgentProfile").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("Agent profile metadata is malformed".into());
+    }
+    if fresh_tab && space_exists {
+        let nonce = fresh_nonce()?;
+        document
+            .open_tab(
+                &WindowID::new(WINDOW_ID),
+                &SpaceID::new(AGENT_SPACE_ID),
+                PaneID::new(format!("pn_rust_agent_{nonce}_pane")),
+                SidebarItemID::new(format!("si_rust_agent_{nonce}_tab")),
+                Some("Agent tab".into()),
+                Some("about:blank".into()),
+                true,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    state.profile_ui.agent_profile_id = Some(AGENT_PROFILE_ID.into());
+    state.profile_ui.agent_space_id = Some(SpaceID::new(AGENT_SPACE_ID));
     Ok(document)
+}
+
+fn fresh_nonce() -> Result<String, String> {
+    let token = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    Ok(format!("{token:x}-{}", std::process::id()))
+}
+
+fn profile_id(profile: &Value) -> Option<&str> {
+    profile
+        .get("id")
+        .and_then(|value| value.get("rawValue"))
+        .and_then(Value::as_str)
 }
 
 fn profile_record(id: &str, storage_id: &str, name: &str) -> Value {
@@ -540,6 +831,11 @@ pub(super) fn bar(state: &State) -> El {
             entries.push((space, "Private · Session only".to_owned(), true));
         }
     }
+    if agent_enabled(state) {
+        if let Some(space) = state.profile_ui.agent_space_id.clone() {
+            entries.push((space, "Agent session".to_owned(), false));
+        }
+    }
     let buttons = entries.into_iter().map(|(space_id, base_label, private)| {
         let id = space_id.as_str().to_owned();
         let selected = state.space == space_id;
@@ -697,6 +993,41 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn product_topology_keeps_a_b_private_and_dedicated_agent_separate() {
+        let mut state = state();
+        configure_product(&mut state, true, true).unwrap();
+        validate_product_document(&state, &state.document).unwrap();
+        let workspace = state.document.workspace();
+        assert_eq!(workspace.profiles.len(), 4);
+        assert_eq!(workspace.windows[0].spaces.len(), 4);
+        assert_eq!(state.space.as_str(), SPACE_A_ID);
+
+        let agent_profile = agent_profile_id(&state).unwrap();
+        assert_eq!(agent_profile, AGENT_PROFILE_ID);
+        assert_eq!(agent_space_id(&state).unwrap().as_str(), AGENT_SPACE_ID);
+        let agent_spec = spec_for_space(&state, agent_space_id(&state).unwrap()).unwrap();
+        assert_eq!(agent_spec.id.as_str(), AGENT_PROFILE_ID);
+        assert_eq!(agent_spec.storage, ProfileStorage::Persistent);
+        let agent_record = workspace
+            .profiles
+            .iter()
+            .find(|profile| profile_id(profile) == Some(AGENT_PROFILE_ID))
+            .unwrap();
+        assert_eq!(agent_record["isAgentProfile"], true);
+        assert_eq!(agent_record["isIncognito"], false);
+
+        let private_space = state.profile_ui.private_space_id.as_ref().unwrap();
+        let private_spec = spec_for_space(&state, private_space).unwrap();
+        assert_eq!(private_spec.storage, ProfileStorage::InMemory);
+        let private_record = workspace
+            .profiles
+            .iter()
+            .find(|profile| profile.get("isIncognito").and_then(Value::as_bool) == Some(true))
+            .unwrap();
+        assert_eq!(private_record["isAgentProfile"], false);
     }
 
     #[test]

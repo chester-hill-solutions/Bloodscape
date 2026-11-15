@@ -1,3 +1,16 @@
 [workspace]
 resolver = "2"
-members = ["crab-protocol", "crab-state", "crab-cef", "crab-agent"]
+members = ["crab-protocol", "crab-state", "crab-cef", "crab-agent", "crab-app"]
+
+[patch.crates-io]
+# Rune pins this forked wgpu-hal source at the same immutable revision as the
+# UI dependency. The revision contains Rune's small platform patch set.
+wgpu-hal = { git = "https://github.com/anomalyco/rune.git", rev = "cfd4340f700f4534bfd56af4923cde925a512682", package = "wgpu-hal" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

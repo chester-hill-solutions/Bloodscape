@@ -65,10 +65,8 @@ pub(super) fn attach(
     restored: Option<WorkspaceDocument>,
 ) -> Result<(), String> {
     if let Some(document) = restored {
-        if profiles::private_preview_enabled(state) {
-            profiles::validate_private_persisted_document(&document)?;
-        } else if profiles::enabled(state) {
-            profiles::validate_document(&document)?;
+        if profiles::enabled(state) {
+            profiles::validate_product_persisted_document(state, &document)?;
         } else {
             validate_preview(&document)?;
         }
@@ -89,8 +87,8 @@ pub(super) fn attach(
             return Err("Workspace ID sequence is exhausted".into());
         }
         state.next_id = (highest + 1).max(6);
-        state.document = if profiles::private_preview_enabled(state) {
-            profiles::restore_private_document(state, document)?
+        state.document = if profiles::enabled(state) {
+            profiles::restore_product_document(state, document)?
         } else {
             document
         };
@@ -210,6 +208,9 @@ pub(super) fn retry(state: &mut State, tx: &mut Tx) {
 pub(super) fn status(state: &State) -> String {
     if profiles::is_private_active(state) {
         return "Private · Session only".into();
+    }
+    if profiles::is_agent_active(state) {
+        return "Agent tabs · Session only".into();
     }
     match state.persistence.as_ref() {
         Some(p) if p.error.is_some() => format!("Unsaved changes · {}", p.error.as_ref().unwrap()),
@@ -464,6 +465,121 @@ mod tests {
         assert_eq!(status(&startup), "Saved locally");
         startup.space = fresh_private_space;
         assert_eq!(status(&startup), "Private · Session only");
+        drop(startup);
+        drop(original);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn combined_agent_private_restore_uses_one_projection_and_refreshes_agent_tabs() {
+        let path = std::env::temp_dir().join(format!(
+            "crab-rune-combined-profiles-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = path.join("workspace-v7.json");
+        let mut original = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/start".into(),
+        );
+        profiles::configure_product(&mut original, true, true).unwrap();
+        let private_space = original.profile_ui.private_space_id.clone().unwrap();
+        let private_profile = original.profile_ui.private_profile_id.clone().unwrap();
+        let agent_space = original.profile_ui.agent_space_id.clone().unwrap();
+        let agent_profile = original.profile_ui.agent_profile_id.clone().unwrap();
+        let retained_agent_item = original
+            .document
+            .tabs(&original.window, &agent_space)
+            .unwrap()[0]
+            .id
+            .clone();
+        let mut value = original.document.to_value().unwrap();
+        value["document"]["retainedAgentTabIDs"] = serde_json::json!([
+            {"rawValue": retained_agent_item.as_str()}
+        ]);
+        value["document"]["windows"][0]["activeSpaceID"] =
+            serde_json::json!({"rawValue": private_space.as_str()});
+        let spaces = value["document"]["windows"][0]["spaces"]
+            .as_array_mut()
+            .unwrap();
+        let private = spaces
+            .iter_mut()
+            .find(|space| space["profileID"]["rawValue"].as_str() == Some(private_profile.as_str()))
+            .unwrap();
+        private["unpinned"][0]["content"]["value"]["url"] =
+            serde_json::json!("https://private-secret.example/private");
+        original.document = WorkspaceDocument::from_value(value).unwrap();
+        original.space = private_space.clone();
+        original.draft.replace_text("private draft secret");
+
+        let store = WorkspaceFileStore::acquire(&file).unwrap();
+        store.save(&original.document).unwrap();
+        let disk = std::fs::read_to_string(&file).unwrap();
+        assert!(!disk.contains("private-secret.example"));
+        assert!(!disk.contains("private draft secret"));
+        assert!(!disk.contains(private_profile.as_str()));
+        assert!(disk.contains(agent_profile.as_str()));
+        assert!(disk.contains(retained_agent_item.as_str()));
+
+        let restored = store.load().unwrap().unwrap();
+        profiles::validate_product_persisted_document(&original, &restored).unwrap();
+        assert_eq!(restored.workspace().profiles.len(), 3);
+        assert_eq!(
+            restored
+                .tabs(&original.window, &agent_space)
+                .unwrap()
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            [retained_agent_item.as_str()]
+        );
+        assert_eq!(
+            restored.workspace().windows[0]
+                .active_space_id_for_selection()
+                .unwrap()
+                .as_str(),
+            "sp_rust_profile_a"
+        );
+
+        let mut startup = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/start".into(),
+        );
+        profiles::configure_product(&mut startup, true, true).unwrap();
+        attach(&mut startup, store, Some(restored)).unwrap();
+        assert_eq!(startup.space.as_str(), "sp_rust_profile_a");
+        assert!(startup.draft.text.is_empty());
+        assert_eq!(
+            startup.profile_ui.agent_profile_id.as_deref(),
+            Some(agent_profile.as_str())
+        );
+        assert_ne!(
+            startup.profile_ui.private_profile_id.as_deref(),
+            Some(private_profile.as_str())
+        );
+        let agent_tabs = startup
+            .document
+            .tabs(&startup.window, &agent_space)
+            .unwrap();
+        assert_eq!(agent_tabs.len(), 2);
+        assert!(agent_tabs.iter().any(|tab| tab.id == retained_agent_item));
+        assert!(agent_tabs.iter().any(|tab| {
+            tab.id != retained_agent_item && tab.url.as_deref() == Some("about:blank")
+        }));
+        let fresh_private_space = startup.profile_ui.private_space_id.clone().unwrap();
+        assert_ne!(fresh_private_space, private_space);
+        let private_tabs = startup
+            .document
+            .tabs(&startup.window, &fresh_private_space)
+            .unwrap();
+        assert_eq!(private_tabs.len(), 1);
+        assert_eq!(private_tabs[0].url.as_deref(), Some("about:blank"));
+        assert_eq!(status(&startup), "Saved locally");
         drop(startup);
         drop(original);
         std::fs::remove_dir_all(path).unwrap();

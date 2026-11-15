@@ -63,6 +63,7 @@ pub enum ReadError {
     NotAnId { field: &'static str, value: String },
     UnknownValue { field: &'static str, value: String },
     UnknownWindow(String),
+    ForeignSpace(String),
     UnknownTab(String),
     ForeignItem(String),
     InvalidWorkspace(String),
@@ -87,6 +88,10 @@ impl std::fmt::Display for ReadError {
             Self::UnknownWindow(id) => write!(
                 f,
                 "No window with id {id}. Call list_windows to see the ids that exist."
+            ),
+            Self::ForeignSpace(id) => write!(
+                f,
+                "The space {id} is outside this session's own profile; omit space_id to use the agent's own spaces."
             ),
             Self::UnknownTab(id) => write!(
                 f,
@@ -116,6 +121,7 @@ impl ReadError {
             Self::NotAnId { .. } => "not_an_id",
             Self::UnknownValue { .. } => "unknown_value",
             Self::UnknownWindow(_) => "no_such_window",
+            Self::ForeignSpace(_) => "foreign_space",
             Self::UnknownTab(_) => "no_such_tab",
             Self::ForeignItem(_) => "foreign_item",
         }
@@ -340,6 +346,18 @@ fn list_tabs(
         .is_some_and(|requested| requested != own_profile)
     {
         return Err(ReadError::ForeignItem(profile.unwrap_or_default()));
+    }
+    if let Some(id) = space_id.as_deref() {
+        if let Some(space) = workspace
+            .windows
+            .iter()
+            .flat_map(|window| &window.spaces)
+            .find(|space| space.id.as_str() == id)
+        {
+            if space.profile_id.as_str() != own_profile {
+                return Err(ReadError::ForeignSpace(id.to_owned()));
+            }
+        }
     }
     let pinned = match args.get("pinned") {
         None | Some(Value::Null) => None,

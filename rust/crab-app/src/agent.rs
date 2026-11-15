@@ -1,5 +1,6 @@
 //! Opt-in providers use a separate disposable agent profile/cache from earlier previews.
 pub(super) use super::agent_journey::JourneyState;
+use super::config::AgentMode;
 use super::*;
 use crab_agent::{
     endpoint::ReadEndpoint,
@@ -12,68 +13,36 @@ use std::path::Path;
 pub(super) fn configure(
     state: &mut State,
     support: &Path,
+    mode: AgentMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let journey = std::env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1");
-    let window = WindowID::new("ws_rust_agent_preview");
-    let space = SpaceID::new(if journey {
-        "sp_rust_agent_journey"
-    } else {
-        "sp_rust_agent_preview"
-    });
-    let profile = EngineProfileID::new(if journey {
-        "pf_rust_agent_journey"
-    } else {
-        "pf_rust_agent_preview"
-    });
-    let title = if journey {
-        "Agent journey"
-    } else {
-        "Agent preview"
-    };
-    let document = WorkspaceDocument::bootstrap_single_tab(
-        profile.clone(),
-        title,
-        if journey {
-            "rust-agent-journey-disposable"
-        } else {
-            "rust-agent-read-disposable"
-        },
-        window.clone(),
-        space.clone(),
-        PaneID::new("pn_rust_agent_4"),
-        SidebarItemID::new("si_rust_agent_5"),
-        title,
-        Some(state.initial_url.clone()),
-    );
-    let mut value = document.to_value()?;
-    value["document"]["profiles"][0]["isAgentProfile"] = serde_json::json!(true);
-    value["document"]["windows"][0]["spaces"][0]["title"] = serde_json::json!(title);
-    state.document = WorkspaceDocument::from_json(&value.to_string())?;
-    state.window = window;
-    state.space = space;
-    state.agent_mode = true;
-    state.journey.enabled = journey;
+    let profile =
+        profiles::agent_profile_id(state).ok_or("The dedicated agent profile is not configured")?;
     let profile = EngineProfileId {
-        raw_value: profile.as_str().into(),
+        raw_value: profile.into(),
     };
-    state.agent = Some(if journey {
-        ReadEndpoint::start_journey(
+    state.journey.enabled = mode == AgentMode::Journey;
+    state.agent = Some(match mode {
+        AgentMode::ReadOnly => {
+            ReadEndpoint::start(support, read_only_grant(profile, Transport::Stdio))?
+        }
+        AgentMode::Journey => ReadEndpoint::start_journey(
             support,
             crab_agent::journey::own_tab_grant(profile, Transport::Stdio),
-        )?
-    } else {
-        ReadEndpoint::start(support, read_only_grant(profile, Transport::Stdio))?
+        )?,
     });
-    eprintln!("RUST_AGENT_PROVIDER_READY journey={journey} session_only=true");
+    eprintln!(
+        "RUST_AGENT_PROVIDER_READY journey={}",
+        state.journey.enabled
+    );
     Ok(())
 }
 
-pub(super) fn new_id(state: &State, kind: &str, counter: u64) -> String {
-    if state.agent_mode {
-        format!("{kind}_rust_agent_{counter}")
-    } else {
-        format!("00000000-0000-4000-8000-{counter:012}")
-    }
+pub(super) fn new_id(kind: &str, counter: u64) -> String {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("{kind}_rust_agent_{counter}_{nonce:x}")
 }
 
 pub(super) fn live(state: &State) -> BTreeMap<String, LiveTab> {
