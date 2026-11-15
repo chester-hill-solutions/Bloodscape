@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Find in page fixture</title>
+  <style>
+    body { font: 18px/1.6 system-ui, sans-serif; max-width: 44rem; margin: 2rem auto; padding: 0 1.5rem; }
+    section { min-height: 55vh; padding: 1rem 0; border-bottom: 1px solid #888; }
+    input { font: inherit; padding: .5rem; }
+  </style>
+</head>
+<body>
+  <h1>Find in page fixture</h1>
+  <p>Search text is static. No script or automatic action changes the page.</p>
+  <section id="first"><h2>First location</h2><p>The word lantern appears here.</p></section>
+  <section id="second"><h2>Second location</h2><p>Look for the word lantern again at this separate location.</p></section>
+  <section id="third"><h2>Third location</h2><p>A final lantern is visible farther down the page.</p></section>
+  <section id="input"><h2>Editable field</h2><label for="notes">Notes</label> <input id="notes" type="text" value="Edit this field to check focus."></section>
+  <p>Unicode sample: café, 東京, and 🦀. No-match phrase: quartz nebula 8042.</p>
+</body>
+</html>

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Loopback WebSocket fixture</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; line-height: 1.5; margin: 2rem; max-width: 42rem; }
+    label, input, button { display: block; margin-block: .75rem; }
+    input, button { font: inherit; min-block-size: 2.5rem; padding: .35rem .6rem; }
+    #connection-status { min-block-size: 1.5em; }
+    output { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Loopback WebSocket fixture</h1>
+    <p>This page connects only to its own loopback fixture server. Start the connection explicitly.</p>
+    <button id="connect" type="button">Connect to fixture</button>
+    <label for="message">Message to echo</label>
+    <input id="message" type="text" value="fixture-ping">
+    <button id="send" type="button" disabled>Send message</button>
+    <button id="disconnect" type="button" disabled>Disconnect</button>
+    <p id="connection-status" role="status" aria-live="polite">Disconnected.</p>
+    <p>Last echo: <output id="echo">None</output></p>
+  </main>
+  <script>
+    const connectButton = document.querySelector('#connect');
+    const sendButton = document.querySelector('#send');
+    const disconnectButton = document.querySelector('#disconnect');
+    const messageInput = document.querySelector('#message');
+    const status = document.querySelector('#connection-status');
+    const echo = document.querySelector('#echo');
+    let socket;
+    let connectionFailed = false;
+
+    function setConnected(connected) {
+      connectButton.disabled = connected;
+      sendButton.disabled = !connected;
+      disconnectButton.disabled = !connected;
+    }
+
+    connectButton.addEventListener('click', () => {
+      connectionFailed = false;
+      connectButton.disabled = true;
+      sendButton.disabled = true;
+      disconnectButton.disabled = true;
+      const url = new URL('/websocket', location.href);
+      url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      socket = new WebSocket(url);
+      status.textContent = 'Connecting to the loopback fixture…';
+      socket.addEventListener('open', () => {
+        setConnected(true);
+        status.textContent = 'Connected to the loopback fixture.';
+      });
+      socket.addEventListener('message', event => {
+        if (typeof event.data === 'string') echo.textContent = event.data;
+      });
+      socket.addEventListener('error', () => {
+        connectionFailed = true;
+        setConnected(false);
+        status.textContent = 'Connection failed. Check that the loopback fixture is running.';
+      });
+      socket.addEventListener('close', () => {
+        setConnected(false);
+        if (!connectionFailed) status.textContent = 'Disconnected.';
+      });
+    });
+
+    sendButton.addEventListener('click', () => {
+      if (socket?.readyState === WebSocket.OPEN) socket.send(messageInput.value);
+    });
+    disconnectButton.addEventListener('click', () => socket?.close(1000, 'fixture test complete'));
+  </script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "capabilities": [
+    "read:sidebar"
+  ],
+  "profileID": {
+    "rawValue": "pf_fixture"
+  },
+  "provenance": "Source-derived from SessionGrant.readOnly(profileID:transport:) and Codable keys/raw values in Sources/AgentSurface/SessionGrant.swift.",
+  "transport": "stdio"
+}

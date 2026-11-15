@@ -1,0 +1,15 @@
+{
+  "source": "SessionGrantTests.testCapabilityRawValuesAreTheStableWireNames",
+  "capabilities": [
+    "read:sidebar",
+    "read:page",
+    "act:tabs(own)",
+    "act:page",
+    "ask:user",
+    "act:profile",
+    "navigate:file",
+    "execute:javascript",
+    "use:secret",
+    "upload:file"
+  ]
+}

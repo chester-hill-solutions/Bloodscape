@@ -1,0 +1,16 @@
+{
+  "arguments": {
+    "sha256": "1d429b6a3e8955111a4ea0428ff61db52c20af9bd4b10803a49addd2bf9449b0",
+    "tool": "list_tabs",
+    "values": {
+      "pinned": "true",
+      "profile_id": "pf_2",
+      "space_id": "sp_1"
+    }
+  },
+  "provenance": "Source-derived from Sources/AgentSurface/AuditLog.swift digest prefixes/separators and Tests/AgentSurfaceTests/AuditLogTests.swift sorting/domain-separation cases.",
+  "value": {
+    "sha256": "aa28ed36ae671b48a60821f84703523cc13b342b955193360dc84df5b8c3310f",
+    "value": "typed-secret"
+  }
+}

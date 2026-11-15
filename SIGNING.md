@@ -98,9 +98,11 @@ Two related traps worth knowing:
 
 ## Daily-driver build: persistent logins and the keychain
 
-The browser persists personal sessions by default (`BrowserSettings.persistSessionCookies`, read
-at launch in `CrabMain`). Agent sessions are temporary unless the person enables **Remember agent
-logins**; remembered agent cookies use a separate `crab-agent` profile directory.
+Session-only browser cookies are **not persisted by default**. A person can opt in via
+`BrowserSettings.persistSessionCookies`; `CrabMain` reads the preference before CEF startup, so
+changes take effect after relaunch. Durable cookies are unaffected. Agent sessions are temporary
+unless the person enables **Remember agent logins**; remembered agent cookies use a separate
+`crab-agent` profile directory.
 
 | Build | Credential storage | Chromium sandbox | Distribution |
 |---|---|---|---|

@@ -1,0 +1,6702 @@
+//! Rust-owned, main-thread CEF browser runtime.
+//!
+//! This module is enabled with `native-host` on macOS. All CEF API structures
+//! come from the checked-in bindings generated from the pinned CEF 150.0.9
+//! headers in `cef150.rs`.
+
+use std::ffi::c_void;
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::cef150;
+use crate::page_text;
+pub use crate::page_text::{PageTextRequest, PageTextRequestId, PageTextResult, PageTextStatus};
+use objc2::rc::Retained;
+use objc2::runtime::NSObjectProtocol;
+use objc2::ClassType;
+use objc2::MainThreadMarker;
+use objc2_app_kit::NSView;
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+const _: () = assert!(cef150::CRAB_CEF_BINDINGS_API_VERSION == crate::STABLE_API_VERSION as u32);
+
+/// Callback used to wake the Rune main loop after CEF schedules work.
+pub type Waker = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Filesystem locations for one isolated CEF runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CefPaths {
+    pub framework: PathBuf,
+    pub helper: PathBuf,
+    pub resources: PathBuf,
+    pub cache: PathBuf,
+    /// Keychain behavior for this isolated runtime. The mock option is intended
+    /// only for disposable development profiles.
+    pub safe_storage: SafeStoragePolicy,
+}
+
+/// Selects whether Chromium safe storage may use the system keychain.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SafeStoragePolicy {
+    /// Preserve CEF's normal system-keychain behavior.
+    #[default]
+    SystemKeychain,
+    /// Use Chromium's mock keychain for disposable profiles only.
+    DisposableMockKeychain,
+}
+
+/// Top-left-origin logical-point rectangle supplied by Rune.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+/// Stable ID assigned to a native CEF browser for the runtime lifetime.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct BrowserId(pub i32);
+
+/// Stable identifier for one outstanding page dialog. IDs are never reused
+/// during this process lifetime, so stale UI actions cannot resolve a new dialog.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PendingDialogId(pub u64);
+
+static NEXT_PENDING_DIALOG_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PERMISSION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Kind of a page-originated JavaScript dialog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageDialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    BeforeUnload { is_reload: bool },
+}
+
+/// Content-free projection metadata plus the page's dialog text for deliberate
+/// review by the host UI. Dialogs do not focus or select their browser on arrival.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingPageDialog {
+    pub id: PendingDialogId,
+    pub browser_id: BrowserId,
+    pub kind: PageDialogKind,
+    pub origin: String,
+    pub message: String,
+    pub default_prompt_text: String,
+}
+
+/// Explicit answer for one exact pending dialog request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PageDialogDecision {
+    Acknowledge,
+    Accept,
+    Dismiss,
+    SubmitPrompt(String),
+    Stay,
+    Leave,
+}
+
+struct DialogAnswer {
+    success: bool,
+    prompt_text: Option<String>,
+    stay_before_unload: bool,
+}
+
+fn dialog_answer(
+    id: PendingDialogId,
+    kind: PageDialogKind,
+    decision: PageDialogDecision,
+) -> Result<DialogAnswer, CefError> {
+    let answer = match (kind, decision) {
+        (PageDialogKind::Alert, PageDialogDecision::Acknowledge)
+        | (PageDialogKind::Confirm, PageDialogDecision::Accept)
+        | (PageDialogKind::BeforeUnload { .. }, PageDialogDecision::Leave) => DialogAnswer {
+            success: true,
+            prompt_text: None,
+            stay_before_unload: false,
+        },
+        (PageDialogKind::Confirm, PageDialogDecision::Dismiss)
+        | (PageDialogKind::Prompt, PageDialogDecision::Dismiss) => DialogAnswer {
+            success: false,
+            prompt_text: None,
+            stay_before_unload: false,
+        },
+        (PageDialogKind::Prompt, PageDialogDecision::SubmitPrompt(text)) => DialogAnswer {
+            success: true,
+            prompt_text: Some(text),
+            stay_before_unload: false,
+        },
+        (PageDialogKind::BeforeUnload { .. }, PageDialogDecision::Stay) => DialogAnswer {
+            success: false,
+            prompt_text: None,
+            stay_before_unload: true,
+        },
+        (kind, _) => return Err(CefError::InvalidDialogDecision { dialog: id, kind }),
+    };
+    Ok(answer)
+}
+
+/// Browser state projected from live CEF callbacks and frame APIs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrowserFailure {
+    /// The exact CEF `cef_errorcode_t` value reported for the main frame.
+    pub code: i64,
+    /// CEF's localized error description.
+    pub message: String,
+    /// The URL supplied by CEF for the failed main-frame load.
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BrowserSnapshot {
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    /// CEF's measured navigation progress, from 0.0 through 1.0.
+    pub progress: f64,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    /// Read from the live CEF browser host when `browser_state` is requested.
+    pub is_muted: bool,
+    /// CEF zoom factor, where 1.0 is 100%; unavailable for invalid levels.
+    pub zoom_factor: Option<f64>,
+    /// CEF's last main-frame load failure, cleared when a new navigation starts.
+    pub failure: Option<BrowserFailure>,
+    /// Incremented whenever CEF reports a new main-frame load start.
+    pub document_version: u64,
+    pub error: Option<String>,
+    pub closed: bool,
+}
+
+/// Stable ID assigned to one host-visible find operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FindRequestId(pub u64);
+
+/// One CEF find-result notification. `final_update` marks CEF's terminal update
+/// for the active native search; intermediate counts may change as frames load.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FindResult {
+    pub request_id: FindRequestId,
+    pub browser_id: BrowserId,
+    pub document_version: u64,
+    pub count: i32,
+    pub active_ordinal: i32,
+    pub final_update: bool,
+}
+
+/// Stable identifier for one explicit site permission review.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PermissionRequestId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionKind {
+    Geolocation,
+    Camera,
+    Microphone,
+    CameraAndMicrophone,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingPermission {
+    pub id: PermissionRequestId,
+    pub browser_id: BrowserId,
+    pub document_version: u64,
+    pub origin: String,
+    pub kind: PermissionKind,
+    pub prompt_id: Option<u64>,
+    pub frame_id: Option<String>,
+    pub is_main_frame: Option<bool>,
+    pub requested_mask: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionDecision {
+    Allow,
+    Deny,
+    Dismiss,
+}
+
+struct PendingPageText {
+    id: PageTextRequestId,
+    request: PageTextRequest,
+    start_url: String,
+    start_frame_identifier: String,
+    document_version: u64,
+    deadline: Instant,
+}
+
+struct PendingPermissionRecord {
+    projection: PendingPermission,
+    callback: PermissionCallback,
+}
+
+struct DownloadRuntimeState {
+    store: Option<crate::downloads::DownloadStore>,
+    ledger: Mutex<crate::downloads::DownloadLedger>,
+    store_error: Option<String>,
+}
+
+struct RetainedDownloadCallback(NonNull<cef150::_cef_download_item_callback_t>);
+unsafe impl Send for RetainedDownloadCallback {}
+
+impl RetainedDownloadCallback {
+    unsafe fn retain(pointer: *mut cef150::_cef_download_item_callback_t) -> Option<Self> {
+        let pointer = NonNull::new(pointer)?;
+        unsafe { app_add_child_ref(&mut (*pointer.as_ptr()).base) };
+        Some(Self(pointer))
+    }
+    fn cancel(&self) -> bool {
+        if let Some(cancel) = unsafe { self.0.as_ref() }.cancel {
+            unsafe { cancel(self.0.as_ptr()) };
+            true
+        } else {
+            false
+        }
+    }
+    fn clone_ref(&self) -> Self {
+        unsafe { app_add_child_ref(&mut (*self.0.as_ptr()).base) };
+        Self(self.0)
+    }
+}
+impl Drop for RetainedDownloadCallback {
+    fn drop(&mut self) {
+        unsafe { release_base(self.0.as_ptr().cast()) };
+    }
+}
+
+struct PendingPermissionStore {
+    records: Mutex<std::collections::BTreeMap<PermissionRequestId, PendingPermissionRecord>>,
+}
+
+impl Default for PendingPermissionStore {
+    fn default() -> Self {
+        Self {
+            records: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+}
+
+impl PendingPermissionStore {
+    fn insert(&self, record: PendingPermissionRecord) -> Result<(), PendingPermissionRecord> {
+        let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let per_browser = records
+            .values()
+            .filter(|item| item.projection.browser_id == record.projection.browser_id)
+            .count();
+        if records.len() >= MAX_PENDING_PERMISSIONS
+            || per_browser >= MAX_PENDING_PERMISSIONS_PER_BROWSER
+        {
+            return Err(record);
+        }
+        records.insert(record.projection.id, record);
+        Ok(())
+    }
+
+    fn snapshots(&self) -> Vec<PendingPermission> {
+        self.records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .rev()
+            .map(|record| record.projection.clone())
+            .collect()
+    }
+
+    fn take(&self, id: PermissionRequestId) -> Option<PendingPermissionRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id)
+    }
+
+    fn get(&self, id: PermissionRequestId) -> Option<PendingPermission> {
+        self.records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .map(|record| record.projection.clone())
+    }
+
+    fn cancel_browser(&self, browser: BrowserId) -> Vec<PendingPermissionRecord> {
+        let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let ids = records
+            .iter()
+            .filter_map(|(id, item)| (item.projection.browser_id == browser).then_some(*id))
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|id| records.remove(&id))
+            .collect()
+    }
+
+    fn cancel_frame(&self, browser: BrowserId, frame_id: &str) -> Vec<PendingPermissionRecord> {
+        let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let ids = records
+            .iter()
+            .filter_map(|(id, item)| {
+                (item.projection.browser_id == browser
+                    && item.projection.frame_id.as_deref() == Some(frame_id))
+                .then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|id| records.remove(&id))
+            .collect()
+    }
+
+    fn dismiss_prompt(
+        &self,
+        browser: BrowserId,
+        prompt_id: u64,
+    ) -> Option<PendingPermissionRecord> {
+        let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        let id = records.iter().find_map(|(id, item)| {
+            (item.projection.browser_id == browser && item.projection.prompt_id == Some(prompt_id))
+                .then_some(*id)
+        })?;
+        records.remove(&id)
+    }
+}
+
+enum PermissionCallback {
+    Geolocation(NonNull<cef150::_cef_permission_prompt_callback_t>),
+    Media(NonNull<cef150::_cef_media_access_callback_t>),
+}
+// CEF permission callbacks are retained and only invoked/dropped by the main-thread runtime.
+unsafe impl Send for PermissionCallback {}
+
+impl PermissionCallback {
+    fn from_geo(callback: OwnedCef<cef150::_cef_permission_prompt_callback_t>) -> Self {
+        let ptr = NonNull::new(callback.as_ptr()).expect("owned callback pointer");
+        std::mem::forget(callback);
+        Self::Geolocation(ptr)
+    }
+    fn from_media(callback: OwnedCef<cef150::_cef_media_access_callback_t>) -> Self {
+        let ptr = NonNull::new(callback.as_ptr()).expect("owned callback pointer");
+        std::mem::forget(callback);
+        Self::Media(ptr)
+    }
+    fn resolve(self, decision: PermissionDecision, mask: u32) {
+        match self {
+            Self::Geolocation(ptr) => {
+                let result = match decision {
+                    PermissionDecision::Allow => {
+                        cef150::cef_permission_request_result_t_CEF_PERMISSION_RESULT_ACCEPT
+                    }
+                    PermissionDecision::Deny => {
+                        cef150::cef_permission_request_result_t_CEF_PERMISSION_RESULT_DENY
+                    }
+                    PermissionDecision::Dismiss => {
+                        cef150::cef_permission_request_result_t_CEF_PERMISSION_RESULT_DISMISS
+                    }
+                };
+                if let Some(cont) = unsafe { ptr.as_ref() }.cont {
+                    unsafe { cont(ptr.as_ptr(), result) };
+                }
+                unsafe { release_base(ptr.as_ptr().cast()) };
+            }
+            Self::Media(ptr) => {
+                match decision {
+                    PermissionDecision::Allow => {
+                        if let Some(cont) = unsafe { ptr.as_ref() }.cont {
+                            unsafe { cont(ptr.as_ptr(), mask) };
+                        }
+                    }
+                    PermissionDecision::Deny | PermissionDecision::Dismiss => {
+                        if let Some(cancel) = unsafe { ptr.as_ref() }.cancel {
+                            unsafe { cancel(ptr.as_ptr()) };
+                        }
+                    }
+                }
+                unsafe { release_base(ptr.as_ptr().cast()) };
+            }
+        }
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for PermissionCallback {
+    fn drop(&mut self) {
+        match self {
+            Self::Geolocation(ptr) => unsafe { release_base(ptr.as_ptr().cast()) },
+            Self::Media(ptr) => unsafe { release_base(ptr.as_ptr().cast()) },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveFind {
+    id: FindRequestId,
+    query: String,
+    match_case: bool,
+    document_version: u64,
+    previous_identifier: Option<i32>,
+    active_identifier: Option<i32>,
+    awaiting_new_identifier: bool,
+    followup_in_flight: bool,
+    followup_traced: bool,
+}
+
+/// Main-thread-only CEF state. This API's methods are being implemented against
+/// the pinned generated bindings; it intentionally is not `Send` or `Sync`.
+pub struct CefRuntime {
+    core: Option<RuntimeCore>,
+    _main_thread_only: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Failures from CEF startup, native embedding, browser operations, or teardown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CefError {
+    WrongThread,
+    InvalidPath(PathBuf),
+    InvalidRect,
+    ParentViewNotAttached,
+    ParentViewUnavailable,
+    ContextNotReady,
+    Framework(crate::ProbeError),
+    MissingSymbol(&'static str),
+    InitializationFailed,
+    BrowserCreationFailed,
+    UnknownBrowser(BrowserId),
+    UnknownDialog(PendingDialogId),
+    InvalidDialogDecision {
+        dialog: PendingDialogId,
+        kind: PageDialogKind,
+    },
+    InvalidDialogCallback,
+    UnknownPermission(PermissionRequestId),
+    InvalidPermissionDecision(PermissionRequestId),
+    StalePermission(PermissionRequestId),
+    DownloadStoreUnavailable(String),
+    UnknownDownload(crate::downloads::DownloadKey),
+    DownloadCancellationUnavailable(crate::downloads::DownloadKey),
+    InvalidPageTextRequest,
+    UnknownPageTextRequest(PageTextRequestId),
+    PageTextTimedOut(PageTextRequestId),
+    PageDocumentChanged(PageTextRequestId),
+    PageBrowserClosed(PageTextRequestId),
+    PageBrowserLoading(BrowserId),
+    PageBrowserClosing(BrowserId),
+    PageTextCancelled(PageTextRequestId),
+    MalformedPageTextReport(PageTextRequestId),
+    InvalidFindQuery,
+    NoActiveFind(BrowserId),
+    FindOperationPending(BrowserId),
+    BrowsersStillOpen(usize),
+    NotInitialized,
+    Native(String),
+}
+
+impl std::fmt::Display for CefError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongThread => f.write_str("CEF operation must run on the main thread"),
+            Self::InvalidPath(path) => write!(f, "invalid CEF runtime path: {}", path.display()),
+            Self::InvalidRect => f.write_str("browser rectangle must be finite and non-empty"),
+            Self::ParentViewNotAttached => {
+                f.write_str("attach the Rune root NSView before creating a browser")
+            }
+            Self::ParentViewUnavailable => f.write_str("Rune root NSView could not be retained"),
+            Self::ContextNotReady => f.write_str("CEF browser context is not initialized yet"),
+            Self::Framework(error) => write!(f, "CEF framework error: {error}"),
+            Self::MissingSymbol(name) => write!(f, "CEF framework is missing {name}"),
+            Self::InitializationFailed => f.write_str("cef_initialize returned false"),
+            Self::BrowserCreationFailed => f.write_str("CEF could not create a windowed browser"),
+            Self::UnknownBrowser(id) => write!(f, "unknown CEF browser {}", id.0),
+            Self::UnknownDialog(id) => write!(f, "unknown or stale page dialog {}", id.0),
+            Self::InvalidDialogDecision { dialog, kind } => {
+                write!(
+                    f,
+                    "decision does not match page dialog {} ({kind:?})",
+                    dialog.0
+                )
+            }
+            Self::InvalidDialogCallback => f.write_str("CEF page dialog callback is invalid"),
+            Self::UnknownPermission(id) => {
+                write!(f, "unknown or stale permission request {}", id.0)
+            }
+            Self::InvalidPermissionDecision(id) => {
+                write!(f, "permission request {} cannot accept that decision", id.0)
+            }
+            Self::StalePermission(id) => {
+                write!(f, "permission request {} is no longer current", id.0)
+            }
+            Self::DownloadStoreUnavailable(error) => {
+                write!(f, "download store is unavailable: {error}")
+            }
+            Self::UnknownDownload(key) => write!(
+                f,
+                "unknown download {} for browser {}",
+                key.download_id, key.browser_id
+            ),
+            Self::DownloadCancellationUnavailable(key) => write!(
+                f,
+                "CEF cannot cancel download {} for browser {}",
+                key.download_id, key.browser_id
+            ),
+            Self::InvalidPageTextRequest => f.write_str("page text request is outside its bounds"),
+            Self::UnknownPageTextRequest(id) => write!(f, "unknown page text request {}", id.0),
+            Self::PageTextTimedOut(id) => write!(f, "page text request {} timed out", id.0),
+            Self::PageDocumentChanged(id) => {
+                write!(f, "page document changed during request {}", id.0)
+            }
+            Self::PageBrowserClosed(id) => {
+                write!(f, "browser closed during page text request {}", id.0)
+            }
+            Self::PageBrowserLoading(id) => write!(f, "browser {} is still loading", id.0),
+            Self::PageBrowserClosing(id) => write!(f, "browser {} is closing", id.0),
+            Self::PageTextCancelled(id) => write!(f, "page text request {} was cancelled", id.0),
+            Self::MalformedPageTextReport(id) => {
+                write!(
+                    f,
+                    "page text report {} was malformed or exceeded its bound",
+                    id.0
+                )
+            }
+            Self::InvalidFindQuery => f.write_str("find query must contain 1–1024 UTF-8 bytes"),
+            Self::NoActiveFind(id) => write!(f, "browser {} has no active find request", id.0),
+            Self::FindOperationPending(id) => {
+                write!(f, "browser {} is awaiting its CEF find identifier", id.0)
+            }
+            Self::BrowsersStillOpen(count) => {
+                write!(f, "cannot shut down CEF with {count} browser(s) still open")
+            }
+            Self::NotInitialized => f.write_str("CEF runtime is not initialized"),
+            Self::Native(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CefError {}
+
+impl From<crate::ProbeError> for CefError {
+    fn from(value: crate::ProbeError) -> Self {
+        Self::Framework(value)
+    }
+}
+
+type CefExecuteProcessFn = unsafe extern "C" fn(
+    *const cef150::cef_main_args_t,
+    *mut cef150::cef_app_t,
+    *mut c_void,
+) -> i32;
+type CefInitializeFn = unsafe extern "C" fn(
+    *const cef150::cef_main_args_t,
+    *const cef150::cef_settings_t,
+    *mut cef150::cef_app_t,
+    *mut c_void,
+) -> i32;
+type CefShutdownFn = unsafe extern "C" fn();
+type CefDoMessageLoopWorkFn = unsafe extern "C" fn();
+type CefCreateBrowserSyncFn = unsafe extern "C" fn(
+    *const cef150::cef_window_info_t,
+    *mut cef150::cef_client_t,
+    *const cef150::cef_string_t,
+    *const cef150::cef_browser_settings_t,
+    *mut c_void,
+    *mut c_void,
+) -> *mut cef150::cef_browser_t;
+type CefStringUserFreeFn = unsafe extern "C" fn(cef150::cef_string_userfree_t);
+
+#[derive(Clone, Copy)]
+struct CefApi {
+    initialize: CefInitializeFn,
+    shutdown: CefShutdownFn,
+    do_message_loop_work: CefDoMessageLoopWorkFn,
+    create_browser_sync: CefCreateBrowserSyncFn,
+    free_userfree_string: CefStringUserFreeFn,
+}
+
+struct RuntimeShared {
+    snapshots: Mutex<std::collections::HashMap<BrowserId, BrowserSnapshot>>,
+    embedded_views: Mutex<std::collections::HashSet<BrowserId>>,
+    hidden_browsers: Mutex<std::collections::HashSet<BrowserId>>,
+    creating_hidden_browser: AtomicBool,
+    close_requested: Mutex<std::collections::HashSet<BrowserId>>,
+    cancelled_close_requests: Mutex<std::collections::HashSet<BrowserId>>,
+    close_ready: Mutex<std::collections::HashSet<BrowserId>>,
+    dialogs: PendingDialogStore,
+    permissions: PendingPermissionStore,
+    downloads: Mutex<Option<Arc<DownloadRuntimeState>>>,
+    download_callbacks:
+        Mutex<std::collections::BTreeMap<crate::downloads::DownloadKey, RetainedDownloadCallback>>,
+    download_errors: Mutex<std::collections::BTreeMap<crate::downloads::DownloadKey, String>>,
+    page_text_pending: Mutex<std::collections::HashMap<String, PendingPageText>>,
+    page_text_ids: Mutex<std::collections::HashMap<PageTextRequestId, String>>,
+    page_text_results:
+        Mutex<std::collections::HashMap<PageTextRequestId, Result<PageTextResult, CefError>>>,
+    next_page_text_id: AtomicU64,
+    finds: Mutex<std::collections::HashMap<BrowserId, ActiveFind>>,
+    last_find_identifier: Mutex<std::collections::HashMap<BrowserId, i32>>,
+    find_results: Mutex<std::collections::VecDeque<FindResult>>,
+    next_find_id: AtomicU64,
+    scheduled_work: Mutex<Option<Instant>>,
+    waker: Mutex<Option<Waker>>,
+    free_userfree_string: CefStringUserFreeFn,
+    context_ready: AtomicBool,
+}
+
+impl RuntimeShared {
+    fn new(free_userfree_string: CefStringUserFreeFn, initial_work: Option<Instant>) -> Self {
+        Self {
+            snapshots: Mutex::new(std::collections::HashMap::new()),
+            embedded_views: Mutex::new(std::collections::HashSet::new()),
+            hidden_browsers: Mutex::new(std::collections::HashSet::new()),
+            creating_hidden_browser: AtomicBool::new(false),
+            close_requested: Mutex::new(std::collections::HashSet::new()),
+            cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
+            close_ready: Mutex::new(std::collections::HashSet::new()),
+            dialogs: PendingDialogStore::default(),
+            permissions: PendingPermissionStore::default(),
+            downloads: Mutex::new(None),
+            download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
+            download_errors: Mutex::new(std::collections::BTreeMap::new()),
+            page_text_pending: Mutex::new(std::collections::HashMap::new()),
+            page_text_ids: Mutex::new(std::collections::HashMap::new()),
+            page_text_results: Mutex::new(std::collections::HashMap::new()),
+            next_page_text_id: AtomicU64::new(1),
+            finds: Mutex::new(std::collections::HashMap::new()),
+            last_find_identifier: Mutex::new(std::collections::HashMap::new()),
+            find_results: Mutex::new(std::collections::VecDeque::new()),
+            next_find_id: AtomicU64::new(1),
+            scheduled_work: Mutex::new(initial_work),
+            waker: Mutex::new(None),
+            free_userfree_string,
+            context_ready: AtomicBool::new(false),
+        }
+    }
+
+    fn register_embedded_view(&self, id: BrowserId) {
+        self.embedded_views
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id);
+    }
+
+    fn set_browser_hidden(&self, id: BrowserId, hidden: bool) {
+        let mut hidden_browsers = self
+            .hidden_browsers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if hidden {
+            hidden_browsers.insert(id);
+        } else {
+            hidden_browsers.remove(&id);
+        }
+    }
+
+    fn should_cancel_focus(&self, id: BrowserId) -> bool {
+        self.creating_hidden_browser.load(Ordering::Acquire)
+            || self
+                .hidden_browsers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&id)
+    }
+
+    fn mark_close_ready(&self, id: BrowserId) -> bool {
+        if !self
+            .embedded_views
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&id)
+        {
+            return false;
+        }
+        self.close_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id);
+        true
+    }
+
+    fn is_close_ready(&self, id: BrowserId) -> bool {
+        self.close_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&id)
+    }
+
+    fn begin_close_request(&self, id: BrowserId) -> bool {
+        self.close_requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id)
+    }
+
+    fn clear_close_request(&self, id: BrowserId, notify: bool) -> bool {
+        let cancelled = self
+            .close_requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        if cancelled && notify {
+            self.cancelled_close_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id);
+        }
+        cancelled
+    }
+
+    fn take_cancelled_close_requests(&self) -> Vec<BrowserId> {
+        let mut cancelled = self
+            .cancelled_close_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ids = cancelled.drain().collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn close_ready_ids(&self) -> Vec<BrowserId> {
+        let mut ids = self
+            .close_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn finish_close(&self, id: BrowserId) {
+        self.clear_close_request(id, false);
+        self.cancelled_close_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        cancel_pending_dialogs(self, id, false);
+        drop(self.permissions.cancel_browser(id));
+        if let Some(downloads) = self
+            .downloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            let keys = downloads
+                .ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .snapshots()
+                .into_iter()
+                .filter(|item| item.key.browser_id == id.0 && !item.phase.is_terminal())
+                .map(|item| item.key)
+                .collect::<Vec<_>>();
+            {
+                let mut ledger = downloads.ledger.lock().unwrap_or_else(|p| p.into_inner());
+                for key in keys {
+                    ledger.close_unconfirmed(key);
+                }
+            }
+        }
+        let callbacks = {
+            let mut callbacks = self
+                .download_callbacks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let keys = callbacks
+                .keys()
+                .filter(|key| key.browser_id == id.0)
+                .copied()
+                .collect::<Vec<_>>();
+            keys.into_iter()
+                .filter_map(|key| callbacks.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        drop(callbacks);
+        cancel_page_text_for_browser(self, id, CefError::PageBrowserClosed);
+        clear_find_for_browser(self, id);
+        self.last_find_identifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.close_ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.embedded_views
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.hidden_browsers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+    }
+
+    fn wake(&self) {
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker()));
+        }
+    }
+
+    fn schedule_work(&self, delay_ms: i64) {
+        let delay = Duration::from_millis(delay_ms.max(0) as u64);
+        *self
+            .scheduled_work
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now() + delay);
+        self.wake();
+    }
+}
+
+#[repr(C)]
+struct AppObject {
+    interface: cef150::cef_app_t,
+    refs: std::sync::atomic::AtomicUsize,
+    browser_process: *mut BrowserProcessObject,
+}
+
+#[repr(C)]
+struct BrowserProcessObject {
+    interface: cef150::cef_browser_process_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct ClientObject {
+    interface: cef150::cef_client_t,
+    refs: std::sync::atomic::AtomicUsize,
+    life_span: *mut LifeSpanObject,
+    load: *mut LoadObject,
+    display: *mut DisplayObject,
+    focus: *mut FocusObject,
+    find: *mut FindObject,
+    js_dialog: *mut JsDialogObject,
+    permission: *mut PermissionObject,
+    download: *mut DownloadObject,
+}
+
+#[repr(C)]
+struct LifeSpanObject {
+    interface: cef150::cef_life_span_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct LoadObject {
+    interface: cef150::cef_load_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct DisplayObject {
+    interface: cef150::cef_display_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct FocusObject {
+    interface: cef150::_cef_focus_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct FindObject {
+    interface: cef150::_cef_find_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct JsDialogObject {
+    interface: cef150::_cef_jsdialog_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct PermissionObject {
+    interface: cef150::_cef_permission_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct DownloadObject {
+    interface: cef150::_cef_download_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+macro_rules! ref_count_callbacks {
+    ($add:ident, $release:ident, $one:ident, $many:ident, $interface:ty, $owner:ty, $cleanup:path) => {
+        unsafe extern "C" fn $add(base: *mut cef150::cef_base_ref_counted_t) {
+            if !base.is_null() {
+                let object = unsafe { &*base.cast::<$owner>() };
+                object
+                    .refs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        unsafe extern "C" fn $release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            if base.is_null() {
+                return 0;
+            }
+            let object = unsafe { &*base.cast::<$owner>() };
+            if object
+                .refs
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1
+            {
+                let owner = unsafe { Box::from_raw(base.cast::<$owner>()) };
+                let _: core::marker::PhantomData<$interface> = core::marker::PhantomData;
+                unsafe { $cleanup(owner) };
+                1
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn $one(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            if base.is_null() {
+                return 0;
+            }
+            let object = unsafe { &*base.cast::<$owner>() };
+            i32::from(object.refs.load(std::sync::atomic::Ordering::Acquire) == 1)
+        }
+        unsafe extern "C" fn $many(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            if base.is_null() {
+                return 0;
+            }
+            let object = unsafe { &*base.cast::<$owner>() };
+            i32::from(object.refs.load(std::sync::atomic::Ordering::Acquire) >= 1)
+        }
+    };
+}
+
+ref_count_callbacks!(
+    app_add_ref,
+    app_release,
+    app_has_one_ref,
+    app_has_at_least_one_ref,
+    cef150::cef_app_t,
+    AppObject,
+    cleanup_app
+);
+ref_count_callbacks!(
+    permission_add_ref,
+    permission_release,
+    permission_has_one_ref,
+    permission_has_at_least_one_ref,
+    cef150::_cef_permission_handler_t,
+    PermissionObject,
+    cleanup_permission
+);
+ref_count_callbacks!(
+    download_add_ref,
+    download_release,
+    download_has_one_ref,
+    download_has_at_least_one_ref,
+    cef150::_cef_download_handler_t,
+    DownloadObject,
+    cleanup_download
+);
+ref_count_callbacks!(
+    process_add_ref,
+    process_release,
+    process_has_one_ref,
+    process_has_at_least_one_ref,
+    cef150::cef_browser_process_handler_t,
+    BrowserProcessObject,
+    cleanup_browser_process
+);
+ref_count_callbacks!(
+    client_add_ref,
+    client_release,
+    client_has_one_ref,
+    client_has_at_least_one_ref,
+    cef150::cef_client_t,
+    ClientObject,
+    cleanup_client
+);
+ref_count_callbacks!(
+    life_add_ref,
+    life_release,
+    life_has_one_ref,
+    life_has_at_least_one_ref,
+    cef150::cef_life_span_handler_t,
+    LifeSpanObject,
+    cleanup_life_span
+);
+ref_count_callbacks!(
+    load_add_ref,
+    load_release,
+    load_has_one_ref,
+    load_has_at_least_one_ref,
+    cef150::cef_load_handler_t,
+    LoadObject,
+    cleanup_load
+);
+ref_count_callbacks!(
+    display_add_ref,
+    display_release,
+    display_has_one_ref,
+    display_has_at_least_one_ref,
+    cef150::cef_display_handler_t,
+    DisplayObject,
+    cleanup_display
+);
+ref_count_callbacks!(
+    focus_add_ref,
+    focus_release,
+    focus_has_one_ref,
+    focus_has_at_least_one_ref,
+    cef150::_cef_focus_handler_t,
+    FocusObject,
+    cleanup_focus
+);
+ref_count_callbacks!(
+    find_add_ref,
+    find_release,
+    find_has_one_ref,
+    find_has_at_least_one_ref,
+    cef150::_cef_find_handler_t,
+    FindObject,
+    cleanup_find
+);
+ref_count_callbacks!(
+    js_dialog_add_ref,
+    js_dialog_release,
+    js_dialog_has_one_ref,
+    js_dialog_has_at_least_one_ref,
+    cef150::_cef_jsdialog_handler_t,
+    JsDialogObject,
+    cleanup_js_dialog
+);
+
+unsafe fn cleanup_app(owner: Box<AppObject>) {
+    unsafe { release_base(&mut (*owner.browser_process).interface.base) };
+}
+unsafe fn cleanup_browser_process(_owner: Box<BrowserProcessObject>) {}
+unsafe fn cleanup_client(owner: Box<ClientObject>) {
+    unsafe {
+        release_base(&mut (*owner.life_span).interface.base);
+        release_base(&mut (*owner.load).interface.base);
+        release_base(&mut (*owner.display).interface.base);
+        release_base(&mut (*owner.focus).interface.base);
+        release_base(&mut (*owner.find).interface.base);
+        release_base(&mut (*owner.js_dialog).interface.base);
+        release_base(&mut (*owner.permission).interface.base);
+        release_base(&mut (*owner.download).interface.base);
+    }
+}
+unsafe fn cleanup_life_span(_owner: Box<LifeSpanObject>) {}
+unsafe fn cleanup_load(_owner: Box<LoadObject>) {}
+unsafe fn cleanup_display(_owner: Box<DisplayObject>) {}
+unsafe fn cleanup_focus(_owner: Box<FocusObject>) {}
+unsafe fn cleanup_find(_owner: Box<FindObject>) {}
+unsafe fn cleanup_js_dialog(_owner: Box<JsDialogObject>) {}
+unsafe fn cleanup_permission(_owner: Box<PermissionObject>) {}
+unsafe fn cleanup_download(_owner: Box<DownloadObject>) {}
+
+unsafe fn release_base(base: *mut cef150::cef_base_ref_counted_t) {
+    if let Some(release) = unsafe { base.as_ref() }.and_then(|base| base.release) {
+        let _ = unsafe { release(base) };
+    }
+}
+
+unsafe fn setup_ref_base(
+    base: &mut cef150::cef_base_ref_counted_t,
+    size: usize,
+    add_ref: unsafe extern "C" fn(*mut cef150::cef_base_ref_counted_t),
+    release: unsafe extern "C" fn(*mut cef150::cef_base_ref_counted_t) -> i32,
+    has_one_ref: unsafe extern "C" fn(*mut cef150::cef_base_ref_counted_t) -> i32,
+    has_at_least_one_ref: unsafe extern "C" fn(*mut cef150::cef_base_ref_counted_t) -> i32,
+) {
+    base.size = size;
+    base.add_ref = Some(add_ref);
+    base.release = Some(release);
+    base.has_one_ref = Some(has_one_ref);
+    base.has_at_least_one_ref = Some(has_at_least_one_ref);
+}
+
+fn new_browser_process(shared: Arc<RuntimeShared>) -> *mut BrowserProcessObject {
+    let mut object = Box::new(BrowserProcessObject {
+        interface: cef150::cef_browser_process_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared,
+    });
+    unsafe {
+        setup_ref_base(
+            &mut object.interface.base,
+            core::mem::size_of::<cef150::cef_browser_process_handler_t>(),
+            process_add_ref,
+            process_release,
+            process_has_one_ref,
+            process_has_at_least_one_ref,
+        );
+    }
+    object.interface.on_schedule_message_pump_work = Some(schedule_message_pump_work);
+    object.interface.on_context_initialized = Some(on_context_initialized);
+    Box::into_raw(object)
+}
+
+fn new_cef_app(shared: Arc<RuntimeShared>) -> *mut cef150::cef_app_t {
+    let process = new_browser_process(shared);
+    let mut object = Box::new(AppObject {
+        interface: cef150::cef_app_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        browser_process: process,
+    });
+    unsafe {
+        setup_ref_base(
+            &mut object.interface.base,
+            core::mem::size_of::<cef150::cef_app_t>(),
+            app_add_ref,
+            app_release,
+            app_has_one_ref,
+            app_has_at_least_one_ref,
+        );
+    }
+    object.interface.get_browser_process_handler = Some(get_browser_process_handler);
+    Box::into_raw(object).cast::<cef150::cef_app_t>()
+}
+
+fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
+    let mut life = Box::new(LifeSpanObject {
+        interface: cef150::cef_life_span_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut life.interface.base,
+            core::mem::size_of::<cef150::cef_life_span_handler_t>(),
+            life_add_ref,
+            life_release,
+            life_has_one_ref,
+            life_has_at_least_one_ref,
+        );
+    }
+    life.interface.on_after_created = Some(on_after_created);
+    life.interface.do_close = Some(on_do_close);
+    life.interface.on_before_close = Some(on_before_close);
+
+    let mut load = Box::new(LoadObject {
+        interface: cef150::cef_load_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut load.interface.base,
+            core::mem::size_of::<cef150::cef_load_handler_t>(),
+            load_add_ref,
+            load_release,
+            load_has_one_ref,
+            load_has_at_least_one_ref,
+        );
+    }
+    load.interface.on_loading_state_change = Some(on_loading_state_change);
+    load.interface.on_load_start = Some(on_load_start);
+    load.interface.on_load_error = Some(on_load_error);
+
+    let mut display = Box::new(DisplayObject {
+        interface: cef150::cef_display_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut display.interface.base,
+            core::mem::size_of::<cef150::cef_display_handler_t>(),
+            display_add_ref,
+            display_release,
+            display_has_one_ref,
+            display_has_at_least_one_ref,
+        );
+    }
+    display.interface.on_title_change = Some(on_title_change);
+    display.interface.on_address_change = Some(on_address_change);
+    display.interface.on_loading_progress_change = Some(on_loading_progress_change);
+    display.interface.on_console_message = Some(on_console_message);
+
+    let mut focus = Box::new(FocusObject {
+        interface: cef150::_cef_focus_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut focus.interface.base,
+            core::mem::size_of::<cef150::_cef_focus_handler_t>(),
+            focus_add_ref,
+            focus_release,
+            focus_has_one_ref,
+            focus_has_at_least_one_ref,
+        );
+    }
+    focus.interface.on_set_focus = Some(on_set_focus);
+
+    let mut find = Box::new(FindObject {
+        interface: cef150::_cef_find_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut find.interface.base,
+            core::mem::size_of::<cef150::_cef_find_handler_t>(),
+            find_add_ref,
+            find_release,
+            find_has_one_ref,
+            find_has_at_least_one_ref,
+        );
+    }
+    find.interface.on_find_result = Some(on_find_result);
+
+    let mut js_dialog = Box::new(JsDialogObject {
+        interface: cef150::_cef_jsdialog_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut js_dialog.interface.base,
+            core::mem::size_of::<cef150::_cef_jsdialog_handler_t>(),
+            js_dialog_add_ref,
+            js_dialog_release,
+            js_dialog_has_one_ref,
+            js_dialog_has_at_least_one_ref,
+        );
+    }
+    js_dialog.interface.on_jsdialog = Some(on_jsdialog);
+    js_dialog.interface.on_before_unload_dialog = Some(on_before_unload_dialog);
+    js_dialog.interface.on_reset_dialog_state = Some(on_reset_dialog_state);
+    js_dialog.interface.on_dialog_closed = Some(on_dialog_closed);
+
+    let mut permission = Box::new(PermissionObject {
+        interface: cef150::_cef_permission_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut permission.interface.base,
+            core::mem::size_of::<cef150::_cef_permission_handler_t>(),
+            permission_add_ref,
+            permission_release,
+            permission_has_one_ref,
+            permission_has_at_least_one_ref,
+        );
+    }
+    permission.interface.on_request_media_access_permission = Some(on_request_media_permission);
+    permission.interface.on_show_permission_prompt = Some(on_show_permission_prompt);
+    permission.interface.on_dismiss_permission_prompt = Some(on_dismiss_permission_prompt);
+
+    let mut download = Box::new(DownloadObject {
+        interface: cef150::_cef_download_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared,
+    });
+    unsafe {
+        setup_ref_base(
+            &mut download.interface.base,
+            core::mem::size_of::<cef150::_cef_download_handler_t>(),
+            download_add_ref,
+            download_release,
+            download_has_one_ref,
+            download_has_at_least_one_ref,
+        );
+    }
+    download.interface.can_download = Some(on_can_download);
+    download.interface.on_before_download = Some(on_before_download);
+    download.interface.on_download_updated = Some(on_download_updated);
+
+    let life = Box::into_raw(life);
+    let load = Box::into_raw(load);
+    let display = Box::into_raw(display);
+    let focus = Box::into_raw(focus);
+    let find = Box::into_raw(find);
+    let js_dialog = Box::into_raw(js_dialog);
+    let permission = Box::into_raw(permission);
+    let download = Box::into_raw(download);
+    let mut client = Box::new(ClientObject {
+        interface: cef150::cef_client_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        life_span: life,
+        load,
+        display,
+        focus,
+        find,
+        js_dialog,
+        permission,
+        download,
+    });
+    unsafe {
+        setup_ref_base(
+            &mut client.interface.base,
+            core::mem::size_of::<cef150::cef_client_t>(),
+            client_add_ref,
+            client_release,
+            client_has_one_ref,
+            client_has_at_least_one_ref,
+        );
+    }
+    client.interface.get_life_span_handler = Some(get_life_span_handler);
+    client.interface.get_load_handler = Some(get_load_handler);
+    client.interface.get_display_handler = Some(get_display_handler);
+    client.interface.get_focus_handler = Some(get_focus_handler);
+    client.interface.get_find_handler = Some(get_find_handler);
+    client.interface.get_jsdialog_handler = Some(get_js_dialog_handler);
+    client.interface.get_permission_handler = Some(get_permission_handler);
+    client.interface.get_download_handler = Some(get_download_handler);
+    Box::into_raw(client).cast::<cef150::cef_client_t>()
+}
+
+unsafe extern "C" fn get_browser_process_handler(
+    self_: *mut cef150::cef_app_t,
+) -> *mut cef150::cef_browser_process_handler_t {
+    if self_.is_null() {
+        return std::ptr::null_mut();
+    }
+    let app = unsafe { &*self_.cast::<AppObject>() };
+    unsafe { app_add_child_ref(&mut (*app.browser_process).interface.base) };
+    app.browser_process
+        .cast::<cef150::cef_browser_process_handler_t>()
+}
+
+unsafe fn app_add_child_ref(base: *mut cef150::cef_base_ref_counted_t) {
+    if let Some(add_ref) = unsafe { base.as_ref() }.and_then(|base| base.add_ref) {
+        unsafe { add_ref(base) };
+    }
+}
+
+unsafe extern "C" fn schedule_message_pump_work(
+    self_: *mut cef150::cef_browser_process_handler_t,
+    delay_ms: i64,
+) {
+    if let Some(process) = unsafe { self_.cast::<BrowserProcessObject>().as_ref() } {
+        process.shared.schedule_work(delay_ms);
+    }
+}
+
+unsafe extern "C" fn on_context_initialized(self_: *mut cef150::cef_browser_process_handler_t) {
+    if let Some(process) = unsafe { self_.cast::<BrowserProcessObject>().as_ref() } {
+        process.shared.context_ready.store(true, Ordering::Release);
+        process.shared.schedule_work(0);
+    }
+}
+
+unsafe extern "C" fn get_life_span_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::cef_life_span_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.life_span).interface.base) };
+    client.life_span.cast::<cef150::cef_life_span_handler_t>()
+}
+
+unsafe extern "C" fn get_load_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::cef_load_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.load).interface.base) };
+    client.load.cast::<cef150::cef_load_handler_t>()
+}
+
+unsafe extern "C" fn get_display_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::cef_display_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.display).interface.base) };
+    client.display.cast::<cef150::cef_display_handler_t>()
+}
+
+unsafe extern "C" fn get_focus_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_focus_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.focus).interface.base) };
+    client.focus.cast::<cef150::_cef_focus_handler_t>()
+}
+
+unsafe extern "C" fn get_js_dialog_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_jsdialog_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.js_dialog).interface.base) };
+    client.js_dialog.cast::<cef150::_cef_jsdialog_handler_t>()
+}
+
+unsafe extern "C" fn get_permission_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_permission_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.permission).interface.base) };
+    client
+        .permission
+        .cast::<cef150::_cef_permission_handler_t>()
+}
+
+unsafe extern "C" fn get_download_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_download_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.download).interface.base) };
+    client.download.cast::<cef150::_cef_download_handler_t>()
+}
+
+const CEF_PERMISSION_TYPE_GEOLOCATION: u32 = 1 << 8;
+const CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE: u32 = 1 << 0;
+const CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE: u32 = 1 << 1;
+const MAX_PERMISSION_ORIGIN_UNITS: usize = 2048;
+const MAX_PERMISSION_FRAME_ID_UNITS: usize = 256;
+const MAX_PENDING_PERMISSIONS: usize = 32;
+const MAX_PENDING_PERMISSIONS_PER_BROWSER: usize = 8;
+
+fn next_permission_request_id() -> Result<PermissionRequestId, CefError> {
+    NEXT_PERMISSION_REQUEST_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .map(PermissionRequestId)
+        .map_err(|_| CefError::Native("permission request ID space exhausted".into()))
+}
+
+fn bounded_cef_string(value: *const cef150::cef_string_t, max_units: usize) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    let value = unsafe { &*value };
+    if value.str_.is_null() || value.length == 0 {
+        return String::new();
+    }
+    let length = value.length.min(max_units);
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value.str_, length) })
+}
+
+unsafe fn permission_frame_identity(
+    shared: &RuntimeShared,
+    frame: *mut cef150::cef_frame_t,
+) -> (Option<String>, Option<bool>) {
+    let Some(frame_ref) = (unsafe { frame.as_ref() }) else {
+        return (None, None);
+    };
+    let identifier = frame_ref.get_identifier.and_then(|get| {
+        let ptr = unsafe { get(frame) };
+        if ptr.is_null() {
+            return None;
+        }
+        let value = bounded_cef_string(ptr, MAX_PERMISSION_FRAME_ID_UNITS);
+        unsafe { (shared.free_userfree_string)(ptr) };
+        (!value.is_empty()).then_some(value)
+    });
+    let main = frame_ref
+        .is_main
+        .map(|is_main| unsafe { is_main(frame) != 0 });
+    (identifier, main)
+}
+
+fn media_permission_kind(mask: u32) -> Option<PermissionKind> {
+    match mask {
+        CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE => Some(PermissionKind::Microphone),
+        CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE => Some(PermissionKind::Camera),
+        3 => Some(PermissionKind::CameraAndMicrophone),
+        _ => None,
+    }
+}
+
+fn origin_key(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if scheme.is_empty() || authority.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    ))
+}
+
+fn permission_frame_is_current(core: &RuntimeCore, permission: &PendingPermission) -> bool {
+    let (Some(frame_id), Some(browser)) = (
+        permission.frame_id.as_deref(),
+        core.browsers.get(&permission.browser_id),
+    ) else {
+        return false;
+    };
+    let Some(get_frame) = browser.cef_browser.as_ref().get_frame_by_identifier else {
+        return false;
+    };
+    let mut frame_id = Utf16::new(frame_id);
+    let frame_id = frame_id.raw();
+    let Some(frame) = OwnedCef::new(unsafe { get_frame(browser.cef_browser.as_ptr(), &frame_id) })
+    else {
+        return false;
+    };
+    let Some(is_valid) = frame.as_ref().is_valid else {
+        return false;
+    };
+    if unsafe { is_valid(frame.as_ptr()) } == 0 {
+        return false;
+    }
+    let Some(get_url) = frame.as_ref().get_url else {
+        return false;
+    };
+    let url = unsafe { get_url(frame.as_ptr()) };
+    if url.is_null() {
+        return false;
+    }
+    let current_origin = bounded_cef_string(url, MAX_PERMISSION_ORIGIN_UNITS);
+    unsafe { (core.shared.free_userfree_string)(url) };
+    same_origin(&current_origin, &permission.origin)
+}
+
+fn same_origin(first: &str, second: &str) -> bool {
+    matches!((origin_key(first), origin_key(second)), (Some(a), Some(b)) if a == b)
+}
+
+fn permission_frame_origin_matches(
+    shared: &RuntimeShared,
+    frame_ptr: *mut cef150::cef_frame_t,
+    requesting_origin: &str,
+) -> bool {
+    let Some(frame) = (unsafe { frame_ptr.as_ref() }) else {
+        return false;
+    };
+    let Some(get_url) = frame.get_url else {
+        return false;
+    };
+    let url = unsafe { get_url(frame_ptr) };
+    if url.is_null() {
+        return false;
+    }
+    let current = bounded_cef_string(url, MAX_PERMISSION_ORIGIN_UNITS);
+    unsafe { (shared.free_userfree_string)(url) };
+    same_origin(&current, requesting_origin)
+}
+
+unsafe extern "C" fn on_show_permission_prompt(
+    self_: *mut cef150::_cef_permission_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    prompt_id: u64,
+    requesting_origin: *const cef150::cef_string_t,
+    requested_permissions: u32,
+    callback_ptr: *mut cef150::_cef_permission_prompt_callback_t,
+) -> i32 {
+    let callback = OwnedCef::new(callback_ptr);
+    let browser = OwnedCef::new(browser_ptr);
+    let (Some(callback), Some(browser)) = (callback, browser) else {
+        return 0;
+    };
+    let Some(owner) = (unsafe { self_.cast::<PermissionObject>().as_ref() }) else {
+        return 0;
+    };
+    if requested_permissions != CEF_PERMISSION_TYPE_GEOLOCATION {
+        if let Some(cont) = callback.as_ref().cont {
+            unsafe {
+                cont(
+                    callback.as_ptr(),
+                    cef150::cef_permission_request_result_t_CEF_PERMISSION_RESULT_IGNORE,
+                )
+            };
+        }
+        return 1;
+    }
+    let Some(browser_id) = browser_id(browser.as_ptr()) else {
+        return 0;
+    };
+    let snapshot = owner
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&browser_id)
+        .cloned();
+    let Some(snapshot) = snapshot.filter(|s| !s.closed) else {
+        return 0;
+    };
+    let origin = bounded_cef_string(requesting_origin, MAX_PERMISSION_ORIGIN_UNITS);
+    if !matches!((origin_key(&snapshot.url), origin_key(&origin)), (Some(page), Some(requested)) if page == requested)
+    {
+        if let Some(cont) = callback.as_ref().cont {
+            unsafe {
+                cont(
+                    callback.as_ptr(),
+                    cef150::cef_permission_request_result_t_CEF_PERMISSION_RESULT_DISMISS,
+                )
+            };
+        }
+        return 1;
+    }
+    let id = match next_permission_request_id() {
+        Ok(id) => id,
+        Err(_) => {
+            if let Some(cont) = callback.as_ref().cont {
+                unsafe {
+                    cont(
+                        callback.as_ptr(),
+                        cef150::cef_permission_request_result_t_CEF_PERMISSION_RESULT_DISMISS,
+                    )
+                };
+            }
+            return 1;
+        }
+    };
+    let record = PendingPermissionRecord {
+        projection: PendingPermission {
+            id,
+            browser_id,
+            document_version: snapshot.document_version,
+            origin,
+            kind: PermissionKind::Geolocation,
+            prompt_id: Some(prompt_id),
+            frame_id: None,
+            is_main_frame: None,
+            requested_mask: requested_permissions,
+        },
+        callback: PermissionCallback::from_geo(callback),
+    };
+    if let Err(record) = owner.shared.permissions.insert(record) {
+        record
+            .callback
+            .resolve(PermissionDecision::Dismiss, requested_permissions);
+        return 1;
+    }
+    owner.shared.wake();
+    1
+}
+
+unsafe extern "C" fn on_request_media_permission(
+    self_: *mut cef150::_cef_permission_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    frame_ptr: *mut cef150::cef_frame_t,
+    requesting_origin: *const cef150::cef_string_t,
+    requested_permissions: u32,
+    callback_ptr: *mut cef150::_cef_media_access_callback_t,
+) -> i32 {
+    let callback = OwnedCef::new(callback_ptr);
+    let browser = OwnedCef::new(browser_ptr);
+    let frame = OwnedCef::new(frame_ptr);
+    let (Some(callback), Some(browser), Some(frame)) = (callback, browser, frame) else {
+        return 0;
+    };
+    let Some(owner) = (unsafe { self_.cast::<PermissionObject>().as_ref() }) else {
+        return 0;
+    };
+    let Some(kind) = media_permission_kind(requested_permissions) else {
+        if let Some(cancel) = callback.as_ref().cancel {
+            unsafe { cancel(callback.as_ptr()) };
+        }
+        return 1;
+    };
+    let Some(browser_id) = browser_id(browser.as_ptr()) else {
+        return 0;
+    };
+    let snapshot = owner
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&browser_id)
+        .cloned();
+    let Some(snapshot) = snapshot.filter(|s| !s.closed) else {
+        return 0;
+    };
+    let (frame_id, is_main_frame) =
+        unsafe { permission_frame_identity(&owner.shared, frame.as_ptr()) };
+    let origin = bounded_cef_string(requesting_origin, MAX_PERMISSION_ORIGIN_UNITS);
+    let frame_matches = frame_id.as_deref().is_some_and(|id| !id.is_empty())
+        && is_main_frame.is_some()
+        && permission_frame_origin_matches(&owner.shared, frame.as_ptr(), &origin);
+    if !frame_matches {
+        PermissionCallback::from_media(callback)
+            .resolve(PermissionDecision::Deny, requested_permissions);
+        return 1;
+    }
+    let id = match next_permission_request_id() {
+        Ok(id) => id,
+        Err(_) => return 0,
+    };
+    let record = PendingPermissionRecord {
+        projection: PendingPermission {
+            id,
+            browser_id,
+            document_version: snapshot.document_version,
+            origin,
+            kind,
+            prompt_id: None,
+            frame_id,
+            is_main_frame,
+            requested_mask: requested_permissions,
+        },
+        callback: PermissionCallback::from_media(callback),
+    };
+    if let Err(record) = owner.shared.permissions.insert(record) {
+        record
+            .callback
+            .resolve(PermissionDecision::Deny, requested_permissions);
+        return 1;
+    }
+    owner.shared.wake();
+    1
+}
+
+unsafe extern "C" fn on_dismiss_permission_prompt(
+    self_: *mut cef150::_cef_permission_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    prompt_id: u64,
+    _result: cef150::cef_permission_request_result_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<PermissionObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(browser_id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    drop(
+        owner
+            .shared
+            .permissions
+            .dismiss_prompt(browser_id, prompt_id),
+    );
+    owner.shared.wake();
+}
+
+fn download_key(
+    browser_ptr: *mut cef150::cef_browser_t,
+    item_ptr: *mut cef150::_cef_download_item_t,
+) -> Option<crate::downloads::DownloadKey> {
+    let browser = unsafe { browser_ptr.as_ref() }?;
+    let item = unsafe { item_ptr.as_ref() }?;
+    Some(crate::downloads::DownloadKey {
+        browser_id: unsafe { (browser.get_identifier?)(browser_ptr) },
+        download_id: unsafe { (item.get_id?)(item_ptr) },
+    })
+}
+
+fn download_values(
+    item: &cef150::_cef_download_item_t,
+    item_ptr: *mut cef150::_cef_download_item_t,
+    name: String,
+) -> Option<(
+    String,
+    i64,
+    Option<i64>,
+    Option<crate::downloads::DownloadTerminal>,
+)> {
+    let received = item
+        .get_received_bytes
+        .map(|get| unsafe { get(item_ptr) })
+        .unwrap_or(0)
+        .max(0);
+    let total = item
+        .get_total_bytes
+        .map(|get| unsafe { get(item_ptr) })
+        .unwrap_or(-1);
+    let total = (total >= 0).then_some(total);
+    let terminal = if item
+        .is_complete
+        .is_some_and(|f| unsafe { f(item_ptr) != 0 })
+    {
+        Some(crate::downloads::DownloadTerminal::Complete)
+    } else if item
+        .is_canceled
+        .is_some_and(|f| unsafe { f(item_ptr) != 0 })
+    {
+        Some(crate::downloads::DownloadTerminal::Canceled)
+    } else if item
+        .is_interrupted
+        .is_some_and(|f| unsafe { f(item_ptr) != 0 })
+    {
+        Some(crate::downloads::DownloadTerminal::Interrupted {
+            reason: item
+                .get_interrupt_reason
+                .map(|f| unsafe { f(item_ptr) as i32 })
+                .unwrap_or(-1),
+        })
+    } else {
+        None
+    };
+    Some((name, received, total, terminal))
+}
+
+fn apply_download_terminal(
+    state: &DownloadRuntimeState,
+    key: crate::downloads::DownloadKey,
+    name: String,
+    received: i64,
+    total: Option<i64>,
+    terminal: crate::downloads::DownloadTerminal,
+) -> Option<Option<bool>> {
+    let accepted = state
+        .ledger
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .finish(key, name, received, total, terminal);
+    if !accepted {
+        return None;
+    }
+    let cleanup = if matches!(
+        terminal,
+        crate::downloads::DownloadTerminal::Canceled
+            | crate::downloads::DownloadTerminal::Interrupted { .. }
+    ) {
+        state
+            .store
+            .as_ref()
+            .map(|store| store.remove_incomplete(key, terminal))
+    } else {
+        None
+    };
+    if let Some(result) = cleanup {
+        state
+            .ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_cleanup(key, result);
+    }
+    Some(cleanup)
+}
+
+unsafe extern "C" fn on_can_download(
+    self_: *mut cef150::_cef_download_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    _url: *const cef150::cef_string_t,
+    _request_method: *const cef150::cef_string_t,
+) -> i32 {
+    let browser = OwnedCef::new(browser_ptr);
+    let Some(owner) = (unsafe { self_.cast::<DownloadObject>().as_ref() }) else {
+        return 0;
+    };
+    let Some(browser) = browser else {
+        return 0;
+    };
+    if browser_id(browser.as_ptr()).is_none() {
+        return 0;
+    }
+    let _ = owner;
+    1
+}
+
+unsafe extern "C" fn on_before_download(
+    self_: *mut cef150::_cef_download_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    item_ptr: *mut cef150::_cef_download_item_t,
+    suggested_name: *const cef150::cef_string_t,
+    callback_ptr: *mut cef150::_cef_before_download_callback_t,
+) -> i32 {
+    let browser = OwnedCef::new(browser_ptr);
+    let item = OwnedCef::new(item_ptr);
+    let callback = OwnedCef::new(callback_ptr);
+    let (Some(browser), Some(item), Some(callback)) = (browser, item, callback) else {
+        return 0;
+    };
+    let Some(owner) = (unsafe { self_.cast::<DownloadObject>().as_ref() }) else {
+        return 0;
+    };
+    let Some(key) = download_key(browser.as_ptr(), item.as_ptr()) else {
+        return 0;
+    };
+    let name = bounded_cef_string(suggested_name, 512);
+    let Some((name, received, total, _)) = download_values(item.as_ref(), item.as_ptr(), name)
+    else {
+        return 0;
+    };
+    let state = owner
+        .shared
+        .downloads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(state) = state else {
+        owner
+            .shared
+            .download_errors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, "download runtime state unavailable".into());
+        return 0;
+    };
+    {
+        let mut ledger = state.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        ledger.observe(key, name.clone(), received, total);
+    }
+    let Some(store) = state.store.as_ref() else {
+        owner
+            .shared
+            .download_errors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                key,
+                state
+                    .store_error
+                    .clone()
+                    .unwrap_or_else(|| "private download directory unavailable".into()),
+            );
+        eprintln!(
+            "crab-cef: download rejected store unavailable browser_id={} download_id={}",
+            key.browser_id, key.download_id
+        );
+        return 0;
+    };
+    let phase = state
+        .ledger
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(key)
+        .map(|snapshot| snapshot.phase.clone())
+        .unwrap_or(crate::downloads::DownloadPhase::ClosedUnconfirmed);
+    let destination = match store.destination_if_allowed(key, &name, &phase) {
+        Ok(Some(path)) => path,
+        Ok(None) => return 0,
+        Err(error) => {
+            owner
+                .shared
+                .download_errors
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, error.to_string());
+            eprintln!(
+                "crab-cef: download rejected allocation error browser_id={} download_id={} error={error}",
+                key.browser_id, key.download_id
+            );
+            return 0;
+        }
+    };
+    state
+        .ledger
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_destination(key, destination.clone());
+    owner
+        .shared
+        .download_errors
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&key);
+    let Some(cont) = callback.as_ref().cont else {
+        return 0;
+    };
+    let mut path = Utf16::new(&destination.to_string_lossy());
+    let raw = path.raw();
+    unsafe { cont(callback.as_ptr(), &raw, 0) };
+    eprintln!(
+        "crab-cef: download destination selected browser_id={} download_id={}",
+        key.browser_id, key.download_id
+    );
+    owner.shared.wake();
+    1
+}
+
+unsafe extern "C" fn on_download_updated(
+    self_: *mut cef150::_cef_download_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    item_ptr: *mut cef150::_cef_download_item_t,
+    callback_ptr: *mut cef150::_cef_download_item_callback_t,
+) {
+    let browser = OwnedCef::new(browser_ptr);
+    let item = OwnedCef::new(item_ptr);
+    let callback_arg = OwnedCef::new(callback_ptr);
+    let (Some(browser), Some(item), Some(_callback_arg)) = (browser, item, callback_arg) else {
+        return;
+    };
+    let Some(owner) = (unsafe { self_.cast::<DownloadObject>().as_ref() }) else {
+        return;
+    };
+    let Some(key) = download_key(browser.as_ptr(), item.as_ptr()) else {
+        return;
+    };
+    let name_ptr = item
+        .as_ref()
+        .get_suggested_file_name
+        .map(|get| unsafe { get(item.as_ptr()) })
+        .unwrap_or(std::ptr::null_mut());
+    let name =
+        unsafe { read_userfree_string_bounded(owner.shared.free_userfree_string, name_ptr, 512) };
+    let Some((name, received, total, terminal)) =
+        download_values(item.as_ref(), item.as_ptr(), name)
+    else {
+        return;
+    };
+    let state = owner
+        .shared
+        .downloads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(state) = state else {
+        return;
+    };
+    let (accepted, cleanup_result) = if let Some(terminal) = terminal {
+        match apply_download_terminal(&state, key, name, received, total, terminal) {
+            Some(cleanup) => (true, cleanup),
+            None => (false, None),
+        }
+    } else {
+        let accepted = state
+            .ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(key, name, received, total);
+        (accepted, None)
+    };
+    if accepted && terminal.is_none() {
+        if let Some(retained) = unsafe { RetainedDownloadCallback::retain(callback_ptr) } {
+            owner
+                .shared
+                .download_callbacks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, retained);
+        }
+    }
+    if accepted && terminal.is_some() {
+        owner
+            .shared
+            .download_callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        let cleanup_succeeded = cleanup_result;
+        eprintln!(
+            "crab-cef: download terminal browser_id={} download_id={} phase={:?} received_bytes={} total_bytes={total:?} cleanup_succeeded={cleanup_succeeded:?}",
+            key.browser_id, key.download_id, terminal, received
+        );
+    }
+    owner.shared.wake();
+}
+
+unsafe extern "C" fn get_find_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_find_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.find).interface.base) };
+    client.find.cast::<cef150::_cef_find_handler_t>()
+}
+
+fn browser_id(browser_ptr: *mut cef150::cef_browser_t) -> Option<BrowserId> {
+    let browser = unsafe { browser_ptr.as_ref() }?;
+    let get_identifier = browser.get_identifier?;
+    let id = unsafe { get_identifier(browser_ptr) };
+    Some(BrowserId(id))
+}
+
+unsafe extern "C" fn on_set_focus(
+    self_: *mut cef150::_cef_focus_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    _source: cef150::cef_focus_source_t,
+) -> i32 {
+    // CEF transfers a +1 browser reference into callbacks. Keep the guard
+    // alive through all exits so hidden-focus vetoes cannot leak browser refs.
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return 1;
+    };
+    let Some(owner) = (unsafe { self_.cast::<FocusObject>().as_ref() }) else {
+        return 1;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return 1;
+    };
+    let cancel = owner.shared.should_cancel_focus(id);
+    if cancel {
+        eprintln!("crab-cef: hidden_focus_veto browser_id={}", id.0);
+    }
+    i32::from(cancel)
+}
+
+unsafe fn frame_identity(
+    shared: &RuntimeShared,
+    frame: *mut cef150::_cef_frame_t,
+) -> Option<(String, String)> {
+    let frame_ref = unsafe { frame.as_ref() }?;
+    let get_url = frame_ref.get_url?;
+    let get_identifier = frame_ref.get_identifier?;
+    let url = unsafe { get_url(frame) };
+    let identifier = unsafe { get_identifier(frame) };
+    Some((
+        unsafe { read_userfree_string(shared.free_userfree_string, url) },
+        unsafe { read_userfree_string(shared.free_userfree_string, identifier) },
+    ))
+}
+
+unsafe fn browser_main_frame_identity(
+    shared: &RuntimeShared,
+    browser: *mut cef150::_cef_browser_t,
+) -> Option<(String, String)> {
+    let browser_ref = unsafe { browser.as_ref() }?;
+    let get_main_frame = browser_ref.get_main_frame?;
+    let frame = OwnedCef::new(unsafe { get_main_frame(browser) })?;
+    unsafe { frame_identity(shared, frame.as_ptr()) }
+}
+
+unsafe fn browser_url(
+    free_string: CefStringUserFreeFn,
+    browser: *mut cef150::cef_browser_t,
+) -> String {
+    let Some(browser_ref) = (unsafe { browser.as_ref() }) else {
+        return String::new();
+    };
+    let Some(get_main_frame) = browser_ref.get_main_frame else {
+        return String::new();
+    };
+    let Some(frame) = OwnedCef::new(unsafe { get_main_frame(browser) }) else {
+        return String::new();
+    };
+    let frame_ref = frame.as_ref();
+    let Some(get_url) = frame_ref.get_url else {
+        return String::new();
+    };
+    let url = unsafe { get_url(frame.as_ptr()) };
+    let result = unsafe { read_userfree_string(free_string, url) };
+    result
+}
+
+fn update_browser_snapshot(
+    shared: &RuntimeShared,
+    id: BrowserId,
+    update: impl FnOnce(&mut BrowserSnapshot),
+) {
+    let mut snapshots = shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    update(snapshots.entry(id).or_default());
+    drop(snapshots);
+    shared.wake();
+}
+
+fn cancel_page_text_for_browser(
+    shared: &RuntimeShared,
+    browser_id: BrowserId,
+    error_for: impl Fn(PageTextRequestId) -> CefError,
+) {
+    let removed = {
+        let mut pending = shared
+            .page_text_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let nonces = pending
+            .iter()
+            .filter_map(|(nonce, request)| {
+                (request.request.browser == browser_id).then(|| nonce.clone())
+            })
+            .collect::<Vec<_>>();
+        nonces
+            .into_iter()
+            .filter_map(|nonce| pending.remove(&nonce).map(|request| (nonce, request.id)))
+            .collect::<Vec<_>>()
+    };
+    if removed.is_empty() {
+        return;
+    }
+    let mut ids = shared
+        .page_text_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut results = shared
+        .page_text_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (nonce, id) in removed {
+        ids.remove(&id);
+        results.insert(id, Err(error_for(id)));
+        drop(nonce);
+    }
+    drop(results);
+    drop(ids);
+    shared.wake();
+}
+
+fn clear_find_for_browser(shared: &RuntimeShared, browser_id: BrowserId) {
+    shared
+        .finds
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&browser_id);
+    shared
+        .find_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|result| result.browser_id != browser_id);
+}
+
+fn accept_find_identifier(active: &mut ActiveFind, identifier: i32, final_update: bool) -> bool {
+    if active.awaiting_new_identifier {
+        if active.previous_identifier == Some(identifier) {
+            return false;
+        }
+        active.active_identifier = Some(identifier);
+        active.awaiting_new_identifier = false;
+        true
+    } else {
+        let accepted = match active.active_identifier {
+            Some(current) if identifier == current => true,
+            // The public CEF 150 API omits an explicit search ID on `find`;
+            // follow-up callbacks may advance the native identifier. Accept
+            // only monotonic IDs while a Next operation is awaiting results.
+            Some(current) if active.followup_in_flight && identifier > current => {
+                active.active_identifier = Some(identifier);
+                true
+            }
+            _ => false,
+        };
+        if accepted && final_update {
+            active.followup_in_flight = false;
+        }
+        accepted
+    }
+}
+
+fn begin_document_navigation(shared: &RuntimeShared, browser_id: BrowserId) {
+    update_browser_snapshot(shared, browser_id, |snapshot| {
+        snapshot.document_version = snapshot.document_version.saturating_add(1);
+        snapshot.loading = true;
+        snapshot.failure = None;
+        snapshot.error = None;
+    });
+    cancel_page_text_for_browser(shared, browser_id, CefError::PageDocumentChanged);
+    dismiss_permission_records(shared.permissions.cancel_browser(browser_id));
+    clear_find_for_browser(shared, browser_id);
+}
+
+fn dismiss_permission_records(records: Vec<PendingPermissionRecord>) {
+    for record in records {
+        record.callback.resolve(
+            PermissionDecision::Dismiss,
+            record.projection.requested_mask,
+        );
+    }
+}
+
+fn fail_page_text_nonce(
+    shared: &RuntimeShared,
+    browser_id: BrowserId,
+    nonce: &str,
+    error_for: impl Fn(PageTextRequestId) -> CefError,
+) {
+    let pending = {
+        let mut pending = shared
+            .page_text_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending
+            .get(nonce)
+            .is_none_or(|pending| pending.request.browser != browser_id)
+        {
+            return;
+        }
+        pending.remove(nonce)
+    };
+    let Some(pending) = pending else { return };
+    shared
+        .page_text_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&pending.id);
+    shared
+        .page_text_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(pending.id, Err(error_for(pending.id)));
+    shared.wake();
+}
+
+fn expire_page_text_requests(shared: &RuntimeShared, now: Instant) {
+    let expired: Vec<(String, BrowserId)> = shared
+        .page_text_pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter_map(|(nonce, pending)| {
+            (pending.deadline <= now).then(|| (nonce.clone(), pending.request.browser))
+        })
+        .collect::<Vec<_>>();
+    for (nonce, browser_id) in expired {
+        fail_page_text_nonce(shared, browser_id, &nonce, CefError::PageTextTimedOut);
+    }
+}
+
+fn page_text_result(
+    parsed: page_text::ParsedPageText,
+    pending: PendingPageText,
+    current: &BrowserSnapshot,
+) -> Result<PageTextResult, CefError> {
+    if Instant::now() >= pending.deadline {
+        return Err(CefError::PageTextTimedOut(pending.id));
+    }
+    if current.closed
+        || current.document_version != pending.document_version
+        || current.url != pending.start_url
+    {
+        return Err(CefError::PageDocumentChanged(pending.id));
+    }
+    let stale = pending
+        .request
+        .mutation_gen
+        .is_some_and(|expected| expected != parsed.mutation_gen);
+    let text = if stale {
+        String::new()
+    } else {
+        page_text::cap_utf8(&parsed.text, pending.request.max_bytes)
+    };
+    let offset = parsed.offset;
+    let next_offset = if stale {
+        0
+    } else {
+        offset.saturating_add(text.len())
+    };
+    let status = if stale {
+        PageTextStatus::Stale
+    } else if parsed.total_bytes == 0 {
+        PageTextStatus::Empty
+    } else if next_offset < parsed.total_bytes {
+        PageTextStatus::More
+    } else {
+        PageTextStatus::End
+    };
+    Ok(PageTextResult {
+        text,
+        title: current.title.clone(),
+        url: current.url.clone(),
+        offset,
+        next_offset,
+        total_bytes: parsed.total_bytes,
+        mutation_gen: parsed.mutation_gen,
+        status,
+        document_version: current.document_version,
+    })
+}
+
+fn finish_page_text_nonce(
+    shared: &RuntimeShared,
+    browser_id: BrowserId,
+    nonce: &str,
+    result: Result<page_text::ParsedPageText, CefError>,
+) {
+    let pending = {
+        let mut pending = shared
+            .page_text_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending
+            .get(nonce)
+            .is_none_or(|pending| pending.request.browser != browser_id)
+        {
+            return;
+        }
+        pending.remove(nonce)
+    };
+    let Some(pending) = pending else { return };
+    shared
+        .page_text_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&pending.id);
+    let request_id = pending.id;
+    let current = shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&browser_id)
+        .cloned();
+    let result = match (result, current) {
+        (Err(error), _) => Err(error),
+        (Ok(_), None) => Err(CefError::PageBrowserClosed(request_id)),
+        (Ok(parsed), Some(current)) => page_text_result(parsed, pending, &current),
+    };
+    shared
+        .page_text_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(request_id, result);
+    shared.wake();
+}
+
+unsafe extern "C" fn on_after_created(
+    self_: *mut cef150::cef_life_span_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<LifeSpanObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    let url = unsafe { browser_url_from_shared(&owner.shared, browser.as_ptr()) };
+    update_browser_snapshot(&owner.shared, id, |state| {
+        state.url = url;
+        state.closed = false;
+    });
+}
+
+unsafe fn browser_url_from_shared(
+    shared: &RuntimeShared,
+    browser: *mut cef150::cef_browser_t,
+) -> String {
+    unsafe { browser_url(shared.free_userfree_string, browser) }
+}
+
+unsafe extern "C" fn on_before_close(
+    self_: *mut cef150::cef_life_span_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<LifeSpanObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    if let Some(id) = browser_id(browser.as_ptr()) {
+        eprintln!("crab-cef: browser before-close id={}", id.0);
+        owner.shared.finish_close(id);
+        update_browser_snapshot(&owner.shared, id, |state| {
+            state.loading = false;
+            state.closed = true;
+        });
+    }
+}
+
+unsafe extern "C" fn on_do_close(
+    self_: *mut cef150::cef_life_span_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+) -> i32 {
+    let Some(owner) = (unsafe { self_.cast::<LifeSpanObject>().as_ref() }) else {
+        return 0;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return 0;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return 0;
+    };
+    if !owner.shared.mark_close_ready(id) {
+        eprintln!("crab-cef: do-close untracked browser id={}", id.0);
+        return 0;
+    }
+    eprintln!("crab-cef: do-close accepted browser_id={}", id.0);
+    owner.shared.schedule_work(0);
+    1
+}
+
+unsafe extern "C" fn on_loading_state_change(
+    self_: *mut cef150::cef_load_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    is_loading: i32,
+    can_go_back: i32,
+    can_go_forward: i32,
+) {
+    let Some(owner) = (unsafe { self_.cast::<LoadObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    let url = unsafe { browser_url_from_shared(&owner.shared, browser.as_ptr()) };
+    update_browser_snapshot(&owner.shared, id, |state| {
+        apply_loading_state(
+            state,
+            is_loading != 0,
+            can_go_back != 0,
+            can_go_forward != 0,
+        );
+        if !url.is_empty() {
+            state.url = url;
+        }
+    });
+}
+
+unsafe extern "C" fn on_load_start(
+    self_: *mut cef150::_cef_load_handler_t,
+    browser_ptr: *mut cef150::_cef_browser_t,
+    frame_ptr: *mut cef150::_cef_frame_t,
+    _transition_type: cef150::cef_transition_type_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<LoadObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(frame) = OwnedCef::new(frame_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    let (frame_id, is_main) = unsafe { permission_frame_identity(&owner.shared, frame.as_ptr()) };
+    if is_main == Some(true) {
+        begin_document_navigation(&owner.shared, id);
+    } else if let Some(frame_id) = frame_id {
+        dismiss_permission_records(owner.shared.permissions.cancel_frame(id, &frame_id));
+    }
+}
+
+unsafe extern "C" fn on_loading_progress_change(
+    self_: *mut cef150::cef_display_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    progress: f64,
+) {
+    let Some(owner) = (unsafe { self_.cast::<DisplayObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    update_browser_snapshot(&owner.shared, id, |state| {
+        apply_loading_progress(state, progress);
+    });
+}
+
+unsafe extern "C" fn on_console_message(
+    self_: *mut cef150::_cef_display_handler_t,
+    browser_ptr: *mut cef150::_cef_browser_t,
+    _level: cef150::cef_log_severity_t,
+    message_ptr: *const cef150::cef_string_t,
+    _source: *const cef150::cef_string_t,
+    _line: i32,
+) -> i32 {
+    let Some(owner) = (unsafe { self_.cast::<DisplayObject>().as_ref() }) else {
+        return 0;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return 0;
+    };
+    if !page_text::has_report_sentinel_utf16(message_ptr) {
+        return 0;
+    }
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return 1;
+    };
+    let Some(nonce) = page_text::report_nonce_utf16(message_ptr) else {
+        return 1;
+    };
+    let pending = owner
+        .shared
+        .page_text_pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&nonce)
+        .filter(|pending| pending.request.browser == id)
+        .map(|pending| {
+            (
+                pending.id,
+                pending.start_url.clone(),
+                pending.start_frame_identifier.clone(),
+                pending.document_version,
+            )
+        });
+    let Some((request_id, start_url, start_frame_identifier, document_version)) = pending else {
+        return 1;
+    };
+    let Some(message) = (unsafe { message_ptr.as_ref() }) else {
+        return 1;
+    };
+    if message.length > page_text::report_utf16_limit() {
+        finish_page_text_nonce(
+            &owner.shared,
+            id,
+            &nonce,
+            Err(CefError::MalformedPageTextReport(request_id)),
+        );
+        return 1;
+    }
+    let current_frame = unsafe { browser_main_frame_identity(&owner.shared, browser.as_ptr()) };
+    let current_document_version = owner
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .map(|snapshot| snapshot.document_version);
+    if current_frame
+        .as_ref()
+        .is_none_or(|(url, frame_id)| url != &start_url || frame_id != &start_frame_identifier)
+        || current_document_version != Some(document_version)
+    {
+        finish_page_text_nonce(
+            &owner.shared,
+            id,
+            &nonce,
+            Err(CefError::PageDocumentChanged(request_id)),
+        );
+        return 1;
+    }
+    let message_text = utf16_from_cef(message_ptr);
+    let parsed = page_text::parse_report(&message_text, &nonce)
+        .ok_or(CefError::MalformedPageTextReport(request_id));
+    finish_page_text_nonce(&owner.shared, id, &nonce, parsed);
+    1
+}
+
+unsafe extern "C" fn on_find_result(
+    self_: *mut cef150::_cef_find_handler_t,
+    browser_ptr: *mut cef150::_cef_browser_t,
+    identifier: i32,
+    count: i32,
+    _selection_rect: *const cef150::cef_rect_t,
+    active_match_ordinal: i32,
+    final_update: i32,
+) {
+    let Some(owner) = (unsafe { self_.cast::<FindObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    let document_version = owner
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .map(|snapshot| snapshot.document_version);
+    let Some(document_version) = document_version else {
+        return;
+    };
+    let result_id = {
+        let mut finds = owner
+            .shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(active) = finds.get_mut(&id) else {
+            return;
+        };
+        if active.document_version != document_version {
+            finds.remove(&id);
+            return;
+        }
+        let trace_followup = active.followup_in_flight && !active.followup_traced;
+        let previous_identifier = active.active_identifier;
+        let accepted = accept_find_identifier(active, identifier, final_update != 0);
+        if trace_followup {
+            active.followup_traced = true;
+            eprintln!(
+                "crab-cef: find_next_callback browser={} request={} previous_identifier={:?} identifier={} count={} ordinal={} final={} accepted={}",
+                id.0,
+                active.id.0,
+                previous_identifier,
+                identifier,
+                count,
+                active_match_ordinal,
+                final_update != 0,
+                accepted,
+            );
+        }
+        if !accepted {
+            return;
+        }
+        active.id
+    };
+    owner
+        .shared
+        .last_find_identifier
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, identifier);
+    let result = FindResult {
+        request_id: result_id,
+        browser_id: id,
+        document_version,
+        count,
+        active_ordinal: active_match_ordinal,
+        final_update: final_update != 0,
+    };
+    let mut results = owner
+        .shared
+        .find_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = results
+        .iter_mut()
+        .find(|previous| previous.browser_id == id && previous.request_id == result_id)
+    {
+        *previous = result;
+    } else {
+        results.push_back(result);
+    }
+    drop(results);
+    owner.shared.wake();
+}
+
+fn apply_loading_state(
+    snapshot: &mut BrowserSnapshot,
+    is_loading: bool,
+    can_go_back: bool,
+    can_go_forward: bool,
+) {
+    if is_loading && !snapshot.loading {
+        // The callback is CEF's navigation-start fact; clear the previous
+        // document's completed progress instead of carrying it into this load.
+        snapshot.progress = 0.0;
+        snapshot.failure = None;
+        snapshot.error = None;
+    }
+    snapshot.loading = is_loading;
+    snapshot.can_go_back = can_go_back;
+    snapshot.can_go_forward = can_go_forward;
+}
+
+fn apply_loading_progress(snapshot: &mut BrowserSnapshot, progress: f64) -> bool {
+    if !progress.is_finite() || !(0.0..=1.0).contains(&progress) {
+        return false;
+    }
+    snapshot.progress = progress;
+    true
+}
+
+fn zoom_factor_from_level(level: f64) -> Option<f64> {
+    if !level.is_finite() {
+        return None;
+    }
+    let factor = 1.2_f64.powf(level);
+    (factor.is_finite() && factor > 0.0).then_some(factor)
+}
+
+fn observe_cef_host(
+    host: &cef150::cef_browser_host_t,
+    host_pointer: *mut cef150::cef_browser_host_t,
+) -> Result<(bool, Option<f64>), CefError> {
+    let is_audio_muted = host.is_audio_muted.ok_or(CefError::BrowserCreationFailed)?;
+    // SAFETY: The caller holds a live CEF browser-host reference on the UI
+    // thread, and the generated ABI matches the pinned CEF headers.
+    let is_muted = unsafe { is_audio_muted(host_pointer) != 0 };
+    let zoom_factor = host.get_zoom_level.and_then(|get_zoom_level| {
+        // SAFETY: Same live host/reference and UI-thread contract as above.
+        zoom_factor_from_level(unsafe { get_zoom_level(host_pointer) })
+    });
+    Ok((is_muted, zoom_factor))
+}
+
+unsafe extern "C" fn on_load_error(
+    self_: *mut cef150::cef_load_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    frame_ptr: *mut cef150::cef_frame_t,
+    error_code: i32,
+    error_text: *const cef150::cef_string_t,
+    failed_url: *const cef150::cef_string_t,
+) {
+    let browser = OwnedCef::new(browser_ptr);
+    let frame = OwnedCef::new(frame_ptr);
+    let (Some(browser), Some(frame)) = (browser, frame) else {
+        return;
+    };
+    let Some(owner) = (unsafe { self_.cast::<LoadObject>().as_ref() }) else {
+        return;
+    };
+    if frame
+        .as_ref()
+        .is_main
+        .is_none_or(|is_main| unsafe { is_main(frame.as_ptr()) } == 0)
+    {
+        return;
+    }
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    // ERR_ABORTED is expected when a navigation is superseded or a main-frame
+    // response is handed off as a download. It is not a failed rendered page.
+    if error_code == cef150::cef_errorcode_t_ERR_ABORTED {
+        return;
+    }
+    let error = utf16_from_cef(error_text);
+    let failed_url = utf16_from_cef(failed_url);
+    update_browser_snapshot(&owner.shared, id, |state| {
+        if !failed_url.is_empty() {
+            state.url = failed_url.clone();
+        }
+        apply_load_failure(state, error_code, error, failed_url);
+    });
+}
+
+fn apply_load_failure(
+    snapshot: &mut BrowserSnapshot,
+    error_code: i32,
+    message: String,
+    url: String,
+) {
+    snapshot.error = Some(message.clone());
+    snapshot.failure = Some(BrowserFailure {
+        code: i64::from(error_code),
+        message,
+        url,
+    });
+}
+
+unsafe extern "C" fn on_title_change(
+    self_: *mut cef150::cef_display_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    title: *const cef150::cef_string_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<DisplayObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    let title = utf16_from_cef(title);
+    update_browser_snapshot(&owner.shared, id, |state| state.title = title);
+}
+
+unsafe extern "C" fn on_address_change(
+    self_: *mut cef150::cef_display_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    frame_ptr: *mut cef150::cef_frame_t,
+    url: *const cef150::cef_string_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<DisplayObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(frame) = OwnedCef::new(frame_ptr) else {
+        return;
+    };
+    if frame
+        .as_ref()
+        .is_main
+        .is_none_or(|is_main| unsafe { is_main(frame.as_ptr()) } == 0)
+    {
+        return;
+    }
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    let url = utf16_from_cef(url);
+    update_browser_snapshot(&owner.shared, id, |state| {
+        state.url = url;
+        state.error = None;
+    });
+}
+
+struct BrowserNative {
+    cef_browser: OwnedCef<cef150::cef_browser_t>,
+    view: Option<Retained<NSView>>,
+}
+
+struct HiddenBrowserCreation {
+    shared: Arc<RuntimeShared>,
+    previous: bool,
+}
+
+impl HiddenBrowserCreation {
+    fn begin(shared: Arc<RuntimeShared>) -> Self {
+        let previous = shared.creating_hidden_browser.swap(true, Ordering::AcqRel);
+        Self { shared, previous }
+    }
+}
+
+impl Drop for HiddenBrowserCreation {
+    fn drop(&mut self) {
+        self.shared
+            .creating_hidden_browser
+            .store(self.previous, Ordering::Release);
+    }
+}
+
+struct PendingDialogRecord {
+    projection: PendingPageDialog,
+    callback: PendingJsDialogCallback,
+}
+
+struct PendingDialogStore {
+    records: Mutex<std::collections::BTreeMap<PendingDialogId, PendingDialogRecord>>,
+}
+
+impl Default for PendingDialogStore {
+    fn default() -> Self {
+        Self {
+            records: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+}
+
+impl PendingDialogStore {
+    fn insert(&self, record: PendingDialogRecord) {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(record.projection.id, record);
+    }
+
+    fn snapshots(&self) -> Vec<PendingPageDialog> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|record| record.projection.clone())
+            .collect()
+    }
+
+    fn get(&self, id: PendingDialogId) -> Option<PendingPageDialog> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .map(|record| record.projection.clone())
+    }
+
+    fn take(&self, id: PendingDialogId) -> Option<PendingDialogRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id)
+    }
+
+    fn cancel_browser(&self, browser_id: BrowserId) -> Vec<PendingDialogRecord> {
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ids = records
+            .iter()
+            .filter_map(|(id, record)| (record.projection.browser_id == browser_id).then_some(*id))
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|id| records.remove(&id))
+            .collect()
+    }
+
+    fn cancel_non_before_unload(&self, browser_id: BrowserId) -> Vec<PendingDialogRecord> {
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ids = records
+            .iter()
+            .filter_map(|(id, record)| {
+                (record.projection.browser_id == browser_id
+                    && !matches!(record.projection.kind, PageDialogKind::BeforeUnload { .. }))
+                .then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        ids.into_iter()
+            .filter_map(|id| records.remove(&id))
+            .collect()
+    }
+}
+
+struct PendingJsDialogCallback(NonNull<cef150::_cef_jsdialog_callback_t>);
+
+// CEF calls JS dialog handlers on the UI thread. The retained pointer may move
+// inside the mutex-protected registry, but it is only invoked or dropped from
+// main-thread runtime methods and UI-thread reset/close callbacks.
+unsafe impl Send for PendingJsDialogCallback {}
+
+impl PendingJsDialogCallback {
+    fn take_owned(callback: OwnedCef<cef150::_cef_jsdialog_callback_t>) -> Self {
+        let pointer = NonNull::new(callback.as_ptr()).expect("OwnedCef always has a pointer");
+        std::mem::forget(callback);
+        Self(pointer)
+    }
+
+    fn continue_with(&self, success: bool, prompt_text: Option<&str>) {
+        let Some(continue_dialog) = (unsafe { self.0.as_ref() }).cont else {
+            return;
+        };
+        match prompt_text {
+            Some(text) => {
+                let mut value = Utf16::new(text);
+                let raw = value.raw();
+                unsafe { continue_dialog(self.0.as_ptr(), i32::from(success), &raw) };
+            }
+            None => unsafe {
+                continue_dialog(self.0.as_ptr(), i32::from(success), std::ptr::null())
+            },
+        }
+    }
+}
+
+fn next_pending_dialog_id() -> Result<PendingDialogId, CefError> {
+    NEXT_PENDING_DIALOG_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .map(PendingDialogId)
+        .map_err(|_| CefError::Native("page dialog ID space exhausted".into()))
+}
+
+unsafe extern "C" fn on_jsdialog(
+    self_: *mut cef150::_cef_jsdialog_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    origin_url: *const cef150::cef_string_t,
+    dialog_type: cef150::cef_jsdialog_type_t,
+    message_text: *const cef150::cef_string_t,
+    default_prompt_text: *const cef150::cef_string_t,
+    callback: *mut cef150::_cef_jsdialog_callback_t,
+    suppress_message: *mut i32,
+) -> i32 {
+    if !suppress_message.is_null() {
+        unsafe { *suppress_message = 0 };
+    }
+    let Some(callback) = OwnedCef::new(callback) else {
+        if !suppress_message.is_null() {
+            unsafe { *suppress_message = 1 };
+        }
+        return 0;
+    };
+    let Some(owner) = (unsafe { self_.cast::<JsDialogObject>().as_ref() }) else {
+        if !suppress_message.is_null() {
+            unsafe { *suppress_message = 1 };
+        }
+        return 0;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        if !suppress_message.is_null() {
+            unsafe { *suppress_message = 1 };
+        }
+        return 0;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        if !suppress_message.is_null() {
+            unsafe { *suppress_message = 1 };
+        }
+        return 0;
+    };
+    let kind = match dialog_type {
+        cef150::cef_jsdialog_type_t_JSDIALOGTYPE_ALERT => PageDialogKind::Alert,
+        cef150::cef_jsdialog_type_t_JSDIALOGTYPE_CONFIRM => PageDialogKind::Confirm,
+        cef150::cef_jsdialog_type_t_JSDIALOGTYPE_PROMPT => PageDialogKind::Prompt,
+        _ => {
+            if !suppress_message.is_null() {
+                unsafe { *suppress_message = 1 };
+            }
+            eprintln!("crab-cef: unsupported JS dialog type browser_id={}", id.0);
+            return 0;
+        }
+    };
+    let dialog_id = match next_pending_dialog_id() {
+        Ok(dialog_id) => dialog_id,
+        Err(error) => {
+            if !suppress_message.is_null() {
+                unsafe { *suppress_message = 1 };
+            }
+            eprintln!(
+                "crab-cef: page dialog rejected browser_id={} error={error}",
+                id.0
+            );
+            return 0;
+        }
+    };
+    owner.shared.dialogs.insert(PendingDialogRecord {
+        projection: PendingPageDialog {
+            id: dialog_id,
+            browser_id: id,
+            kind,
+            origin: utf16_from_cef(origin_url),
+            message: utf16_from_cef(message_text),
+            default_prompt_text: utf16_from_cef(default_prompt_text),
+        },
+        callback: PendingJsDialogCallback::take_owned(callback),
+    });
+    eprintln!(
+        "crab-cef: page dialog pending dialog_id={} browser_id={} kind={kind:?}",
+        dialog_id.0, id.0
+    );
+    owner.shared.wake();
+    1
+}
+
+unsafe extern "C" fn on_before_unload_dialog(
+    self_: *mut cef150::_cef_jsdialog_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    message_text: *const cef150::cef_string_t,
+    is_reload: i32,
+    callback: *mut cef150::_cef_jsdialog_callback_t,
+) -> i32 {
+    let Some(callback) = OwnedCef::new(callback) else {
+        return 0;
+    };
+    let Some(owner) = (unsafe { self_.cast::<JsDialogObject>().as_ref() }) else {
+        PendingJsDialogCallback::take_owned(callback).continue_with(false, None);
+        return 1;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        PendingJsDialogCallback::take_owned(callback).continue_with(false, None);
+        return 1;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        PendingJsDialogCallback::take_owned(callback).continue_with(false, None);
+        return 1;
+    };
+    let origin = unsafe { browser_url_from_shared(&owner.shared, browser.as_ptr()) };
+    let kind = PageDialogKind::BeforeUnload {
+        is_reload: is_reload != 0,
+    };
+    let dialog_id = match next_pending_dialog_id() {
+        Ok(dialog_id) => dialog_id,
+        Err(error) => {
+            // If the projection cannot be created, fail closed by keeping the
+            // current page instead of falling through to CEF's native modal.
+            owner.shared.clear_close_request(id, true);
+            PendingJsDialogCallback::take_owned(callback).continue_with(false, None);
+            eprintln!(
+                "crab-cef: before-unload dialog rejected browser_id={} error={error}",
+                id.0
+            );
+            return 1;
+        }
+    };
+    owner.shared.dialogs.insert(PendingDialogRecord {
+        projection: PendingPageDialog {
+            id: dialog_id,
+            browser_id: id,
+            kind,
+            origin,
+            message: utf16_from_cef(message_text),
+            default_prompt_text: String::new(),
+        },
+        callback: PendingJsDialogCallback::take_owned(callback),
+    });
+    eprintln!(
+        "crab-cef: page dialog pending dialog_id={} browser_id={} kind=before_unload",
+        dialog_id.0, id.0
+    );
+    owner.shared.wake();
+    1
+}
+
+unsafe extern "C" fn on_reset_dialog_state(
+    self_: *mut cef150::_cef_jsdialog_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<JsDialogObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    cancel_pending_dialogs(&owner.shared, id, true);
+}
+
+unsafe extern "C" fn on_dialog_closed(
+    self_: *mut cef150::_cef_jsdialog_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<JsDialogObject>().as_ref() }) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    cancel_pending_dialogs(&owner.shared, id, true);
+}
+
+fn cancel_pending_dialogs(shared: &RuntimeShared, browser_id: BrowserId, notify_close: bool) {
+    let records = shared.dialogs.cancel_browser(browser_id);
+    if records.is_empty() {
+        return;
+    }
+    let had_before_unload = records
+        .iter()
+        .any(|record| matches!(record.projection.kind, PageDialogKind::BeforeUnload { .. }));
+    if had_before_unload {
+        shared.clear_close_request(browser_id, notify_close);
+    }
+    eprintln!(
+        "crab-cef: page dialogs cancelled browser_id={} count={} before_unload={}",
+        browser_id.0,
+        records.len(),
+        had_before_unload
+    );
+    drop(records); // Release retained callback refs outside the registry lock.
+    shared.wake();
+}
+
+fn invalidate_dialogs_for_navigation(shared: &RuntimeShared, browser_id: BrowserId) {
+    let records = shared.dialogs.cancel_non_before_unload(browser_id);
+    if records.is_empty() {
+        return;
+    }
+    eprintln!(
+        "crab-cef: page dialogs invalidated for navigation browser_id={} count={}",
+        browser_id.0,
+        records.len()
+    );
+    drop(records); // Reset/navigation owns cancellation; do not invoke stale callbacks.
+    shared.wake();
+}
+
+impl Drop for PendingJsDialogCallback {
+    fn drop(&mut self) {
+        unsafe { release_base(self.0.as_ptr().cast()) };
+    }
+}
+
+struct OwnedCef<T> {
+    pointer: NonNull<T>,
+}
+
+impl<T> OwnedCef<T> {
+    fn new(pointer: *mut T) -> Option<Self> {
+        NonNull::new(pointer).map(|pointer| Self { pointer })
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.pointer.as_ptr()
+    }
+
+    fn as_ref(&self) -> &T {
+        unsafe { self.pointer.as_ref() }
+    }
+}
+
+impl<T> Drop for OwnedCef<T> {
+    fn drop(&mut self) {
+        unsafe { release_base(self.pointer.as_ptr().cast()) };
+    }
+}
+
+struct RuntimeCore {
+    _framework: crate::LoadedFramework,
+    api: CefApi,
+    shared: Arc<RuntimeShared>,
+    application: NonNull<cef150::cef_app_t>,
+    client: NonNull<cef150::cef_client_t>,
+    parent_view: Option<Retained<NSView>>,
+    accessibility_bridge: Option<crate::macos_accessibility::AccessibilityBridge>,
+    native_window_close_guard: Option<crate::macos_application::NativeWindowCloseGuard>,
+    browsers: std::collections::HashMap<BrowserId, BrowserNative>,
+    initialized: bool,
+}
+
+type SandboxInitializeFn = unsafe extern "C" fn(i32, *mut *mut core::ffi::c_char) -> *mut c_void;
+type SandboxDestroyFn = unsafe extern "C" fn(*mut c_void);
+
+struct SandboxContext {
+    _library: libloading::Library,
+    context: *mut c_void,
+    destroy: SandboxDestroyFn,
+}
+
+impl SandboxContext {
+    unsafe fn load(framework: &Path, args: &MainArgs) -> Result<Self, CefError> {
+        let library_path = framework.join("Libraries/libcef_sandbox.dylib");
+        if !library_path.is_file() {
+            return Err(CefError::InvalidPath(library_path));
+        }
+        // Load the helper before CEF itself, as required by CEF's macOS sandbox API.
+        let library = unsafe { libloading::Library::new(&library_path) }
+            .map_err(|error| CefError::Native(format!("load CEF sandbox library: {error}")))?;
+        let initialize: SandboxInitializeFn = unsafe {
+            *library
+                .get(b"cef_sandbox_initialize\0")
+                .map_err(|_| CefError::MissingSymbol("cef_sandbox_initialize"))?
+        };
+        let destroy: SandboxDestroyFn = unsafe {
+            *library
+                .get(b"cef_sandbox_destroy\0")
+                .map_err(|_| CefError::MissingSymbol("cef_sandbox_destroy"))?
+        };
+        let context = unsafe { initialize(args.raw.argc, args.raw.argv) };
+        if context.is_null() {
+            return Err(CefError::Native(
+                "cef_sandbox_initialize returned null".into(),
+            ));
+        }
+        Ok(Self {
+            _library: library,
+            context,
+            destroy,
+        })
+    }
+
+    fn destroy(&mut self) {
+        if !self.context.is_null() {
+            unsafe { (self.destroy)(self.context) };
+            self.context = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for SandboxContext {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+struct MainArgs {
+    _arguments: Vec<CString>,
+    _pointers: Vec<*mut core::ffi::c_char>,
+    raw: cef150::cef_main_args_t,
+}
+
+impl MainArgs {
+    fn from_os(args: &[std::ffi::OsString]) -> Result<Self, CefError> {
+        let mut arguments = Vec::with_capacity(args.len());
+        for arg in args {
+            arguments.push(
+                CString::new(arg.as_os_str().as_bytes())
+                    .map_err(|_| CefError::Native("process argument contains NUL".into()))?,
+            );
+        }
+        let mut pointers = arguments
+            .iter()
+            .map(|arg| arg.as_ptr() as *mut core::ffi::c_char)
+            .collect::<Vec<_>>();
+        let argc = i32::try_from(pointers.len())
+            .map_err(|_| CefError::Native("too many process arguments".into()))?;
+        let raw = cef150::cef_main_args_t {
+            argc,
+            argv: pointers.as_mut_ptr(),
+        };
+        Ok(Self {
+            _arguments: arguments,
+            _pointers: pointers,
+            raw,
+        })
+    }
+
+    fn raw(&self) -> &cef150::cef_main_args_t {
+        &self.raw
+    }
+}
+
+fn apply_safe_storage_policy(
+    args: &[std::ffi::OsString],
+    policy: SafeStoragePolicy,
+) -> Vec<std::ffi::OsString> {
+    let mut result = args.to_vec();
+    if policy == SafeStoragePolicy::DisposableMockKeychain
+        && !result.iter().any(|arg| arg == "--use-mock-keychain")
+    {
+        result.push("--use-mock-keychain".into());
+    }
+    result
+}
+
+fn apply_fake_media_policy(args: &[std::ffi::OsString], enabled: bool) -> Vec<std::ffi::OsString> {
+    let mut result = args.to_vec();
+    if enabled
+        && !result
+            .iter()
+            .any(|arg| arg == "--use-fake-device-for-media-stream")
+    {
+        result.push("--use-fake-device-for-media-stream".into());
+    }
+    result
+}
+
+struct Utf16(Vec<u16>);
+
+impl Utf16 {
+    fn new(value: &str) -> Self {
+        Self(value.encode_utf16().collect())
+    }
+
+    fn raw(&mut self) -> cef150::cef_string_t {
+        cef150::cef_string_t {
+            str_: self.0.as_mut_ptr(),
+            length: self.0.len(),
+            dtor: None,
+        }
+    }
+}
+
+fn utf16_from_cef(value: *const cef150::cef_string_t) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    // SAFETY: CEF callbacks provide a live cef_string_t for the callback duration.
+    let value = unsafe { &*value };
+    if value.str_.is_null() || value.length == 0 {
+        return String::new();
+    }
+    // SAFETY: CEF's string contract gives a valid UTF-16 allocation of `length` code units.
+    let slice = unsafe { std::slice::from_raw_parts(value.str_, value.length) };
+    String::from_utf16_lossy(slice)
+}
+
+unsafe fn read_userfree_string(
+    free_string: CefStringUserFreeFn,
+    value: cef150::cef_string_userfree_t,
+) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    let result = utf16_from_cef(value);
+    // SAFETY: CEF returned an allocated userfree string and the matching CEF
+    // release function was resolved from the same loaded framework.
+    unsafe { free_string(value) };
+    result
+}
+
+unsafe fn read_userfree_string_bounded(
+    free_string: CefStringUserFreeFn,
+    value: cef150::cef_string_userfree_t,
+    max_units: usize,
+) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    let result = bounded_cef_string(value, max_units);
+    unsafe { free_string(value) };
+    result
+}
+
+fn native_frame(parent: &NSView, rect: Rect) -> NSRect {
+    let bounds = parent.bounds();
+    let (x, y) = appkit_origin(
+        (
+            bounds.origin.x,
+            bounds.origin.y,
+            bounds.size.width,
+            bounds.size.height,
+        ),
+        parent.isFlipped(),
+        (rect.x, rect.y, rect.width, rect.height),
+    );
+    NSRect::new(NSPoint::new(x, y), NSSize::new(rect.width, rect.height))
+}
+
+fn appkit_origin(
+    bounds: (f64, f64, f64, f64),
+    parent_is_flipped: bool,
+    rect: (f64, f64, f64, f64),
+) -> (f64, f64) {
+    let (bounds_x, bounds_y, _bounds_width, bounds_height) = bounds;
+    let (x, y, _width, height) = rect;
+    let native_y = if parent_is_flipped {
+        bounds_y + y
+    } else {
+        bounds_y + bounds_height - y - height
+    };
+    (bounds_x + x, native_y)
+}
+
+fn cef_rect(parent: &NSView, rect: Rect) -> cef150::cef_rect_t {
+    let frame = native_frame(parent, rect);
+    cef150::cef_rect_t {
+        x: frame.origin.x.round() as i32,
+        y: frame.origin.y.round() as i32,
+        width: frame.size.width.round().max(1.0) as i32,
+        height: frame.size.height.round().max(1.0) as i32,
+    }
+}
+
+fn main_thread() -> Result<MainThreadMarker, CefError> {
+    MainThreadMarker::new().ok_or(CefError::WrongThread)
+}
+
+unsafe fn resolve<T: Copy>(
+    framework: &crate::LoadedFramework,
+    name: &'static [u8],
+    display_name: &'static str,
+) -> Result<T, CefError> {
+    unsafe { framework.get_symbol(name) }.map_err(|_| CefError::MissingSymbol(display_name))
+}
+
+unsafe fn resolve_api(framework: &crate::LoadedFramework) -> Result<CefApi, CefError> {
+    Ok(CefApi {
+        initialize: unsafe { resolve(framework, b"cef_initialize\0", "cef_initialize")? },
+        shutdown: unsafe { resolve(framework, b"cef_shutdown\0", "cef_shutdown")? },
+        do_message_loop_work: unsafe {
+            resolve(
+                framework,
+                b"cef_do_message_loop_work\0",
+                "cef_do_message_loop_work",
+            )?
+        },
+        create_browser_sync: unsafe {
+            resolve(
+                framework,
+                b"cef_browser_host_create_browser_sync\0",
+                "cef_browser_host_create_browser_sync",
+            )?
+        },
+        free_userfree_string: unsafe {
+            resolve(
+                framework,
+                b"cef_string_userfree_utf16_free\0",
+                "cef_string_userfree_utf16_free",
+            )?
+        },
+    })
+}
+
+fn validate_paths(paths: &CefPaths) -> Result<(), CefError> {
+    if !paths.framework.is_absolute() || !paths.framework.is_dir() {
+        return Err(CefError::InvalidPath(paths.framework.clone()));
+    }
+    if !paths.helper.is_absolute() || !paths.helper.is_file() {
+        return Err(CefError::InvalidPath(paths.helper.clone()));
+    }
+    if !paths.resources.is_absolute() || !paths.resources.is_dir() {
+        return Err(CefError::InvalidPath(paths.resources.clone()));
+    }
+    if !paths.cache.is_absolute() {
+        return Err(CefError::InvalidPath(paths.cache.clone()));
+    }
+    Ok(())
+}
+
+fn main_bundle_path(helper: &Path) -> Option<PathBuf> {
+    // Expected bundle layout: Contents/Frameworks/<Helper>.app/Contents/MacOS/<bin>.
+    let helper_bundle = helper.parent()?.parent()?.parent()?;
+    let frameworks = helper_bundle.parent()?;
+    let contents = frameworks.parent()?;
+    let main_bundle = contents.parent()?;
+    (main_bundle.extension().and_then(|ext| ext.to_str()) == Some("app"))
+        .then(|| main_bundle.to_path_buf())
+}
+
+fn request_close(
+    shared: &RuntimeShared,
+    id: BrowserId,
+    browser: &BrowserNative,
+) -> Result<(), CefError> {
+    if shared.is_close_ready(id)
+        || shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .is_some_and(|snapshot| snapshot.closed)
+    {
+        return Ok(());
+    }
+    if !shared.begin_close_request(id) {
+        return Ok(());
+    }
+    let browser_ref = browser.cef_browser.as_ref();
+    let host = browser_ref
+        .get_host
+        .map(|get_host| unsafe { get_host(browser.cef_browser.as_ptr()) })
+        .and_then(NonNull::new)
+        .ok_or_else(|| {
+            shared.clear_close_request(id, false);
+            CefError::BrowserCreationFailed
+        })?;
+    let Some(close) = (unsafe { host.as_ref() }).close_browser else {
+        shared.clear_close_request(id, false);
+        unsafe { release_base(&mut (*host.as_ptr()).base) };
+        return Err(CefError::BrowserCreationFailed);
+    };
+    cancel_page_text_for_browser(shared, id, CefError::PageTextCancelled);
+    unsafe { close(host.as_ptr(), 0) };
+    unsafe { release_base(&mut (*host.as_ptr()).base) };
+    Ok(())
+}
+
+fn release_closed_browsers(core: &mut RuntimeCore) {
+    let closed = core
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter_map(|(id, state)| state.closed.then_some(*id))
+        .collect::<Vec<_>>();
+    for id in closed {
+        core.browsers.remove(&id);
+    }
+}
+
+fn expected_detached_view(shared: &RuntimeShared, id: BrowserId, view_present: bool) -> bool {
+    !view_present && shared.is_close_ready(id)
+}
+
+fn responder_is_within(view: &NSView, responder: &objc2::runtime::AnyObject) -> bool {
+    let Some(responder_view) = responder.downcast_ref::<NSView>() else {
+        return false;
+    };
+    std::ptr::eq(responder_view, view) || responder_view.isDescendantOf(view)
+}
+
+/// Complete CEF's embedded-window close after `do_close` has returned.
+/// Removing and releasing the CEF-owned child view triggers WindowDestroyed;
+/// the Rune top-level view and all browser owners remain alive until CEF sends
+/// `on_before_close`.
+fn detach_ready_browser_views(core: &mut RuntimeCore) {
+    let ids = core.shared.close_ready_ids();
+    let parent = core.parent_view.clone();
+    for id in ids {
+        let Some(browser) = core.browsers.get_mut(&id) else {
+            continue;
+        };
+        let Some(view) = browser.view.take() else {
+            eprintln!("crab-cef: close-view missing browser_id={}", id.0);
+            continue;
+        };
+        if let Some(window) = view.window() {
+            if let Some(responder) = window.firstResponder() {
+                if responder_is_within(&view, &responder) {
+                    let accepted = parent
+                        .as_ref()
+                        .is_some_and(|root| window.makeFirstResponder(Some(&**root)));
+                    eprintln!(
+                        "crab-cef: close-focus-root browser_id={} accepted={}",
+                        id.0, accepted
+                    );
+                }
+            }
+        }
+        if let Some(bridge) = core.accessibility_bridge.as_mut() {
+            if let Err(error) = bridge.unregister_host(&view) {
+                eprintln!(
+                    "crab-cef: accessibility host unregister failed browser_id={} error={error}",
+                    id.0
+                );
+            }
+        }
+        view.removeFromSuperview();
+        eprintln!("crab-cef: close-view detached browser_id={}", id.0);
+        drop(view);
+    }
+}
+
+/// Execute a CEF child process. `None` means this invocation is the browser
+/// process and should continue to `CefRuntime::initialize`; `Some(code)` is the
+/// helper's process exit status. This forwards the complete original argv.
+pub unsafe fn run_helper_process(
+    framework: &std::path::Path,
+    argv: &[std::ffi::OsString],
+) -> Result<Option<i32>, CefError> {
+    if !argv
+        .iter()
+        .any(|argument| argument.to_string_lossy().starts_with("--type="))
+    {
+        return Ok(None);
+    }
+    let args = MainArgs::from_os(argv)?;
+    let mut sandbox = unsafe { SandboxContext::load(framework, &args)? };
+    let loaded = unsafe { crate::load_framework(framework)? };
+    let process_type = argv
+        .iter()
+        .find_map(|arg| {
+            arg.to_string_lossy()
+                .strip_prefix("--type=")
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    eprintln!(
+        "crab-cef: helper start pid={} process_type={}",
+        std::process::id(),
+        process_type
+    );
+    // Signature is generated from the pinned `cef_app_capi.h` declaration.
+    let execute: CefExecuteProcessFn = unsafe {
+        loaded
+            .get_symbol(b"cef_execute_process\0")
+            .map_err(|_| CefError::MissingSymbol("cef_execute_process"))?
+    };
+    // On macOS CEF sandbox context is established by the sandbox dylib before
+    // loading libcef; the cef_execute_process sandbox parameter is Windows-only.
+    let exit_code = unsafe { execute(args.raw(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    eprintln!(
+        "crab-cef: helper exit pid={} process_type={} code={}",
+        std::process::id(),
+        process_type,
+        exit_code
+    );
+    sandbox.destroy();
+    Ok((exit_code >= 0).then_some(exit_code))
+}
+
+impl CefRuntime {
+    pub fn initialize(paths: CefPaths) -> Result<Self, CefError> {
+        let mtm = main_thread()?;
+        validate_paths(&paths)?;
+        std::fs::create_dir_all(paths.cache.join("Default"))
+            .map_err(|error| CefError::Native(format!("create isolated CEF cache: {error}")))?;
+        let app_contract = crate::macos_application::install_cef_application()
+            .map_err(|error| CefError::Native(error.to_string()))?;
+
+        let process_args = std::env::args_os().collect::<Vec<_>>();
+        let cef_args = apply_fake_media_policy(
+            &apply_safe_storage_policy(&process_args, paths.safe_storage),
+            std::env::var_os("CRAB_RUST_FAKE_MEDIA").is_some_and(|value| value == "1"),
+        );
+        eprintln!(
+            "crab-cef: safe_storage={}",
+            match paths.safe_storage {
+                SafeStoragePolicy::SystemKeychain => "system_keychain",
+                SafeStoragePolicy::DisposableMockKeychain => "disposable_mock_keychain",
+            }
+        );
+        let args = MainArgs::from_os(&cef_args)?;
+        let framework = unsafe { crate::load_framework(&paths.framework)? };
+        eprintln!(
+            "crab-cef: initialize api={} hash={} cef={:?} chromium={:?}",
+            framework.report.api_version,
+            framework.report.api_hash,
+            framework.report.version.cef,
+            framework.report.version.chromium
+        );
+        eprintln!(
+            "crab-cef: application class={} cef_app_protocol={} handling_send_event={}",
+            app_contract.class_name,
+            app_contract.conforms_to_cef_app_protocol,
+            app_contract.handling_send_event
+        );
+        let api = unsafe { resolve_api(&framework)? };
+        let shared = Arc::new(RuntimeShared::new(
+            api.free_userfree_string,
+            Some(Instant::now()),
+        ));
+        let download_root = paths
+            .cache
+            .parent()
+            .unwrap_or(&paths.cache)
+            .join("downloads");
+        let (download_store, download_store_error) =
+            match crate::downloads::DownloadStore::new(&download_root) {
+                Ok(store) => (Some(store), None),
+                Err(error) => (None, Some(error.to_string())),
+            };
+        *shared.downloads.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Arc::new(DownloadRuntimeState {
+                store: download_store,
+                ledger: Mutex::new(crate::downloads::DownloadLedger::new()),
+                store_error: download_store_error,
+            }));
+        let application = NonNull::new(new_cef_app(shared.clone()))
+            .ok_or_else(|| CefError::Native("allocate CEF application callbacks".into()))?;
+        let client = NonNull::new(new_client(shared.clone()))
+            .ok_or_else(|| CefError::Native("allocate CEF browser callbacks".into()))?;
+
+        let helper = paths.helper.to_string_lossy().into_owned();
+        let framework_path = paths.framework.to_string_lossy().into_owned();
+        let main_bundle = main_bundle_path(&paths.helper)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cache_root = paths.cache.to_string_lossy().into_owned();
+        let cache_default = paths.cache.join("Default").to_string_lossy().into_owned();
+        let resources = paths.resources.to_string_lossy().into_owned();
+        let locales = paths.resources.join("locales");
+        let locales = if locales.is_dir() {
+            locales
+        } else {
+            paths.resources.clone()
+        };
+        let locales = locales.to_string_lossy().into_owned();
+        let mut strings = [
+            Utf16::new(&helper),
+            Utf16::new(&framework_path),
+            Utf16::new(&main_bundle),
+            Utf16::new(&cache_default),
+            Utf16::new(&cache_root),
+            Utf16::new(&resources),
+            Utf16::new(&locales),
+        ];
+        let raw_strings = strings.iter_mut().map(Utf16::raw).collect::<Vec<_>>();
+        let mut settings = cef150::cef_settings_t::default();
+        settings.size = core::mem::size_of::<cef150::cef_settings_t>();
+        settings.browser_subprocess_path = raw_strings[0];
+        settings.framework_dir_path = raw_strings[1];
+        settings.main_bundle_path = raw_strings[2];
+        settings.cache_path = raw_strings[3];
+        settings.root_cache_path = raw_strings[4];
+        settings.resources_dir_path = raw_strings[5];
+        settings.locales_dir_path = raw_strings[6];
+        settings.multi_threaded_message_loop = 0;
+        settings.external_message_pump = 1;
+        settings.windowless_rendering_enabled = 0;
+
+        // The C API consumes one transferred reference even when initialization
+        // fails. Keep our original +1 for runtime teardown.
+        unsafe { app_add_child_ref(&mut (*application.as_ptr()).base) };
+        let initialized = unsafe {
+            (api.initialize)(
+                args.raw(),
+                &settings,
+                application.as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        drop(raw_strings);
+        drop(strings);
+        if initialized == 0 {
+            unsafe {
+                release_base(&mut (*application.as_ptr()).base);
+                release_base(&mut (*client.as_ptr()).base);
+            }
+            let _ = mtm;
+            return Err(CefError::InitializationFailed);
+        }
+        eprintln!("crab-cef: initialize complete");
+        shared.schedule_work(0);
+        let _ = mtm;
+        Ok(Self {
+            core: Some(RuntimeCore {
+                _framework: framework,
+                api,
+                shared,
+                application,
+                client,
+                parent_view: None,
+                accessibility_bridge: None,
+                native_window_close_guard: None,
+                browsers: std::collections::HashMap::new(),
+                initialized: true,
+            }),
+            _main_thread_only: std::marker::PhantomData,
+        })
+    }
+
+    /// Retain the Rune root view. The pointer must be a live AppKit `NSView` on
+    /// the main thread; this runtime keeps its own Objective-C retain.
+    pub unsafe fn attach_parent(&mut self, view: NonNull<c_void>) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if core.parent_view.is_some() {
+            return Err(CefError::Native(
+                "Rune root NSView is already attached".into(),
+            ));
+        }
+        // SAFETY: caller guarantees this is a live AppKit NSView. Retain it so
+        // CEF child views can outlive temporary winit borrows.
+        let retained = unsafe { Retained::<NSView>::retain(view.as_ptr().cast()) }
+            .ok_or(CefError::ParentViewUnavailable)?;
+        let host_window = retained.window().ok_or(CefError::ParentViewUnavailable)?;
+        let close_guard = crate::macos_application::NativeWindowCloseGuard::install(&host_window)
+            .map_err(|error| {
+            CefError::Native(format!("install native window close guard: {error}"))
+        })?;
+        let accessibility_bridge =
+            crate::macos_accessibility::AccessibilityBridge::install(&retained).map_err(
+                |error| CefError::Native(format!("install native accessibility bridge: {error}")),
+            )?;
+        let host_window_number = host_window.windowNumber() as isize;
+        crate::macos_application::set_host_window_number(Some(host_window_number));
+        core.parent_view = Some(retained);
+        core.accessibility_bridge = Some(accessibility_bridge);
+        core.native_window_close_guard = Some(close_guard);
+        Ok(())
+    }
+
+    pub fn create_browser(&mut self, bounds: Rect, url: &str) -> Result<BrowserId, CefError> {
+        let _mtm = main_thread()?;
+        if !bounds.is_valid() {
+            return Err(CefError::InvalidRect);
+        }
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if !core.shared.context_ready.load(Ordering::Acquire) {
+            return Err(CefError::ContextNotReady);
+        }
+        let parent = core
+            .parent_view
+            .as_ref()
+            .ok_or(CefError::ParentViewNotAttached)?;
+        let mut window_info = cef150::cef_window_info_t::default();
+        window_info.size = core::mem::size_of::<cef150::cef_window_info_t>();
+        window_info.bounds = cef_rect(parent, bounds);
+        window_info.parent_view = Retained::as_ptr(parent).cast_mut().cast();
+        window_info.windowless_rendering_enabled = 0;
+        window_info.hidden = 0;
+        window_info.runtime_style = cef150::cef_runtime_style_t_CEF_RUNTIME_STYLE_ALLOY;
+        let mut browser_settings = cef150::cef_browser_settings_t::default();
+        browser_settings.size = core::mem::size_of::<cef150::cef_browser_settings_t>();
+        let mut url = Utf16::new(url);
+        let cef_url = url.raw();
+        // The C API takes ownership of one client reference for each browser
+        // request (including a rejected request). RuntimeCore keeps its own +1.
+        unsafe { app_add_child_ref(&mut (*core.client.as_ptr()).base) };
+        let raw_browser = unsafe {
+            (core.api.create_browser_sync)(
+                &window_info,
+                core.client.as_ptr(),
+                &cef_url,
+                &browser_settings,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let browser = OwnedCef::new(raw_browser).ok_or(CefError::BrowserCreationFailed)?;
+        let id = browser_id(browser.as_ptr()).ok_or(CefError::BrowserCreationFailed)?;
+        if core.shared.creating_hidden_browser.load(Ordering::Acquire) {
+            core.shared.set_browser_hidden(id, true);
+        }
+        let host = browser
+            .as_ref()
+            .get_host
+            .map(|get_host| unsafe { get_host(browser.as_ptr()) })
+            .and_then(OwnedCef::new);
+        let Some(host) = host else {
+            core.browsers.insert(
+                id,
+                BrowserNative {
+                    cef_browser: browser,
+                    view: None,
+                },
+            );
+            let _ = request_close(
+                &core.shared,
+                id,
+                core.browsers.get(&id).expect("browser just inserted"),
+            );
+            return Err(CefError::BrowserCreationFailed);
+        };
+        let window_handle = host
+            .as_ref()
+            .get_window_handle
+            .map(|get_window_handle| unsafe { get_window_handle(host.as_ptr()) })
+            .filter(|handle| !handle.is_null())
+            .and_then(|handle| unsafe { Retained::<NSView>::retain(handle.cast()) });
+        let Some(native_view) = window_handle else {
+            drop(host);
+            core.browsers.insert(
+                id,
+                BrowserNative {
+                    cef_browser: browser,
+                    view: None,
+                },
+            );
+            let _ = request_close(
+                &core.shared,
+                id,
+                core.browsers.get(&id).expect("browser just inserted"),
+            );
+            return Err(CefError::BrowserCreationFailed);
+        };
+        native_view.setFrame(native_frame(parent, bounds));
+        native_view.setHidden(false);
+        let Some(set_accessibility_state) = host.as_ref().set_accessibility_state else {
+            core.shared.register_embedded_view(id);
+            core.browsers.insert(
+                id,
+                BrowserNative {
+                    cef_browser: browser,
+                    view: Some(native_view),
+                },
+            );
+            drop(host);
+            let _ = request_close(
+                &core.shared,
+                id,
+                core.browsers.get(&id).expect("browser just inserted"),
+            );
+            return Err(CefError::Native(
+                "CEF browser host accessibility API is unavailable".into(),
+            ));
+        };
+        unsafe { set_accessibility_state(host.as_ptr(), cef150::cef_state_t_STATE_ENABLED) };
+        let register_result = core
+            .accessibility_bridge
+            .as_mut()
+            .ok_or_else(|| CefError::Native("native accessibility bridge is not installed".into()))
+            .and_then(|bridge| {
+                bridge.register_host(&native_view).map_err(|error| {
+                    CefError::Native(format!("register CEF accessibility host: {error}"))
+                })
+            });
+        if let Err(error) = register_result {
+            if let Some(bridge) = core.accessibility_bridge.as_mut() {
+                let _ = bridge.unregister_host(&native_view);
+            }
+            core.shared.register_embedded_view(id);
+            core.browsers.insert(
+                id,
+                BrowserNative {
+                    cef_browser: browser,
+                    view: Some(native_view),
+                },
+            );
+            drop(host);
+            let _ = request_close(
+                &core.shared,
+                id,
+                core.browsers.get(&id).expect("browser just inserted"),
+            );
+            return Err(error);
+        }
+        core.shared.register_embedded_view(id);
+        drop(host);
+        let url = unsafe { browser_url_from_shared(&core.shared, browser.as_ptr()) };
+        core.browsers.insert(
+            id,
+            BrowserNative {
+                cef_browser: browser,
+                view: Some(native_view),
+            },
+        );
+        update_browser_snapshot(&core.shared, id, |state| {
+            state.url = url;
+            state.closed = false;
+        });
+        core.shared.schedule_work(0);
+        Ok(id)
+    }
+
+    /// Create an inactive browser without changing the host window's current
+    /// first responder. The returned browser starts hidden for tab creation.
+    pub fn create_background_browser(
+        &mut self,
+        bounds: Rect,
+        url: &str,
+    ) -> Result<BrowserId, CefError> {
+        let _mtm = main_thread()?;
+        let (window, first_responder) = {
+            let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+            let parent = core
+                .parent_view
+                .as_ref()
+                .ok_or(CefError::ParentViewNotAttached)?;
+            let window = parent.window().ok_or_else(|| {
+                CefError::Native("Rune root NSView is not attached to an AppKit window".into())
+            })?;
+            let responder = window.firstResponder();
+            (window, responder)
+        };
+        let shared = self
+            .core
+            .as_ref()
+            .ok_or(CefError::NotInitialized)?
+            .shared
+            .clone();
+        // CEF may request focus synchronously during creation; veto all such
+        // requests until the new browser ID is recorded as hidden.
+        let hidden_creation = HiddenBrowserCreation::begin(shared.clone());
+        let created = self.create_browser(bounds, url);
+        let result = match created {
+            Ok(id) => {
+                shared.set_browser_hidden(id, true);
+                match self.set_visible(id, false) {
+                    Ok(()) => Ok(id),
+                    Err(error) => {
+                        let _ = self.close(id);
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
+        drop(hidden_creation);
+        let _ = window.makeFirstResponder(first_responder.as_deref());
+        result
+    }
+
+    pub fn load_url(&mut self, id: BrowserId, url: &str) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        invalidate_dialogs_for_navigation(&core.shared, id);
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        let browser_ref = browser.cef_browser.as_ref();
+        let frame = browser_ref
+            .get_main_frame
+            .map(|get_main_frame| unsafe { get_main_frame(browser.cef_browser.as_ptr()) })
+            .and_then(NonNull::new)
+            .ok_or(CefError::UnknownBrowser(id))?;
+        let frame_ref = unsafe { frame.as_ref() };
+        let Some(load_url) = frame_ref.load_url else {
+            unsafe { release_base(&mut (*frame.as_ptr()).base) };
+            return Err(CefError::Native("CEF frame load_url is unavailable".into()));
+        };
+        begin_document_navigation(&core.shared, id);
+        let mut url = Utf16::new(url);
+        let cef_url = url.raw();
+        unsafe { load_url(frame.as_ptr(), &cef_url) };
+        unsafe { release_base(&mut (*frame.as_ptr()).base) };
+        Ok(())
+    }
+
+    pub fn back(&mut self, id: BrowserId) -> Result<(), CefError> {
+        if !self.browser_state(id)?.can_go_back {
+            return Ok(());
+        }
+        self.invalidate_dialogs_for_navigation(id)?;
+        self.begin_navigation(id)?;
+        self.browser_action(id, |browser| {
+            if let Some(action) = browser.go_back {
+                unsafe { action(browser as *const _ as *mut _) };
+            }
+        })
+    }
+
+    pub fn forward(&mut self, id: BrowserId) -> Result<(), CefError> {
+        if !self.browser_state(id)?.can_go_forward {
+            return Ok(());
+        }
+        self.invalidate_dialogs_for_navigation(id)?;
+        self.begin_navigation(id)?;
+        self.browser_action(id, |browser| {
+            if let Some(action) = browser.go_forward {
+                unsafe { action(browser as *const _ as *mut _) };
+            }
+        })
+    }
+
+    pub fn reload(&mut self, id: BrowserId) -> Result<(), CefError> {
+        self.invalidate_dialogs_for_navigation(id)?;
+        self.begin_navigation(id)?;
+        self.browser_action(id, |browser| {
+            if let Some(action) = browser.reload {
+                unsafe { action(browser as *const _ as *mut _) };
+            }
+        })
+    }
+
+    pub fn resize(&mut self, id: BrowserId, bounds: Rect) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        if !bounds.is_valid() {
+            return Err(CefError::InvalidRect);
+        }
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        if expected_detached_view(&core.shared, id, browser.view.is_some()) {
+            return Ok(());
+        }
+        let view = browser
+            .view
+            .as_ref()
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let parent = core
+            .parent_view
+            .as_ref()
+            .ok_or(CefError::ParentViewNotAttached)?;
+        view.setFrame(native_frame(parent, bounds));
+        Ok(())
+    }
+
+    pub fn set_visible(&mut self, id: BrowserId, visible: bool) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        if expected_detached_view(&core.shared, id, browser.view.is_some()) {
+            return Ok(());
+        }
+        let view = browser
+            .view
+            .as_ref()
+            .ok_or(CefError::BrowserCreationFailed)?;
+        core.accessibility_bridge
+            .as_mut()
+            .ok_or_else(|| CefError::Native("native accessibility bridge is not installed".into()))?
+            .set_host_visible(view, visible)
+            .map_err(|error| {
+                CefError::Native(format!("update CEF native view visibility: {error}"))
+            })?;
+        core.shared.set_browser_hidden(id, !visible);
+        Ok(())
+    }
+
+    pub fn focus(&mut self, id: BrowserId, focused: bool) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        let browser_ref = browser.cef_browser.as_ref();
+        let host = browser_ref
+            .get_host
+            .map(|get_host| unsafe { get_host(browser.cef_browser.as_ptr()) })
+            .and_then(NonNull::new)
+            .ok_or(CefError::UnknownBrowser(id))?;
+        let host_ref = unsafe { host.as_ref() };
+        if let Some(set_focus) = host_ref.set_focus {
+            unsafe { set_focus(host.as_ptr(), i32::from(focused)) };
+        }
+        unsafe { release_base(&mut (*host.as_ptr()).base) };
+        if focused {
+            // Let CEF choose its embedded text/edit responder. Making the
+            // outer browser host view first responder here overwrites it.
+            let view = browser
+                .view
+                .as_ref()
+                .ok_or(CefError::BrowserCreationFailed)?;
+            let native_page_focused = view.window().and_then(|window| {
+                window
+                    .firstResponder()
+                    .map(|responder| responder_is_within(view, &responder))
+            });
+            eprintln!(
+                "crab-cef: focus_handoff browser_id={} target=cef_page native_page_focused={native_page_focused:?}",
+                id.0
+            );
+        } else {
+            let parent = core
+                .parent_view
+                .as_ref()
+                .ok_or(CefError::ParentViewNotAttached)?;
+            let window = parent.window().ok_or_else(|| {
+                CefError::Native("Rune root NSView is not attached to an AppKit window".into())
+            })?;
+            let accepted = window.makeFirstResponder(Some(&**parent));
+            eprintln!(
+                "crab-cef: focus_handoff browser_id={} target=rune_root accepted={}",
+                id.0, accepted
+            );
+            if !accepted {
+                return Err(CefError::Native(
+                    "AppKit refused to focus the Rune root NSView".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn native_page_focused(&self, id: BrowserId) -> Result<Option<bool>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        let view = browser
+            .view
+            .as_ref()
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let Some(window) = view.window() else {
+            return Ok(None);
+        };
+        let Some(first_responder) = window.firstResponder() else {
+            return Ok(None);
+        };
+        if !first_responder.isKindOfClass(NSView::class()) {
+            return Ok(Some(false));
+        }
+        let responder_view = unsafe { &*(Retained::as_ptr(&first_responder).cast::<NSView>()) };
+        Ok(Some(
+            std::ptr::eq(responder_view, &**view) || responder_view.isDescendantOf(view),
+        ))
+    }
+
+    pub fn browser_state(&self, id: BrowserId) -> Result<BrowserSnapshot, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let mut snapshot = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned()
+            .ok_or(CefError::UnknownBrowser(id))?;
+        if snapshot.closed {
+            return Ok(snapshot);
+        }
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        let get_host = browser
+            .cef_browser
+            .as_ref()
+            .get_host
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let host = OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let (is_muted, zoom_factor) = observe_cef_host(host.as_ref(), host.as_ptr())?;
+        snapshot.is_muted = is_muted;
+        snapshot.zoom_factor = zoom_factor;
+        Ok(snapshot)
+    }
+
+    /// Start a bounded asynchronous read of the browser's current top document.
+    pub fn begin_page_text(
+        &mut self,
+        request: PageTextRequest,
+    ) -> Result<PageTextRequestId, CefError> {
+        let _mtm = main_thread()?;
+        if !page_text::validate_request(&request) {
+            return Err(CefError::InvalidPageTextRequest);
+        }
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core
+            .browsers
+            .get(&request.browser)
+            .ok_or(CefError::UnknownBrowser(request.browser))?;
+        let snapshot = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&request.browser)
+            .cloned()
+            .ok_or(CefError::UnknownBrowser(request.browser))?;
+        if snapshot.closed {
+            return Err(CefError::UnknownBrowser(request.browser));
+        }
+        if core
+            .shared
+            .close_requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&request.browser)
+            || core.shared.is_close_ready(request.browser)
+        {
+            return Err(CefError::PageBrowserClosing(request.browser));
+        }
+        let get_main_frame = browser
+            .cef_browser
+            .as_ref()
+            .get_main_frame
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let frame = OwnedCef::new(unsafe { get_main_frame(browser.cef_browser.as_ptr()) })
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let frame_ref = frame.as_ref();
+        if frame_ref
+            .is_valid
+            .is_none_or(|is_valid| unsafe { is_valid(frame.as_ptr()) } == 0)
+            || frame_ref
+                .is_main
+                .is_none_or(|is_main| unsafe { is_main(frame.as_ptr()) } == 0)
+        {
+            return Err(CefError::BrowserCreationFailed);
+        }
+        let (start_url, start_frame_identifier) =
+            unsafe { frame_identity(&core.shared, frame.as_ptr()) }
+                .ok_or(CefError::BrowserCreationFailed)?;
+        if snapshot.loading {
+            return Err(CefError::PageBrowserLoading(request.browser));
+        }
+        let id = PageTextRequestId(
+            core.shared
+                .next_page_text_id
+                .fetch_add(1, Ordering::Relaxed),
+        );
+        let nonce = format!(
+            "{:x}-{:x}-{:x}",
+            std::process::id(),
+            request.browser.0,
+            id.0
+        );
+        let script = page_text::script(&nonce, &request);
+        let mut script = Utf16::new(&script);
+        let mut source = Utf16::new("crab-cef-internal://page-text");
+        let mut script_raw = script.raw();
+        let mut source_raw = source.raw();
+        let pending = PendingPageText {
+            id,
+            request: request.clone(),
+            start_url,
+            start_frame_identifier,
+            document_version: snapshot.document_version,
+            deadline: Instant::now() + request.timeout,
+        };
+        core.shared
+            .page_text_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(nonce.clone(), pending);
+        core.shared
+            .page_text_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, nonce.clone());
+        let Some(execute) = frame_ref.execute_java_script else {
+            core.shared
+                .page_text_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&nonce);
+            core.shared
+                .page_text_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&id);
+            return Err(CefError::BrowserCreationFailed);
+        };
+        unsafe { execute(frame.as_ptr(), &mut script_raw, &mut source_raw, 1) };
+        core.shared.schedule_work(0);
+        Ok(id)
+    }
+
+    /// Return a completed read, or `None` while CEF/renderer is still working.
+    pub fn poll_page_text(
+        &mut self,
+        id: PageTextRequestId,
+    ) -> Result<Option<PageTextResult>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        expire_page_text_requests(&core.shared, Instant::now());
+        if let Some(result) = core
+            .shared
+            .page_text_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id)
+        {
+            return result.map(Some);
+        }
+        if core
+            .shared
+            .page_text_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&id)
+        {
+            return Ok(None);
+        }
+        Err(CefError::UnknownPageTextRequest(id))
+    }
+
+    /// Cancel one pending read. Any later console report is swallowed and ignored.
+    pub fn cancel_page_text(&mut self, id: PageTextRequestId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let nonce = core
+            .shared
+            .page_text_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        if let Some(nonce) = nonce {
+            core.shared
+                .page_text_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&nonce);
+            return Ok(());
+        }
+        if core
+            .shared
+            .page_text_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id)
+            .is_some()
+        {
+            return Ok(());
+        }
+        Err(CefError::UnknownPageTextRequest(id))
+    }
+
+    pub fn start_find(
+        &mut self,
+        browser_id: BrowserId,
+        query: &str,
+        forward: bool,
+        match_case: bool,
+    ) -> Result<FindRequestId, CefError> {
+        let _mtm = main_thread()?;
+        if query.is_empty() || query.len() > 1024 {
+            return Err(CefError::InvalidFindQuery);
+        }
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core
+            .browsers
+            .get(&browser_id)
+            .ok_or(CefError::UnknownBrowser(browser_id))?;
+        let prior_identifier = core
+            .shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&browser_id)
+            .and_then(|active| active.active_identifier)
+            .or_else(|| {
+                core.shared
+                    .last_find_identifier
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&browser_id)
+                    .copied()
+            });
+        if core
+            .shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&browser_id)
+            .is_some_and(|active| active.active_identifier.is_none())
+        {
+            return Err(CefError::FindOperationPending(browser_id));
+        }
+        let document_version = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&browser_id)
+            .ok_or(CefError::UnknownBrowser(browser_id))?
+            .document_version;
+        let get_host = browser
+            .cef_browser
+            .as_ref()
+            .get_host
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let host = OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let find = host.as_ref().find.ok_or(CefError::BrowserCreationFailed)?;
+        let id = FindRequestId(core.shared.next_find_id.fetch_add(1, Ordering::Relaxed));
+        core.shared
+            .find_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|result| result.browser_id != browser_id);
+        core.shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                browser_id,
+                ActiveFind {
+                    id,
+                    query: query.to_owned(),
+                    match_case,
+                    document_version,
+                    previous_identifier: prior_identifier,
+                    active_identifier: None,
+                    awaiting_new_identifier: true,
+                    followup_in_flight: false,
+                    followup_traced: false,
+                },
+            );
+        let mut text = Utf16::new(query);
+        let mut cef_text = text.raw();
+        unsafe {
+            find(
+                host.as_ptr(),
+                &mut cef_text,
+                i32::from(forward),
+                i32::from(match_case),
+                0,
+            )
+        };
+        core.shared.schedule_work(0);
+        Ok(id)
+    }
+
+    pub fn find_next(
+        &mut self,
+        browser_id: BrowserId,
+        forward: bool,
+    ) -> Result<FindRequestId, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let mut active = core
+            .shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&browser_id)
+            .cloned()
+            .ok_or(CefError::NoActiveFind(browser_id))?;
+        let browser = core
+            .browsers
+            .get(&browser_id)
+            .ok_or(CefError::UnknownBrowser(browser_id))?;
+        let get_host = browser
+            .cef_browser
+            .as_ref()
+            .get_host
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let host = OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let find = host.as_ref().find.ok_or(CefError::BrowserCreationFailed)?;
+        if active.active_identifier.is_some() {
+            active.awaiting_new_identifier = false;
+            active.followup_in_flight = true;
+            active.followup_traced = false;
+        }
+        core.shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(browser_id, active.clone());
+        let mut text = Utf16::new(&active.query);
+        let mut cef_text = text.raw();
+        unsafe {
+            find(
+                host.as_ptr(),
+                &mut cef_text,
+                i32::from(forward),
+                i32::from(active.match_case),
+                1,
+            )
+        };
+        core.shared.schedule_work(0);
+        Ok(active.id)
+    }
+
+    pub fn stop_find(
+        &mut self,
+        browser_id: BrowserId,
+        clear_selection: bool,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core
+            .browsers
+            .get(&browser_id)
+            .ok_or(CefError::UnknownBrowser(browser_id))?;
+        let get_host = browser
+            .cef_browser
+            .as_ref()
+            .get_host
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let host = OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
+            .ok_or(CefError::BrowserCreationFailed)?;
+        let stop = host
+            .as_ref()
+            .stop_finding
+            .ok_or(CefError::BrowserCreationFailed)?;
+        core.shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&browser_id);
+        core.shared
+            .find_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|result| result.browser_id != browser_id);
+        unsafe { stop(host.as_ptr(), i32::from(clear_selection)) };
+        Ok(())
+    }
+
+    pub fn take_find_results(&mut self) -> Result<Vec<FindResult>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let results = core
+            .shared
+            .find_results
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        let finds = core
+            .shared
+            .finds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(results
+            .into_iter()
+            .filter(|result| {
+                finds.get(&result.browser_id).is_some_and(|active| {
+                    active.id == result.request_id
+                        && active.document_version == result.document_version
+                })
+            })
+            .collect())
+    }
+
+    /// Returns all pending page dialogs in stable ID order. Merely observing a
+    /// request does not focus its tab or invoke its callback.
+    pub fn pending_dialogs(&self) -> Result<Vec<PendingPageDialog>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        Ok(core.shared.dialogs.snapshots())
+    }
+
+    /// Pending native CEF permission requests in newest-first arrival order.
+    /// Merely listing a request does not answer or focus the originating tab.
+    pub fn pending_permissions(&self) -> Result<Vec<PendingPermission>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        Ok(core.shared.permissions.snapshots())
+    }
+
+    /// Answer one exact permission request. Before an allow, the owning browser,
+    /// document, origin and (for media requests) frame are revalidated.
+    pub fn resolve_permission(
+        &mut self,
+        id: PermissionRequestId,
+        decision: PermissionDecision,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let projection = core
+            .shared
+            .permissions
+            .get(id)
+            .ok_or(CefError::UnknownPermission(id))?;
+        let current = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&projection.browser_id)
+            .cloned();
+        let document_valid = current.as_ref().is_some_and(|snapshot| {
+            !snapshot.closed && snapshot.document_version == projection.document_version
+        });
+        let identity_valid = match projection.kind {
+            PermissionKind::Geolocation => current
+                .as_ref()
+                .is_some_and(|snapshot| same_origin(&snapshot.url, &projection.origin)),
+            PermissionKind::Camera
+            | PermissionKind::Microphone
+            | PermissionKind::CameraAndMicrophone => {
+                projection
+                    .frame_id
+                    .as_deref()
+                    .is_some_and(|frame_id| !frame_id.is_empty())
+                    && projection.is_main_frame.is_some()
+                    && permission_frame_is_current(core, &projection)
+            }
+        };
+        let valid = document_valid && identity_valid;
+        if !valid {
+            if let Some(record) = core.shared.permissions.take(id) {
+                let stale_decision = if projection.kind == PermissionKind::Geolocation {
+                    PermissionDecision::Dismiss
+                } else {
+                    PermissionDecision::Deny
+                };
+                record
+                    .callback
+                    .resolve(stale_decision, projection.requested_mask);
+            }
+            return Err(CefError::StalePermission(id));
+        }
+        let record = core
+            .shared
+            .permissions
+            .take(id)
+            .ok_or(CefError::UnknownPermission(id))?;
+        eprintln!(
+            "crab-cef: permission resolved request_id={} browser_id={} kind={:?} decision={:?}",
+            id.0, projection.browser_id.0, projection.kind, decision
+        );
+        record.callback.resolve(decision, projection.requested_mask);
+        core.shared.schedule_work(0);
+        Ok(())
+    }
+
+    /// Download progress from this isolated CEF runtime. Completed paths are
+    /// exposed only when the private store still validates the regular file.
+    pub fn downloads(&self) -> Result<Vec<crate::downloads::DownloadSnapshot>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let state = core
+            .shared
+            .downloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                CefError::DownloadStoreUnavailable("runtime store was not initialized".into())
+            })?;
+        let Some(store) = state.store.as_ref() else {
+            return Err(CefError::DownloadStoreUnavailable(
+                state
+                    .store_error
+                    .clone()
+                    .unwrap_or_else(|| "private download directory could not be created".into()),
+            ));
+        };
+        let mut snapshots = state
+            .ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshots();
+        let errors = core
+            .shared
+            .download_errors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for snapshot in &mut snapshots {
+            if let Some(error) = errors.get(&snapshot.key) {
+                snapshot.error = Some(error.clone());
+            }
+            if matches!(snapshot.phase, crate::downloads::DownloadPhase::Complete) {
+                snapshot.destination = store.validated_existing_file(snapshot.key);
+            }
+        }
+        Ok(snapshots)
+    }
+
+    /// Request cancellation of one active download. The ledger records intent
+    /// until CEF confirms a terminal callback; failure to obtain a live CEF
+    /// cancellation callback rolls the intent back.
+    pub fn cancel_download(&mut self, key: crate::downloads::DownloadKey) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let state = core
+            .shared
+            .downloads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                CefError::DownloadStoreUnavailable("runtime store was not initialized".into())
+            })?;
+        if state.store.is_none() {
+            return Err(CefError::DownloadStoreUnavailable(
+                state
+                    .store_error
+                    .clone()
+                    .unwrap_or_else(|| "private download directory could not be created".into()),
+            ));
+        }
+        let changed = state
+            .ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .request_cancel(key);
+        if !changed {
+            return Err(CefError::UnknownDownload(key));
+        }
+        let callback = core
+            .shared
+            .download_callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .map(RetainedDownloadCallback::clone_ref);
+        let Some(callback) = callback else {
+            state
+                .ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_request_rejected(key);
+            return Err(CefError::DownloadCancellationUnavailable(key));
+        };
+        if !callback.cancel() {
+            state
+                .ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_request_rejected(key);
+            return Err(CefError::DownloadCancellationUnavailable(key));
+        }
+        eprintln!(
+            "crab-cef: download cancel requested browser_id={} download_id={}",
+            key.browser_id, key.download_id
+        );
+        core.shared.wake();
+        Ok(())
+    }
+
+    /// Resolve one exact dialog ID after explicit host review. Kind mismatches
+    /// and stale IDs leave all current requests untouched.
+    pub fn resolve_dialog(
+        &mut self,
+        id: PendingDialogId,
+        decision: PageDialogDecision,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let projection = core
+            .shared
+            .dialogs
+            .get(id)
+            .ok_or(CefError::UnknownDialog(id))?;
+        let answer = dialog_answer(id, projection.kind, decision)?;
+        let record = core
+            .shared
+            .dialogs
+            .take(id)
+            .ok_or(CefError::UnknownDialog(id))?;
+
+        if answer.stay_before_unload {
+            // Clear the one-shot latch before CEF can synchronously reenter
+            // through cont(false), making an explicit retry possible.
+            core.shared
+                .clear_close_request(projection.browser_id, false);
+        }
+        eprintln!(
+            "crab-cef: page dialog resolved dialog_id={} browser_id={} accepted={}",
+            id.0, projection.browser_id.0, answer.success
+        );
+        record
+            .callback
+            .continue_with(answer.success, answer.prompt_text.as_deref());
+        core.shared.schedule_work(0);
+        drop(record);
+        Ok(())
+    }
+
+    /// Drain asynchronous close cancellations caused by CEF resetting a
+    /// pending before-unload dialog. A Stay resolved through `resolve_dialog`
+    /// is synchronous and does not generate an entry here.
+    pub fn take_cancelled_close_requests(&mut self) -> Result<Vec<BrowserId>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        Ok(core.shared.take_cancelled_close_requests())
+    }
+
+    pub fn context_ready(&self) -> bool {
+        self.core
+            .as_ref()
+            .is_some_and(|core| core.shared.context_ready.load(Ordering::Acquire))
+    }
+
+    /// Request a non-forced close once. CEF may delay or cancel the request for
+    /// JavaScript before-unload handling. Stay clears the close-request latch
+    /// before continuing CEF; asynchronous resets are exposed through
+    /// `take_cancelled_close_requests`. Shutdown polling never repeats a prompt.
+    pub fn close(&mut self, id: BrowserId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let closed = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .is_some_and(|snapshot| snapshot.closed);
+        if closed {
+            return Ok(());
+        }
+        dismiss_permission_records(core.shared.permissions.cancel_browser(id));
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        request_close(&core.shared, id, browser)
+    }
+
+    pub fn request_close_all(&mut self) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let snapshots = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for (id, browser) in &core.browsers {
+            if snapshots.get(id).is_some_and(|snapshot| snapshot.closed) {
+                continue;
+            }
+            dismiss_permission_records(core.shared.permissions.cancel_browser(*id));
+            request_close(&core.shared, *id, browser)?;
+        }
+        Ok(())
+    }
+
+    fn invalidate_dialogs_for_navigation(&mut self, id: BrowserId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if !core.browsers.contains_key(&id) {
+            return Err(CefError::UnknownBrowser(id));
+        }
+        invalidate_dialogs_for_navigation(&core.shared, id);
+        Ok(())
+    }
+
+    pub fn pump(&mut self) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        *core
+            .shared
+            .scheduled_work
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        unsafe { (core.api.do_message_loop_work)() };
+        expire_page_text_requests(&core.shared, Instant::now());
+        detach_ready_browser_views(core);
+        release_closed_browsers(core);
+        Ok(())
+    }
+
+    pub fn next_work_delay(&self) -> Duration {
+        let Some(core) = self.core.as_ref() else {
+            return Duration::from_millis(250);
+        };
+        let scheduled = core
+            .shared
+            .scheduled_work
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let page_text_deadline = core
+            .shared
+            .page_text_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|pending| pending.deadline.saturating_duration_since(Instant::now()))
+            .min();
+        scheduled
+            .into_iter()
+            .chain(page_text_deadline)
+            .min()
+            .unwrap_or(Duration::from_millis(250))
+            .min(Duration::from_millis(250))
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        if let Some(core) = self.core.as_mut() {
+            *core
+                .shared
+                .waker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(waker.clone());
+            crate::macos_application::set_mainloop_waker(Some(waker));
+        }
+    }
+
+    /// Shut CEF down only after every `on_before_close` callback has removed its
+    /// browser. Returns `false` while at least one browser remains open. The
+    /// first poll issues one non-forced close per browser; repeated polls do not
+    /// reissue requests while CEF handles before-unload. The dialog callback
+    /// family reports Stay/reset cancellation and clears that one-shot latch.
+    pub fn try_shutdown(&mut self) -> Result<bool, CefError> {
+        let _mtm = main_thread()?;
+        let Some(core) = self.core.as_mut() else {
+            return Ok(true);
+        };
+        let live = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|state| !state.closed)
+            .count();
+        if live > 0 {
+            let snapshots = core
+                .shared
+                .snapshots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for (id, browser) in &core.browsers {
+                if snapshots.get(id).is_some_and(|snapshot| snapshot.closed) {
+                    continue;
+                }
+                request_close(&core.shared, *id, browser)?;
+            }
+            return Ok(false);
+        }
+        release_closed_browsers(core);
+        if !core.browsers.is_empty() {
+            return Ok(false);
+        }
+        if let Some(guard) = core.native_window_close_guard.take() {
+            guard.remove().map_err(|error| {
+                CefError::Native(format!("remove native window close guard: {error}"))
+            })?;
+        }
+        if let Some(bridge) = core.accessibility_bridge.take() {
+            bridge.remove().map_err(|error| {
+                CefError::Native(format!("remove native accessibility bridge: {error}"))
+            })?;
+        }
+        eprintln!("crab-cef: shutdown begin live_browsers=0 retained_browser_owners=0");
+        unsafe { (core.api.shutdown)() };
+        eprintln!("crab-cef: shutdown complete");
+        core.initialized = false;
+        unsafe {
+            release_base(&mut (*core.application.as_ptr()).base);
+            release_base(&mut (*core.client.as_ptr()).base);
+        }
+        crate::macos_application::set_mainloop_waker(None);
+        crate::macos_application::set_host_window_number(None);
+        self.core.take();
+        Ok(true)
+    }
+}
+
+impl CefRuntime {
+    fn browser_action(
+        &mut self,
+        id: BrowserId,
+        action: impl FnOnce(&cef150::cef_browser_t),
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        action(browser.cef_browser.as_ref());
+        Ok(())
+    }
+
+    fn begin_navigation(&mut self, id: BrowserId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if !core.browsers.contains_key(&id) {
+            return Err(CefError::UnknownBrowser(id));
+        }
+        begin_document_navigation(&core.shared, id);
+        Ok(())
+    }
+}
+
+impl Drop for CefRuntime {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.take() {
+            if core.initialized {
+                // Dropping an active runtime would unload CEF while it still owns
+                // callbacks and AppKit views. Leak the owner safely if a caller
+                // violates the explicit close/`try_shutdown` lifecycle.
+                std::mem::forget(core);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_masks_are_exact_and_requests_list_newest_first() {
+        assert_eq!(media_permission_kind(1), Some(PermissionKind::Microphone));
+        assert_eq!(media_permission_kind(2), Some(PermissionKind::Camera));
+        assert_eq!(
+            media_permission_kind(3),
+            Some(PermissionKind::CameraAndMicrophone)
+        );
+        assert_eq!(media_permission_kind(4), None);
+        assert_eq!(media_permission_kind(5), None);
+        assert_eq!(
+            origin_key("HTTPS://Example.Test/path?q=1"),
+            Some("https://example.test".into())
+        );
+        assert_eq!(origin_key("file:///tmp/a"), None);
+        assert!(!same_origin("opaque:", "opaque:"));
+
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = RuntimeShared::new(unused_free, None);
+        for (id, origin) in [
+            (PermissionRequestId(41), "https://old.test"),
+            (PermissionRequestId(42), "https://new.test"),
+        ] {
+            assert!(shared
+                .permissions
+                .insert(PendingPermissionRecord {
+                    projection: PendingPermission {
+                        id,
+                        browser_id: BrowserId(8),
+                        document_version: 3,
+                        origin: origin.into(),
+                        kind: PermissionKind::Geolocation,
+                        prompt_id: Some(id.0),
+                        frame_id: None,
+                        is_main_frame: None,
+                        requested_mask: CEF_PERMISSION_TYPE_GEOLOCATION,
+                    },
+                    callback: test_permission_callback(),
+                })
+                .is_ok());
+        }
+        // The store owns callbacks too; drain them to release the fake objects.
+        let listed = shared.permissions.snapshots();
+        assert_eq!(
+            listed.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![PermissionRequestId(42), PermissionRequestId(41)]
+        );
+        for value in 43..49 {
+            assert!(shared
+                .permissions
+                .insert(PendingPermissionRecord {
+                    projection: PendingPermission {
+                        id: PermissionRequestId(value),
+                        browser_id: BrowserId(8),
+                        document_version: 3,
+                        origin: "https://new.test".into(),
+                        kind: PermissionKind::Geolocation,
+                        prompt_id: Some(value),
+                        frame_id: None,
+                        is_main_frame: None,
+                        requested_mask: CEF_PERMISSION_TYPE_GEOLOCATION
+                    },
+                    callback: test_permission_callback(),
+                })
+                .is_ok());
+        }
+        let over_limit = PendingPermissionRecord {
+            projection: PendingPermission {
+                id: PermissionRequestId(49),
+                browser_id: BrowserId(8),
+                document_version: 3,
+                origin: "https://new.test".into(),
+                kind: PermissionKind::Geolocation,
+                prompt_id: Some(49),
+                frame_id: None,
+                is_main_frame: None,
+                requested_mask: CEF_PERMISSION_TYPE_GEOLOCATION,
+            },
+            callback: test_permission_callback(),
+        };
+        assert!(shared.permissions.insert(over_limit).is_err());
+        assert_eq!(shared.permissions.snapshots().len(), 8);
+        drop(shared.permissions.cancel_browser(BrowserId(8)));
+    }
+
+    #[repr(C)]
+    struct TestPermissionCallback {
+        interface: cef150::_cef_permission_prompt_callback_t,
+        refs: AtomicUsize,
+    }
+
+    impl TestPermissionCallback {
+        fn new() -> Self {
+            let mut value = Self {
+                interface: cef150::_cef_permission_prompt_callback_t::default(),
+                refs: AtomicUsize::new(1),
+            };
+            value.interface.base.release = Some(test_permission_release);
+            value.interface.base.add_ref = Some(test_permission_add_ref);
+            value.interface.base.has_one_ref = Some(test_permission_has_one_ref);
+            value.interface.base.has_at_least_one_ref = Some(test_permission_has_refs);
+            value.interface.cont = Some(test_permission_continue);
+            value
+        }
+    }
+
+    static TEST_PERMISSION_RESULT: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static TEST_PERMISSION_CONTINUES: AtomicUsize = AtomicUsize::new(0);
+    static TEST_PERMISSION_RELEASES: AtomicUsize = AtomicUsize::new(0);
+    fn test_permission_callback() -> PermissionCallback {
+        let raw = Box::into_raw(Box::new(TestPermissionCallback::new()))
+            .cast::<cef150::_cef_permission_prompt_callback_t>();
+        PermissionCallback::Geolocation(NonNull::new(raw).unwrap())
+    }
+    unsafe extern "C" fn test_permission_add_ref(base: *mut cef150::cef_base_ref_counted_t) {
+        unsafe { &*base.cast::<TestPermissionCallback>() }
+            .refs
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe extern "C" fn test_permission_release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        let object = unsafe { &*base.cast::<TestPermissionCallback>() };
+        if object.refs.fetch_sub(1, Ordering::SeqCst) == 1 {
+            drop(unsafe { Box::from_raw(base.cast::<TestPermissionCallback>()) });
+            TEST_PERMISSION_RELEASES.fetch_add(1, Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+    unsafe extern "C" fn test_permission_has_one_ref(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        i32::from(
+            unsafe { &*base.cast::<TestPermissionCallback>() }
+                .refs
+                .load(Ordering::SeqCst)
+                == 1,
+        )
+    }
+    unsafe extern "C" fn test_permission_has_refs(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        i32::from(
+            unsafe { &*base.cast::<TestPermissionCallback>() }
+                .refs
+                .load(Ordering::SeqCst)
+                >= 1,
+        )
+    }
+    unsafe extern "C" fn test_permission_continue(
+        _: *mut cef150::_cef_permission_prompt_callback_t,
+        result: cef150::cef_permission_request_result_t,
+    ) {
+        TEST_PERMISSION_RESULT.store(result as usize, Ordering::SeqCst);
+        TEST_PERMISSION_CONTINUES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn permission_callback_is_consumed_once_with_expected_decision() {
+        TEST_PERMISSION_RESULT.store(usize::MAX, Ordering::SeqCst);
+        TEST_PERMISSION_CONTINUES.store(0, Ordering::SeqCst);
+        TEST_PERMISSION_RELEASES.store(0, Ordering::SeqCst);
+        test_permission_callback()
+            .resolve(PermissionDecision::Dismiss, CEF_PERMISSION_TYPE_GEOLOCATION);
+        assert_eq!(
+            TEST_PERMISSION_RESULT.load(Ordering::SeqCst),
+            cef150::cef_permission_request_result_t_CEF_PERMISSION_RESULT_DISMISS as usize
+        );
+        assert_eq!(TEST_PERMISSION_CONTINUES.load(Ordering::SeqCst), 1);
+        assert_eq!(TEST_PERMISSION_RELEASES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn explicit_invalidation_dismisses_once_but_engine_dismiss_only_releases() {
+        TEST_PERMISSION_RESULT.store(usize::MAX, Ordering::SeqCst);
+        TEST_PERMISSION_CONTINUES.store(0, Ordering::SeqCst);
+        TEST_PERMISSION_RELEASES.store(0, Ordering::SeqCst);
+        let store = PendingPermissionStore::default();
+        let make_record = |id, prompt_id| PendingPermissionRecord {
+            projection: PendingPermission {
+                id: PermissionRequestId(id),
+                browser_id: BrowserId(25),
+                document_version: 1,
+                origin: "https://example.test".into(),
+                kind: PermissionKind::Geolocation,
+                prompt_id: Some(prompt_id),
+                frame_id: None,
+                is_main_frame: None,
+                requested_mask: CEF_PERMISSION_TYPE_GEOLOCATION,
+            },
+            callback: test_permission_callback(),
+        };
+        assert!(store.insert(make_record(81, 901)).is_ok());
+        let invalidated = store.cancel_browser(BrowserId(25));
+        for record in invalidated {
+            record.callback.resolve(
+                PermissionDecision::Dismiss,
+                record.projection.requested_mask,
+            );
+        }
+        assert!(store.dismiss_prompt(BrowserId(25), 901).is_none());
+        assert_eq!(TEST_PERMISSION_CONTINUES.load(Ordering::SeqCst), 1);
+        assert_eq!(TEST_PERMISSION_RELEASES.load(Ordering::SeqCst), 1);
+
+        assert!(store.insert(make_record(82, 902)).is_ok());
+        drop(store.dismiss_prompt(BrowserId(25), 902));
+        assert_eq!(
+            TEST_PERMISSION_CONTINUES.load(Ordering::SeqCst),
+            1,
+            "native CEF dismissal must not complete twice"
+        );
+        assert_eq!(TEST_PERMISSION_RELEASES.load(Ordering::SeqCst), 2);
+    }
+
+    static UNSUPPORTED_PERMISSION_RELEASES: AtomicUsize = AtomicUsize::new(0);
+    static UNSUPPORTED_PERMISSION_CANCELS: AtomicUsize = AtomicUsize::new(0);
+    #[repr(C)]
+    struct FakePermissionBrowser {
+        interface: cef150::cef_browser_t,
+    }
+    #[repr(C)]
+    struct FakePermissionFrame {
+        interface: cef150::cef_frame_t,
+    }
+    #[repr(C)]
+    struct FakeMediaCallback {
+        interface: cef150::_cef_media_access_callback_t,
+    }
+    unsafe extern "C" fn release_fake_permission_browser(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        drop(unsafe { Box::from_raw(base.cast::<FakePermissionBrowser>()) });
+        UNSUPPORTED_PERMISSION_RELEASES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+    unsafe extern "C" fn release_fake_permission_frame(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        drop(unsafe { Box::from_raw(base.cast::<FakePermissionFrame>()) });
+        UNSUPPORTED_PERMISSION_RELEASES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+    unsafe extern "C" fn release_fake_media_callback(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        drop(unsafe { Box::from_raw(base.cast::<FakeMediaCallback>()) });
+        UNSUPPORTED_PERMISSION_RELEASES.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+    unsafe extern "C" fn fake_permission_has_one(_: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        1
+    }
+    unsafe extern "C" fn fake_permission_has_refs(_: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        1
+    }
+    unsafe extern "C" fn fake_permission_browser_id(_: *mut cef150::cef_browser_t) -> i32 {
+        17
+    }
+    unsafe extern "C" fn fake_media_cancel(_: *mut cef150::_cef_media_access_callback_t) {
+        UNSUPPORTED_PERMISSION_CANCELS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn unsupported_media_mask_cancels_and_releases_all_transferred_callback_args() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        UNSUPPORTED_PERMISSION_RELEASES.store(0, Ordering::SeqCst);
+        UNSUPPORTED_PERMISSION_CANCELS.store(0, Ordering::SeqCst);
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
+        let mut owner = PermissionObject {
+            interface: cef150::_cef_permission_handler_t::default(),
+            refs: AtomicUsize::new(1),
+            shared,
+        };
+        let mut browser = Box::new(FakePermissionBrowser {
+            interface: cef150::cef_browser_t::default(),
+        });
+        browser.interface.base.release = Some(release_fake_permission_browser);
+        browser.interface.base.has_one_ref = Some(fake_permission_has_one);
+        browser.interface.base.has_at_least_one_ref = Some(fake_permission_has_refs);
+        browser.interface.get_identifier = Some(fake_permission_browser_id);
+        let mut frame = Box::new(FakePermissionFrame {
+            interface: cef150::cef_frame_t::default(),
+        });
+        frame.interface.base.release = Some(release_fake_permission_frame);
+        frame.interface.base.has_one_ref = Some(fake_permission_has_one);
+        frame.interface.base.has_at_least_one_ref = Some(fake_permission_has_refs);
+        let mut callback = Box::new(FakeMediaCallback {
+            interface: cef150::_cef_media_access_callback_t::default(),
+        });
+        callback.interface.base.release = Some(release_fake_media_callback);
+        callback.interface.base.has_one_ref = Some(fake_permission_has_one);
+        callback.interface.base.has_at_least_one_ref = Some(fake_permission_has_refs);
+        callback.interface.cancel = Some(fake_media_cancel);
+
+        let result = unsafe {
+            on_request_media_permission(
+                &mut owner.interface,
+                Box::into_raw(browser).cast(),
+                Box::into_raw(frame).cast(),
+                std::ptr::null(),
+                1 << 5,
+                Box::into_raw(callback).cast(),
+            )
+        };
+        assert_eq!(result, 1);
+        assert_eq!(UNSUPPORTED_PERMISSION_CANCELS.load(Ordering::SeqCst), 1);
+        assert_eq!(UNSUPPORTED_PERMISSION_RELEASES.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn duplicate_download_terminal_cannot_cleanup_a_completed_file() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "crab-cef-download-terminal-{}-{}",
+            std::process::id(),
+            NEXT_PERMISSION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = crate::downloads::DownloadStore::new(&root).unwrap();
+        let state = DownloadRuntimeState {
+            store: Some(store),
+            ledger: Mutex::new(crate::downloads::DownloadLedger::new()),
+            store_error: None,
+        };
+        let key = crate::downloads::DownloadKey {
+            browser_id: 17,
+            download_id: 5,
+        };
+        let path = state
+            .store
+            .as_ref()
+            .unwrap()
+            .destination(key, "result.txt")
+            .unwrap();
+        fs::write(&path, b"completed").unwrap();
+        {
+            let mut ledger = state.ledger.lock().unwrap();
+            ledger.observe(key, "result.txt", 9, Some(9));
+            ledger.set_destination(key, path.clone());
+        }
+        assert_eq!(
+            apply_download_terminal(
+                &state,
+                key,
+                "result.txt".into(),
+                9,
+                Some(9),
+                crate::downloads::DownloadTerminal::Complete
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            apply_download_terminal(
+                &state,
+                key,
+                "result.txt".into(),
+                0,
+                Some(9),
+                crate::downloads::DownloadTerminal::Canceled
+            ),
+            None
+        );
+        assert_eq!(
+            apply_download_terminal(
+                &state,
+                key,
+                "result.txt".into(),
+                0,
+                Some(9),
+                crate::downloads::DownloadTerminal::Canceled
+            ),
+            None
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"completed");
+        drop(state);
+        let _ = fs::remove_dir_all(root);
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct DialogCallbackCounters {
+        references: AtomicUsize,
+        released: AtomicUsize,
+        continued: AtomicUsize,
+        last_success: AtomicBool,
+    }
+
+    #[repr(C)]
+    struct FakeJsDialogCallback {
+        interface: cef150::_cef_jsdialog_callback_t,
+        references: AtomicUsize,
+        counters: &'static DialogCallbackCounters,
+    }
+
+    unsafe extern "C" fn fake_dialog_add_ref(base: *mut cef150::cef_base_ref_counted_t) {
+        let fake = unsafe { &*base.cast::<FakeJsDialogCallback>() };
+        fake.references.fetch_add(1, Ordering::SeqCst);
+        fake.counters.references.fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn fake_dialog_release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        let pointer = base.cast::<FakeJsDialogCallback>();
+        let fake = unsafe { &*pointer };
+        let remaining = fake.references.fetch_sub(1, Ordering::SeqCst) - 1;
+        fake.counters.references.fetch_sub(1, Ordering::SeqCst);
+        if remaining == 0 {
+            let fake = unsafe { Box::from_raw(pointer) };
+            fake.counters.released.fetch_add(1, Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "C" fn fake_dialog_has_one_ref(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        i32::from(
+            unsafe { &*base.cast::<FakeJsDialogCallback>() }
+                .references
+                .load(Ordering::SeqCst)
+                == 1,
+        )
+    }
+
+    unsafe extern "C" fn fake_dialog_has_refs(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        i32::from(
+            unsafe { &*base.cast::<FakeJsDialogCallback>() }
+                .references
+                .load(Ordering::SeqCst)
+                >= 1,
+        )
+    }
+
+    unsafe extern "C" fn fake_dialog_continue(
+        self_: *mut cef150::_cef_jsdialog_callback_t,
+        success: i32,
+        _user_input: *const cef150::cef_string_t,
+    ) {
+        let fake = unsafe { &*self_.cast::<FakeJsDialogCallback>() };
+        fake.counters
+            .last_success
+            .store(success != 0, Ordering::SeqCst);
+        fake.counters.continued.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn fake_dialog_callback(
+        counters: &'static DialogCallbackCounters,
+    ) -> *mut cef150::_cef_jsdialog_callback_t {
+        counters.references.fetch_add(1, Ordering::SeqCst);
+        let mut fake = Box::new(FakeJsDialogCallback {
+            interface: cef150::_cef_jsdialog_callback_t::default(),
+            references: AtomicUsize::new(1),
+            counters,
+        });
+        fake.interface.base.add_ref = Some(fake_dialog_add_ref);
+        fake.interface.base.release = Some(fake_dialog_release);
+        fake.interface.base.has_one_ref = Some(fake_dialog_has_one_ref);
+        fake.interface.base.has_at_least_one_ref = Some(fake_dialog_has_refs);
+        fake.interface.cont = Some(fake_dialog_continue);
+        Box::into_raw(fake).cast()
+    }
+
+    fn fake_pending_dialog(
+        browser_id: BrowserId,
+        kind: PageDialogKind,
+        counters: &'static DialogCallbackCounters,
+    ) -> PendingDialogRecord {
+        PendingDialogRecord {
+            projection: PendingPageDialog {
+                id: next_pending_dialog_id().unwrap(),
+                browser_id,
+                kind,
+                origin: "https://example.test/".into(),
+                message: "Leave page?".into(),
+                default_prompt_text: String::new(),
+            },
+            callback: PendingJsDialogCallback::take_owned(
+                OwnedCef::new(fake_dialog_callback(counters)).unwrap(),
+            ),
+        }
+    }
+
+    #[test]
+    fn safe_storage_policy_only_adds_mock_keychain_for_disposable_profile() {
+        let args = vec!["CrabRustBrowser".into(), "--profile=disposable".into()];
+        assert_eq!(
+            apply_safe_storage_policy(&args, SafeStoragePolicy::SystemKeychain),
+            args
+        );
+
+        let mock = apply_safe_storage_policy(&args, SafeStoragePolicy::DisposableMockKeychain);
+        assert_eq!(mock.len(), args.len() + 1);
+        assert_eq!(mock.last().unwrap(), "--use-mock-keychain");
+
+        let explicitly_set = vec!["CrabRustBrowser".into(), "--use-mock-keychain".into()];
+        assert_eq!(
+            apply_safe_storage_policy(&explicitly_set, SafeStoragePolicy::DisposableMockKeychain),
+            explicitly_set
+        );
+    }
+
+    #[test]
+    fn dialog_answers_are_kind_specific_and_stay_is_a_cancellable_close() {
+        let id = PendingDialogId(19);
+        assert!(
+            dialog_answer(id, PageDialogKind::Alert, PageDialogDecision::Acknowledge)
+                .unwrap()
+                .success
+        );
+        assert!(dialog_answer(id, PageDialogKind::Alert, PageDialogDecision::Dismiss).is_err());
+        assert!(dialog_answer(
+            id,
+            PageDialogKind::Confirm,
+            PageDialogDecision::SubmitPrompt("x".into())
+        )
+        .is_err());
+        assert!(dialog_answer(id, PageDialogKind::Prompt, PageDialogDecision::Accept).is_err());
+        let prompt = dialog_answer(
+            id,
+            PageDialogKind::Prompt,
+            PageDialogDecision::SubmitPrompt("draft answer".into()),
+        )
+        .unwrap();
+        assert!(prompt.success);
+        assert_eq!(prompt.prompt_text.as_deref(), Some("draft answer"));
+        let stay = dialog_answer(
+            id,
+            PageDialogKind::BeforeUnload { is_reload: false },
+            PageDialogDecision::Stay,
+        )
+        .unwrap();
+        assert!(!stay.success);
+        assert!(stay.stay_before_unload);
+    }
+
+    #[test]
+    fn pending_dialog_callback_is_retained_then_consumed_or_cancelled_exactly_once() {
+        static CALLBACKS: DialogCallbackCounters = DialogCallbackCounters {
+            references: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+            continued: AtomicUsize::new(0),
+            last_success: AtomicBool::new(false),
+        };
+        CALLBACKS.references.store(0, Ordering::SeqCst);
+        CALLBACKS.released.store(0, Ordering::SeqCst);
+        CALLBACKS.continued.store(0, Ordering::SeqCst);
+        CALLBACKS.last_success.store(false, Ordering::SeqCst);
+
+        let store = PendingDialogStore::default();
+        let browser = BrowserId(47);
+        let record = fake_pending_dialog(
+            browser,
+            PageDialogKind::BeforeUnload { is_reload: false },
+            &CALLBACKS,
+        );
+        let id = record.projection.id;
+        store.insert(record);
+        assert_eq!(CALLBACKS.references.load(Ordering::SeqCst), 1);
+        assert_eq!(CALLBACKS.references.load(Ordering::SeqCst), 1);
+
+        assert!(dialog_answer(
+            id,
+            PageDialogKind::BeforeUnload { is_reload: false },
+            PageDialogDecision::Accept
+        )
+        .is_err());
+        assert!(
+            store.get(id).is_some(),
+            "a mismatched answer must not consume the request"
+        );
+
+        let record = store.take(id).unwrap();
+        record.callback.continue_with(false, None);
+        drop(record);
+        assert!(
+            store.take(id).is_none(),
+            "one-shot IDs cannot be resolved twice"
+        );
+        assert_eq!(CALLBACKS.continued.load(Ordering::SeqCst), 1);
+        assert!(!CALLBACKS.last_success.load(Ordering::SeqCst));
+        assert_eq!(CALLBACKS.references.load(Ordering::SeqCst), 0);
+        assert_eq!(CALLBACKS.released.load(Ordering::SeqCst), 1);
+
+        let record = fake_pending_dialog(BrowserId(48), PageDialogKind::Prompt, &CALLBACKS);
+        store.insert(record);
+        let cancelled = store.cancel_browser(BrowserId(48));
+        assert_eq!(cancelled.len(), 1);
+        drop(cancelled); // Reset/close releases its ref without stale completion.
+        assert_eq!(CALLBACKS.continued.load(Ordering::SeqCst), 1);
+        assert_eq!(CALLBACKS.references.load(Ordering::SeqCst), 0);
+        assert_eq!(CALLBACKS.released.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn before_unload_reset_clears_close_latch_and_emits_one_async_cancellation() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        static CALLBACKS: DialogCallbackCounters = DialogCallbackCounters {
+            references: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+            continued: AtomicUsize::new(0),
+            last_success: AtomicBool::new(false),
+        };
+        CALLBACKS.references.store(0, Ordering::SeqCst);
+        CALLBACKS.released.store(0, Ordering::SeqCst);
+        CALLBACKS.continued.store(0, Ordering::SeqCst);
+        CALLBACKS.last_success.store(false, Ordering::SeqCst);
+        let shared = RuntimeShared {
+            snapshots: Mutex::new(std::collections::HashMap::new()),
+            embedded_views: Mutex::new(std::collections::HashSet::new()),
+            hidden_browsers: Mutex::new(std::collections::HashSet::new()),
+            creating_hidden_browser: AtomicBool::new(false),
+            close_requested: Mutex::new(std::collections::HashSet::new()),
+            cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
+            close_ready: Mutex::new(std::collections::HashSet::new()),
+            dialogs: PendingDialogStore::default(),
+            permissions: PendingPermissionStore::default(),
+            downloads: Mutex::new(None),
+            download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
+            download_errors: Mutex::new(std::collections::BTreeMap::new()),
+            page_text_pending: Mutex::new(std::collections::HashMap::new()),
+            page_text_ids: Mutex::new(std::collections::HashMap::new()),
+            page_text_results: Mutex::new(std::collections::HashMap::new()),
+            next_page_text_id: AtomicU64::new(1),
+            finds: Mutex::new(std::collections::HashMap::new()),
+            last_find_identifier: Mutex::new(std::collections::HashMap::new()),
+            find_results: Mutex::new(std::collections::VecDeque::new()),
+            next_find_id: AtomicU64::new(1),
+            scheduled_work: Mutex::new(None),
+            waker: Mutex::new(None),
+            free_userfree_string: unused_free,
+            context_ready: AtomicBool::new(false),
+        };
+        let browser = BrowserId(91);
+        assert!(shared.begin_close_request(browser));
+        let record = fake_pending_dialog(
+            browser,
+            PageDialogKind::BeforeUnload { is_reload: false },
+            &CALLBACKS,
+        );
+        let dialog_id = record.projection.id;
+        shared.dialogs.insert(record);
+
+        cancel_pending_dialogs(&shared, browser, true);
+        assert!(shared.dialogs.get(dialog_id).is_none());
+        assert_eq!(shared.take_cancelled_close_requests(), vec![browser]);
+        assert!(
+            shared.begin_close_request(browser),
+            "reset must allow a future close attempt"
+        );
+        assert!(shared.take_cancelled_close_requests().is_empty());
+        assert_eq!(CALLBACKS.continued.load(Ordering::SeqCst), 0);
+        assert_eq!(CALLBACKS.references.load(Ordering::SeqCst), 0);
+        assert_eq!(CALLBACKS.released.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rect_validation_rejects_nonfinite_and_empty_viewports() {
+        assert!(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0
+        }
+        .is_valid());
+        assert!(!Rect {
+            x: f64::NAN,
+            ..Rect::default()
+        }
+        .is_valid());
+        assert!(!Rect {
+            y: f64::INFINITY,
+            ..Rect::default()
+        }
+        .is_valid());
+        assert!(!Rect {
+            width: 0.0,
+            ..Rect::default()
+        }
+        .is_valid());
+        assert!(!Rect {
+            height: -1.0,
+            ..Rect::default()
+        }
+        .is_valid());
+    }
+
+    #[test]
+    fn appkit_child_frame_respects_parent_origin_and_flip_direction() {
+        let parent_bounds = (31.0, 47.0, 800.0, 600.0);
+        let rune_rect = (20.0, 30.0, 300.0, 200.0);
+        assert_eq!(appkit_origin(parent_bounds, true, rune_rect), (51.0, 77.0));
+        assert_eq!(
+            appkit_origin(parent_bounds, false, rune_rect),
+            (51.0, 417.0)
+        );
+        assert_eq!(rune_rect.2, 300.0);
+        assert_eq!(rune_rect.3, 200.0);
+    }
+
+    #[test]
+    fn callback_owned_cef_argument_is_released_on_drop() {
+        #[repr(C)]
+        struct FakeCefObject {
+            base: cef150::cef_base_ref_counted_t,
+            releases: &'static AtomicUsize,
+        }
+        unsafe extern "C" fn release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            let object = unsafe { Box::from_raw(base.cast::<FakeCefObject>()) };
+            object.releases.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+
+        static RELEASES: AtomicUsize = AtomicUsize::new(0);
+        RELEASES.store(0, Ordering::SeqCst);
+        let mut object = Box::new(FakeCefObject {
+            base: cef150::cef_base_ref_counted_t::default(),
+            releases: &RELEASES,
+        });
+        object.base.release = Some(release);
+        let owned = OwnedCef::new(Box::into_raw(object)).unwrap();
+        drop(owned);
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn transferred_ref_does_not_consume_runtime_owned_root() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = Arc::new(RuntimeShared {
+            snapshots: Mutex::new(std::collections::HashMap::new()),
+            embedded_views: Mutex::new(std::collections::HashSet::new()),
+            hidden_browsers: Mutex::new(std::collections::HashSet::new()),
+            creating_hidden_browser: AtomicBool::new(false),
+            close_requested: Mutex::new(std::collections::HashSet::new()),
+            cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
+            close_ready: Mutex::new(std::collections::HashSet::new()),
+            dialogs: PendingDialogStore::default(),
+            permissions: PendingPermissionStore::default(),
+            downloads: Mutex::new(None),
+            download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
+            download_errors: Mutex::new(std::collections::BTreeMap::new()),
+            page_text_pending: Mutex::new(std::collections::HashMap::new()),
+            page_text_ids: Mutex::new(std::collections::HashMap::new()),
+            page_text_results: Mutex::new(std::collections::HashMap::new()),
+            next_page_text_id: AtomicU64::new(1),
+            finds: Mutex::new(std::collections::HashMap::new()),
+            last_find_identifier: Mutex::new(std::collections::HashMap::new()),
+            find_results: Mutex::new(std::collections::VecDeque::new()),
+            next_find_id: AtomicU64::new(1),
+            scheduled_work: Mutex::new(None),
+            waker: Mutex::new(None),
+            free_userfree_string: unused_free,
+            context_ready: AtomicBool::new(false),
+        });
+        let process = new_browser_process(shared);
+        let base = unsafe { &mut (*process).interface.base };
+        unsafe { process_add_ref(base) }; // CEF argument transfer +1
+        assert_eq!(unsafe { process_release(base) }, 0); // simulated CEF consumption
+        assert_eq!(unsafe { process_has_one_ref(base) }, 1); // RuntimeCore still owns +1
+        assert_eq!(unsafe { process_release(base) }, 1); // RuntimeCore teardown
+    }
+
+    #[test]
+    fn do_close_readiness_persists_until_before_close_and_deduplicates_views() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = RuntimeShared {
+            snapshots: Mutex::new(std::collections::HashMap::new()),
+            embedded_views: Mutex::new(std::collections::HashSet::new()),
+            hidden_browsers: Mutex::new(std::collections::HashSet::new()),
+            creating_hidden_browser: AtomicBool::new(false),
+            close_requested: Mutex::new(std::collections::HashSet::new()),
+            cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
+            close_ready: Mutex::new(std::collections::HashSet::new()),
+            dialogs: PendingDialogStore::default(),
+            permissions: PendingPermissionStore::default(),
+            downloads: Mutex::new(None),
+            download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
+            download_errors: Mutex::new(std::collections::BTreeMap::new()),
+            page_text_pending: Mutex::new(std::collections::HashMap::new()),
+            page_text_ids: Mutex::new(std::collections::HashMap::new()),
+            page_text_results: Mutex::new(std::collections::HashMap::new()),
+            next_page_text_id: AtomicU64::new(1),
+            finds: Mutex::new(std::collections::HashMap::new()),
+            last_find_identifier: Mutex::new(std::collections::HashMap::new()),
+            find_results: Mutex::new(std::collections::VecDeque::new()),
+            next_find_id: AtomicU64::new(1),
+            scheduled_work: Mutex::new(None),
+            waker: Mutex::new(None),
+            free_userfree_string: unused_free,
+            context_ready: AtomicBool::new(false),
+        };
+        let first = BrowserId(3);
+        let second = BrowserId(8);
+        assert!(shared.begin_close_request(first));
+        assert!(!shared.begin_close_request(first));
+        assert!(!shared.mark_close_ready(first));
+        shared.register_embedded_view(first);
+        shared.register_embedded_view(second);
+        assert!(shared.mark_close_ready(second));
+        assert!(shared.mark_close_ready(first));
+        assert!(shared.mark_close_ready(first));
+        assert_eq!(shared.close_ready_ids(), vec![first, second]);
+        assert!(shared.is_close_ready(first));
+        assert!(expected_detached_view(&shared, first, false));
+        assert!(!expected_detached_view(&shared, first, true));
+        assert!(!expected_detached_view(&shared, BrowserId(99), false));
+
+        shared.finish_close(first);
+        assert!(!shared.is_close_ready(first));
+        assert!(!expected_detached_view(&shared, first, false));
+        assert_eq!(shared.close_ready_ids(), vec![second]);
+    }
+
+    #[test]
+    fn loading_observation_uses_only_measured_callback_values() {
+        let mut snapshot = BrowserSnapshot {
+            progress: 0.73,
+            ..BrowserSnapshot::default()
+        };
+        apply_load_failure(
+            &mut snapshot,
+            -105,
+            "name not resolved".into(),
+            "https://offline.example/".into(),
+        );
+        assert!(apply_loading_progress(&mut snapshot, 0.42));
+        assert_eq!(snapshot.progress, 0.42);
+
+        for invalid in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+            assert!(!apply_loading_progress(&mut snapshot, invalid));
+            assert_eq!(snapshot.progress, 0.42);
+        }
+
+        apply_loading_state(&mut snapshot, true, true, false);
+        assert_eq!(snapshot.progress, 0.0);
+        assert_eq!(snapshot.failure, None);
+        assert_eq!(snapshot.error, None);
+        assert!(snapshot.loading);
+        assert!(snapshot.can_go_back);
+        assert!(!snapshot.can_go_forward);
+
+        assert!(apply_loading_progress(&mut snapshot, 0.91));
+        apply_loading_state(&mut snapshot, false, true, true);
+        assert_eq!(snapshot.progress, 0.91);
+        assert!(!snapshot.loading);
+        assert!(snapshot.can_go_forward);
+    }
+
+    #[test]
+    fn main_frame_failure_projection_preserves_cef_code_text_and_url() {
+        let mut snapshot = BrowserSnapshot::default();
+        apply_load_failure(
+            &mut snapshot,
+            -105,
+            "name not resolved".into(),
+            "https://offline.example/page".into(),
+        );
+        assert_eq!(snapshot.error.as_deref(), Some("name not resolved"));
+        assert_eq!(
+            snapshot.failure,
+            Some(BrowserFailure {
+                code: -105,
+                message: "name not resolved".into(),
+                url: "https://offline.example/page".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn on_load_error_ignores_aborted_handoff_but_keeps_real_main_frame_failure() {
+        static RELEASES: AtomicUsize = AtomicUsize::new(0);
+        #[repr(C)]
+        struct FakeBrowser {
+            interface: cef150::_cef_browser_t,
+        }
+        #[repr(C)]
+        struct FakeFrame {
+            interface: cef150::_cef_frame_t,
+        }
+        unsafe extern "C" fn release_browser(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            drop(unsafe { Box::from_raw(base.cast::<FakeBrowser>()) });
+            RELEASES.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+        unsafe extern "C" fn release_frame(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            drop(unsafe { Box::from_raw(base.cast::<FakeFrame>()) });
+            RELEASES.fetch_add(1, Ordering::SeqCst);
+            1
+        }
+        unsafe extern "C" fn browser_identifier(_: *mut cef150::_cef_browser_t) -> i32 {
+            321
+        }
+        unsafe extern "C" fn main_frame(_: *mut cef150::_cef_frame_t) -> i32 {
+            1
+        }
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        fn args() -> (*mut cef150::_cef_browser_t, *mut cef150::_cef_frame_t) {
+            let mut browser = Box::new(FakeBrowser {
+                interface: cef150::_cef_browser_t::default(),
+            });
+            browser.interface.base.release = Some(release_browser);
+            browser.interface.get_identifier = Some(browser_identifier);
+            let mut frame = Box::new(FakeFrame {
+                interface: cef150::_cef_frame_t::default(),
+            });
+            frame.interface.base.release = Some(release_frame);
+            frame.interface.is_main = Some(main_frame);
+            (Box::into_raw(browser).cast(), Box::into_raw(frame).cast())
+        }
+        fn cef_string(value: &str) -> (Vec<u16>, cef150::cef_string_t) {
+            let mut units = value.encode_utf16().collect::<Vec<_>>();
+            let raw = cef150::cef_string_t {
+                str_: units.as_mut_ptr(),
+                length: units.len(),
+                dtor: None,
+            };
+            (units, raw)
+        }
+
+        RELEASES.store(0, Ordering::SeqCst);
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
+        let id = BrowserId(321);
+        let initial = BrowserSnapshot {
+            url: "https://page.test/".into(),
+            title: "Page A".into(),
+            document_version: 7,
+            error: None,
+            failure: None,
+            ..BrowserSnapshot::default()
+        };
+        shared.snapshots.lock().unwrap().insert(id, initial.clone());
+        let load = Box::new(LoadObject {
+            interface: cef150::cef_load_handler_t::default(),
+            refs: AtomicUsize::new(1),
+            shared: shared.clone(),
+        });
+        let load_ptr = Box::into_raw(load);
+        let (browser, frame) = args();
+        let (_error_units, mut error_text) = cef_string("net::ERR_ABORTED");
+        let (_failed_units, mut failed_url) = cef_string("https://download.test/file.bin");
+        unsafe {
+            on_load_error(
+                &mut (*load_ptr).interface,
+                browser,
+                frame,
+                cef150::cef_errorcode_t_ERR_ABORTED,
+                &mut error_text,
+                &mut failed_url,
+            );
+        }
+        assert_eq!(shared.snapshots.lock().unwrap().get(&id), Some(&initial));
+        assert_eq!(
+            RELEASES.load(Ordering::SeqCst),
+            2,
+            "ignored error still releases both CEF callback references"
+        );
+
+        let (browser, frame) = args();
+        let (_error_units, mut error_text) = cef_string("name not resolved");
+        let (_failed_units, mut failed_url) = cef_string("https://offline.test/");
+        unsafe {
+            on_load_error(
+                &mut (*load_ptr).interface,
+                browser,
+                frame,
+                -105,
+                &mut error_text,
+                &mut failed_url,
+            );
+        }
+        let state = shared.snapshots.lock().unwrap().get(&id).cloned().unwrap();
+        assert_eq!(
+            state.failure.as_ref().map(|failure| failure.code),
+            Some(-105)
+        );
+        assert_eq!(state.url, "https://offline.test/");
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 4);
+        drop(unsafe { Box::from_raw(load_ptr) });
+    }
+
+    #[test]
+    fn host_observation_projects_measured_mute_and_zoom_values() {
+        unsafe extern "C" fn muted(_: *mut cef150::_cef_browser_host_t) -> i32 {
+            1
+        }
+        unsafe extern "C" fn zoom_level(_: *mut cef150::_cef_browser_host_t) -> f64 {
+            2.0
+        }
+
+        let mut host = cef150::_cef_browser_host_t::default();
+        host.is_audio_muted = Some(muted);
+        host.get_zoom_level = Some(zoom_level);
+        let host_pointer = (&host as *const cef150::_cef_browser_host_t).cast_mut();
+        let measured = observe_cef_host(&host, host_pointer).unwrap();
+        assert!(measured.0);
+        assert!((measured.1.unwrap() - 1.44).abs() < 1e-12);
+
+        host.is_audio_muted = None;
+        assert!(matches!(
+            observe_cef_host(&host, host_pointer),
+            Err(CefError::BrowserCreationFailed)
+        ));
+    }
+
+    #[test]
+    fn zoom_level_conversion_rejects_unrepresentable_factors() {
+        assert_eq!(zoom_factor_from_level(0.0), Some(1.0));
+        assert_eq!(zoom_factor_from_level(1.0), Some(1.2));
+        assert!((zoom_factor_from_level(-1.0).unwrap() - 1.0 / 1.2).abs() < 1e-12);
+        assert_eq!(zoom_factor_from_level(f64::NAN), None);
+        assert_eq!(zoom_factor_from_level(f64::INFINITY), None);
+        assert_eq!(zoom_factor_from_level(10_000.0), None);
+    }
+
+    fn test_page_request(browser: BrowserId) -> PageTextRequest {
+        PageTextRequest {
+            browser,
+            max_bytes: 16,
+            offset: 0,
+            mutation_gen: None,
+            include_option_lists: false,
+            timeout: Duration::from_secs(1),
+        }
+    }
+
+    fn insert_test_page_request(
+        shared: &RuntimeShared,
+        browser: BrowserId,
+        id: PageTextRequestId,
+        nonce: &str,
+        deadline: Instant,
+    ) {
+        shared.snapshots.lock().unwrap().insert(
+            browser,
+            BrowserSnapshot {
+                url: "https://fixture.invalid/page".into(),
+                title: "fixture".into(),
+                document_version: 3,
+                ..BrowserSnapshot::default()
+            },
+        );
+        shared
+            .page_text_ids
+            .lock()
+            .unwrap()
+            .insert(id, nonce.into());
+        shared.page_text_pending.lock().unwrap().insert(
+            nonce.into(),
+            PendingPageText {
+                id,
+                request: test_page_request(browser),
+                start_url: "https://fixture.invalid/page".into(),
+                start_frame_identifier: "main-frame".into(),
+                document_version: 3,
+                deadline,
+            },
+        );
+    }
+
+    #[test]
+    fn page_text_timeout_is_one_shot_and_removes_nonce_routing() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = RuntimeShared::new(unused_free, None);
+        let browser = BrowserId(301);
+        let request_id = PageTextRequestId(41);
+        insert_test_page_request(
+            &shared,
+            browser,
+            request_id,
+            "late-timeout",
+            Instant::now() - Duration::from_millis(1),
+        );
+
+        expire_page_text_requests(&shared, Instant::now());
+        assert!(!shared
+            .page_text_pending
+            .lock()
+            .unwrap()
+            .contains_key("late-timeout"));
+        assert!(!shared
+            .page_text_ids
+            .lock()
+            .unwrap()
+            .contains_key(&request_id));
+        assert_eq!(
+            shared.page_text_results.lock().unwrap().remove(&request_id),
+            Some(Err(CefError::PageTextTimedOut(request_id)))
+        );
+        finish_page_text_nonce(
+            &shared,
+            browser,
+            "late-timeout",
+            Ok(page_text::ParsedPageText {
+                total_bytes: 2,
+                offset: 0,
+                mutation_gen: 0,
+                text: "ok".into(),
+            }),
+        );
+        assert!(shared.page_text_results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn navigation_cancels_pending_page_text_and_late_report_is_ignored() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = RuntimeShared::new(unused_free, None);
+        let browser = BrowserId(302);
+        let request_id = PageTextRequestId(42);
+        insert_test_page_request(
+            &shared,
+            browser,
+            request_id,
+            "cancel-on-nav",
+            Instant::now() + Duration::from_secs(5),
+        );
+        begin_document_navigation(&shared, browser);
+        assert!(!shared
+            .page_text_pending
+            .lock()
+            .unwrap()
+            .contains_key("cancel-on-nav"));
+        assert_eq!(
+            shared.page_text_results.lock().unwrap().remove(&request_id),
+            Some(Err(CefError::PageDocumentChanged(request_id)))
+        );
+        finish_page_text_nonce(
+            &shared,
+            browser,
+            "cancel-on-nav",
+            Ok(page_text::ParsedPageText {
+                total_bytes: 4,
+                offset: 0,
+                mutation_gen: 0,
+                text: "late".into(),
+            }),
+        );
+        assert!(shared.page_text_results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn close_request_cancels_pending_page_text_once() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = RuntimeShared::new(unused_free, None);
+        let browser = BrowserId(304);
+        let request_id = PageTextRequestId(44);
+        insert_test_page_request(
+            &shared,
+            browser,
+            request_id,
+            "cancel-on-close",
+            Instant::now() + Duration::from_secs(5),
+        );
+        cancel_page_text_for_browser(&shared, browser, CefError::PageTextCancelled);
+        assert_eq!(
+            shared.page_text_results.lock().unwrap().remove(&request_id),
+            Some(Err(CefError::PageTextCancelled(request_id)))
+        );
+        cancel_page_text_for_browser(&shared, browser, CefError::PageTextCancelled);
+        finish_page_text_nonce(
+            &shared,
+            browser,
+            "cancel-on-close",
+            Ok(page_text::ParsedPageText {
+                total_bytes: 5,
+                offset: 0,
+                mutation_gen: 0,
+                text: "later".into(),
+            }),
+        );
+        assert!(shared.page_text_results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn page_text_reply_refuses_changed_document_or_url_and_preserves_utf8_budget() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = RuntimeShared::new(unused_free, None);
+        let browser = BrowserId(303);
+        let request_id = PageTextRequestId(43);
+        insert_test_page_request(
+            &shared,
+            browser,
+            request_id,
+            "doc-change",
+            Instant::now() + Duration::from_secs(5),
+        );
+        shared
+            .snapshots
+            .lock()
+            .unwrap()
+            .get_mut(&browser)
+            .unwrap()
+            .url = "https://fixture.invalid/other".into();
+        finish_page_text_nonce(
+            &shared,
+            browser,
+            "doc-change",
+            Ok(page_text::ParsedPageText {
+                total_bytes: 5,
+                offset: 0,
+                mutation_gen: 0,
+                text: "ééé".into(),
+            }),
+        );
+        assert_eq!(
+            shared.page_text_results.lock().unwrap().remove(&request_id),
+            Some(Err(CefError::PageDocumentChanged(request_id)))
+        );
+
+        let capped = page_text::cap_utf8("ééé", 5);
+        assert_eq!(capped, "éé");
+        assert_eq!(capped.len(), 4);
+    }
+
+    #[test]
+    fn find_identifier_gate_discards_prior_query_and_tracks_followups() {
+        let mut active = ActiveFind {
+            id: FindRequestId(1),
+            query: "first".into(),
+            match_case: false,
+            document_version: 4,
+            previous_identifier: None,
+            active_identifier: None,
+            awaiting_new_identifier: true,
+            followup_in_flight: false,
+            followup_traced: false,
+        };
+        assert!(accept_find_identifier(&mut active, 10, false));
+        active.id = FindRequestId(2);
+        active.query = "second".into();
+        active.previous_identifier = active.active_identifier;
+        active.active_identifier = None;
+        active.awaiting_new_identifier = true;
+        assert!(!accept_find_identifier(&mut active, 10, false));
+        assert!(accept_find_identifier(&mut active, 11, true));
+        active.awaiting_new_identifier = false;
+        active.followup_in_flight = true;
+        assert!(accept_find_identifier(&mut active, 11, false));
+        assert!(active.followup_in_flight);
+        assert!(accept_find_identifier(&mut active, 12, true));
+        assert_eq!(active.active_identifier, Some(12));
+        assert!(!active.followup_in_flight);
+        assert!(!accept_find_identifier(&mut active, 11, false));
+        assert!(!accept_find_identifier(&mut active, 10, false));
+    }
+
+    #[test]
+    fn find_handler_refcount_releases_cef_transfer_and_runtime_owner_once() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
+        let mut find = Box::new(FindObject {
+            interface: cef150::_cef_find_handler_t::default(),
+            refs: AtomicUsize::new(1),
+            shared,
+        });
+        unsafe {
+            setup_ref_base(
+                &mut find.interface.base,
+                core::mem::size_of::<cef150::_cef_find_handler_t>(),
+                find_add_ref,
+                find_release,
+                find_has_one_ref,
+                find_has_at_least_one_ref,
+            );
+        }
+        let raw = Box::into_raw(find);
+        let base = unsafe { &mut (*raw).interface.base };
+        unsafe { find_add_ref(base) }; // cef_client.get_find_handler() transfer.
+        assert_eq!(unsafe { find_has_at_least_one_ref(base) }, 1);
+        assert_eq!(unsafe { find_release(base) }, 0); // CEF releases transferred +1.
+        assert_eq!(unsafe { find_has_one_ref(base) }, 1); // Runtime client retains +1.
+        assert_eq!(unsafe { find_release(base) }, 1); // Client teardown releases owner.
+    }
+
+    #[test]
+    fn find_callback_releases_incoming_browser_ref_and_projects_current_search() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        static BROWSER_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+        #[repr(C)]
+        struct FakeBrowser {
+            interface: cef150::_cef_browser_t,
+            refs: AtomicUsize,
+        }
+        unsafe extern "C" fn browser_add_ref(base: *mut cef150::cef_base_ref_counted_t) {
+            unsafe { &*base.cast::<FakeBrowser>() }
+                .refs
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn browser_release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            let fake = unsafe { &*base.cast::<FakeBrowser>() };
+            let remaining = fake.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+            if remaining == 0 {
+                drop(unsafe { Box::from_raw(base.cast::<FakeBrowser>()) });
+                BROWSER_RELEASES.fetch_add(1, Ordering::SeqCst);
+                1
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn browser_has_one(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            i32::from(
+                unsafe { &*base.cast::<FakeBrowser>() }
+                    .refs
+                    .load(Ordering::SeqCst)
+                    == 1,
+            )
+        }
+        unsafe extern "C" fn browser_has_refs(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            i32::from(
+                unsafe { &*base.cast::<FakeBrowser>() }
+                    .refs
+                    .load(Ordering::SeqCst)
+                    >= 1,
+            )
+        }
+        unsafe extern "C" fn browser_identifier(_: *mut cef150::_cef_browser_t) -> i32 {
+            77
+        }
+
+        BROWSER_RELEASES.store(0, Ordering::SeqCst);
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
+        let browser_id = BrowserId(77);
+        shared.snapshots.lock().unwrap().insert(
+            browser_id,
+            BrowserSnapshot {
+                document_version: 9,
+                ..BrowserSnapshot::default()
+            },
+        );
+        shared.finds.lock().unwrap().insert(
+            browser_id,
+            ActiveFind {
+                id: FindRequestId(12),
+                query: "fixture".into(),
+                match_case: false,
+                document_version: 9,
+                previous_identifier: None,
+                active_identifier: Some(4),
+                awaiting_new_identifier: false,
+                followup_in_flight: false,
+                followup_traced: false,
+            },
+        );
+        let mut handler = Box::new(FindObject {
+            interface: cef150::_cef_find_handler_t::default(),
+            refs: AtomicUsize::new(1),
+            shared: shared.clone(),
+        });
+        unsafe {
+            setup_ref_base(
+                &mut handler.interface.base,
+                core::mem::size_of::<cef150::_cef_find_handler_t>(),
+                find_add_ref,
+                find_release,
+                find_has_one_ref,
+                find_has_at_least_one_ref,
+            );
+        }
+        let handler = Box::into_raw(handler);
+        let mut browser = Box::new(FakeBrowser {
+            interface: cef150::_cef_browser_t::default(),
+            refs: AtomicUsize::new(2), // Runtime owner + CEF callback argument.
+        });
+        unsafe {
+            setup_ref_base(
+                &mut browser.interface.base,
+                core::mem::size_of::<cef150::_cef_browser_t>(),
+                browser_add_ref,
+                browser_release,
+                browser_has_one,
+                browser_has_refs,
+            );
+        }
+        browser.interface.get_identifier = Some(browser_identifier);
+        let browser = Box::into_raw(browser);
+
+        unsafe {
+            on_find_result(
+                &mut (*handler).interface,
+                &mut (*browser).interface,
+                4,
+                3,
+                std::ptr::null(),
+                2,
+                1,
+            )
+        };
+        assert_eq!(unsafe { (*browser).refs.load(Ordering::SeqCst) }, 1);
+        let results = shared.find_results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].request_id, FindRequestId(12));
+        assert_eq!(results[0].count, 3);
+        assert_eq!(results[0].active_ordinal, 2);
+        assert!(results[0].final_update);
+        drop(results);
+
+        unsafe { browser_release(&mut (*browser).interface.base) };
+        assert_eq!(BROWSER_RELEASES.load(Ordering::SeqCst), 1);
+        unsafe { find_release(&mut (*handler).interface.base) };
+    }
+
+    #[test]
+    fn focus_handler_vetoes_hidden_browser_releases_callback_ref_and_allows_visible() {
+        unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+        static BROWSER_RELEASES: AtomicUsize = AtomicUsize::new(0);
+        #[repr(C)]
+        struct FakeBrowser {
+            interface: cef150::_cef_browser_t,
+            refs: AtomicUsize,
+        }
+        unsafe extern "C" fn browser_add_ref(base: *mut cef150::cef_base_ref_counted_t) {
+            unsafe { &*base.cast::<FakeBrowser>() }
+                .refs
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn browser_release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            let browser = unsafe { &*base.cast::<FakeBrowser>() };
+            if browser.refs.fetch_sub(1, Ordering::SeqCst) == 1 {
+                BROWSER_RELEASES.fetch_add(1, Ordering::SeqCst);
+                1
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn browser_has_one(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            i32::from(
+                unsafe { &*base.cast::<FakeBrowser>() }
+                    .refs
+                    .load(Ordering::SeqCst)
+                    == 1,
+            )
+        }
+        unsafe extern "C" fn browser_has_refs(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+            i32::from(
+                unsafe { &*base.cast::<FakeBrowser>() }
+                    .refs
+                    .load(Ordering::SeqCst)
+                    >= 1,
+            )
+        }
+        unsafe extern "C" fn browser_identifier(_: *mut cef150::_cef_browser_t) -> i32 {
+            88
+        }
+
+        BROWSER_RELEASES.store(0, Ordering::SeqCst);
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
+        let mut focus = Box::new(FocusObject {
+            interface: cef150::_cef_focus_handler_t::default(),
+            refs: AtomicUsize::new(1),
+            shared: shared.clone(),
+        });
+        let mut browser = Box::new(FakeBrowser {
+            interface: cef150::_cef_browser_t::default(),
+            refs: AtomicUsize::new(1), // Runtime owner reference.
+        });
+        unsafe {
+            setup_ref_base(
+                &mut browser.interface.base,
+                core::mem::size_of::<cef150::_cef_browser_t>(),
+                browser_add_ref,
+                browser_release,
+                browser_has_one,
+                browser_has_refs,
+            );
+            setup_ref_base(
+                &mut focus.interface.base,
+                core::mem::size_of::<cef150::_cef_focus_handler_t>(),
+                focus_add_ref,
+                focus_release,
+                focus_has_one_ref,
+                focus_has_at_least_one_ref,
+            );
+        }
+        focus.interface.on_set_focus = Some(on_set_focus);
+        browser.interface.get_identifier = Some(browser_identifier);
+        let focus = Box::into_raw(focus);
+        let browser = Box::into_raw(browser);
+        let browser_id = BrowserId(88);
+
+        unsafe { browser_add_ref(&mut (*browser).interface.base) };
+        assert_eq!(
+            unsafe {
+                on_set_focus(
+                    &mut (*focus).interface,
+                    &mut (*browser).interface,
+                    cef150::cef_focus_source_t_FOCUS_SOURCE_SYSTEM,
+                )
+            },
+            0,
+            "ordinary active browser focus is allowed"
+        );
+        assert_eq!(unsafe { (*browser).refs.load(Ordering::SeqCst) }, 1);
+
+        shared.set_browser_hidden(browser_id, true);
+        unsafe { browser_add_ref(&mut (*browser).interface.base) };
+        assert_eq!(
+            unsafe {
+                on_set_focus(
+                    &mut (*focus).interface,
+                    &mut (*browser).interface,
+                    cef150::cef_focus_source_t_FOCUS_SOURCE_SYSTEM,
+                )
+            },
+            1,
+            "a concealed tab cannot take the window responder"
+        );
+        assert_eq!(unsafe { (*browser).refs.load(Ordering::SeqCst) }, 1);
+
+        shared.set_browser_hidden(browser_id, false);
+        {
+            let _creation = HiddenBrowserCreation::begin(shared.clone());
+            unsafe { browser_add_ref(&mut (*browser).interface.base) };
+            assert_eq!(
+                unsafe {
+                    on_set_focus(
+                        &mut (*focus).interface,
+                        &mut (*browser).interface,
+                        cef150::cef_focus_source_t_FOCUS_SOURCE_SYSTEM,
+                    )
+                },
+                1,
+                "focus requests are vetoed during background browser creation"
+            );
+            assert_eq!(unsafe { (*browser).refs.load(Ordering::SeqCst) }, 1);
+        }
+        assert!(!shared.should_cancel_focus(browser_id));
+
+        shared.set_browser_hidden(browser_id, true);
+        shared.finish_close(browser_id);
+        assert!(!shared.hidden_browsers.lock().unwrap().contains(&browser_id));
+        unsafe {
+            browser_release(&mut (*browser).interface.base);
+            focus_release(&mut (*focus).interface.base);
+        }
+        assert_eq!(BROWSER_RELEASES.load(Ordering::SeqCst), 1);
+    }
+}

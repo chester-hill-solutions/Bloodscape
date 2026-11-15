@@ -1,0 +1,359 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-14T23:07:32.841782+00:00",
+  "scope": "First Swift-free Rust/Rune native browsing slice, internal disposable build only; not full migration or release",
+  "canonical_plan": "MASTER-PLAN.md",
+  "result": "bounded_pass",
+  "build": {
+    "schema_version": 1,
+    "scope": "internal Swift-free browser slice; not distribution or full app cutover",
+    "app_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7.app",
+    "browser_sha256": "4963a820b92dafb7ed607c0f45f06d7245730b2d1d5ae87a934161faa6ad9c10",
+    "helpers": {
+      "helper": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7.app/Contents/Frameworks/CrabRustBrowser Helper.app/Contents/MacOS/CrabRustBrowser Helper",
+        "sha256": "ba87fac224830e553ca940a9ca27e3ab3af44b91d774820c508f5a9e1c141540"
+      },
+      "renderer": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app/Contents/MacOS/CrabRustBrowser Helper (Renderer)",
+        "sha256": "7be26cab420fa11d6829103ed4cf098a27479ac36eac5e48d2ba6271fa7e7361"
+      },
+      "gpu": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app/Contents/MacOS/CrabRustBrowser Helper (GPU)",
+        "sha256": "ab89715dd9cb68f76ff9768cb37297d3eae91c0bf38b4899ea984090d3ca4aee"
+      },
+      "plugin": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app/Contents/MacOS/CrabRustBrowser Helper (Plugin)",
+        "sha256": "b5c4dccd439f92ecbf15c0b72a695aef0b5347c125509d24bcd72742eae71908"
+      },
+      "alerts": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app/Contents/MacOS/CrabRustBrowser Helper (Alerts)",
+        "sha256": "0e0689d87f391c5b4304bc5fb81103911943216c9d5d67cc5ed87e5d2cce061d"
+      }
+    },
+    "framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+    "source_framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/extracted/cef_binary_150.0.9+g81b0088+chromium-150.0.7871.46_macosarm64_minimal/Release/Chromium Embedded Framework.framework",
+    "source_framework_binary_sha256": "390c7634be18277566fbc44c9d2dd201507c05a7a4a75b17972fb8a9de38447c",
+    "framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+    "linkage": {
+      "browser": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-rust-browser:\n\t/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.10.17)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)\n\t/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)\n\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (compatibility version 1.0.0, current version 2.0.0)\n\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.0.0)\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia (compatibility version 1.0.0, current version 3385.14.5)\n\t/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 776.2.0)\n\t/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)\n\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync (compatibility version 1.0.0, current version 3929.1.5)\n",
+      "helper": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-cef-helper:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+    },
+    "disposable_support": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V7-support",
+    "framework_embedding": "embedded APFS clone, ad-hoc signed; internal evaluation only",
+    "compile_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/rust-browser-compile-v7.json",
+      "sha256": "3a4786f8e6b60bcc37e71124216dd8a27e7ae4df377d9bd4202e83fffa027aaf"
+    },
+    "sources": {
+      "rust/Cargo.lock": "0c25ec11cdcb165512ef4642e5a379b4f8d9aba899bce3f261c7b955682f1b7e",
+      "rust/Cargo.toml": "a939dbff2fbf02ac8acfd3e7b5d08472e36201d5355e31a3ecf663817a5735ce",
+      "rust/crab-cef/Cargo.toml": "7eb1bbb20b36e06e87e35ed3aa3800edd29b313c99c5561ca0bf5f00cdb3de02",
+      "rust/crab-cef/src/cef150.rs": "a24cc57e3afe7d19b5537b04649175629c7375f286b72c825f8218442bb17978",
+      "rust/crab-cef/src/cef150_wrapper.h": "f3944026d97686246c6cc739c7cc2aa3f3846dc1c55747ebbd0b7d5f87f2d0b8",
+      "rust/crab-cef/src/helper_main.rs": "5651da13194c9b71caa557a07bbba784d39ec8d8a59560e34a434f7496b869de",
+      "rust/crab-cef/src/lib.rs": "fbbca4f1ae268f24a751d2c488fc82f834a926acfe40bb6818ab338f7a485e15",
+      "rust/crab-cef/src/macos_application.rs": "2205c3e136d1dc0c3ed431d8f33d133e696de3c9b2d6ef7c3e17d61c96c9491d",
+      "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+      "rust/crab-cef/src/runtime.rs": "af3126c20a26c964ea1ccf59b2f1d59f818b67735bf7b070485c1c521bd1e4ec",
+      "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+      "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+      "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+      "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+      "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+      "rust/crab-state/Cargo.toml": "a7a1609023638f38ae60ae5df6e40fc1aa9a17e32e57117feea0b44edc7872fa",
+      "rust/crab-state/src/document.rs": "049b8ce10c460474eb4492d7a8a35773451c475c2330b40b135b1a846112d50f",
+      "rust/crab-state/src/lib.rs": "414d77353373368c4c5b6b34f8a9c017d1acae46fc6c6998f1f800b4857aca09",
+      "rust/crab-state/src/model.rs": "12b74e5f1cd340011833c9f4089e73821209be8f0179ddc28cacf8f25d71f8b9",
+      "rust/crab-state/src/omnibox.rs": "7c754fb93373856fc7fbd5f41a1adfefbc59d5d33b652441ecbb3080b7e74d22",
+      "rust/crab-state/tests/state_contract.rs": "9fc690b28d4fd4f4283dc2e9b21bb6af502ca5bf442afccfaf1981cf303c8eef",
+      "spike/rune-cef/Cargo.lock": "f22a311c68cd5c52393f94a7228610a782c5321a5c18dd5836c62e5f74555d2f",
+      "spike/rune-cef/Cargo.toml": "c4477ea41f2230bcc4a08ac5cf032ceaeb846bae2a6410a2f76889dd49768f32",
+      "spike/rune-cef/build.rs": "bedc671dac7a95d40d924d75853dc4c8d6240b71e66dc5ad396b12cf734387ac",
+      "spike/rune-cef/package-rust-browser.py": "c34475c575cb256faee3ee60ec12ec5f48bf1dbd69ee3b91caac7dceac47162b",
+      "spike/rune-cef/rust-browser-fixture.html": "d703f303036f7b1a206573b05cbd4268ceb3390d70a3c239444d49e94d9d01e6",
+      "spike/rune-cef/src/harbour.rs": "e51f1a33d352d482b067db4129a8a8c6deb7bfe71304c6fbfc399d074119ff41",
+      "spike/rune-cef/src/rust_browser.rs": "3d383dacf79db264d01699b91334ce3de7c3609e601024924ecda5d5ba0cb4e2"
+    }
+  },
+  "compile": {
+    "schema_version": 2,
+    "toolchain": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1",
+    "source_sha256": {
+      "rust/Cargo.lock": "0c25ec11cdcb165512ef4642e5a379b4f8d9aba899bce3f261c7b955682f1b7e",
+      "rust/Cargo.toml": "a939dbff2fbf02ac8acfd3e7b5d08472e36201d5355e31a3ecf663817a5735ce",
+      "rust/crab-cef/Cargo.toml": "7eb1bbb20b36e06e87e35ed3aa3800edd29b313c99c5561ca0bf5f00cdb3de02",
+      "rust/crab-cef/generate-bindings.sh": "819526991a9aa7749da47b9d9e76a5c8a53d6b8df62b11f2310ce991997a5000",
+      "rust/crab-cef/src/cef150.rs": "a24cc57e3afe7d19b5537b04649175629c7375f286b72c825f8218442bb17978",
+      "rust/crab-cef/src/cef150_wrapper.h": "f3944026d97686246c6cc739c7cc2aa3f3846dc1c55747ebbd0b7d5f87f2d0b8",
+      "rust/crab-cef/src/helper_main.rs": "5651da13194c9b71caa557a07bbba784d39ec8d8a59560e34a434f7496b869de",
+      "rust/crab-cef/src/lib.rs": "fbbca4f1ae268f24a751d2c488fc82f834a926acfe40bb6818ab338f7a485e15",
+      "rust/crab-cef/src/macos_application.rs": "2205c3e136d1dc0c3ed431d8f33d133e696de3c9b2d6ef7c3e17d61c96c9491d",
+      "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+      "rust/crab-cef/src/runtime.rs": "af3126c20a26c964ea1ccf59b2f1d59f818b67735bf7b070485c1c521bd1e4ec",
+      "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+      "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+      "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+      "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+      "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+      "rust/crab-state/Cargo.toml": "a7a1609023638f38ae60ae5df6e40fc1aa9a17e32e57117feea0b44edc7872fa",
+      "rust/crab-state/src/document.rs": "049b8ce10c460474eb4492d7a8a35773451c475c2330b40b135b1a846112d50f",
+      "rust/crab-state/src/lib.rs": "414d77353373368c4c5b6b34f8a9c017d1acae46fc6c6998f1f800b4857aca09",
+      "rust/crab-state/src/model.rs": "12b74e5f1cd340011833c9f4089e73821209be8f0179ddc28cacf8f25d71f8b9",
+      "rust/crab-state/src/omnibox.rs": "7c754fb93373856fc7fbd5f41a1adfefbc59d5d33b652441ecbb3080b7e74d22",
+      "rust/crab-state/tests/state_contract.rs": "9fc690b28d4fd4f4283dc2e9b21bb6af502ca5bf442afccfaf1981cf303c8eef",
+      "spike/rune-cef/Cargo.lock": "f22a311c68cd5c52393f94a7228610a782c5321a5c18dd5836c62e5f74555d2f",
+      "spike/rune-cef/Cargo.toml": "c4477ea41f2230bcc4a08ac5cf032ceaeb846bae2a6410a2f76889dd49768f32",
+      "spike/rune-cef/build.rs": "bedc671dac7a95d40d924d75853dc4c8d6240b71e66dc5ad396b12cf734387ac",
+      "spike/rune-cef/src/harbour.rs": "e51f1a33d352d482b067db4129a8a8c6deb7bfe71304c6fbfc399d074119ff41",
+      "spike/rune-cef/src/rust_browser.rs": "3d383dacf79db264d01699b91334ce3de7c3609e601024924ecda5d5ba0cb4e2"
+    },
+    "source_stable_across_build": true,
+    "path_dependencies": {
+      "rune_head": "cfd4340f700f4534bfd56af4923cde925a512682",
+      "rune_status": "",
+      "rune_and_vendor_tree": {
+        "files": 2682,
+        "bytes": 96718109,
+        "sha256": "913f44f7d4cd2ad60f55c91009c34b5a8faaf63cdf37ee989dafa1beda2daef2"
+      }
+    },
+    "path_dependencies_stable_across_build": true,
+    "binaries": {
+      "crab-rust-browser": "fde641fb5f76652fe53f39e319b02a98f333094c60464367a21f9f867c2460b0",
+      "crab-cef-helper": "1f56e04d15ef4e1449b7fe426f95715b65521ea949ded4dd3a6892de9a0caa95"
+    },
+    "commands": [
+      [
+        "build",
+        "--manifest-path",
+        "spike/rune-cef/Cargo.toml",
+        "--features",
+        "rust-cef",
+        "--bin",
+        "crab-rust-browser",
+        "--locked",
+        "--offline"
+      ],
+      [
+        "build",
+        "--manifest-path",
+        "rust/Cargo.toml",
+        "-p",
+        "crab-cef",
+        "--features",
+        "native-host",
+        "--bin",
+        "crab-cef-helper",
+        "--locked",
+        "--offline"
+      ]
+    ]
+  },
+  "cef": {
+    "version": "150.0.9.3542",
+    "chromium": "150.0.7871.46",
+    "stable_api": 14800,
+    "api_hash": "c4a25b0e7f0beb51b9f5db9fb75904d11dd856a1",
+    "windowed": true,
+    "sandbox_enabled": true
+  },
+  "automated_checks": {
+    "rust_core_tests": 46,
+    "cef_tests": 13,
+    "protocol_tests": 12,
+    "state_and_resolver_tests": 21,
+    "rune_consumer_tests": 3,
+    "all_feature_all_target_check": "pass",
+    "rust_formatting": "pass",
+    "diff_whitespace": "pass",
+    "gate_ledger_verifier_tests": 9,
+    "swift_regression_reference": "Existing 2373-test scripts/check.sh receipt retained; no new Swift product source in this slice"
+  },
+  "live_checks": [
+    {
+      "check": "Native page input/click",
+      "result": "pass",
+      "observed": "rust-native-v7; Input: rust-native-v7; trusted: true; Page click trusted: true"
+    },
+    {
+      "check": "Cmd-L from page input",
+      "result": "pass",
+      "observed": "Native page focus returned to Rune address; typed https://example.com became the focused address field"
+    },
+    {
+      "check": "HTTPS and Back",
+      "result": "pass",
+      "observed": "https://example.com/ rendered; Back returned to the local fixture with correct URL and Forward enabled"
+    },
+    {
+      "check": "Rust-owned retained tabs and draft",
+      "result": "pass",
+      "observed": "Two tabs switch without duplicate state ownership; draft survives tabs v7 remained after switching and resizing"
+    },
+    {
+      "check": "Native resize",
+      "result": "bounded_pass",
+      "method": "Native titlebar double click zoom and restore",
+      "initial_screenshot_pixels": [
+        2560,
+        1784
+      ],
+      "zoomed_screenshot_pixels": [
+        3600,
+        2260
+      ],
+      "observed": "CEF viewport relaid out, two tabs and chat draft remained; form value rust-native-v7 remained after Back and resize"
+    },
+    {
+      "check": "Three clean exit paths",
+      "result": "pass",
+      "runs": [
+        {
+          "action": "Rune Close button, two retained tabs",
+          "created_browser_ids": [
+            1,
+            2
+          ],
+          "before_close_browser_ids": [
+            1,
+            2
+          ],
+          "shutdown_complete_count": 1,
+          "owned_browsers_at_shutdown": 0,
+          "remaining_processes": 0,
+          "log": "spike/rune-cef/.cache/rust-native-evidence/v7-close.log",
+          "process_audit": "spike/rune-cef/.cache/rust-native-evidence/v7-processes-after-close.json"
+        },
+        {
+          "action": "native AX titlebar Close, fresh launch",
+          "created_browser_ids": [
+            1
+          ],
+          "before_close_browser_ids": [
+            1
+          ],
+          "shutdown_complete_count": 1,
+          "owned_browsers_at_shutdown": 0,
+          "remaining_processes": 0,
+          "log": "spike/rune-cef/.cache/rust-native-evidence/v7-native-close.log",
+          "process_audit": "spike/rune-cef/.cache/rust-native-evidence/v7-processes-after-native-close.json"
+        },
+        {
+          "action": "Command-Q from native page input, fresh launch",
+          "created_browser_ids": [
+            1
+          ],
+          "before_close_browser_ids": [
+            1
+          ],
+          "shutdown_complete_count": 1,
+          "owned_browsers_at_shutdown": 0,
+          "remaining_processes": 0,
+          "log": "spike/rune-cef/.cache/rust-native-evidence/v7-cmdq.log",
+          "process_audit": "spike/rune-cef/.cache/rust-native-evidence/v7-processes-after-cmdq.json"
+        }
+      ]
+    }
+  ],
+  "independent_review": {
+    "agents": [
+      "host_contract_review",
+      "rust_foundation",
+      "harbour_rune"
+    ],
+    "fixes": [
+      "Explicit CEF app/client reference transfer and callback argument release",
+      "KVO subclass/protocol ancestry validation and typed NSEvent selector",
+      "Return first responder to Rune root on Cmd-L",
+      "Defer child-view detach until DoClose returns; retain root/browser owner until BeforeClose",
+      "One close request per browser while closing; no polling retry loop",
+      "Explicit disposable mock-keychain policy carried from development baseline"
+    ],
+    "remaining": "Unload cancellation needs a real callback/state transition; source documents that cancellation currently remains pending"
+  },
+  "historical_iterations": [
+    {
+      "build": "V1/V2",
+      "result": "not_accepted",
+      "reason": "KVO subclass and inherited protocol guards rejected Rune attachment"
+    },
+    {
+      "build": "V3",
+      "result": "failed",
+      "reason": "Wrong raw NSEvent selector caused abort; replaced with typed event API"
+    },
+    {
+      "build": "V4",
+      "result": "partial",
+      "reason": "Trusted input/navigation/tabs passed; Cmd-L and child-view close cycle failed; force quit only this disposable preview"
+    },
+    {
+      "build": "V5",
+      "result": "built_not_live_tested",
+      "reason": "Superseded by one-shot close review fix before launch"
+    },
+    {
+      "build": "V6",
+      "result": "partial",
+      "reason": "Input/focus/resize and BeforeClose passed; real-keychain worker blocked HTTPS/shutdown; stack sample preserved, disposable process force quit"
+    },
+    {
+      "build": "V7",
+      "result": "bounded_pass",
+      "reason": "Explicit mock keychain for disposable support fixed observed HTTPS/shutdown stall; three clean exit runs followed"
+    }
+  ],
+  "limits": [
+    "State is in memory; no atomic store persistence or real-profile migration",
+    "No agent daemon/backend cutover; Send and Snip explicitly unavailable",
+    "Find, panes, multiwindow, native permission/dialog/download/profile families and terminal still require Rust implementations",
+    "Unload-confirmation cancellation is not implemented; canceled close remains pending",
+    "Combined Chromium accessibility tree/VoiceOver and IME acceptance are not established by these screenshots; native page input was verified visually",
+    "Resize acceptance is titlebar zoom/restore, not arbitrary border-drag/minimum-window coverage",
+    "Internal ad-hoc packaging only; no distribution/notarization or real-keychain acceptance",
+    "Compile source stability includes clean pinned Rune and vendored wgpu-hal tree; CEF identity covers pinned binary hashes plus deep signature verification, not a separately captured pre-build full resource-tree digest"
+  ],
+  "gate_ledger": {
+    "cases": 75,
+    "Pass": 0,
+    "Partial": 44,
+    "Not run": 31,
+    "Fail": 0,
+    "Blocked": 0,
+    "promotions": 0
+  },
+  "final_state": "A fourth fresh V7 launch is left open for the user; the three zero-process audits precede that separate final preview launch",
+  "final_screenshot": "spike/rune-cef/.cache/rust-native-evidence/v7-final-preview.jpg",
+  "evidence_sha256": {
+    "spike/rune-cef/.cache/rust-native-evidence/v7-all-target-check.log": "cd028212062813a0b34be8b19b2baa2109210c9db11b0d87558328d30a180c6b",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-back.ax.txt": "da7ac9812793aefb2887591b5f3c107a6f64273334d39deba38eecf5260bbbc9",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-back.jpg": "49890a305eb1cbcdd89d5c37f059de619875410a97e2965df288e2199937e91a",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-browser-build.log": "4090224b5b558bdcef1fadcf74c2a65e8d9655f9103d72190e187f390121e719",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-close.log": "fb7b9757efa99627f567b86f5312623d10111abd41b9098acd69e687ca51b553",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-cmdq.log": "fb9a14d02d43fc620d187c7676d0667eaadd8ee76d1f7b01fe2a38462dcb63f9",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-consumer-tests.log": "debe7a077418cebaf48c51a14fc769075e38e64b6a3235b354e514aee3c253fc",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-core-tests.log": "1f0d5f3202162e86233e2b0d168ff79ad17e2f380f1671f69b6d4123fbbd8510",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-final-preview.ax.txt": "5c1df81e78553b0a19be8a59a6311b6227afbf45974be961f76a7d4fbeb9c9b2",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-final-preview.jpg": "cb29ddd1e55fe3ca1144ea606fbbbcce6df62070361730f5f824208d31dbaade",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-helper-build.log": "2fe1d7cfa12adcf4f8cbfcd373688b25d3291f3d380b75ef2077f92e5a32a99c",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-https.ax.txt": "0367836b024d04db95c5a61d9819b7c97818ef02f5d1b32e8433b243d2ca55f9",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-https.jpg": "1d2856cbdc0dc2183f0c5cc8f7835d3e38445176fd999b4327c0498b749f1a54",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-native-close.log": "56afbac6724f2b87049af94912dd6011434624bbb7e025f4d4aac3825fb51866",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-package-audit.json": "6532e56061ad2b2791e1fc4b3fd3a5a920a075442ab1c4c9e3eb4b7361d60533",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-package.log": "8b13a20260b2c1512e869bb9d43c422f4017171e2d31f0a78dc5b0055619214a",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-processes-after-close.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-processes-after-cmdq.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-processes-after-native-close.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-processes-before-launch.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-resized.ax.txt": "da7ac9812793aefb2887591b5f3c107a6f64273334d39deba38eecf5260bbbc9",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-resized.jpg": "28165c95de9af788157b28db20e7fbf2b208faf3b7c508f9de6e7a56691d8b43",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-trusted-input.ax.txt": "0ff40ec9ec0dea7d937d22dd6e8f9179f0fe115fb7edd02f733a35f6116c42f9",
+    "spike/rune-cef/.cache/rust-native-evidence/v7-trusted-input.jpg": "8513c960d58f8a8e73d9ade8543b9e731d8354dcb2663d44e0af486e7ffe8ff0"
+  },
+  "historical_shutdown_sample": {
+    "path": "spike/rune-cef/.cache/rust-native-evidence/v6-shutdown.sample.txt",
+    "sha256": "fb1a82d98da1c8ae4d8817167abea923d8ce0f12b6a9da21d656f3e9d45b385b"
+  }
+}

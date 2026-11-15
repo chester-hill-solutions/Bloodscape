@@ -1,0 +1,812 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-15T02:55:20.727694+00:00",
+  "result": "bounded_pass",
+  "scope": "First Rust agent browser-model read provider in an isolated nonprivate agent-profile Rune/CEF preview; not the full daemon/transport/action migration",
+  "canonical_plan": "MASTER-PLAN.md",
+  "build": {
+    "schema_version": 1,
+    "scope": "internal Swift-free browser slice; not distribution or full app cutover",
+    "app_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app",
+    "bundle_identifier": "com.chesterhillsolutions.crab-rust-browser.crabrustbrowser-agent-v13",
+    "browser_sha256": "9fbcecf2aa7b894b227759e565d2a560357dcf5867cb0a062a6f2d401d542596",
+    "helpers": {
+      "helper": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper.app/Contents/MacOS/CrabRustBrowser Helper",
+        "sha256": "eab9dc997a36118b24b1ca51d3afd319b34af4d805ad8c83a2f889b9289461fa"
+      },
+      "renderer": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app/Contents/MacOS/CrabRustBrowser Helper (Renderer)",
+        "sha256": "a1f1daca6908144e299ed56be7774629a389c705861848833248712a61cd473d"
+      },
+      "gpu": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app/Contents/MacOS/CrabRustBrowser Helper (GPU)",
+        "sha256": "72cc54c90502a0b3984f67b2334dcd74c00af313b16c14bf93e3eafc88e8604b"
+      },
+      "plugin": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app/Contents/MacOS/CrabRustBrowser Helper (Plugin)",
+        "sha256": "6b17fd8db46fad630f8da4643356cc2fa805fcf782fcad0f7d3e67a83d865c4e"
+      },
+      "alerts": {
+        "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app/Contents/MacOS/CrabRustBrowser Helper (Alerts)",
+        "sha256": "77c422c24c2425429b7cee666ca9afcec3021766d00677717f1b4d9f12827f3d"
+      }
+    },
+    "framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+    "source_framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+    "source_framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+    "framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+    "framework_source_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11-build.json",
+      "sha256": "a807bc92a688968b640a00e0c1687c8321a09b034059140fd7b10681bb97c412"
+    },
+    "framework_signature_reused": true,
+    "linkage": {
+      "browser": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-rust-browser:\n\t/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.10.17)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)\n\t/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)\n\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (compatibility version 1.0.0, current version 2.0.0)\n\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.0.0)\n\t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia (compatibility version 1.0.0, current version 3385.14.5)\n\t/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 776.2.0)\n\t/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)\n\t/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync (compatibility version 1.0.0, current version 3929.1.5)\n",
+      "helper": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-cef-helper:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+    },
+    "disposable_support": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13-support",
+    "fixture": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/rust-dialog-fixture.html",
+      "sha256": "4a4adc0a527f95910e4dbfad121a2cd1a6ca29c146e84cf9562b1a54037c0c74"
+    },
+    "framework_embedding": "embedded APFS clone, ad-hoc signed; internal evaluation only",
+    "compile_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/rust-browser-compile-v13-agent.json",
+      "sha256": "5dc9fd6927963c3419d10e74932455aeba5eb62a6b2f1c52b008f1ff457dc82a"
+    },
+    "sources": {
+      "rust/Cargo.lock": "20d809dac057c86ace17998f95fd3b828a8b3b42fd5f2a75bb8fdf94deb6cc44",
+      "rust/Cargo.toml": "cd94d0d4ad2e5bcc075cbc6981d7635198926873216fb640028018c20688980d",
+      "rust/crab-agent/Cargo.toml": "422ee273241893f84d6357fa70adce4aa84e27fc64eae23d26b2030e8cdc5733",
+      "rust/crab-agent/src/audit.rs": "f5b78e284aabfb33398f6dbe106583208e4fae3943d3034625df5f06628ee6f6",
+      "rust/crab-agent/src/catalog.rs": "ae85b5f6aad9a1ef57f1071192e02cfbd4ddd8ef318f3cd8f63c5a52f217956a",
+      "rust/crab-agent/src/endpoint.rs": "a290f86267cda7d27e7fe3f05f0293b651a4114e083a8ab731413a52e89faace",
+      "rust/crab-agent/src/lib.rs": "d1f914f2d7f81e3b78d821db8b0e4a91ecbf1a1c977adec8918cbd6acf36de79",
+      "rust/crab-agent/src/policy.rs": "d935d88edb98fc5a6e70516b7f9ab97e9adedbd8413cc1ad32e81d1ca8893440",
+      "rust/crab-agent/src/reads.rs": "6baac2a895db6d08aaf16ef8f69d9ecab26ae7497a99ffc187c46fed3a71bf34",
+      "rust/crab-agent/src/sessions.rs": "451127c34a24341ce003e14118f1e9dae8ea548a1017e4d6cae6c4ecdae8fb84",
+      "rust/crab-agent/src/wire.rs": "4023ac1b4a64db3424a4a1d8e4db0ce2e3975ef1838ccdaacba0a4d848683da1",
+      "rust/crab-agent/tests/authority_contract.rs": "eaf64abfe621e8c4e82241574006b93a7b5b089bf20bcbaec2355f69691af356",
+      "rust/crab-agent/tests/endpoint_contract.rs": "242d9e3256853d6d41b65a5967bd088be8bf7c86b2c2e2ed308e460c4799b19a",
+      "rust/crab-agent/tests/fixtures/generate_catalog.py": "cfb1c5fe7a27fd36319266675bb181c844909678b33f44d0c4bdd2922143d360",
+      "rust/crab-agent/tests/read_contract.rs": "0e4de4335b9760f8e4c8c2e696020c787649146a17b6b46493065a97684bcd45",
+      "rust/crab-agent/tests/wire_contract.rs": "ca37417c9d0d8dcc8d3205193b29889a461116e7880e72ed555b067f5ff10dce",
+      "rust/crab-cef/Cargo.toml": "e919cff41921ce13b941518bd5cd51c72faed0f3e424bc0cec6a5e428c620288",
+      "rust/crab-cef/src/cef150.rs": "a24cc57e3afe7d19b5537b04649175629c7375f286b72c825f8218442bb17978",
+      "rust/crab-cef/src/cef150_wrapper.h": "f3944026d97686246c6cc739c7cc2aa3f3846dc1c55747ebbd0b7d5f87f2d0b8",
+      "rust/crab-cef/src/helper_main.rs": "5651da13194c9b71caa557a07bbba784d39ec8d8a59560e34a434f7496b869de",
+      "rust/crab-cef/src/lib.rs": "e800ca5573409fe10dd45127bc958c3b50f7e1712ea1b73720a7712099900539",
+      "rust/crab-cef/src/macos_accessibility.rs": "2a8ca48790584ff19b9fd9bd30684f3cccb74a49e45103228ae5c47c2ea86887",
+      "rust/crab-cef/src/macos_application.rs": "cb8da9f41c09249a191ac5d5faa3f44180c5654d8eb46562433c75de7f869545",
+      "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+      "rust/crab-cef/src/runtime.rs": "5a5fce4ed5e5152e6647dffe55a18f8701f955afac2e569e9093eef91e1967ab",
+      "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+      "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+      "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+      "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+      "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+      "rust/crab-state/Cargo.toml": "a7a1609023638f38ae60ae5df6e40fc1aa9a17e32e57117feea0b44edc7872fa",
+      "rust/crab-state/src/document.rs": "049b8ce10c460474eb4492d7a8a35773451c475c2330b40b135b1a846112d50f",
+      "rust/crab-state/src/lib.rs": "0a933dfab5ff7db7c74bb2604feb1c35548b78d5e49d93ec969bd8df1e4efc86",
+      "rust/crab-state/src/model.rs": "12b74e5f1cd340011833c9f4089e73821209be8f0179ddc28cacf8f25d71f8b9",
+      "rust/crab-state/src/omnibox.rs": "7c754fb93373856fc7fbd5f41a1adfefbc59d5d33b652441ecbb3080b7e74d22",
+      "rust/crab-state/src/store.rs": "fcee3e989b080059c9fac64a7e0358da9f8a89312580a9e3eba64481344175fe",
+      "rust/crab-state/tests/state_contract.rs": "9fc690b28d4fd4f4283dc2e9b21bb6af502ca5bf442afccfaf1981cf303c8eef",
+      "spike/rune-cef/Cargo.lock": "269777835806bcb2d9c007774d3c272ce0c843dada732330fc46b4413aec6f61",
+      "spike/rune-cef/Cargo.toml": "cc28faf092b6b909bb53245f1c891a1f29bb91621d78559a69596a9c6fc660ac",
+      "spike/rune-cef/build.rs": "bedc671dac7a95d40d924d75853dc4c8d6240b71e66dc5ad396b12cf734387ac",
+      "spike/rune-cef/package-rust-browser.py": "2c78619eb3b16e5f94a993bd2c03a99d69fabbd38cee8fe4c7af99e396e9f065",
+      "spike/rune-cef/rust-browser-fixture.html": "d703f303036f7b1a206573b05cbd4268ceb3390d70a3c239444d49e94d9d01e6",
+      "spike/rune-cef/src/harbour.rs": "e51f1a33d352d482b067db4129a8a8c6deb7bfe71304c6fbfc399d074119ff41",
+      "spike/rune-cef/src/rust_browser.rs": "d0f80b0f9d72a4369ea2dbd5d1c00ab0a40aed1cadb6417cb941470bf4e0b1c4"
+    },
+    "agent_read_preview": true
+  },
+  "compile": {
+    "schema_version": 2,
+    "toolchain": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: aarch64-apple-darwin\nrelease: 1.99.1\nLLVM version: 23.1.1",
+    "source_sha256": {
+      "rust/Cargo.lock": "20d809dac057c86ace17998f95fd3b828a8b3b42fd5f2a75bb8fdf94deb6cc44",
+      "rust/Cargo.toml": "cd94d0d4ad2e5bcc075cbc6981d7635198926873216fb640028018c20688980d",
+      "rust/crab-agent/Cargo.toml": "422ee273241893f84d6357fa70adce4aa84e27fc64eae23d26b2030e8cdc5733",
+      "rust/crab-agent/src/audit.rs": "f5b78e284aabfb33398f6dbe106583208e4fae3943d3034625df5f06628ee6f6",
+      "rust/crab-agent/src/catalog.rs": "ae85b5f6aad9a1ef57f1071192e02cfbd4ddd8ef318f3cd8f63c5a52f217956a",
+      "rust/crab-agent/src/endpoint.rs": "a290f86267cda7d27e7fe3f05f0293b651a4114e083a8ab731413a52e89faace",
+      "rust/crab-agent/src/lib.rs": "d1f914f2d7f81e3b78d821db8b0e4a91ecbf1a1c977adec8918cbd6acf36de79",
+      "rust/crab-agent/src/policy.rs": "d935d88edb98fc5a6e70516b7f9ab97e9adedbd8413cc1ad32e81d1ca8893440",
+      "rust/crab-agent/src/reads.rs": "6baac2a895db6d08aaf16ef8f69d9ecab26ae7497a99ffc187c46fed3a71bf34",
+      "rust/crab-agent/src/sessions.rs": "451127c34a24341ce003e14118f1e9dae8ea548a1017e4d6cae6c4ecdae8fb84",
+      "rust/crab-agent/src/wire.rs": "4023ac1b4a64db3424a4a1d8e4db0ce2e3975ef1838ccdaacba0a4d848683da1",
+      "rust/crab-agent/tests/authority_contract.rs": "eaf64abfe621e8c4e82241574006b93a7b5b089bf20bcbaec2355f69691af356",
+      "rust/crab-agent/tests/endpoint_contract.rs": "242d9e3256853d6d41b65a5967bd088be8bf7c86b2c2e2ed308e460c4799b19a",
+      "rust/crab-agent/tests/fixtures/authority_digest_vectors.json": "c44490f7985e948c930a01cd4d6f9c347ff76f281eac0e63a9fc3b0e181a4b57",
+      "rust/crab-agent/tests/fixtures/authority_grant_readonly.json": "b545fb1d386190f5e87b028aa6507f32462cfeeebbd82c0543b9254d0f4a44f5",
+      "rust/crab-agent/tests/fixtures/authority_policy_cases.json": "7ef6a84936deb952047486390e6000d25cb1d6597efffa438e4af220b3ad1970",
+      "rust/crab-agent/tests/fixtures/authority_tool_capabilities.json": "d09f5b7a4be97b5dd558f09512ceb66193df081b08826fcad71931167ee85fb2",
+      "rust/crab-agent/tests/fixtures/catalog.json": "f75c4ace5529eb8ade0982aa62311703d17914452f595125c8be93d1554a73a9",
+      "rust/crab-agent/tests/fixtures/generate_catalog.py": "cfb1c5fe7a27fd36319266675bb181c844909678b33f44d0c4bdd2922143d360",
+      "rust/crab-agent/tests/fixtures/read-get-active-context.json": "baa6ecb13ffd901057247515ae19b20d87be16afe6ff3296936f726d62fe8183",
+      "rust/crab-agent/tests/fixtures/read-get-tab.json": "5687044f9d5876621b2e6c83ac5d7836c27b6703c111ddc56989bdceaa8177d4",
+      "rust/crab-agent/tests/fixtures/read-list-spaces.json": "6d720c54b633342fa131d84763f53eb12e1b7b5b81276eb57274b7f53fa7d887",
+      "rust/crab-agent/tests/fixtures/read-list-tabs.json": "6766bb3e89a16cc1dd90851c5618ecc1a8c62a6eddb9330c52a6231a429a833f",
+      "rust/crab-agent/tests/fixtures/read-list-windows.json": "441d61aff889795e3f36f417eb3c6477c8688b1ca46d7142a82471e6760ded85",
+      "rust/crab-agent/tests/read_contract.rs": "0e4de4335b9760f8e4c8c2e696020c787649146a17b6b46493065a97684bcd45",
+      "rust/crab-agent/tests/wire_contract.rs": "ca37417c9d0d8dcc8d3205193b29889a461116e7880e72ed555b067f5ff10dce",
+      "rust/crab-cef/Cargo.toml": "e919cff41921ce13b941518bd5cd51c72faed0f3e424bc0cec6a5e428c620288",
+      "rust/crab-cef/generate-bindings.sh": "819526991a9aa7749da47b9d9e76a5c8a53d6b8df62b11f2310ce991997a5000",
+      "rust/crab-cef/src/cef150.rs": "a24cc57e3afe7d19b5537b04649175629c7375f286b72c825f8218442bb17978",
+      "rust/crab-cef/src/cef150_wrapper.h": "f3944026d97686246c6cc739c7cc2aa3f3846dc1c55747ebbd0b7d5f87f2d0b8",
+      "rust/crab-cef/src/helper_main.rs": "5651da13194c9b71caa557a07bbba784d39ec8d8a59560e34a434f7496b869de",
+      "rust/crab-cef/src/lib.rs": "e800ca5573409fe10dd45127bc958c3b50f7e1712ea1b73720a7712099900539",
+      "rust/crab-cef/src/macos_accessibility.rs": "2a8ca48790584ff19b9fd9bd30684f3cccb74a49e45103228ae5c47c2ea86887",
+      "rust/crab-cef/src/macos_application.rs": "cb8da9f41c09249a191ac5d5faa3f44180c5654d8eb46562433c75de7f869545",
+      "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+      "rust/crab-cef/src/runtime.rs": "5a5fce4ed5e5152e6647dffe55a18f8701f955afac2e569e9093eef91e1967ab",
+      "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+      "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+      "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+      "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+      "rust/crab-protocol/tests/fixtures/request-classification.json": "66c2883f6d13b691911dc1cc0794c13837653bde9bd60843a43d1715c2fdeed0",
+      "rust/crab-protocol/tests/fixtures/session-grant-capabilities.json": "b716f4cd0787b83a92716cc9782799fb43cc08a4ab26b36e2a0d9298274f01c6",
+      "rust/crab-protocol/tests/fixtures/session-grants.json": "5614c0a71378a45ebfb3897067d8586e6391aed2005bdb2d45077e2318d962e0",
+      "rust/crab-protocol/tests/fixtures/tool-models.json": "f5f06e6c7ea146de7bd233af6d0cb0acd7cbaea27bc8b44e15abbeb1af3daeba",
+      "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+      "rust/crab-state/Cargo.toml": "a7a1609023638f38ae60ae5df6e40fc1aa9a17e32e57117feea0b44edc7872fa",
+      "rust/crab-state/src/document.rs": "049b8ce10c460474eb4492d7a8a35773451c475c2330b40b135b1a846112d50f",
+      "rust/crab-state/src/lib.rs": "0a933dfab5ff7db7c74bb2604feb1c35548b78d5e49d93ec969bd8df1e4efc86",
+      "rust/crab-state/src/model.rs": "12b74e5f1cd340011833c9f4089e73821209be8f0179ddc28cacf8f25d71f8b9",
+      "rust/crab-state/src/omnibox.rs": "7c754fb93373856fc7fbd5f41a1adfefbc59d5d33b652441ecbb3080b7e74d22",
+      "rust/crab-state/src/store.rs": "fcee3e989b080059c9fac64a7e0358da9f8a89312580a9e3eba64481344175fe",
+      "rust/crab-state/tests/fixtures/workspace-v7-swift-encoded.json": "8171dd1e2df8c94fa4fcbcc6ebc8fdf23ee470f7f3669218df774cd0dd526146",
+      "rust/crab-state/tests/fixtures/workspace-v7.json": "b9325e87a0cce6d17b636e378d7a393654d5e97a8f71629e6eae5ac8624749c7",
+      "rust/crab-state/tests/state_contract.rs": "9fc690b28d4fd4f4283dc2e9b21bb6af502ca5bf442afccfaf1981cf303c8eef",
+      "spike/rune-cef/Cargo.lock": "269777835806bcb2d9c007774d3c272ce0c843dada732330fc46b4413aec6f61",
+      "spike/rune-cef/Cargo.toml": "cc28faf092b6b909bb53245f1c891a1f29bb91621d78559a69596a9c6fc660ac",
+      "spike/rune-cef/build.rs": "bedc671dac7a95d40d924d75853dc4c8d6240b71e66dc5ad396b12cf734387ac",
+      "spike/rune-cef/package-rust-browser.py": "2c78619eb3b16e5f94a993bd2c03a99d69fabbd38cee8fe4c7af99e396e9f065",
+      "spike/rune-cef/rust-browser-fixture.html": "d703f303036f7b1a206573b05cbd4268ceb3390d70a3c239444d49e94d9d01e6",
+      "spike/rune-cef/rust-dialog-fixture.html": "4a4adc0a527f95910e4dbfad121a2cd1a6ca29c146e84cf9562b1a54037c0c74",
+      "spike/rune-cef/src/harbour.rs": "e51f1a33d352d482b067db4129a8a8c6deb7bfe71304c6fbfc399d074119ff41",
+      "spike/rune-cef/src/rust_browser.rs": "d0f80b0f9d72a4369ea2dbd5d1c00ab0a40aed1cadb6417cb941470bf4e0b1c4",
+      "spike/rune-cef/src/rust_browser/agent.rs": "7ca6d11961ef674fdcf44ad0ad3637a431b4c81bddf13fd7d9f5a439d022cb3f",
+      "spike/rune-cef/src/rust_browser/dialogs.rs": "0488e5033e4b170717c661b97b3429324b4c8d179d3067c30b40d8ca070c0149",
+      "spike/rune-cef/src/rust_browser/lifecycle.rs": "72cf6ff5a3dec65a0591cdaea90fe3a7645c71a580e4c611689e11ce090bfe86",
+      "spike/rune-cef/src/rust_browser/persistence.rs": "7e33aade173e5881e83a12347907010a9c0eb916ff44d24d07980875f4dab04b",
+      "spike/rune-cef/verify-rust-agent-read.py": "6c6ff92bd579e40a30d83708135efb8b9ddeabf9a77a591a20cf48c8c41114d8"
+    },
+    "source_stable_across_build": true,
+    "path_dependencies": {
+      "rune_head": "cfd4340f700f4534bfd56af4923cde925a512682",
+      "rune_status": "",
+      "rune_and_vendor_tree": {
+        "files": 2682,
+        "bytes": 96718109,
+        "sha256": "913f44f7d4cd2ad60f55c91009c34b5a8faaf63cdf37ee989dafa1beda2daef2"
+      }
+    },
+    "path_dependencies_stable_across_build": true,
+    "binaries": {
+      "crab-rust-browser": "8eaba11fb1a7c23095638831e33d8f2f6b23d40f16b6edba11f2885d69f9f729",
+      "crab-cef-helper": "97a2e27cf8e35920dfcbc3106fef75ef78f9d3242078e82737eb95f8be5f71ea"
+    },
+    "commands": [
+      [
+        "build",
+        "--manifest-path",
+        "spike/rune-cef/Cargo.toml",
+        "--features",
+        "rust-cef",
+        "--bin",
+        "crab-rust-browser",
+        "--locked",
+        "--offline"
+      ],
+      [
+        "build",
+        "--manifest-path",
+        "rust/Cargo.toml",
+        "-p",
+        "crab-cef",
+        "--features",
+        "native-host",
+        "--bin",
+        "crab-cef-helper",
+        "--locked",
+        "--offline"
+      ]
+    ]
+  },
+  "build_receipt": {
+    "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13-build.json",
+    "sha256": "ffa05577c8f37c75dabeb5468003bd6304c7d912c8d70d79962cd085aedcce9f",
+    "bytes": 11361
+  },
+  "compile_receipt": {
+    "path": "spike/rune-cef/.cache/rust-browser-compile-v13-agent.json",
+    "sha256": "5dc9fd6927963c3419d10e74932455aeba5eb62a6b2f1c52b008f1ff457dc82a",
+    "bytes": 8948
+  },
+  "current_compiled_sources_match": true,
+  "framework_receipt_chain": [
+    {
+      "receipt": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-V11-build.json",
+        "sha256": "a807bc92a688968b640a00e0c1687c8321a09b034059140fd7b10681bb97c412",
+        "bytes": 9746
+      },
+      "build": {
+        "schema_version": 1,
+        "scope": "internal Swift-free browser slice; not distribution or full app cutover",
+        "app_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app",
+        "bundle_identifier": "com.chesterhillsolutions.crab-rust-browser.crabrustbrowser-v11",
+        "browser_sha256": "5d158c12a2e0a6d9abd9cc26ad356d5530358bce294adce4ccb6e3c4ac73944a",
+        "helpers": {
+          "helper": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app/Contents/Frameworks/CrabRustBrowser Helper.app/Contents/MacOS/CrabRustBrowser Helper",
+            "sha256": "ec6f87ea795da0ec5a1fc370e5bca457a1ff62cccbfc9558e8b5ad2f907b1297"
+          },
+          "renderer": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app/Contents/MacOS/CrabRustBrowser Helper (Renderer)",
+            "sha256": "5b09f33c2a6b6d5c86a25666b47552108c5455b84873bcb13819d18c22fb5d78"
+          },
+          "gpu": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app/Contents/MacOS/CrabRustBrowser Helper (GPU)",
+            "sha256": "dae5bdbba901bac9664afe729b00769f0375a5e0541c204382c5bbc23f2d86ef"
+          },
+          "plugin": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app/Contents/MacOS/CrabRustBrowser Helper (Plugin)",
+            "sha256": "5cc0b40356ae4623b07eeba98b3d4c4d34da8aa6d42b8838cd6c9e8d7c6a98c9"
+          },
+          "alerts": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app/Contents/MacOS/CrabRustBrowser Helper (Alerts)",
+            "sha256": "c0d25685a413091fd8e192f3caea71f013313718ab098feec4b6d69b7c5d87c0"
+          }
+        },
+        "framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+        "source_framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+        "source_framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+        "framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+        "framework_source_receipt": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10-build.json",
+          "sha256": "895654af0c18fff4d3a6f0b728dd9f58e4d7b8bb0301eb021bac7f8631a36191"
+        },
+        "framework_signature_reused": true,
+        "linkage": {
+          "browser": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-rust-browser:\n\t/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.10.17)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)\n\t/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)\n\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (compatibility version 1.0.0, current version 2.0.0)\n\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.0.0)\n\t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia (compatibility version 1.0.0, current version 3385.14.5)\n\t/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 776.2.0)\n\t/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)\n\t/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync (compatibility version 1.0.0, current version 3929.1.5)\n",
+          "helper": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-cef-helper:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+        },
+        "disposable_support": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V11-support",
+        "fixture": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/rust-dialog-fixture.html",
+          "sha256": "4a4adc0a527f95910e4dbfad121a2cd1a6ca29c146e84cf9562b1a54037c0c74"
+        },
+        "framework_embedding": "embedded APFS clone, ad-hoc signed; internal evaluation only",
+        "compile_receipt": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/rust-browser-compile-v11-final.json",
+          "sha256": "6c9cc33ab494222a6c7a177361461760ceba1d9d3f02385031ccae3a2ce178d4"
+        },
+        "sources": {
+          "rust/Cargo.lock": "0c25ec11cdcb165512ef4642e5a379b4f8d9aba899bce3f261c7b955682f1b7e",
+          "rust/Cargo.toml": "a939dbff2fbf02ac8acfd3e7b5d08472e36201d5355e31a3ecf663817a5735ce",
+          "rust/crab-cef/Cargo.toml": "e919cff41921ce13b941518bd5cd51c72faed0f3e424bc0cec6a5e428c620288",
+          "rust/crab-cef/src/cef150.rs": "a24cc57e3afe7d19b5537b04649175629c7375f286b72c825f8218442bb17978",
+          "rust/crab-cef/src/cef150_wrapper.h": "f3944026d97686246c6cc739c7cc2aa3f3846dc1c55747ebbd0b7d5f87f2d0b8",
+          "rust/crab-cef/src/helper_main.rs": "5651da13194c9b71caa557a07bbba784d39ec8d8a59560e34a434f7496b869de",
+          "rust/crab-cef/src/lib.rs": "e800ca5573409fe10dd45127bc958c3b50f7e1712ea1b73720a7712099900539",
+          "rust/crab-cef/src/macos_accessibility.rs": "2a8ca48790584ff19b9fd9bd30684f3cccb74a49e45103228ae5c47c2ea86887",
+          "rust/crab-cef/src/macos_application.rs": "cb8da9f41c09249a191ac5d5faa3f44180c5654d8eb46562433c75de7f869545",
+          "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+          "rust/crab-cef/src/runtime.rs": "df8dade26e6277ea952aa0af5fd26e5a8f9d0278c706665d4226c5b230dcf3f1",
+          "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+          "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+          "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+          "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+          "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+          "rust/crab-state/Cargo.toml": "a7a1609023638f38ae60ae5df6e40fc1aa9a17e32e57117feea0b44edc7872fa",
+          "rust/crab-state/src/document.rs": "049b8ce10c460474eb4492d7a8a35773451c475c2330b40b135b1a846112d50f",
+          "rust/crab-state/src/lib.rs": "0a933dfab5ff7db7c74bb2604feb1c35548b78d5e49d93ec969bd8df1e4efc86",
+          "rust/crab-state/src/model.rs": "12b74e5f1cd340011833c9f4089e73821209be8f0179ddc28cacf8f25d71f8b9",
+          "rust/crab-state/src/omnibox.rs": "7c754fb93373856fc7fbd5f41a1adfefbc59d5d33b652441ecbb3080b7e74d22",
+          "rust/crab-state/src/store.rs": "fcee3e989b080059c9fac64a7e0358da9f8a89312580a9e3eba64481344175fe",
+          "rust/crab-state/tests/state_contract.rs": "9fc690b28d4fd4f4283dc2e9b21bb6af502ca5bf442afccfaf1981cf303c8eef",
+          "spike/rune-cef/Cargo.lock": "f22a311c68cd5c52393f94a7228610a782c5321a5c18dd5836c62e5f74555d2f",
+          "spike/rune-cef/Cargo.toml": "c4477ea41f2230bcc4a08ac5cf032ceaeb846bae2a6410a2f76889dd49768f32",
+          "spike/rune-cef/build.rs": "bedc671dac7a95d40d924d75853dc4c8d6240b71e66dc5ad396b12cf734387ac",
+          "spike/rune-cef/package-rust-browser.py": "e70a073e162992770ed5fb0f9c48ddbc35364fb8a34e17f6f5dc5a69e93181df",
+          "spike/rune-cef/rust-browser-fixture.html": "d703f303036f7b1a206573b05cbd4268ceb3390d70a3c239444d49e94d9d01e6",
+          "spike/rune-cef/src/harbour.rs": "e51f1a33d352d482b067db4129a8a8c6deb7bfe71304c6fbfc399d074119ff41",
+          "spike/rune-cef/src/rust_browser.rs": "cfd464115dcd9d0ff50353fd27751f2c5c4cc4503c58158d815c8bffb67a8c83"
+        }
+      }
+    },
+    {
+      "receipt": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-V10-build.json",
+        "sha256": "895654af0c18fff4d3a6f0b728dd9f58e4d7b8bb0301eb021bac7f8631a36191",
+        "bytes": 9738
+      },
+      "build": {
+        "schema_version": 1,
+        "scope": "internal Swift-free browser slice; not distribution or full app cutover",
+        "app_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app",
+        "bundle_identifier": "com.chesterhillsolutions.crab-rust-browser.crabrustbrowser-v10",
+        "browser_sha256": "7f8f57525e097dc885f08784798824bac3f7aa8440813f4654956d12118486b9",
+        "helpers": {
+          "helper": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app/Contents/Frameworks/CrabRustBrowser Helper.app/Contents/MacOS/CrabRustBrowser Helper",
+            "sha256": "c42249190912423b4d39ec36a8a58ae6aaf41a6c78d3a26f26155c0e74748115"
+          },
+          "renderer": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app/Contents/MacOS/CrabRustBrowser Helper (Renderer)",
+            "sha256": "900fc737d0be67f6c4a1ac1cdc4824af9d92ba21f92379b001d78860262e6ef8"
+          },
+          "gpu": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app/Contents/MacOS/CrabRustBrowser Helper (GPU)",
+            "sha256": "b6403c99d104ec6a2008867c6ff49aa295376a360dcc5ba8acfa11fc13c6de31"
+          },
+          "plugin": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app/Contents/MacOS/CrabRustBrowser Helper (Plugin)",
+            "sha256": "b30b2770d3c9a4e68fc0c21bbd3f66d53cd549a6006c09f59c9ae1ea3dc8937e"
+          },
+          "alerts": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app/Contents/MacOS/CrabRustBrowser Helper (Alerts)",
+            "sha256": "e10c0608f76ec50529759aebc2152b5b1fc63d630f739b1c159371c21ff66097"
+          }
+        },
+        "framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+        "source_framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+        "source_framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+        "framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+        "framework_source_receipt": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9-build.json",
+          "sha256": "1ffa80080390623d05eb8c5d62617d2592052518655d41f96cfe91c5e56c48eb"
+        },
+        "framework_signature_reused": true,
+        "linkage": {
+          "browser": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-rust-browser:\n\t/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.10.17)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)\n\t/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)\n\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (compatibility version 1.0.0, current version 2.0.0)\n\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.0.0)\n\t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia (compatibility version 1.0.0, current version 3385.14.5)\n\t/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 776.2.0)\n\t/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)\n\t/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync (compatibility version 1.0.0, current version 3929.1.5)\n",
+          "helper": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-cef-helper:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+        },
+        "disposable_support": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V10-support",
+        "fixture": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/rust-dialog-fixture.html",
+          "sha256": "4a4adc0a527f95910e4dbfad121a2cd1a6ca29c146e84cf9562b1a54037c0c74"
+        },
+        "framework_embedding": "embedded APFS clone, ad-hoc signed; internal evaluation only",
+        "compile_receipt": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/rust-browser-compile-v10.json",
+          "sha256": "db47b979831ad5e478511d7ce9c7a9077eabb6cd058bdf2da76313885567dc24"
+        },
+        "sources": {
+          "rust/Cargo.lock": "0c25ec11cdcb165512ef4642e5a379b4f8d9aba899bce3f261c7b955682f1b7e",
+          "rust/Cargo.toml": "a939dbff2fbf02ac8acfd3e7b5d08472e36201d5355e31a3ecf663817a5735ce",
+          "rust/crab-cef/Cargo.toml": "e919cff41921ce13b941518bd5cd51c72faed0f3e424bc0cec6a5e428c620288",
+          "rust/crab-cef/src/cef150.rs": "a24cc57e3afe7d19b5537b04649175629c7375f286b72c825f8218442bb17978",
+          "rust/crab-cef/src/cef150_wrapper.h": "f3944026d97686246c6cc739c7cc2aa3f3846dc1c55747ebbd0b7d5f87f2d0b8",
+          "rust/crab-cef/src/helper_main.rs": "5651da13194c9b71caa557a07bbba784d39ec8d8a59560e34a434f7496b869de",
+          "rust/crab-cef/src/lib.rs": "e800ca5573409fe10dd45127bc958c3b50f7e1712ea1b73720a7712099900539",
+          "rust/crab-cef/src/macos_accessibility.rs": "2a8ca48790584ff19b9fd9bd30684f3cccb74a49e45103228ae5c47c2ea86887",
+          "rust/crab-cef/src/macos_application.rs": "cb8da9f41c09249a191ac5d5faa3f44180c5654d8eb46562433c75de7f869545",
+          "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+          "rust/crab-cef/src/runtime.rs": "df8dade26e6277ea952aa0af5fd26e5a8f9d0278c706665d4226c5b230dcf3f1",
+          "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+          "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+          "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+          "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+          "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+          "rust/crab-state/Cargo.toml": "a7a1609023638f38ae60ae5df6e40fc1aa9a17e32e57117feea0b44edc7872fa",
+          "rust/crab-state/src/document.rs": "049b8ce10c460474eb4492d7a8a35773451c475c2330b40b135b1a846112d50f",
+          "rust/crab-state/src/lib.rs": "0a933dfab5ff7db7c74bb2604feb1c35548b78d5e49d93ec969bd8df1e4efc86",
+          "rust/crab-state/src/model.rs": "12b74e5f1cd340011833c9f4089e73821209be8f0179ddc28cacf8f25d71f8b9",
+          "rust/crab-state/src/omnibox.rs": "7c754fb93373856fc7fbd5f41a1adfefbc59d5d33b652441ecbb3080b7e74d22",
+          "rust/crab-state/src/store.rs": "fcee3e989b080059c9fac64a7e0358da9f8a89312580a9e3eba64481344175fe",
+          "rust/crab-state/tests/state_contract.rs": "9fc690b28d4fd4f4283dc2e9b21bb6af502ca5bf442afccfaf1981cf303c8eef",
+          "spike/rune-cef/Cargo.lock": "f22a311c68cd5c52393f94a7228610a782c5321a5c18dd5836c62e5f74555d2f",
+          "spike/rune-cef/Cargo.toml": "c4477ea41f2230bcc4a08ac5cf032ceaeb846bae2a6410a2f76889dd49768f32",
+          "spike/rune-cef/build.rs": "bedc671dac7a95d40d924d75853dc4c8d6240b71e66dc5ad396b12cf734387ac",
+          "spike/rune-cef/package-rust-browser.py": "e70a073e162992770ed5fb0f9c48ddbc35364fb8a34e17f6f5dc5a69e93181df",
+          "spike/rune-cef/rust-browser-fixture.html": "d703f303036f7b1a206573b05cbd4268ceb3390d70a3c239444d49e94d9d01e6",
+          "spike/rune-cef/src/harbour.rs": "e51f1a33d352d482b067db4129a8a8c6deb7bfe71304c6fbfc399d074119ff41",
+          "spike/rune-cef/src/rust_browser.rs": "e53fe952ed246c968640aee1dbc6dd2431d0a1e2717206dcf805626340938038"
+        }
+      }
+    },
+    {
+      "receipt": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-V9-build.json",
+        "sha256": "1ffa80080390623d05eb8c5d62617d2592052518655d41f96cfe91c5e56c48eb",
+        "bytes": 9529
+      },
+      "build": {
+        "schema_version": 1,
+        "scope": "internal Swift-free browser slice; not distribution or full app cutover",
+        "app_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app",
+        "bundle_identifier": "com.chesterhillsolutions.crab-rust-browser.crabrustbrowser-v9",
+        "browser_sha256": "afcac333e68d2b761584d526fe6108a4e4b5c37b18d837a386d7cd63e3fb9997",
+        "helpers": {
+          "helper": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app/Contents/Frameworks/CrabRustBrowser Helper.app/Contents/MacOS/CrabRustBrowser Helper",
+            "sha256": "a4e6bd7867c1b787dad219e1ae38f7b90fe4387cb0ca3096991f4117ab49f762"
+          },
+          "renderer": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app/Contents/MacOS/CrabRustBrowser Helper (Renderer)",
+            "sha256": "0a8c4f539bc2009bd0c29c6720d1e8fbae78c9f41d80cbe6b9c290f1bd3e21cf"
+          },
+          "gpu": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app/Contents/MacOS/CrabRustBrowser Helper (GPU)",
+            "sha256": "96f4cee007caa212d17a124c5c2786d71adbc4b031fbdcf3c379b99f6477b5a2"
+          },
+          "plugin": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app/Contents/MacOS/CrabRustBrowser Helper (Plugin)",
+            "sha256": "c26b27d7f5b9692fc611baf242968812add63d402203c108012dd68de4da0e04"
+          },
+          "alerts": {
+            "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app/Contents/MacOS/CrabRustBrowser Helper (Alerts)",
+            "sha256": "105cd57fbd8ae6f18e5ed660311cc0080419d79288b101555a3d8eade044de2d"
+          }
+        },
+        "framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+        "source_framework": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/extracted/cef_binary_150.0.9+g81b0088+chromium-150.0.7871.46_macosarm64_minimal/Release/Chromium Embedded Framework.framework",
+        "source_framework_binary_sha256": "390c7634be18277566fbc44c9d2dd201507c05a7a4a75b17972fb8a9de38447c",
+        "framework_binary_sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+        "linkage": {
+          "browser": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-rust-browser:\n\t/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.10.17)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)\n\t/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)\n\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (compatibility version 1.0.0, current version 2.0.0)\n\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.0.0)\n\t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia (compatibility version 1.0.0, current version 3385.14.5)\n\t/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 776.2.0)\n\t/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)\n\t/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync (compatibility version 1.0.0, current version 3929.1.5)\n",
+          "helper": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target/debug/crab-cef-helper:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+        },
+        "disposable_support": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-V9-support",
+        "fixture": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/rust-dialog-fixture.html",
+          "sha256": "4a4adc0a527f95910e4dbfad121a2cd1a6ca29c146e84cf9562b1a54037c0c74"
+        },
+        "framework_embedding": "embedded APFS clone, ad-hoc signed; internal evaluation only",
+        "compile_receipt": {
+          "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/rust-browser-compile-v9.json",
+          "sha256": "a2a9b857cb71e84e4864fa30e334ae19bd07e96ac777e9d510bb200ee3349196"
+        },
+        "sources": {
+          "rust/Cargo.lock": "0c25ec11cdcb165512ef4642e5a379b4f8d9aba899bce3f261c7b955682f1b7e",
+          "rust/Cargo.toml": "a939dbff2fbf02ac8acfd3e7b5d08472e36201d5355e31a3ecf663817a5735ce",
+          "rust/crab-cef/Cargo.toml": "e919cff41921ce13b941518bd5cd51c72faed0f3e424bc0cec6a5e428c620288",
+          "rust/crab-cef/src/cef150.rs": "a24cc57e3afe7d19b5537b04649175629c7375f286b72c825f8218442bb17978",
+          "rust/crab-cef/src/cef150_wrapper.h": "f3944026d97686246c6cc739c7cc2aa3f3846dc1c55747ebbd0b7d5f87f2d0b8",
+          "rust/crab-cef/src/helper_main.rs": "5651da13194c9b71caa557a07bbba784d39ec8d8a59560e34a434f7496b869de",
+          "rust/crab-cef/src/lib.rs": "e800ca5573409fe10dd45127bc958c3b50f7e1712ea1b73720a7712099900539",
+          "rust/crab-cef/src/macos_accessibility.rs": "2a8ca48790584ff19b9fd9bd30684f3cccb74a49e45103228ae5c47c2ea86887",
+          "rust/crab-cef/src/macos_application.rs": "2205c3e136d1dc0c3ed431d8f33d133e696de3c9b2d6ef7c3e17d61c96c9491d",
+          "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+          "rust/crab-cef/src/runtime.rs": "197a8dbc7274e8f586192ed061c0676fca1920509e1ba0eae555897bbeac5d15",
+          "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+          "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+          "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+          "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+          "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+          "rust/crab-state/Cargo.toml": "a7a1609023638f38ae60ae5df6e40fc1aa9a17e32e57117feea0b44edc7872fa",
+          "rust/crab-state/src/document.rs": "049b8ce10c460474eb4492d7a8a35773451c475c2330b40b135b1a846112d50f",
+          "rust/crab-state/src/lib.rs": "0a933dfab5ff7db7c74bb2604feb1c35548b78d5e49d93ec969bd8df1e4efc86",
+          "rust/crab-state/src/model.rs": "12b74e5f1cd340011833c9f4089e73821209be8f0179ddc28cacf8f25d71f8b9",
+          "rust/crab-state/src/omnibox.rs": "7c754fb93373856fc7fbd5f41a1adfefbc59d5d33b652441ecbb3080b7e74d22",
+          "rust/crab-state/src/store.rs": "fcee3e989b080059c9fac64a7e0358da9f8a89312580a9e3eba64481344175fe",
+          "rust/crab-state/tests/state_contract.rs": "9fc690b28d4fd4f4283dc2e9b21bb6af502ca5bf442afccfaf1981cf303c8eef",
+          "spike/rune-cef/Cargo.lock": "f22a311c68cd5c52393f94a7228610a782c5321a5c18dd5836c62e5f74555d2f",
+          "spike/rune-cef/Cargo.toml": "c4477ea41f2230bcc4a08ac5cf032ceaeb846bae2a6410a2f76889dd49768f32",
+          "spike/rune-cef/build.rs": "bedc671dac7a95d40d924d75853dc4c8d6240b71e66dc5ad396b12cf734387ac",
+          "spike/rune-cef/package-rust-browser.py": "86904d7651bcfdee78acf5276e973a0a64a3b280cffa0110de4fd85dd8bde52d",
+          "spike/rune-cef/rust-browser-fixture.html": "d703f303036f7b1a206573b05cbd4268ceb3390d70a3c239444d49e94d9d01e6",
+          "spike/rune-cef/src/harbour.rs": "e51f1a33d352d482b067db4129a8a8c6deb7bfe71304c6fbfc399d074119ff41",
+          "spike/rune-cef/src/rust_browser.rs": "b189566c86ac5591975aabac7fe7b2c7edd772ca081336ffd6b7db355d9dbd4d"
+        }
+      }
+    }
+  ],
+  "signed_binary_linkage": {
+    "browser": {
+      "binary": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/MacOS/CrabRustBrowser",
+        "sha256": "9fbcecf2aa7b894b227759e565d2a560357dcf5867cb0a062a6f2d401d542596",
+        "bytes": 108086992
+      },
+      "linkage": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/crab-agent-link-mhet_7ue/browser:\n\t/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.10.17)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)\n\t/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)\n\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.1.6)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (compatibility version 1.0.0, current version 2.0.0)\n\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.0.0)\n\t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia (compatibility version 1.0.0, current version 3385.14.5)\n\t/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 776.2.0)\n\t/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 383.1.0)\n\t/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync (compatibility version 1.0.0, current version 3929.1.5)\n"
+    },
+    "helper": {
+      "binary": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper.app/Contents/MacOS/CrabRustBrowser Helper",
+        "sha256": "eab9dc997a36118b24b1ca51d3afd319b34af4d805ad8c83a2f889b9289461fa",
+        "bytes": 678336
+      },
+      "linkage": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/crab-agent-link-mhet_7ue/helper:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+    },
+    "renderer": {
+      "binary": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app/Contents/MacOS/CrabRustBrowser Helper (Renderer)",
+        "sha256": "a1f1daca6908144e299ed56be7774629a389c705861848833248712a61cd473d",
+        "bytes": 678336
+      },
+      "linkage": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/crab-agent-link-mhet_7ue/renderer:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+    },
+    "gpu": {
+      "binary": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app/Contents/MacOS/CrabRustBrowser Helper (GPU)",
+        "sha256": "72cc54c90502a0b3984f67b2334dcd74c00af313b16c14bf93e3eafc88e8604b",
+        "bytes": 678336
+      },
+      "linkage": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/crab-agent-link-mhet_7ue/gpu:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+    },
+    "plugin": {
+      "binary": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app/Contents/MacOS/CrabRustBrowser Helper (Plugin)",
+        "sha256": "6b17fd8db46fad630f8da4643356cc2fa805fcf782fcad0f7d3e67a83d865c4e",
+        "bytes": 678336
+      },
+      "linkage": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/crab-agent-link-mhet_7ue/plugin:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+    },
+    "alerts": {
+      "binary": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app/Contents/MacOS/CrabRustBrowser Helper (Alerts)",
+        "sha256": "77c422c24c2425429b7cee666ca9afcec3021766d00677717f1b4d9f12827f3d",
+        "bytes": 678336
+      },
+      "linkage": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/crab-agent-link-mhet_7ue/alerts:\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.20.133)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.1.8)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.1.8)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)\n"
+    },
+    "cef": {
+      "binary": {
+        "path": "spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework",
+        "sha256": "f2a3cb12c9d021fe45cc5f987d2e666335a682a95ec4d8510f26d31095c387e1",
+        "bytes": 218741200
+      },
+      "linkage": "/var/folders/f3/n5tk3w792px0vctvqjytc6t00000gn/T/crab-agent-link-mhet_7ue/cef:\n\t@executable_path/../Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework (compatibility version 1500.0.9, current version 1500.0.9)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 4040.1.255)\n\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)\n\t/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 1957.0.0)\n\t/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 876.0.0)\n\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 4040.1.255)\n\t/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 61901.0.87)\n\t/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices (compatibility version 1.0.0, current version 66.0.0)\n\t/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices (compatibility version 1.0.0, current version 1226.0.0)\n\t/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork (compatibility version 1.0.0, current version 3860.100.1)\n\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2685.10.108)\n\t/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)\n\t/System/Library/Frameworks/OpenDirectory.framework/Versions/A/OpenDirectory (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CryptoTokenKit.framework/Versions/A/CryptoTokenKit (compatibility version 0.0.0, current version 805.0.21)\n\t/System/Library/Frameworks/LocalAuthentication.framework/Versions/A/LocalAuthentication (compatibility version 1.0.0, current version 2005.0.61)\n\t/System/Library/Frameworks/Network.framework/Versions/A/Network (compatibility version 1.0.0, current version 5569.1.3)\n\t/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration (compatibility version 1.0.0, current version 1385.0.7)\n\t/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers (compatibility version 1.0.0, current version 709.0.0)\n\t/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 706.46.5)\n\t/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (compatibility version 1.0.0, current version 2.0.0)\n\t/System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia (compatibility version 1.0.0, current version 3255.79.5)\n\t/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1193.18.35)\n\t/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage (compatibility version 1.0.1, current version 7.0.0)\n\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 370.63.1)\n\t/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox (compatibility version 1.0.0, current version 1000.0.0)\n\t/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Quartz.framework/Versions/A/Quartz (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa (compatibility version 1.0.0, current version 24.0.0)\n\t/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)\n\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)\n\t/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox (compatibility version 1.0.0, current version 3255.79.5)\n\t/System/Library/Frameworks/CoreMediaIO.framework/Versions/A/CoreMediaIO (compatibility version 0.0.0, current version 0.0.0)\n\t/System/Library/Frameworks/Accessibility.framework/Versions/A/Accessibility (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit (compatibility version 1.0.0, current version 172.3.0)\n\t/System/Library/Frameworks/CoreBluetooth.framework/Versions/A/CoreBluetooth (compatibility version 1.0.0, current version 190.51.0)\n\t/System/Library/Frameworks/IOBluetooth.framework/Versions/A/IOBluetooth (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreMIDI.framework/Versions/A/CoreMIDI (compatibility version 1.0.0, current version 69.0.0)\n\t/System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility (compatibility version 1.0.0, current version 62.0.0)\n\t/System/Library/Frameworks/SecurityInterface.framework/Versions/A/SecurityInterface (compatibility version 1.0.0, current version 55210.0.2)\n\t/System/Library/Frameworks/MediaPlayer.framework/Versions/A/MediaPlayer (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/AuthenticationServices.framework/Versions/A/AuthenticationServices (compatibility version 1.0.0, current version 622.1.22)\n\t/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/SafariServices.framework/Versions/A/SafariServices (compatibility version 535.0.0, current version 622.1.22)\n\t/System/Library/Frameworks/UserNotifications.framework/Versions/A/UserNotifications (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreHaptics.framework/Versions/A/CoreHaptics (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/GameController.framework/Versions/A/GameController (compatibility version 1.0.0, current version 13.0.39)\n\t/System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback (compatibility version 1.0.0, current version 1.0.2)\n\t/System/Library/Frameworks/CoreWLAN.framework/Versions/A/CoreWLAN (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/CoreLocation.framework/Versions/A/CoreLocation (compatibility version 1.0.0, current version 3056.0.25)\n\t/System/Library/Frameworks/Vision.framework/Versions/A/Vision (compatibility version 1.0.0, current version 9.0.34)\n\t/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML (compatibility version 1.0.0, current version 1.0.0)\n\t/System/Library/Frameworks/ServiceManagement.framework/Versions/A/ServiceManagement (compatibility version 1.0.0, current version 3089.0.11)\n\t/System/Library/Frameworks/LocalAuthenticationEmbeddedUI.framework/Versions/A/LocalAuthenticationEmbeddedUI (compatibility version 1.0.0, current version 2005.0.61)\n\t/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit (compatibility version 1.0.0, current version 1.0.0, weak)\n\t/usr/lib/libcups.2.dylib (compatibility version 2.0.0, current version 2.14.0)\n\t/usr/lib/libbsm.0.dylib (compatibility version 1.0.0, current version 1.0.0)\n\t/usr/lib/libpmenergy.dylib (compatibility version 1.0.0, current version 2.0.0)\n\t/usr/lib/libpmsample.dylib (compatibility version 1.0.0, current version 2.0.0)\n\t/usr/lib/libresolv.9.dylib (compatibility version 1.0.0, current version 1.0.0)\n\t/usr/lib/libsandbox.1.dylib (compatibility version 1.0.0, current version 1.0.0)\n\t/usr/lib/libbz2.1.0.dylib (compatibility version 1.0.0, current version 1.0.8)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)\n"
+    }
+  },
+  "deep_strict_signature": "--prepared:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper.app\n--prepared:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app\n--validated:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper.app\n--validated:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (GPU).app\n--prepared:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app\n--prepared:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app\n--prepared:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app\n--validated:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Renderer).app\n--validated:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Alerts).app\n--validated:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/CrabRustBrowser Helper (Plugin).app\n--prepared:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/Chromium Embedded Framework.framework\n--validated:/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app/Contents/Frameworks/Chromium Embedded Framework.framework\n/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app: valid on disk\n/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/CrabRustBrowser-Agent-V13.app: satisfies its Designated Requirement\n",
+  "automated": {
+    "workspace_tests": 86,
+    "breakdown": {
+      "agent_authority": 8,
+      "agent_reads": 4,
+      "agent_wire": 4,
+      "agent_endpoint": 5,
+      "cef": 25,
+      "protocol": 12,
+      "state": 28
+    },
+    "consumer_tests": 10,
+    "total": 96,
+    "nested_child_store_lock_probe_not_double_counted": true,
+    "workspace_all_features_all_targets_check": "pass",
+    "workspace_fmt": "pass",
+    "consumer_targeted_rustfmt": "pass",
+    "consumer_build_and_tests": "pass",
+    "catalog_generator_check": "pass; all69 schemas parse as JSON objects",
+    "git_diff_check": "pass",
+    "socket_test_environment": "filesystem sandbox refuses AF_UNIX bind; scoped local socket tests passed with sandbox escalation",
+    "swift_regression": "prior2373-test receipt retained, no Swift source changes this batch; not rerun"
+  },
+  "implemented_tools": [
+    "list_windows",
+    "list_spaces",
+    "list_tabs",
+    "get_tab",
+    "get_active_context",
+    "list_profiles",
+    "capabilities"
+  ],
+  "wire": {
+    "catalogue_count": 69,
+    "default_catalogue": "complete existing source-ordered tool catalogue",
+    "supported_revisions": [
+      "2024-11-05",
+      "2025-03-26",
+      "2025-06-18",
+      "2025-11-25"
+    ],
+    "known_unimplemented_read": "state_unavailable rather than fabricated data",
+    "acting_and_page_text": "denied by immutable singleton read:sidebar grant",
+    "typed_errors_and_size_backstop": "unknown tool isError, reply_too_large, current metadata and structured success covered by real local Unix-socket tests"
+  },
+  "live": {
+    "v12": {
+      "receipt": {
+        "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-live-read.json",
+        "sha256": "20973eabc21c67dd1ba5a0f2ecbfc6884bb6392d1a7bbe9cc87a830a1cb62c6d",
+        "bytes": 105387
+      },
+      "actual_cef_reads": true,
+      "connected_native_input": {
+        "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-connected-native-input.ax.txt",
+        "sha256": "bf36f25da0828fde46c1a96b810b90f9c0fdb38045559c8fb6b04cb88aacb14a",
+        "bytes": 2980
+      },
+      "disconnected_native_input_and_draft_retained": {
+        "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-disconnected-native-input.ax.txt",
+        "sha256": "ed11763c375d3c822c1df99a182501e86cd98d7ad7bf5675de85f42c35eb7450",
+        "bytes": 2959
+      },
+      "clean_shutdown": true,
+      "owned_processes_after_quit": [],
+      "discovery_socket_private_directory_removed": true
+    },
+    "v13": {
+      "receipt": {
+        "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-live-read.json",
+        "sha256": "6ce0b79680d3fb5a9719f698633792a3271082f22946a950d1f000988d8e714e",
+        "bytes": 105387
+      },
+      "actual_cef_reads": true,
+      "correct_agent_space_label": true,
+      "connected_native_input": {
+        "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-connected.ax.txt",
+        "sha256": "7c5bd3b4e971b87678d4660a097806c7d9c302bb486d4d42ed9a623bb0d4e34c",
+        "bytes": 2898
+      },
+      "disconnected_native_input_and_draft_retained": {
+        "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-final-preview.ax.txt",
+        "sha256": "0ae90ad74d1043bb43a0d61e5e57e168558382b1f049ee7497d988313f3de49e",
+        "bytes": 2875
+      },
+      "screenshot": {
+        "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-final-preview.jpg",
+        "sha256": "79188d474a818dbf63b6a8e738de449126ff3f7c6790bb95bf88b2fdefda5648",
+        "bytes": 312826
+      },
+      "left_open": true,
+      "live_clients_at_final_screenshot": 0,
+      "shutdown_exercised_on_this_bundle": false
+    },
+    "source_difference_v12_to_v13": [
+      "spike/rune-cef/src/rust_browser.rs"
+    ],
+    "difference_meaning": "Only consumer sidebar label changed from hard-coded Personal to actual active-space title. All Rust workspace/backend/CEF sources are identical. V12 actual shutdown is retained with exact artifact provenance; V13 remains open."
+  },
+  "authority": {
+    "grant": "transport-owned singleton read:sidebar; no caller-supplied grant/session identity",
+    "profile": "actual nonprivate agent profile pf_rust_agent_preview, separate disposable CEF cache; never fall back to personal profile",
+    "reads": "main-thread model/profile resolution and CEF callback/host observations, no second workspace owner and no CEF pointer passed to workers",
+    "audit": "mode0600 JSONL; exact Swift domain-separated sorted-argument SHA256; known targets clear, unknown values field-separated digests; raw arguments/page URLs/titles absent",
+    "endpoint": "opt-in, local Unix only; random private directory0700, socket/discovery0600, max4 clients,64KiB inbound line, finite timeouts/deadlines; cancellation rechecked before dispatch/reply",
+    "lifecycle": "disconnect invalidates queued/computed reads, removes connection state and preserves browser tabs; endpoint shutdown removes its own credential files"
+  },
+  "fixed_iterations": [
+    "Source catalog extractor initially retained Swift raw interpolation, producing8 invalid input schemas; generator now expands actual constant and validates all69 JSON objects",
+    "BSD accepted sockets inherited O_NONBLOCK, truncating catalogue under backpressure; accepted sockets now use bounded blocking client I/O, covered by full catalogue roundtrip",
+    "Unknown tool, revision metadata and oversized reply handling corrected to source wire semantics; regression tests pass",
+    "V12 live sidebar displayed hard-coded Personal for its agent space; V13 binds label to actual active-space title and live AX confirms Agent preview"
+  ],
+  "limits": [
+    "First provider is embedded in Rust app process; no separate crab-agentd, production discovery, HTTP/SSE, CLI/proxy or supervision cutover",
+    "Only the7 listed tools execute. Catalogue compatibility names do not mean all69 backends exist",
+    "Page-text/DOM/AX content reads, own-tab actions, approvals/shared leases/cooperation/journal and full agent session parity remain open",
+    "unresponsive:false means no DOM read-timeout has been recorded; no DOM timeout probe or health guarantee",
+    "This agent preview is session-only; V11 disposable v7 persistence remains a separate accepted slice; no real profiles or production storage takeover",
+    "Send, Snip, Find and remaining native/store/terminal families, full IME/VoiceOver, release packaging and removal of Swift remain open",
+    "V13 is intentionally open; no V13 zero-process shutdown claim. V12 uses identical Rust backend/CEF sources and has explicit actual clean-exit evidence",
+    "No ledger promotion:75cases0Pass44Partial31Notrun; AUTH-05 remains Notrun under its existing exception",
+    "Internal ad-hoc signing/mock keychain only; no production/default switch or performance acceptance"
+  ],
+  "evidence_files": [
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/browser-build-v13.log",
+      "sha256": "7af8b7b9d52448b97c57409ab19f0cfd5daf4328d0df5c710fc4d5fe5c1b4f0a",
+      "bytes": 6830
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/consumer-format-check.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/consumer-tests.log",
+      "sha256": "311dbb8237a084af862e874b466fb608ed4b9ed8f8b975e993767ad02e44a5dc",
+      "bytes": 6791
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/helper-build-v13.log",
+      "sha256": "47d1ebe904a90b00c5b9e4f31a52db52e92ee8caeaa47e1a29a4a65b6baf0c9d",
+      "bytes": 60
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/package-v13.log",
+      "sha256": "c3af3d4f44efed0c9fc224703e5993c6da5b7b1344c4dc00069e847739b0f8d6",
+      "bytes": 1094
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-audit.jsonl",
+      "sha256": "dcb45517d88c4c568be4c63533922eaeee0a25bcea5a72ecc0b82ee21e7af5e0",
+      "bytes": 4447
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-cleanup.json",
+      "sha256": "31b9c380d4bc0b361e8ba9e0c6aa0f553c7f29e51605af5b240746c49eeba051",
+      "bytes": 95
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-connected-native-input.ax.txt",
+      "sha256": "bf36f25da0828fde46c1a96b810b90f9c0fdb38045559c8fb6b04cb88aacb14a",
+      "bytes": 2980
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-connected-native-input.jpg",
+      "sha256": "5d1c7707ba48c8c68d58bd5250b1309e6eb8077edb6053cfc52893fb416d7a99",
+      "bytes": 315425
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-disconnected-native-input.ax.txt",
+      "sha256": "ed11763c375d3c822c1df99a182501e86cd98d7ad7bf5675de85f42c35eb7450",
+      "bytes": 2959
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-disconnected-native-input.jpg",
+      "sha256": "dc1aba9f249f1701daf8ab3ab1f4c7acfb14e370544667ccd98f4b2a23b16931",
+      "bytes": 323238
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-live-read.json",
+      "sha256": "20973eabc21c67dd1ba5a0f2ecbfc6884bb6392d1a7bbe9cc87a830a1cb62c6d",
+      "bytes": 105387
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-processes-after-quit.json",
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "bytes": 3
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v12-quit.log",
+      "sha256": "3425d382bd200abea8fb8628b9651f66212a21d3b6adfd116e9a5bd53739aeb5",
+      "bytes": 4906
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-audit.jsonl",
+      "sha256": "9100a4817631d247792516e12c7a45d1c0017713cae19d04e8b7b479024445db",
+      "bytes": 4447
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-connected.ax.txt",
+      "sha256": "7c5bd3b4e971b87678d4660a097806c7d9c302bb486d4d42ed9a623bb0d4e34c",
+      "bytes": 2898
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-connected.jpg",
+      "sha256": "779c775232cbb0fddf89f6147261c3e04cc59f54f5cea96475757f5e0935b713",
+      "bytes": 304399
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-final-preview.ax.txt",
+      "sha256": "0ae90ad74d1043bb43a0d61e5e57e168558382b1f049ee7497d988313f3de49e",
+      "bytes": 2875
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-final-preview.jpg",
+      "sha256": "79188d474a818dbf63b6a8e738de449126ff3f7c6790bb95bf88b2fdefda5648",
+      "bytes": 312826
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-final-runtime.log",
+      "sha256": "30fb984fd57acbd4e5af7d41cb42ebbd5c7658f9e9f3e747374e27585fe20165",
+      "bytes": 3996
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-live-read.json",
+      "sha256": "6ce0b79680d3fb5a9719f698633792a3271082f22946a950d1f000988d8e714e",
+      "bytes": 105387
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/v13-signature.log",
+      "sha256": "17e388ef3d7baf5d0d357b0b59608cff964e3b9096994d60cb6a7ed0f689bc44",
+      "bytes": 2121
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/workspace-all-targets-check.log",
+      "sha256": "f3a02cd53ad30a70c84da168623327b3da3d500102cf452110dcbbd9f0e9dd0a",
+      "bytes": 232
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/workspace-format-check.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    {
+      "path": "spike/rune-cef/.cache/rust-agent-evidence/workspace-tests.log",
+      "sha256": "6b241e0175fafa104bcb1c92c4cd5e97dce9943958c395c7ef35f95411f96a2e",
+      "bytes": 14181
+    }
+  ]
+}

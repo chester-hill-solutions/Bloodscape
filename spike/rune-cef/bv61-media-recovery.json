@@ -1,0 +1,464 @@
+{
+  "schema": 1,
+  "batch": "BV-61",
+  "tested_at": "2026-11-12T18:50:18.667906+00:00",
+  "scope": "Native attachment and top-level media recovery after user-reported microphone access",
+  "status": "bounded_reproduction_cleared",
+  "native_attachment_passed": true,
+  "native_attachment_seconds": 0.065204,
+  "native_probe_result": {
+    "run": "bv61-after-user-reported-mic-access",
+    "timeout_seconds": 15,
+    "timed_out": false,
+    "exit_code": 0,
+    "duration_seconds": 4.916823041974567,
+    "stdout": "{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"initialize_mode\":\"early\"}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"default-input-device\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443547.841356}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"default-input-device\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.135122,\"monotonic_time\":443547.976478}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"find-hal-output\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443547.976491}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"find-hal-output\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":4.647082,\"monotonic_time\":443552.623573}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"instance-new\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.623586}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"instance-new\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.023399,\"monotonic_time\":443552.646985}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"initial-initialize\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.647002}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"initial-initialize\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.022943,\"monotonic_time\":443552.669946}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"enable-input\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.669953}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"enable-input\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.000130,\"monotonic_time\":443552.670083}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"disable-output\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.670089}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"disable-output\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.000339,\"monotonic_time\":443552.670428}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"set-current-device\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.670435}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"set-current-device\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.065204,\"monotonic_time\":443552.735639}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"final-initialize\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.735650}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"final-initialize\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.000003,\"monotonic_time\":443552.735653}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"unit-uninitialize\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.735654}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"unit-uninitialize\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.000036,\"monotonic_time\":443552.735690}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"instance-dispose\",\"phase\":\"before\",\"status\":0,\"elapsed_seconds\":0.000000,\"monotonic_time\":443552.735692}\n{\"event\":\"AUDIO_UNIT_ATTACH_PROBE\",\"operation\":\"instance-dispose\",\"phase\":\"after\",\"status\":0,\"elapsed_seconds\":0.002090,\"monotonic_time\":443552.737782}\n",
+    "stderr": ""
+  },
+  "runs": {
+    "synthetic": {
+      "checker_report": {
+        "harness_validated": true,
+        "expected_host": "rune",
+        "observer_recorded_log_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-window.log",
+        "archived_source_log_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv61-synthetic-source.log",
+        "observed_runtime_count": 1,
+        "observed_provenance_count": 1,
+        "source_log_sha256": "80f199491b281f8226b18557f09a42fdb644ececcab38b7a79390f4ca0468170",
+        "observations_sha256": "4d0e511ccbb29ce443337144cf14bfb65ffd32311aceb807415698967aeb5eca",
+        "manifest_sha256": "fd64013cce098382c4eb3622dea775b84e7a5fd76ba1524d0609da0d0ed84d9a",
+        "observer_sha256": "965711e2251ae95e9f19e4b169741aa12d8a8041176b3ecfc53a8bd4a1a95c73",
+        "observer_source_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv61-observer-source.py",
+        "provenance_summary": {
+          "payload_sha256": "d7106ab17466f503e11effd6d5976b240766a6994853b919ce7e8a5b9556d31a",
+          "parse_error": null,
+          "schema": 1,
+          "source_sha256": "0ace9bd65668cf49d719aea933d95811d327b7027bac9ef3ebdd8e03e66dd441",
+          "binary_sha256": "c22f72a24788559bcbc345c1b3fcc5a06f07c78fbc984d2e133b92a08f9fc661",
+          "build_binary_sha256": "48cd5ae09b0fe9e6947eebbe1426f81e43ba9dd2161475c1d3f47f32676e3360",
+          "native_library_sha256": "0f60e041a1552d3a4c02e7cfdb6930bfebc66a75b8e14171c94095c036cbdfc6",
+          "native_library_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/cef-host/.build/arm64-apple-macosx/debug/libCrabRuneCEF.dylib",
+          "source_file_count": 364,
+          "runtime_source_file_count": 18
+        },
+        "configuration": {
+          "synthetic_media": true,
+          "auto_grant": false
+        },
+        "requests": [
+          {
+            "request_id": "46E5B30B-6D1E-43D3-99C9-67968BBB77C3",
+            "document_id": "a7da1de4-557a-48cd-952c-f929d8b93e0c",
+            "sequence": 1,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 29.717831499991007,
+            "result_to_stop_seconds": 20.87199541699374
+          },
+          {
+            "request_id": "161E2987-6043-422D-87E6-5A723E2587CC",
+            "document_id": "a7da1de4-557a-48cd-952c-f929d8b93e0c",
+            "sequence": 2,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 11.59927541698562,
+            "result_to_stop_seconds": 18.61037870805012
+          },
+          {
+            "request_id": "205E44A0-6B59-4799-A8CF-07F20682ADEC",
+            "document_id": "a7da1de4-557a-48cd-952c-f929d8b93e0c",
+            "sequence": 3,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 19.908212209003977,
+            "result_to_stop_seconds": 8.149677250010427
+          }
+        ],
+        "all_media_requests_complete": true,
+        "explicit_stall_classified": false,
+        "clean_shutdown_and_zero_audits": true,
+        "timing_precision_seconds_approx": 0.1,
+        "performance_passed": false,
+        "real_device_capture_verified": false,
+        "full_media_startup_gate_passed": false
+      },
+      "original_promise_results": [
+        {
+          "kind": "camera",
+          "sequence": 1,
+          "outcome": "success",
+          "track_counts": {
+            "audio": {
+              "ended": 0,
+              "live": 0
+            },
+            "video": {
+              "ended": 0,
+              "live": 1
+            }
+          },
+          "observed_allow_to_result_seconds": 0.5258049170370214
+        },
+        {
+          "kind": "microphone",
+          "sequence": 2,
+          "outcome": "success",
+          "track_counts": {
+            "audio": {
+              "ended": 0,
+              "live": 1
+            },
+            "video": {
+              "ended": 0,
+              "live": 0
+            }
+          },
+          "observed_allow_to_result_seconds": 2.3756432499503717
+        },
+        {
+          "kind": "camera+microphone",
+          "sequence": 3,
+          "outcome": "success",
+          "track_counts": {
+            "audio": {
+              "ended": 0,
+              "live": 1
+            },
+            "video": {
+              "ended": 0,
+              "live": 1
+            }
+          },
+          "observed_allow_to_result_seconds": 0.5201120419660583
+        }
+      ],
+      "main_app_authorization_metadata": [
+        {
+          "camera": "not-determined",
+          "microphone": "not-determined",
+          "monotonic_time": 443604.14441633335,
+          "synthetic_media": true
+        },
+        {
+          "browser_id": 1,
+          "camera": "not-determined",
+          "microphone": "not-determined",
+          "monotonic_time": 443716.1511969167,
+          "owner_id": 1,
+          "profile_id": "D35CB530-7B13-4DEE-BA4A-B5240EE161CA",
+          "slot": "left",
+          "synthetic_media": true,
+          "tab_id": 1
+        },
+        {
+          "browser_id": 1,
+          "camera": "not-determined",
+          "microphone": "not-determined",
+          "monotonic_time": 443756.65442645835,
+          "owner_id": 1,
+          "profile_id": "D35CB530-7B13-4DEE-BA4A-B5240EE161CA",
+          "slot": "left",
+          "synthetic_media": true,
+          "tab_id": 1
+        },
+        {
+          "browser_id": 1,
+          "camera": "not-determined",
+          "microphone": "not-determined",
+          "monotonic_time": 443814.29263525,
+          "owner_id": 1,
+          "profile_id": "D35CB530-7B13-4DEE-BA4A-B5240EE161CA",
+          "slot": "left",
+          "synthetic_media": true,
+          "tab_id": 1
+        }
+      ],
+      "non_synthetic_original_stream_creation_and_stop_passed": false,
+      "limitation": "This is bounded track creation/Stop evidence. Generic checker real_device_capture_verified and full_media_startup_gate_passed flags remain false; no recordings, content inspection, enumeration or full hardware/device matrix."
+    },
+    "device": {
+      "checker_report": {
+        "harness_validated": true,
+        "expected_host": "rune",
+        "observer_recorded_log_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-window.log",
+        "archived_source_log_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv61-device-source.log",
+        "observed_runtime_count": 1,
+        "observed_provenance_count": 1,
+        "source_log_sha256": "f1b20b5790a09e3659c1af40d075986e72bc7cb798876e627e363ded4f075034",
+        "observations_sha256": "c334b0279deaca52e2a6ca4c2523ce9eda278d6c19f10a48a7031e5202b81453",
+        "manifest_sha256": "7656fe6de72b84685212450edf73205975b805da22bdc0e24b22ef110737f46d",
+        "observer_sha256": "965711e2251ae95e9f19e4b169741aa12d8a8041176b3ecfc53a8bd4a1a95c73",
+        "observer_source_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv61-observer-source.py",
+        "provenance_summary": {
+          "payload_sha256": "106ded2e18c4bb900ca75a223843d13ef21b6f67410d463e0def6ecf5bef886f",
+          "parse_error": null,
+          "schema": 1,
+          "source_sha256": "0ace9bd65668cf49d719aea933d95811d327b7027bac9ef3ebdd8e03e66dd441",
+          "binary_sha256": "c8f5783b770adcd98320c24c3363270e491148eb7d630e1ce65056742e9f5f22",
+          "build_binary_sha256": "48cd5ae09b0fe9e6947eebbe1426f81e43ba9dd2161475c1d3f47f32676e3360",
+          "native_library_sha256": "0f60e041a1552d3a4c02e7cfdb6930bfebc66a75b8e14171c94095c036cbdfc6",
+          "native_library_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/cef-host/.build/arm64-apple-macosx/debug/libCrabRuneCEF.dylib",
+          "source_file_count": 364,
+          "runtime_source_file_count": 18
+        },
+        "configuration": {
+          "synthetic_media": false,
+          "auto_grant": false
+        },
+        "requests": [
+          {
+            "request_id": "2D407B0D-A5CC-411B-B765-7F2D37D678A0",
+            "document_id": "6d8ca566-87b8-4396-8eae-fb277ea16502",
+            "sequence": 1,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 25.99569212499773,
+            "result_to_stop_seconds": 28.067610041005537
+          },
+          {
+            "request_id": "5D96B2F7-3E48-449A-B8E4-7258131520D6",
+            "document_id": "6d8ca566-87b8-4396-8eae-fb277ea16502",
+            "sequence": 2,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 20.51952416700078,
+            "result_to_stop_seconds": 9.344271082954947
+          },
+          {
+            "request_id": "8A5D32B3-3ECC-48F6-AE84-376DD21D1104",
+            "document_id": "6d8ca566-87b8-4396-8eae-fb277ea16502",
+            "sequence": 3,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 13.422591042006388,
+            "result_to_stop_seconds": 20.136026624997612
+          }
+        ],
+        "all_media_requests_complete": true,
+        "explicit_stall_classified": false,
+        "clean_shutdown_and_zero_audits": true,
+        "timing_precision_seconds_approx": 0.1,
+        "performance_passed": false,
+        "real_device_capture_verified": false,
+        "full_media_startup_gate_passed": false
+      },
+      "original_promise_results": [
+        {
+          "kind": "camera",
+          "sequence": 1,
+          "outcome": "success",
+          "track_counts": {
+            "audio": {
+              "ended": 0,
+              "live": 0
+            },
+            "video": {
+              "ended": 0,
+              "live": 1
+            }
+          },
+          "observed_allow_to_result_seconds": 1.1502206249861047
+        },
+        {
+          "kind": "microphone",
+          "sequence": 2,
+          "outcome": "success",
+          "track_counts": {
+            "audio": {
+              "ended": 0,
+              "live": 1
+            },
+            "video": {
+              "ended": 0,
+              "live": 0
+            }
+          },
+          "observed_allow_to_result_seconds": 0.4241120000369847
+        },
+        {
+          "kind": "camera+microphone",
+          "sequence": 3,
+          "outcome": "success",
+          "track_counts": {
+            "audio": {
+              "ended": 0,
+              "live": 1
+            },
+            "video": {
+              "ended": 0,
+              "live": 1
+            }
+          },
+          "observed_allow_to_result_seconds": 1.0487172499997541
+        }
+      ],
+      "main_app_authorization_metadata": [
+        {
+          "camera": "authorized",
+          "microphone": "not-determined",
+          "monotonic_time": 443932.4848841667,
+          "synthetic_media": false
+        },
+        {
+          "browser_id": 1,
+          "camera": "authorized",
+          "microphone": "not-determined",
+          "monotonic_time": 444004.9429546667,
+          "owner_id": 1,
+          "profile_id": "BF63FB17-52D8-4C3D-AFE6-903AB49C0146",
+          "slot": "left",
+          "synthetic_media": false,
+          "tab_id": 1
+        },
+        {
+          "browser_id": 1,
+          "camera": "authorized",
+          "microphone": "not-determined",
+          "monotonic_time": 444058.67944808333,
+          "owner_id": 1,
+          "profile_id": "BF63FB17-52D8-4C3D-AFE6-903AB49C0146",
+          "slot": "left",
+          "synthetic_media": false,
+          "tab_id": 1
+        },
+        {
+          "browser_id": 1,
+          "camera": "authorized",
+          "microphone": "not-determined",
+          "monotonic_time": 444086.81159145833,
+          "owner_id": 1,
+          "profile_id": "BF63FB17-52D8-4C3D-AFE6-903AB49C0146",
+          "slot": "left",
+          "synthetic_media": false,
+          "tab_id": 1
+        }
+      ],
+      "non_synthetic_original_stream_creation_and_stop_passed": true,
+      "limitation": "This is bounded track creation/Stop evidence. Generic checker real_device_capture_verified and full_media_startup_gate_passed flags remain false; no recordings, content inspection, enumeration or full hardware/device matrix."
+    }
+  },
+  "checker_correction": {
+    "reason": "A native inactive callback can arrive after trusted Stop but before the renderer Stop console message.",
+    "contract": "Require exact owner/tab/slot/browser/epoch/profile active state between Allow and trusted Stop; inactive after trusted Stop and before next request/quit/frame lifecycle boundary. Retain one exact original page Stop result and ended-kind counts.",
+    "focused_regression_tests": 7,
+    "historical_stall_replay": {
+      "harness_validated": true,
+      "expected_host": "rune",
+      "observer_recorded_log_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-window.log",
+      "archived_source_log_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv57-rune-baseline.log",
+      "observed_runtime_count": 1,
+      "observed_provenance_count": 1,
+      "source_log_sha256": "5ff436ae15e6eafb8b1240bf8ff9cfa2dbc6a8caa4f067e9ee77a659c76443f8",
+      "observations_sha256": "b98d6361f53bb8442ab5a7ba85df1f1312dd61fecda92c352865e03a2b2e0d4a",
+      "manifest_sha256": "873ea088520cb0603f9860e0fef31c8717f63490c8c82e6f0c1a39cbdb72694d",
+      "observer_sha256": "325d8d5ff37518e73a6d89e554938693e0aec86198c49c3c40738d4183fa5df1",
+      "observer_source_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/bv57-rune-observer-source.py",
+      "provenance_summary": {
+        "payload_sha256": "4a9b0e55cd485bd5732ccb1a02dd0f255da7ace1c74a8d97a31dfd63c2cc660d",
+        "parse_error": null,
+        "schema": 1,
+        "source_sha256": "f661856f87e72d8902fed6f5b976738a548bd94f47af9e5206c433dbd8b7db9a",
+        "binary_sha256": "c22f72a24788559bcbc345c1b3fcc5a06f07c78fbc984d2e133b92a08f9fc661",
+        "build_binary_sha256": "48cd5ae09b0fe9e6947eebbe1426f81e43ba9dd2161475c1d3f47f32676e3360",
+        "native_library_sha256": "5f612b8368e04b490af4bbc925bb1e822384735b97c8f626c676c56d62ed5445",
+        "native_library_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/cef-host/.build/arm64-apple-macosx/debug/libCrabRuneCEF.dylib",
+        "source_file_count": 364,
+        "runtime_source_file_count": 16
+      },
+      "configuration": {
+        "synthetic_media": true,
+        "auto_grant": false
+      },
+      "requests": [
+        {
+          "request_id": "F82F49D9-D3D9-47E9-94D6-9A3EBAE4B166",
+          "document_id": "7d7468f7-2355-451d-9998-47d830998110",
+          "sequence": 1,
+          "media_complete": true,
+          "timeout": false,
+          "observed_request_to_result_seconds": 1.9852446250151843,
+          "result_to_stop_seconds": 7.578312625002582
+        },
+        {
+          "request_id": "40DE4FB5-9956-441B-AD56-C916AF0DD6ED",
+          "document_id": "7d7468f7-2355-451d-9998-47d830998110",
+          "sequence": 2,
+          "media_complete": false,
+          "timeout": true,
+          "stalled_stage": "after-native-allow",
+          "abort": "native-document-reload",
+          "elapsed_observed_seconds": 91.05166887503583,
+          "capture_active_observed": true,
+          "capture_inactive_after_abort": true
+        },
+        {
+          "request_id": "A78E14E5-A6B5-465A-A9A3-F66EFC8351DE",
+          "document_id": "11f7f63f-fb27-4cbb-9726-9e9629b5f536",
+          "sequence": 1,
+          "media_complete": false,
+          "timeout": true,
+          "stalled_stage": "after-native-allow",
+          "abort": "reload-loading",
+          "elapsed_observed_seconds": 73.72601687500719,
+          "capture_active_observed": false,
+          "capture_inactive_after_abort": null
+        }
+      ],
+      "all_media_requests_complete": false,
+      "explicit_stall_classified": true,
+      "clean_shutdown_and_zero_audits": true,
+      "timing_precision_seconds_approx": 0.1,
+      "performance_passed": false,
+      "real_device_capture_verified": false,
+      "full_media_startup_gate_passed": false
+    },
+    "historical_timeouts_preserved": true
+  },
+  "causal_limits": [
+    "User reported Provided mic access; the recipient app and exact OS permission change were not independently established.",
+    "No audio service restart or route-setting change was performed in this batch; coreaudiod PID 679 remained observed.",
+    "Input transport still reports USB, alive and idle before the browser run. Device identifiers were not collected, so identical physical-device identity is not claimed.",
+    "Main-app authorization metadata varies with packaging/signing and is not proof of helper authorization or of the original root cause.",
+    "No product/Rune/CEF media implementation change was made to obtain this recovery; compiled source/native library/raw Rust executable match the BV60 candidate."
+  ],
+  "restoration": {
+    "manifest_byte_identical_to_start": true,
+    "manifest_sha256": "fd64013cce098382c4eb3622dea775b84e7a5fd76ba1524d0609da0d0ed84d9a",
+    "synthetic_media_restored": true,
+    "strict_deep_codesign_verification_passed": true,
+    "owned_browser_helpers_fixture_and_observer_processes_stopped": true,
+    "user_caffeinate_4062_preserved": true,
+    "user_granted_permissions_not_reverted": true
+  },
+  "current_audio_reset_operator_action_required": false,
+  "full_device_os_permission_matrix_passed": false,
+  "full_75_case_matrix_passed": false,
+  "production_migration_gate_passed": false,
+  "remaining": [
+    "Embedded-frame capture full acceptance needs a new successful run; earlier lifecycle-only and stalled runs remain historical.",
+    "OS denial/revocation, remembered permissions, persistent profile isolation and additional hardware require coverage.",
+    "Rest of the 75-case gate remains open."
+  ],
+  "committed_or_pushed": false,
+  "evidence_sha256": {
+    "spike/rune-cef/.cache/bv61-after-mic-access-native.json": "a5628b5e4937ba9a3fd22420a02295c04b4d9f13577b4e4c4dcf76cfdd1f80af",
+    "spike/rune-cef/.cache/bv61-after-mic-access-route.jsonl": "ac13d873cecfde494d195754a134093c655f7dc85fc4bfe9b42f7f97a13e04a5",
+    "spike/rune-cef/.cache/audio-unit-order-control": "ea16c2cdab45de1192322efbfc32681a56dbe9ec7dc8efdc91eb418b96a9386c",
+    "spike/rune-cef/native/audio-unit-attach-control.c": "24aab609757dc7021b17bb55173d5ce0258202abe21493331a8dba267ec13fca",
+    "spike/rune-cef/verify-media-startup.py": "2bba67cb590eba125477455a2a1d805baf0efb7f30d7591f34029596e9ea704b",
+    "spike/rune-cef/test_media_stop_order.py": "5eea9e28df136ac20dc825c9ae61575543d21498a9a01217257f80229b66544d",
+    "spike/rune-cef/.cache/bv61-startup-checker-before.py": "74d05570945c537abef6c54ec51bf46436b78a46d6133210e974c2f0f2ba1c95",
+    "spike/rune-cef/.cache/bv61-observer-source.py": "965711e2251ae95e9f19e4b169741aa12d8a8041176b3ecfc53a8bd4a1a95c73",
+    "spike/rune-cef/.cache/bv61-stop-order-tests.log": "83166b089fbcb82fac63f22522fa6ae99bb5e46368cd35d756277fd463dd6346",
+    "spike/rune-cef/.cache/bv61-historical-stall-replay.json": "81cb9ae38f11d44bc16dd9dcd05e4da9497b75f6672256f1b2e0113c7f3f0726",
+    "spike/rune-cef/.cache/bv61-http.log": "878fd2d321b08449aab8edbe391c70d1bd6abfd106e802cd2a3a6b946b5cd030",
+    "spike/rune-cef/.cache/bv61-synthetic-manifest.json": "fd64013cce098382c4eb3622dea775b84e7a5fd76ba1524d0609da0d0ed84d9a",
+    "spike/rune-cef/.cache/bv61-synthetic-observations.jsonl": "4d0e511ccbb29ce443337144cf14bfb65ffd32311aceb807415698967aeb5eca",
+    "spike/rune-cef/.cache/bv61-synthetic-source.log": "80f199491b281f8226b18557f09a42fdb644ececcab38b7a79390f4ca0468170",
+    "spike/rune-cef/.cache/bv61-synthetic-result.json": "9ab18fc87b7398df9c82cf69de07f04e87ea3c88f6ad26bfe84ea692cce1000b",
+    "spike/rune-cef/.cache/bv61-device-manifest.json": "7656fe6de72b84685212450edf73205975b805da22bdc0e24b22ef110737f46d",
+    "spike/rune-cef/.cache/bv61-device-observations.jsonl": "c334b0279deaca52e2a6ca4c2523ce9eda278d6c19f10a48a7031e5202b81453",
+    "spike/rune-cef/.cache/bv61-device-source.log": "f1b20b5790a09e3659c1af40d075986e72bc7cb798876e627e363ded4f075034",
+    "spike/rune-cef/.cache/bv61-device-result.json": "462c857549f3552e9eda047f3c58635956d0e8c79c2928260d0aa59e56246869"
+  }
+}

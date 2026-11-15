@@ -1,4 +1,6 @@
-# crab-browser — handover and engineering plan
+# crab-browser — handover and subsystem reference
+
+**Authority update, 2026-11-14:** [MASTER-PLAN.md](MASTER-PLAN.md) is the sole active execution plan. Inventories, measurements and next-action lists below are dated reference snapshots; recheck implementation and current evidence before dispatch.
 
 **What this is.** Everything needed to take this project over: how to run it, what the architecture
 actually guarantees, the state of every subsystem **measured rather than recalled**, and the complete
@@ -13,16 +15,14 @@ author has stopped noticing.
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | *Why* the engine decision and the domain model are what they are |
 | [`AGENT-SURFACE.md`](AGENT-SURFACE.md) | The agent **contract**: tiers, tools, safety model, locked decisions |
 | [`ROADMAP.md`](ROADMAP.md) | The milestone **narrative** — what happened, in order |
-| [`PIPELINE.md`](PIPELINE.md) | The work in **build order** (ordered, gated slices) |
+| [`MASTER-PLAN.md`](MASTER-PLAN.md) | Current baseline, active gate and sole ordered execution plan |
+| [`PIPELINE.md`](PIPELINE.md) | Pipeline rules and historical slice specifications |
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | The **register** of boundary findings, open and fixed |
 | [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) / [`FIELD-NOTES-2.md`](FIELD-NOTES-2.md) | What happened when an outside agent actually drove it over CDP |
 | **This file** | The **inventory by area**, the risks, and the operating rules |
 
-This file and `PIPELINE.md` describe the same work on two axes: *by area* (here — what a complete browser
-needs) and *in build order* (there — what to do next). When they disagree, the queue is the schedule and
-this is the inventory, and **both are updated in the same commit as the work**, because a doc that lags
-its code is the failure mode this repo has caught in itself more than once.
+Scheduling and current status live in `MASTER-PLAN.md`. Keep this subsystem reference, affected contracts and evidence accurate as work lands; historical measurements here do not override the canonical baseline.
 
 ---
 
@@ -195,7 +195,7 @@ compares README's stated count against the count derived from the sources.
 | Browser core | Sidebar (3 tiers), omnibox, *n* panes, split view (a row or a column, per space), pane focus (⌥⌘↑/↓), **spaces as instances**, per-pane width, archive-on-close, session restore, history, downloads, settings | Used; controller tests; the workspace on disk |
 | Navigation | URL-vs-search resolution (engine setting), back/forward/reload/force-reload/stop, zoom, per-pane width | `OmniboxTests`, controller tests |
 | Content blocking | Bundled host list + user hosts + exceptions; every block reported in the status bar; fail-closed on decode | `FilterListTests`, `FilterListAdversarialTests` |
-| Agent surface | **43 tools served** of 43 declared; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
+| Agent surface | **69 tools served** of 69 declared; tier 1 (unix socket `0600`, stdio) + tier 2 (loopback, token, sessions, rate limit, kill switch, no CORS) | End-to-end tests over **real sockets**; `LoopbackHTTPTransportTests` |
 | Boundary | Deterministic L0 policy, per-session grants, append-only L4 audit, provenance, **agent profile/space isolation**, and **history scoped by profile** | `PolicyEngineTests`, `AgentScope*Tests`, `HistoryScopingTests`; SR-1/2/7/9 fixed |
 | Events | Delivered to every connected session — `GET /mcp` SSE or the tier-1 socket — 8 notifications, routed by the session's profile | `AgentEvent*Tests`; real-socket stream and channel tests |
 | Blocking wait | `wait_for_navigation` — evidence, not a boolean; still useful for waiting inside one call now that stdio sessions receive events | `AgentNavigationWaitTests` |
@@ -215,14 +215,25 @@ Read this as the specification of "best possible browser": `Now` is what exists,
 - **Now:** URL-vs-search resolution with a search-engine setting; Enter navigates the active tab; ⌘L and a
   click select the whole address; Escape and click-away restore the real address; back/forward/reload/
   force-reload/stop; zoom in/out/actual; a lock/globe trust indicator; per-pane fixed viewports.
-- **Missing:** **any suggestions or autocomplete** (typing gives you nothing — no history, no "switch to
-  tab", no search suggestions); per-**host** zoom persistence (zoom is per-tab and dies with the tab);
-  a designed **error page** (a failed load currently shows whatever the engine leaves); HTTPS-upgrade and
+- **Suggestions (2026-11-10):** a suggestion dropdown under the address bar ranks the person's open tabs
+  and their own history through the same `BrowserQuickSearch` ranking the ⌘K palette uses
+  (`Omnibox.suggest`, `BrowserController.omniboxSuggestions`/`chooseOmniboxSuggestion`). Arrow keys move
+  the highlight, Enter commits it, and an already-open tab is switched to rather than duplicated.
+  Incognito offers open tabs but never durable history. Tests: `OmniboxSuggestionTests`,
+  `OmniboxTests.testSuggest*`.
+- **Error page (2026-11-10):** a failed load now replaces the pane with a designed surface
+  (`ErrorPageView` + `BaseKit.LoadFailureCopy`) — readable headline, the address, a secondary engine
+  code, **Try Again** and **Go Back** — instead of CEF's raw display and a corner banner. Copy and
+  classification are unit-tested (`LoadFailureCopyTests`).
+- **Missing:** per-**host** zoom persistence (zoom is per-tab and dies with the tab); HTTPS-upgrade and
   mixed-content messaging; `mailto:`/`tel:` handoff to the OS; **default-browser registration**
   (`CFBundleURLTypes` + `LSSetDefaultHandlerForURLScheme`); "open in…"; paste-and-go trimming; search
   engine installation from the page.
-- **Needs:** an omnibox suggestion model in `BaseKit` (testable, feeds both the omnibox and the palette),
-  a zoom store keyed by host, an error surface, and a decision about the default-browser role.
+- **Bookmarks (2026-11-10):** a real store and panel (see §F), included in the omnibox and palette
+  suggestions with their own row kind, so a saved page is reachable by typing its name even after the
+  tab is gone.
+- **Needs:** a zoom store keyed by host, exchange-mediated search suggestions, the `list_bookmarks` /
+  `add_bookmark` agent tools, and a decision about the default-browser role.
 - **Bar:** a Chrome user should be able to type three characters of a site they visited yesterday and get
   there.
 
@@ -331,18 +342,27 @@ gaps below remain the historical inventory.
   twice. The engine never reports that a redirect is in progress, so this is recorded rather than hidden. The
   comment in `recordVisit` used to claim the opposite — *"records where it landed rather than every hop"* —
   which the code never did; both the rule and this consequence are pinned by `HistoryScopingTests`.
-- **Missing:** **bookmarks** (there is no bookmark concept at all — "favourites" is a sidebar tier, not a
-  store); **archive view** and clear-archive (archive is stored and has no surface); history
-  delete/clear/per-entry; downloads pause/resume/cancel/reveal/open and a searchable list; "recently
-  closed"; **clear browsing data** (cache, cookies, storage); data export/import.
-- **Needs:** a Library surface (see §5 — the item kinds exist and nothing creates them); deletion flows
-  with undo where it matters.
+- **Bookmarks (2026-11-10):** a first-class store, distinct from the Favourites sidebar tier — `Bookmark`
+  + `BookmarkStore` in `BaseKit/Bookmarks.swift` (JSON on `bookmarks.json`, newest-first, de-duplicated
+  by URL, profile-attributed and remapped across launches exactly as history is). The person saves the
+  active page with **⌘D** or the address-bar star (`BrowserController.toggleBookmarkForActiveTab`), the
+  **Bookmarks** panel searches and opens them (`BookmarksView`), and they are a suggestion source for
+  both the omnibox and the ⌘K palette. Tests: `BookmarkStoreTests`, `BookmarkControllerTests`.
+- **Missing:** the agent tools `list_bookmarks`/`add_bookmark` from the contract (the store is ready and
+  profile-scoped, but the tool descriptors and their policy/audit tests are not built); **archive view**
+  and clear-archive (archive is stored and has no surface); history delete/clear/per-entry; downloads
+  pause/resume/cancel/reveal/open and a searchable list; "recently closed"; **clear browsing data**
+  (cache, cookies, storage); data export/import.
+- **Needs:** the two bookmark tool descriptors; a Library surface (see §5 — the item kinds exist and
+  nothing creates them); deletion flows with undo where it matters.
 
 ### G. Identity
 
-- **Now:** profiles in the model and in the engine; an **agent profile** (in-memory/incognito) and space
-  created at launch; a profile per space; profile identity re-pointed **by name** across launches; agent
-  isolation **measured both ways** (no shared `localStorage`, nothing on disk).
+- **Now:** profiles in the model and in the engine; an **agent profile** (in-memory/incognito)
+  created at launch; per-session agent spaces (lazy, named after the client) in that profile, plus
+  the window's shared agent space as the context-less fallback; a profile per space; profile identity
+  re-pointed **by name** across launches; agent isolation **measured both ways** (no shared
+  `localStorage`, nothing on disk).
 - **Missing:** profile switcher / create / rename / delete UI; incognito windows; per-profile settings and
   storage management; **passwords, autofill, passkeys** (all blocked on a real signing identity — the
   Keychain is unusable unsigned, which is also why the tier-2 token is in-memory); **permission prompts**
@@ -454,12 +474,21 @@ gaps below remain the historical inventory.
 - **Pane workspace update (2026-10-26):** `list_windows`, `get_active_context` and `list_spaces` add
   bounded `pane_layout` trees as read-only app metadata. Split fractions are authoritative; older
   `arrangement` and legacy `share` fields remain for compatibility. No acting grant is added.
-- **Now:** 43 tools served of 43 declared (11 read-only + 23 acting + 3 cooperation + 4 page-action + 2 person-turn), including `get_distilled_dom`,
+- **Now:** 69 tools served of 69 declared (12 read-only + 38 acting + 3 cooperation + 12 page-action + 3 person-turn + 1 feedback), including `get_distilled_dom`,
   `get_element_handles`, `click`, `type_text` and `wait_for_navigation`, the L0
   policy engine, per-session grants, the L4 audit log, provenance, tier-1 stdio and tier-2 loopback, the
   event channel (**8 events** — §5's vocabulary is now complete — routed per session by profile, delivered
   over whichever transport the session connected on), CDP opt-in, and profile
   isolation that has been **measured**. A security review exists with its findings on record.
+- **Product feedback (2026-11-10):** `send_feedback` is the first verb whose subject is *us*, not the
+  page — an agent reports friction in the MCP surface, a tool that behaved unexpectedly, or a browser
+  improvement. Mapped to `ask:user` (the same reach as `report_activity`) and stored locally in
+  `agent-feedback.json`; `AgentFeedback` has **no field for page content** by construction (no URL,
+  title, selection or DOM — only the agent's words, a closed area/severity vocabulary, an optional
+  tool/suggestion, and build/OS context when requested). The person reads it in **Agent → View Agent
+  Feedback** and can copy reports out; nothing is sent over the network. Tests: `AgentFeedbackTests`,
+  `FeedbackToolTests`, `AgentFeedbackControllerTests`.
+
 - **Now (added in Wave 4):** the payloads that already describe pane structure — `list_windows`,
   `get_active_context`, `list_spaces` — now also carry the space's `arrangement` (`row` / `column`) and every
   pane's `share`, so an agent can tell a stacked split from a side-by-side one and read the proportions
@@ -585,7 +614,7 @@ gaps below remain the historical inventory.
   - **Multiple agents.** Tier 1 accepts **one client at a time** (a second is refused), and tier 2 caps at 4
     sessions — but nothing names them, so the audit log can attribute a call to a *transport* and not to a
     *client*. For "multi-party" to mean anything, sessions need identity and the UI needs an activity feed.
-  - **AppleScript parity** (§10 step 9) — cheap, because it is the same registry.
+  - **AppleScript parity** (§10 step 9) — landed first slice (read model + `open URL`); handler in Sources/Features/AppleScriptBridge.swift, sdef + plist keys via bundle.sh, acting goes through the person's code path (openTab), not agent policy.
 - **Needs:** the read family first (it is the visible value), then acting, then the detection layers.
 
 ---
@@ -620,7 +649,9 @@ Things that were **not** recorded anywhere before, found by enumerating rather t
 6. **There is no LICENSE file**, and no privacy statement — which matters more than usual for a browser
    whose selling point is that a program can drive it.
 7. **One agent client at a time** on the tier-1 socket, with no client identity in the audit log.
-8. **No suggestion engine in the omnibox at all** — the single biggest ergonomic gap versus Chrome.
+8. **Suggestion surfaces are still local-only.** The omnibox now ranks the person's open tabs and
+   their own history (2026-11-10), but there are no server-side search suggestions and no
+   bookmarks source yet — the next daily-driver slice.
 9. **CEF's version has no drift signal.** Pinning it means owning security patches; there is no way today
    to see how far behind we are or when to rebase.
 10. **Extensions were an advertised reason for choosing CEF, and the pinned CEF cannot do them at all.**
@@ -730,10 +761,10 @@ Every one of these was measured the hard way. They are here so they are not re-l
 
 ---
 
-## 8. The next ten things, in order
+## 8. Historical next-ten snapshot
 
 Chosen so each one is small, verifiable, and either removes a lie or makes the product demonstrably better.
-The rest of the queue is in [`PIPELINE.md`](PIPELINE.md).
+The current queue is in [`MASTER-PLAN.md`](MASTER-PLAN.md); the list below is historical.
 
 **Status, mid-Wave-2:** items 3 and 4 below are rewritten because their predecessors landed (S13 and S14);
 items 1 and 10 are the same thing seen twice — both need a window, which no agent can open. This list gets a

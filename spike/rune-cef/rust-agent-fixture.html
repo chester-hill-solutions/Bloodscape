@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Rust agent journey fixture</title>
+<style>
+  body { font: 18px system-ui; margin: 32px; color: #17212f; background: #f4f6f9; }
+  input, button, select { font: inherit; padding: 10px; margin: 8px 0; }
+  label { display: block; }
+  #long-text { max-width: 70ch; }
+</style>
+<h1>Rust browser and agent</h1>
+<p id="visible">Visible café 日本 🙂 — rendered text from the real CEF page.</p>
+<p>Find Needle. Find Needle. Find Needle.</p>
+<p id="mutation">The document is stable.</p>
+<label>Native page input <input id="native-input" placeholder="Type here"></label>
+<button id="native-click">Test page click</button>
+<p id="input-status">Waiting for page input</p>
+<p id="click-status">Waiting for page click</p>
+<label>Fixture selection <select name="fixture-choices" id="choices"></select></label>
+<input type="password" value="PASSWORD_VALUE_MUST_NOT_APPEAR" aria-label="Fixture password">
+<p hidden>HIDDEN_TEXT_MUST_NOT_APPEAR</p>
+<p id="long-text"></p>
+<script>
+  // Deterministic test content; none of these controls sends data off this fixture.
+  const SCRIPT_TEXT_MUST_NOT_APPEAR = true;
+  const field = document.getElementById('native-input');
+  field.addEventListener('input', event => {
+    document.getElementById('input-status').textContent = 'Input: ' + field.value + '; trusted: ' + event.isTrusted;
+  });
+  document.getElementById('native-click').addEventListener('click', event => {
+    document.getElementById('click-status').textContent = 'Page click trusted: ' + event.isTrusted;
+  });
+  for (let index = 0; index < 40; index++) {
+    const option = document.createElement('option');
+    option.textContent = 'OPTION_' + index;
+    document.getElementById('choices').append(option);
+  }
+  document.getElementById('long-text').textContent = 'Bounded UTF-8 text: café 日本 🙂. '.repeat(300);
+  const mode = new URL(location.href).searchParams.get('mode');
+  if (mode === 'mutating') {
+    setTimeout(() => { document.getElementById('mutation').textContent = 'The document changed after the first read.'; }, 5000);
+  }
+  if (mode === 'late-report') {
+    document.getElementById('mutation').textContent = 'LATE_REPORT_BODY_MARKER';
+    const originalLog = console.log.bind(console);
+    console.log = (...args) => {
+      if (String(args[0]).startsWith('__crab_page_text__')) {
+        setTimeout(() => originalLog(...args), 6500);
+      } else { originalLog(...args); }
+    };
+  }
+  if (mode === 'autofocus' || new URL(location.href).searchParams.has('autofocus')) {
+    setTimeout(() => field.focus(), 200);
+  }
+</script>
+</html>

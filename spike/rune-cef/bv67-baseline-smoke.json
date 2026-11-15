@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "batch": "VG-00 / SET-01 bounded baseline smoke",
+  "status": "partial",
+  "candidate": {
+    "bundle": "dist/CrabScape-SwiftBaseline-20261112.app",
+    "provenance": "spike/rune-cef/swift-baseline-20261112.json",
+    "bundle_id": "com.chesterhillsolutions.crabscape.validation-baseline-20261112",
+    "support_scope": "disposable per-run CRAB_SUPPORT_DIR; no real support directory read or written"
+  },
+  "checks": {
+    "launch": "pass-bounded",
+    "agent_dom_read": "pass-bounded",
+    "find_bar": "visually observed in the candidate window",
+    "shortcut_selection": "unmeasured; the helper's get_active_context.tab.id oracle returned empty for session-owned tabs in the background agent space. This is a harness/context mismatch, not evidence of a browser shortcut failure.",
+    "normal_quit": "not run; the helper used its documented force cleanup for its owned scratch process",
+    "screenshot": "deleted; capture included an adjacent unrelated app window"
+  },
+  "overall_gate": "SET-01 remains Partial; Finder/Dock/warm relaunch and normal-quit acceptance remain open",
+  "cleanup": "The helper stopped its owned scratch browser and fixture process. Existing PID 16783 baseline and live PID 72448 CrabScape were not stopped."
+}

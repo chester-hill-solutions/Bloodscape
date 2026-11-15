@@ -1,8 +1,10 @@
 # Harbour — approved product design target
 
+> **Authority update, 2026-11-14:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. Approved design specification. Scheduling and implementation status are maintained in the canonical plan; the saved mockup is not browser acceptance.
+
 **Approved:** 2026-11-11, by the user: “This is our goal, put it in the plans.”\
 **Status:** approved design direction; browser implementation pending.\
-**Implementation gate:** the [basic-browser validation gate](basic-browser-validation.md) remains in force. Recording this goal does not pass that gate or authorize migration/feature implementation ahead of it.
+**Implementation priority, 2026-11-14:** the user directed Rust, Rune and redesign implementation to proceed now. The [basic-browser checklist](basic-browser-validation.md) remains cutover/release acceptance, not a start prerequisite. Follow the canonical plan for the first Rune/Harbour page and technical dependencies; no gate pass is claimed.
 
 ## Reference and authority
 
@@ -80,13 +82,13 @@ Implementation requirements:
 
 ## Planned slices and acceptance
 
-These are future slices, not completed work. Respect the existing validation/migration gates and one-page iteration scope.
+These are active implementation slices, not completed work. Respect per-slice host/bridge/authority prerequisites, cutover acceptance and one-page iteration scope.
 
 | ID | Slice | Depends on | Acceptance |
 |---|---|---|---|
-| HAR-1 | Theme and tactile control primitives | Basic-browser gate / Rune G0 | One page matches the reference in dark mode; neutral light mode remains usable; selected blue, small radii, pressed states, focus, contrast and reduced motion are verified. Reuse in Rune U1.3. |
+| HAR-1 | Theme and tactile control primitives | Pinned Rune host and approved one-page target | One page matches the reference in dark mode; neutral light mode remains usable; selected blue, small radii, pressed states, focus, contrast and reduced motion are verified. Reuse in Rune U1.3. |
 | HAR-2 | Dual sidebar, window controls and page/chat composition | HAR-1; existing host/focus contracts | Rail, contextual list, central page and right chat match the target; native window hit regions remain clear; collapse/restore and resizing preserve live CEF views and drafts. Reuse U2.1–U2.3. |
-| HAR-3 | Snip capture feasibility and attachment contract | Basic-browser gate / Rune G0; stable engine/agent seams | Real page pixels, region/scale mapping, cancellation, page identity and bounded image delivery are proven and documented. No new public agent privilege is inferred. |
+| HAR-3 | Snip capture feasibility and attachment contract | Stable engine/agent seams; reviewed capture/attachment contract | Real page pixels, region/scale mapping, cancellation, page identity and bounded image delivery are proven and documented. No new public agent privilege is inferred. |
 | HAR-4 | Claw selection, review and per-page attachment UI | HAR-2–HAR-3; Rune U3.2–U3.3 | Pointer and keyboard capture → preview → retake/cancel → attach/remove work on a real page, without sending or granting live control. |
 | HAR-5 | Explicit agent delivery and failure handling | HAR-4; reviewed attachment contract | Correct page, recipient and captured image reach the agent only on Send; disconnect/navigation/private-mode/size failures preserve the draft and remain visible; no capture content leaks into logs. |
 | HAR-6 | Broader screen rollout | One-page review accepted; relevant migration phases | Apply the approved primitives to the remaining major views, preserving behavior. Expand visual design exploration beyond one page only when requested. |

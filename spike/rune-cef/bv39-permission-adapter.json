@@ -1,0 +1,24 @@
+{
+  "recorded_at": "2026-11-11T23:16:50.683552-05:00",
+  "scope": "prototype-only asynchronous permission adapter; installed C handler tests",
+  "native_callback_tests_passed": 4,
+  "fixture_tests_passed": 9,
+  "provenance_tests_passed": 5,
+  "adapter_patch_sha256": "c9b773d84c0572d674532671f35223cb465a6907dffb6516f1f9629b12a5c757",
+  "preparation_helper_sha256": "9ffe9eb4fa1a8a8be450ef37b500a5870f67bd2f6059d61a9788f7f677ac1635",
+  "callback_tests_sha256": "901a329efee76dae2757bc1b14997aeee186cd99dc6b7fbf10b4741dcff499d2",
+  "native_test_log_sha256": "541243f07466b071c306f7c4df1a308c1d3d9baca1952743a036e761304f26c2",
+  "checks": [
+    "Actual installed permission C entry point defers without calling Continue early",
+    "Single-use resolution rejects duplicate and reentrant answers",
+    "Unhandled async path preserves synchronous decision fallback",
+    "Native dismissal notifies delegate; invalidation releases without Continue",
+    "No-attached-browser fallback returns default handling and releases received reference",
+    "Path-local application and reverse verification work in an isolated workspace without its own Git repository"
+  ],
+  "isolated_patch_applied": true,
+  "production_vendor_modified": false,
+  "live_permission_callback_verified": false,
+  "full_SEC01_passed": false,
+  "production_migration_gate_passed": false
+}

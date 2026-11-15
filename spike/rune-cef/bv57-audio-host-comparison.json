@@ -1,0 +1,382 @@
+{
+  "schema": 1,
+  "scope": "BV57 startup-stage comparison for synthetic media fixture sessions (Rune shell versus AppKit host-control)",
+  "runs": {
+    "rune": {
+      "result": "spike/rune-cef/.cache/bv57-rune-startup-result.json",
+      "result_sha256": "81cb9ae38f11d44bc16dd9dcd05e4da9497b75f6672256f1b2e0113c7f3f0726",
+      "summary": {
+        "harness_validated": true,
+        "all_media_requests_complete": false,
+        "explicit_stall_classified": true,
+        "clean_shutdown_and_zero_audits": true,
+        "requests": [
+          {
+            "request_id": "F82F49D9-D3D9-47E9-94D6-9A3EBAE4B166",
+            "document_id": "7d7468f7-2355-451d-9998-47d830998110",
+            "sequence": 1,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 1.9852446250151843,
+            "result_to_stop_seconds": 7.578312625002582
+          },
+          {
+            "request_id": "40DE4FB5-9956-441B-AD56-C916AF0DD6ED",
+            "document_id": "7d7468f7-2355-451d-9998-47d830998110",
+            "sequence": 2,
+            "media_complete": false,
+            "timeout": true,
+            "stalled_stage": "after-native-allow",
+            "abort": "native-document-reload",
+            "elapsed_observed_seconds": 91.05166887503583,
+            "capture_active_observed": true,
+            "capture_inactive_after_abort": true
+          },
+          {
+            "request_id": "A78E14E5-A6B5-465A-A9A3-F66EFC8351DE",
+            "document_id": "11f7f63f-fb27-4cbb-9726-9e9629b5f536",
+            "sequence": 1,
+            "media_complete": false,
+            "timeout": true,
+            "stalled_stage": "after-native-allow",
+            "abort": "reload-loading",
+            "elapsed_observed_seconds": 73.72601687500719,
+            "capture_active_observed": false,
+            "capture_inactive_after_abort": null
+          }
+        ],
+        "source_log_sha256": "5ff436ae15e6eafb8b1240bf8ff9cfa2dbc6a8caa4f067e9ee77a659c76443f8",
+        "observations_sha256": "b98d6361f53bb8442ab5a7ba85df1f1312dd61fecda92c352865e03a2b2e0d4a",
+        "manifest_sha256": "873ea088520cb0603f9860e0fef31c8717f63490c8c82e6f0c1a39cbdb72694d",
+        "observer_sha256": "325d8d5ff37518e73a6d89e554938693e0aec86198c49c3c40738d4183fa5df1",
+        "provenance_summary": {
+          "payload_sha256": "4a9b0e55cd485bd5732ccb1a02dd0f255da7ace1c74a8d97a31dfd63c2cc660d",
+          "parse_error": null,
+          "schema": 1,
+          "source_sha256": "f661856f87e72d8902fed6f5b976738a548bd94f47af9e5206c433dbd8b7db9a",
+          "binary_sha256": "c22f72a24788559bcbc345c1b3fcc5a06f07c78fbc984d2e133b92a08f9fc661",
+          "build_binary_sha256": "48cd5ae09b0fe9e6947eebbe1426f81e43ba9dd2161475c1d3f47f32676e3360",
+          "native_library_sha256": "5f612b8368e04b490af4bbc925bb1e822384735b97c8f626c676c56d62ed5445",
+          "native_library_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/cef-host/.build/arm64-apple-macosx/debug/libCrabRuneCEF.dylib",
+          "source_file_count": 364,
+          "runtime_source_file_count": 16
+        },
+        "checker_sha256": "74d05570945c537abef6c54ec51bf46436b78a46d6133210e974c2f0f2ba1c95"
+      },
+      "read_only_platform_status": {
+        "startup_readonly_status": {
+          "camera": "not-determined",
+          "microphone": "authorized"
+        },
+        "latest_readonly_status": {
+          "camera": "not-determined",
+          "microphone": "authorized"
+        },
+        "status_samples": 2
+      }
+    },
+    "appkit": {
+      "result": "spike/rune-cef/.cache/bv57-appkit-startup-result.json",
+      "result_sha256": "fdfe4343f058a2b4aa66d1096b6b5cecbe9785423d139b95fe45a247666e41ff",
+      "summary": {
+        "harness_validated": true,
+        "all_media_requests_complete": false,
+        "explicit_stall_classified": true,
+        "clean_shutdown_and_zero_audits": true,
+        "requests": [
+          {
+            "request_id": "CF858D88-B4A5-4AB6-9E6A-9A16484FBC22",
+            "document_id": "1f1ea53f-219d-4105-a02f-e0fc78c1f01c",
+            "sequence": 1,
+            "media_complete": true,
+            "timeout": false,
+            "observed_request_to_result_seconds": 1.9694737499812618,
+            "result_to_stop_seconds": 7.909448833030183
+          },
+          {
+            "request_id": "5DEC4ACA-7134-4680-BF7A-420F5E3754BE",
+            "document_id": "1f1ea53f-219d-4105-a02f-e0fc78c1f01c",
+            "sequence": 2,
+            "media_complete": false,
+            "timeout": true,
+            "stalled_stage": "after-native-allow",
+            "abort": "native-document-reload",
+            "elapsed_observed_seconds": 94.76403333299095,
+            "capture_active_observed": true,
+            "capture_inactive_after_abort": true
+          },
+          {
+            "request_id": "05CEF88A-392A-4941-B9F5-7553F2CA3131",
+            "document_id": "5beb45bd-f2de-488d-8236-47b66f72eb47",
+            "sequence": 1,
+            "media_complete": false,
+            "timeout": true,
+            "stalled_stage": "after-native-allow",
+            "abort": "reload-loading",
+            "elapsed_observed_seconds": 109.33203283400508,
+            "capture_active_observed": false,
+            "capture_inactive_after_abort": null
+          }
+        ],
+        "source_log_sha256": "3560f203b58cab36b1dd9d8640deba25e8f35110f575a0eabe569f3344b9f5c9",
+        "observations_sha256": "ffcec58b02b8f71c425c52ac54d8d684e01030ed8f62c71651e83b091da5e6d2",
+        "manifest_sha256": "99302d057857278edbbf69f49fb10a428297f156d915c72da9e5a68a7578095c",
+        "observer_sha256": "965711e2251ae95e9f19e4b169741aa12d8a8041176b3ecfc53a8bd4a1a95c73",
+        "provenance_summary": {
+          "payload_sha256": "5284b5ab464ee00c655a41ddd082893d96e917e8c21a135ddd772db9e20f05d0",
+          "parse_error": null,
+          "schema": 1,
+          "source_sha256": null,
+          "binary_sha256": "3a4938ca6f5f4ef42e73f62bc803067f0fcef375c669b158f0650ed292e0b4e6",
+          "build_binary_sha256": "b00004e12fc752a853c3cd1d096ae7bc4958bf5081d866739dca42356db96bcd",
+          "native_library_sha256": "5f612b8368e04b490af4bbc925bb1e822384735b97c8f626c676c56d62ed5445",
+          "native_library_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/cef-host/.build/arm64-apple-macosx/debug/libCrabRuneCEF.dylib",
+          "source_file_count": 0,
+          "runtime_source_file_count": 4
+        },
+        "checker_sha256": "74d05570945c537abef6c54ec51bf46436b78a46d6133210e974c2f0f2ba1c95"
+      },
+      "read_only_platform_status": {
+        "startup_readonly_status": {
+          "camera": "not-determined",
+          "microphone": "not-determined"
+        },
+        "latest_readonly_status": {
+          "camera": "not-determined",
+          "microphone": "not-determined"
+        },
+        "status_samples": 2
+      }
+    }
+  },
+  "cross_host_comparison": {
+    "original_rune_manifest_hash_matches_appkit_source": true,
+    "native_library_hash_matches": true,
+    "fixture_hash_matches": {
+      "fixture_sha256": true,
+      "fixture_server_sha256": true,
+      "media_frames_fixture_sha256": true,
+      "media_permissions_fixture_sha256": true
+    },
+    "appkit_recorded_shared_cef_framework_sha256": "4ad942e6ee50abb518a2a6bab557eb7390458514c96a390aece063fd3cffb342",
+    "appkit_recorded_shared_cef_helper_sha256": "8c40c8dc5b7b4a6cfa961f4b8dfd4a69a5b3474d91239c7532c7bdb5f1d67779",
+    "same_fake_media_flag": true,
+    "rune_packaged_binary_sha256": "c22f72a24788559bcbc345c1b3fcc5a06f07c78fbc984d2e133b92a08f9fc661",
+    "appkit_packaged_binary_sha256": "3a4938ca6f5f4ef42e73f62bc803067f0fcef375c669b158f0650ed292e0b4e6",
+    "main_executable_hashes_compared": false,
+    "comparison_note": "The AppKit diagnostic control embeds the exact Rune startup manifest hash and records the same native library, CEF framework/helper locations, fixtures, and runtime flags. The main app path, bundle ID, and shared helper/framework paths are unchanged; only executable bytes/signatures and diagnostic build/log/provenance records differ."
+  },
+  "negative_controls": {
+    "script": "spike/rune-cef/.cache/bv57-audio-host-negative-controls.py",
+    "script_sha256": "84ed4e306664bdd46e3619e10f2e1c58147ba37da7e823408eaea844aec29446",
+    "results": "spike/rune-cef/.cache/bv57-audio-host-negative-controls.json",
+    "results_sha256": "46bb7fd63d5eaa3f904995bdf1c3bbff3561992e22e1a06d346e51e758dee61c",
+    "all_rejected": true,
+    "cases": [
+      {
+        "name": "altered-observed-payload-source-line-unchanged",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: Observer payload differs from deterministic parsing of source line at byte 3995182"
+      },
+      {
+        "name": "omitted-relevant-media-result",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: Relevant source line was omitted at byte 3999413"
+      },
+      {
+        "name": "wrong-per-run-binary-manifest-hash",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: Raw startup provenance differs from the supplied per-run manifest"
+      },
+      {
+        "name": "timeout-threshold-exceeds-observed-stalls",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: Allowed request 40DE4FB5-9956-441B-AD56-C916AF0DD6ED stalled without a 1000-second abort"
+      }
+    ],
+    "positive_control_sha256": "81cb9ae38f11d44bc16dd9dcd05e4da9497b75f6672256f1b2e0113c7f3f0726"
+  },
+  "validation_tools": {
+    "checker_path": "spike/rune-cef/verify-media-startup.py",
+    "checker_sha256": "74d05570945c537abef6c54ec51bf46436b78a46d6133210e974c2f0f2ba1c95",
+    "observer_path": "spike/rune-cef/observe-media-startup.py",
+    "observer_sha256": "965711e2251ae95e9f19e4b169741aa12d8a8041176b3ecfc53a8bd4a1a95c73",
+    "rune_observer_snapshot_sha256": "325d8d5ff37518e73a6d89e554938693e0aec86198c49c3c40738d4183fa5df1",
+    "appkit_observer_snapshot_sha256": "965711e2251ae95e9f19e4b169741aa12d8a8041176b3ecfc53a8bd4a1a95c73"
+  },
+  "audio_diagnostic_inputs": {
+    "rune_helper_sample_path": "spike/rune-cef/.cache/bv57-rune-audio-helper-sample.txt",
+    "rune_helper_sample_sha256": "e5143bcebdd490ddf18640de008e82cd126574c807edc1499d565e5a3a1d4b4b",
+    "appkit_helper_sample_path": "spike/rune-cef/.cache/bv57-appkit-audio-helper-sample.txt",
+    "appkit_helper_sample_sha256": "d7c7354f2293236592d1c00c4b14b60c6ca2b0431574fccdcbcab33a7f737f49",
+    "note": "Short browser-helper stack samples are supplemented by the native property trace and standalone reproduction recorded below. No device labels, identifiers or media contents were logged.",
+    "rune_trace": {
+      "observations_path": "spike/rune-cef/.cache/bv58-au-trace-observations.jsonl",
+      "observations_sha256": "9e0af68be2d2c4e945ec3f29ba29442e9ce7777eb6317ef3cf8972eae2cce595",
+      "source_log_path": "spike/rune-cef/.cache/bv58-au-trace.log",
+      "source_log_sha256": "44c02da09bdf74aa524471f71e65db3274d38c48e4da1f3d907e7c716c09e567",
+      "manifest_path": "spike/rune-cef/.cache/bv58-au-trace-provenance.json",
+      "manifest_sha256": "d7c18bc60c070ee404f163c335df8a3514fc00f934cadca40b4d8358af337b78",
+      "result_path": "spike/rune-cef/.cache/bv58-au-trace-startup-result.json",
+      "result_sha256": "4e1c965802eeaa2e48b1650cc3acc4fa5133d6e2a107b69f3e011d432b3ff64a",
+      "harness_validated": true,
+      "requests": [
+        {
+          "request_id": "79B480D1-9B9C-4DA5-920F-66333B0A85EE",
+          "document_id": "3387757c-6e4c-4503-8af6-821f9123aa56",
+          "sequence": 1,
+          "media_complete": false,
+          "timeout": true,
+          "stalled_stage": "after-native-allow",
+          "abort": "native-document-reload",
+          "elapsed_observed_seconds": 180.10626658401452,
+          "capture_active_observed": true,
+          "capture_inactive_after_abort": true
+        }
+      ]
+    }
+  },
+  "historical_failures_preserved": [
+    {
+      "path": "spike/rune-cef/.cache/bv57-appkit-attach-failure.log",
+      "sha256": "c03218f9ff22f688e2c3d69d2a0ad9763ca2ee5786835fc6b8118d526466f106",
+      "note": "Earlier AppKit attach failure was before the standalone windowShouldClose fix; no media result was claimed from it."
+    },
+    {
+      "path": "spike/rune-cef/.cache/bv57-appkit-observations.jsonl",
+      "sha256": "f64e95f49dcd4a92b781696e0fac1beacc894107af7d645d057f77738de22cb4",
+      "note": "First control attempt closed with a zero host-control quit audit; the initial observer did not recognize that marker and was interrupted. Later observer sources accept the control audit and finish automatically."
+    }
+  ],
+  "conclusions": {
+    "one_synthetic_camera_request_completed_per_host": true,
+    "microphone_startup_stalled_after_native_allow_in_both_hosts": true,
+    "combined_request_stalled_after_native_allow_in_both_hosts": true,
+    "audio_startup_fix_established": false,
+    "performance_passed": false,
+    "full_media_startup_gate_passed": false,
+    "full_SEC01_passed": false,
+    "full_75_case_matrix_passed": false,
+    "production_migration_gate_passed": false,
+    "privacy_scope": "No media content, device IDs or device names logged. No input callbacks/capture start in standalone probes. No permission dialogs or System Settings controls operated; no TCC reset, device-routing change or audio-service restart performed. OS authorization equivalence is not claimed.",
+    "read_only_platform_snapshot_note": "Rune reported microphone authorized and AppKit reported not-determined. These are observed read-only status values; the comparison does not infer a cause or a new grant.",
+    "Rune_or_CEF_required_to_reproduce_this_attachment_stall": false,
+    "synthetic_flag_is_not_proof_of_no_hardware_configuration": true,
+    "synthetic_mode_note": "The native command line contains the fake-device switch, but the observed startup path still calls AUHAL device assignment. Configuration mode alone does not prove the hardware was untouched; no media content was read or uploaded by the fixtures or diagnostic probes."
+  },
+  "recorded_at": "2026-11-12",
+  "native_reproduction": {
+    "trace": {
+      "path": "spike/rune-cef/.cache/bv58-au-property-trace.jsonl",
+      "sha256": "a44d6fbec6daa25b7263c832a66d04ce0675311950557fbb2636f088a27a8840"
+    },
+    "trace_validation": {
+      "path": "spike/rune-cef/.cache/bv58-au-trace-startup-result.json",
+      "sha256": "4e1c965802eeaa2e48b1650cc3acc4fa5133d6e2a107b69f3e011d432b3ff64a"
+    },
+    "trace_manifest": {
+      "path": "spike/rune-cef/.cache/bv58-au-trace-provenance.json",
+      "sha256": "d7c18bc60c070ee404f163c335df8a3514fc00f934cadca40b4d8358af337b78"
+    },
+    "standalone_15s": {
+      "path": "spike/rune-cef/.cache/bv58-standalone-au-result-15s.json",
+      "sha256": "74b7d8ee6ae109ac12400b89960c7f4093ccae01b9e6ac4b94fd3e7f6725074a"
+    },
+    "standalone_stack": {
+      "path": "spike/rune-cef/.cache/bv58-standalone-au-sample.txt",
+      "sha256": "aff4683f6418d4244a879e16735a222a6cb19e631e8b6bf53a6027ad49fa8709"
+    },
+    "initialization_order_comparison": {
+      "path": "spike/rune-cef/.cache/bv58-au-order-results.json",
+      "sha256": "773c2c7e5b7cd20818479ff3799c643d8656394879bc049e2ce2a815ac8e7f93"
+    },
+    "direct_default_properties": {
+      "path": "spike/rune-cef/.cache/bv57-audio-property-unsandboxed-results.json",
+      "sha256": "5bd62175414931824e22aa00e6d1089fe12f515cfd6a3ce578e2233373f7a12d"
+    },
+    "direct_legacy_format_query": {
+      "path": "spike/rune-cef/.cache/bv57-audio-format-property-results.json",
+      "sha256": "97b6f32006bd86aad2e6eea17194d7292299080666cf0de5c26691402dee0816"
+    },
+    "default_route_characteristics": {
+      "path": "spike/rune-cef/.cache/bv58-audio-route-results.json",
+      "sha256": "ab693009e26ba6f42af49e9905514a4a4e2b1b31966280858c79e3d402da9098"
+    },
+    "exclusive_ownership_query": {
+      "path": "spike/rune-cef/.cache/bv58-hog-mode-result.json",
+      "sha256": "1f3bab06aa234602666b95fa1d87fe10affddc31e86645872e9fd056ff67d7f8"
+    },
+    "sandbox_counterexample": {
+      "path": "spike/rune-cef/.cache/bv57-audio-property-results.json",
+      "sha256": "c471cb71f7fb2288fe177b1f4fac7ededafd173073a36efd510b18837fd93d84"
+    },
+    "pinned_primary_sources": {
+      "path": "spike/rune-cef/.cache/bv57-pinned-source-reads.json",
+      "sha256": "2a6bf32bb9e4484e6e2f1d96ddbc3193330992bb8aa998a2dff6b5aa5e3a012c"
+    },
+    "unreturned_traced_call": {
+      "public_property": "kAudioOutputUnitProperty_CurrentDevice",
+      "property_id": 2000,
+      "scope": 0,
+      "element": 0,
+      "argument_size_bytes": 4,
+      "device_id_or_argument_contents_logged": false,
+      "raw_record": {
+        "event": "AUDIO_UNIT_SET_PROPERTY",
+        "phase": "before",
+        "property_id": 2000,
+        "scope": 0,
+        "element": 0,
+        "data_size": 4,
+        "status": 0,
+        "pid": 97256,
+        "thread_id": 23782472,
+        "elapsed_seconds": 0.0,
+        "monotonic_time": 429824.233421
+      }
+    },
+    "findings": {
+      "standalone_reproduces_without_CEF_or_Rune": true,
+      "default_input_transport_category": "USB",
+      "reported_alive": true,
+      "reported_running_somewhere": true,
+      "exclusive_hog_owner_reported": false,
+      "direct_properties_and_format_queries_complete": true,
+      "deferring_initialization_resolves_stall": false,
+      "terminal_sandbox_results_describe_Mac_hardware": false,
+      "unit_or_device_start_called_by_standalone_probe": false,
+      "audio_callbacks_or_media_buffers_installed": false,
+      "exact_underlying_driver_or_OS_cause_proven": false
+    },
+    "allocator_setting_repeat": {
+      "path": "spike/rune-cef/.cache/bv58-au-malloc-zone-result.json",
+      "sha256": "65ec3a48babb5229c736e13b6d22b295de5beee4484dbe75029197937033ef29",
+      "setting_was_already_present": true,
+      "not_a_differential_comparison": true
+    }
+  },
+  "restoration": {
+    "appkit_final_restore": {
+      "path": "spike/rune-cef/.cache/bv57-control-final-restore.log",
+      "sha256": "ff3f2fd7a5b82b48fd9c883a03ff52ef049fc2fdc550324cb878bbb854c82e40"
+    },
+    "tracer_restore": {
+      "path": "spike/rune-cef/.cache/bv58-au-trace-restore.log",
+      "sha256": "ff3f2fd7a5b82b48fd9c883a03ff52ef049fc2fdc550324cb878bbb854c82e40"
+    },
+    "original_manifest": {
+      "path": "spike/rune-cef/.cache/bv57-rune-baseline-provenance.json",
+      "sha256": "873ea088520cb0603f9860e0fef31c8717f63490c8c82e6f0c1a39cbdb72694d"
+    },
+    "trace_environment_removed": true,
+    "native_library_and_original_Rune_package_restored": true,
+    "owned_fixture_server_stopped": true,
+    "browser_helpers_observers_and_probe_processes_stopped": true,
+    "user_caffeinate_pid_4062_untouched": true
+  },
+  "next_step": {
+    "experiment": "Compare another input route or reset the USB/audio service, then rerun the native reproducer before browser tests",
+    "availability_constraint": "Await whether current audio may be interrupted; current input reports running somewhere",
+    "current_settings_changed_for_that_experiment": false
+  }
+}

@@ -1,0 +1,29 @@
+[
+  {
+    "name": "read_only_http_grant",
+    "source": "SessionGrantTests.testGrantNamesItsCapabilitiesAndProfileOnTheWire",
+    "wire": {
+      "capabilities": ["read:sidebar"],
+      "profileID": {"rawValue":"pf_agent"},
+      "transport": "http"
+    }
+  },
+  {
+    "name": "acting_stdio_grant",
+    "source": "SessionGrantTests.testActingHoldsTheOwnTabAndPageCapabilitiesAndNothingDangerous",
+    "wire": {
+      "capabilities": ["read:sidebar","read:page","act:tabs(own)","act:page","ask:user"],
+      "profileID": {"rawValue":"pf_agent"},
+      "transport": "stdio"
+    }
+  },
+  {
+    "name": "person_transport",
+    "source": "SessionGrant.Transport Codable raw value",
+    "wire": {
+      "capabilities": [],
+      "profileID": {"rawValue":"pf_person"},
+      "transport": "person"
+    }
+  }
+]

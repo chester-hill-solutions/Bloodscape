@@ -1,0 +1,6 @@
+{
+  "tool": "open_tab",
+  "provenance": "appState",
+  "data": "{\"tab_id\":\"si_fixture\",\"url\":\"https://example.test/\"}",
+  "note": "Opened a tab."
+}

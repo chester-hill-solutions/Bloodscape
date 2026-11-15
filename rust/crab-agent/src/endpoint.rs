@@ -1,0 +1,951 @@
+//! Opt-in disposable read endpoint. The browser thread remains the only model/CEF owner.
+use crate::{
+    audit::{AuditEntry, AuditLog, AuditOutcome},
+    policy::{PolicyDecision, PolicyEngine},
+    provider::{
+        BrowserProvider, ProviderCall, ProviderError, ProviderResult, ProviderStart,
+        SnapshotProvider,
+    },
+    reads::ReadContext,
+    sessions::SessionRegistry,
+};
+use crab_protocol::{
+    grant::SessionGrant,
+    tool::{ToolProvenance, ToolResult},
+    McpError, McpRequest, McpResponse,
+};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_LINE: usize = 64 * 1024;
+const MAX_REPLY: usize = 4 * 1024 * 1024 - 16 * 1024;
+const MAX_CLIENTS: usize = 4;
+type Reply = Result<Value, McpError>;
+enum Command {
+    Initialize {
+        id: String,
+        name: String,
+        alive: Arc<AtomicBool>,
+        deadline: Instant,
+        reply: SyncSender<Reply>,
+    },
+    Call {
+        id: String,
+        params: Value,
+        alive: Arc<AtomicBool>,
+        deadline: Instant,
+        reply: SyncSender<Reply>,
+    },
+    Disconnect(String),
+}
+
+/// A bounded local provider, deliberately separate from production discovery/daemon transports.
+pub struct ReadEndpoint {
+    commands: Receiver<Command>,
+    sessions: SessionRegistry,
+    grant: SessionGrant,
+    audit: AuditLog,
+    stop: Arc<AtomicBool>,
+    sockets: Arc<Mutex<BTreeMap<String, UnixStream>>>,
+    connections: BTreeMap<String, Arc<AtomicBool>>,
+    listener: Option<JoinHandle<()>>,
+    directory: PathBuf,
+    discovery: PathBuf,
+    next_call: u64,
+    nonce: String,
+    pending: Vec<PendingCall>,
+    journey: bool,
+}
+
+struct PendingCall {
+    call: ProviderCall,
+    alive: Arc<AtomicBool>,
+    deadline: Instant,
+    reply: SyncSender<Reply>,
+    ticket: u64,
+}
+
+struct SetupFiles {
+    directory: PathBuf,
+    discovery: Option<PathBuf>,
+    committed: bool,
+}
+impl Drop for SetupFiles {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(path) = &self.discovery {
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_file(self.directory.join("read.sock"));
+            let _ = fs::remove_dir(&self.directory);
+        }
+    }
+}
+
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn error(code: i32, message: &str) -> McpError {
+    McpError::new(code, message)
+}
+fn failure(code: &str, message: &str, missing: Option<&str>) -> Value {
+    let mut detail = json!({"code":code,"hint":message,"retryable":false});
+    if let Some(value) = missing {
+        detail["missing_capability"] = json!(value);
+    }
+    json!({"content":[{"type":"text","text":message}],"isError":true,"structuredContent":detail})
+}
+fn result(value: &ToolResult) -> Value {
+    json!({"content":[{"type":"text","text":serde_json::to_string(value).unwrap()}]})
+}
+fn capability_name(value: crab_protocol::grant::Capability) -> String {
+    serde_json::to_value(value)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+impl ReadEndpoint {
+    pub fn start(support: &Path, grant: SessionGrant) -> io::Result<Self> {
+        if !crate::policy::is_read_only(&grant) {
+            return Err(io::Error::other(
+                "read endpoint requires immutable read-only grant",
+            ));
+        }
+        Self::start_inner(support, grant, false)
+    }
+
+    pub fn start_journey(support: &Path, grant: SessionGrant) -> io::Result<Self> {
+        let expected = crate::journey::own_tab_grant(grant.profile_id.clone(), grant.transport);
+        if grant != expected {
+            return Err(io::Error::other(
+                "journey endpoint requires the exact own-tab preview grant",
+            ));
+        }
+        Self::start_inner(support, grant, true)
+    }
+
+    fn start_inner(support: &Path, grant: SessionGrant, journey: bool) -> io::Result<Self> {
+        let endpoint_nonce = nonce()?;
+        // macOS sockaddr_un has a short path limit; keep the credential in a private short directory.
+        let short_root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        let directory = Path::new(short_root).join(format!("crab-read-{endpoint_nonce}"));
+        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        let mut setup = SetupFiles {
+            directory: directory.clone(),
+            discovery: None,
+            committed: false,
+        };
+        let path = directory.join("read.sock");
+        let listener = match UnixListener::bind(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_dir(&directory);
+                return Err(e);
+            }
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let discovery = support.join(if journey {
+            "rust-agent-journey.json"
+        } else {
+            "rust-agent-read.json"
+        });
+        // Never truncate somebody else's discovery file, including a symlink.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&discovery)?;
+        setup.discovery = Some(discovery.clone());
+        writeln!(
+            file,
+            "{}",
+            json!({"protocol_version":1,"scope":if journey {"disposable-agent-profile-journey-preview"} else {"disposable-agent-profile-read-preview"},"pid":std::process::id(),"socket":path,"profile_id":grant.profile_id.raw_value,"read_only":!journey})
+        )?;
+        file.sync_all()?;
+        let audit = AuditLog::open(support.join("rust-agent-audit.jsonl"), 200)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let (sender, commands) = mpsc::sync_channel(64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let sockets = Arc::new(Mutex::new(BTreeMap::new()));
+        let clients = Arc::new(AtomicUsize::new(0));
+        let listener_thread = {
+            let stop = stop.clone();
+            let sockets = sockets.clone();
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if clients.load(Ordering::Acquire) >= MAX_CLIENTS {
+                                continue;
+                            }
+                            // BSD accept can inherit O_NONBLOCK from the listener. Client writes
+                            // use bounded blocking I/O so a catalogue larger than the socket buffer
+                            // survives backpressure instead of being cut off after a partial write.
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
+                            let Ok(id) = nonce() else { continue };
+                            let Ok(read) = stream.try_clone() else {
+                                continue;
+                            };
+                            let Ok(control) = stream.try_clone() else {
+                                continue;
+                            };
+                            sockets.lock().unwrap().insert(id.clone(), control);
+                            clients.fetch_add(1, Ordering::AcqRel);
+                            let commands = sender.clone();
+                            let stop = stop.clone();
+                            let clients = clients.clone();
+                            let sockets = sockets.clone();
+                            thread::spawn(move || {
+                                let socket_id = id.clone();
+                                serve(stream, read, id, commands, stop, clients, journey);
+                                sockets.lock().unwrap().remove(&socket_id);
+                            });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+        setup.committed = true;
+        Ok(Self {
+            commands,
+            sessions: SessionRegistry::default(),
+            grant,
+            audit,
+            stop,
+            sockets,
+            connections: BTreeMap::new(),
+            listener: Some(listener_thread),
+            directory,
+            discovery,
+            next_call: 0,
+            nonce: endpoint_nonce,
+            pending: Vec::new(),
+            journey,
+        })
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.sessions_count()
+    }
+    fn sessions_count(&self) -> usize {
+        self.connections
+            .values()
+            .filter(|alive| alive.load(Ordering::Acquire))
+            .count()
+    }
+
+    fn connection_live(&self, id: &str, alive: &AtomicBool) -> bool {
+        if !alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let sockets = self
+            .sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(socket) = sockets.get(id) else {
+            alive.store(false, Ordering::Release);
+            return false;
+        };
+        let mut observed = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut observed, 1, 0) };
+        let mut live =
+            ready >= 0 && observed.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0;
+        if live && observed.revents & libc::POLLIN != 0 {
+            let mut byte = 0u8;
+            let count = unsafe {
+                libc::recv(
+                    socket.as_raw_fd(),
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            live = count != 0;
+            if count < 0 {
+                live = std::io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
+            }
+        }
+        if !live {
+            alive.store(false, Ordering::Release);
+        }
+        live
+    }
+
+    /// Existing read-only API, using the same provider scheduler as async journeys.
+    pub fn poll(&mut self, context: &ReadContext<'_>) {
+        self.poll_provider(&mut SnapshotProvider { context });
+    }
+
+    pub fn stop_provider(&mut self, provider: &mut dyn BrowserProvider) {
+        for pending in std::mem::take(&mut self.pending) {
+            provider.cancel(pending.ticket);
+            let answer = self.finish(
+                &pending.call,
+                Err(ProviderError::new(
+                    "session_ended",
+                    "The browser provider is shutting down.",
+                )),
+                provider,
+            );
+            if self.connection_live(&pending.call.session_id, &pending.alive) {
+                let _ = pending.reply.send(answer);
+            }
+        }
+        for id in self.connections.keys().cloned().collect::<Vec<_>>() {
+            provider.disconnected(&id);
+            self.sessions.disconnect(&id);
+        }
+        self.connections.clear();
+        self.stop.store(true, Ordering::Release);
+        for socket in self
+            .sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+        {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Bounded main-thread dispatch. No call blocks the CEF pump while awaiting a renderer.
+    pub fn poll_provider(&mut self, provider: &mut dyn BrowserProvider) {
+        let ended = self
+            .connections
+            .iter()
+            .filter(|(id, alive)| !self.connection_live(id, alive))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in ended {
+            self.connections.remove(&id);
+            self.sessions.disconnect(&id);
+            provider.disconnected(&id);
+        }
+        let pending = std::mem::take(&mut self.pending);
+        for pending in pending {
+            if !self.connection_live(&pending.call.session_id, &pending.alive)
+                || self.sessions.get(&pending.call.session_id).is_none()
+            {
+                provider.cancel(pending.ticket);
+                let _ = self.finish(
+                    &pending.call,
+                    Err(ProviderError::new(
+                        "session_ended",
+                        "The session has ended.",
+                    )),
+                    provider,
+                );
+                continue;
+            }
+            let value = if Instant::now() >= pending.deadline {
+                provider.cancel(pending.ticket);
+                Some(Err(ProviderError::new(
+                    if is_tab_action(&pending.call.tool) {
+                        "outcome_unknown"
+                    } else {
+                        "timed_out"
+                    },
+                    "The provider budget elapsed; inspect current state before retrying an action.",
+                )))
+            } else {
+                provider.poll(&pending.call, pending.ticket)
+            };
+            if let Some(value) = value {
+                let answer = self.finish(&pending.call, value, provider);
+                if self.connection_live(&pending.call.session_id, &pending.alive) {
+                    let _ = pending.reply.send(answer);
+                }
+            } else {
+                self.pending.push(pending);
+            }
+        }
+        for _ in 0..16 {
+            let Ok(command) = self.commands.try_recv() else {
+                break;
+            };
+            match command {
+                Command::Initialize {
+                    id,
+                    name,
+                    alive,
+                    deadline,
+                    reply,
+                } => {
+                    let answer = if self.connection_live(&id, &alive) && Instant::now() < deadline {
+                        self.sessions
+                            .connect(id.clone(), name, self.grant.clone())
+                            .map(|_| {
+                                self.connections.insert(id, alive);
+                                json!({})
+                            })
+                            .map_err(|_| error(-32602, "session already initialized"))
+                    } else {
+                        Err(error(-32603, "session ended"))
+                    };
+                    let _ = reply.send(answer);
+                }
+                Command::Disconnect(id) => {
+                    self.connections.remove(&id);
+                    self.sessions.disconnect(&id);
+                    provider.disconnected(&id);
+                }
+                Command::Call {
+                    id,
+                    params,
+                    alive,
+                    deadline,
+                    reply,
+                } => {
+                    if !self.connection_live(&id, &alive) {
+                        self.sessions.disconnect(&id);
+                        provider.disconnected(&id);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = reply.send(Err(error(-32603, "Browser provider timed out")));
+                        continue;
+                    }
+                    let call = match self.prepare(&id, params) {
+                        Ok(value) => value,
+                        Err(answer) => {
+                            let _ = reply.send(answer);
+                            continue;
+                        }
+                    };
+                    let capability = PolicyEngine::capability_for_tool(&call.tool)
+                        .expect("catalogue policy table");
+                    let request = crate::policy::PolicyRequest {
+                        tool: call.tool.clone(),
+                        capability,
+                        target_profile_id: call
+                            .arguments
+                            .get("profile_id")
+                            .and_then(Value::as_str)
+                            .map(|raw| crab_protocol::grant::EngineProfileId {
+                                raw_value: raw.into(),
+                            }),
+                        target_url: call
+                            .arguments
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        opens_multiple_tabs: false,
+                    };
+                    let refused = match PolicyEngine::evaluate(&request, &call.grant) {
+                        PolicyDecision::Allow => None,
+                        PolicyDecision::Deny { missing, reason } => {
+                            let name = capability_name(missing);
+                            let text=format!("Denied: {reason} This session does not hold '{name}'. It has to be on the grant before the call is made (`AGENT-SURFACE.md` §6) — an approval granted after the fact is not an authorization.");
+                            let mut value = failure("denied", &text, Some(&name));
+                            self.audit_answer(
+                                &call,
+                                &mut value,
+                                AuditOutcome::Denied,
+                                provider,
+                                false,
+                            );
+                            Some(value)
+                        }
+                        PolicyDecision::RequireConfirmation { reason } => {
+                            let text=format!("Confirmation required: {reason} This session holds the capability, but `AGENT-SURFACE.md` §12 puts this behind L3, so it needs the person's approval — and this call was not approved.");
+                            let mut value = failure("confirmation_required", &text, None);
+                            self.audit_answer(
+                                &call,
+                                &mut value,
+                                AuditOutcome::Denied,
+                                provider,
+                                false,
+                            );
+                            Some(value)
+                        }
+                    };
+                    if let Some(answer) = refused {
+                        let _ = reply.send(Ok(answer));
+                        continue;
+                    }
+                    if !self.connection_live(&id, &alive) || Instant::now() >= deadline {
+                        let answer = self.finish(
+                            &call,
+                            Err(ProviderError::new(
+                                "timed_out",
+                                "The call expired before provider dispatch.",
+                            )),
+                            provider,
+                        );
+                        if self.connection_live(&id, &alive) {
+                            let _ = reply.send(answer);
+                        } else {
+                            provider.disconnected(&id);
+                        }
+                        continue;
+                    }
+                    let started = if call.tool == "capabilities" {
+                        ProviderStart::Complete(Ok(self.capabilities(&call, provider)))
+                    } else if provider.implemented_tools().contains(&call.tool.as_str()) {
+                        provider.begin(&call)
+                    } else {
+                        ProviderStart::Complete(Err(ProviderError::new(
+                            "state_unavailable",
+                            "This tool is not implemented by the Rust preview.",
+                        )))
+                    };
+                    match started {
+                        ProviderStart::Complete(value) => {
+                            let value = if is_tab_action(&call.tool)
+                                && (!self.connection_live(&id, &alive)
+                                    || Instant::now() >= deadline)
+                            {
+                                let mut error=ProviderError::new("outcome_unknown","The action may have completed after its connection or deadline ended. Inspect current tabs before retrying.");
+                                if let Ok(tool) = &value {
+                                    error.target = serde_json::from_str::<Value>(&tool.data)
+                                        .ok()
+                                        .and_then(|data| {
+                                            data.get("tab_id")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string)
+                                        });
+                                }
+                                Err(error)
+                            } else {
+                                value
+                            };
+                            let answer = self.finish(&call, value, provider);
+                            if self.connection_live(&id, &alive) {
+                                let _ = reply.send(answer);
+                            } else {
+                                provider.disconnected(&id);
+                                self.sessions.disconnect(&id);
+                                self.connections.remove(&id);
+                            }
+                        }
+                        ProviderStart::Pending(ticket) => self.pending.push(PendingCall {
+                            call,
+                            alive,
+                            deadline,
+                            reply,
+                            ticket,
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare(&mut self, id: &str, params: Value) -> Result<ProviderCall, Reply> {
+        let Some(session) = self.sessions.get(id) else {
+            return Err(Ok(failure("session_ended", "The session has ended.", None)));
+        };
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return Err(Err(error(-32602, "Missing tool name")));
+        };
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(v)) => v.clone(),
+            _ => return Err(Err(error(-32602, "Tool arguments must be an object"))),
+        };
+        if args
+            .values()
+            .any(|v| !matches!(v, Value::String(_) | Value::Number(_) | Value::Bool(_)))
+        {
+            return Err(Err(error(
+                -32602,
+                "Tool arguments must be strings, numbers or booleans",
+            )));
+        }
+        if crate::catalog::descriptor(name).is_none() {
+            return Err(Ok(failure(
+                "unknown_tool",
+                &format!("Unknown tool: {name}"),
+                None,
+            )));
+        }
+        self.next_call += 1;
+        Ok(ProviderCall {
+            session_id: id.into(),
+            grant: session.grant,
+            call_id: format!("call_{}_{:x}", self.nonce, self.next_call),
+            tool: name.into(),
+            arguments: args,
+        })
+    }
+
+    fn capabilities(&self, call: &ProviderCall, provider: &dyn BrowserProvider) -> ToolResult {
+        let tools = crate::catalog::descriptors()
+            .into_iter()
+            .filter(|d| {
+                (provider.implemented_tools().contains(&d.name.as_str())
+                    || d.name == "capabilities")
+                    && PolicyEngine::capability_for_tool(&d.name)
+                        .is_some_and(|cap| call.grant.capabilities.contains(&cap))
+            })
+            .map(|d| json!({"name":d.name,"returns_page_content":d.returns_page_content}))
+            .collect::<Vec<_>>();
+        let mut capabilities = call
+            .grant
+            .capabilities
+            .iter()
+            .map(|v| capability_name(*v))
+            .collect::<Vec<_>>();
+        capabilities.sort();
+        let data = json!({"server":"crab-browser","read_only":crate::policy::is_read_only(&call.grant),"capabilities":capabilities,"tool_count":tools.len(),"tools":tools,"unmediated_devtools":{"enabled":false,"attached_clients":0,"detection":"available","audited":true}});
+        ToolResult{tool:call.tool.clone(),provenance:ToolProvenance::AppState,data:data.to_string(),note:Some(if self.journey {"Disposable own-tab preview: only the listed tools are implemented, and navigation/page reads require this connection's own tabs."} else {"Disposable Rust read preview. Only the tools listed here have an implemented backend; the complete catalogue retains compatibility names."}.into()),call_id:None,outcome:None,change:None,injection_signal:None}
+    }
+
+    fn finish(
+        &mut self,
+        call: &ProviderCall,
+        value: ProviderResult,
+        provider: &dyn BrowserProvider,
+    ) -> Reply {
+        let (mut answer, outcome, acted) = match value {
+            Ok(mut tool) => {
+                tool.call_id = Some(call.call_id.clone());
+                (
+                    result(&tool),
+                    AuditOutcome::Allowed,
+                    is_tab_action(&call.tool),
+                )
+            }
+            Err(failed) => {
+                let mut answer = failure(&failed.code, &failed.message, None);
+                answer["structuredContent"]["retryable"] = json!(failed.retryable);
+                if let Some(target) = failed.target {
+                    answer["structuredContent"]["target"] = json!(target);
+                }
+                let outcome = if matches!(
+                    failed.code.as_str(),
+                    "denied" | "foreign_item" | "session_ended"
+                ) {
+                    AuditOutcome::Denied
+                } else {
+                    AuditOutcome::Failed
+                };
+                (answer, outcome, failed.code == "outcome_unknown")
+            }
+        };
+        self.audit_answer(call, &mut answer, outcome, provider, acted);
+        Ok(answer)
+    }
+
+    fn audit_answer(
+        &mut self,
+        call: &ProviderCall,
+        answer: &mut Value,
+        outcome: AuditOutcome,
+        provider: &dyn BrowserProvider,
+        acted: bool,
+    ) {
+        let arguments = call
+            .arguments
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| v.to_string()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let entry = AuditEntry::from_call(
+            iso_now(),
+            call.grant.transport,
+            &call.tool,
+            &arguments,
+            &provider.known_ids(),
+            outcome,
+            Some(call.call_id.clone()),
+        );
+        if entry.and_then(|value| self.audit.record(value)).is_err() {
+            *answer = if acted {
+                failure("outcome_unknown","The browser action may have completed but its audit could not be persisted. Inspect current state before retrying.",None)
+            } else {
+                failure(
+                    "audit_unavailable",
+                    "The read could not be audited; its result was withheld.",
+                    None,
+                )
+            };
+        }
+    }
+}
+
+impl Drop for ReadEndpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for stream in self.sockets.lock().unwrap().values() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(thread) = self.listener.take() {
+            let _ = thread.join();
+        }
+        let _ = fs::remove_file(&self.discovery);
+        let _ = fs::remove_file(self.directory.join("read.sock"));
+        let _ = fs::remove_dir(&self.directory);
+    }
+}
+
+fn serve(
+    mut stream: UnixStream,
+    mut read: UnixStream,
+    id: String,
+    commands: SyncSender<Command>,
+    stop: Arc<AtomicBool>,
+    clients: Arc<AtomicUsize>,
+    journey: bool,
+) {
+    let alive = Arc::new(AtomicBool::new(true));
+    let (lines, requests) = mpsc::sync_channel(8);
+    let reader_alive = alive.clone();
+    let reader_stop = stop.clone();
+    let reader_id = id.clone();
+    let reader_commands = commands.clone();
+    let _ = read.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let reader = thread::spawn(move || {
+        let mut pending = Vec::new();
+        let mut chunk = [0u8; 4096];
+        'reading: while reader_alive.load(Ordering::Acquire) && !reader_stop.load(Ordering::Acquire)
+        {
+            match read.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for byte in &chunk[..n] {
+                        if *byte == b'\n' {
+                            let Ok(line) = String::from_utf8(std::mem::take(&mut pending)) else {
+                                break 'reading;
+                            };
+                            if lines.try_send(line).is_err() {
+                                break 'reading;
+                            }
+                        } else {
+                            pending.push(*byte);
+                            if pending.len() > MAX_LINE {
+                                break 'reading;
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        reader_alive.store(false, Ordering::Release);
+        let _ = reader_commands.try_send(Command::Disconnect(reader_id));
+    });
+    let mut initialized = false;
+    let mut revision = "2024-11-05";
+    while alive.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+        let line = match requests.recv_timeout(Duration::from_millis(100)) {
+            Ok(v) => v,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        };
+        let request = match McpRequest::decode(&line) {
+            Ok(v) => v,
+            Err(crab_protocol::McpDecodeError::MalformedJson) => {
+                let _ = writeln!(
+                    stream,
+                    "{}",
+                    McpResponse::failure(error(-32700, "Parse error"), None).json_line()
+                );
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if request.is_notification() {
+            continue;
+        }
+        let params = request.params.unwrap_or_else(|| json!({}));
+        let answer = match request.method.as_str() {
+            "initialize" if !initialized => {
+                let name = params
+                    .pointer("/clientInfo/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Read client")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect();
+                let (reply, response) = mpsc::sync_channel(1);
+                if commands
+                    .send(Command::Initialize {
+                        id: id.clone(),
+                        name,
+                        alive: alive.clone(),
+                        deadline: Instant::now() + Duration::from_secs(3),
+                        reply,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                match response.recv_timeout(Duration::from_secs(3)) {
+                    Ok(Ok(_)) => {
+                        initialized = true;
+                        revision = crate::wire::negotiate_revision(
+                            params.get("protocolVersion").and_then(Value::as_str),
+                        );
+                        Ok(
+                            json!({"protocolVersion":revision,"capabilities":{"tools":{}},"serverInfo":{"name":"crab-browser","version":if journey {"rust-journey-preview"}else{"rust-read-preview"}},"instructions":if journey {"Disposable own-tab journey preview. Call capabilities for implemented tools; actions and page-text reads require this connection’s own tabs. No page interaction or arbitrary JavaScript is available."}else{"Disposable agent-profile Rust read preview. Acting and page-text backends are unavailable; call capabilities for implemented tools."}}),
+                        )
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(error(-32603, "Browser provider timed out")),
+                }
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" if initialized => Ok(crate::wire::tools_list(revision)),
+            "tools/call" if initialized => {
+                let budget = call_budget(&params);
+                let action = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_tab_action);
+                let (reply, response) = mpsc::sync_channel(1);
+                if commands
+                    .send(Command::Call {
+                        id: id.clone(),
+                        params,
+                        alive: alive.clone(),
+                        deadline: Instant::now() + budget,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                response
+                    .recv_timeout(budget)
+                    .unwrap_or_else(|_| Ok(failure(if action {"outcome_unknown"}else{"timed_out"},if action {"The browser action may have completed. Inspect current tabs before retrying."}else{"The browser provider budget elapsed."},None)))
+            }
+            "tools/list" | "tools/call" => Err(error(
+                -32602,
+                "Initialize this session before calling tools",
+            )),
+            "initialize" => Err(error(-32602, "Session already initialized")),
+            _ => Err(error(-32601, "Method not found")),
+        };
+        let response_id = request.id.clone();
+        let answer = answer.map(|value| {
+            if request.method == "tools/call" && value.get("isError") != Some(&Value::Bool(true)) {
+                if let Some(envelope) = value
+                    .pointer("/content/0/text")
+                    .and_then(Value::as_str)
+                    .and_then(|text| serde_json::from_str::<ToolResult>(text).ok())
+                {
+                    return crate::wire::success(&envelope, revision);
+                }
+            }
+            value
+        });
+        let mut response = match answer {
+            Ok(v) => McpResponse::result(v, request.id),
+            Err(e) => McpResponse::failure(e, request.id),
+        }
+        .json_line();
+        if response.len() > MAX_REPLY {
+            response = McpResponse::result(
+                failure(
+                    "reply_too_large",
+                    "The reply exceeds the message budget; narrow the read.",
+                    None,
+                ),
+                response_id,
+            )
+            .json_line();
+        }
+        if !alive.load(Ordering::Acquire) || writeln!(stream, "{response}").is_err() {
+            break;
+        }
+    }
+    alive.store(false, Ordering::Release);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    drop(requests);
+    let _ = reader.join();
+    let _ = commands.try_send(Command::Disconnect(id));
+    clients.fetch_sub(1, Ordering::AcqRel);
+}
+
+pub fn iso_now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (seconds / 86400) as i64 + 719468;
+    let era = days / 146097;
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+fn is_tab_action(tool: &str) -> bool {
+    matches!(tool, "open_tab" | "navigate")
+}
+fn call_budget(params: &Value) -> Duration {
+    match params.get("name").and_then(Value::as_str) {
+        Some("wait_for_navigation") => {
+            let ms = params
+                .pointer("/arguments/timeout_ms")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .unwrap_or(30_000)
+                .clamp(1, 120_000);
+            Duration::from_millis(ms + 1000)
+        }
+        Some("get_page_text") => Duration::from_secs(7),
+        _ => Duration::from_secs(3),
+    }
+}

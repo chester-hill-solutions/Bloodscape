@@ -1,0 +1,598 @@
+use crate::model::{
+    ContentPane, EngineProfileID, ItemKind, PaneArrangement, PaneID, PaneWidthMode, SidebarItem,
+    SidebarItemContent, SidebarItemID, Space, SpaceID, SpaceTheme, Window, WindowID, WindowMode,
+    Workspace,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const WORKSPACE_SCHEMA_VERSION: i64 = 7;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SelectionError {
+    UnsupportedSchemaVersion(i64),
+    InvalidDocument(String),
+    UnknownWindow,
+    UnknownSpace,
+    SpaceBelongsToAnotherWindow,
+    SpaceIsNotActive,
+    UnknownItem,
+    ItemBelongsToAnotherWindow,
+    ItemIsNotInCurrentSpace,
+    NoPaneAvailable,
+    ItemIsNotOpen,
+    DuplicateID,
+    ItemIsNotTab,
+}
+
+impl std::fmt::Display for SelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedSchemaVersion(version) => {
+                write!(f, "workspace schema version {version} is unsupported")
+            }
+            Self::InvalidDocument(message) => write!(f, "invalid workspace document: {message}"),
+            Self::UnknownWindow => f.write_str("window does not exist"),
+            Self::UnknownSpace => f.write_str("space does not exist"),
+            Self::SpaceBelongsToAnotherWindow => f.write_str("space belongs to a different window"),
+            Self::SpaceIsNotActive => f.write_str("item selection is limited to the active space"),
+            Self::UnknownItem => f.write_str("sidebar item does not exist"),
+            Self::ItemBelongsToAnotherWindow => {
+                f.write_str("sidebar item belongs to a different window")
+            }
+            Self::ItemIsNotInCurrentSpace => f.write_str("sidebar item is not in the active space"),
+            Self::NoPaneAvailable => f.write_str("active space has no pane to select into"),
+            Self::ItemIsNotOpen => f.write_str("sidebar item is not open in a pane"),
+            Self::DuplicateID => f.write_str("stable ID is already in use"),
+            Self::ItemIsNotTab => f.write_str("sidebar item is not a tab"),
+        }
+    }
+}
+
+impl std::error::Error for SelectionError {}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct WorkspaceEnvelope {
+    #[serde(rename = "schemaVersion")]
+    schema_version: i64,
+    document: Workspace,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+/// One in-memory owner for the supported v7 envelope. It performs no file I/O.
+///
+/// Fields not modeled yet remain in flattened `serde_json::Value` data at
+/// workspace/profile, archive/work-item, folder, pane-layout, and item-content
+/// boundaries. Selection mutates only typed active-space/pane/item fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceDocument {
+    envelope: WorkspaceEnvelope,
+}
+
+impl WorkspaceDocument {
+    /// Creates a disposable v7 browsing document with one profile, window,
+    /// space, sidebar tab, and pane. IDs are supplied by the caller so the
+    /// application can own its stable-ID policy without a second tab store.
+    pub fn bootstrap_single_tab(
+        profile_id: EngineProfileID,
+        profile_name: impl Into<String>,
+        profile_storage_id: impl Into<String>,
+        window_id: WindowID,
+        space_id: SpaceID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        title: impl Into<String>,
+        url: Option<String>,
+    ) -> Self {
+        let mut profile = serde_json::Map::new();
+        profile.insert(
+            "id".into(),
+            serde_json::json!({"rawValue": profile_id.as_str()}),
+        );
+        profile.insert("storageID".into(), Value::String(profile_storage_id.into()));
+        profile.insert("name".into(), Value::String(profile_name.into()));
+        profile.insert("isIncognito".into(), Value::Bool(false));
+        profile.insert("isAgentProfile".into(), Value::Bool(false));
+
+        let item = make_tab_item(item_id.clone(), Some(title.into()), url);
+        let space = Space {
+            id: space_id.clone(),
+            title: "Personal".into(),
+            profile_id,
+            theme: SpaceTheme::default(),
+            top_apps: vec![],
+            pinned: vec![],
+            unpinned: vec![item],
+            folders: vec![],
+            content: vec![ContentPane {
+                id: pane_id.clone(),
+                item_id,
+                width_mode: PaneWidthMode::Contain,
+                custom_width: None,
+                share: None,
+                extra: Map::new(),
+            }],
+            active_pane_id: Some(pane_id),
+            arrangement: PaneArrangement::Row,
+            pane_layout: None,
+            extra: Map::new(),
+        };
+        let window = Window {
+            id: window_id,
+            mode: WindowMode::Normal,
+            spaces: vec![space],
+            active_space_id: Some(space_id),
+            extra: Map::new(),
+        };
+        Self {
+            envelope: WorkspaceEnvelope {
+                schema_version: WORKSPACE_SCHEMA_VERSION,
+                document: Workspace {
+                    profiles: vec![Value::Object(profile)],
+                    windows: vec![window],
+                    archive: vec![],
+                    work_items: vec![],
+                    retained_agent_tab_ids: Default::default(),
+                    extra: Map::new(),
+                },
+                extra: Map::new(),
+            },
+        }
+    }
+
+    pub fn from_json(input: &str) -> Result<Self, SelectionError> {
+        let value: Value = serde_json::from_str(input)
+            .map_err(|error| SelectionError::InvalidDocument(error.to_string()))?;
+        Self::from_value(value)
+    }
+
+    pub fn from_value(value: Value) -> Result<Self, SelectionError> {
+        let version = value
+            .as_object()
+            .and_then(|object| object.get("schemaVersion"))
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                SelectionError::InvalidDocument("schemaVersion is missing or not an integer".into())
+            })?;
+        if version != WORKSPACE_SCHEMA_VERSION {
+            return Err(SelectionError::UnsupportedSchemaVersion(version));
+        }
+        let mut envelope: WorkspaceEnvelope = serde_json::from_value(value)
+            .map_err(|error| SelectionError::InvalidDocument(error.to_string()))?;
+
+        // These are the current Swift decoders' defaults for absent optional
+        // selections. Canonical v7 saves include them after a model is loaded.
+        for window in &mut envelope.document.windows {
+            if window.active_space_id.is_none() {
+                window.active_space_id = window.spaces.first().map(|space| space.id.clone());
+            }
+            for space in &mut window.spaces {
+                if space.active_pane_id.is_none() {
+                    space.active_pane_id = space.content.first().map(|pane| pane.id.clone());
+                }
+            }
+        }
+        Ok(Self { envelope })
+    }
+
+    pub fn workspace(&self) -> &Workspace {
+        &self.envelope.document
+    }
+
+    pub fn to_value(&self) -> Result<Value, SelectionError> {
+        serde_json::to_value(&self.envelope)
+            .map_err(|error| SelectionError::InvalidDocument(error.to_string()))
+    }
+
+    pub fn to_json(&self) -> Result<String, SelectionError> {
+        serde_json::to_string_pretty(&self.envelope)
+            .map_err(|error| SelectionError::InvalidDocument(error.to_string()))
+    }
+
+    /// Opens a Swift-shaped tab: a sidebar item and its pane are added together.
+    /// `activate=false` still creates a pane but leaves active-pane selection alone.
+    pub fn open_tab(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        title: Option<String>,
+        url: Option<String>,
+        activate: bool,
+    ) -> Result<(), SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|w| &w.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let Some(space_index) = self.envelope.document.windows[window_index]
+            .spaces
+            .iter()
+            .position(|s| &s.id == space_id)
+        else {
+            return if self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .any(|w| w.space(space_id).is_some())
+            {
+                Err(SelectionError::SpaceBelongsToAnotherWindow)
+            } else {
+                Err(SelectionError::UnknownSpace)
+            };
+        };
+        if self.envelope.document.item_location(&item_id).is_some()
+            || self
+                .envelope
+                .document
+                .retained_agent_tab_ids
+                .contains(&item_id)
+            || self.envelope.document.archive.iter().any(|entry| {
+                entry
+                    .get("id")
+                    .and_then(|id| id.get("rawValue"))
+                    .and_then(Value::as_str)
+                    == Some(item_id.as_str())
+            })
+            || self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .flat_map(|w| &w.spaces)
+                .flat_map(|s| &s.content)
+                .any(|p| p.id == pane_id)
+        {
+            return Err(SelectionError::DuplicateID);
+        }
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        space
+            .unpinned
+            .push(make_tab_item(item_id.clone(), title, url));
+        space.content.push(ContentPane {
+            id: pane_id.clone(),
+            item_id,
+            width_mode: PaneWidthMode::Contain,
+            custom_width: None,
+            share: None,
+            extra: Map::new(),
+        });
+        if activate {
+            space.active_pane_id = Some(pane_id);
+        }
+        Ok(())
+    }
+
+    /// Closes a tab's pane using `Workspace.closePane` model semantics. The UI
+    /// applies any last-visible-pane rule; this reducer permits an empty space.
+    /// Swift `Date`'s default JSON encoding is seconds since 2001-01-01 UTC.
+    pub fn close_tab(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+        archive: bool,
+        archived_at_since_2001: f64,
+    ) -> Result<bool, SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|w| &w.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let Some(space_index) = self.envelope.document.windows[window_index]
+            .spaces
+            .iter()
+            .position(|s| &s.id == space_id)
+        else {
+            return if self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .any(|w| w.space(space_id).is_some())
+            {
+                Err(SelectionError::SpaceBelongsToAnotherWindow)
+            } else {
+                Err(SelectionError::UnknownSpace)
+            };
+        };
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        let Some(item) = space.item(item_id) else {
+            return match self.envelope.document.item_location(item_id) {
+                Some((other_window, _)) if other_window != window_id => {
+                    Err(SelectionError::ItemBelongsToAnotherWindow)
+                }
+                Some((_, other_space)) if other_space != space_id => {
+                    Err(SelectionError::ItemIsNotInCurrentSpace)
+                }
+                Some(_) => Err(SelectionError::ItemIsNotOpen),
+                None => Err(SelectionError::UnknownItem),
+            };
+        };
+        if item.content.kind != ItemKind::Tab {
+            return Err(SelectionError::ItemIsNotTab);
+        }
+        let Some(pane_index) = space
+            .content
+            .iter()
+            .position(|pane| &pane.item_id == item_id)
+        else {
+            return Err(SelectionError::ItemIsNotOpen);
+        };
+        let pane = space.content.remove(pane_index);
+        if space.active_pane_id.as_ref() == Some(&pane.id) {
+            space.active_pane_id = space.content.last().map(|pane| pane.id.clone());
+        }
+        if !space.content.iter().any(|other| other.item_id == *item_id) {
+            let Some(closed) = remove_item(space, item_id) else {
+                return Err(SelectionError::UnknownItem);
+            };
+            if archive {
+                self.envelope.document.archive.push(serde_json::json!({
+                    "id": {"rawValue": item_id.as_str()},
+                    "item": closed,
+                    "archivedAt": archived_at_since_2001
+                }));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Updates the stored URL on the typed tab item; no engine/browser state is
+    /// created or retained by this model operation.
+    pub fn update_tab_url(
+        &mut self,
+        item_id: &SidebarItemID,
+        url: Option<String>,
+    ) -> Result<bool, SelectionError> {
+        for window in &mut self.envelope.document.windows {
+            for space in &mut window.spaces {
+                if let Some(item) = find_item_mut(space, item_id) {
+                    if item.content.kind != ItemKind::Tab {
+                        return Err(SelectionError::ItemIsNotTab);
+                    }
+                    if let Some(url) = url {
+                        item.content
+                            .value
+                            .as_object_mut()
+                            .ok_or_else(|| {
+                                SelectionError::InvalidDocument("tab value is not an object".into())
+                            })?
+                            .insert("url".into(), Value::String(url));
+                    } else if let Some(value) = item.content.value.as_object_mut() {
+                        value.remove("url");
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Err(SelectionError::UnknownItem)
+    }
+
+    /// Read-only UI projection in Swift sidebar tier order.
+    pub fn tabs(&self, window_id: &WindowID, space_id: &SpaceID) -> Option<Vec<TabProjection>> {
+        let window = self.envelope.document.window(window_id)?;
+        let space = window.space(space_id)?;
+        let active_item_id = space
+            .effective_active_pane_id()
+            .and_then(|active| space.content.iter().find(|p| &p.id == active))
+            .map(|p| &p.item_id);
+        Some(
+            space
+                .top_apps
+                .iter()
+                .chain(&space.pinned)
+                .chain(&space.unpinned)
+                .filter(|item| item.content.kind == ItemKind::Tab)
+                .map(|item| TabProjection {
+                    id: item.id.clone(),
+                    title: item.title(),
+                    url: item.url().map(str::to_owned),
+                    is_active: active_item_id == Some(&item.id),
+                })
+                .collect(),
+        )
+    }
+
+    pub fn active_item(&self, window_id: &WindowID) -> Option<&SidebarItem> {
+        let window = self.envelope.document.window(window_id)?;
+        let space = window.active_space()?;
+        let pane_id = space.effective_active_pane_id()?;
+        let pane = space.content.iter().find(|pane| &pane.id == pane_id)?;
+        space.item(&pane.item_id)
+    }
+
+    pub fn current_url(&self, window_id: &WindowID) -> Option<&str> {
+        self.active_item(window_id)?.url()
+    }
+
+    /// Select a space inside the addressed window. A valid repeated selection
+    /// is a no-op; a stale/cross-window ID leaves the document untouched.
+    pub fn select_space(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+    ) -> Result<bool, SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let window = &self.envelope.document.windows[window_index];
+        if !window.spaces.iter().any(|space| &space.id == space_id) {
+            if self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .any(|other| other.spaces.iter().any(|space| &space.id == space_id))
+            {
+                return Err(SelectionError::SpaceBelongsToAnotherWindow);
+            }
+            return Err(SelectionError::UnknownSpace);
+        }
+        if window.active_space_id_for_selection() == Some(space_id) {
+            return Ok(false);
+        }
+        self.envelope.document.windows[window_index].active_space_id = Some(space_id.clone());
+        Ok(true)
+    }
+
+    /// Select an item in the addressed active space. If another pane already
+    /// shows it, that pane becomes active; otherwise the active pane is reused.
+    /// No item is duplicated and invalid selections are transactional no-ops.
+    pub fn select_item(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+    ) -> Result<bool, SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let window = &self.envelope.document.windows[window_index];
+        if !window.spaces.iter().any(|space| &space.id == space_id) {
+            if self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .any(|other| other.spaces.iter().any(|space| &space.id == space_id))
+            {
+                return Err(SelectionError::SpaceBelongsToAnotherWindow);
+            }
+            return Err(SelectionError::UnknownSpace);
+        }
+        if window.active_space().map(|space| &space.id) != Some(space_id) {
+            return Err(SelectionError::SpaceIsNotActive);
+        }
+        let space = window.space(space_id).expect("space was checked above");
+        if !space.contains_item(item_id) {
+            match self.envelope.document.item_location(item_id) {
+                Some((other_window, _)) if other_window != window_id => {
+                    return Err(SelectionError::ItemBelongsToAnotherWindow);
+                }
+                Some(_) => return Err(SelectionError::ItemIsNotInCurrentSpace),
+                None => return Err(SelectionError::UnknownItem),
+            }
+        }
+
+        let space = self.envelope.document.windows[window_index]
+            .space(space_id)
+            .expect("space was checked above");
+        let Some(active_pane_id) = space.effective_active_pane_id().cloned() else {
+            return Err(SelectionError::NoPaneAvailable);
+        };
+
+        if let Some(existing_pane) = space
+            .content
+            .iter()
+            .find(|pane| pane.item_id == *item_id && pane.id != active_pane_id)
+        {
+            let selected_pane_id = existing_pane.id.clone();
+            let space = self.envelope.document.windows[window_index]
+                .space_mut(space_id)
+                .expect("space was checked above");
+            if space.active_pane_id.as_ref() == Some(&selected_pane_id) {
+                return Ok(false);
+            }
+            space.active_pane_id = Some(selected_pane_id);
+            return Ok(true);
+        }
+
+        let space = self.envelope.document.windows[window_index]
+            .space_mut(space_id)
+            .expect("space was checked above");
+        let Some(pane) = space
+            .content
+            .iter_mut()
+            .find(|pane| pane.id == active_pane_id)
+        else {
+            return Err(SelectionError::NoPaneAvailable);
+        };
+        if pane.item_id == *item_id && space.active_pane_id.as_ref() == Some(&active_pane_id) {
+            return Ok(false);
+        }
+        pane.item_id = item_id.clone();
+        space.active_pane_id = Some(active_pane_id);
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabProjection {
+    pub id: SidebarItemID,
+    pub title: String,
+    pub url: Option<String>,
+    pub is_active: bool,
+}
+
+fn make_tab_item(id: SidebarItemID, title: Option<String>, url: Option<String>) -> SidebarItem {
+    let mut value = Map::new();
+    if let Some(url) = url {
+        value.insert("url".into(), Value::String(url));
+    }
+    value.insert("isAudible".into(), Value::Bool(false));
+    SidebarItem {
+        id,
+        content: SidebarItemContent {
+            kind: ItemKind::Tab,
+            value: Value::Object(value),
+            extra: Map::new(),
+        },
+        custom_title: title,
+        custom_icon_name: None,
+        is_archived: false,
+        extra: Map::new(),
+    }
+}
+
+fn find_item_mut<'a>(space: &'a mut Space, id: &SidebarItemID) -> Option<&'a mut SidebarItem> {
+    space
+        .top_apps
+        .iter_mut()
+        .chain(&mut space.pinned)
+        .chain(&mut space.unpinned)
+        .find(|item| &item.id == id)
+}
+
+fn remove_item(space: &mut Space, id: &SidebarItemID) -> Option<SidebarItem> {
+    let mut removed = None;
+    for items in [&mut space.top_apps, &mut space.pinned, &mut space.unpinned] {
+        if let Some(index) = items.iter().position(|item| &item.id == id) {
+            removed = Some(items.remove(index));
+            break;
+        }
+    }
+    if removed.is_some() {
+        for folder in &mut space.folders {
+            if let Some(item_ids) = folder.get_mut("itemIDs").and_then(Value::as_array_mut) {
+                item_ids.retain(|entry| {
+                    entry.get("rawValue").and_then(Value::as_str) != Some(id.as_str())
+                });
+            }
+        }
+    }
+    removed
+}

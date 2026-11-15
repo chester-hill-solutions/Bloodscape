@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "batch": "BV-68 / VG-06 bounded persistent-profile and fixture-auth observation",
+  "status": "partial",
+  "candidate": {
+    "receipt": "spike/rune-cef/cef150-v1-candidate-build.json",
+    "bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-v1-20261112",
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "profile_mode": "isolated-pair",
+    "profile_storage_root": "candidate-only support directory; live browser profile untouched",
+    "candidate_build_receipt_sha256": "b744fcefc37f0b24688dbebd5f9eb90109455d9b1a9d8651158874f8713ef5e3"
+  },
+  "observations": {
+    "profile_adoption": {
+      "left": {"browser_id": 1, "profile_key": "left"},
+      "right": {"browser_id": 2, "profile_key": "right"},
+      "result": "both persistent contexts adopted as separate browser identities"
+    },
+    "cross_profile_fixture_auth": {
+      "right": "fixture login created one active disposable session",
+      "left": "remained signed out while right was active",
+      "out_of_band_fixture_state": "one active fixture-session-1; no grants or unrelated-state changes observed",
+      "result": "bounded isolated-pair cookie/session separation observed"
+    },
+    "session_cookie_after_app_relaunch": {
+      "fixture_server": "kept running with its active fixture session across candidate restart",
+      "candidate_ui": "both panes rendered signed out after relaunch; the candidate profile did not send the session-only fixture cookie",
+      "out_of_band_state_after_relaunch": "fixture-session-1 remained active on the server with one login audit entry",
+      "current_cef_configuration": "persistSessionCookies defaults false",
+      "result": "session cookie did not survive relaunch under the current default"
+    }
+  },
+  "unverified": [
+    "The user chose an explicit persistent-profile session-cookie setting with default off; the setting is not implemented yet.",
+    "No enabled/disabled cookie-setting effect matrix was tested.",
+    "localStorage, IndexedDB, CacheStorage, service-worker state, agent/private profiles, crash recovery, and profile clearing were not tested.",
+    "AUTH-03 and AUTH-04 remain Partial; this is not a full-case pass."
+  ],
+  "evidence_inputs": [
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-v1-first-run-20261112.log", "sha256": "85ef6250a43f27f104c5aa471b5108dc633b6fecabbd9fa61151b342811360c5"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-v1-isolation-run-20261112.log", "sha256": "2d7eeff1b52ae2677738ad18991253aeacfb35b97414d2cfea35eecd4bf7f70c"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/v1-profile-pair-before-restart.png", "sha256": "0577acd3cc6f71b6756b77e6db3bebb8cb87ae489339345cd51701327301cb56"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/v1-profile-cookie-after-restart.png", "sha256": "7830e4a621c0d3e87ea7d3b5ff35c41773b06f22efde66a26c8a91e80cde2ce9"}
+  ],
+  "cleanup": "Candidate and fixture server were stopped; fixture state was reset to baseline. Production CEF 148 sources, the live CrabScape app, and its profile were untouched."
+}

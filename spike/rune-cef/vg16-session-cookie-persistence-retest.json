@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "batch": "VG-16 opt-in session-cookie persistence timing retest",
+  "status": "bounded-pass; intermittent-failure-claim-not-reproduced",
+  "candidate_scope": {
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "profile_mode": "persistent",
+    "preference": {"persist_session_cookies": true},
+    "support_paths": [
+      "candidate-only support-persistdiag-quick-20261114",
+      "candidate-only support-persistdiag-wait-20261114"
+    ],
+    "live_browser_profile_touched": false
+  },
+  "observations": {
+    "quick_clean_quit": {
+      "fixture_server": "confirmed fixture-session-1 active with one login audit entry before quit",
+      "cookie_table_while_browser_running": [],
+      "quit": "Finish control, clean process exit, RUNE_CEF_SHUTDOWN_COMPLETE and QUIT_AUDIT observed",
+      "cookie_table_after_exit": [{"name": "rune_fixture_session", "expires_utc": 0, "is_persistent": false}],
+      "result": "session cookie reached the profile database during clean shutdown despite not appearing in the earlier live-table read"
+    },
+    "relaunched_cookie_restore": {
+      "sequence": "after clean shutdown, relaunch the same support/profile and navigate to the still-running loopback fixture",
+      "rendered_state": "signed in",
+      "repeat": "the same profile rendered signed in on two separate relaunches",
+      "result": "pass-bounded"
+    }
+  },
+  "reassessment": "The earlier 2-of-4 'missing cookie' report is not reproduced by this corrected clean-shutdown protocol. A session row absent while CEF is running is not a persistence failure by itself: in the quick run the row appeared after CEF's clean shutdown. The earlier attempts did not preserve enough per-run shutdown and timing evidence to determine whether they tested pre-quit state or an actual failed clean relaunch.",
+  "remaining": [
+    "This is two bounded persistent-profile relaunch confirmations, not a statistically meaningful reliability soak.",
+    "The broader AUTH-03/04 profile/persona/relaunch matrix remains incomplete; both ledger rows stay Partial."
+  ],
+  "evidence_inputs": [
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-persistdiag-quick-20261114.log", "sha256": "83a3a3f87126eb92dc6df71af15de60e3d223d207b80a510e074edae14dd7d7e"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/build-provenance-persistdiag-quick-20261114.json", "sha256": "4a4a600b36e52896214eebbaee43185b907a7f8b16b566bbb84a9fc22538cf95"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/support-persistdiag-quick-20261114/cef/persistent/Cookies", "sha256": "4d47b6ebe70427280b09fa2517c43b296e6dafa0e047af973dd961fa35dbeb94"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-persistdiag-wait-20261114.log", "sha256": "0a61ea4c6947fdc50368ae1491d1826f48f299a1e4a9758692f87a192f8bfa3e"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/build-provenance-persistdiag-wait-20261114.json", "sha256": "daf849c498df9a9317796b624a8b307b634bd1fbceffdcca7776be58c05a0ef7"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/persistdiag-session-cookie-survived.png", "sha256": "ae6b38bc3323f28f56d1fd788ee2ef3b151b0eef264009816460a0f75b13ba9d"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/support-persistdiag-wait-20261114/session-cookie-preference.json", "sha256": "f5dad33c5f20192419ea652baeae0feaa6fe9990e6f176754ad439738c18b087"}
+  ],
+  "cleanup": "Both disposable candidates exited cleanly. The loopback fixture and server-side state remain controlled candidate data; no live profile was accessed."
+}

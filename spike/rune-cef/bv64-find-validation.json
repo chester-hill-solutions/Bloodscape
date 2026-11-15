@@ -1,0 +1,147 @@
+{
+  "final_session": {
+    "all_browsers_drained_before_shutdown": true,
+    "all_find_close_focus_scheduled": true,
+    "all_find_focus_receipts_true": true,
+    "all_submissions_find_next": true,
+    "browser_ids_attached": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "clean_quit_audit": {
+      "initialized": 0,
+      "owned_browsers": 0
+    },
+    "find_close_count": 4,
+    "find_focus_receipt_count": 4,
+    "find_submitted_count": 13,
+    "focus_receipts": [
+      {
+        "browser_id": 1,
+        "focused": true,
+        "owner_id": 1,
+        "reason": "restored-find-responder",
+        "responder": "RenderWidgetHostViewCocoa",
+        "slot": "left",
+        "tab_id": 1
+      },
+      {
+        "browser_id": 1,
+        "focused": true,
+        "owner_id": 1,
+        "reason": "restored-find-responder",
+        "responder": "RenderWidgetHostViewCocoa",
+        "slot": "left",
+        "tab_id": 1
+      },
+      {
+        "browser_id": 2,
+        "focused": true,
+        "owner_id": 1,
+        "reason": "prior-responder-unavailable",
+        "responder": "RenderWidgetHostViewCocoa",
+        "slot": "right",
+        "tab_id": 1
+      },
+      {
+        "browser_id": 4,
+        "focused": true,
+        "owner_id": 1,
+        "reason": "prior-responder-unavailable",
+        "responder": "RenderWidgetHostViewCocoa",
+        "slot": "right",
+        "tab_id": 2
+      }
+    ],
+    "log": "spike/rune-cef/.cache/bv64-final-find-https.log",
+    "log_sha256": "191c67792115488bea3c2decae47b53bcc7056161cab789bd30e1610d22a3bca",
+    "native_tests": {
+      "composition": {
+        "SwiftTesting": 15,
+        "XCTest": 26
+      },
+      "count": 41,
+      "log": "spike/rune-cef/.cache/bv64-activate-native-tests.log",
+      "log_sha256": "564dab3844231d23e8f55dbb85451927dbe779b92ca01b451bf9bec79114c596"
+    },
+    "query_lengths_utf16_in_log_order": [
+      7,
+      7,
+      7,
+      7,
+      2,
+      9,
+      19,
+      19,
+      8,
+      8,
+      8,
+      8,
+      8
+    ],
+    "retained_tabs_created": 2,
+    "runtime_ready_session_number": 45
+  },
+  "full_75_case_matrix_passed": false,
+  "full_mac_01_passed": false,
+  "manual_desktop_observations": {
+    "address_shortcut": "Cmd-F then Cmd-L closed Find; address entry and Return navigated as intended. The first AX read was before page load completed; later load completed normally.",
+    "japanese_query": "Cmd-F with \"\u6771\u4eac\" and Return visibly highlighted Tokyo.",
+    "left_notes_search": "Starting from the bottom of Notes, Return on \"lantern\" selected the first occurrence; Next selected the second; Previous returned to the first; Shift-Return wrapped to the third.",
+    "observer": "Parent desktop/CUA; not inferred from query-length log fields.",
+    "peer_and_pane_ownership": "The peer remained \"bv64-accepted-peer-\u65e5\u672c\" until deliberate navigation. Opening Find in the right pane targeted browser 2; pointer Next/Close ended with native focus on the right page. The initial batched AX Next/Close after the pane switch showed no effect and emitted no native request; pointer retry worked. AX activation coverage therefore remains partial.",
+    "spacing_and_escape": "The literal query \" lantern \" (including leading/trailing spaces) was retained. Close returned focus to the page; Notes was then explicitly scrolled to and clicked before the no-match sequence. Searching for \"unmatched_bv64_0f21\", pressing Return, reopening Find with Cmd-F, repeating Return, pressing Escape and pasting appended exactly \"-after-find-repeat\" to \"bv64-accepted-note-\u65e5\u672c\" without re-clicking the editor after Escape.",
+    "tabs_and_reload": "A new tab used browser 4. Find targeted it before and after same-URL reload (document epoch 2 to 3); Tab 1 return preserved both drafts. Closing Find in the new tab returned focus to browser 4."
+  },
+  "native_find_semantics": {
+    "ax_activation_gap_isolated": false,
+    "cef_find_result_handler_exists": true,
+    "continuing_query_field": "identity/restart bookkeeping only; changed text is restarted by CEF; find_next=true explicitly activates matches while Rune owns focus.",
+    "no_match_feedback_claimed": false,
+    "prototype_bridge_exposes_result_callbacks_or_counts": false,
+    "query_content_logged": false,
+    "query_length_unit": "UTF-16 code units",
+    "result_counts_and_no_match_feedback_claimed": false
+  },
+  "provenance": {
+    "archived_source_snapshot": "spike/rune-cef/.cache/bv64-final-source-snapshot",
+    "compiled_build_binary_sha256": "630dcdd70d1e88b9b709fed290db4f324cc0594b38ed5f6ef8d8b571831fc5dc",
+    "compiled_source_file_count": 366,
+    "manifest": "spike/rune-cef/.cache/bv64-final-provenance.json",
+    "manifest_sha256": "8fb51633457163f8900781aea04e3952364f6bc76c61d4ae4a27667193bc73d9",
+    "native_library_sha256": "0fc96d4ef0f5e5ed0604e317f70107beddee21aa27e625fa0f96cc025427c3af",
+    "runtime_source_file_count": 23,
+    "signed_app_binary_sha256": "fb0a34d13a051774e6713bf039c8990d3c7a3db7da2556457f12c6bcaa554039",
+    "startup_record_matches_manifest": true
+  },
+  "remaining": [
+    "The current prototype bridge does not expose CEF find-result handler callbacks; result counts and no-match feedback remain unvalidated, so MAC-01 is partial.",
+    "The initial batched AX Next/Close route after pane change produced no native request; this observed AX-action failure is unisolated, although a trusted pointer retry worked.",
+    "The full 75-case matrix remains open."
+  ],
+  "schema": 1,
+  "scope": "bounded in-page Find workflow and focus restoration in isolated CEF 150 prototype",
+  "source_sha256": "591d8cb587503f3d2a69eaf7f2e0fc123c42ffbd3202b90e8f38a323d0f9abac",
+  "superseded_attempts": [
+    {
+      "log": "spike/rune-cef/.cache/bv64-initial-find.log",
+      "sha256": "58f867cf51634886a406b8eca9d319d30d059013278e9ff95c6c748388adefbd",
+      "source_sha256": "a6da8aed64622865e84127d10ef22a6870ffc0eba8227b1f2bedaee0e9624953",
+      "summary": "Initial query-spacing and Escape-focus failures."
+    },
+    {
+      "log": "spike/rune-cef/.cache/bv64-fixed-attempt-pdf.log",
+      "sha256": "4c4e32e2af890efd92e6220c9dc4d95397501d54b4e9516193f76113dc176022",
+      "source_sha256": "0795a7728764448b98f1c9c328c1926424b17006686794c887d1fe47654322fd",
+      "summary": "First deferred focus attempt could not focus the outer CEF view."
+    },
+    {
+      "log": "spike/rune-cef/.cache/bv64-responder-find.log",
+      "sha256": "f2bc71db86ef1f6d2405f24dbe41a3a770c65882ad883812c4e74b40905f36e6",
+      "source_sha256": "ebcf61fb11ff684c4f3ecd7b771893bebfa6f1563220e0f971fa4832757dadc0",
+      "summary": "Actual receipt-responder path worked for most cases; last tab-close focus lacked a key-window precondition."
+    }
+  ]
+}

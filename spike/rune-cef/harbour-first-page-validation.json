@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-14T19:58:29.106956+00:00",
+  "scope": "T0.1/initial T1a wire + HAR-1/HAR-2/U1.2 first-page bounded preview; not full migration or browser-gate acceptance",
+  "status": "bounded-pass",
+  "app_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/.cache/CrabRuneHarbour.app",
+  "app_bundle_id": "com.chesterhillsolutions.rune-harbour-20261114",
+  "preview_left_open": true,
+  "source_sha256": "40de62aeeae151717d5be70e9051f37b89fb68f0358fe0fffcf45086cacdc30d",
+  "binary_sha256": "eaf1a3f0e7edb7fa3ab5c00a150af3d4677faed8eea504896099189c2710cd65",
+  "native_library_sha256": "c834866e148cc6b5181dd8df1ea48af3afe2d4b3172cac2a2056084f97bbb3cf",
+  "provenance_manifest": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/.cache/harbour-build-provenance.json",
+  "provenance_manifest_sha256": "71ab39c399985d3cf3f388b963bae8e87108dab3d7a67fea7b6545bf7a720a81",
+  "completed_session_log": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/completed-session.log",
+  "completed_session_sha256": "edac021f3c5f60efdc53ab99b101afe6e37d53e428df0ad0f1584436d0908044",
+  "screenshot": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/preview.png",
+  "screenshot_sha256": "828c1ac631b104ffd6a3203277dcc9f2d10e44a4d82fc016791888ccda9a95cf",
+  "automated_checks": {
+    "rust_workspace": {
+      "fmt": "pass",
+      "check": "pass",
+      "tests_passed": 6,
+      "ci": "configured, not remotely executed"
+    },
+    "rune_cef": {
+      "build": "pass",
+      "tests_passed": 15
+    },
+    "rune_non_cef_check": "pass",
+    "native_cef150": {
+      "xctest_passed": 27,
+      "swift_testing_passed": 86
+    },
+    "signature": "ad-hoc codesign strict verification passed",
+    "provenance": "current sources/binary/native library verified"
+  },
+  "manual_cua_observations": [
+    "dual sidebars, chat and sidebar footer visible with long address",
+    "chat draft accepts keyboard input and retains Swarm draft retained across tab changes",
+    "Command-F reports unavailable without stealing draft focus",
+    "native fixture click reports Page click trusted: true",
+    "native input contains native-swarm and reports Input trusted: true",
+    "new tab creates two real CEF page trees; selecting prior tab restores its prior page result",
+    "Command-L navigates to https://example.com/; Back restores the local fixture",
+    "normal Command-Q completes with initialized=0 owned_browsers=0; fresh preview relaunch succeeds"
+  ],
+  "fixed_during_integration": [
+    "geometry helper placement",
+    "divider hit region overlap",
+    "consistent Harbour tabs/windows initialization",
+    "apply insets before native attach and fail without attaching on rejected contract",
+    "long-address flex sizing and scrolling tab list",
+    "chat helper text wrapping",
+    "chat draft native/Rune focus handoff"
+  ],
+  "remaining": [
+    "Rust daemon, full wire/catalog and existing-store UI bridge",
+    "real agent chat delivery and Snip",
+    "Find UI in Harbour preview",
+    "responsive collapse, narrow-window UI, full IME/VoiceOver/platform matrix",
+    "full 75-case acceptance and reliability/performance checks"
+  ],
+  "gate_ledger": {
+    "Pass": 0,
+    "Partial": 44,
+    "Not run": 31,
+    "Fail": 0,
+    "Blocked": 0,
+    "case_promotions": 0
+  },
+  "source_archive": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/first-page-sources.tar.gz",
+  "source_archive_sha256": "296797d666b65b001bdc48890a171967c7a71348062bb3b479b45f3a214f396d"
+}

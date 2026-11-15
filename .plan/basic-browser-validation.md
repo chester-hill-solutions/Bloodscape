@@ -1,9 +1,10 @@
 # Basic browser functionality — required validation gate
 
 **Requested:** 2026-11-11.\
-**Status:** BV-01–BV-15 have bounded passes with documented limitations; BV-38 verifies two native windows and the Stay repair on one final source snapshot. The full 75-case browser validation gate remains open.\
+**Status, reconciled 2026-11-14:** **validation incomplete**. The hash-checked 75-case ledger is 0 Pass / 44 Partial / 31 Not run. [MASTER-PLAN.md](../MASTER-PLAN.md) owns the current baseline, active Rust/Rune/Harbour program and scheduling; this document owns required case definitions and acceptance. Historical BV execution narratives below are evidence context, not competing next-action lists. [AUTH-05](../spike/rune-cef/auth05-gate-exception.json) remains Not run under its explicit approved exception; only that case may be excluded from candidate exit after all other requirements pass. Corrected [persistence timing evidence](../spike/rune-cef/vg16-session-cookie-persistence-retest.json) restored sign-in across two clean relaunches in one fresh profile; broader reliability/isolated-pair/Incognito/crash coverage and intermittent shutdown hang stay open. The layout/divider repaint repair remains a targeted host acceptance item; no composite case is promoted.\
+**AUTH-05 exception:** The user approved `AUTH-05-CEF150-CLEAR-DATA-UNSUPPORTED` in [`spike/rune-cef/auth05-gate-exception.json`](../spike/rune-cef/auth05-gate-exception.json). The case remains Not run and is excluded from this candidate gate's exit criteria only; no partial clear action or Pass is claimed. All other 74 cases and exit checks remain required. The pinned CEF limitation is detailed in [`spike/rune-cef/cef150-profile-clear-assessment.md`](../spike/rune-cef/cef150-profile-clear-assessment.md).\
 **Applies to:** the macOS Rune/CEF candidate, compared with the current Swift browser.\
-**Rule:** complete this gate before further migration, UI redesign, or new feature work. Work needed to build the validation harness and fix failures in this checklist is allowed.
+**Current sequencing, 2026-11-14:** the user explicitly prioritized Rust, Rune and the redesign now, superseding the earlier gate-before-implementation rule. Develop the isolated replacement now and validate cases with each journey. Complete this checklist, with only recorded exceptions, before production cutover/default changes and release; do not claim the gate has passed.
 
 ## What we need before testing
 
@@ -186,7 +187,7 @@ AX bridge respects its modality and does not expose blocked content behind it.
 - [ ] **REL-02 — Failure isolation:** renderer crash/hang, GPU-process restart and agent-service loss leave recoverable browser UI. No frozen native modal or blocked main thread; losing the agent does not break personal browsing.
 - [ ] **REL-03 — Interruption:** sleep/wake, background/occlusion, network disconnect/reconnect and display attach/detach preserve valid pages and restore usable input/rendering.
 - [ ] **REL-04 — Measured performance:** compare cold/warm startup, tab switch, scrolling/resize, input latency, idle CPU/wakeups and app+helper memory with the same Swift fixtures. No permanent busy redraw/poll loop introduced by Rune. Record CEF's existing 30 Hz fallback separately.
-  Measurement protocol: [ARD-03a](../MASTER-PLAN.md#ardia-adoption--prioritized-2026-11-11) applies Ardia's interleaved local-fixture methodology to this existing gate; it records engine/signing/occlusion differences and establishes repeatability before thresholds. This is validation support, not a new completed acceptance claim.
+  Measurement protocol: [ARD-03a](../MASTER-PLAN.md#acceptance-carried-into-the-migration) applies Ardia's interleaved local-fixture methodology to this existing gate; it records engine/signing/occlusion differences and establishes repeatability before thresholds. This is validation support, not a new completed acceptance claim.
 - [ ] **REL-05 — Repeated clean lifecycle:** at least 20 launch/browse/close cycles, including every quit route, with process/resource checks. No helper/PTY leaks or failure that appears only after relaunch.
 
 ## How we will prove it
@@ -203,7 +204,7 @@ Reuse anchors: [command catalog](../Sources/BaseKit/CommandCatalog.swift), [engi
 
 ## Current evidence and next work
 
-The Rune spike now covers one or two local pages in one native window. Bounded live evidence includes trusted input/clicks, native select and scrolling, two-pane resize/hide/show/close, mixed AX discovery/hit testing, five deliberate JS-dialog answer paths, ordinary window close, Finish and Cmd-Q. These observations support parts of the cases above; **none marks an entire browser category complete**. Website sign-in, files, full window workflows and actual VoiceOver have not passed.
+The Rune spike now covers retained two-pane tabs in two native windows (bounded BV-38 acceptance). Bounded live evidence includes trusted input/clicks, native select and scrolling, two-pane resize/hide/show/close, mixed AX discovery/hit testing, five deliberate JS-dialog answer paths, ordinary window close, Finish and Cmd-Q. These observations support parts of the cases above; **none marks an entire browser category complete**. Website sign-in, files, full window workflows and actual VoiceOver have not passed.
 
 The mixed accessibility omission has since been fixed in that prototype. A
 matched-build disabled/enabled comparison verifies both trees, unique nodes,
@@ -278,8 +279,9 @@ CEF 150 is authorized only inside its disposable evaluation clone.
 | BV-13 | Bounded isolated CEF 150 evaluation complete; no shared dependency migration performed. | The file-picker cancellation fix passed the real single/multiple picker checks, and the candidate passed bounded navigation, paused-alert AX, authentication and close verification. Broader FILE/AUTH/AX cases remain open; no speculative feature flag or production dependency-pin change was made. |
 
 
-Current authorized continuation: bounded retained tabs are complete; proceed to
-separate native-window ownership.
+Current continuation: bounded retained tabs and two native windows pass in BV-38.
+BV-16 location and BV-17 top-level media have bounded implementation and live
+acceptance below; full permission and browser validation remains incomplete.
 The existing one-window CEF 150 build is preserved in `.cache/bv22-source-snapshot`
 before refreshing its disposable workspace. Canonical prototype sources are edited
 and copied into that workspace before compiling; production sources and pins stay
@@ -437,6 +439,151 @@ introduced for that input event. More than two windows, minimize/fullscreen/spac
 displays, persistence/reopen, permission surfaces, VoiceOver and the complete
 75-case gate remain open. Continue the checklist before any UI migration/redesign.
 
+### BV-16 complete, bounded — quiet location permissions
+
+**Mission:** validate the missing permission surface before further migration.
+Start with a real geolocation permission request from a controlled loopback page,
+held pending for deliberate Review, then Block or Dismiss. This is a tracer for
+SEC-01, VIEW-05, INPUT-04 and LIFE-04, not a full permission pass.
+
+**Research completed:** the pinned CEF 150
+`include/capi/cef_permission_handler_capi.h` specifies browser-process UI-thread
+callbacks, asynchronous `on_show_permission_prompt` completion, unique prompt IDs,
+and `on_dismiss_permission_prompt` for normal completion or invalidation such as
+navigation/close. CefSwift currently discards the prompt ID, immediately resolves
+and releases the callback, and ignores native dismissal. The product's saved
+permission/retry behavior is deliberate (`CefEngineTab.swift:1210`); preserve it.
+The prototype has no permission fixture or pending-permission implementation.
+
+**Observable results:** the original page operation remains pending until the
+person answers or CEF invalidates it; arrival changes no foreground owner/editor/
+selection/typing; Review presents the requesting origin and permission; Block and
+Dismiss resolve once, stale answers cannot affect another document, and closing
+cleans up without leaked callbacks or helpers. The requesting page's JavaScript
+continues normally while the geolocation operation waits; do not label the whole
+page paused.
+
+| Work ID | Owner / actual dispatch | Model | Depends on | Owned output / done when |
+|---|---|---|---|---|
+| BV-16A | Existing `auth_surface`, sequential follow-up | `gpt-6-luna`, inherited effort not exposed | Parent contract; BV-38 | Prototype-only asynchronous generic permission wrapper/delegate patch, installed-C-handler ownership tests, reproducible application in the isolated preparation helper. Existing sync delegates retain identical fallback behavior. |
+| BV-16B | Same `auth_surface`, next bounded follow-up | Same existing Luna | BV-16A | Native pending permission queue, Review Block/Dismiss, dismissal/invalidation and evidence in Host.swift. Existing per-owner/tab/browser/epoch ownership and modal gate reused. |
+| BV-16C | Existing `browser_validation_worker`, follow-up | Existing Luna; effort not exposed | Parent event contract; may overlap BV-16A | Loopback fixture/route, fixture tests, strict verifier and provenance inputs. No Host/wrapper edits or live UI. Integrates after BV-16B. |
+| BV-16D | Parent | Current parent | A/B/C | Review callback lifetime/fallback, build and affected native/Python checks, live foreground/background and cancellation acceptance, legacy regression, evidence and plan update. |
+
+**Locked implementation boundary:**
+
+* Preserve CEF 150 and Rune revisions, production sources, real profiles and
+  existing permission stores. Save the tested BV-38 source/manifest/binaries
+  before refreshing the disposable candidate. Prototype backout restores that
+  snapshot and its exact feature flags; no production grant or policy rollback.
+* Record the async wrapper changes as a reproducible prototype patch. Apply it
+  only to the verified isolated Vendor copy through
+  `prepare-cef150-evaluation.py`; do not teach the canonical runner to mutate the
+  production Vendor with the experimental permission API. Extend preparation
+  checks/provenance to verify the patch, including idempotent source refresh.
+* Prefer an opt-in generic-prompt delegate hook carrying request, native prompt
+  ID and a single-use completion, defaulting to unhandled. Unhandled callers use
+  the unchanged synchronous decision method. Add a native-dismiss notification
+  by browser/prompt ID; do not route media through this generic callback.
+* Completion owns the CEF callback reference once. User resolution invokes it at
+  most once on the documented UI thread; native invalidation consumes/releases
+  it without invoking stale Continue. A native dismissal after our own answer
+  is harmless. Test the actual installed C entry point, fallback and refcounts,
+  not a helper that mirrors the implementation.
+* Bind requests to owner, tab, browser, document epoch, native prompt ID and a
+  host-minted UUID. Preserve actual requesting origin separately from the page
+  URL. Use current per-slot queues, pending counts/window labels and Review;
+  do not introduce a second app coordinator or a new notification service.
+* Permission Review shares JS/auth modal exclusion. Arrival captures the actual
+  key window/responder across owners. Only deliberate Review takes focus; focus
+  return never activates a background window or a concealed/dead page.
+* Invalidate before explicit navigation/reload/Stop/close and on CEF dismissal;
+  handle page-initiated replacement too. Clear ownership before releasing a
+  callback because CEF can reenter. Native expiry is reported, not auto-answered.
+* UI for this slice offers Block and Dismiss only. No automatic decision to keep
+  things quiet. Do not expose Allow, enable OS location/camera/microphone access,
+  bypass prompts with Chromium switches, change TCC, or persist grants. Media,
+  OS denial, Allow, revocation and remembered permissions remain SEC-01 work.
+
+**Fixture and evidence contract:** use `/permissions` with an immediate request,
+a delayed request for background-owner testing, a draft editor and visible page
+result. Use `navigator.geolocation.getCurrentPosition` without recording coordinates.
+Record real callback arrival and the real page error/dismissal outcome; a missing
+native callback is a failed/blocked tracer, never a permission pass. Fresh
+incognito contexts isolate completed-denial tests; observe rather than assume
+Chromium's retry/caching behavior. Keep 127.0.0.1 and localhost origins distinct.
+
+Native evidence follows current JSON conventions: permission RECEIVED, FOCUS_CHECK,
+REVIEW_OPENED, RESOLVED and INVALIDATED with owner/tab/browser/epoch/request/prompt
+identity and actual receipt/key owner IDs. Report exactly one terminal state;
+resolution and native dismissal are distinct events. Peer-selection snapshots and
+trusted input prove continued editing. Log origin, kind and state only; no location,
+credentials, page text or device inventory. Parent locks exact marker names before
+BV-16C implementation; reuse the current provenance and strict-verifier patterns.
+
+**Acceptance sequence:**
+
+1. Unit-test actual C handler deferred ownership, synchronous compatibility,
+   answer/dismissal reentry, duplicate answers and terminal reference release.
+2. Build in the isolated workspace; run affected native/fixture/provenance checks.
+   Do not modify source or packaging during a live session.
+3. Request location on the selected page; confirm no unsolicited sheet and a
+   truthful pending indicator. Deliberate Review Block must complete the original
+   web operation without a manual site retry. Separately test Dismiss/retry.
+4. Schedule owner 1's request, focus/select/type in owner 2 before arrival, then
+   verify unchanged key window/editor/nonempty selection and continued trusted
+   input. Select owner 1 deliberately and Review the correct request. Repeat for
+   a background tab in one window; verify both real AX trees before Review.
+5. Navigate/reload/Stop and close the requesting tab/window while pending. Native
+   dismissal must clear the correct indicator and make a stale answer inert.
+   Quit must finish with zero callbacks/browsers/helpers. Test two origins so a
+   response cannot be applied to a different origin or replacement document.
+6. Recheck existing JS/auth Review exclusion, local/global Stay and legacy
+   windows-off configurations. Restore the tested flags and stop owned fixtures;
+   leave the user's keep-awake process untouched. Retain failures and exact
+   source/binary/verifier fingerprints in evidence numbered after BV-38.
+
+**Review stop rule:** resolve only a concrete callback/thread/lifetime or real
+fixture failure with the parent, then return the bounded repair to its existing
+Luna owner. One integrated review plus affected checks and live acceptance is
+sufficient; no repeated broad audit or framework research after they pass.
+
+**Execution complete, bounded:** the user said “Do it.” BV-16A/B/C/D now have
+prototype geolocation Block/Dismiss acceptance recorded in
+[BV-40 permission validation](../spike/rune-cef/bv40-permissions-validation.json).
+The tested BV-38 source, manifest, signed/raw executables
+and native library are preserved in `.cache/bv38-source-snapshot` after hash
+verification. The eight fixture tests and five provenance tests pass; this does
+not establish live permission behavior. No OS/device grant is in this slice.
+
+Integration found that an existing disposable workspace may have no nested Git
+repository. Git patch checks from that subdirectory can silently skip every patch
+while returning success. Preparation must use path-local application/reverse checks
+and verify actual resulting sources; never trust those skipped checks. Production
+Vendor sources remain outside the experiment. Native adapter/installed-handler
+unit tests must pass before live acceptance.
+
+Locked cancellation detail: a deliberate navigation/reload/Stop/close clears host
+ownership first, resolves the still-live callback as Dismiss to terminate the
+waiting operation, and records INVALIDATED with `native_action: dismiss` and
+the callback completion result.
+An unsolicited CEF dismissal records `native_action: invalidate` and releases the
+callback without calling Continue. Normal CEF dismissal after our own answer is
+ignored for terminal accounting. Stop is tested on `/permissions?loading=1`, which
+uses the existing slow resource to keep the real Stop control enabled; no fake UI
+state or direct backend action substitutes for clicking it.
+
+Permission JSON markers use `RUNE_CEF_PERMISSION_` plus RECEIVED, FOCUS_CHECK,
+REVIEW_OPENED, RESOLVED, INVALIDATED or FOCUS_RETURN. Identity includes host UUID,
+owner/tab/browser/epoch, slot, decimal-string native prompt ID, kind and origin.
+Fixture REQUEST/RESULT markers are enriched with native owner/tab/browser/epoch.
+Requests capture the receipt epoch plus document UUID and sequence; results match
+the document UUID and sequence even if a JS-dialog reset changes the console
+epoch. User decisions are `deny` or `dismiss`. The callback and the page result
+remain separate evidence.
+Any later real OS/device grant needs its own explicit scope and action-time
+handling. The full SEC-01 and 75-case gates stay open.
+
 Execution update:
 
 * BV-11/BV-13: the CEF 148 cancellation failure (`spike/rune-cef/bv17-file-cancel-failure.json`) is retained as historical evidence. In the isolated CEF 150 candidate, the strict single/multiple file-picker verifier passed: Cancel preserved each selected DOM FileList, fired the trusted cancel event, and did not add input/change events. The two generated uploads also matched expected names, byte counts and hashes. Cross-origin keyboard input and Unicode paste passed. See `spike/rune-cef/bv19-file-picker.json` and `bv18-upload-results.json`.
@@ -450,10 +597,549 @@ Execution update:
 * Evidence was strengthened after discovering that reading current source/binary hashes can misattribute an older log to a later build. The build captures a manifest; the running candidate validates/logs its signed executable and native library fingerprints; verifiers require that startup record and matching compiled sources. Historical pre-provenance logs remain useful observations, not current-candidate release proof.
 * Live CEF 150 tests completed with a temporary keep-awake assertion. Candidate helpers and fixture server were stopped; the task-created assertion was stopped, while the user's own caffeine process was left untouched. No candidate helper remained. The complete 75-case gate remains open.
 * BV-14/BV-28: bounded opt-in retained-tabs acceptance passed. Three sequential tabs owned six stable browser IDs; four initial pane drafts survived switches. A background alert remained passive while the selected peer retained focus and accepted typing; returning to the paused tab restored its AX subtree before Review. The correct second-tab browser handled Basic authentication. Scoped Stay preserved the tab; Leave closed only the requested tab with predecessor fallback. Last-tab close and queued Cmd-Q Stay/Leave paths shut down cleanly; original two-pane mode passed again. Evidence: `spike/rune-cef/bv28-tabs-validation.json`. BV-23/BV-24 used source fingerprint `d08db89a…`; BV-26/BV-27 used final fingerprint `7c614f7c…`, so these component passes are not attributed to one binary. The isolated tab-enabled manifest was restored to the BV-26 candidate. Seventeen native and five provenance tests passed. Three tabs were exercised live. Model tests cover the eight-live-tab limit; the UI at that limit and broader tab features remain unvalidated.
+* BV-16C/D: bounded CEF 150 geolocation evidence passes in two strict replays. The decision run recorded five real native requests, Block/Dismiss decisions, separate matching page error results without retries, and retained peer focus/selection/typing for background-window and background-tab requests. A fresh-context lifecycle run covered explicit navigation, reload, Stop, close, unsolicited native dismissal, and quit with an open sheet; host-retained and final runtime/browser audits were clean. A prior repeated-request attempt is retained as a failure because Chromium refused retries without a new native callback. The exact BV-40 startup manifest is embedded with its raw-file hash in [BV-40 permission validation](../spike/rune-cef/bv40-permissions-validation.json); the replay verifier hash is recorded separately from the packaged verifier hash. BV-39 fixture tests (9), BV-40 native tests (12 XCTest and 15 Swift Testing), and the two replay logs/results are hash-recorded there. Scope is prototype-only Block/Dismiss: no grants, no production Vendor change, and no complete SEC-01 or 75-case pass. Focused final-source regressions also pass: BV-43 local-close Stay and global-quit Stay preserve the draft and restore tab controls, followed by real new-tab/close and peer typing; BV-44 windows-off tabs-on preserves drafts and completes a deferred permission through Dismiss; BV-45 original two-pane mode completes Block while the peer keeps editing. Each ends with clean shutdown. Four negative controls reject an uncompleted callback, unexpected location success, wrong-document result and duplicate result. Summaries use only the last runtime session in each cumulative raw log. The restored window/tab package matches the original compiled sources, native library and signed executable; only the corrected runtime verifier hash differs. Candidate/helpers and the fixture server are stopped; the user’s caffeine process is untouched. Broader lifecycle, SEC-01, AX/VoiceOver and full browser gates remain open.
 
 Remaining work continues through broader tab/window workflows, file/auth/permission
 surfaces and the rest of the checklist. This batch does not close those cases.
 
-## Exit rule
+## BV-17 — bounded media acceptance complete; platform scope pending
 
-Resume migration only when every required case has current evidence and passes, no required case remains Not run/Partial/Fail/Blocked, the known accessibility defect is resolved, existing regression/release checks pass, and the same signed candidate completes real browsing and repeated lifecycle tests without losing work or leaking processes. Record any explicitly agreed scope exception by test ID and consequence. Until then, the result is **validation incomplete**, regardless of how convincing the demo looks.
+**Mission:** extend the quiet permission surface to camera/microphone without
+mistaking synthetic streams for real OS-device validation. The user authorized
+execution with “Let's do it to it”. Keep the full SEC-01/75-case requirements open
+until their individual guarantees have actual evidence.
+
+**Observable outcomes:** camera, microphone and combined requests wait for Review;
+Block/Dismiss/Allow once complete the original operation exactly once. Background
+window/tab requests preserve foreground selection and typing. Native media-access
+notifications describe actual active capture; stopping a page's tracks and the
+browser's “Reload to stop sharing” end capture. Replacement documents and closed
+owners cannot inherit pending answers or transient grants.
+
+**Locked design:** CEF 150's media callback is separate from generic prompts and
+has no matching dismiss notification. Add a prototype-only single-use media wrapper
+and optional delegate, retaining the synchronous fallback. Forward actual frame
+load-start (excluded for fragment/same-document history navigation) for document
+replacement, and actual display-handler media-access changes for capture state.
+Do not invent a native prompt ID. Retain owner/tab/browser/frame/request/profile
+identity, exact requested device mask, origin and captured epoch. Accept only
+camera/microphone device bits from a valid main frame in this path; desktop
+capture, subframe media requests and unknown bits retain the existing denial
+fallback. Full iframe media permissions remain open: replacing a subframe can
+change its native frame ID, so exact-ID load-start alone is insufficient to
+identify every old subframe request. Reuse the pending queue, modal gate, Review and focus
+checks. No new global permission coordinator or production policy changes.
+
+Allow once resolves only the current operation, without a custom durable grant
+store. The explicit browser stop action reloads the document and says so in its
+label; this enforced document teardown is distinct from revoking a remembered
+permission in a production profile. Do not substitute fixture track.stop() or an
+injected page script for browser-enforced stopping.
+
+**Synthetic configuration:** opt-in CRAB_RUNE_FAKE_MEDIA=1 uses only Chromium's
+use-fake-device-for-media-stream switch, never fake UI, enable-media-stream or any
+auto-grant switch. Actual native callbacks and deliberate decisions are required.
+No device enumeration, device IDs/labels, audio/video content, recording, upload
+or location coordinates are collected. Camera/mic platform descriptions identify
+the disposable prototype. Record mode and packaging flags in startup evidence.
+
+| ID | Owner / actual dispatch | Model | Depends on | Done when |
+|---|---|---|---|---|
+| BV-17A | Existing auth_surface, bounded trace then patch/tests | Existing gpt-6-luna; effort not exposed | BV-40 snapshot | Actual C-entry tests verify deferred ownership, exact combined mask, cancellation, fallback, refcounts and frame/capture forwarding; path-local patch preparation verifies the isolated Vendor only. |
+| BV-17B | Same auth_surface, sequential Host implementation | Same existing Luna | A and parent review | Shared Review handles camera/mic decisions, lifecycle cancellation, actual capture state and native reload-based stop with complete identity markers. |
+| BV-17C | Existing browser_validation_worker, fixture then verifier | Existing gpt-6-luna; effort not exposed | Parent schema | Metadata-only loopback fixture and strict decisions/lifecycle verifier, with source/binary/runtime proof. |
+| BV-17D | Parent | Current parent | A/B/C | Integrate/build, affected checks, real native foreground/background and cancellation tests, native stopping/retry, isolated incognito contexts/relaunch, focused geolocation/legacy regression and evidence. |
+
+**Acceptance:** synthetic Allow produces exactly requested live track kinds; page
+Stop produces ended tracks and native inactive state; browser reload-to-stop action reloads
+the real page and native state becomes inactive; a new request needs Review again.
+Block/Dismiss reject the original promise. Exercise camera, microphone, combined
+requests, two origins, two owners, a background tab, explicit nav/reload/Stop/close,
+page-initiated replacement, fragment retention and quit with an open sheet.
+Current prototype creates a distinct incognito context per browser; testing these
+contexts does not establish personal/agent/persistent-profile isolation. A synthetic
+pass cannot establish OS denial, physical-device permission or saved-grant revocation;
+those require separate actual platform/profile evidence and stay open if unavailable.
+
+**Backout:** the verified BV-40 compiled/runtime sources, manifest, signed/raw
+executables and native library are in .cache/bv40-source-snapshot. Restore only the
+disposable prototype snapshot and original flags. The primary Vendor, real profiles,
+existing permission stores and unrelated dirty work remain outside these edits.
+Parent alone refreshes/builds the stopped candidate. One integrated review and
+focused recheck of concrete failures; no repeated broad research or audits.
+
+**Execution result — BV-54:** [consolidated media evidence](../spike/rune-cef/bv54-media-validation.json)
+records 32 native tests (17 XCTest counted once, 15 Swift Testing), 11 fixture
+tests, five provenance tests and eight rejecting verifier controls. BV-48 has
+eight native decisions: camera/microphone/combined Allow once with exact live
+track sets, Block/Dismiss, page Stop, same-document re-review, and foreground
+selection/typing preserved for background windows and tabs. The first microphone
+Allow took about 31.8 seconds to return its stream; a warm combined request was
+subsecond. This timing remains an observation, not a performance pass or a repaired
+helper defect.
+
+BV-50 passes all retained-callback lifecycle cases, native document-reload stopping
+and re-review, and quit with an open sheet. BV-49 is retained as an incomplete
+coverage attempt: tab close preceded delivery of the native callback; the repeat
+waited for the actual Needs response indicator. BV-52 legacy tabs preserve drafts
+and complete a deferred media decision. BV-53 original two-pane mode verifies
+media/alert modal exclusion, location Block, separate HTTP-auth Cancel, local and
+global Stay, later editing and clean Leave. Every accepted session finishes with
+zero host-retained generic/media requests and sheets, CEF shutdown and no owned
+browsers. The final window/tab/fake-device configuration is restored, with the
+same compiled source, native library and signed executable as BV-48. Only the
+runtime verifier hash differs after correcting media bit masks and correlating
+native inactive state to the trusted Stop click. Preserve original startup proof
+and replay checker hashes separately.
+
+**Platform boundary — BV-54 historical:** automatic approval review rejected physical
+camera Allow Once. A subsequent observation nevertheless showed a live camera
+track in the non-fake-device run; the actor/cause is unverified. It was stopped
+immediately, with ended-track and native inactive evidence, and no recording or
+upload. This observation is excluded from acceptance. Explicit physical-device
+approval and clarification of any user-operated OS prompt were pending at BV-54.
+The user subsequently approved physical tests; see BV-55/BV-18 below. Read-only
+AV authorization values varied between runs; do not infer a durable OS permission
+change or its cause from these readings. Automation did not operate System Settings
+or accept a macOS permission dialog. No OS authorization reset is attempted by
+source backout. OS denial, approved physical capture, remembered-grant revocation,
+persistent-profile isolation, embedded-frame media and full SEC-01 stay open.
+
+The candidate and helpers and owned fixture server are stopped. The user's
+caffeinate process (4062) remains untouched. Unrelated dirty production work and
+the shared CEF 148 Vendor remain outside this change. These are bounded prototype
+passes; the migration gate is still **validation incomplete**.
+
+## BV-18 — bounded frame lifecycle complete; full capture acceptance open
+
+The user explicitly approved the pending physical-media tests with “Yes you may
+do anything you need to”. [BV-55 evidence](../spike/rune-cef/bv55-platform-media-validation.json)
+verifies non-fake camera Allow, page Stop, fresh
+Review and Block. Microphone and combined requests stalled before a Host receipt;
+the AudioService main thread remained in synchronous CoreAudio/HAL IPC in two
+samples. Normal reload, peer typing and quit still worked. Preserve this partial
+platform result separately from BV-54 synthetic acceptance; do not infer hardware
+identity, OS-denial handling or a permission-store change.
+
+**Mission:** admit device-only iframe requests through the existing quiet queue
+and cancel the exact old frame's retained request on committed child navigation
+or native detachment. CEF detachment includes BFCache and recoverable disconnects;
+the deliberate policy is to cancel a pending permission when its frame detaches,
+and require a fresh request after reattachment. Main-document replacement keeps
+its existing slot-wide cancellation. Frame identity never substitutes for origin,
+owner, browser, tab, request or private-context identity.
+
+| ID | Owner | Model | Depends on | Done when |
+|---|---|---|---|---|
+| BV-18A | Existing auth_surface | Existing gpt-6-luna; effort not exposed | BV-55 source snapshot | Media patch installs native frame handler with detach forwarding; C-entry regression balances references and forwards actual main/child flags; stacked patch preparation remains idempotent. |
+| BV-18B | Same auth_surface, sequential | Same existing Luna | A and parent review | Host accepts valid child device masks; exact-frame navigation/detach clears queue and sheet before callback completion, without invalidating sibling requests or changing the main-document epoch. |
+| BV-18C | Existing browser_validation_worker, after BV-55 evidence | Existing gpt-6-luna; effort not exposed | Parent contract | Metadata-only same/cross-origin sibling iframe fixture supports trusted requests, removal, replacement and fragment navigation; evidence checker correlates native identities and actual outcomes. |
+| BV-18D | Parent | Current parent | A/B/C | Integrated native/fixture/provenance checks; synthetic live frame Allow/Block, open-sheet removal, same/cross-origin replacement, sibling isolation, fragment retention and clean shutdown; top-level media regression. |
+
+**Boundary/backout:** no OS-service restart, TCC reset, persistent permission
+store or production Vendor change. Snapshot compiled/runtime inputs is at
+`.cache/bv55-source-snapshot`; preserve BV-54/BV-55 original manifests and logs.
+The full browser and migration gates remain open. Build only with the app stopped;
+restore the explicit synthetic configuration after physical checks.
+
+**Observed result — [BV-56](../spike/rune-cef/bv56-frame-media-validation.json):**
+33 native tests pass (18 XCTest counted once plus 15 Swift Testing), with 18
+fixture/provenance tests (13 fixture, five provenance) and five rejecting evidence
+controls. The first native attempt
+exposed a premature release in the new test harness; its corrected reference
+lifetime passes without a runtime bridge change. Preparation rejects malformed
+stacked patches; consolidating each Vendor file into one patch block fixes the
+recorded initial dry-run failure. Forward/reverse and repeated preparation pass.
+
+The signed candidate exercised ten native permission requests. Frame A camera
+Allow produces exactly one video track; Stop ends it and the native capture
+observer becomes inactive. A fragment preserves the pending request. Removing A
+while its Review sheet is open cancels exactly A, aborts its sheet, and leaves
+the cross-origin B microphone request available for separate Review/Block.
+Same-origin and cross-origin replacements both detach the captured old native
+frame in this run; replacement documents require fresh native requests/Review,
+with the main-document epoch unchanged. Top-level camera Allow/Stop still works.
+All requests reach one terminal outcome, followed by zero host-retained requests
+and sheets, one CEF shutdown, and no owned browser/helper processes.
+
+**Incomplete capture guarantee:** B's combined request reaches native Review and
+Allow, and CEF reports audio/video active, but its original page promise does not
+complete. The audio helper sample shows synchronous CoreAudio property IPC; this
+does not establish the underlying cause. The real browser reload-to-stop action
+clears both native capture bits before another request. Strict `--mode frames`
+fails on the absent original B result. Separate `--mode frame-lifecycle` verifies
+the unaffected cases and safe abort, explicitly excluding combined-stream
+completion and reporting full frame acceptance false. This narrower result does
+not close the full iframe/media or 75-case gate. Preserve the original startup
+manifest/checker and the separately hashed replay checker, including its fixed
+missing helper, rather than rewriting historical startup proof.
+
+## BV-19 — host comparison complete; native input attachment remains unresolved
+
+**Mission:** compare the same CEF 150 native host and media fixture with Rune
+removed. The user authorized this diagnostic with “Go”. The symptom is already
+reproduced in BV-55/BV-56; a passing camera path and a bounded pending-audio timeout
+provide the differential feedback loop. Keep all migration gates open.
+
+**Ranked hypotheses after re-reading the helper stacks:** (1) The shared CEF
+helper/bundle configuration causes it; an AppKit-only host with identical
+helper/framework/native library should reproduce it. (2) A device or system audio
+call causes it; both hosts should show the same HAL wait. (3) Rune's event
+loop/delegate causes the stall; removing Rune should make the same audio request
+complete. Test shell removal first because it is a clean, bounded comparison.
+Shared-host failure excludes Rune as a
+necessary cause, but does not distinguish hypotheses 2 and 3 by itself.
+
+**Locked comparison:** reuse the existing native C ABI and its external message
+pump, private browser contexts, quiet Review callbacks, capture observer and close
+sequence. An Objective-C AppKit main replaces only the Rust/Rune executable in
+the disposable candidate while stopped. Snapshot and restore original executable,
+Info.plist, signature metadata and manifest; retain the same app path, bundle ID,
+helper/framework/native library, media flags and usage descriptions. Give the
+control its own explicitly diagnostic provenance and log. Signing changes can
+affect TCC attribution; begin with synthetic devices, and never infer OS-permission
+equivalence from matching bundle IDs. No fake UI, auto-grants, generic script
+injection, system audio restart, TCC reset or production dependency change.
+
+| ID | Owner | Model | Depends on | Done when |
+|---|---|---|---|---|
+| BV-19A | Existing auth_surface | Existing gpt-6-luna; effort not exposed | Existing ABI trace + parent contract | Minimal AppKit control source and reversible packaging helper compile; shared component fingerprints remain unchanged; no new permission implementation. |
+| BV-19B | Existing browser_validation_worker | Existing gpt-6-luna; effort not exposed | Parent event schema | Bounded differential log checker correlates real request/Review/decision/result/track stopping or explicit timeout and native abort; records control identity and comparison limitations. |
+| BV-19C | Parent | Current parent | A/B | Build/review, run camera/microphone/combined with native UI, compare host/helper stacks, choose the smallest evidence-supported repair and rerun original symptom. Restore the Rune package and stop owned test processes. |
+
+**Acceptance/backout:** a silent timeout is a failure, not a pass. Identify the
+last completed boundary and collect only targeted stacks/status, never media
+contents or device identifiers. Any repair needs an actual failing/passing loop
+and the original Rune scenario rerun. If the control reproduces the failure,
+document that finding without claiming the underlying platform cause is solved.
+Restore package bytes/fingerprints before ending this batch; preserve the user's
+caffeinate process and unrelated dirty work.
+
+**BV-57/BV-58 observations so far:** fresh Rune and AppKit-only runs both complete
+camera Allow/Stop, then exceed the 60-second post-Allow deadline for microphone
+and combined requests. Both abort with reload and finish with zero audit counts.
+Shared native library/helper/framework/fixtures/flags are fingerprinted; the
+AppKit original-manifest hash equals the Rune baseline manifest. Rune is not
+necessary to reproduce this symptom. The first AppKit startup failure was a
+missing `windowShouldClose:` method in the standalone delegate, fixed only in the
+control; preserve its failed log separately.
+
+Read-only CoreAudio default-device and legacy format queries succeed outside the
+terminal sandbox. The sandboxed CLI returned unknown devices, demonstrating why
+that result cannot describe the Mac's hardware. No device IDs/names/format data
+are logged. Default input reports USB, alive and running somewhere; these flags
+do not establish exclusive use or identify the cause. Main-app authorization also
+differs: Rune reports microphone authorized, AppKit not-determined; both stall.
+No permission dialog or System Settings control was operated by automation.
+
+One reversible, metadata-only `AudioUnitSetProperty` interposer reproduced the
+stall in Rune. It forwards identical calls, logs public property/scope/element,
+and never reads the data pointer or records media/device identifiers. Both
+EnableIO calls (2003) return; CurrentDevice (2000, global scope, element 0) has no
+return before browser abort. This is device attachment, not a general property
+read. The exact Chromium 150 AUHAL source and pinned CEF helper plist examples
+are saved with provenance receipts. Helper LSUIElement matches the official
+example; no unsupported helper-visibility change is justified. No security
+validation was disabled. Original package restoration is required and has been
+run after each diagnostic; full capture/migration acceptance remains open.
+
+The minimal standalone AUHAL configuration also exceeds a 15-second bound at
+CurrentDevice assignment, with a CoreAudio IOProc/Mach IPC stack and no CEF or
+Rune loaded. Direct format reads complete promptly. Changing only initial versus
+deferred AudioUnit initialization does not resolve the assignment wait; both
+bounded processes are terminated after recording their last completed stage.
+No unit/device Start or input callback is installed. Exclusive ownership is not
+reported by the default input's hog-mode query. The failure is localized to
+default USB input attachment; an OS/driver fix or successful alternate-device
+test is still needed. This is not proof of the underlying driver defect.
+
+The next environment-changing test is a temporary route/device reset or audio
+service restart. The default input reports running somewhere, so the parent has
+asked whether audio can be interrupted before affecting other applications.
+That diagnostic boundary was superseded by the user's subsequent “Fix it”
+instruction; BV-20 below proceeds with recovery. This was an availability
+constraint, not a renewed request for the already approved browser media tests.
+
+**Record:** [BV-57/BV-58 comparison and native reproduction](../spike/rune-cef/bv57-audio-host-comparison.json).
+BV-19A/B are complete. BV-19C completed both host runs and minimized the failure
+to standalone AUHAL configuration; it has not established a repair. Four isolated
+negative controls reject altered event payloads, an omitted relevant source
+event, the wrong manifest, and an unsupported timeout claim. Preserved observer
+source snapshots keep the historical clock-capture hashes reproducible. The
+current diagnostic tools, raw traces, native probe results, source receipts and
+exact package restoration are recorded separately from browser acceptance.
+
+## BV-20 — audio recovery attempts; superseded by BV-22
+
+**Owner:** parent, current parent model. **Scope:** smallest temporary route or
+CoreAudio reset, then the existing native reproducer and original Rune media
+scenarios. The user authorized recovery with “Fix it”. No browser code change is
+justified by the standalone system-level reproduction.
+
+**BV-59:** native CurrentDevice assignment still exceeds 15 seconds before and
+after recovery attempts. The Sound pane displays a built-in input and the selected
+USB webcam input, but selecting the built-in row returns `AXError.cannotComplete`;
+a later read-only query still reports USB. Activity Monitor Quit and Force Quit
+dialogs both dismiss, but the original CoreAudio service PID remains unchanged.
+`sudo -n /usr/bin/killall coreaudiod` requires an administrator password. This is
+an OS authentication boundary, not an automatic approval rejection. No successful
+route change or service restart has been established.
+
+**Dependency at that point:** user runs `sudo /usr/bin/killall -9 coreaudiod`
+locally and authenticates in Terminal. BV-22 subsequently cleared the reproduction
+without this action, so it is no longer required for the current successful tests.
+The proposed recovery sequence was to verify the service actually restarted, require
+native attachment and cleanup to complete, and rerun Rune microphone and combined
+Allow/Stop with the existing provenance-bound observer/checker. Restore the
+original input route if changed. A successful reset alone does not close capture
+acceptance or the full browser gate.
+
+**Cleanup/evidence:** owned probe processes stopped; Activity Monitor and the main
+System Settings process exited; the settings agent remains. User caffeinate is
+untouched. Prototype package/provenance are unchanged. Record:
+[BV-59 recovery attempts](../spike/rune-cef/bv59-audio-recovery.json).
+
+## BV-21 — download edge cases while audio recovery is deferred
+
+**Mission:** continue FILE-01 using the existing isolated destination allocator
+and native download callbacks. The user said “Continue with other work for now”;
+leave audio routes/services untouched. Microphone and full migration gates remain
+open. This is validation and repair of basic browsing, not a new download UI.
+
+**Locked scope:** real links served by the existing loopback fixture: ASCII,
+same-name repeat, redirect to attachment, Unicode filename, unknown content
+length and a deterministic 2 MiB body. Verify browser callbacks and actual bytes,
+names, destinations and clean quit. Existing per-session/browser/download
+directories provide collision isolation. Preserve legitimate Unicode names if
+the current ASCII-only sanitizer fails, retaining path containment and bounded
+filenames. No cancel/pause/retry or reveal/open acceptance is implied.
+
+| ID | Owner / model | Dependencies | Done when |
+|---|---|---|---|
+| BV-21A | Existing auth_surface / existing gpt-6-luna; effort not exposed | Existing fixture server contract | Accessible download fixture, deterministic responses and focused HTTP tests. Own fixture_server.py, test_fixture_server.py and downloads-fixture.html only. |
+| BV-21B | Existing browser_validation_worker / existing gpt-6-luna; effort not exposed | A payload contract and existing native logs | Provenance-bound download checker validates ordered trusted clicks, terminal callback identities, safe distinct paths, exact bytes/names and zero shutdown audits; negative tests reject corrupted evidence. Own verify-downloads.py and test_verify_downloads.py only. |
+| BV-21C | Parent / current parent model | A/B | Record Unicode failure in the original allocator, make the smallest repair with regression coverage, rebuild isolated candidate, run all six cases via native UI, review checker and evidence. Own allocator/tests, provenance integration and docs. |
+
+**Verification/backout:** inspect checker once, run affected fixture/checker and
+native tests, build with the existing pinned toolchains, and perform one live
+ordered pass. Rerun only for failures or changes. Keep the production Vendor and
+unrelated dirty work untouched; stop owned browser/server processes and preserve
+user caffeinate. A scoped pass supports FILE-01; it does not close the whole case
+or browser gate. If a worker cannot meet the locked contract after a focused
+correction, parent resolves only that remaining question.
+
+**BV-60 result — bounded pass:** all six cases completed through native UI with
+exact expected byte counts and SHA-256 values, stable callback ownership and
+distinct contained destination paths. The first three ASCII downloads preserved
+the same filename in separate directories. The actual browser reproduced the
+Unicode defect (`café-日本.txt` became `caf-.txt`); the repaired allocator preserves
+the name, combining accents, emoji and script joiners while retaining containment
+and a 120-byte limit on complete characters. Focused review caught the initial
+over-filtering of joiners, which was corrected before final acceptance.
+
+The first repaired browser run exposed a checker error: the platform returned a
+canonically decomposed accent. The checker now uses NFC canonical equivalence
+without case folding or compatibility normalization and records the actual saved
+name. The original failure is retained; after updating runtime provenance, all
+six cases were rerun on unchanged compiled artifacts and the checker passed.
+Final UI observations retained the download page, peer draft and completion
+notice. Command-Q drained CEF and all retained permission counters to zero; no
+owned browser/helper/server remained. User caffeinate and audio state were left
+alone.
+
+Automated checks: 34 native (19 XCTest + 15 Swift Testing), 18 fixture HTTP,
+10 download-checker and 5 provenance tests passed. Strict/deep package signature
+verification passed. This supports part of FILE-01; a 2 MiB fixture does not
+establish large-file stress behavior. Cancel/pause/retry, partial-transfer
+recovery, reveal/open, user-selected destinations and baseline comparisons remain
+open. No commit/push or production dependency change was made. Record:
+[BV-60 download validation](../spike/rune-cef/bv60-downloads-validation.json).
+
+## BV-22 — microphone access reported; bounded media recovery verified
+
+**Mission/authorization:** the user reported “Provided mic access”. Resume the
+already approved local media tests and verify actual original-promise completion,
+Stop and native inactive state. Do not infer a particular OS permission recipient
+or a root cause from that report. Parent owns native UI, package modes and final
+acceptance; existing `browser_validation_worker` (gpt-6-luna, effort not exposed)
+owns only the focused media-checker correction and regressions.
+
+**BV-61 result:** the unchanged standalone AUHAL reproducer now exits successfully
+with full cleanup; CurrentDevice assignment returns in 0.065 seconds. Default
+input metadata still reports USB and alive. The same CoreAudio service PID was
+observed, and no service restart or audio-route change was performed in this batch.
+The precise OS permission change and underlying cause remain unestablished.
+
+On the existing BV-60 compiled candidate, two separate native UI runs pass all
+three original camera, microphone and combined requests: synthetic devices
+enabled, then disabled. Each returns exactly the requested live track kinds,
+trusted Stop ends those tracks, and the native observer reports inactive capture.
+The non-synthetic microphone result arrives about 0.42 seconds after Allow and
+combined about 1.05 seconds (observer precision approximately 0.1 seconds;
+these are observations, not performance acceptance). Both runs quit with zero
+retained permission counts and zero initialized/owned-browser counts. No media
+content is read, recorded or transmitted by the fixture.
+
+**Checker repair:** native inactive delivery may precede the renderer's Stop
+console message. Match inactive state after the trusted Stop click and before the
+next matching request, quit or frame teardown, with exact owner/tab/pane/browser,
+epoch and profile. Still require the original page Stop result and ended-track
+counts. Seven focused tests pass; replaying the historical BV-57 run still reports
+the same two audio stalls, while both BV-61 runs report three completed requests.
+No raw event/source integrity checks or timeout classification were relaxed.
+
+The non-synthetic launch mode has its own signed executable/manifest evidence.
+The original synthetic launch settings and manifest were restored byte-for-byte;
+strict/deep signature verification passed. Owned browser/helper/server/observer
+processes stopped; user caffeinate and the user's permission changes were left
+alone. No application media implementation or production dependency changed.
+
+**Remaining:** rerun full embedded-frame capture acceptance now that audio works;
+cover OS denial/revocation, remembered grants, persistent profiles and additional
+devices. The generic checker deliberately leaves full hardware/media gates false;
+the parent accepts only these bounded non-synthetic stream creation/Stop sequences.
+The 75-case gate remains open. Record:
+[BV-61 media recovery](../spike/rune-cef/bv61-media-recovery.json).
+
+## BV-23 — finish frame capture and advance independent browser gates
+
+**Mission:** the user explicitly requested continued execution with subagents.
+Finish the previously stalled full embedded-frame media sequence, then advance
+download lifecycle and the next runnable basic-browser journeys. Migration stays
+behind the full gate. Reuse existing host APIs, fixtures and checkers; a source
+audit or test alone cannot close a live browser case.
+
+**Results required:** full frame checker accepts A camera and cross-origin B
+combined Allow/Stop plus fragment/remove/replacement callback isolation; download
+cancel is exercised during a real transfer with truthful status; the remaining
+75 cases have an evidence-backed gap inventory to direct subsequent work.
+
+| ID | Owner / model | Dependencies and owned scope | Done when |
+|---|---|---|---|
+| BV-23A | Existing browser_validation_worker / gpt-6-luna; effort not exposed | verify-media-permissions.py and focused checker tests only | Freeze corrected frame checker without relaxing original results, stale identity or B combined requirements; parent completes native UI and checker replay. |
+| BV-23B | Existing auth_surface / gpt-6-luna; effort not exposed | First read-only API trace for existing download cancellation; implementation follows a parent-locked contract | Smallest existing-API control/fixture plan is concrete; then implement and validate cancel/partial transfer without claiming unsupported pause/retry. |
+| BV-23C | gate_inventory / gpt-6-luna, medium, fresh context | Read-only code/evidence; .cache/bv62-gate-inventory.md only | All required IDs have honest status/evidence/gap, with next three runnable journeys and missing controls identified. |
+| BV-23D | Parent / current parent model | A, then B/C; native UI, package/provenance, review, docs | Actual failing/passing loops, exact build evidence, integrated focused checks and clean owned-process shutdown. |
+
+**Boundaries:** parent alone operates the desktop. No production Vendor pin,
+audio-service/routing change, real profile or unrelated dirty work is in scope.
+Existing physical local-media authorization persists; no recording/transmission.
+Keep saved per-run manifests and original failed logs. Runtime-checker changes
+must be synced/repackaged before the corresponding live session. File ownership
+is disjoint until a parent-approved implementation handoff. Disk is about 4 GiB
+free; use incremental builds and avoid new dependency downloads. If a bounded
+worker fails twice, parent resolves the specific blocker before redispatch.
+
+**Review/verification:** one focused review per change, then relevant regressions,
+native UI and strict checker. Repeat for new failures or changes only. Preserve
+user caffeinate, stop owned test processes and record every remaining gate.
+
+**BV-62 — full synthetic frame acceptance passed:** the unchanged strict frame
+checker accepts ten requests across two native owners, including original Frame B
+combined capture/Stop, fragment preservation, Frame A removal with its Review
+open and exact sheet abort, the surviving Frame B Block, same-/cross-origin
+replacement with fresh Review, and top-level camera/Stop. Five isolated altered
+logs reject for their intended assertions. Earlier runs are retained as partial
+or inconclusive: one lacked the required second owner; prompts in two runs were
+answered before the timed removal. After the user confirmed leaving prompts
+untouched, the full run passed without weakening any check. Foreground/key-owner
+preconditions were explicitly verified. Both windows quit with zero audits and
+no remaining owned helpers. Snapshot source and per-run manifest identify the
+pre-integration `0ace9bd…` candidate. Record:
+[BV-62 frame acceptance](../spike/rune-cef/bv62-frame-media-validation.json).
+
+**Gate inventory:** the worker mapped all 75 checklist IDs (five setup and 70
+functional cases), conservatively retaining Partial/Not run where whole-case
+evidence is absent. The read-only inventory remains provisional in
+`.cache/bv62-gate-inventory.md`; it is guidance, not new live acceptance. It
+correctly leaves broader PDF journeys (additional HTTPS PDFs, downloaded-file
+reopening and Save As/print output) and persistent profile adaptation open. BV-66
+below records one local HTTP and one separate HTTPS PDF subset now exercised.
+
+**BV-63 — bounded download lifecycle acceptance passed:** the final strict
+provenance-bound live run recorded one partial user cancellation and one HTTP
+content-length mismatch interruption (reason 38), truthful terminal flags, and
+cleanup/removal of both partial directories. Cancel progress is verified from
+the matching pre-call intent and accepted receipt; CEF reports zero terminal
+bytes for both outcomes, so the record preserves those raw counters and does not
+claim an exact number of interrupted payload bytes. Five repeated before-download
+policy callbacks on the interrupted item retain the same owner/tab/pane/browser/
+download identity and destination between its single start and finish. The
+initial failed retry diagnostic (seven starts, two finishes) is retained and
+superseded by the deduplicated final run. The [BV-63 lifecycle result](../spike/rune-cef/bv63-download-lifecycle-validation.json)
+binds the run to source fingerprint `a6da8a…` and records the 41 native, 21
+fixture, 13 checker and five provenance checks (80 total), with log hashes.
+The exact BV-63 source/runtime snapshot is archived in
+`spike/rune-cef/.cache/bv63-source-snapshot`; later Find-control work is a
+separate candidate and is not folded into this evidence. The full 75-case matrix
+remains open.
+
+**Open close/download boundary:** definitive browser close cancels any retained
+in-progress controls and logs an unconfirmed outcome. It does not delete a file
+without a confirmed terminal callback or claim a canceled/completed status.
+Before-unload Stay remains untouched. Late callback routing cannot be guaranteed
+after weak browser/delegate links disappear, so close-/quit-during-transfer
+cleanup remains an explicit remaining FILE-02/LIFE-04 case.
+
+## BV-24 — find controls within the existing validation header
+
+The worker implemented default-compatible CEF find-next and stop-finding
+forwarding, owner-scoped prototype bridge calls and an address-row replacement
+for the find field/Previous/Next/Close controls. Cmd-F, Return/Shift-Return,
+Escape and Cmd-L reuse native/Rune shortcut ownership; target identity includes
+tab/pane/browser/document epoch/query. Navigation and target changes clear stale
+search state. Initial live attempts exposed query-space trimming and Escape
+focus ownership; the final bounded repair is recorded under BV-64. This does not
+provide result callbacks/counts or no-match feedback, so MAC-01 remains partial
+and the full browser gate remains open.
+
+## BV-64 — bounded Find focus and query acceptance passed; MAC-01 partial
+
+The final `591d8c…` candidate passes the bounded user Find flows: single Return
+highlighted the requested match; Next/Previous and Shift-Return changed and
+wrapped matches; the literal query ` lantern ` retained both spaces; Escape
+restored the Notes editor and subsequent paste appended to the same text without
+re-clicking it. Cmd-F repeat, Cmd-L, pane switch, tab switch, same-URL reload and
+returning to the prior tab retained the correct target and drafts. Four native
+focus receipts all report the expected browser as first responder, and all
+four browser IDs drained before zero-runtime quit. The strict log and separate
+manual observations are in [BV-64 Find validation](../spike/rune-cef/bv64-find-validation.json).
+
+One interaction remains incomplete: batched AX Next/Close after a pane switch
+produced no observable action or native request, although a trusted pointer
+retry worked. This is an observed, unisolated AX-action failure, not attributed
+to the desktop tool. Individual left-pane AX Next/Previous actions worked. AX
+action reliability remains open. CEF exposes a find-result handler, but the
+current prototype bridge does not expose it. Result counts and no-match feedback
+remain unvalidated, so MAC-01 remains partial; no result count or no-match status
+is claimed. Historical a6da, 0795
+and ebcf attempts retain the query/focus failures and are not substituted for
+the final provenance-bound run. The full 75-case gate remains open.
+
+## BV-66 — bounded local and HTTPS PDF journeys passed
+
+The local loopback PDF fixture opened in Chromium's built-in viewer and exposed
+three pages of text to native accessibility. Desktop observation covered page
+zoom, page navigation by page number and native scrolling, a return link to the
+fixture page, browser Back to the PDF, and the viewer's Download command. The
+saved 1,576-byte PDF matches the fixture SHA-256
+`6d4d23a611b26d2e3e99a66270581d0f4eff3d4ef15a2ff43dc26030f85ab21f`. The
+native print dialog opened; after refreshing a stale desktop Cancel attempt,
+Cancel returned to the PDF and retained the peer draft. The recorded native
+session independently confirms the trusted inline link, one completed download,
+matching browser/download identity, the exact saved-file bytes, and a clean
+zero-browser quit. Manual desktop observations and native log assertions are
+kept separate in [BV-66 evidence](../spike/rune-cef/bv66-pdf-validation.json).
+
+This local HTTP result is a bounded subset, not full WEB-04 or FILE-05. A
+separate HTTPS run in the final Find candidate opened the W3C dummy PDF in the
+built-in viewer and downloaded a 13,264-byte file matching the independently
+fetched reference hash `3df79d34…`; its viewer showed no certificate warning or
+bypass. The HTTPS run uses source `591d8c…`, not the
+local run's `0795a7…`; both per-run startup manifests are recorded separately in
+the artifact. Downloaded-file reopening, Save As, print output, additional HTTPS
+PDFs and external-app fallback remain untested. The 75-case gate remains open.
+
+## Cutover and release exit rule
+
+Cut over to the replacement and release only when every required case has current evidence and passes, no required case remains Not run/Partial/Fail/Blocked, the known accessibility defect is resolved, existing regression/release checks pass, and the same signed candidate completes real browsing and repeated lifecycle tests without losing work or leaking processes. Record any explicitly agreed scope exception by test ID and consequence. Until then, the result is **validation incomplete**, regardless of how convincing the demo looks.

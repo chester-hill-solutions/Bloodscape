@@ -1,0 +1,142 @@
+{
+  "document": {
+    "archive": [],
+    "profiles": [
+      {
+        "id": {
+          "rawValue": "pf_fixture"
+        },
+        "isAgentProfile": false,
+        "isIncognito": false,
+        "name": "Default",
+        "storageID": "f67ae3d5-b43d-4c34-97c5-6c9526d8b2b2"
+      }
+    ],
+    "windows": [
+      {
+        "activeSpaceID": {
+          "rawValue": "sp_00000000-0000-0000-0000-000000000001"
+        },
+        "id": {
+          "rawValue": "ws_00000000-0000-0000-0000-000000000001"
+        },
+        "mode": "normal",
+        "spaces": [
+          {
+            "activePaneID": {
+              "rawValue": "pn_00000000-0000-0000-0000-000000000001"
+            },
+            "arrangement": "row",
+            "content": [
+              {
+                "id": {
+                  "rawValue": "pn_00000000-0000-0000-0000-000000000002"
+                },
+                "itemID": {
+                  "rawValue": "si_00000000-0000-0000-0000-000000000001"
+                },
+                "widthMode": "contain"
+              },
+              {
+                "id": {
+                  "rawValue": "pn_00000000-0000-0000-0000-000000000001"
+                },
+                "itemID": {
+                  "rawValue": "si_00000000-0000-0000-0000-000000000002"
+                },
+                "widthMode": "contain"
+              }
+            ],
+            "folders": [],
+            "id": {
+              "rawValue": "sp_00000000-0000-0000-0000-000000000001"
+            },
+            "pinned": [],
+            "profileID": {
+              "rawValue": "pf_fixture"
+            },
+            "theme": {
+              "identifier": "default"
+            },
+            "title": "Personal",
+            "topApps": [],
+            "unpinned": [
+              {
+                "content": {
+                  "kind": "tab",
+                  "value": {
+                    "isAudible": false
+                  }
+                },
+                "id": {
+                  "rawValue": "si_00000000-0000-0000-0000-000000000001"
+                },
+                "isArchived": false
+              },
+              {
+                "content": {
+                  "kind": "tab",
+                  "value": {
+                    "isAudible": false,
+                    "url": "https://example.invalid/first"
+                  }
+                },
+                "id": {
+                  "rawValue": "si_00000000-0000-0000-0000-000000000002"
+                },
+                "isArchived": false
+              }
+            ]
+          },
+          {
+            "activePaneID": {
+              "rawValue": "pn_00000000-0000-0000-0000-000000000003"
+            },
+            "arrangement": "row",
+            "content": [
+              {
+                "id": {
+                  "rawValue": "pn_00000000-0000-0000-0000-000000000003"
+                },
+                "itemID": {
+                  "rawValue": "si_00000000-0000-0000-0000-000000000003"
+                },
+                "widthMode": "contain"
+              }
+            ],
+            "folders": [],
+            "id": {
+              "rawValue": "sp_00000000-0000-0000-0000-000000000002"
+            },
+            "pinned": [],
+            "profileID": {
+              "rawValue": "pf_fixture"
+            },
+            "theme": {
+              "identifier": "default"
+            },
+            "title": "Research",
+            "topApps": [],
+            "unpinned": [
+              {
+                "content": {
+                  "kind": "tab",
+                  "value": {
+                    "isAudible": false,
+                    "url": "https://example.invalid/research"
+                  }
+                },
+                "id": {
+                  "rawValue": "si_00000000-0000-0000-0000-000000000003"
+                },
+                "isArchived": false
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "workItems": []
+  },
+  "schemaVersion": 7
+}

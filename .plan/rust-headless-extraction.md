@@ -1,10 +1,14 @@
-# Rust headless extraction — engineering handover
+# Rust headless extraction — historical contract reference
 
-**Status: Ready for implementation · Decision locked 2026-11-09**
-**Owner:** repo owner (decisions + certificate/hosting) · **Executor:** coding agent (Phases 0–1, §11)
-**Scope of this document:** everything an engineer needs to pull the headless agent surface out of the Swift app into Rust as an **out-of-process server**, and repoint the Swift browser at it — without changing anything an agent client can observe.
+> **Authority update, 2026-11-14:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan and controls architecture, ownership, ordering, and acceptance. The user-directed end state is a complete Swift-free Rust application, including state/store ownership, UI, CEF host, helper lifecycle, and agent service. Rust/Rune/Harbour work proceeds now; browser acceptance gates replacement/cutover, not implementation start. The current workspace has protocol, state, and native CEF-loader foundations, but no complete browser host or daemon cutover.
 
-Read in order. §1 is the contract; §2 is where the code is today; §3–§7 are the target; §8 is the sequenced task list; §9–§11 are verification, rollout, and risks. Appendices are the reference detail (tool catalogue, capability table, file schemas) — you should not need to reverse-engineer them from Swift mid-implementation.
+**Status:** Historical design and agent-contract reference; initial Rust protocol/state/CEF-loader foundations exist. Full replacement remains open.
+
+**Supersession, 2026-11-14:** the earlier decision to keep the Swift browser as permanent owner, the proposed Swift `BrowserBridge`, AppKit-purge prerequisite, staffing lane, and T0/T1 sequence below are historical only. They are not implementation instructions. Do not create a new Swift-owned store, UI, or browser callback bridge. The old private bridge in §5 is a withdrawn intermediate architecture; its timeout, cancellation, error, and correlation requirements may inform Rust-owned boundaries, but it does not prescribe a Swift endpoint. Use [MASTER-PLAN.md](../MASTER-PLAN.md) for the active Rust-owned architecture and queue.
+
+**Still useful:** source-derived agent-visible wire, tool, policy, grant, audit, discovery, transport, and safety contracts remain reference material, subject to verification against current source and the canonical plan. Historical line counts, staffing estimates, and task schedules are not current facts.
+
+Use §4 and relevant appendices as agent compatibility references. Sections describing the old Swift-owned browser, private Swift bridge, extraction sequence, and rollout are historical. Verify every contract against current Swift source and tests before porting; the active implementation plan is MASTER-PLAN.md.
 
 ---
 
@@ -12,16 +16,16 @@ Read in order. §1 is the contract; §2 is where the code is today; §3–§7 ar
 
 * File paths are repo-relative. Line numbers are as of 2026-11-09 and will drift — search by the symbol name if a line number moves.
 * `§` references without a document prefix mean this document. `AGENT-SURFACE.md §N` and `ARCHITECTURE.md §N` mean the project documents.
-* A task ID like `T1.4` is stable. Future plans should cite task IDs, not phases, when reporting progress.
-* "Handover-ready" means: every task names its owner, size (S/M/L), dependencies, and an executable acceptance check. If a task here lacks one, treat that as a bug in this document.
+* A task ID like `T1.4` is stable within this historical plan. Use current IDs from `MASTER-PLAN.md` for active work.
+* The owner/size/dependency/acceptance convention describes only the historical task tables below; it does not supersede current assignment conventions.
 
 ---
 
-## 1. Decision, goals, and non-goals
+## 1. Historical decision, goals, and non-goals
 
-### 1.1 The decision (locked)
+### 1.1 Historical intermediate decision (superseded)
 
-The headless agent surface — everything under `Sources/AgentSurface/` (18,234 lines, 32 files) plus the `crab` / `crab-mcp` clients — is re-implemented in Rust as a **separate process** (`crab-agentd`). The Swift browser remains the sole owner of the browser (CEF, `BrowserController`, workspace/history/downloads persistence, page reads/actions). The two processes communicate over a **new private bridge** (versioned JSON over a `0600` Unix socket). The **agent-facing wire is frozen**: JSON-RPC semantics, tool catalogue, discovery files, audit format, and error shapes do not change.
+The 2026-11-09 proposal was to re-implement the headless agent surface — `Sources/AgentSurface/` and the `crab` / `crab-mcp` clients — in Rust as a **separate process** (`crab-agentd`), while the Swift browser remained the sole browser and store owner and exposed a new private bridge. That retained-Swift-owner architecture is superseded by the user’s complete Swift-free Rust application direction. The **agent-facing wire remains a compatibility contract**: JSON-RPC semantics, tool catalogue, discovery files, audit format, and error shapes should not change without an explicit contract decision.
 
 Why out-of-process and not an in-process Rust library linked via FFI:
 
@@ -35,33 +39,35 @@ The rejected alternatives, for the record:
 | Alternative | Why rejected |
 |---|---|
 | In-process Rust staticlib via FFI | `EngineBridge` contracts (`EngineTab`, `EngineApplication`) would have to cross an FFI boundary on `@MainActor` state; Rust `Send`/`Sync` vs Swift actors becomes a permanent negotiation instead of a socket. |
-| Full browser rewrite in Rust (CEF via `cef-rs` + Rust GUI) | Correct end state for “runs anywhere” *with native chrome*, but it is a 6–12-month program (§12) and destroys the working, tested Swift product before the agent surface — the thing that actually justifies the project — is proven portable. Deferred to a follow-on plan. |
+| Full browser rewrite in Rust (CEF via `cef-rs` + Rust GUI) | In the original 2026-11-09 decision this was deferred as a large follow-on. That deferral is superseded: the Swift-free Rust application is now the required end state in [MASTER-PLAN.md](../MASTER-PLAN.md). |
 | C++ backend instead of Rust | Loses the safety story that makes an async, multi-client, socket-serving process boring. No engineering advantage here; `cef-rs` also gives the future CEF layer a home. |
 
-### 1.2 Goals
+### 1.2 Historical goals (reference only)
 
 | # | Goal | Measurable criterion |
 |---|---|---|
 | G1 | Agent surface runs without the Swift app’s in-process host | `crab-agentd` serves `tools/list` + `tools/call` with `CRAB_AGENT_BACKEND=rust`; `AgentSurfaceHost.start()` is a no-op in that mode |
 | G2 | No agent-visible change | Golden fixtures (§7.2) identical under `swift` and `rust` backends; `scripts/local-smoke.sh` green on both |
 | G3 | Safety boundary preserved and proven | `PolicyEngine`, audit digests, token handling, loopback-only + no-CORS + no-chunked-body invariants verified live (§9.2); threat-model gate names the new processes (§9.3) |
-| G4 | Swift browser keeps working unchanged | `scripts/check.sh` green at every phase boundary; no behaviour change in Phase 0 |
+| G4 | Swift browser keeps working unchanged | Historical intermediate-migration goal only; not the final architecture or an active implementation gate. |
 | G5 | Headless core is portable | `cargo test` + `cargo build` green on macOS (this machine); CI lane added (§9.1). Windows/Linux are explicitly *not* claimed by this slice |
 | G6 | Swift `AgentSurface` is deleted, not left dormant | After cutover, `Sources/AgentSurface/` and the Swift `AgentSurface` target are removed; `scripts/check-engine-seam.sh` is updated to enforce the new leaf rule (§7.1) |
 
-### 1.3 Non-goals (explicitly out of scope for this slice)
+### 1.3 Historical non-goals (superseded where they conflict)
 
 * CEF rewrite or `cef-rs` integration.
-* Any GUI change (`Features/`, `UI/`, `TerminalKit/`, SwiftUI/AppKit chrome).
+* GUI changes (`Features/`, `UI/`, `TerminalKit/`, SwiftUI/AppKit chrome).
+
+These were exclusions from the earlier agent-only slice; they are now required parts of the Rust replacement program in [MASTER-PLAN.md](../MASTER-PLAN.md).
 * A second engine, offscreen rendering, or any renderer-swap work.
 * macOS → Windows/Linux deployment of the Rust server. The crate is written portably (no `Darwin`-only logic in `crab-protocol`/`crab-state`), but only macOS `AF_UNIX` is wired in this slice (see `D2`, §11.2).
 * Any change to the tool catalogue, capability vocabulary, or ID vocabulary. Adding a tool after this slice is a separate, normal change — it must map through `PolicyEngine` like every tool today (`PolicyEngineTests` enforces coverage).
 
 ---
 
-## 2. Current state — measured inventory
+## 2. Historical source inventory (measured 2026-11-09)
 
-### 2.1 Dependency graph (this is the architecture; enforced by `Package.swift` + `scripts/check-engine-seam.sh`)
+### 2.1 Then-current Swift dependency graph (enforced at the time by `Package.swift` + `scripts/check-engine-seam.sh`)
 
 ```
 EngineBridge  ← the seam. No CEF, no product logic.        (Foundation + AppKit-in-2-files)
@@ -155,11 +161,11 @@ Everything else in the headless stack is already `Foundation`-only. `BaseKit/Pan
 | `Tests/AgentSurfaceTests/` (21 files) | `PolicyEngineTests`, `ToolCatalogTests`, `AuditLogTests`, `SessionGrantTests`, `MCPProtocolTests`, `AgentSurfaceDiscoveryTests`, `AgentStatusTests`, `AgentJournalTests`, `AgentHTTPBoundaryTests`, `AgentSurfaceAdversarialTests`, `AgentScopeWiringTests`, `AgentVerbSurfaceTests`, `AgentEventTests`, `AgentConversationTests`, `AgentUploadInboxTests`, `PageContextAuditTests`, `PageSessionTransportTests`, `MCPProtocolNegotiationTests` | **Must be mirrored.** These are the safety net; §9.1 defines the equivalence rule. |
 | `Tests/BaseKitTests/` (relevant subset) | `AgentPageActingTests`, `PageSessionTests`, workspace/undo/sidebar tests | Model + ID tests mirrored; pane-layout geometry tests mirrored as `crab-state`. |
 | `Tests/CrabCLIKitTests/` | `MCPSnippetTests`, CLI arg tests | Mirrored for the Rust `crab` binary. |
-| `Tests/FeaturesTests/` (37 files) | `Agent*Tests` (scope, reclaim, field, frame, screenshot, scroll…) | **Stay Swift.** They test Swift-side bridge behaviour (the provider endpoint), not the Rust server. §9.1. |
+| `Tests/FeaturesTests/` (37 files) | `Agent*Tests` (scope, reclaim, field, frame, screenshot, scroll…) | Historical interim plan: keep testing the Swift provider endpoint. Superseded; replacement browser/agent behaviors and their tests belong to the Rust application per [MASTER-PLAN.md](../MASTER-PLAN.md). |
 
 ---
 
-## 3. Target architecture
+## 3. Historical intermediate architecture (not the target)
 
 ```
 Agent (Claude Desktop / Cursor / Codex / `crab exec`)
@@ -253,7 +259,9 @@ act:profile · navigate:file · execute:javascript · use:secret · upload:file
 
 ---
 
-## 5. The private bridge protocol (new; may evolve)
+## 5. Historical Swift-bridge proposal (withdrawn)
+
+The following socket contract was designed for a Swift browser provider. No Swift provider or callback bridge is part of the active architecture. Retain useful behavior requirements—versioned messages, bounded payloads, honest timeouts, cancellation, and unknown outcome after a timed-out act—when designing Rust-owned process/module boundaries. Concrete transports and schemas must follow [MASTER-PLAN.md](../MASTER-PLAN.md), not this retired endpoint design.
 
 ### 5.1 Transport
 
@@ -290,7 +298,9 @@ A bridge error becomes a **tool failure** (`isError: true` with a `ToolFailure` 
 
 ---
 
-## 6. Rust workspace design
+## 6. Historical agent-service Rust workspace proposal and porting notes
+
+The crate graph and dependency exclusions below describe the former headless-only design. They do not constrain the current Rust application workspace, which includes native CEF and UI/state crates. The agent module boundaries, concurrency concerns, and compatibility traps remain useful reference material where they fit the active architecture.
 
 ```
 rust/
@@ -372,7 +382,9 @@ The file is the argument for splitting first, not last. Target Rust modules:
 
 ---
 
-## 7. Swift-side changes
+## 7. Historical Swift-side implementation proposal (withdrawn)
+
+This section is preserved to explain the original extraction sequence only. Do not create the proposed Swift bridge, perform the AppKit seam purge as a prerequisite, or use its acceptance criteria as active Rust gates. The complete Swift-free replacement and current acceptance criteria live in [MASTER-PLAN.md](../MASTER-PLAN.md).
 
 ### 7.1 Phase 0: the two-file AppKit purge (behaviour-preserving)
 
@@ -412,7 +424,9 @@ A new SwiftPM target (or a `CrabApp/`-internal module at first; promote to a tar
 
 ---
 
-## 8. Phased task list (sequenced, estimate-included)
+## 8. Historical phased task list (superseded; not an active queue)
+
+The task IDs below remain references for contract history and completed foundation work. Their ordering, staffing assumptions, Swift dependencies, dates, and cutover architecture are not current instructions. Use [MASTER-PLAN.md](../MASTER-PLAN.md) for active assignments and sequencing.
 
 Sizes: **S** < 2 days · **M** 2–5 days · **L** 1–2 weeks. Chain `→` means “starts after”.
 
@@ -431,9 +445,9 @@ Sizes: **S** < 2 days · **M** 2–5 days · **L** 1–2 weeks. Chain `→` mean
 | ID | Task | Size | Depends on | Acceptance |
 |---|---|---|---|---|
 | **T1a.1** | `crab-protocol`: `ToolResult`/`ToolProvenance`/`ToolCallOutcome`/`PageChange`, `ToolDescriptor` (schema as JSON text, §2.2), `SessionGrant`/`Capability` (10 raw values), `MCPToolWire` (`structuredContent` + prose pairing, `maximumMessageBytes`) | M | T0.1 | `cargo test` green; fixture decode/encode round-trips |
-| **T1a.2** | `crab-protocol`: MCP wire (`MCPID`, `MCPValue`, `MCPError`, `MCPDecodeError`, `JSONRPCErrorCode`) + silence rule + numeric-ID preservation | M | T1a.1 | Fixture: blank/non-object/batch input → no output (not `-32600`); `1` ≠ `1.0` |
+| **T1a.2** | `crab-protocol`: MCP wire (`MCPID`, `MCPValue`, `MCPError`, `MCPDecodeError`, `JSONRPCErrorCode`) + silence rule + current Swift numeric-ID normalization | M | T1a.1 | Fixture: blank/non-object/batch input → no output (not `-32600`); preserve actual Swift decoding: integral `1.0` normalizes to integer `1` below 2^53, fractional IDs remain doubles. The older lexical-identity claim contradicted `MCPID.init(any:)`; any future change requires a deliberate contract decision. |
 | **T1a.3** | `crab-protocol`: `AgentSurfaceDiscovery` + `AgentStatus` (hand-written defaults), `AuditEntry` (Appendix D digests as test vectors), `InjectionSignal`, `PersonTurnWire`, `WorkPage` | M | T1a.1 | Audit digest vectors match Swift-computed hex for fixed inputs; missing-key discovery decodes as “no HTTP” |
-| **T1a.4** | Golden fixtures: generate `tools/list` (all 68, Appendix A), `capabilities`, `SessionGrant` wire forms, discovery/status samples from a live Swift build; check into `rust/crab-protocol/tests/fixtures/`; consume from `Tests/AgentSurfaceTests/` in Swift | M | T1a.1–T1a.3 | Swift `AgentSurfaceTests` + Rust `cargo test` both decode the same files |
+| **T1a.4** | Golden fixtures: generate `tools/list` (current 69-name contract, Appendix A), `capabilities`, `SessionGrant` wire forms, discovery/status samples from a live Swift build; check into `rust/crab-protocol/tests/fixtures/`; consume from `Tests/AgentSurfaceTests/` in Swift | M | T1a.1–T1a.3 | Swift `AgentSurfaceTests` + Rust `cargo test` both decode the same files |
 
 **Phase 1a exit:** the wire is pinned in code. No logic has moved; both languages agree on bytes.
 
@@ -444,7 +458,7 @@ Sizes: **S** < 2 days · **M** 2–5 days · **L** 1–2 weeks. Chain `→` mean
 | **T1b.1** | `crab-agent::policy` — `PolicyEngine` verbatim (5 rules in order: scheme → rule 6 cross-check → grant → profile → L3), `toolCapabilities` table (Appendix A), `PolicyDenial`/`PolicyDecision` Codable wire shape (§4.3) | M | T1a.1 | Mirror of `PolicyEngineTests`: every tool covered; `open_tab file:` denied; `run` escalates nothing |
 | **T1b.2** | `crab-agent::sessions` — registry, grants, approvals-aside-lifetime, CaMeL-lite page-value tracking, capacity 4 + 1 observer, refusal naming the holder | M | T1a.1 | Capacity refusal carries the live client list; observer can never approve into a writer |
 | **T1b.3** | `crab-agent::audit` — append-only `audit.jsonl`, `AgentJournal`, `targetIDs` digests, `targetSelector` sanitise, millisecond timestamps | M | T1a.3 | `AuditLogTests` mirrored; no page text/URLs in any emitted line (property test) |
-| **T1b.4** | `crab-agent::tool_catalog` — all 68 descriptors + `validate*` parsers, split by family (§6.1) | L | T1a.1 | `ToolCatalogTests` mirrored; unknown tool → `-32601` path preserved |
+| **T1b.4** | `crab-agent::tool_catalog` — all 69 current descriptors + `validate*` parsers, split by family (§6.1) | L | T1a.1 | `ToolCatalogTests` mirrored; unknown tool → `-32601` path preserved |
 | **T1b.5** | `crab-state` — IDs, `Workspace`/`Space`/`SidebarItem`/`Profile`/`History`/`Downloads`/`Settings`, `PaneLayout` + `PaneLayoutGeometry` (as `Rect`), `Undo` edits | M | T1a.1 (parallel with 1b.1–1b.4) | Model round-trips; geometry numbers match Swift tests |
 | **T1b.6** | `crab-agent::browser_snapshot` — pure projections + provenance labels (`BrowserSnapshot.swift` port) | M | T1b.5 | Payload-by-payload diff vs Swift for seeded workspace fixtures |
 
@@ -481,7 +495,7 @@ Sizes: **S** < 2 days · **M** 2–5 days · **L** 1–2 weeks. Chain `→` mean
 
 ### 9.1 Test equivalence rule
 
-A Rust test is the mirror of a Swift test when it asserts the **same fixture → same output** (bytes, digests, decision) rather than the same code structure. Restructuring idioms is expected and fine; changing an asserted wire value is not — that is a fixture change, which requires a deliberate `ToolCatalog`/`SessionGrant`/`Discovery` change with its own review (cf. §4). Swift tests that *stay* Swift (`FeaturesTests` — bridge behaviour, controller-side policy hooks, UI activity) are never ported; they become the bridge provider’s test suite.
+A Rust compatibility test is useful when it asserts the **same fixture → same output** (bytes, digests, decision) rather than the same code structure. Restructuring idioms is expected; changing an asserted wire value requires an explicit contract decision and fixture review (cf. §4). The old statement that `FeaturesTests` would remain as a permanent Swift bridge-provider suite is withdrawn; tests for replaced application behavior move with the Rust implementation as specified by [MASTER-PLAN.md](../MASTER-PLAN.md).
 
 Counts to track: today `scripts/check.sh` gates on 2291 executed tests (1009 XCTest + 1282 swift-testing) via `scripts/test-count.sh`. After T1d.7 the gate counts Swift + Rust executed totals. Suite-per-family ownership during the migration is in §2.5.
 
@@ -509,7 +523,7 @@ Run against a `CRAB_AGENT_BACKEND=rust` bundle (in addition to per-task acceptan
 
 ---
 
-## 10. Rollout & rollback
+## 10. Historical rollout & rollback proposal
 
 1. **Flag.** `CRAB_AGENT_BACKEND` defaults to `swift` until T1d.6. Every smoke above runs on both values during 1d. A release notes line records which backend the bundle defaults to.
 2. **First Rust-default release.** `scripts/bundle.sh` embeds `crab-agentd` + `crab-mcp` + `crab` (Rust) beside the app (the existing `crab`/`crab-mcp` embedding pattern). `crab doctor` reports the backend version in its output so a support conversation never has to guess which server answered.
@@ -518,7 +532,9 @@ Run against a `CRAB_AGENT_BACKEND=rust` bundle (in addition to per-task acceptan
 
 ---
 
-## 11. Risks, estimates, open decisions
+## 11. Historical risks, estimates, and open decisions
+
+Risk observations may still be useful, but assigned owners, toolchain assumptions, non-goal mitigations, dates, and open-decision defaults below were written for the withdrawn Swift-browser architecture. Re-evaluate them against [MASTER-PLAN.md](../MASTER-PLAN.md) before acting.
 
 ### 11.1 Risk register
 
@@ -555,7 +571,7 @@ Run against a `CRAB_AGENT_BACKEND=rust` bundle (in addition to per-task acceptan
 | 1d — full surface + cutover | 4 | T1d.1–T1d.7 |
 | **Total to Rust-default** | **~13 weeks** | Variance is the tool-family tail (T1d.1–T1d.3), not the protocol core |
 
-Staffing note: with 2 engineers (one on Rust, one on the Swift bridge + smokes) this compresses to ~8–9 weeks; the bridge and the server can be built against the frozen fixture set in parallel. The dominant risk is not size but a single underestimated family (screenshots/uploads/secrets/cooperation) — T1c.4 is the point at which that becomes visible, which is why it is placed before breadth.
+Historical staffing note (withdrawn): the former two-engineer estimate assumed one Rust engineer and one Swift bridge engineer over roughly 8–9 weeks. There is no Swift-bridge staffing lane in the active program. The risk observations about underestimated tool families may still be useful, but estimates and ordering here are stale.
 
 ---
 

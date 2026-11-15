@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "batch": "BV-59",
+  "status": "blocked_on_local_administrator_authentication",
+  "repair_verified": false,
+  "basic_browser_gate_complete": false,
+  "authorization": "User instructed Fix it after proposed temporary input change or audio-service restart; recovery attempts proceeded without renewed consent.",
+  "attempts": [
+    {
+      "action": "sudo -n /usr/bin/killall coreaudiod",
+      "result": "sudo: a password is required",
+      "service_restarted": false,
+      "automatic_approval_rejected": false
+    },
+    {
+      "action": "System Settings Sound: select built-in input using visible row",
+      "result": "AXError.cannotComplete; subsequent default input remained USB",
+      "route_change_verified": false
+    },
+    {
+      "action": "Activity Monitor: Quit then Force Quit selected coreaudiod process",
+      "result": "Both dialogs dismissed, original service PID remained unchanged",
+      "service_restarted": false
+    }
+  ],
+  "native_results": [
+    {
+      "path": "spike/rune-cef/.cache/bv59-before-recovery-native.json",
+      "sha256": "937bb6a6575097165fea77581b0bdfc690c370358c82d6618a95a5edb435ba42",
+      "timed_out": true,
+      "duration_seconds": 15.012147457979154,
+      "last_record": {
+        "event": "AUDIO_UNIT_ATTACH_PROBE",
+        "operation": "set-current-device",
+        "phase": "before",
+        "status": 0,
+        "elapsed_seconds": 0.0,
+        "monotonic_time": 433061.621377
+      }
+    },
+    {
+      "path": "spike/rune-cef/.cache/bv59-after-ui-recovery-native.json",
+      "sha256": "8e51987f5dac733602feff2766f87fb7da2196dac90e51b82a81cc2f0e6b7221",
+      "timed_out": true,
+      "duration_seconds": 15.004633000004105,
+      "last_record": {
+        "event": "AUDIO_UNIT_ATTACH_PROBE",
+        "operation": "set-current-device",
+        "phase": "before",
+        "status": 0,
+        "elapsed_seconds": 0.0,
+        "monotonic_time": 437537.026381
+      }
+    }
+  ],
+  "read_only_input_status_after_attempts": {
+    "transport": "USB",
+    "alive": true,
+    "running_somewhere": false,
+    "stream_format_query_status": 0
+  },
+  "cleanup": {
+    "owned_native_probe_processes_stopped": true,
+    "activity_monitor_process_absent": true,
+    "system_settings_main_process_absent": true,
+    "system_settings_agent_remained": true,
+    "user_caffeinate_4062_left_running": true,
+    "prototype_package_changed": false
+  },
+  "operator_action": "Run sudo /usr/bin/killall -9 coreaudiod locally and enter administrator password only in Terminal.",
+  "acceptance_after_operator_action": [
+    "Verify actual audio service restart",
+    "Native AUHAL CurrentDevice assignment and cleanup complete within 15 seconds",
+    "Rune microphone and combined requests resolve with actual expected tracks; Stop and native inactive verified",
+    "Restore original input route if changed; clean quit audit"
+  ],
+  "limitations": [
+    "No route change or service restart was verified.",
+    "Native attachment still stalls; browser capture has not been retested after a successful recovery.",
+    "No production source or dependency changes in this recovery attempt."
+  ],
+  "fingerprints": {
+    "spike/rune-cef/native/audio-unit-attach-control.c": "24aab609757dc7021b17bb55173d5ce0258202abe21493331a8dba267ec13fca",
+    "spike/rune-cef/.cache/audio-unit-order-control": "ea16c2cdab45de1192322efbfc32681a56dbe9ec7dc8efdc91eb418b96a9386c",
+    "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/build-provenance.json": "873ea088520cb0603f9860e0fef31c8717f63490c8c82e6f0c1a39cbdb72694d"
+  }
+}

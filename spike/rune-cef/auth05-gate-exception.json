@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "exception_id": "AUTH-05-CEF150-CLEAR-DATA-UNSUPPORTED",
+  "case_id": "AUTH-05",
+  "decision": "approved-gate-exception",
+  "approved_by": "user",
+  "approved_on": "2026-11-14",
+  "scope": "The Basic Browser Validation Gate may close without executing AUTH-05 for the isolated CEF 150/Rune candidate, provided all other required cases and exit checks pass.",
+  "status_effect": "AUTH-05 remains Not run. This exception is not evidence, does not count as Pass, and does not authorize a partial clear-profile-data action.",
+  "rationale": "Pinned CEF 150 exposes scoped cookie, authentication, certificate-exception, and HTTP-cache clearing, but no complete localStorage/IndexedDB/CacheStorage/service-worker deletion API or proven same-process request-context destruction barrier. A partial clear action would be misleading.",
+  "reopen_when": [
+    "A pinned CEF API provides complete origin/profile storage clearing with per-store completion evidence.",
+    "A separately reviewed profile retirement/recreation contract proves every old storage backend is closed before directory removal."
+  ],
+  "constraints": [
+    "Do not ship a partial 'clear profile data' action under AUTH-05.",
+    "Do not change the ledger status to Pass or claim the case was run.",
+    "This exception does not close the broader 75-case gate while other required cases remain open."
+  ]
+}

@@ -55,17 +55,19 @@ page-level, two surfaces" split.
 
 ## Status today
 
+For the reconciled baseline, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. Product capabilities below describe the Swift browser; bounded Rune candidate results are recorded separately. The destination is a fully Rust application, including the CEF host/helper and stores. The current Rust/Rune preview uses a Rust-owned CEF host and helpers, with bounded agent, Find, permission and download acceptance. The shipping Swift application remains the behavior reference until full replacement acceptance passes.
+
 | Area | State |
 |---|---|
-| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes, nested side-by-side and stacked groups, pane/tab drag-to-split and center swaps, undoable pane movement/rotation/resizing, saved layouts, **spaces as separate instances** with their own tabs/panes/profile, per-pane viewport width, archive ("close ≠ quit"), session restore, history, downloads, settings |
+| **Runs as a browser** | Sidebar with three tiers, omnibox, **n** panes, nested side-by-side and stacked groups, pane/tab drag-to-split and center swaps, undoable pane movement/rotation/resizing, saved layouts, **spaces as separate instances** with their own tabs/panes/profile, per-pane viewport width, archive ("close ≠ quit"), session restore, history, **bookmarks**, downloads, settings |
 | **Verified by using it**, not by reading code | Session restore across a relaunch · a real 1 MB download recorded complete with our own destination · undo/redo with the archive unchanged · ad/tracker filtering that reports every block · `⌘L`, the search-engine setting, and the settings surviving a relaunch |
-| **Agent surface (MCP)** | Read and acting tools over stdio and a loopback port that requires a token: page text, structure, handles, screenshots, **`get_field`/`set_field`** for one form field (including a hidden model), real input (`click`, `type_text`, `fill`, `press_key`, `scroll`), and the tab verbs. Every result is tagged by provenance |
+| **Agent surface (MCP)** | Read and acting tools over stdio and a loopback port that requires a token: page text, structure, handles, screenshots, **`get_field`/`set_field`** for one form field (including a hidden model), real input (`click`, `type_text`, `fill`, `press_key`, `scroll`), the tab verbs, and `send_feedback` — an agent can report friction in the MCP surface or the browser itself, stored locally for you to read or copy. Every result is tagged by provenance |
 | **Events** | `GET /mcp` opens a server-to-client **stream** (`text/event-stream`), so an agent acts and then *waits* instead of polling: `tab_created`, `tab_closed`, `navigation_started`, `navigation_finished`, `load_failed` (which says whether it was a *refusal* or a *failure*), `title_changed`, `download_started`, `space_changed`, `agent_action_completed`. Scoped to the agent's profile and carried on the same authorization boundary as the tools |
 | **Blocking waits** | `wait_for_navigation` — waits for a tab to settle and returns **evidence** (url, title, `is_loading`, `timed_out`, a timestamp), not a bare boolean. This is what gives a **stdio** client the act loop: the loopback port can be *told* an event, stdio cannot, so for that client a blocking call is the only way to "navigate and wait" |
 | **Authorization boundary** | **Enforced on both transports**: a deterministic policy engine, per-session capability grants, and an append-only audit log. The four non-negotiables (loopback-only, token required, no CORS header, no chunked bodies) were verified with raw requests against a running build |
 | **DevTools (CDP)** | **Off by default** and opt-in. Playwright and Puppeteer connect when it is on; an external agent did exactly that for an hour. When it is on, the Agent panel's connection controls name the unmediated path and whether a client is attached, and `capabilities.unmediated_devtools` tells an agent that those actions are not audited |
 | **Terminal panel** | A local shell (`zsh -l`, started in `$HOME`) in a bottom dock, toggled by **⌃`**. **Person-only and session-scoped**: no agent tool opens it, and its buffer is not on the agent surface. While the shell is focused it owns the ⌃-chords and every ⌘-chord stays the app's ([`TERMINAL-PANEL.md`](TERMINAL-PANEL.md)). Code and gates are green; the live on-screen check is still owed |
-| **Delivery discipline** | `./scripts/check.sh` → **2279 tests (1007 XCTest + 1272 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
+| **Delivery discipline** | `./scripts/check.sh` → **2373 tests (1028 XCTest + 1345 swift-testing)**. It also runs the no-ambush gate and its self-test. Nothing ships without it. The count is derived by `./scripts/test-count.sh`, and `check.sh` compares it against the number stated at the bottom of this file |
 
 **Not built yet: nothing in the command catalogue.** The unimplemented ledger is empty, and a test
 asserts it: multi-window, Little Window and Close Window all landed, and `View Library` was
@@ -247,9 +249,11 @@ The agent returns a replacement for that exact Unicode range. The browser preser
 outside the range and keeps the earlier reply. Late revisions based on superseded answers are
 rejected. These are local reply revisions; website submissions are not rolled back.
 
-Press **⇧⌘O** to search tabs and history in the current profile. Arrow keys choose a result and
-Return switches to its existing tab or opens the history page. Search includes titles, addresses
-and space names; private profiles never query persisted history.
+Press **⇧⌘O** to search tabs, bookmarks and history in the current profile. The same ranking feeds the
+address bar's suggestion dropdown as you type. Arrow keys choose a result and Return switches to its
+existing tab or opens the page. Search includes titles, addresses and space names; private profiles
+never query persisted history. **⌘D** (or the star in the address bar) saves the current page to the
+**Bookmarks** panel, and the saved link stays a suggestion after the tab is gone.
 
 **Importing from another browser.** **Library → Import from Another Browser** reads the local
 Chrome, Chromium, Brave, or Edge profile you choose. It first shows a dry run: how many bookmarks and
@@ -396,7 +400,7 @@ persistent storage across clean builds without modifying SwiftPM checkouts.
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-./scripts/check.sh                      # engine seam + build + 2279 tests
+./scripts/check.sh                      # engine seam + build + 2373 tests
 
 ./scripts/bundle.sh                     # builds dist/CrabScape.app, names it, icons it
 open dist/CrabScape.app
@@ -595,14 +599,16 @@ ten minutes against a 30-minute job ceiling.
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | The engine decision and its rationale, the domain model, and an **as-built** note per milestone |
 | [`AGENT-SURFACE.md`](AGENT-SURFACE.md) | The agent contract: locked decisions, the tool catalogue, the transport tiers, and the safety model |
 | [`ROADMAP.md`](ROADMAP.md) | Milestones M0–M7, what is done, what is a known gap, and the blockers |
-| [`PIPELINE.md`](PIPELINE.md) | The **executable queue**: the remaining work as ordered, gated slices — and the ledger each slice deletes a row from |
+| [`PIPELINE.md`](PIPELINE.md) | Pipeline rules and historical slice specifications; scheduling lives in the master plan |
 | [`TERMINAL-PANEL.md`](TERMINAL-PANEL.md) | The terminal's investigation: where it lives (dock, not pane), the pinned dependency and the toolchain gate, the safety boundary, the measured risks, and the T0–T5 slices |
-| [`HANDOVER.md`](HANDOVER.md) | **Handover + engineering plan**: how to run it, the invariants, the complete inventory of what is left *by area*, the risks, and the open decisions |
+| [`HANDOVER.md`](HANDOVER.md) | Subsystem reference: running it, invariants, historical inventory and risks |
 | [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) | A second pair of eyes on the agent boundary: what held, and the two High findings still open (SR-1, SR-2) |
 | [`FIELD-NOTES.md`](FIELD-NOTES.md) | An hour of an external agent actually using it, including three things that cost real time and one measured security finding |
 | [`FIELD-NOTES-5.md`](FIELD-NOTES-5.md) | A two-hour VAN Targeted Email session over CDP: what held, the socket holder nobody could see, and the page verbs the surface lacked |
 | [`FIELD-NOTES-6.md`](FIELD-NOTES-6.md) | Two days of VAN and HubSpot campaign work over CDP: the quoted-value gap in the repl, a compact status, and the repeat findings that became WS-I |
-| [`MASTER-PLAN.md`](MASTER-PLAN.md) | The gap register and ordered backlog from "works here" to "a stranger can install, trust, buy and return" |
+| [`MASTER-PLAN.md`](MASTER-PLAN.md) | **Sole active execution plan:** checked baseline, browser gate, ordered remaining work, decisions and handover |
+| [`rust/README.md`](rust/README.md) | Initial Rust MCP wire crate, compatibility fixtures and offline build/test commands; not a daemon cutover |
+| [`PLAN-HISTORY.md`](PLAN-HISTORY.md) | Preserved previous master plan and historical task contracts; not an active queue |
 | [`INSTALL.md`](INSTALL.md) | The stranger's install and first-run page: source build or release, Gatekeeper, connecting one agent, troubleshooting, uninstall |
 | [`RELEASE-THREAT-MODEL.md`](RELEASE-THREAT-MODEL.md) | The F5 release review gate: every endpoint, entitlement, network call and persisted field a release ships |
 | [`.plan/field-notes-5.md`](.plan/field-notes-5.md) | The WS-G task contracts and acceptance evidence derived from session 5 |
@@ -611,6 +617,7 @@ ten minutes against a 30-minute job ceiling.
 | [`.plan/frames-oopif.md`](.plan/frames-oopif.md) | The S10 measurement: a cross-origin OOPIF is listed, script-reachable and clickable on the pinned CEF |
 | [`.plan/page-sessions.md`](.plan/page-sessions.md) | The per-page chat design: one durable session per page, explicit shared context, and the reclaim-policy change |
 | [`.plan/e1-controller-per-window.md`](.plan/e1-controller-per-window.md) | The E1 design note: one shared workspace, one controller per window, and the command-routing rules |
+| [`.plan/kitesurf.md`](.plan/kitesurf.md) | The Kitesurf assessment: why the Workers-based engine is not a candidate here, and the two slices it leaves — agent-observable parity harness (KIT-01) and agent-authority destination guard (KIT-02) |
 | [`SIGNING.md`](SIGNING.md) | The signing blocker and the entitlement decisions |
 
 ## Open decisions and blockers

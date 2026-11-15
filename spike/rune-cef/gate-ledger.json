@@ -1,0 +1,927 @@
+{
+  "schema_version": 1,
+  "checklist": ".plan/basic-browser-validation.md",
+  "cases": [
+    {
+      "id": "SET-01",
+      "status": "Partial",
+      "gap": [
+        "Uniquely identified Swift baseline and isolated CEF 150 candidate are built, provenanced, and codesign-verified; normal quit, Finder/Dock, warm relaunch, and live candidate acceptance remain open."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv30-window-build.json",
+          "sha256": "4f6b184efa2370544e59ca2bd5ce37b1542351c44ed2e92593b491d41403084b"
+        },
+        {
+          "path": "spike/rune-cef/swift-baseline-20261112.json",
+          "sha256": "e0127f4c8edf94d99cc22b7047f3917d8d3ff0f8cf22220be54928efa5863003"
+        },
+        {
+          "path": "spike/rune-cef/bv67-baseline-smoke.json",
+          "sha256": "fc531c21a4b813e8c6de60ed31e3e8b8bb307f12ea635bf260d4a5f3cd23a363"
+        },
+        {
+          "path": "spike/rune-cef/cef150-v1-candidate-build.json",
+          "sha256": "b744fcefc37f0b24688dbebd5f9eb90109455d9b1a9d8651158874f8713ef5e3"
+        },
+        {
+          "path": "spike/rune-cef/cef150-vg16-candidate-build.json",
+          "sha256": "d71eaed87bc53c0465ed8ab2009de95085642343a3031544c8b7023df738177b"
+        }
+      ]
+    },
+    {
+      "id": "SET-02",
+      "status": "Partial",
+      "gap": [
+        "Rune navigation, tabs/windows and page prompts exist; native menus, stores and complete controls absent."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "SET-03",
+      "status": "Partial",
+      "gap": [
+        "Disposable candidate profile/download paths; matrix of fresh/restored/private/corrupt and paired accounts not established."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv60-downloads-validation.json",
+          "sha256": "d4ab6d8d08cfa2152a725b92215cabaae748ec98436e1d87254de5c8ee2eb7d6"
+        }
+      ]
+    },
+    {
+      "id": "SET-04",
+      "status": "Partial",
+      "gap": [
+        "Local HTTP and focused auth/download/media fixtures; HTTPS, PDF, popup, rich editor/large page coverage missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv20-authentication.json",
+          "sha256": "c377f8430ef042f9d9e294f6ee8b36e1a555b4ecbd32cc33e407935233824562"
+        },
+        {
+          "path": "spike/rune-cef/bv60-downloads-validation.json",
+          "sha256": "d4ab6d8d08cfa2152a725b92215cabaae748ec98436e1d87254de5c8ee2eb7d6"
+        }
+      ]
+    },
+    {
+      "id": "SET-05",
+      "status": "Partial",
+      "gap": [
+        "Provenance JSON/verifiers for bounded runs; no complete per-case evidence/defect ledger for all 75."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        },
+        {
+          "path": "spike/rune-cef/bv60-downloads-validation.json",
+          "sha256": "d4ab6d8d08cfa2152a725b92215cabaae748ec98436e1d87254de5c8ee2eb7d6"
+        }
+      ]
+    },
+    {
+      "id": "LIFE-01",
+      "status": "Not run",
+      "gap": [
+        "No full Finder/Dock/warm/relaunch sequence."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "LIFE-02",
+      "status": "Partial",
+      "gap": [
+        "Two-window create/close/switch, resize and basic hide/show; minimize/fullscreen/Little Window matrix missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "LIFE-03",
+      "status": "Partial",
+      "gap": [
+        "Bounded close/Cmd-Q/Finish; every menu/Dock/tab/window route and helper audit not covered."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv02-window-close.json",
+          "sha256": "06ea5cb70cf5862270df9e5c6b889ee6b7df970a62cbe37340e2dfe405d50830"
+        },
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "LIFE-04",
+      "status": "Partial",
+      "gap": [
+        "JS/auth scoped Stay/Leave evidence; loading/download/before-unload/native-pending shutdown composite incomplete."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv28-tabs-validation.json",
+          "sha256": "ac1e3ea3e9164001361565a43299b24147bb4a69881b0f66dbe7f48f138ab3b2"
+        },
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "NAV-01",
+      "status": "Partial",
+      "gap": [
+        "Immediate typed URLs tested; paste/search/Unicode/long URL/query/fragment matrix incomplete."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv19-navigation.json",
+          "sha256": "33053d44691c2142052da432132eb0e00c3b0bfa949c61def42d9b1327e683c8"
+        }
+      ]
+    },
+    {
+      "id": "NAV-02",
+      "status": "Partial",
+      "gap": [
+        "Draft retention/Escape demonstrated; Cmd-L, suggestions and full background update cases missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv19-navigation.json",
+          "sha256": "33053d44691c2142052da432132eb0e00c3b0bfa949c61def42d9b1327e683c8"
+        }
+      ]
+    },
+    {
+      "id": "NAV-03",
+      "status": "Partial",
+      "gap": [
+        "History/reload/stop observed; cache-bypass, truthful states and history scroll/form restoration missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv19-navigation.json",
+          "sha256": "33053d44691c2142052da432132eb0e00c3b0bfa949c61def42d9b1327e683c8"
+        }
+      ]
+    },
+    {
+      "id": "NAV-04",
+      "status": "Partial",
+      "gap": [
+        "Redirect/slow load tested; HTTPS, SPA history/fragments and concurrent navigation missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv19-navigation.json",
+          "sha256": "33053d44691c2142052da432132eb0e00c3b0bfa949c61def42d9b1327e683c8"
+        }
+      ]
+    },
+    {
+      "id": "NAV-05",
+      "status": "Partial",
+      "gap": [
+        "Pane navigation only; modifier/middle/target blank/popups/external schemes unverified."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv19-navigation.json",
+          "sha256": "33053d44691c2142052da432132eb0e00c3b0bfa949c61def42d9b1327e683c8"
+        }
+      ]
+    },
+    {
+      "id": "NAV-06",
+      "status": "Partial",
+      "gap": [
+        "503/refused/slow load; DNS/offline/TLS/malformed/hung recovery matrix missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv19-navigation.json",
+          "sha256": "33053d44691c2142052da432132eb0e00c3b0bfa949c61def42d9b1327e683c8"
+        }
+      ]
+    },
+    {
+      "id": "TAB-01",
+      "status": "Partial",
+      "gap": [
+        "Retained create/select/close; reopen, pin, mute and full fallback matrix absent."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv28-tabs-validation.json",
+          "sha256": "ac1e3ea3e9164001361565a43299b24147bb4a69881b0f66dbe7f48f138ab3b2"
+        }
+      ]
+    },
+    {
+      "id": "TAB-02",
+      "status": "Not run",
+      "gap": [
+        "No reorder/folders/spaces/favorites/overflow/keyboard organization coverage."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "TAB-03",
+      "status": "Partial",
+      "gap": [
+        "Background requests passive and drafts retained; title/favicon/loading/content isolation matrix incomplete."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv28-tabs-validation.json",
+          "sha256": "ac1e3ea3e9164001361565a43299b24147bb4a69881b0f66dbe7f48f138ab3b2"
+        }
+      ]
+    },
+    {
+      "id": "TAB-04",
+      "status": "Partial",
+      "gap": [
+        "Two-window ownership bounded; spaces/profile/history/store routing and restore unverified."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "VIEW-01",
+      "status": "Partial",
+      "gap": [
+        "Stable IDs through resize/hide/show; repeated tab/space/pane moves and renderer lifetime broad coverage missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv04-two-pane.json",
+          "sha256": "57364d8d723c3b922db2ed930aabc5b6f6c9f5640111c2fedd206d6829109b9b"
+        },
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "VIEW-02",
+      "status": "Partial",
+      "gap": [
+        "Two real panes; stacked, divider, reorder/swap/rotate/layout restore not shown."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv04-two-pane.json",
+          "sha256": "57364d8d723c3b922db2ed930aabc5b6f6c9f5640111c2fedd206d6829109b9b"
+        }
+      ]
+    },
+    {
+      "id": "VIEW-03",
+      "status": "Partial",
+      "gap": [
+        "Native resize tested; size/display/Retina/hit alignment matrix missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "VIEW-04",
+      "status": "Partial",
+      "gap": [
+        "Scroll/native select observed; momentum/horizontal/zoom/oversized pages not checked."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv04-two-pane.json",
+          "sha256": "57364d8d723c3b922db2ed930aabc5b6f6c9f5640111c2fedd206d6829109b9b"
+        }
+      ]
+    },
+    {
+      "id": "VIEW-05",
+      "status": "Not run",
+      "gap": [
+        "No overlay suite (suggestions/find/palette/drawers/context menus/click-through)."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "INPUT-01",
+      "status": "Partial",
+      "gap": [
+        "Trusted click/select/scroll; drag, hover, context/middle and gesture matrix missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv09-input-accessibility.json",
+          "sha256": "d4d2dfa448e93d2231f40c779dd7a8015d60a29a04ddaf1b4eddde20cdcf7849"
+        }
+      ]
+    },
+    {
+      "id": "INPUT-02",
+      "status": "Partial",
+      "gap": [
+        "Editor drafts/selection typing; rich/password/undo/paste/multiline matrix missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv09-input-accessibility.json",
+          "sha256": "d4d2dfa448e93d2231f40c779dd7a8015d60a29a04ddaf1b4eddde20cdcf7849"
+        }
+      ]
+    },
+    {
+      "id": "INPUT-03",
+      "status": "Not run",
+      "gap": [
+        "Browser/page shortcut ownership not comprehensively exercised."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "INPUT-04",
+      "status": "Partial",
+      "gap": [
+        "JS/auth prompt focus preservation; full chrome/page/window/popup transitions missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv09-input-accessibility.json",
+          "sha256": "d4d2dfa448e93d2231f40c779dd7a8015d60a29a04ddaf1b4eddde20cdcf7849"
+        }
+      ]
+    },
+    {
+      "id": "INPUT-05",
+      "status": "Partial",
+      "gap": [
+        "Japanese address IME bounded; CJK page composition, dead keys, RTL/layouts missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv09-input-accessibility.json",
+          "sha256": "d4d2dfa448e93d2231f40c779dd7a8015d60a29a04ddaf1b4eddde20cdcf7849"
+        }
+      ]
+    },
+    {
+      "id": "INPUT-06",
+      "status": "Partial",
+      "gap": [
+        "Trusted native click/key evidence; representative web/app event/no-duplicate matrix missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv09-input-accessibility.json",
+          "sha256": "d4d2dfa448e93d2231f40c779dd7a8015d60a29a04ddaf1b4eddde20cdcf7849"
+        }
+      ]
+    },
+    {
+      "id": "DATA-01",
+      "status": "Not run",
+      "gap": [
+        "Clipboard/Edit menu behavior not evidenced."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "DATA-02",
+      "status": "Not run",
+      "gap": [
+        "Copy selection/link/address and contextual actions not evidenced."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "DATA-03",
+      "status": "Not run",
+      "gap": [
+        "Finder/internal drag-drop and cancel not evidenced."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "FORM-01",
+      "status": "Partial",
+      "gap": [
+        "Fixture controls/select observed; full type/validation/submit/reset coverage missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv04-two-pane.json",
+          "sha256": "57364d8d723c3b922db2ed930aabc5b6f6c9f5640111c2fedd206d6829109b9b"
+        }
+      ]
+    },
+    {
+      "id": "FORM-02",
+      "status": "Partial",
+      "gap": [
+        "File chooser cancel and native select bounded; authorized uploads/date/color/right-window coverage incomplete."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv18-upload-results.json",
+          "sha256": "f22a1083ab21e9da30f8657549632c69a5f6c078c2d7c70fa813e0f35cbd7df8"
+        },
+        {
+          "path": "spike/rune-cef/bv19-file-picker.json",
+          "sha256": "b83e611ede35781ea5dd266b9e9c0659a98a87d5acf2c9505cdd4cfbdf2b54e0"
+        }
+      ]
+    },
+    {
+      "id": "FORM-03",
+      "status": "Partial",
+      "gap": [
+        "JS dialogs and before-unload pieces exist; composite origin/results/navigation/close policy still open."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv05-two-pane-dialogs.json",
+          "sha256": "2a5952a7d2b0bbe7af23272254df81c01af33b190a20bfe05e024245553b1961"
+        },
+        {
+          "path": "spike/rune-cef/bv28-tabs-validation.json",
+          "sha256": "ac1e3ea3e9164001361565a43299b24147bb4a69881b0f66dbe7f48f138ab3b2"
+        }
+      ]
+    },
+    {
+      "id": "FORM-04",
+      "status": "Not run",
+      "gap": [
+        "Rich editor/grid/cross-origin editing not complete."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "WEB-01",
+      "status": "Partial",
+      "gap": [
+        "Local fixtures render; fonts/canvas/WebGL/occlusion/large pages not established."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv04-two-pane.json",
+          "sha256": "57364d8d723c3b922db2ed930aabc5b6f6c9f5640111c2fedd206d6829109b9b"
+        }
+      ]
+    },
+    {
+      "id": "WEB-02",
+      "status": "Partial",
+      "gap": [
+        "Cross-origin frame lifecycle evidence; workers/service workers/websocket/fetch app matrix incomplete."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv56-frame-media-validation.json",
+          "sha256": "3c86e4c53c295e2a4825e79960bbd2f4bf784fbfac4fac23611ddd38c9d66fb6"
+        }
+      ]
+    },
+    {
+      "id": "WEB-03",
+      "status": "Partial",
+      "gap": [
+        "BV-61 top-level synthetic/non-synthetic capture path; full codecs, seek/fullscreen/background and parent-owned frame work remain."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv54-media-validation.json",
+          "sha256": "2f3b13759a50ec2cb18af606b0c24d27ba8dce7bfb04f6bec73a6d2f42cc07d0"
+        },
+        {
+          "path": "spike/rune-cef/bv61-media-recovery.json",
+          "sha256": "462e297faee99faad624c5ea9145a3c250caaec1504dfc946f1bd06204b45f3a"
+        }
+      ]
+    },
+    {
+      "id": "WEB-04",
+      "status": "Partial",
+      "gap": [
+        "One loopback/HTTPS viewer subset and BV-70 Save-as-PDF output (one page, 22,707 bytes) plus native Print dialog open/cancel are bounded live observations; comprehensive viewer and print-output coverage remains open."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv66-pdf-validation.json",
+          "sha256": "ef9e235c8a1d4b2975b858f98de624a5a518e2743582b4c8c7921e0d6a3f2dde"
+        },
+        {
+          "path": "spike/rune-cef/bv70-pdf-download-live-validation.json",
+          "sha256": "1ae408694b88c7bbcb77d9e746e12569e181c66a61c5b7f8105d4cfed5002291"
+        }
+      ]
+    },
+    {
+      "id": "AUTH-01",
+      "status": "Partial",
+      "gap": [
+        "Controlled HTTP auth succeeds/cancel/retry; password login/OAuth/logout/session expiry not covered."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv20-authentication.json",
+          "sha256": "c377f8430ef042f9d9e294f6ee8b36e1a555b4ecbd32cc33e407935233824562"
+        }
+      ]
+    },
+    {
+      "id": "AUTH-02",
+      "status": "Not run",
+      "gap": [
+        "No password manager/passkey/2FA acceptance."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "AUTH-03",
+      "status": "Partial",
+      "gap": [
+        "VG-16's deferred-attach paint defect is fixed and verified: gated launches render both panes without resize. Store-level opt-out deleted only the session cookie while preserving the durable cookie and localStorage; a separate rendered run showed signed-out with durable cookie and localStorage preserved. Two corrected opt-in runs found the session row absent while CEF was live but present after clean shutdown; the same profile rendered signed-in on two relaunches. The earlier reported 2-of-4 missing-row result is not reproduced under clean-shutdown timing and its per-run evidence was insufficient to diagnose. More fresh-profile repetitions, isolated-pair and Incognito live coverage, crash/relaunch recovery, and broader persona coverage remain open. Shutdown hung twice interactively but exited in 12 controlled runs."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv68-profile-auth-live-validation.json",
+          "sha256": "559de18133990d6fb1df98888c5143af684f379c9988028266284bdb380f83a5"
+        },
+        {
+          "path": "spike/rune-cef/vg16-session-cookie-live-matrix.json",
+          "sha256": "5e5c809e6a07e2ac976070d4bcdc5d67fb91cb5895a3fbef5705e0d8cad84203"
+        },
+        {
+          "path": "spike/rune-cef/vg16-optout-scrub-live-validation.json",
+          "sha256": "5d0039e720d37a41980168b3e0788f2f91dbbdc1ddbe8eda42a4a78bf9608d48"
+        },
+        {
+          "path": "spike/rune-cef/vg16-session-cookie-persistence-retest.json",
+          "sha256": "4f6625f5e48059883e4786f09c2e1a4a14d50b3a895182b6a76f0a81e25dd539"
+        }
+      ]
+    },
+    {
+      "id": "AUTH-04",
+      "status": "Partial",
+      "gap": [
+        "BV-68 observed left/right session separation. VG-16's deferred-attach paint defect is fixed and verified. Persistent-mode opt-in was restored on two controlled relaunches, and opt-out revocation preserves durable cookie/localStorage; the previously reported intermittent row absence was not reproduced with clean-shutdown timing. Live isolated-pair scrub gating, Incognito bypass, broader storage/persona coverage, crash/relaunch recovery, and reliable shutdown coverage remain open."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv68-profile-auth-live-validation.json",
+          "sha256": "559de18133990d6fb1df98888c5143af684f379c9988028266284bdb380f83a5"
+        },
+        {
+          "path": "spike/rune-cef/vg16-optout-scrub-live-validation.json",
+          "sha256": "5d0039e720d37a41980168b3e0788f2f91dbbdc1ddbe8eda42a4a78bf9608d48"
+        },
+        {
+          "path": "spike/rune-cef/vg16-session-cookie-persistence-retest.json",
+          "sha256": "4f6625f5e48059883e4786f09c2e1a4a14d50b3a895182b6a76f0a81e25dd539"
+        }
+      ]
+    },
+    {
+      "id": "AUTH-05",
+      "status": "Not run",
+      "gap": [
+        "User-approved AUTH-05-CEF150-CLEAR-DATA-UNSUPPORTED gate exception recorded at spike/rune-cef/auth05-gate-exception.json. Case remains Not run (not Pass); no partial clear action is authorized."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/auth05-gate-exception.json",
+          "sha256": "91f32b3a73d8ca36777955319bc5411911c28019a6515a0f5fdbb7cfa5559852"
+        }
+      ]
+    },
+    {
+      "id": "FILE-01",
+      "status": "Partial",
+      "gap": [
+        "BV-60 six download flows bounded; parent handling broader cancellation, failure and lifecycle."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv60-downloads-validation.json",
+          "sha256": "d4ab6d8d08cfa2152a725b92215cabaae748ec98436e1d87254de5c8ee2eb7d6"
+        }
+      ]
+    },
+    {
+      "id": "FILE-02",
+      "status": "Partial",
+      "gap": [
+        "BV-63 proved partial cancellation/interruption; BV-70 closed during a transfer at 4,751,360/8,388,608 bytes and observed cancel intent, but the CEF terminal result, cleanup, and reopen behavior remain unconfirmed."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv60-downloads-validation.json",
+          "sha256": "d4ab6d8d08cfa2152a725b92215cabaae748ec98436e1d87254de5c8ee2eb7d6"
+        },
+        {
+          "path": "spike/rune-cef/bv63-download-lifecycle-validation.json",
+          "sha256": "4581af4bdc484971eacb640811c7d6a9e3799698fcac7838b67585f96aa51952"
+        },
+        {
+          "path": "spike/rune-cef/bv70-pdf-download-live-validation.json",
+          "sha256": "1ae408694b88c7bbcb77d9e746e12569e181c66a61c5b7f8105d4cfed5002291"
+        }
+      ]
+    },
+    {
+      "id": "FILE-03",
+      "status": "Partial",
+      "gap": [
+        "Picker cancel/selection evidence; full upload byte/hash/type/profile matrix incomplete."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv18-upload-results.json",
+          "sha256": "f22a1083ab21e9da30f8657549632c69a5f6c078c2d7c70fa813e0f35cbd7df8"
+        },
+        {
+          "path": "spike/rune-cef/bv19-file-picker.json",
+          "sha256": "b83e611ede35781ea5dd266b9e9c0659a98a87d5acf2c9505cdd4cfbdf2b54e0"
+        }
+      ]
+    },
+    {
+      "id": "FILE-04",
+      "status": "Not run",
+      "gap": [
+        "Reveal/open/overwrite/destination actions not evidenced."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "FILE-05",
+      "status": "Partial",
+      "gap": [
+        "BV-70 bounded live observation saved a one-page 22,707-byte PDF and opened/cancelled the native Print dialog; comprehensive print-output coverage remains open, with no print artifact validated."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv66-pdf-validation.json",
+          "sha256": "ef9e235c8a1d4b2975b858f98de624a5a518e2743582b4c8c7921e0d6a3f2dde"
+        },
+        {
+          "path": "spike/rune-cef/bv70-pdf-download-live-validation.json",
+          "sha256": "1ae408694b88c7bbcb77d9e746e12569e181c66a61c5b7f8105d4cfed5002291"
+        }
+      ]
+    },
+    {
+      "id": "SEC-01",
+      "status": "Partial",
+      "gap": [
+        "BV-61 top-level Allow/Stop; OS deny/revoke, remembered/profile grants and frame coverage incomplete (frame work parent-owned)."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv40-permissions-validation.json",
+          "sha256": "8509931a166289f27d2a0d969e023620c309ca3126e2386c9b20d03bb51574a9"
+        },
+        {
+          "path": "spike/rune-cef/bv61-media-recovery.json",
+          "sha256": "462e297faee99faad624c5ea9145a3c250caaec1504dfc946f1bd06204b45f3a"
+        }
+      ]
+    },
+    {
+      "id": "SEC-02",
+      "status": "Not run",
+      "gap": [
+        "No certificate/security identity/TLS downgrade suite."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "SEC-03",
+      "status": "Not run",
+      "gap": [
+        "Scheme/external/local-file trusted chrome boundaries not exercised."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "SEC-04",
+      "status": "Not run",
+      "gap": [
+        "Privacy toggle/exceptions and log-content audit not evidenced."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "STORE-01",
+      "status": "Not run",
+      "gap": [
+        "No history/bookmark CRUD/order/profile journey."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "STORE-02",
+      "status": "Not run",
+      "gap": [
+        "No archive/undo journey."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "STORE-03",
+      "status": "Not run",
+      "gap": [
+        "No settings persistence/failure journey."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "STORE-04",
+      "status": "Not run",
+      "gap": [
+        "No multi-window session restore/private exclusion run."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "STORE-05",
+      "status": "Not run",
+      "gap": [
+        "No schema/corrupt/write-recovery validation."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "STORE-06",
+      "status": "Not run",
+      "gap": [
+        "No import journey."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "MAC-01",
+      "status": "Partial",
+      "gap": [
+        "Isolated result bridge and stale-identifier checks have focused host tests; BV-69 observed live final Find counts 3, 1, and 0. Pane-specific stop/AX action after pane switch and renderer-restart identifier behavior remain open."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv64-find-validation.json",
+          "sha256": "41f7cac13a3a5b747520a3df9a8b69e98c5e6d2e36e020b1faf95ea0f0144a14"
+        },
+        {
+          "path": "spike/rune-cef/bv69-find-live-validation.json",
+          "sha256": "99920f816142cdb54bffde79ad138c47f653facd8f002c08e3675d1ccdc5f361"
+        }
+      ]
+    },
+    {
+      "id": "MAC-02",
+      "status": "Not run",
+      "gap": [
+        "No advertised-command catalog-to-live-case reconciliation."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "MAC-03",
+      "status": "Not run",
+      "gap": [
+        "No external URL/AppleScript/Dock/Edit/Window handoff suite."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "MAC-04",
+      "status": "Partial",
+      "gap": [
+        "Isolated candidate packaged; normal signed bundle/credential/platform description acceptance missing."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv30-window-build.json",
+          "sha256": "4f6b184efa2370544e59ca2bd5ce37b1542351c44ed2e92593b491d41403084b"
+        }
+      ]
+    },
+    {
+      "id": "MAC-05",
+      "status": "Not run",
+      "gap": [
+        "Auxiliary surfaces not evidenced."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "AX-01",
+      "status": "Partial",
+      "gap": [
+        "Mixed native tree bounded and regression compared; full layout/tab/window combinations open."
+      ],
+      "evidence": [
+        {
+          "path": "spike/rune-cef/bv38-window-validation.json",
+          "sha256": "28282c8bb42dd9dfdad0dee2c3c2d10c97a2bff8458b21cb17e6e28f4cec8648"
+        }
+      ]
+    },
+    {
+      "id": "AX-02",
+      "status": "Not run",
+      "gap": [
+        "VoiceOver actual traversal/output unverified."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "AX-03",
+      "status": "Not run",
+      "gap": [
+        "Keyboard-only complete journey not run."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "AX-04",
+      "status": "Not run",
+      "gap": [
+        "Contrast/reduced motion/200% UI text scaling not run."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "REL-01",
+      "status": "Not run",
+      "gap": [
+        "No sustained mixed browsing soak."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "REL-02",
+      "status": "Not run",
+      "gap": [
+        "No renderer/GPU/agent failure isolation run."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "REL-03",
+      "status": "Not run",
+      "gap": [
+        "No sleep/network/display interruption run."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "REL-04",
+      "status": "Not run",
+      "gap": [
+        "No comparative measurements."
+      ],
+      "evidence": []
+    },
+    {
+      "id": "REL-05",
+      "status": "Not run",
+      "gap": [
+        "No 20-cycle lifecycle run."
+      ],
+      "evidence": []
+    }
+  ]
+}

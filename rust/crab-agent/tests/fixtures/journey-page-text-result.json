@@ -1,0 +1,6 @@
+{
+  "tool": "get_page_text",
+  "provenance": "pageContent",
+  "data": "{\"bytes\":6,\"document_changed\":false,\"mutation_gen\":4,\"next_offset\":8,\"offset\":2,\"stale_authority\":false,\"status\":\"more\",\"tab_id\":\"si_fixture\",\"text\":\"é🐚\",\"title\":\"Example Domain\",\"total_bytes\":9,\"truncated\":true,\"url\":\"https://example.test/\"}",
+  "note": "More page content is available."
+}

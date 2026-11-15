@@ -1,0 +1,164 @@
+{
+  "downloaded_pdf": {
+    "fixture_pdf": {
+      "path": "spike/rune-cef/pdf-fixture.pdf",
+      "sha256": "6d4d23a611b26d2e3e99a66270581d0f4eff3d4ef15a2ff43dc26030f85ab21f",
+      "size_bytes": 1576
+    },
+    "matches_fixture_pdf_bytes": true,
+    "path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/support/downloads/414C9650-CC48-4009-9D62-05040F2B2B1D/browser-1-download-1/fixture-journey.pdf",
+    "sha256": "6d4d23a611b26d2e3e99a66270581d0f4eff3d4ef15a2ff43dc26030f85ab21f",
+    "size_bytes": 1576
+  },
+  "fixture_reference_renders": {
+    "items": [
+      {
+        "path": "spike/rune-cef/.cache/bv66-pdf-fixture-1.png",
+        "sha256": "440cc77303e94949757067e7ab0224b320185c373a36aa8e3a26e4e474f78c41",
+        "size_bytes": 15701
+      },
+      {
+        "path": "spike/rune-cef/.cache/bv66-pdf-fixture-2.png",
+        "sha256": "771ecec9b1c9137a2fe9f71c1c4483e9a93d80febb11856c74d80b9f2d6421d9",
+        "size_bytes": 14808
+      },
+      {
+        "path": "spike/rune-cef/.cache/bv66-pdf-fixture-3.png",
+        "sha256": "703a4b84401764dd9c7bc5981e1217eb98d705306f7156f7342c6bd6ac729113",
+        "size_bytes": 14812
+      }
+    ],
+    "producer": "pdftoppm renders of the fixture PDF, not screenshots of the running prototype",
+    "prototype_CUA_screenshots_archived": false
+  },
+  "full_75_case_matrix_passed": false,
+  "full_file_05_passed": false,
+  "full_web_04_passed": false,
+  "https_pdf_component": {
+    "downloaded_file": {
+      "bytes": 13264,
+      "path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/support/downloads/E4828DFB-0BD0-432D-86BC-6C0419088E51/browser-2-download-1/dummy.pdf",
+      "reference_bytes": 13264,
+      "reference_sha256": "3df79d34abbca99308e79cb94461c1893582604d68329a41fd4bec1885e6adb4",
+      "sha256": "3df79d34abbca99308e79cb94461c1893582604d68329a41fd4bec1885e6adb4"
+    },
+    "limitations": [
+      "One HTTPS fixture URL was tested; this does not establish general WEB-04 coverage.",
+      "Downloaded-file reopening, Save As, print output and external-app fallback were not tested.",
+      "Full WEB-04, FILE-05 and the 75-case matrix remain open."
+    ],
+    "manual_desktop_observation": {
+      "download": "Toolbar Download saved a PDF; native log shows complete transfer with matching owner/tab/pane/browser/download identity.",
+      "pdfinfo": "Independent local pdfinfo inspection reported one page.",
+      "reference_fetch": "System curl used default TLS certificate verification (TLS >= 1.2); no certificate bypass. The Python reference attempt failed local issuer trust and was not used as evidence.",
+      "security_ui": "No certificate warning or bypass was observed.",
+      "viewer_loaded": "Built-in PDF viewer displayed one page with accessible Dummy PDF text."
+    },
+    "native_log": {
+      "clean_shutdown_count": 1,
+      "download_bytes": 13264,
+      "download_complete": true,
+      "download_count": 1,
+      "download_matches_reference_sha256": true,
+      "download_sha256": "3df79d34abbca99308e79cb94461c1893582604d68329a41fd4bec1885e6adb4",
+      "download_total_bytes": 13264,
+      "https_navigation_recorded": true,
+      "path": "spike/rune-cef/.cache/bv64-final-find-https.log",
+      "quit_audit": {
+        "initialized": 0,
+        "owned_browsers": 0
+      },
+      "quit_audit_count": 1,
+      "runtime_ready_session_number": 45,
+      "sha256": "191c67792115488bea3c2decae47b53bcc7056161cab789bd30e1610d22a3bca",
+      "trusted_pdf_click_recorded": false
+    },
+    "provenance": {
+      "archived_source_snapshot": "spike/rune-cef/.cache/bv64-final-source-snapshot",
+      "compiled_build_binary_sha256": "630dcdd70d1e88b9b709fed290db4f324cc0594b38ed5f6ef8d8b571831fc5dc",
+      "compiled_source_file_count": 366,
+      "manifest": "spike/rune-cef/.cache/bv64-final-provenance.json",
+      "manifest_sha256": "8fb51633457163f8900781aea04e3952364f6bc76c61d4ae4a27667193bc73d9",
+      "native_library_sha256": "0fc96d4ef0f5e5ed0604e317f70107beddee21aa27e625fa0f96cc025427c3af",
+      "runtime_source_file_count": 23,
+      "signed_app_binary_sha256": "fb0a34d13a051774e6713bf039c8990d3c7a3db7da2556457f12c6bcaa554039",
+      "startup_record_matches_manifest": true
+    },
+    "reference_check": {
+      "bytes": 13264,
+      "download_matches_independent_https_fetch": true,
+      "file": "spike/rune-cef/.cache/bv66-https-pdf-byte-check.json",
+      "python_reference_attempt": "local Python issuer trust failure; no certificate bypass used",
+      "reference_fetch": "system curl with default certificate verification; HTTPS only; TLS>=1.2",
+      "sha256": "3df79d34abbca99308e79cb94461c1893582604d68329a41fd4bec1885e6adb4",
+      "url": "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf"
+    },
+    "scope": "one externally hosted HTTPS PDF in built-in Chromium viewer; separate CEF candidate from original loopback PDF run",
+    "source_sha256": "591d8cb587503f3d2a69eaf7f2e0fc123c42ffbd3202b90e8f38a323d0f9abac",
+    "url": "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf"
+  },
+  "limitations": [
+    "The original BV-66 loopback PDF component and the separate HTTPS component are bounded checks only.",
+    "Downloaded-file reopening, Save As, print output and external-app fallback were not tested.",
+    "Full WEB-04, FILE-05 and the 75-case matrix remain open."
+  ],
+  "manual_desktop_observations": {
+    "clean_quit": "Command-Q produced the zero-runtime/zero-owned-browser audit; parent checked owned app helpers were absent. The fixture server remained running during that observation and was stopped after final validation.",
+    "inline_viewer": "chrome-extension PDF viewer loaded with native accessibility text; page count showed 1 of 3",
+    "observer": "parent desktop/CUA observation; not inferred from native log markers",
+    "page_navigation": "Zoom In visibly enlarged the page; page 3 showed Finish text; native scroll moved to page 2; page 1 returned to the first page",
+    "print": "Print opened a native print dialog. The initial CUA Cancel attempt was rejected as stale state; after refreshing the observation, Cancel returned to the PDF and retained the peer draft bv64-peer-\u65e5\u672c. Only the refreshed successful Cancel is counted.",
+    "return_navigation": "PDF Return link navigated to /page/a?pdf-return=1; browser Back restored the PDF viewer",
+    "toolbar_download": "Saved the exact 1,576-byte fixture PDF verified above"
+  },
+  "native_log_checks": {
+    "download_cancelled": false,
+    "download_complete": true,
+    "download_finish_count": 1,
+    "download_identity_matches_start_to_finish": true,
+    "download_interrupted": false,
+    "download_start_count": 1,
+    "final_runtime_ready_session_number_in_cumulative_log": 43,
+    "log": "spike/rune-cef/.cache/bv64-fixed-attempt-pdf.log",
+    "quit_audit": {
+      "initialized": 0,
+      "owned_browsers": 0
+    },
+    "quit_audit_count": 1,
+    "received_bytes": 1576,
+    "sha256": "4c4e32e2af890efd92e6220c9dc4d95397501d54b4e9516193f76113dc176022",
+    "shutdown_complete_count": 1,
+    "total_bytes": 1576,
+    "trusted_inline_fixture_click_count": 1
+  },
+  "production_dependency_changed": false,
+  "schema": 1,
+  "scope": "bounded local PDF journey in isolated CEF 150 prototype",
+  "source_sha256": "0795a7728764448b98f1c9c328c1926424b17006686794c887d1fe47654322fd",
+  "startup_provenance": {
+    "archived_source_snapshot": "spike/rune-cef/.cache/bv64-fixed-source-snapshot",
+    "build_binary_sha256": "630dcdd70d1e88b9b709fed290db4f324cc0594b38ed5f6ef8d8b571831fc5dc",
+    "compiled_source_file_count": 366,
+    "compiled_source_sha256": "0795a7728764448b98f1c9c328c1926424b17006686794c887d1fe47654322fd",
+    "file": "spike/rune-cef/.cache/bv64-fixed-provenance.json",
+    "final_session_provenance_matches_archived_manifest": true,
+    "native_library_sha256": "a5192176a86615baaa6a8693a4b779013da6c09bd5e4bec5140ef355fb27a58a",
+    "runtime_source_file_count": 23,
+    "sha256": "b49a3397c4202d644a72b0dbab600c27a2b6521a925deed954bedd3f4aec5088",
+    "signed_app_binary_sha256": "fb0a34d13a051774e6713bf039c8990d3c7a3db7da2556457f12c6bcaa554039"
+  },
+  "test_runs": {
+    "fixture_server_tests": {
+      "command": "python3 -m unittest test_fixture_server test_capture_provenance -v",
+      "count": 22,
+      "output_log_saved": false,
+      "status": "passed"
+    },
+    "provenance_tests": {
+      "command": "python3 -m unittest test_fixture_server test_capture_provenance -v",
+      "count": 5,
+      "output_log_saved": false,
+      "status": "passed"
+    }
+  }
+}

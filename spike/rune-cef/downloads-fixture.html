@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local download fixture</title>
+</head>
+<body>
+  <main>
+    <h1>Local download fixture</h1>
+    <p>These links serve deterministic files from the loopback test server.</p>
+    <ul>
+      <li><a data-case="ascii-first" href="/download">Download ASCII file (first)</a></li>
+      <li><a data-case="ascii-repeat" href="/download">Download ASCII file (repeat)</a></li>
+      <li><a data-case="redirect" href="/download/redirect">Download through redirect</a></li>
+      <li><a data-case="unicode" href="/download/unicode">Download Unicode filename</a></li>
+      <li><a data-case="unknown" href="/download/unknown">Download without length header</a></li>
+      <li><a data-case="large" href="/download/large">Download 2 MiB file</a></li>
+    </ul>
+  </main>
+  <script>
+    document.addEventListener('click', event => {
+      const link = event.target.closest('a[data-case]');
+      if (event.isTrusted && link) {
+        console.log('RUNE_CEF_DOWNLOAD_FIXTURE_CLICK ' + JSON.stringify({case: link.dataset.case, trusted: true}));
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "tool": "wait_for_navigation",
+  "provenance": "pageContent",
+  "data": "{\"is_loading\":false,\"observed_at\":\"2026-11-14T12:00:00.000Z\",\"tab_id\":\"si_fixture\",\"timed_out\":false,\"title\":\"Example Domain\",\"url\":\"https://example.test/\"}",
+  "note": "The tab is not loading. The wait returned as soon as it settled, or immediately if it already had."
+}

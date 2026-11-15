@@ -1,0 +1,155 @@
+{
+  "schema": 1,
+  "batch": "BV55 platform media observation",
+  "status": "bounded camera callback and capture lifecycle passed; microphone native handling not verified",
+  "assertions": {
+    "path": "spike/rune-cef/.cache/bv55-platform-assertions.json",
+    "sha256": "69f9ed394eb289a71ccf786b57e0df4e4da25b5ec32783c4d46e8e21ad836ebd",
+    "content": {
+      "passed": true,
+      "scope": "BV55 platform camera path; microphone path intentionally not passed",
+      "log": {
+        "path": "spike/rune-cef/.cache/bv55-platform-observed.log",
+        "sha256": "d0721c2eac4b1e439433ad2a94374b91591b3ee2db3c158be47536c3cf308e4b",
+        "bytes": 3780650
+      },
+      "manifest": {
+        "path": "spike/rune-cef/.cache/bv55-platform-provenance.json",
+        "sha256": "bbfa2288639f5652729ac2803df47f5eba9ea5102a1b460baa230d31bbec4275"
+      },
+      "reference_manifest": {
+        "path": "spike/rune-cef/.cache/bv54-restored-provenance.json",
+        "sha256": "26d15c58fffc173fc40cf4a1a514970bf09516bcef5fddb7acaa5590d8832cca"
+      },
+      "assertion_script": {
+        "path": "spike/rune-cef/.cache/bv55-platform-assertions.py",
+        "sha256": "c8b86b81182b5283e4c157c3698665f411f15bbda1cfb15a2c6de26e55861d67"
+      },
+      "final_session_start_line_1_based": 12625,
+      "checks": {
+        "camera_trusted_request_native_receipt_exact_mask_profile_and_document": true,
+        "camera_allow_original_one_video_track_and_native_observer": true,
+        "trusted_stop_ended_track_and_cef_inactive_before_js_stop_marker": true,
+        "fresh_same_document_camera_request_re_reviewed_and_denied_original_page_call": true,
+        "microphone_request_without_host_receipt_or_decision": true,
+        "combined_request_without_host_receipt_before_quit": true,
+        "host_retained_counts_zero_and_cef_shutdown_owned_browser_audit_zero": true,
+        "compiled_source_build_binary_native_library_match_BV54": true,
+        "startup_proof_matches_archived_manifest_and_actual_media_switches": true
+      },
+      "microphone_wait_bounds_seconds": {
+        "upper_bound_from_last_monotonic_platform_status_to_first_reload_state": 108.331,
+        "exact_request_duration_measurable": false
+      },
+      "combined_pending_order_bound_seconds": {
+        "upper_bound_from_last_navigation_state_to_quit": 105.731,
+        "exact_request_duration_measurable": false
+      },
+      "platform_status_at_startup": {
+        "camera": "authorized",
+        "microphone": "not-determined"
+      },
+      "camera_receipt_id": "5806EAB2-476F-45B7-A23A-180DFB2705B5",
+      "camera_retry_receipt_id": "59A22A30-2FC5-4FB7-AEDA-4EDE1795F20A",
+      "synthetic_media": false,
+      "auto_grant": false,
+      "device_switch": null,
+      "non_synthetic_camera_track_observed": true,
+      "physical_camera_identity_verified": false,
+      "microphone_native_callback_verified": false,
+      "os_permission_dialog_automated": false,
+      "device_labels_or_ids_collected": false,
+      "media_content_recorded_or_uploaded": false,
+      "full_SEC01_passed": false,
+      "full_75_case_matrix_passed": false,
+      "production_migration_gate_passed": false
+    }
+  },
+  "session": {
+    "log_path": "spike/rune-cef/.cache/bv55-platform-observed.log",
+    "log_sha256": "d0721c2eac4b1e439433ad2a94374b91591b3ee2db3c158be47536c3cf308e4b",
+    "log_bytes": 3780650,
+    "manifest_path": "spike/rune-cef/.cache/bv55-platform-provenance.json",
+    "manifest_sha256": "bbfa2288639f5652729ac2803df47f5eba9ea5102a1b460baa230d31bbec4275",
+    "final_runtime_session_start_line": 12625,
+    "startup_platform_status": {
+      "camera": "authorized",
+      "microphone": "not-determined"
+    },
+    "configuration": {
+      "synthetic_media": false,
+      "auto_grant": false,
+      "device_switch": null,
+      "media_callback_required": true
+    }
+  },
+  "provenance_comparison_to_BV54": {
+    "compiled_source_sha256_equal": true,
+    "build_binary_sha256_equal": true,
+    "native_library_sha256_equal": true,
+    "runtime_source_sha256_equal": true,
+    "signed_main_binary_sha256": "c8f5783b770adcd98320c24c3363270e491148eb7d630e1ce65056742e9f5f22",
+    "BV54_signed_main_binary_sha256": "c22f72a24788559bcbc345c1b3fcc5a06f07c78fbc984d2e133b92a08f9fc661",
+    "explanation": "Different signed main-binary hash is expected because BV55 packages synthetic_media=false; source, build binary, native library and runtime source fingerprints match BV54."
+  },
+  "camera_result": {
+    "claim": "A real-mode CEF permission callback was received, explicitly allowed, and produced one live video track; the same capture was stopped, CEF reported inactive, and a fresh same-document camera request was reviewed and blocked with the original page call denied.",
+    "request_id": "5806EAB2-476F-45B7-A23A-180DFB2705B5",
+    "retry_request_id": "59A22A30-2FC5-4FB7-AEDA-4EDE1795F20A",
+    "os_permission_context": "Camera authorization was already reported as authorized at session startup; no OS permission dialog was automated and no new OS grant is claimed.",
+    "physical_device_identity_verified": false
+  },
+  "microphone_and_combined_requests": {
+    "microphone": "Trusted renderer request was logged, but no native Host media-permission receipt, focus check, Review or decision followed before the document reloaded. The request did not produce a page result.",
+    "combined": "Trusted combined request was logged in a new document; no native Host receipt or decision appeared before global quit.",
+    "microphone_native_callback_verified": false,
+    "combined_native_callback_verified": false,
+    "timing": "Request markers have no monotonic timestamp. The log bounds the microphone wait by <=108.331 seconds from the last platform-status timestamp to first subsequent loading state, and combined-request ordering by <=105.731 seconds from the preceding navigation-state timestamp to quit. These are upper bounds, not exact request durations."
+  },
+  "shutdown": {
+    "host_retained_permission_counts_zero": true,
+    "cef_shutdown_complete": true,
+    "cef_initialized_zero": true,
+    "owned_browser_count_zero": true
+  },
+  "privacy_and_scope": {
+    "device_labels_or_ids_collected": false,
+    "media_content_recorded_or_uploaded": false,
+    "os_permission_dialog_automated": false,
+    "full_SEC01_passed": false,
+    "full_75_case_matrix_passed": false,
+    "production_migration_gate_passed": false,
+    "limitations": [
+      "Microphone CEF receipt/decision and real capture are unverified.",
+      "No OS dialog or System Settings interaction was automated.",
+      "Camera track identity was not verified.",
+      "No remembered grant, OS denial/revocation, or persistent-profile behavior was tested."
+    ]
+  },
+  "audio_helper_latency_context": {
+    "samples": [
+      {
+        "path": "spike/rune-cef/.cache/bv55-audio-helper-sample.txt",
+        "sha256": "53008fd49c6aa8c9e80d405700f8b028b4d14c7ece31722f613cf42c7b0fa4b6"
+      },
+      {
+        "path": "spike/rune-cef/.cache/bv55-audio-helper-sample-repeat.txt",
+        "sha256": "9eef13dcafc6c76c39d0b08fc39ccea2c493c27ab29ddbaf2b5a98339bcc743e"
+      }
+    ],
+    "observation": "Both short samples show the AudioService main thread waiting in synchronous CoreAudio/HAL IPC (AudioUnitSetProperty, AudioDeviceCreateIOProcID, HALC_ProxyIOContext::_TellServerAboutStreamUsage). This supports a platform/audio startup stall; it does not identify the underlying cause or establish whether the native C entry was called. No Host receipt was observed. The earlier BV48 synthetic post-Allow delay is separate historical evidence."
+  },
+  "restored_package": {
+    "manifest_path": "spike/rune-cef/.cache/bv55-restored-provenance.json",
+    "manifest_sha256": "26d15c58fffc173fc40cf4a1a514970bf09516bcef5fddb7acaa5590d8832cca",
+    "exactly_matches_BV54_restored_manifest": true,
+    "synthetic_media": true,
+    "windows": true,
+    "tabs": true
+  },
+  "authorization": {
+    "source": "User reply to pending physical camera/microphone test approval",
+    "reply": "Yes you may do anything you need to",
+    "scope": "Brief loopback browser media tests with in-memory streams, no recording/upload, stop tracks afterward"
+  }
+}

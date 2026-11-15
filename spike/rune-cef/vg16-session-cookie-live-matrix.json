@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "batch": "VG-16 / person-facing session-cookie preference live matrix",
+  "status": "partial-with-opt-out-failure",
+  "candidate_receipt": "spike/rune-cef/cef150-vg16-candidate-build.json",
+  "candidate_bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-vg16-20261113",
+  "candidate_only_preference": {
+    "path": "candidate support/session-cookie-preference.json",
+    "final_value": {"persist_session_cookies": false},
+    "sha256": "eb2b7de31e5754bf4507e861dfdd4201d16bdf6a2651eafc8d304ac9f9c831c7",
+    "default_when_missing": false
+  },
+  "matrix": {
+    "missing_preference": {
+      "observed": "checkbox unchecked; preference file absent",
+      "action": "log in to the loopback fixture, Finish, relaunch with the same candidate support and fixture server",
+      "result": "signed out after relaunch while server-side fixture session remained active",
+      "status": "pass-bounded"
+    },
+    "opt_in": {
+      "observed": "checkbox saved true and displayed restart-required feedback",
+      "action": "restart, log in to the loopback fixture, Finish, relaunch with the same support and fixture server",
+      "result": "signed in after relaunch with the persistent preference enabled",
+      "status": "pass-bounded"
+    },
+    "opt_out_after_opt_in": {
+      "observed": "checkbox saved false; preference file contains persist_session_cookies=false",
+      "action": "Finish and relaunch after a session cookie had already been persisted by the enabled run",
+      "result": "checkbox was off but fixture page still showed signed in",
+      "status": "fail-for-user-intent"
+    }
+  },
+  "user_decision": "On opt-out, revoke previously persisted session-only cookies on next launch while preserving durable cookies and all non-cookie site storage.",
+  "implementation_status": "The user decision is locked. A CEF 150 source review selected a checkpoint-flush sequence: after visit_all_cookies, a checkpoint flush gates empty-store completion; if cookies were visited, a second flush after the final session-cookie deletion gates completion. Implementation and post-fix live verification remain pending.",
+  "case_status": "AUTH-03 remains Partial; no full-case pass.",
+  "evidence_inputs": [
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-vg16-20261113.log", "sha256": "1789c5ee0878c0baf08f41c7b344d1edb43c2f4830a7d19431a08d227626881a"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/vg16-default-off.png", "sha256": "086266e4a909381e16108ad941d202e5e5a6f4db7cd19eb1ce91db5ee0fecbad"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/vg16-setting-enabled-restart-required.png", "sha256": "e12adb5cfe7781b838129169084cbbffe37b1ae9b52a7e7f35643321fbbe4fdf"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/vg16-relaunch-on.png", "sha256": "41f99caaa2d296e8f9410c2e1e9543fbcab62daeea69e2a52545bb520676b350"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/vg16-relaunch-off-after-toggle.png", "sha256": "8565223f4b4f0bb19317fff205f7ae90516095a6a2a31d09b306b178ff6796a9"}
+  ],
+  "cleanup": "Candidate exited through Finish; loopback fixture was reset and stopped. Live CrabScape profile was untouched."
+}

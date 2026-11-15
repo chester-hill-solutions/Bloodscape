@@ -1,0 +1,106 @@
+{
+  "checks": {
+    "download_lifecycle_checker": {
+      "count": 13,
+      "log": "spike/rune-cef/.cache/bv63-lifecycle-checker-tests-final.log",
+      "log_sha256": "ec3fc3f256a24428482ce86fdca8e4d507bb07560f256965bd8a4a264ae5e8ca"
+    },
+    "fixture": {
+      "count": 21,
+      "log": "spike/rune-cef/.cache/bv63-fixture-tests.log",
+      "log_sha256": "122b544c7bda55ba649ec614ab9701554cd67817aa3bef5a749fd1a5a185cfd3"
+    },
+    "native": {
+      "composition": {
+        "SwiftTesting": 15,
+        "XCTest": 26
+      },
+      "count": 41,
+      "log": "spike/rune-cef/.cache/bv63-native-tests-final.log",
+      "log_sha256": "f70864f4d4e341f87b3c0f2132af79bd25c21567390ee3f604d39f2aafe099c3"
+    },
+    "provenance": {
+      "count": 5,
+      "log": "spike/rune-cef/.cache/bv63-provenance-tests.log",
+      "log_sha256": "5dba862d0c36cee83b2f1dd606212d6f3a5709fbed72fd592ef3d2e40bf13d82"
+    }
+  },
+  "counter_semantics": {
+    "cancel_partial_progress_source": "matching cancel intent and accepted receipt",
+    "cef_terminal_counter_reset_observed": true,
+    "interrupted_terminal_bytes_are_not_an_exact_payload_byte_claim": true,
+    "interrupted_terminal_reason": 38,
+    "server_prefix_delivery_not_claimed_as_exact_client_received_bytes": true
+  },
+  "final_run": {
+    "downloads": [
+      {
+        "cancel_intent_progress_bytes": 3407872,
+        "cancelled": true,
+        "case": "cancel-slow",
+        "complete": false,
+        "destination": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/support/downloads/92CF7F0E-BC47-4E37-962F-A40ABF93B058/browser-1-download-1/fixture-cancel.bin",
+        "download_id": 1,
+        "partial_cleanup_confirmed": true,
+        "partial_directory_absent": true,
+        "terminal_counter_reset": true,
+        "terminal_reported_bytes": 0
+      },
+      {
+        "advertised_total_bytes": 1048576,
+        "case": "interrupted",
+        "complete": false,
+        "destination": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/support/downloads/92CF7F0E-BC47-4E37-962F-A40ABF93B058/browser-1-download-2/fixture-interrupted.bin",
+        "download_id": 2,
+        "exact_received_payload_bytes_claimed": false,
+        "interrupt_reason": 38,
+        "interrupt_reason_name": "SERVER_CONTENT_LENGTH_MISMATCH",
+        "interrupted": true,
+        "partial_cleanup_confirmed": true,
+        "partial_directory_absent": true,
+        "terminal_counter_reset": true,
+        "terminal_reported_bytes": 0
+      }
+    ],
+    "downloads_finished": 2,
+    "downloads_started": 2,
+    "host_retained_permission_audit_zero": true,
+    "log": "spike/rune-cef/.cache/bv63-final-lifecycle.log",
+    "log_sha256": "37ca8c183c64162a498e35d10f7351c19e0503ba79deb455a8b26d3f20bcedf4",
+    "policy_reused_events": 5,
+    "policy_reused_events_between_matching_start_and_finish": true,
+    "policy_reused_identity_and_destination_match": true,
+    "quit_audit_count": 1,
+    "quit_audit_zero_browsers_and_uninitialized": true,
+    "result": "spike/rune-cef/.cache/bv63-final-lifecycle-result.json",
+    "result_sha256": "e942ddf47c60c41495a7079261aca5cab5924183f957ff2b170c0a9bbbe238b2",
+    "runtime_ready_session_index": 41,
+    "shutdown_complete_count": 1
+  },
+  "full_75_case_matrix_passed": false,
+  "production_migration_gate_passed": false,
+  "schema": 1,
+  "scope": "bounded isolated CEF 150 prototype download-lifecycle validation",
+  "source_sha256": "a6da8aed64622865e84127d10ef22a6870ffc0eba8227b1f2bedaee0e9624953",
+  "startup_provenance": {
+    "compiled_build_binary_sha256": "98a8a0b77a7d5b3a080a72aaf44a855393cad3f671c41f5bbb7f0653d4071bdd",
+    "file": "spike/rune-cef/.cache/bv63-final-provenance.json",
+    "native_library_sha256": "cbe1317af276b7bb68c2c63fa6662efe2826a715d3dd6c46f759ef094e45ee5d",
+    "packaged_signed_binary_sha256": "b748a6abf43163711518da226594c559d970bf9107db411f9a411faf7f922031",
+    "result_provenance_matches_file": true,
+    "runtime_lifecycle_verifier_sha256": "be285242f181f08fedc3b2a898eebb29463c17ba21c0e992a9101fd0d0f6ed9b",
+    "sha256": "65c63cda4e4b1c228c1ae606bdbb00888001500c33ef616ada21f22da0081582",
+    "snapshot_verified_compiled_files": 366,
+    "snapshot_verified_runtime_files": 21,
+    "source_snapshot": "spike/rune-cef/.cache/bv63-source-snapshot"
+  },
+  "superseded_diagnostic": {
+    "checker_error": "spike/rune-cef/.cache/bv63-initial-lifecycle-checker.err",
+    "checker_error_sha256": "55e08d97d59b07b97a6b76b8a21f42293710cae1d4fa272d71cca159a0f68a0b",
+    "diagnosis": "Retry-after-finish duplicated download starts; retained as a failed diagnostic. The final session has two starts and two terminals after retry deduplication.",
+    "finishes": 2,
+    "log": "spike/rune-cef/.cache/bv63-initial-lifecycle.log",
+    "log_sha256": "231663d827286f077cf7de1abf9e99172c7cb447c9c05b3503dea94bb837b41d",
+    "starts": 7
+  }
+}

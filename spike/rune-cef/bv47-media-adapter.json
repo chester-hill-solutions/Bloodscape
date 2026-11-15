@@ -1,0 +1,47 @@
+{
+  "recorded_at": "2026-11-12T00:21:19-05:00",
+  "scope": "Prototype-only asynchronous media adapter; installed C-handler tests, not live getUserMedia acceptance",
+  "native_media_callback_tests_passed": 5,
+  "fixture_tests_passed": 11,
+  "provenance_tests_passed": 5,
+  "files": {
+    "cef-media-permission-async.patch": {
+      "path": "spike/rune-cef/patches/cef-media-permission-async.patch",
+      "sha256": "f6bd816d1017fe2b7da50e225c89205b572589ff8dbc696ec9c90d1eabd88888"
+    },
+    "prepare-cef150-evaluation.py": {
+      "path": "spike/rune-cef/prepare-cef150-evaluation.py",
+      "sha256": "1e18b16eb60f74daf1900437a849f0afd441eebf69a021f3fc8e8e85dc2947cd"
+    },
+    "MediaPermissionCallbackTests.swift": {
+      "path": "spike/rune-cef/cef-host/Tests/CrabRuneCEFTests/MediaPermissionCallbackTests.swift",
+      "sha256": "98b88b4e30f4939d1e8ba3ee7981888f4ac8cf78c55a96b1c7526d1a5ce9c9b1"
+    },
+    "bv47-media-api-attempt1.log": {
+      "path": "spike/rune-cef/.cache/bv47-media-api-attempt1.log",
+      "sha256": "5dd15349da77ca223009b7b8bbce23176e0383c2c8fa3cf616132d90848772b8"
+    },
+    "bv47-media-fixture-tests.log": {
+      "path": "spike/rune-cef/.cache/bv47-media-fixture-tests.log",
+      "sha256": "62f6aa68cd48ff25697e5d05e34e456ef8019287c5ba810d0201bb11e64198b0"
+    },
+    "bv47-provenance-tests.log": {
+      "path": "spike/rune-cef/.cache/bv47-provenance-tests.log",
+      "sha256": "ac2751597007f72962a68c3441f16b8b22f88caa67feeec8bb83376b954bd525"
+    }
+  },
+  "checks": [
+    "Actual installed C media handler defers without completing early",
+    "Resolution rejects duplicate and reentrant decisions and releases the received callback reference",
+    "Block and Dismiss call native cancellation once",
+    "Unhandled path preserves the synchronous decision behavior",
+    "Missing attached browser releases the received callback and declines handling",
+    "Actual client getters exercise frame-load and capture observer forwarding; fake frame IDs are nil to avoid loading libcef in unit tests",
+    "Patch stack applies media after generic permission fix; media, generic and auth reverse checks pass together; repeated media application is idempotent"
+  ],
+  "frame_id_unit_scope": "Nil native frame identifiers; real nonempty string identifiers require live CEF acceptance",
+  "live_media_callback_verified": false,
+  "production_vendor_modified": false,
+  "full_SEC01_passed": false,
+  "production_migration_gate_passed": false
+}

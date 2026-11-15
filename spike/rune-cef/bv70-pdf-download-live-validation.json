@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "batch": "BV-70 / VG-06 bounded Save-as-PDF, Print and close-during-download observation",
+  "status": "partial",
+  "candidate": {
+    "receipt": "spike/rune-cef/cef150-v1-candidate-build.json",
+    "bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-v1-20261112",
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46"
+  },
+  "observations": {
+    "save_as_pdf": {
+      "result": "saved",
+      "artifact": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/v1-artifacts-20261112/rune-v1-page.pdf",
+      "sha256": "cd5297d451ebeee2365bc186277559e76ff334732c0ca7d0f9964ee7b9c3a791",
+      "size_bytes": 22707,
+      "format": "PDF 1.4, one page",
+      "chosen_path_in_app_logs": false
+    },
+    "print": "CEF native Print dialog opened from the Print control and was cancelled; no print output was claimed.",
+    "download_close": {
+      "in_progress_at_close": true,
+      "received_bytes_at_close": 4751360,
+      "total_bytes": 8388608,
+      "cancel_accepted": true,
+      "terminal_confirmed": false,
+      "shutdown": "clean; zero initialized runtime and zero owned browsers"
+    }
+  },
+  "unverified": [
+    "The active-download close reports cancellation intent but no terminal callback before shutdown; partial-file cleanup/reopen behavior remains unconfirmed.",
+    "No print-to-file output or output-byte comparison was made.",
+    "PDF save was not tested against a changed tab/document while NSSavePanel was open.",
+    "WEB-04, FILE-02, and FILE-05 remain Partial; no full-case pass is claimed."
+  ],
+  "evidence_inputs": [
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-v1-window-20261112.log", "sha256": "0123a6e4f4a009c207f8ee8da9941bb1637ddb9b7312d25c6edc3447c8ab069c"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/v1-artifacts-20261112/rune-v1-page.pdf", "sha256": "cd5297d451ebeee2365bc186277559e76ff334732c0ca7d0f9964ee7b9c3a791"}
+  ],
+  "cleanup": "Candidate exited through its Finish control; fixture reset and stopped. Live CrabScape processes/profile were untouched."
+}

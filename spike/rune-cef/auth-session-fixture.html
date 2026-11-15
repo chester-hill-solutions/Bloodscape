@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Account session fixture</title>
+<body data-session-state="__SESSION_STATE__" data-session-marker="__SESSION_MARKER__">
+<header>
+  <h1>Account session fixture</h1>
+</header>
+<main>
+  <p id="session-status" aria-live="polite">
+    Session state: <strong id="session-state">__SESSION_STATE__</strong>.
+    Account: <strong id="session-account">__ACCOUNT_LABEL__</strong>.
+  </p>
+  <p>Disposable loopback-only fixture. No real account, credential or production cookie is involved.</p>
+
+  <section aria-labelledby="login-heading">
+    <h2 id="login-heading">Controlled password sign-in</h2>
+    <form id="login-form" action="/auth-session/login" method="post" autocomplete="off">
+      <label for="login-username">Fixture username</label>
+      <input id="login-username" name="username" value="fixture-account" readonly>
+      <label for="login-password">Disposable fixture password</label>
+      <input id="login-password" name="password" type="password"
+             value="disposable-fixture-password" readonly>
+      <button id="login-submit" type="submit">Sign in to fixture account</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="logout-heading">
+    <h2 id="logout-heading">Sign out</h2>
+    <form id="logout-form" action="/auth-session/logout" method="post">
+      <button id="logout-submit" type="submit">Sign out and clear fixture cookie</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="expiry-heading">
+    <h2 id="expiry-heading">Deterministic session expiry</h2>
+    <p>Expiry is an explicit fixture action. There is no timer, sleep or wall-clock deadline.</p>
+    <form id="expire-form" action="/auth-session/expire" method="post">
+      <button id="expire-submit" type="submit">Expire server-side session now</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="oauth-heading">
+    <h2 id="oauth-heading">Fixture OAuth-style popup</h2>
+    <p>Open a loopback-only consent page for the disposable fixture client in a popup window.</p>
+    <p>
+      <button id="oauth-open" type="button">Open fixture consent popup</button>
+      <a id="oauth-link" href="/auth-session/oauth/start?client=fixture-client"
+         target="rune-fixture-oauth">Open fixture consent in a named window</a>
+    </p>
+    <p id="oauth-result" aria-live="polite">No fixture grant yet.</p>
+  </section>
+</main>
+<script>
+(() => {
+  "use strict";
+  const body = document.body;
+  const sessionState = () => body.dataset.sessionState;
+  const sessionMarker = () => body.dataset.sessionMarker || null;
+  const emitAction = (action, extra) =>
+    console.log("RUNE_CEF_AUTH_SESSION_ACTION " + JSON.stringify({
+      action,
+      trusted: true,
+      state: sessionState(),
+      session_marker: sessionMarker(),
+      ...(extra || {}),
+    }));
+
+  const loginForm = document.getElementById("login-form");
+  loginForm.addEventListener("submit", event => {
+    if (!event.isTrusted) return;
+    emitAction("login");
+  });
+
+  const logoutForm = document.getElementById("logout-form");
+  logoutForm.addEventListener("submit", event => {
+    if (!event.isTrusted) return;
+    emitAction("logout");
+  });
+
+  const expireForm = document.getElementById("expire-form");
+  expireForm.addEventListener("submit", event => {
+    if (!event.isTrusted) return;
+    emitAction("expire");
+  });
+
+  document.getElementById("oauth-open").addEventListener("click", event => {
+    if (!event.isTrusted) return;
+    emitAction("oauth-open");
+    window.open("/auth-session/oauth/start?client=fixture-client",
+                "rune-fixture-oauth", "width=440,height=600");
+  });
+
+  document.getElementById("oauth-link").addEventListener("click", event => {
+    if (!event.isTrusted) return;
+    emitAction("oauth-open");
+  });
+
+  window.addEventListener("message", event => {
+    if (event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data || data.type !== "rune-fixture-oauth-grant") return;
+    if (!/^fixture-grant-[1-9][0-9]*$/.test(String(data.grant_id))) return;
+    const result = document.getElementById("oauth-result");
+    result.textContent = "Connected fixture grant " + data.grant_id + ".";
+    console.log("RUNE_CEF_AUTH_SESSION_OAUTH_RESULT " + JSON.stringify({
+      grant_id: String(data.grant_id),
+      client: String(data.client || ""),
+      source: "popup-postmessage",
+    }));
+  });
+})();
+</script>
+</body>
+</html>

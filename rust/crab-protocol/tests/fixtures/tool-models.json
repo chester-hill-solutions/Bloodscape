@@ -1,0 +1,70 @@
+[
+  {
+    "name": "legacy_tool_result",
+    "source": "ToolCatalogTests.testToolResultRoundTripsThroughJSON",
+    "wire": {
+      "tool": "get_tab",
+      "provenance": "pageContent",
+      "data": "{\"title\":\"page title\"}"
+    }
+  },
+  {
+    "name": "tool_result_with_null_optionals",
+    "source": "ToolResult synthesized Codable optional fields",
+    "wire": {
+      "tool": "list_windows",
+      "provenance": "appState",
+      "data": "{}",
+      "note": null,
+      "call_id": null,
+      "outcome": null,
+      "change": null,
+      "injection_signal": null
+    }
+  },
+  {
+    "name": "tool_result_with_action_evidence",
+    "source": "BrowserSnapshotTests.testPageChangePayloadCarriesExactlyTheContractedKeys and ToolResult CodingKeys",
+    "wire": {
+      "tool": "click",
+      "provenance": "pageContent",
+      "data": "{}",
+      "note": "action completed",
+      "call_id": "call-123",
+      "outcome": {
+        "delivered": true,
+        "changed": true,
+        "verified": "dom",
+        "evidence": "DOM fingerprint changed"
+      },
+      "change": {
+        "url_changed": false,
+        "title_changed": false,
+        "document_changed": true,
+        "added": [
+          {"role":"menuitem","name":"Export","handle":"eh_menu_1"}
+        ],
+        "removed": [],
+        "counts": {"added":1,"removed":0},
+        "truncated": false,
+        "settled_ms": 55
+      },
+      "injection_signal": {
+        "level": "signal",
+        "pattern_ids": ["you-are-now"]
+      }
+    }
+  },
+  {
+    "name": "tool_descriptor",
+    "source": "MCPProtocolTests sample ToolDescriptor",
+    "wire": {
+      "name": "list_tabs",
+      "title": "List tabs",
+      "summary": "Every tab, by stable ID.",
+      "inputSchema": "{\"type\":\"object\",\"properties\":{\"space_id\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+      "returnsPageContent": true,
+      "future_field": "ignored by Swift Codable"
+    }
+  }
+]

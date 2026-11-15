@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "batch": "VG-02/03/04 isolated CEF 150 candidate build",
+  "status": "built-linked-signed-not-launched",
+  "candidate": {
+    "bundle": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/CrabRuneProbe-V1-20261112.app",
+    "bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-v1-20261112",
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "profile_mode": "isolated-pair",
+    "support_directory_scope": "unique child of the isolated evaluation workspace cache"
+  },
+  "provenance": {
+    "source_sha256": "7f6e86e219f593e22a4b774eb3a08587d5211bd1cb175af9df9fb3d5b2a1a595",
+    "app_executable_sha256": "f27bb179c59e0e7c8b957389dcd9fb440a8bb57b523ba209a5ad0e0de4438657",
+    "rust_build_executable_sha256": "39251275de1885bdf6e127458b0c8b68eacdb10b978a148e560b6a12d586fff5",
+    "cef_host_dylib_sha256": "e7afe48612f31d5a52dc1ce3a99dcf4b90aa2817b83922d0a857a4aed9844415",
+    "cef_helper_executable_sha256": "a7f1a98c08bde672069620e87346c851eca2f74743f4058917af8c64a24cfd1f",
+    "build_provenance_sha256": "7a14f9ace471565a37950b3b5c194202ab05f566ad4155a40361a5ac4dbb3f98"
+  },
+  "verification": {
+    "isolated_host_tests": "26 XCTest + 43 Swift Testing passed",
+    "rust_feature_link": "cargo build --features cef succeeded against the refreshed CEF 150 host dylib",
+    "rust_feature_tests": "6 passed",
+    "bundle_signature": "ad-hoc; codesign --verify --deep --strict passed",
+    "cef_helper_binaries": "rebuilt from the current isolated CefSwift package and included before signing",
+    "cef_exports_linked": [
+      "crab_cef_navigation_state",
+      "crab_cef_print_page",
+      "crab_cef_save_page_as_pdf"
+    ],
+    "accepted_zero_reference_contract": "no manual release: pinned CAPI docs transfer client/request-context +1 refs; C++ CefRefPtr args unwind on early failure; generated C entry pre-adoption path remains a bounded leak uncertainty",
+    "production_cef148_sources_modified": false
+  },
+  "limitations": [
+    "Candidate was not launched; live profiles, Find callbacks, native print/save panels, PDF output, and download-close behavior remain unvalidated.",
+    "No manual client/request-context release occurs on accepted==0, following the pinned CEF C API transfer contract and CefRefPtr unwind. The generated C entry point is not shipped in the binary archive, so a rejection before parameter adoption remains a bounded leak risk; double-release would be more dangerous.",
+    "AUTH-05 profile-data clearing remains open under VG-15.",
+    "The pinned Rust toolchain emitted a nonfatal rust-objcopy/libLLVM warning; link and test commands succeeded."
+  ]
+}

@@ -1,5 +1,7 @@
 # Reconciliation ledger — parent-owned
 
+> **Authority update, 2026-11-14:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. Historical interaction-wave reconciliation. The canonical plan owns current status and scheduling; re-audit unmet criteria against existing code before dispatch.
+
 Inputs: `.plan/design-1-surface.md`, `.plan/design-2-review.md`, `.plan/design-3-guards.md`,
 `INTERACTION-SURFACE-PLAN.md`, and the Stage-3 critic findings. This file resolves every conflict
 before the final report is written. It is not the deliverable.

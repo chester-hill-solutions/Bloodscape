@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "batch": "BV-69 / VG-06 bounded Find-result callback observation",
+  "status": "partial",
+  "candidate": {
+    "receipt": "spike/rune-cef/cef150-v1-candidate-build.json",
+    "bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-v1-20261112",
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46"
+  },
+  "observed_final_results": [
+    {"browser_slot": "right", "identifier": 1, "match_count": 3, "active_ordinal": 1, "final_update": true, "query_length": 7},
+    {"browser_slot": "right", "identifier": 2, "match_count": 1, "active_ordinal": 1, "final_update": true, "query_length": 18},
+    {"browser_slot": "right", "identifier": 3, "match_count": 0, "active_ordinal": 0, "final_update": true, "query_length": 13}
+  ],
+  "assessment": "CEF result callbacks reached the host and included a final zero-match result. Query text was not included in native logs. The candidate and disposable fixture were stopped cleanly.",
+  "unverified": [
+    "No controlled stale-result race was induced during this live run; source-state regressions and Qwen Max review cover that boundary.",
+    "Stop-after-focus-moves-to-another-pane and batched AX Next/Close after pane switch were not live-tested.",
+    "Renderer-restart Find identifier behavior remains unverified; current host fails closed by suppressing results with non-advancing identifiers.",
+    "MAC-01 remains Partial; no full-case pass is claimed."
+  ],
+  "evidence_inputs": [
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-v1-window-20261112.log", "sha256": "0123a6e4f4a009c207f8ee8da9941bb1637ddb9b7312d25c6edc3447c8ab069c"}
+  ]
+}

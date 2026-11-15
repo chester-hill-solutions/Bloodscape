@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-14T20:42:32.095464+00:00",
+  "scope": "Bounded Swift-free Rust protocol/state/native bootstrap foundation, not application cutover",
+  "status": "bounded-pass",
+  "source_sha256": {
+    "rust/.gitignore": "306fd52e74fca6746e12acc750f232de15e71da917756a1270d74c91f5eb7368",
+    "rust/Cargo.lock": "de3cdfbc8d8a3c0414252fb3e994f9fb14d7819889d0f15bfce5a78a5be9c95c",
+    "rust/Cargo.toml": "a939dbff2fbf02ac8acfd3e7b5d08472e36201d5355e31a3ecf663817a5735ce",
+    "rust/README.md": "b0f98641f17beac9d11245a2fff23ce7e42bd99b00614111ef8a4c85e8db255b",
+    "rust/crab-cef/Cargo.toml": "f487c0250c32b479372533b2eb6a6a8fb002f43a0e98ccb0ed279a8cc55d69b1",
+    "rust/crab-cef/README.md": "d8a4b7a31f06a8eacc5bfa10e60a21ffd87c1ef7030917c747da6c5024bb5ae5",
+    "rust/crab-cef/src/lib.rs": "c3e87b5a5f378efa87e13f746b2df738b13d2306184102d66592ed0c055c3fa5",
+    "rust/crab-cef/src/macos_application.rs": "3b6d5b0883ffb76226fa295970c433ef02f9c6db2858f1048bdbb50cd16be460",
+    "rust/crab-cef/src/main.rs": "82eb92429e722b89cad24f115ff69c11c7bd831cd166b1c2785d623d156f3271",
+    "rust/crab-protocol/Cargo.toml": "15dc2af4ee1d2d52dcc3a07b9cc5adf6e7951cd7f87f9d70b5c43ddcc1f236ea",
+    "rust/crab-protocol/src/grant.rs": "bbff640c6b6690610ffceb19f9ad9f9e83449f81f852a043f27989b08de21ecc",
+    "rust/crab-protocol/src/lib.rs": "44ea233d6914045ab92d51e6d19be767e7faa698b6ca276f00f91595c92712ef",
+    "rust/crab-protocol/src/tool.rs": "265ebba85cfac08671af2abe1a2f0da5e53748f7626c61823cfe8a4bd2108630",
+    "rust/crab-protocol/tests/fixtures/README.md": "dc1b04eaec3b6152292e56f455d65b0ce0087fd2d9e0b0e874bb26949f751ebf",
+    "rust/crab-protocol/tests/fixtures/request-classification.json": "66c2883f6d13b691911dc1cc0794c13837653bde9bd60843a43d1715c2fdeed0",
+    "rust/crab-protocol/tests/fixtures/session-grant-capabilities.json": "b716f4cd0787b83a92716cc9782799fb43cc08a4ab26b36e2a0d9298274f01c6",
+    "rust/crab-protocol/tests/fixtures/session-grants.json": "5614c0a71378a45ebfb3897067d8586e6391aed2005bdb2d45077e2318d962e0",
+    "rust/crab-protocol/tests/fixtures/tool-models.json": "f5f06e6c7ea146de7bd233af6d0cb0acd7cbaea27bc8b44e15abbeb1af3daeba",
+    "rust/crab-protocol/tests/fixtures/tool-name-contract.txt": "f1cb9c57a6ad6a1694f629a3db4e65f4f293db35576695de9e3e58d7677aea3f",
+    "rust/crab-protocol/tests/model_compat.rs": "f687fce2660e836724b0c1ef5782c8220a193d7131f9bbb75399da29488c4a5e",
+    "rust/crab-state/Cargo.toml": "7732d4253cddeb11c1358b93a979004ab41665bb4a200350b896be42f2c42ad6",
+    "rust/crab-state/README.md": "e3a070f9a5527256560a589da9df1b8126cbc3de445ddc1a49fd8b12c0f2a1a9",
+    "rust/crab-state/src/document.rs": "bfbb19813b24c679cd538118f8eb4da287c02aac3373062a9c95aa2c0aedbe83",
+    "rust/crab-state/src/lib.rs": "3d9d95ba4ad064ad981c4e7e79673ef7014c9f0e50448d5e10e46f30e6ab6835",
+    "rust/crab-state/src/model.rs": "e93fd0a1f59044ac2b75dd7181abd0e37306afce433090da56856f866af1eb00",
+    "rust/crab-state/tests/fixtures/README.md": "073d7df664b8848a73055f89e26452ad9c0be1a93eaef135d110db50e314f251",
+    "rust/crab-state/tests/fixtures/workspace-v7-swift-encoded.json": "8171dd1e2df8c94fa4fcbcc6ebc8fdf23ee470f7f3669218df774cd0dd526146",
+    "rust/crab-state/tests/fixtures/workspace-v7.json": "b9325e87a0cce6d17b636e378d7a393654d5e97a8f71629e6eae5ac8624749c7",
+    "rust/crab-state/tests/state_contract.rs": "4eb52305b295d44f8c1f84e6ace9a761b376a8f7e31cec3efb1a50e5f199c00c"
+  },
+  "automated_checks": {
+    "fmt": "pass",
+    "workspace_check_all_targets": "pass",
+    "tests_passed": 27,
+    "protocol_tests": 12,
+    "state_tests": 11,
+    "cef_tests": 4,
+    "ci": "configured, not remotely executed"
+  },
+  "tests": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/crab-rust-only-workspace-tests.log",
+    "sha256": "b1aeb1f1e9394e02d3ef7686fa6f85e879bacbd4f20f67b199e7b93a483b4a3c"
+  },
+  "native_bootstrap": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/crab-rust-cef-bootstrap-check.log",
+    "sha256": "8a8661035bf9e9e0be8da6c74242333e06051a6cb59d90c6ac1acfc2e018aed7"
+  },
+  "probe_binary": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/rust/target/debug/crab-cef-probe",
+    "sha256": "8211329eb6c4f3d5095a4d83188c5692acabedc7b0d20508cc590316e48303ba"
+  },
+  "linkage": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/rust-probe-linkage.txt",
+    "sha256": "b5afb1e957a0241da179d12430c0dc96ea3e0bf31be7fb36dac4ffdd4f3f6d8f"
+  },
+  "runtime_initialized": false,
+  "ui_validated": false,
+  "observed_application_class": "CrabCefRustApplication",
+  "conforms_to_cef_app_protocol": true,
+  "swift_runtime_or_host_linked": false,
+  "remaining": [
+    "CEF bindings/process helpers/initialization/message pump/browser views and callbacks",
+    "Rune consumes Rust-owned state",
+    "complete state models, schema migrations and atomic persistence",
+    "Rust agent daemon/policy/transports and complete 69-tool behavior",
+    "cutover acceptance and removal of Swift build/package/source dependencies"
+  ],
+  "gate_case_promotions": 0
+}

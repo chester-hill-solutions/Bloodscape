@@ -1,5 +1,7 @@
 # Interaction Surface Plan
 
+> **Authority update, 2026-11-14:** [MASTER-PLAN.md](MASTER-PLAN.md) is the sole active execution plan. This is a behavioral specification with historical wave status. Reconcile unmet criteria against current cooperation, handoff, feedback and provenance code before dispatch. The original FINAL/go-ahead text and local wave queue below are historical; the latest user direction activates Rust/Rune/Harbour implementation now, with browser acceptance retained for cutover/release in the master plan.
+
 > **Status: FINAL — synthesized by a coordinated agent pipeline.**
 > Mission, decisions, backlog, scope, risks, rubric, and verification are complete. The document
 > is a plan; execution begins only on an explicit go-ahead (§14).
@@ -11,6 +13,12 @@ is produced by a pipeline of coordinated sub-agents (reconnaissance → design �
 with the parent owning reconciliation and this document. Appendix C records what each team changed.
 
 ## Progress
+
+**Product target update, 2026-11-11:** the user approved the [Harbour design target](.plan/harbour-design-target.md)
+and [saved mockup](.plan/design/harbour/approved-dark.html). The new follow-on **Snip** capability uses a
+crab claw to capture a region, review it and attach it for explicit Send. D14 below records the original
+v1 deferral, not a rejection of this selected goal. HAR-3–HAR-5 now track the work; the basic-browser
+validation gate still comes first. The mockup does not establish native capture or image-turn delivery.
 
 | Wave | Rows | State | Evidence |
 |------|------|-------|----------|
@@ -96,7 +104,7 @@ and accepted in the context where it happened.
 | D11 | Module boundary | Keep `AgentSurface` a removable leaf; new seams declared in `BaseKit` | `Package.swift:43–45`, `AgentActivity.swift:8` |
 | D12 | Blocking vs non-blocking | Review rides a **new non-blocking** channel; `AgentRequest` stays the only blocking ask | Blocking a background agent on a review defeats supervised autonomy (`AgentActivity.swift:151`) |
 | D13 | How "ready for review" reaches the agent | **Pullable by tool** (`list_work` / `submit_work`) as the contract; HTTP events are an accelerator | stdio clients receive no pushes (`AgentSurfaceHost.swift:152,1736`) |
-| D14 | Region ("circle") capture in v1 | **Deferred and gated.** Ship selection + element first | CefKit exposes no capture API; windowed tabs have no pixel access (`EngineApplication.swift:17`) |
+| D14 | Region capture | **Deferred in original v1; approved follow-on Snip goal, 2026-11-11.** Selection + element remain the existing baseline; implement HAR-3–HAR-5 after the basic-browser gate | The original capture-seam blocker was recorded against the earlier engine. `EngineTab.capturePNG` now supplies a pixel-capture seam; region geometry, person-turn image attachments and the claw capture/review UI still need implementation and verification. See the [approved target](.plan/harbour-design-target.md). |
 | D15 | Conversation surface | A **thin, person-opened in-app panel** hosting the turn and answer; session-scoped, no durable transcript | **User-locked.** Pull-only is preserved; it is not a chat client |
 | D16 | Attention channel | In-app status-bar count **plus an optional content-free macOS notification**; permission asked only from a person action; never agent-triggered | **User-locked.** Reaches an unfocused person without carrying page text |
 | D17 | Distribution | **Out of scope.** Personal/internal prototype: no notarization, signing identity, onboarding, billing, or download path | **User-locked.** Optimise for learning |

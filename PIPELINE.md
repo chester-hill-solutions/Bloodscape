@@ -1,21 +1,68 @@
 # crab-browser — the build pipeline
 
-**What this file is.** [`ROADMAP.md`](ROADMAP.md) is the milestone *narrative* (M0–M7, what happened and
-why); [`AGENT-SURFACE.md`](AGENT-SURFACE.md) is the *contract*; [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md)
-is the *register*. This is the **queue**: the remaining work as ordered, gated slices, so the next action
-is a decision already made rather than a fresh judgement each time.
+**Authority update, 2026-11-14:** Rust, Rune and Harbour implementation are active now under the latest user direction; the browser checklist is cutover/release acceptance, superseding the older gate-first schedule below. [MASTER-PLAN.md](MASTER-PLAN.md) is the sole active execution plan. This file retains pipeline rules, slice specifications and a historical ledger. Its local priority lists and “next” rows are historical; consult the canonical plan before dispatch. In particular, old Library/multi-window/Print/screenshots blockers below do not describe the current product.
 
-It is also a **ledger**, and that is the point. Every slice below comes from a list the repo already
-keeps — `CommandCatalog.unimplemented`, the README's "not built yet", `AGENT-SURFACE.md` §10's build
-order, or the review register — and **landing a slice deletes its row from the list it came from.** A
-queue that grows without ever shrinking is a wish list; the sources of truth are auditable, so this one
-cannot quietly become one.
-
-**The same work, on the other axis:** this file is *build order*; [`HANDOVER.md`](HANDOVER.md) is the
-complete inventory **by area** (what a whole browser needs, subsystem by subsystem), plus the risks and the
-open decisions. Use this to decide what to do next; use that to see the whole shape.
+Use [AGENT-SURFACE.md](AGENT-SURFACE.md) for the agent contract, [ROADMAP.md](ROADMAP.md) for milestone history, and [HANDOVER.md](HANDOVER.md) for subsystem reference. Update execution status and dependencies in the master plan as work lands; update affected contracts and evidence alongside it.
 
 ---
+
+## Approved design target — Harbour (2026-11-11)
+
+The user selected the [Harbour design target](.plan/harbour-design-target.md) and its
+[saved one-page dark mockup](.plan/design/harbour/approved-dark.html): a navigation rail plus
+contextual sidebar, central page, open right-hand chat, neutral chrome with blue selections,
+compact tactile controls, and a Crab mark below native window controls. **Snip uses a crab
+claw** and captures a region for person-reviewed attachment and explicit agent delivery.
+
+Future slices HAR-1–HAR-6 are recorded in that plan and mapped to the Rune migration. The
+[basic-browser validation gate](.plan/basic-browser-validation.md) still precedes redesign,
+migration and new feature implementation. This is a recorded goal, not a landed milestone;
+the mockup's DOM crop is not proof of native pixel capture or person-turn image delivery.
+Further visual iterations remain one page at a time unless the user requests broader coverage.
+
+## Ardia follow-up — execution priority (2026-11-11)
+
+The [source research](.plan/ardia-benchmark-research.md) and
+[master-plan acceptance table](MASTER-PLAN.md#supporting-agent-improvements--follow-measured-need)
+define pending ARD slices. They reuse our existing evals, read/action tools and onboarding;
+they do not reopen completed batching, action-diff, table-paging or stop-control work.
+
+The **basic-browser validation gate still runs first**. ARD-03a is measurement support for
+its REL-04 and may run during it. The remaining implementation follows that gate. Priority
+below is within this follow-up; release/security P0 obligations keep their priority.
+
+| Sequence | Slice | Gate / dependency |
+|---|---|---|
+| During browser validation | **ARD-03a (P1): paired Swift/Rune performance baseline** | REL-04: matched local fixtures/build identities, interleaved launch/session runs, latency + CPU/wakeups + full-process memory; distinguish CEF version/pump/signing/occlusion effects. Baseline before thresholds. |
+| First agent-measurement work after the gate | **ARD-01a → ARD-01b (P1): eval verdict integrity, then records/model metrics** | Independently failing negative controls for budgets, denial codes, absent audit/state evidence; immutable expanded-batch metrics, UTF-8 bytes, elapsed vs tool time, full call records and model usage/config. Mocked/offline tests first. |
+| Next | **ARD-02 (P1): local Ardia task adapter — S37's first stage** | After ARD-01: pinned calendar/research/multitab fixtures through existing `evals`, independent server check/reset timestamps, fresh profiles, deadlines and teardown; scripted controls before opt-in model trials. Serial first; bounded MCP only. |
+| Next | **ARD-04 (P1): compact agent skill/recipes** | Extend existing WS-N, prove pagination/batching/diff/wait/stale-read/multi-page recipes on ARD-02; no new scripting/orchestration API. |
+| Measured gaps only | **ARD-05 → ARD-06 (P2): scoped text, then bounded virtualized collection** | Existing read family first. ARD-06 additionally needs a grid failure and bounded scroll/read control; report incomplete/no-progress rather than infer completeness. |
+| Measured gaps only | **ARD-07 (P2): control-state changes in existing diffs** | Stable labels with checked/selected/expanded/disabled changes; preserve diff budgets, provenance and stale-target refusal. |
+| Once repeatable | **ARD-03b (P2): work-count ratchets** | After baseline + browser gate: version counters, distinguish stable/noisy counts, explain raised ceilings. No React-specific port or new telemetry service. |
+
+Each row's full scope, acceptance and stop conditions live in the master-plan table. The
+existing S37 external-suite work follows ARD-02, and S31 supplies actual drag/hover for later
+fixtures rather than a duplicate ticket. A Chrome-framework backend stays a conditional P3
+investigation; the benchmark does not authorize an engine migration. These additions mark
+no runtime acceptance complete.
+
+## Kitesurf follow-up — two slices (2026-11-14)
+
+Cloudflare's [Kitesurf](https://github.com/cloudflare/kitesurf) engine was assessed against this
+plan: [`.plan/kitesurf.md`](.plan/kitesurf.md). It is **not a candidate engine** — no persistent
+authenticated session, no bot-challenge handling, no video/WebGL, beta, and it contradicts the
+local-agents and tier-3-deferred locked decisions. Two things survive, and only these two are
+queued; the rejected candidates are listed in the doc so they are not re-litigated.
+
+| Sequence | Slice | Gate / dependency |
+|---|---|---|
+| During browser validation | **KIT-01 (P1): agent-observable parity harness** — the same scripted recipe against the Swift baseline and the Rune candidate, diffing tool results rather than the window: field-level differences, normalised ids, `unmeasured` instead of parity, comparator proven to fail. Measurement support for `REL-04`, as `ARD-03a` is. | `LD-1` (measurement support only). New `evals/parity.py` + `evals/crab_eval/compare.py`; no `Sources/` change; manual like every other eval, never in `check.sh`. |
+| With WS-F, before any release that documents the agent boundary | **KIT-02 (P1): agent-authority destination guard** — classify where an agent-navigated tab points and refuse loopback, link-local, private and reserved destinations (plus their encoded forms) unless the session holds `navigate:private-network` and the person confirms. Enforced at the tool boundary, at `decideNavigation` for agent-owned tabs (redirects, `window.open`), and after settle. | Release gate. New pure classifier + capability; `FilterList` and person navigation untouched; residuals (public name resolving privately, rebinding, subresources) recorded rather than claimed away. |
+
+The Kitesurf assessment also found one adjacent issue that is **not** part of these slices:
+`PolicyEngine.supportsNavigation` permits `data:` without `executeScript`. It goes to
+`SECURITY-REVIEW.md` as its own question.
 
 ## Completed browser milestone — pane workspace
 
@@ -103,7 +150,7 @@ API is absent at build time — is how a queue turns into a list of apologies.
 
 ---
 
-## The queue
+## Historical queue and slice specifications
 
 **Landed since this list was written:** `nextTab`/`previousTab` (⌃⇥ and ⌃⇧⇥), which cleared two of the
 eight dead shortcuts; and two slices that were *not* on the list — **omnibox ergonomics** (⌘L and click
@@ -204,6 +251,13 @@ knowing — is described in [`HANDOVER.md`](HANDOVER.md) §4.N rather than repea
 |---|---|---|---|
 | S28 | **Verify the new shortcut behaviour live.** The dispatcher and the editing-chord rule are unit-tested; the live half is owed. In a **scratch instance** (`CRAB_SUPPORT_DIR`), with a *positive control in the same run*, check that a claimed chord stops at the app and adds **no** page `keydown`, that a plain ↓ / a letter / an unclaimed ⌘-chord still arrive, and that with the address bar focused and an undo stack non-empty ⌘Z undoes the *typing* with the tab count unchanged. The frontmost-guarded instrument this needs already exists — `spike/tools/wave1-window.sh` proves its own process is frontmost before every key and requires a *change* rather than a match, which is the positive control in the same run this row asks for. | `HANDOVER.md` §4.J | S |
 | S30 | **⌘Z while a *page's* text field has focus runs the app's undo, not the page's typing.** ⌘Z/⇧⌘Z require `noEditableTextFocus`, which the controller reports from the **AppKit** first responder — a focused field editor. A page's own `<input>` lives inside CEF's view and is not one, so with the page focused the app claims the chord and its undo runs, where a real browser lets the page's field undo the typing. That is the *documented intended split* (`HANDOVER.md` §4.J), and this row is the question of whether it should stay — raised now because `type_text` works, so a person or an agent really can be typing in a page field. It needs a way to know a page's editable element has focus and **the engine kit exposes none**, so the honest direction is a script-injected flag or CDP, plus a live measurement of today's behaviour before any decision. **Not claimed as a bug**: unverified in a live page. | `HANDOVER.md` §4.J | M |
+| S31 | **Bounded `drag` + standalone `hover` through the same actionability predicates.** Pointer down on a handle centre, move in bounded steps to a second handle centre (drag) or dwell without press (hover), real input only, `outside_viewport`/`covered` refused like `click`. No arbitrary path — both endpoints are `eh_*` handles from a fresh read. | `.plan/browser-decisions-2026-11.md §4`, `evals/BENCHMARKS.md §5 #6/#14` | M |
+| S32 | **Provenance scalar + set.** Keep scalar `provenance`, add `provenanceClasses` array (`appState`/`pageContent`/`agentAuthored`). Scoring reads the set; legacy clients read the scalar. | `INTERACTION-SURFACE-PLAN D9`, `.plan/browser-decisions-2026-11.md §3` | S |
+| S33 | **CDP session-target enforcement.** `Target.createTarget` born in hidden host (or refused); `newPage()` retry contract documented; `--browser-url` bridge for Chrome-channel clients. Reclaim on transport close. | `ROADMAP M4`, `FIELD-NOTES-2 F3/F5`, `.plan/browser-decisions-2026-11.md §3` | M |
+| S34 | **Stable download read-back + upload from agent out-dir.** `list_downloads` gains agent-owned file bytes read via session `agent-out` path; `upload_file` accepts that path beside person inbox, same 1 MiB cap + `upload:file`. No arbitrary FS read. | `evals/BENCHMARKS.md §5 #13`, `.plan/browseros-learnings.md` download row | M |
+| S35 | **Launch-flag persistent dedicated agent profile for evals.** Dedicated + isolated stays; `CRAB_AGENT_PROFILE=persistent` (exact value only) enables on-disk profile so harness can pre-login once. Personal cookies never copied. Fail closed when unset. | `AGENT-SURFACE Locked 4`, `README` “Remember agent sign-ins”, `.plan/browser-decisions-2026-11.md §3` | S |
+| S36 | **`select_option` accumulate mode.** Optional `mode=replace\|accumulate` for native multi-select; validation + tests beside replace. Verified scope unchanged (element selection only). | `evals/BENCHMARKS.md §5 #11` | S |
+| S37 | **Benchmark adapters (evals-only, never live/model runs in `check.sh`).** First ARD-01a/b establishes verdict/record integrity, then ARD-02 adapts pinned local Ardia calendar/research/multitab tasks through existing `evals`. Follow with the remaining BrowserGym/WebArena-Verified Hard and Online-Mind2Web work (fixed seed, pinned judge, interleaved trials, raw traces); inspect the existing `gym_env.py`/gym driver before extending. Intentional policy refusals remain `blocked`, observed separately from completion. | [Ardia priorities](MASTER-PLAN.md#supporting-agent-improvements--follow-measured-need), `.plan/browser-decisions-2026-11.md §3/§6`, `evals/BENCHMARKS.md §4` | L, split as ARD-01/02 first |
 
 **Then S27 landed — `type_text` types, and the six hypotheses are explained rather than merely exhausted.**
 It had been the queue's oldest open row: the verb reported *"Typed N characters"* while the page observed no key

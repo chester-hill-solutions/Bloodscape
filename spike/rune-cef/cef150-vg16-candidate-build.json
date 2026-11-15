@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "batch": "VG-16 persistent-session-cookie setting candidate",
+  "status": "built-linked-tested-signed-and-live-smoke-tested",
+  "candidate": {
+    "bundle_path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/CrabRuneProbe-VG16-20261113.app",
+    "bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-vg16-20261113",
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "support_scope": "unique candidate-only support-vg16-20261113; live browser profile untouched",
+    "preference_file": "candidate support/session-cookie-preference.json"
+  },
+  "provenance": {
+    "source_sha256": "f269b04e7e235c01f941c483ca2cb68e09b5df0a85eabdfafe1a487d993f33da",
+    "app_executable_sha256": "cecf6a9aa8ca23c9c69bc6dd15368338d88fe3a071357d885c0d476855c19950",
+    "rust_build_executable_sha256": "c6304a08ffa42a18db7efd3f5a6be9fe06913ecd28040ca8c0e29921b22e5937",
+    "cef_host_dylib_sha256": "9b906e7e3fbb3c3b65f266d9d5148f5370e0db3a94042940c7aef7b4188a9834",
+    "build_provenance_sha256": "c8519856b784ad30720bf45cb8cdcea732412aec68b6a5d7cc805726d702976d"
+  },
+  "verification": {
+    "isolated_host_tests": "26 XCTest + 49 Swift Testing passed",
+    "rust_feature_build": "cargo build --features cef linked against refreshed isolated CEF 150 host",
+    "rust_feature_tests": "8 passed",
+    "repo_check": "./scripts/check.sh passed: 2,372 tests, 1 skipped",
+    "codesign": "ad-hoc; codesign --verify --deep --strict passed",
+    "production_settings_or_cef148_modified": false
+  },
+  "scope_note": "The off-after-opt-in live matrix exposed that CEF's false setting does not revoke an already persisted session-only cookie. See vg16-session-cookie-live-matrix.json; user has directed revocation while preserving durable cookies and non-cookie storage. The cleanup fix and regression are not yet implemented."
+}

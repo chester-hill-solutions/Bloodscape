@@ -1,0 +1,30 @@
+[package]
+name = "crab-cef"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "crab_cef"
+
+[features]
+default = []
+native-host = []
+
+[[bin]]
+name = "crab-cef-probe"
+path = "src/main.rs"
+
+[[bin]]
+name = "crab-cef-helper"
+path = "src/helper_main.rs"
+required-features = ["native-host"]
+
+[dependencies]
+libloading = "0.8.9"
+unicode-segmentation = "=1.13.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSAccessibility", "NSAccessibilityConstants", "NSApplication", "NSGraphicsContext", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSObject"] }

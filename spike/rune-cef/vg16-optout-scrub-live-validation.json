@@ -1,0 +1,85 @@
+{
+  "schema_version": 2,
+  "batch": "VG-16 opt-out session-cookie revocation / live isolated matrix",
+  "status": "partial",
+  "candidates": {
+    "scrub6": {
+      "bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-vg16-scrub6-persistent-20261113",
+      "note": "pre-paint-fix build; panes rendered blank but the profile's stores were inspectable",
+      "build_provenance_sha256": "5c633921cac869bd922571285f801d2d27b36849632db172d286bccfc23e5d59"
+    },
+    "scrub8": {
+      "bundle_identifier": "com.chesterhillsolutions.rune-cef-validation-vg16-scrub8-persistent-20261113",
+      "note": "same build plus the deferred-attach repaint fix; panes render",
+      "build_provenance_sha256": "94471484e94c409b467c49a5901bba86e53e9afdf82d5706311f7a3cb8f67d47"
+    },
+    "cef": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "profile_mode": "persistent",
+    "support_scope": "candidate-only support directories; live browser profile untouched"
+  },
+  "user_contract_exercised": "Preference off must revoke previously persisted session-only cookies before any persistent browser is created, while preserving durable cookies and all non-cookie site storage.",
+  "findings": {
+    "deferred_attach_never_painted": {
+      "symptom": "When the startup gate deferred attachment, both panes stayed blank white until the window was resized; the ungated path in the same bundle rendered immediately.",
+      "root_cause": "A pane attached after the window is already on screen never receives the initial display pass, so the compositor holds no frame.",
+      "fix": "After publishing the adopted native view, call CefBrowser.wasResized() and CefBrowser.invalidate() once so CEF re-evaluates geometry and repaints.",
+      "verification": "Gated launches render both panes with no resize; ungated launches still render."
+    },
+    "shutdown_hang": {
+      "symptom": "In two interactive runs the owner drained and CEF shutdown was requested, but RUNE_CEF_SHUTDOWN_COMPLETE never appeared and the process stayed alive and windowless.",
+      "controlled_runs": "12 consecutive launch/login/quit runs after the repaint fix (six gated, six ungated) all exited with RUNE_CEF_QUIT_AUDIT.",
+      "status": "open intermittent risk; not reproduced under control, not attributable to the scrub gate"
+    },
+    "session_cookie_persistence_is_flaky": {
+      "historical_report": "Two of four earlier opt-in attempts appeared to leave no session cookie in the profile Cookies table.",
+      "controlled_retest": "The row was absent in the live database before quit, appeared after RUNE_CEF_SHUTDOWN_COMPLETE following a clean Finish, and the same fresh profile rendered signed-in on two relaunches. See vg16-session-cookie-persistence-retest.json.",
+      "assessment": "The earlier failure is not reproduced with this clean-shutdown timing; the pre-quit absence was a false failure signal for these CEF stores.",
+      "status": "more fresh-profile repetitions needed; not a reproduced defect"
+    },
+    "fail_closed_path": {
+      "trigger": "A copy-packaged bundle retained the previous bundle's helper path, so CEF helpers could not rendezvous and the cookie manager never initialised.",
+      "observed": "RUNE_CEF_SESSION_COOKIE_SCRUB_FAILED reason=timeout at 20s, no browser was created, pending attaches were aborted, and CEF shut down cleanly.",
+      "status": "pass-bounded: the fail-closed gate behaves as designed when CEF cannot initialise"
+    }
+  },
+  "matrix": {
+    "default_off_empty_store": {
+      "observed": "gate opened visited=0 deleted=0, then both panes attached",
+      "result": "pass-bounded"
+    },
+    "opt_in_persisted_session_cookie": {
+      "observed": "Cookie table held rune_fixture_session (expires_utc=0, is_persistent=0) beside rune_vg16_durable; localStorage held rune_vg16_storage=keep",
+      "result": "pass-bounded: opt-in session cookie survived clean shutdown and was restored after relaunch; pre-shutdown SQLite reads may not include the session row"
+    },
+    "opt_out_deletes_only_session_cookie": {
+      "build": "scrub6",
+      "scrub_markers": {"visited_count": 2, "deleted_session_count": 1},
+      "gate_order": "RUNE_CEF_SESSION_COOKIE_SCRUB_COMPLETE precedes OWNER_ATTACHED and both RUNE_CEF_ADOPTED lines",
+      "store_after": {"session_cookie_present": false, "durable_cookie_present": true, "local_storage_marker_present": true, "server_side_fixture_session": "fixture-session-1 with one login audit entry"},
+      "result": "pass-bounded: only the session cookie was removed; durable cookie and non-cookie storage survived"
+    },
+    "opt_out_rendered_state": {
+      "build": "scrub8",
+      "scrub_markers": {"visited_count": 1, "deleted_session_count": 0},
+      "note": "No session cookie was present at startup in this attempt, so this run proves the rendered outcome rather than deletion; deletion is separately proven by the scrub6 store-level matrix.",
+      "observed": "The fixture page rendered 'Session state: signed-out. Account: Not signed in.' and the storage probe reported durable_cookie=true, local_storage=true",
+      "result": "pass-bounded for the rendered signed-out and storage-preservation outcome"
+    }
+  },
+  "case_status": "AUTH-03 and AUTH-04 remain Partial. No full case is promoted to Pass.",
+  "evidence_inputs": [
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-vg16-scrub8-20261113.log", "sha256": "701f884fcc3dd16162ca60ab87b17e03f7c3e4c09c72138dc61287390a9b6d23"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/build-provenance-vg16-scrub8-20261113.json", "sha256": "94471484e94c409b467c49a5901bba86e53e9afdf82d5706311f7a3cb8f67d47"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/matrix-2-optout-signed-out.png", "sha256": "9649d72f11946067d7508123556766edac3540df126d36098a7916fe4faa2a73"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/matrix-3-optout-storage.png", "sha256": "ddd65cae84cfe06d533455918b0eeff23f4cbb97b8153b5f46718838476beb49"},
+    {"path": "spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/.cache/cef-vg16-scrub6-20261113.log", "sha256": "b71cf117543fb0e2691b3b653288c2686df69968aacab8bf2e1170197d65eacf"}
+  ],
+  "open": [
+    "Isolated-pair scrubbing is unit-tested but has not been exercised live; only persistent mode ran.",
+    "Incognito bypass has no live check.",
+    "Two controlled fresh-profile relaunch observations succeeded after clean shutdown; additional fresh-profile repetitions are still needed before treating opt-in persistence as dependable.",
+    "Shutdown hung twice in interactive runs and did not reproduce in 12 controlled runs; a dedicated repeat loop is needed.",
+    "Crash/relaunch recovery, multi-window attach while the gate is pending, and the broader persona matrix remain untested."
+  ],
+  "cleanup": "All owned candidates were closed or force-stopped after their runs, the loopback fixture was stopped, and its private control-token logs were deleted. Production CEF 148 sources and production settings were not modified."
+}

@@ -1,12 +1,6 @@
 # crab-browser — roadmap
 
-Companion to [`ARCHITECTURE.md`](ARCHITECTURE.md) (what to build) and
-[`AGENT-SURFACE.md`](AGENT-SURFACE.md) (the agent contract). This file is the *order*.
-
-For the **executable queue** — the remaining work as ordered, gated slices, each naming the ledger row it
-deletes — see [`PIPELINE.md`](PIPELINE.md). For the **handover** — state, invariants, the complete
-inventory by area, the risks and the open decisions — see [`HANDOVER.md`](HANDOVER.md). This file is the
-narrative; those two are the work.
+**Authority update, 2026-11-14:** [MASTER-PLAN.md](MASTER-PLAN.md) is the sole active execution plan. This file is milestone history and architectural intent. Its “current,” “next three actions,” blockers and ordering are dated snapshots, not an active queue. [PIPELINE.md](PIPELINE.md) retains historical slice specifications; [HANDOVER.md](HANDOVER.md) retains subsystem reference.
 
 Field evidence gathered by an external agent driving a live build over CDP — including a measured
 CDP-exposure incident — is in [`FIELD-NOTES.md`](FIELD-NOTES.md). This file refers to it rather
@@ -24,6 +18,30 @@ An intermittent delay inside final CEF shutdown remains open in both focus modes
 next investigation are in [`.plan/cef-shutdown-latency.md`](.plan/cef-shutdown-latency.md).
 The locked Mac blocks physical interaction QA.
 Layout presets, keyboard resizing, release identity and endurance work remain later slices.
+
+## Daily-driver chrome — suggestions and the error page (2026-11-10)
+
+Two of the three "get out of the browser's way" gaps are closed:
+
+- **Omnibox suggestions** — typing in the address bar ranks the person's *own* open tabs and history
+  using the same `BrowserQuickSearch` ranking the ⌘K palette uses (`BaseKit.Omnibox.suggest` →
+  `BrowserController.omniboxSuggestions`). Arrow keys move the highlight, Enter commits it, and a tab
+  that is already open is switched to instead of duplicated. Incognito offers open tabs but never
+  durable history. The dropdown floats under the field rather than resizing the chrome
+  (`Sources/Features/OmniboxBar.swift`).
+- **Designed error page** — a failed load replaces the engine's raw display with a readable surface:
+  headline, address, a secondary engine code, Try Again, and Go Back where history exists
+  (`Sources/Features/ErrorPageView.swift`, copy/classification in `BaseKit.LoadFailureCopy`).
+
+- **Bookmarks** — a first-class store (`BaseKit.Bookmark`/`BookmarkStore`, `bookmarks.json`) distinct
+  from the Favourites tier, saved with ⌘D or the address-bar star, listed in a searchable **Bookmarks**
+  panel (`BookmarksView`), and ranked alongside tabs and history in both the omnibox and the palette
+  (`BrowserController.suggestionCandidates`). A saved link survives the tab navigating away.
+
+Tests: `OmniboxTests.testSuggest*`, `OmniboxSuggestionTests`, `LoadFailureCopyTests`,
+`BookmarkStoreTests`, `BookmarkControllerTests`.
+With the trio closed, the next open work is the agent `list_bookmarks`/`add_bookmark` tools and then
+signing A1 (blocked on the certificate + notary profile).
 
 ## Sequencing principle
 
@@ -452,9 +470,9 @@ afterwards. The suite is now **315 tests** (`grep -c "func test" Tests/BaseKitTe
 Tests/AgentSurfaceTests/*.swift`, summed — 181 in `BaseKitTests`, 134 in `AgentSurfaceTests`),
 and `scripts/check.sh` reaches `ALL GATES PASSED`.
 
-> This section records that milestone, not the current surface. What a client receives today — 60
+> This section records that milestone, not the current surface. What a client receives today — 68
 > tools, a negotiated protocol revision, capability-derived annotations, and a read-only connection
-> offered 28 of them — is stated in `AGENT-SURFACE.md` §4, "the catalogue on the wire".
+> offered the non-mutating subset — is stated in `AGENT-SURFACE.md` §4, "the catalogue on the wire".
 
 **The tool set: nine read-only tools, no page content.** `list_windows`, `list_spaces`,
 `list_tabs`, `get_tab`, `get_active_context`, `list_profiles`, `search_history`,
@@ -520,7 +538,7 @@ guidance now reads: read `agent-surface.json` (not `DevToolsActivePort`) and key
   reachable by something other than a process the user started, and that landed with M5a: a status-bar
   indicator carrying the port and the live client count, a settings panel that states the condition and
   reveals the token **once**, and a switch that ends every session and revokes the token.
-- **AppleScript parity is not started.**
+- **AppleScript parity: first slice landed** — read model + `open URL` (sdef, handlers via Sources/Features/AppleScriptBridge.swift, plist keys via scripts/bundle.sh).
 - **Playwright over CDP is now verified — by the field session.** `chromium.connectOverCDP`
   connected on the first try and drove an authenticated SPA end to end, and persistent cookies
   survived five app restarts ([`FIELD-NOTES.md`](FIELD-NOTES.md) §1); the earlier "CDP reachable

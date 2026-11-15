@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 7,
+  "document": {
+    "profiles": [
+      {
+        "id": {"rawValue":"pf_default"},
+        "storageID": "storage-default",
+        "name": "Default",
+        "isIncognito": false,
+        "isAgentProfile": false,
+        "futureProfileField": {"keep":true}
+      }
+    ],
+    "windows": [
+      {
+        "id": {"rawValue":"ws_main"},
+        "mode": "normal",
+        "activeSpaceID": {"rawValue":"sp_home"},
+        "spaces": [
+          {
+            "id": {"rawValue":"sp_home"},
+            "title": "Personal",
+            "profileID": {"rawValue":"pf_default"},
+            "theme": {"identifier":"default"},
+            "topApps": [],
+            "pinned": [],
+            "unpinned": [
+              {
+                "id": {"rawValue":"si_a"},
+                "content": {
+                  "kind": "tab",
+                  "value": {"url":"https://a.example/","isAudible":false,"futureTabField":"keep"},
+                  "futureContentField": 5
+                },
+                "isArchived": false,
+                "futureItemField": {"keep":true}
+              },
+              {
+                "id": {"rawValue":"si_b"},
+                "content": {"kind":"tab","value":{"url":"https://b.example/","isAudible":false}},
+                "isArchived": false
+              },
+              {
+                "id": {"rawValue":"si_c"},
+                "content": {"kind":"tab","value":{"url":"https://c.example/","isAudible":false}},
+                "isArchived": false
+              }
+            ],
+            "folders": [],
+            "content": [
+              {"id":{"rawValue":"pn_left"},"itemID":{"rawValue":"si_a"},"widthMode":"contain","paneHint":"keep"},
+              {"id":{"rawValue":"pn_right"},"itemID":{"rawValue":"si_b"},"widthMode":"1024"}
+            ],
+            "activePaneID": {"rawValue":"pn_left"},
+            "arrangement": "row",
+            "futureSpaceField": {"opaque":[1,2,3]}
+          },
+          {
+            "id": {"rawValue":"sp_work"},
+            "title": "Work",
+            "profileID": {"rawValue":"pf_default"},
+            "theme": {"identifier":"default"},
+            "topApps": [],
+            "pinned": [],
+            "unpinned": [
+              {"id":{"rawValue":"si_work"},"content":{"kind":"tab","value":{"url":"https://work.example/","isAudible":false}},"isArchived":false},
+              {"id":{"rawValue":"si_work_other"},"content":{"kind":"tab","value":{"url":"https://work-other.example/","isAudible":false}},"isArchived":false}
+            ],
+            "folders": [],
+            "content": [
+              {"id":{"rawValue":"pn_work"},"itemID":{"rawValue":"si_work"},"widthMode":"contain"}
+            ],
+            "activePaneID": {"rawValue":"pn_work"},
+            "arrangement": "row",
+            "futureSpaceField": {"workContext":"preserve-me"}
+          }
+        ],
+        "futureWindowField": "preserve-me"
+      },
+      {
+        "id": {"rawValue":"ws_other"},
+        "mode": "normal",
+        "activeSpaceID": {"rawValue":"sp_other"},
+        "spaces": [
+          {
+            "id": {"rawValue":"sp_other"},
+            "title": "Other window",
+            "profileID": {"rawValue":"pf_default"},
+            "theme": {"identifier":"default"},
+            "topApps": [],
+            "pinned": [],
+            "unpinned": [
+              {"id":{"rawValue":"si_remote"},"content":{"kind":"easel","value":{"title":"Remote board","revision":2}},"isArchived":false}
+            ],
+            "folders": [],
+            "content": [
+              {"id":{"rawValue":"pn_other"},"itemID":{"rawValue":"si_remote"},"widthMode":"contain"}
+            ],
+            "activePaneID": {"rawValue":"pn_other"},
+            "arrangement": "row"
+          }
+        ]
+      }
+    ],
+    "archive": [],
+    "workItems": [],
+    "retainedAgentTabIDs": [{"rawValue":"si_a"}],
+    "futureWorkspaceField": {"doNotDrop":true}
+  },
+  "futureEnvelopeField": ["also preserved"]
+}

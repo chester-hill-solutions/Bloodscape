@@ -1,543 +1,206 @@
-# Master plan — closing the evaluation gaps
+# CrabScape — canonical execution plan
 
-Status: in progress, 2026-10-29. Landed since the audit: B1 (CI), B3 (diagnostic logging), B6 (executed test-count gate), E2 (Print), E3 (Save Page as PDF), E4 (full screen re-enabled), E5 (first-run explanation), E6 (archive list), **E7 (Chrome-family bookmark/history import)**, **E8 (profiles with per-profile storage)**, **E9 (folders and space management)**, **E10 (removed unbuilt library extras)**, **E11 (close window)**, **WS-H H1–H5 (page-session model/store, per-page chat and unread bubble, agent page routing, explicit shared context, page-session lifetime)**, **WS-B B4–B5 (opt-in local crash reports, redacted diagnostics export)**, **WS-F F2–F5 decision-independent checks (bundle boundary smoke and threat-model gate)**, **E1 (shared workspace, controller per window, `cmd.newWindow`)**, **E12 (Little Window, empty unimplemented ledger)**, **A3 manifest generator and A4 verified in-app update**, **A5 install page validated locally**, **G10 sandbox-policy exercise and its signing gate**, **B2 release workflow (configured, awaiting A1)**, **WS-G S1–S14** (status sidecar, holder-naming refusal, repl lease, reclaim, `crab doctor`, `get_field`, `set_field`, `list_frames`, frame-addressed reads/actions, measured OOPIF support, full-page screenshots, measured CDP attachment and honest fallback), **WS-I I1–I3 (quoted repl values, `crab status`, read-only observer socket)**.
-Basis: code audit + runtime smoke of the 2026-10-28 tree (308 Swift files, 40,798 lines; `swift build`; 1,533 executed tests; `dist/CrabScape.app` 1.0 launched against a scratch support directory and driven through the bundled `crab` CLI).
+**Reconciled:** 2026-11-15, America/Toronto. **State:** full Swift-to-Rust replacement active; Rust/Rune browsing, disposable v7 save/restore, owned-tab agent/Find, and native permission/download lifecycle pass bounded live acceptance. Modal keyboard gaps and full product cutover remain open.
 
-**Added 2026-10-29:** the session-5 field notes add **WS-G** (agent fallback observability and page-field completeness). Its first phase (S1–S5: a visible holder, a reclaim path, and `crab doctor`) landed on 2026-10-29 and is verified live against a scratch launch; the detail, task contracts, and acceptance evidence are in [`.plan/field-notes-5.md`](.plan/field-notes-5.md). A stale client holding the socket was the one hard blocker in that session that was the browser's fault.
+This is the **only active execution plan**: current baseline, priority, dependencies, remaining work and gate exit live here. Update this document when work lands. Other plans retain task specifications, design decisions, research and historical evidence; their local queues and status snapshots do not schedule work. Stable task IDs are retained. The previous master plan is preserved in [PLAN-HISTORY.md](PLAN-HISTORY.md), including detailed release/commercial task contracts.
 
-**Added 2026-10-31:** [`FIELD-NOTES-6.md`](FIELD-NOTES-6.md) — two days of real campaign work in NGP VAN and HubSpot, again over CDP because no client attached — adds **WS-I**. Its three reachability gaps are fixed: `crab repl` carries quoted values, so `ask_user question="…"` works; `crab status [--json]` answers "is it running, and who holds it?" without taking the slot; and a second read-only socket lets `crab exec --read-only` inspect the browser while a writer owns the session. Design and stop-condition: [`.plan/read-only-client.md`](.plan/read-only-client.md).
+## Plan validation summary
 
-**Added 2026-11-02:** [`FIELD-NOTES-11.md`](FIELD-NOTES-11.md) — the same Drive/Docs job driven entirely through **one-shot `crab exec`** rather than a repl, which exposes a class of failure the repl hides: a menu opened by one call is gone before the next, so no ⋮ interaction can be completed. It also records that ⋮ → `Download` stopped downloading (export URLs work instead), that the row button is clipped until the pane is widened, that Docs bodies are canvas and unreadable as page text, and that `press_key` cannot focus a list row. Asks: menu items returned with the opening click, a `download(url)` verb that returns the path, file ids in the read surface, arbitrary `set_pane_width`, and an explicit canvas-rendered signal from text reads.
+**Verdict: Adjust.** The repository contains a working Swift browser and an isolated Rune/CEF candidate, with bounded live evidence rather than a completed migration. The active objective is to build the Rust application/agent foundation, Rune UI and approved Harbour redesign. This reconciliation uses the working tree, hash-checked receipts and explicit recorded decisions; the documentation change itself makes no product or API changes.
 
-**Added 2026-11-02:** [`FIELD-NOTES-12.md`](FIELD-NOTES-12.md) — browser-surface findings from a 57k-row, 124-table extraction. `get_element_handles` caps at 1,000 (100 ten-column rows per read, ~600 reads total); `get_page_text` caps at 32 KB with no offset; four client slots were filled by reconnecting MCP idlers, so every one-shot `crab exec` timed out; postback clicks never reach `settled`; and closing multi-thousand-row tabs live wedged the app, with agent tabs restored after a crash. Asks: a `read_table(selector, offset, limit)` verb, offset on `get_page_text`, LRU/reserved client slots, authority held for in-flight commands, bulk/ephemeral tab close, `href` passthrough on link handles, and a content-quiet signal for postbacks. The client-side workflow (persistent repl, page-URL shortcut, retries, CSV output) is recorded in the LeeFairclough repo, not here.
+**Priority decision, 2026-11-14:** the user's latest direction — “I wanna be doing the rust stuff, and the redesign and all the rune side all that” — supersedes the earlier requirement to finish all 75 browser cases before migration/redesign implementation. **Start Rust, Rune and Harbour now.** Keep the existing browser checklist, exceptions and measured gaps as acceptance requirements for replacing the current app, changing production defaults and release. They no longer block development of the isolated replacement. This is a schedule change, not a claim that the browser gate has passed.
 
-**Added 2026-11-02:** [`FIELD-NOTES-13.md`](FIELD-NOTES-13.md) — what the surface did when the MCP dropped out mid-job and the work continued through the `crab` CLI. A wedged host still reports `health: healthy` while every call times out (only a restart clears it); `crab repl` never prints results on a pipe because stdout is block-buffered when it is not a TTY; a canonical-mode PTY truncates a command at ~4 kB and quoted values cannot carry `\n`, so a 12 kB model push and a multi-line plain-text field are both undeliverable; every `crab exec` leaves a client registered until the four slots fill; and controls on a narrow pane sit at negative x, where `click` says "covered at its centre" and `click_at` rejects the coordinate. Asks: per-result flushing, slot release on exit, `@file`/length-prefixed arguments, "disabled" split from "covered" and off-viewport named as such, and a live liveness probe in `crab status`.
+**Final architecture clarified by the user, 2026-11-14:** “we want to fully off Swift to rust.” The required destination is a **Swift-free application**: Rune UI, Rust browser/application models and stores, Rust agent service/CLI, Rust CEF integration and platform lifecycle. The new Rust/Rune browsing preview runs without the Swift CEF host; the earlier Harbour/Find preview remains a Swift-host fallback. The full product migration remains open. Stop investing in a new Swift-owned UI callback bridge. Keep the existing Swift app as a behavior reference/fallback while replacing it, then remove its targets, host libraries, SwiftTerm path, packaging/CI dependency and obsolete source once replacement acceptance passes. Replacing the Swift CEF backend is now required scope, not a separate optional follow-up.
 
-This file exists to close the gaps between **a working local build** and **a product a stranger can find, install, trust, pay for, and return to**. It is the single backlog for that work. Existing documents remain the reference for engine internals, the agent contract, and the roadmap narrative; this plan does not restate them.
+### Current baseline
 
----
-
-## 1. What the audit found
-
-The core loop works: a signed development bundle launches, the agent socket serves 46 tools, and an agent can open a tab, wait for navigation, and read rendered page text. The boundary is real, not aspirational: policy rules, profile scoping, session tokens, loopback-only binding, and digest-only audit logging are implemented and tested.
-
-Everything after "the app works on this machine" is missing or unexercised. The gaps fall into five groups:
-
-| Group | Gap | Severity |
+| Area | Checked baseline | Limit |
 |---|---|---|
-| Distribution | The only built artifact is rejected by Gatekeeper; no notarized release, no download, no update feed | P0 |
-| Operability | No CI; no structured logging; no crash reporting | P0 |
-| Revenue | No purchase, license, trial, entitlement, or account code | P0 decision, P1 build |
-| Measurement | No analytics, usage events, retention signals, or activation funnel | P1 |
-| Product | ~~3 of 87 commands disabled~~ — the unimplemented ledger is empty; multi-window and Little Window landed; the Library row was removed | Closed |
-
-### 1.1 Gap register
-
-| ID | Gap | Current evidence | Blocking? |
-|---|---|---|---|
-| G1 | No shippable artifact | `spctl -a -vv dist/CrabScape.app` → `rejected`; signature origin is Apple Development, not Developer ID; `scripts/release.sh` supports signing + notarization but no notarized package exists in `dist/` | Yes |
-| G2 | Update channel unconfigured and non-installing | **Code fixed, feed hosting open:** the feed now carries `sha256` and an optional `minimumSupportedVersion`, and **Download & Install** verifies the digest, the bundle identity, the version and the Apple team before an atomic replace and relaunch. `scripts/update-feed.sh` writes the manifest. What remains is an owned HTTPS host and a notarized artifact (A1/A3); a development build with no feed still reports `.notConfigured` rather than guessing a URL. | No for the build; yes for shipping |
-| G3 | No CI | No `.github/` or equivalent; gates exist only in `scripts/check.sh` and run when a person remembers | Yes |
-| G4 | No runtime observability | Zero `os_log`/`Logger` call sites in `Sources`; no crash reporter; failures surface only in UI state or stderr | Yes |
-| G5 | No monetization | No StoreKit, Stripe, license-key, trial, or entitlement path anywhere in `Sources`; Settings has no account or purchase section (`Sources/Features/SettingsView.swift:35-47`) | Decision, then P1 |
-| G6 | No usage or retention signal | No analytics/telemetry code; no activation, session, or return-use events | P1 |
-| G7 | Command surface incomplete | **Fixed:** `CommandCatalog.unimplemented` is empty and a test asserts it. `cmd.newWindow` and `cmd.newLittleWindow` landed; `cmd.openLibrary` was removed because there is no Library content to show. | Closed |
-| G8 | Single window only | **Fixed:** `cmd.newWindow` opens a second AppKit-owned window over the shared workspace (DEC-5 shape 1), and `cmd.newLittleWindow` opens a compact throwaway `.little` window that is never persisted. Full screen targets the controller's own window. | Closed |
-| G9 | No archive or library surface | **Archive fixed:** archived tabs list, search, restore and clear. The Library row was removed with E12 rather than left disabled; there is no Easel/Note content for it to show. | Closed |
-| G10 | Release runtime policy unverified | **Partially exercised locally:** a bundle with `CrabDistribution=true` and the `release.sh` signing order (framework `Libraries/` first, helpers with the JIT entitlement, then the app) launched with the CEF sandbox on — 0 `sandbox initialization failed`, 0 V8 OOM, page text read, and `release-boundary-smoke.sh` passed under sandbox (`CEF sandbox library and app share team CGS99Q64W8`). The first attempt, signed with `bundle.sh --deep`, failed exactly as feared (`mapping process and mapped file … different Team IDs`), so the boundary smoke now refuses a distribution bundle whose sandbox library is not signed by the app's team. Signing **all four** `Libraries/` Mach-O files (not only `libcef_sandbox.dylib`) also cleared the GPU-process load failures seen in the first run; the fully signed bundle passed the boundary and install-page smokes. Still unverified on a clean Mac / notarized artifact. | P0 (with G1) |
-| G11 | Test-gate count drift (fixed) | A commented-out `@Test` was counted as a declaration, so the declared total ran one ahead of the suite. `scripts/check.sh` now reads the executed XCTest + swift-testing totals, and `scripts/test-count.sh` anchors `@Test` to the start of a line | Fixed |
-| G12 | Zero-friction install path for a stranger | The app now explains the two-profile model on a blank first run (E5), and agent setup, MCP configuration copy, and connection checks are built (`Sources/Features/AgentSetupClient.swift:5`, `Sources/Features/AgentMCPConfiguration.swift:39`). The repository still has no install or trust surface | P1 (follows G1) |
-
-Severity meaning: **P0** blocks any public release; **P1** blocks a paid or repeatable release; **P2** is product depth that can follow a first release.
-
----
-
-## 2. Decisions required before build
-
-These are product decisions, not engineering tasks. Each needs a written answer, because each one changes the work below.
-
-| ID | Decision | Options | Consequence |
-|---|---|---|---|
-| DEC-1 | Distribution channel | Developer ID direct download vs Mac App Store | Direct keeps the current CEF/sandbox arrangement and custom feed. App Store requires sandbox validation, CEF helper review, and removes the custom update path. |
-| DEC-2 | Price and packaging | Free, one-time license, or subscription; free tier limits | Determines whether G5 needs a license server, StoreKit, or a signed offline license file |
-| DEC-3 | Telemetry posture | None; opt-in crash only; opt-in crash + coarse usage | Determines G6 scope and the privacy copy. The product's trust story argues for opt-in, content-free events. |
-| DEC-4 | Update mechanism | Custom feed + manual download vs in-app download/install | The current code checks a feed and opens a URL. A real update path needs download, signature verification, install, and relaunch. |
-| DEC-5 | Multi-window semantics | **Answered 2026-10-29:** one shared workspace, one controller per window; a new window starts with an empty space in the same profile. | `WorkspaceDocument` is the single owner; `WindowRegistry` owns the controllers and AppKit windows. |
-
-Recommended defaults, to keep the plan moving: direct Developer ID distribution, one-time paid license with a free trial, opt-in crash + coarse usage, in-app update download with signature verification, and one shared workspace with one controller per window.
-
-### 2.1 Ownership
-
-The plan failed its own M0 criterion — "every decision has a written answer and an owner" — because it named dependencies but no people. The split below is the default; change a row if the role is wrong.
-
-| Work | Owner | What that owner must do |
-|---|---|---|
-| Code: B, E, F | Coding agent | Land and verify the workstream; no human gate except the decisions below |
-| A1, A2, A5 | Repo owner / release engineer | Install a Developer ID Application certificate, create a `notarytool` profile, and publish the first signed build |
-| A3, A4, A6 | Coding agent, after A1 | Publish the feed, verify signatures, implement install and rollback |
-| C1 | Repo owner | Choose the commercial model (DEC-2) |
-| C2–C5 | Coding agent, after C1 | License activation, purchase UI, one gate, refund runbook |
-| D1–D5 | Coding agent, after DEC-3 | Event schema, opt-in telemetry, funnel, retention, privacy statement |
-| DEC-1–DEC-5 | Repo owner | Answer the five decisions; the recommended defaults are above |
-
-Anything in the table without a named person is still unowned. With E6–E11 landed and DEC-5 answered, WS-E is complete; A1 remains gated on the certificate and notary profile.
-
----
-
-## 3. Workstreams and ordered backlog
-
-### WS-A — Release and distribution (P0)
-
-**Outcome:** a stranger on a clean Mac can install a notarized build and receive updates.
-
-| ID | Task | Acceptance | Depends |
-|---|---|---|---|
-| A1 | Exercise `scripts/release.sh --notarize` with a real Developer ID identity and notary profile | **Failure paths verified, success path blocked:** `--preflight` was dry-run on this machine and refused each bad input before building — missing identity, `-` (ad-hoc), the installed Apple Development identity, `v0.2` and build `0` — with the messages recorded in `SIGNING.md`. `--package`/`--notarize` still need the Developer ID certificate and notary profile, so no `dist/CrabScape-<version>.zip` exists and `spctl` still says `rejected` for the local build. | DEC-1, G10 |
-| A2 | Verify the distribution runtime policy (`CrabDistribution`, sandbox/keychain choice, CEF helper entitlements) on a clean user account or clean Mac | **Locally exercised, clean-Mac pass still open:** with `CrabDistribution=true` and the full release signing order (every Mach-O in the framework's `Libraries/`, then the framework, helpers with JIT entitlements, clients, app), the app launched with sandbox on: 0 sandbox-init failures, 0 V8 OOM, 0 GL load failures, 0 GPU exits, page text read (1301 bytes). It passed the full boundary smoke, and `install-page-smoke.sh` passed twice against the same distribution bundle — first run, doctor, capabilities, the page loop, the named holder, reclaim and quit. The earlier GPU failure was an incomplete-signing artifact in the test, not the product. A clean user account is still required for the acceptance above. | A1 |
-| A3 | Publish an HTTPS update feed and a release manifest | **Manifest and check half done:** `scripts/update-feed.sh` writes `version`, `downloadURL`, `sha256`, `notes` and `minimumSupportedVersion`, validates HTTPS and the digest, and `CRAB_UPDATE_FEED_URL` is injected by `release.sh`/`bundle.sh`. **Verified live over HTTPS** with a bundle built against a public JSON endpoint: `CRAB_UPDATE_CHECK_SMOKE=1` printed `UPDATE-CHECK status=Version 9.9.9 is available. version=9.9.9`, so the panel reports the feed rather than `.notConfigured`. **Open:** an owned HTTPS host and a published feed for the real archive, which needs A1's credentials. | A1, DEC-4 |
-| A4 | Implement update download + verification + install | **Done locally, to the recommended DEC-4 default:** the downloader refuses a non-HTTPS URL or redirect, a missing digest, an oversized archive and a digest mismatch; the installer unpacks with `ditto`, requires exactly one `.app`, this bundle identifier, a newer version, and a signature satisfying `identifier … and anchor apple generic and certificate leaf[subject.OU] = <team>`, then replaces the bundle atomically and relaunches with `open -n`. A feed without a digest still only offers the download page. Tests: `BrowserUpdateInstallTests`. **Verified live:** a 1.0 bundle installed a signed 1.0.1 archive in place (`UPDATE-STAGE version=1.0.1 team=CGS99Q64W8`, then `UPDATE-INSTALLED`), the installed signature still verified and no staging files survived; an ad-hoc 1.0.2 archive was refused (`signature is not valid`) with 1.0.1 still installed; a real HTTPS download with a wrong digest was refused (`does not match the published digest`), and a real HTTPS download whose bytes matched the published digest was accepted (`DOWNLOAD-ACCEPTED bytes=5 sha256=2cf24dba…`). With the relaunch step enabled, the old process quit and a new instance of the replaced bundle came up (`agent-status.json` host pid `36006`, started after the old one exited) with the on-disk version at 1.0.1. The Developer ID/notarized pass remains A1. | A3, DEC-4 |
-| A5 | Publish install and first-run instructions for a stranger | **Drafted and validated against a local release build:** [`INSTALL.md`](INSTALL.md) covers the source build and the release path, the Gatekeeper difference between a development and a notarized build, first run and the two profiles, connecting one agent (a bundled-CLI act loop with no client at all, then the Claude Desktop/Cursor/Codex config), updates, troubleshooting including `crab doctor` exit codes, and uninstall. Every command in it was run against `dist/CrabScape-Install.app` on macOS 14.5: `doctor` reported a healthy pid/socket/mode-0600 status, `capabilities` reported 50 tools, `open_tab` → `list_tabs` → `wait_for_navigation` → `get_page_text` returned the example.com text, and a fresh support directory held the `Personal`/`Agent` spaces with no `settings.json`. The troubleshooting section was exercised too: `doctor` returned `0` healthy, `1` with no browser, `2` naming a live `crab repl` holder, and `3` with the status file removed; `doctor --reclaim --yes` freed the slot and the next `exec capabilities` succeeded. The whole walk is now a gate, `scripts/install-page-smoke.sh`, which passes against a fresh release bundle. **Open:** the published-artifact half needs A1, so a stranger cannot yet download it. | A1, A2 |
-| A6 | Add a rollback path | **Done at the feed level:** the app refuses a downgrade by design (a served old-but-validly-signed release must not walk someone back to a known vulnerability), `minimumSupportedVersion` marks an update as required without hiding its button, and the runbook in `SIGNING.md` covers supersede, force, and withdraw-before-fix. **Open:** an actual supersession needs a published feed (A3). | A3 |
-
-**Out of scope:** App Store packaging unless DEC-1 selects it; auto-update without user action.
-
-**Landed 2026-10-29 (A3 manifest half, A4):** the feed schema gained `sha256` and
-`minimumSupportedVersion`; `scripts/update-feed.sh` writes and self-checks the manifest;
-`BrowserUpdateInstall.swift` downloads over HTTPS with redirect refusal, streams the digest, caps the
-size, unpacks with `ditto`, checks one app / identifier / newer version / Apple team, replaces the
-bundle with `replaceItemAt` and relaunches with `open -n`. **Measured:** a 1.0 debug bundle installed
-a signed 1.0.1 archive in place and its signature still verified; an ad-hoc 1.0.2 archive was refused
-with the old version intact; a real HTTPS download with a wrong digest was refused. A build below the feed's
-`minimumSupportedVersion` is still offered the release and marked **required** in the panel — the
-first implementation threw instead, which told the person to update with no button to do it. The
-remaining A3 work is a hosted feed and a Developer ID artifact, both gated on A1.
-
-### WS-B — Operability baseline (P0)
-
-**Outcome:** regressions are caught before release, and failures are diagnosable after release.
-
-| ID | Task | Acceptance | Depends |
-|---|---|---|---|
-| B1 | Add CI that runs `scripts/check.sh` on every push and pull request | A failing test, seam violation, or ambush fixture fails the pipeline; green run is required to merge | None |
-| B2 | Add the release pipeline to CI (manual dispatch, signed artifacts) | **Configured, not yet exercised:** `.github/workflows/release.yml` runs on a `v*` tag or manual dispatch, imports the Developer ID certificate into a temporary keychain, stores notary credentials, runs `release.sh --notarize`, re-checks `spctl`/`stapler`/`codesign`, and uploads the zip, manifest and notarization result. It cannot be called done until a green run exists, which needs the A1 secrets. | A1 |
-| B3 | Add structured logging behind one facade (`Logger`/`os_log` categories), no page text or URLs by default | Logs cover launch, engine lifecycle, agent session lifecycle, policy denials, workspace save/recovery, and update flow; a test asserts page-derived fields are absent | None |
-| B4 | Add opt-in crash reporting with symbolication | **Done locally, opt-in:** the next launch reads the OS `.ips` report and keeps only app version, build, OS, exception/signal and the faulting thread's symbolized frames. Nothing is uploaded; remote delivery remains DEC-3. Tests: `CrashReportTests`. |
-| B5 | Add a diagnostics export for support | **Done:** `Export Diagnostics…` writes a zip with versions, redacted settings (counts/booleans only), recent `os_log` lines, agent-session summary and local crash reports. Tests: `DiagnosticsExportTests`. |
-| B6 | Reconcile the test-count gate with executed tests | The gate reads the executed count or the declared count matches execution; the mismatch is impossible to reintroduce | G11 |
-
-**Out of scope:** hosted log aggregation unless DEC-3 selects it; performance tracing.
-
-### WS-C — Monetization and entitlement (P0 decision, P1 build)
-
-**Outcome:** a person can buy, activate, and restore the product without a support ticket.
-
-| ID | Task | Acceptance | Depends |
-|---|---|---|---|
-| C1 | Pick the commercial model and write it down (DEC-2) | A one-page decision records price, trial, limits, refunds, and what is gated | None |
-| C2 | Implement license activation, storage, and offline validation | A valid license unlocks the paid surface after relaunch and offline; an expired or tampered license fails closed with an actionable message | C1, DEC-2 |
-| C3 | Add purchase and restore UI in Settings | Settings shows plan, activation state, purchase, restore, and deactivation; no dead ends | C2 |
-| C4 | Gate the paid surface at a single point | One entitlement check drives the gate; tests prove every gated path is closed without a license and open with one | C2 |
-| C5 | Add refund/chargeback handling and support runbook | A revoked license fails closed; the runbook names the operator action | C2 |
-
-**Constraint:** do not gate the browser's core browsing or the agent safety boundary. Gate product capability (for example, concurrent agent sessions, work review retention, or multi-window), not security.
-
-### WS-D — Measurement and retention (P1)
-
-**Outcome:** the team can answer "do people install, activate, use the agent loop, and come back?" without collecting page content.
-
-| ID | Task | Acceptance | Depends |
-|---|---|---|---|
-| D1 | Define the event schema (install, first launch, agent connected, first tool call, first shared tab, first work review, second-day return, update applied) | Schema is documented and reviewed; every event has a purpose | DEC-3 |
-| D2 | Implement opt-in, content-free telemetry with a local buffer and a kill switch | Events contain no URLs, titles, page text, or search queries; disabling telemetry stops collection and delivery; a test asserts forbidden fields never encode | DEC-3 |
-| D3 | Add an activation funnel dashboard or query | The funnel shows install → agent connected → first successful tool call → first review | D2 |
-| D4 | Add retention and crash-free-session reporting | Weekly cohorts and crash-free rate are visible with a documented definition | B4, D2 |
-| D5 | Publish a privacy statement that matches the schema | The statement lists every field collected, retention, and the opt-out | D2 |
-
-**Out of scope:** session replay, page-content analytics, advertising identifiers.
-
-### WS-E — Product completeness (P1/P2)
-
-**Outcome:** the app behaves like a browser a person can live in, not a single-window demo.
-
-#### P1 — must land before a paid release
-
-| ID | Task | Acceptance | Depends |
-|---|---|---|---|
-| E1 | Implement `cmd.newWindow` with the window ownership model chosen in DEC-5 | **Done (DEC-5 shape 1):** one shared `WorkspaceDocument`, one `BrowserController` per window, AppKit-owned windows. A new window gets an empty space in the same profile **and its own agent space**; each window keeps its own active space/pane; both persist and restore; `list_windows` reports both; closing one leaves the other. The agent seams (`actionPerformer`, `pageReader`, `pageActor`, `navigationObserver`, `tabObserver`) are the **registry**, resolving item → window → controller, so a read or action on a tab in the non-key window reaches the controller that owns it; one shared `AgentActivityModel` makes the session visible to that controller; every window reports events through the registry. Closing a window with a live browser no longer crashes: the registry owns the `NSWindow` and sets `isReleasedWhenClosed = false`, so AppKit does not double-release it during CEF view teardown (measured `EXC_BAD_ACCESS` before, clean red-button close and last-window quit after). The agent menu bar is a projection of the registry — the label reads the shared `AgentActivityModel` and every action resolves to the live key controller — so closing the first window leaves it working. `HistoryStore`, `DownloadStore` and `BrowserSettings` are each owned by one shared observable box (`SharedHistory`, `SharedDownloads`, `SharedSettings`), so a visit, download or setting changed in one window is the one the other sees; the blocklist is compiled once by the settings box. Tests: `WindowRegistryTests`. The notarized-artifact pass remains A1. | DEC-5, G8 |
-| E2 | Implement Print via CEF's print path | Print opens the system panel; cancel leaves the page unchanged; a test covers the command's enabled state | None |
-| E3 | Implement Save Page As | Save writes the page (format chosen by the command) to the chosen location; failure produces a visible error, not a silent no-op | None |
-| E4 | Fix the full-screen window-count bug and re-enable `cmd.toggleFullScreen` | Done: entering and leaving full screen keeps one window and one controller; `FullScreenSmoke` reports `1/1/1` with the same window visible; `FullScreenGuard` is deleted | G8 |
-| E5 | Make first-run state explicit | Done: a blank workspace with no history shows an inline card naming Personal and Agent; `Set up an agent` opens the section's setup; dismissal persists in settings. | G12 |
-
-**Landed 2026-10-28/29:** E2 (`Print…`, ⌘P), E3 (`Save Page as PDF…`, ⌘S), E4 (`Toggle Full Screen`, ⌃⌘F), E5 (first-run explanation), and E6 (archive list). Print and PDF are recorded against the fake tab; full screen is bound to the controller's `hostWindow` instead of `NSApp.keyWindow`, and the live `FullScreenSmoke` reports `before/during/after = 1/1/1` with the same window visible. The first-run card is state-driven and its dismissal is persisted in `settings.hasSeenWelcome`; the archive overlay lists, searches, restores, and clears closed tabs, with clear behind a confirmation.
-
-#### P2 — after the first release
-
-| ID | Task | Acceptance |
-|---|---|---|
-| E6 | Archive and library view (`cmd.viewArchive`, `cmd.clearArchive`) | **Done:** archived tabs are listable, searchable, restorable, and clearable. `cmd.openLibrary` was removed with E12 — there is no Library content to show. |
-| E7 | Import from another browser (`cmd.importFromBrowser`) | **Done:** Chrome/Chromium/Brave/Edge bookmarks + history, a dry-run preview with duplicate counts, and an apply path that only adds new URLs. Tests: `BrowserImportTests`, `BrowserImportApplyTests`. |
-| E8 | Profiles (`cmd.newProfile`, `cmd.changeProfile`) | **Done:** create/switch profiles; each new profile has a stable `storageID` and its own engine request context; switching selects a space in that profile rather than relabelling the current one. Tests: `ProfileSwitchingTests`, `alignProfiles` storage-identity test. |
-| E9 | Folders and space management (`cmd.newFolder`, `cmd.manageSpaces`, `cmd.renameSpace`, `cmd.collapseAllFolders`, `cmd.expandAllFolders`) | **Done:** folders group existing tier items without duplicating them; collapse/expand and folder membership persist; spaces can be renamed and reordered; tests in `SidebarFolderTests` and `SidebarOrganisationTests`. |
-| E10 | Library extras (`cmd.newBoost`, `cmd.boostGallery`, `cmd.viewBoosts`, `cmd.newNote`, `cmd.newEasel`, `cmd.editSpaceTheme`) | **Done by removal:** no boost model/editor/gallery and no note/easel editor exist, so all six entries left the catalogue and the roadmap. `CommandRegistryTests` proves they are absent from menus, palette and the unimplemented ledger. |
-| E11 | `cmd.closeWindow` | **Done:** closes only the controller’s window; with another window it archives that window’s tabs and leaves the rest running; as the last window it asks the app to quit rather than stranding a windowless app. Tests: `WindowCloseTests`. |
-| E12 | `cmd.newLittleWindow` and an empty unimplemented ledger | **Done:** ⌥⌘N opens a `.little` window — one space in the current profile, 520×680, sidebar hidden, no agent space. It is never written to the workspace and never restored, so a peek cannot become a surprise window at launch; closing it archives its tab. `cmd.openLibrary` was removed (no Library content exists), leaving `CommandCatalog.unimplemented` empty with a test that keeps it honest. Tests: `WindowRegistryTests` (compact size, persistence, close), `CommandRegistryTests`. **Verified live** on a debug bundle: `LITTLE-WINDOW mode=little size=520x680 sidebar=false windows=2`; System Events reported the frame as 520×708 beside the normal 1280×828; `list_windows` showed both while `workspace.json` held only the normal window; closing the little window left the app running with one window; a relaunch restored only the normal one. |
-
-**Rule:** every command in `CommandCatalog.unimplemented` must either have an owner and a milestone here, or be removed. A permanent "not built yet" menu item is debt. **The ledger is now empty**, and `testUnimplementedLedgerIsEmpty` fails if a new entry is added without this plan naming it.
-
-### WS-F — Security and trust for strangers (P0/P1)
-
-**Outcome:** the safety properties the code already enforces are verified on the artifact a stranger installs, not only in tests.
-
-| ID | Task | Acceptance | Depends |
-|---|---|---|---|
-| F1 | Decide and document sandbox posture (DEC-1) | The release artifact's entitlements and runtime policy match the decision; the decision records why | DEC-1 |
-| F2 | Verify the agent boundary on the release artifact | **Decision-independent checks done on the bundle:** `scripts/release-boundary-smoke.sh` proves tier-2 and CDP off by default, the listener is loopback-only, tokenless/bad-token HTTP is 401, and `file:` navigation is refused. It now also refuses a `CrabDistribution` bundle whose `libcef_sandbox.dylib` is not signed by the app's team (the failure that stops the renderer sandbox), and the full smoke passes on a locally sandboxed bundle. The same script runs again on the signed candidate and the stapled artifact; a notarized run still needs A1. | A1 |
-| F3 | Verify per-profile isolation end to end | **Partial, decision-independent:** the boundary smoke proves an agent session is refused a personal-profile tab; explicit sharing and disconnect expiry are covered by `CooperationAuthorityTests`. The full notarized-artifact pass remains A1. | A1 |
-| F4 | Verify audit and token properties | **Decision-independent checks done:** the boundary smoke proves the audit holds digests and no page text/URL, and the bearer token is absent from discovery, status and audit; session caps/rate limits are covered by `AgentHTTPBoundaryTests`. The notarized-artifact pass remains A1. | A1, B3 |
-| F5 | Add a threat-model review gate to releases | **Done:** `RELEASE-THREAT-MODEL.md` plus `scripts/release-threat-review.sh` fail on a new tool, entitlement, route, network-capable source file or persisted product file until the review names it. It runs in `check.sh` and in `release.sh` preflight. | A1 |
-
-### WS-G — Agent fallback and page-field completeness (P0/P1)
-
-**Outcome:** a client can find out who holds the agent socket and reclaim it; an agent can read and
-write a form field (including a hidden model field) and read inside a frame without leaving the
-surface; a screenshot can show the whole document; and when someone drives the browser over CDP, the
-person and the agent are both told that the actions are unmediated and unaudited.
-
-Basis: [`FIELD-NOTES-5.md`](FIELD-NOTES-5.md); detail in [`.plan/field-notes-5.md`](.plan/field-notes-5.md).
-This is the first workstream aimed at the *agent's* legibility rather than the product's distribution
-or completeness. It is ordered so the socket blocker is removed before any new page authority is added.
-
-| ID | Task | Acceptance | Depends |
-|---|---|---|---|
-| S1 | Publish `agent-status.json` with host, listener, stdio holder (peer pid/executable/start), HTTP sessions, CDP state; update on accept/initialize/disconnect | Status round-trips with and without a client; missing file reads as `status_unavailable`, not "no client"; mode `0600`; peer identity is kernel-reported | None |
-| S2 | Make the single-client refusal name the holder: client name, pid, executable, connect age, last request, socket path | A second `crab exec` against a live `crab repl` names the holder on the first attempt; an older build still gets today's message | S1 |
-| S3 | Give `crab repl` a lease and stdin liveness: refuse a FIFO with no writer, exit on EOF, idle timeout (default 60 min) | FIFO-with-no-writer refuses before connecting; a 2-second test timeout frees the slot; `crab-mcp` is exempt | None |
-| S4 | Add explicit reclaim: `crab doctor --reclaim [--yes]` | Kills only a confirmed `crab`/`crab-mcp` holder, never the browser; the next `crab exec` succeeds; a non-`crab` pid is untouched | S1, S2 |
-| S5 | Add `crab doctor [--json]` that reads discovery + status without taking the slot | Four states (no app, app/no client, app/repl, app/repl+CDP) produce correct reports and exit codes `0/1/2/3`; `crab exec` immediately after doctor succeeds | S1 |
-| S6 | Add `get_field` (`read:page`): one field's value, type, length, truncation, checked/selected; refuse password and file inputs; exact-one-match | 15 KB hidden textarea returns exact bytes; truncation reports full length; ambiguous selector names the count; password refused | None |
-| S7 | Add `set_field` (`act:page`): write value, dispatch `input`/`change`, read back and report `verified`; audit selector + SHA-256 of value, never the value | Round-trip through `get_field` is byte-identical; listeners fire once per event type; a page that rewrites the field yields `verified: false`; audit contains digest, not value | S6 |
-| S8 | Add `list_frames` (`read:page`): id, parent, name, url, `is_main`, `is_same_origin_as_top` | Same-origin and cross-origin iframe fixture lists all documents with correct parentage; navigation replaces the id | None |
-| S9 | Add optional `frame_id` to page reads and field verbs; handle records carry their frame; `noSuchFrame` on stale ids; omit = top frame | Frame text differs from top text; frame handle clicks arrive in the frame; omitting `frame_id` is byte-identical to today; frame `click_at`/`screenshot` are explicitly deferred | S8 |
-| S10 | Measure whether a cross-origin OOPIF appears in CEF's frame tree and is script-reachable; freeze frame/handle identity if it passes; document the limit if it fails | A written pass/fail against the pinned CEF; tests assert only what was observed; `AGENT-SURFACE.md` does not overclaim | S8, S9 |
-| S11 | Add `full_page` to `screenshot`: metrics override from layout metrics, restore in `defer`, clamp height, report `page_height`/`captured_height`/`is_truncated` | A 3× viewport fixture returns taller; default unchanged; 30 000 px fixture is clamped and marked; override cleared after success and timeout | None |
-| S12 | Measure CDP attachment detection (CEF observer or loopback TCP table); `detection: unavailable` is a valid answer | A connected client is seen within 10 s, or the state is `unavailable`; no guess and no all-clear | None |
-| S13 | Surface the honest fallback: person-facing warning states (CDP on, client attached, MCP also connected, detection unavailable) and `capabilities.unmediated_devtools` for agents | Four states produce four correct strings; warning is not permanently dismissible; `audited: false` whenever CDP is on; no false "none attached" | S1, S12 |
-| S14 | Update contracts and gates in the same change: `AGENT-SURFACE.md`, README document table, `ToolCatalogTests`, `PolicyEngineTests`, `AgentVerbSurfaceTests`, `AuditLogTests`, discovery/CLI/page tests, and a VAN-shaped surface-only fixture | `./scripts/check.sh` passes with the updated executed count; create/read/write/verify/delete completes without CDP except S10's measured case | All |
-
-**Landed 2026-10-29 (S1–S14):** `agent-status.json` is written `0600` and atomically, with the host pid/start, listener socket/mode/inode, the stdio holder (kernel-reported peer pid/executable/start, connect time, last request, capabilities, read-only), HTTP sessions, and CDP state. A second `crab` names the holder on the first attempt; an older build keeps the generic message. `crab repl` has a 60-minute default lease (`--idle-timeout`, `--no-idle-timeout`), refuses a FIFO with no writer before connecting, and exits on EOF. `crab doctor [--json]` reads both files without connecting and returns `0/1/2/3`; `crab doctor --reclaim [--yes]` signals only a confirmed `crab`/`crab-mcp` holder. `get_field` reads exactly one field (including a hidden 15 KB model) with password/file refusal and honest truncation; `set_field` writes it, dispatches `input`/`change`, and reports `verified` from the DOM read-back. `list_frames` enumerates the tree; the page reads, `wait_for_selector`, `get_field` and `set_field` accept `frame_id`; handles carry their frame and clicks add the measured parent-chain offset. **OOPIF measured on the pinned CEF: a cross-origin iframe appears in `get_frame_identifiers`, is script-reachable, and its field read/write and handle click all work.** `screenshot` accepts `full_page`; it measures the document, overrides the device metrics, captures, and restores the override in every exit path, reporting `page_height`, `captured_height` and `is_truncated` (clamped at 16 000 CSS px). The audit record carries the selector and a SHA-256 of the value, never the value. CDP attachment is measured from the kernel TCP table (0/1/0 across a client connect/disconnect); the Agent section states the four unmediated states and `capabilities.unmediated_devtools` carries `audited: false` whenever CDP is on. Verified live against a scratch bundle: healthy `0`, held `2`, reclaim frees the slot, the next `crab exec` succeeds, and the cross-origin frame probe passes, and the VAN-shaped surface-only fixture completes create/read/write/verify/delete without CDP. `./scripts/check.sh` passes with 1,680 executed tests (787 XCTest + 893 swift-testing).
-
-**Out of scope:** a generic `execute_javascript`; CDP enablement by default; auditing CDP actions;
-`set_field` on `contenteditable` in v1; frame screenshots; a host-side TTL for `crab-mcp`.
-
-### WS-H — Per-page sessions and shared context (P1)
-
-**Outcome:** each page has its own durable chat thread, and context from another page is shared
-explicitly through the browser — not inferred from what an agent happened to read, and not lost when
-a one-shot transport disconnects.
-
-Basis and detail: [`.plan/page-sessions.md`](.plan/page-sessions.md). The model is a `PageSession`
-(`ps_…`) bound to a tab, distinct from the transport session (`as_…`). P1–P5 are ordered so the
-store and routing exist before the UI, and the reclaim-policy change (page-session tabs persist across
-a transport disconnect) is last and explicit. Open decisions: DEC-6 (new tab starts a chat?), DEC-7
-(question with no attached transport), DEC-8 (thread survives navigation).
-
-| ID | Task | Acceptance |
-|---|---|---|
-| H1 | `PageSession` model + store migration | **Done:** `PageSession`, `SharedPageContext`, `PageSessionStore` and `PageSessionRouter`; old conversation records decode without page metadata; private sessions and private shares never persist; routing tests prove one page per transport and tab-mismatch refusal. Tests: `PageSessionTests`. |
-| H2 | Per-page chat panel and unread bubble | **Done:** selecting a tab activates its page session's conversation, so the existing Agent work panel is the page's thread; a bubble shows unread answers per tab and opens that page's chat. Tests: `PageChatTests` (two tabs, separate threads, per-page unread). |
-| H3 | Agent page-session routing | **Done:** `select_page_session` binds a transport by `ps_`/`si_`/`tb_` id, or by an addressed `pt_` request for excerpt-only chat without browser access; `get_person_turns` and `answer_turn` refuse `noPageSession` and see only that page's conversation; a turn from another page is `wrongConversation`; `ask_user` is tagged with the served page and `submit_work` defaults to its tab. Tests: `PageSessionRoutingTests`, `PageSessionTransportTests`. |
-| H4 | Explicit share/remove context | **Done:** the panel shares the active page's rendered text into the chat and lists shared snapshots; a navigation marks them stale; removal is explicit; the audit records the action and ids, never the text. Tests: `PageContextShareTests`, `PageContextAuditTests`. |
-| H5 | Page-session reclaim policy | **Done:** a transport disconnect detaches its page sessions and drops its tab attribution without closing anything; a later session reads the same tab; a person close still archives; an explicit page-session close remains `agentReclaimTabs`. Tests: `PageSessionLifetimeTests`. |
-
-### WS-I — Field-session reachability (P1)
-
-**Outcome:** an agent that holds the single client slot can still ask the person a natural question
-and check whether the browser is alive — without ending the session it is diagnosing.
-
-Basis: [`FIELD-NOTES-6.md`](FIELD-NOTES-6.md); detail in [`.plan/field-notes-6.md`](.plan/field-notes-6.md).
-Session 6 repeated session 5's N1/N2/N3/N4/N5 with a second day of evidence, which is the argument
-for fixing them rather than annotating them again.
-
-| ID | Task | Acceptance |
-|---|---|---|
-| I1 | Let `crab repl` carry quoted values | **Done:** `CLIArguments.tokenize` accepts single/double quotes, escapes and empty quoted values; the repl uses it and `replHelp` shows `ask_user question="…"`. Tests: `CLIArgumentsTests`. Live: `search_history query="hello world"` returned `"query" : "hello world"` instead of `Argument 'is' is not key=value`. |
-| I2 | Add `crab status [--json]` | **Done:** one screen with health, browser pid/start age, socket path/mode, holder name/pid, CDP address/port, and a repair line only when unhealthy. Reads the same files as `doctor`, never opens the socket, same `0/1/2/3` exit codes. Tests: `AgentStatusTests`. |
-| I3 | A read-only second client | **Done:** the host binds `agent.sock.read` beside the writer (published as `readOnlySocketPath`, mode `0600`, one observer), with a session fixed at accept to `SessionGrant.observer` (`read:sidebar` + `read:page`, none of the mutating set). `crab exec --read-only` and `crab repl --read-only` attach there; `crab status` names it as `reader:`. The writer's accept path and one-writer rule are unchanged, and an observer never merges person approvals. `PolicyEngineTests` proves every mutating tool is denied before dispatch; live on a scratch bundle a reader ran `list_tabs` while a writer repl held the slot, `open_tab` was denied with `needs 'act:tabs(own)'`, status named both, a reader alone reported healthy (`doctor` 0), and killing the writer left the reader working. Gate: `scripts/read-only-smoke.sh`. Design and stop-condition: [`.plan/read-only-client.md`](.plan/read-only-client.md). |
-| I4 | Site account identity in `get_active_context` | **Deferred:** "which portal is this tab?" is site-specific, and a guessed identity is worse than none (acting in the wrong ad account). Needs a declared provider or page-declared marker, not a heuristic. |
-| I5 | Make the built frame/full-page verbs discoverable | **Done by evidence:** `frame-smoke.sh` and `fullpage-smoke.sh` pass on the current bundle (3 frames with correct parentage and a cross-origin field write; 2100 px captured at 2121, 30 000 px clamped to 16 000 and marked truncated). Session 6's N2/N6 were an older bundle, not a missing verb. |
-
----
-
-## 4. Sequence
-
-```
-DEC-1–DEC-5 decisions
-      │
-      ├─► WS-A: A1 → A2 → A3 → A4 → A5/A6
-      │
-      ├─► WS-B: B1 → B3 → B4 → B5 → B6 → B2
-      │
-      ├─► WS-C: C1 → C2 → C3 → C4 → C5
-      │
-      └─► WS-D: D1 → D2 → D3 → D4 → D5        (needs B4; no dependency on A)
-                                    │
-WS-E: E1 after DEC-5 and A1 (it changes the release surface); E2–E6 landed; E7–E11 after first release
-WS-F: F1–F5 run alongside A1–A4; F2–F4 are release gates
-WS-I: I1–I2 landed with session 6; I3 is a design and I4 is deferred (no release dependency).
-WS-G: S1–S5 first (the socket blocker and doctor belong with M1 operability);
-      S6–S11 alongside M3 (surface completeness, no release dependency);
-      S12–S14 before any release that documents CDP (honesty about the fallback)
-```
-
-### Milestones
-
-| Milestone | Contents | Exit criterion |
-|---|---|---|
-| M0 — Decisions | DEC-1–DEC-5, C1, F1 | Every decision has a written answer and an owner |
-| M1 — Shippable | A1, A2, B1, B3, F1–F4 | A notarized app installs and runs on a clean Mac; CI enforces the gates; logs and boundary checks are present |
-| M2 — Updatable | A3, A4, A5, A6, B2 | An installed copy detects, verifies, and applies an update |
-| M3 — Sellable | C2–C5, E1–E5 | A stranger can buy, activate, use two windows, print, and save; Settings has no dead purchase path |
-| M4 — Measurable | B4, B5, D1–D5 | Activation and retention are visible, and the privacy statement matches the payload |
-| M5 — Complete | E6–E12, B6 | No unowned disabled commands; archive/import are built and the Library row is deleted |
-
-**First release gate:** M1 + M2 + M3. M4 and M5 can follow the first paying release, but M4 should precede any paid marketing push.
-
----
-
-## 5. Verification
-
-The plan is done when these can be run by someone who did not write the code. Each is a release-gate command, not a checklist item.
-
-| Check | Command / evidence | Pass condition |
-|---|---|---|
-| Build and gates | `./scripts/check.sh` | Seam, ambush fixtures, build, tests all pass |
-| Local acceptance | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/local-smoke.sh` | Doctor states, field verbs, VAN surface, frames, full page, install page, read-only observer, CDP honesty and the release boundary all pass against one bundle |
-| Test suite | `swift test` | 0 failures; executed count matches the gate's number |
-| Notarization | `scripts/release.sh --notarize` with real credentials | `spctl` accepted; stapler valid |
-| Clean install | Fresh user account or clean Mac | Launch, render, agent connect, quit |
-| Install page | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/install-page-smoke.sh` | Prints `INSTALL PAGE PASSED`: a fresh workspace has Default/Agent and no settings.json, `doctor` is healthy (0), `capabilities` lists 55 tools, `open_tab` → `wait_for_navigation` → `get_page_text` returns the page, a repl attaches and a second `exec` works alongside it, `doctor` reports `clients: 1/4`, reclaim frees the slot, and the app quits |
-| Two-window close | `CRAB_NEW_WINDOW=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`, red-button close one window, then the other | The first close leaves the app and the other window running; the menu-bar extra still opens and its Pause/Resume action reaches the surviving controller (`crab exec get_cooperation`); the last close quits with exit `0`; a tab in the surviving window still reads over the agent surface |
-| Shared stores | `CRAB_SHARED_STORES_SMOKE=1 dist/CrabScape-MultiWindow.app/Contents/MacOS/CrabApp`; `swift test --filter WindowRegistryTests` | The smoke prints `SHARED-STORES … shared=true`; the tests prove a visit and a download recorded in the second window are read from the first |
-| Little Window | ⌥⌘N in a running build, then quit and relaunch | A 520×680 window opens with no sidebar; the peek is gone after relaunch while normal windows return; closing it archives its tab and leaves the other window running |
-| Update | `scripts/update-feed.sh`, then `CRAB_UPDATE_CHECK_SMOKE=1` on a bundle built with `CRAB_UPDATE_FEED_URL=…`; `swift test --filter "BrowserUpdateInstallTests|UpdateStatusTests"` | `UPDATE-CHECK status=…` names the feed's version (or says required when below its floor); a newer version downloads, verifies and installs; a tampered digest or ad-hoc signature is refused with a visible message and the old app stays installed |
-| Boundary | `swift test --filter PolicyEngine`, plus a live no-token request to the tier-2 listener and a file-navigation attempt | Defaults off; token required; denials are explicit; no cross-profile read |
-| Socket reclaim | Attach `crab repl`, run `crab doctor` and `crab exec capabilities`; reclaim with `crab doctor --reclaim`; with two clients try `--reclaim` (must refuse) and `--all` | Doctor lists clients without taking a slot; the second exec succeeds alongside the first; reclaim of one frees it; with several, a bare `--reclaim` names the clients and refuses, `--all` frees them; a non-`crab` pid is untouched |
-| Read-only observer | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/read-only-smoke.sh` | Prints `READ-ONLY OBSERVER PASSED`: the read socket is published at mode `0600`, a reader lists tabs with no writer and while a writer repl holds the slot, `open_tab` on the reader is denied for `act:tabs(own)`, `status` names both, a reader alone is healthy (`doctor` 0), and the read socket still works after the writer is killed |
-| Field verbs | VAN-shaped fixture with a hidden 15 KB textarea and an AngularJS-style listener; inspect the audit file | `set_field` round-trips byte-identically; listeners fire once; `verified` is honest; audit has selector + SHA-256, not the value |
-| Rows, selects, coordinates | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/field-notes-9-10-smoke.sh` | Three plain-text rows are addressable by scope with tag/id/name; the interactive read is unchanged; a passage handle clicks the row the page saw; an invalid scope is refused as invalid CSS; an unmatched select value is refused with the selection intact; a matching value verifies; the viewport capture's CSS area matches the image and a converted screenshot point clicks the intended row at 1.2× zoom; a full-page capture reports the document's CSS size, clamp and image bound |
-| Downloads (ordinary path) | `CRAB_BUNDLE=dist/CrabScape-Download.app ./scripts/download-smoke.sh` (debug bundle; see the script header) | A person-profile `Content-Disposition` attachment and a blob `download="photo.jpg"` both land under their chosen names, complete, with no Chromium temp dotfile sibling |
-| Native surfaces | `CRAB_BUNDLE=dist/CrabScape.app ./scripts/native-surfaces-smoke.sh` | A page-triggered file chooser and an HTTP auth challenge appear in `get_surfaces` as blocking person-owned rows, refuse page work with their own ID, and `cancel_surface` unblocks the page without choosing a file or supplying a credential |
-| Frames | Fixture with same-origin and cross-origin iframes; `list_frames`, frame read, frame handle click | Correct parentage; frame text differs from top; stale id is `noSuchFrame`; OOPIF support matches the measured S10 result |
-| Full page | 3× viewport page and a 30 000 px page; read `window.innerHeight` after each capture | Taller image for `full_page: true`; default unchanged; clamp reported; override cleared on success and timeout |
-| CDP honesty | CDP on with no MCP, with an MCP session, with a DevTools client, and with detection unavailable | Four correct UI states; `capabilities.unmediated_devtools.audited` is false; no state claims "none attached" when detection is unavailable |
-| Logs | Force an engine failure, a policy denial, and a workspace corruption | Each is diagnosable from the log/export without page content |
-| Purchase | Fresh install, no license | Paid surface closed; purchase/restore works; offline relaunch keeps the license |
-
----
-
-## 6. Risks
-
-| Risk | Mitigation |
+| Revision | HEAD `f430d3f9e6ab0eba209ef77f653d78c76aecf3af` plus substantial modified/untracked work | HEAD alone does not identify the current source. Preserve existing work and record source manifests for builds. |
+| Product ownership | SwiftPM product remains authoritative; `rust/` contains protocol compatibility, Rust-owned v7 state/store, native CEF host/helper and `crab-agent` authority/read/journey core, native Find, permission review and downloads, consumed by the isolated Rune browser; a Rust CI lane is configured | The first read provider runs inside the Rust app. Separate `crab-agentd`, production transports and full product cutover remain open. |
+| Agent contract | 69 tool names in the [contract fixture](Tests/AgentSurfaceTests/Fixtures/tool-name-contract.txt); full catalogue default, ten-tool slim advertisement opt-in | Historical 22/46/50-tool snapshots are not today's contract. |
+| Swift comparison build | [2026-11-12 receipt](spike/rune-cef/swift-baseline-20261112.json): debug/ad-hoc, CEF 148.0.10 / Chromium 148.0.7778.218; executable hash matches | 3 of 572 compiled inputs have since changed: `Settings.swift`, `CrabMain.swift`, `SettingsView.swift`. DOM smoke passed; normal quit, Finder/Dock, warm relaunch and full baseline interactions remain unverified. Refresh before a current-tree comparison. |
+| Rune candidate | Isolated CEF 150.0.9 / Chromium 150.0.7871.46; [V1](spike/rune-cef/cef150-v1-candidate-build.json) and [VG-16](spike/rune-cef/cef150-vg16-candidate-build.json) executable hashes match their historical receipts | Later V2 source changes require their own build/provenance and live retest. Different CEF versions confound a UI-only performance claim. |
+| Swift-free Rust candidate | [V11 native flows receipt](spike/rune-cef/rust-native-flows-validation.json): Rust CEF host/helpers, Rune/Chromium accessibility, quiet dialogs, cancellable titlebar Close/Cmd-Q and atomic disposable v7 persistence; **61 core + 10 consumer tests pass** | Same-build restore and two clean exits accepted; full IME/VoiceOver, real-profile storage/keychain, native families, agent backend and full product cutover remain open. V7 remains preserved as historical browsing evidence. |
+| Rust agent read candidate (historical) | [V13 read receipt](spike/rune-cef/rust-agent-read-validation.json): immutable profile-bound read grants, policy/session/digest audit core, source-derived 69-tool catalogue, negotiated metadata and seven implemented browser-model reads; **86 workspace + 10 consumer tests pass** | Actual CEF reads and disconnect retention pass in V12/V13. V12 clean exit and endpoint cleanup pass; V13 only changes the sidebar label and remains open. No page-text/acting backend, separate daemon or production default is claimed. |
+| Rust agent journey / Find candidate | [V17 receipt](spike/rune-cef/rust-agent-journey-validation.json): Rust-owned background open/navigation/wait/rendered-text provider, exact connection ownership, concealed-tab focus veto and real native Find; **113 workspace + 13 consumer tests pass** | Actual CEF MCP: 45 completed requests plus one canceled read; native Find, concurrent background focus, draft/page keyboard return and clean quit accepted. Eleven tools execute; real profiles, remaining native/backend families, production transports and full Swift cutover remain open. |
+| Rust native services candidate | [V20 receipt](spike/rune-cef/rust-native-services-validation.json): Rust CEF permission callbacks, quiet Rune Review, private download store and real progress/cancel/interrupt/close handling; **129 workspace + 13 consumer tests pass** | Actual simulated camera, location dismissal/direct denial, download bytes and terminal cleanup, two clean exits, and one 45-request MCP regression. Return activation and Tab containment failed; profiles, real OS/hardware grants and full cutover remain open. |
+| Browser gate | [Ledger](spike/rune-cef/gate-ledger.json): **75 cases: 0 Pass / 44 Partial / 31 Not run / 0 Fail / 0 Blocked**; evidence hashes validate; 9 ledger-verifier tests pass | A bounded subjourney or source/unit pass does not complete a composite checklist case. |
+| Regression checks | **PASS**, rerun 2026-11-14: `./scripts/check.sh`, **2,373 tests** (1,028 XCTest + 1,345 Swift Testing), 1 skipped; all gates passed | Initial sandboxed attempt could not write the Swift compiler cache; rerun with cache access passed. This does not establish live candidate acceptance. A fresh 2026-11-15 rerun could not complete with this machine’s Command Line Tools: the default Swift Build engine fails initialization; the native engine lacks SwiftUI macro/XCTest support. The earlier pass remains historical. |
+
+### Evidence that carries forward
+
+- [BV-68](spike/rune-cef/bv68-profile-auth-live-validation.json), [BV-69](spike/rune-cef/bv69-find-live-validation.json), [BV-70](spike/rune-cef/bv70-pdf-download-live-validation.json): bounded profile/auth separation, Find counts 3/1/0, verified one-page Save-as-PDF, Print open/cancel. Download close accepted cancel intent without a confirmed terminal callback; completion/cleanup is still unproven.
+- [VG-16 opt-out](spike/rune-cef/vg16-optout-scrub-live-validation.json): session-only cookies removed before attach while durable cookies/localStorage survived. Deferred-attach repaint was repaired and rendered live.
+- [Corrected persistence retest](spike/rune-cef/vg16-session-cookie-persistence-retest.json): the session row may reach the database only at clean CEF shutdown; one fresh profile restored sign-in across two relaunches. Earlier pre-shutdown missing-row observations do not establish intermittent persistence failure. Broader fresh-profile, isolated-pair, Incognito and crash coverage stays open. Shutdown hung twice interactively and did not reproduce in 12 controlled runs.
+- Production session-cookie persistence now defaults off, including legacy missing-key decoding; explicit saved `true` is preserved. Source implementation is distinct from live acceptance.
+- Latest [V2 execution notes](.plan/next-steps-orchestrator.md#14-execution-gate-escalation-and-stop-rules) record cache-bypass reload, zoom to 120%, mute and TLS `-202` refusal with truthful failed URL. A layout/divider repaint defect was reproduced; AppKit-layout-before-CEF-invalidation repair awaits rebuilt live retest. Final `bv71`–`bv73` receipts are absent; no case is promoted.
+
+## What the plan already covers well
+
+### Locked decisions
+
+1. **Rust/Rune/Harbour development proceeds now.** The [basic-browser checklist](.plan/basic-browser-validation.md) remains the acceptance register for cutover/release, with AUTH-05 as the only recorded exception. Run relevant checks with each migration journey; completion of unrelated browser cases is not a prerequisite for implementation.
+2. **The first Harbour browsing page is running in Rune**, with approved dark materials, dual sidebar, right chat draft and real Find. **The Rust-host browsing slice now includes quiet page dialogs, native Close/Stay/Leave, combined accessibility and disposable save/restore**, alongside trusted input, native resize, HTTPS/Back and clean Close/Cmd-Q. Full native/store parity and keyboard/IME/VoiceOver acceptance remain required. Carry V2 repaint, AUTH-03/04 and shutdown risks into the corresponding host/lifecycle acceptance; do not let validation-only batches consume the whole program.
+3. The [AUTH-05 exception](spike/rune-cef/auth05-gate-exception.json), approved 2026-11-14, excludes **only AUTH-05** from the isolated candidate's exit requirement after all other requirements pass. It remains **Not run**, counts as no Pass, and permits no partial clear-profile-data action. Reopen only on complete clearing semantics or a reviewed profile-retirement barrier.
+4. Port existing store/API semantics into Rust using Swift behavior and differential fixtures as references. Reuse pinned CEF 150 artifacts and patch receipts inside the isolated preparation path; do not mutate production `Vendor/CefSwift` for the candidate. No new Swift store/callback bridge or throwaway history/bookmark/archive/undo/import/settings stores. The one-field candidate session-cookie preference is the recorded exception.
+5. Keep local agents, capability/policy enforcement, dedicated isolated agent profiles, windowed rendering, stdio + loopback transports, CDP off by default, no generic JavaScript execution and no page principal. Rust replaces implementation ownership while preserving those contracts; no permanent Swift owner/host remains.
+6. [Harbour](.plan/harbour-design-target.md) is the approved visual direction: dual sidebar, right-hand chat, Crab mark, blue selection and claw Snip. Snip captures rendered pixels, then review → attach → explicit Send. Iterate one page at a time. The mockup is design evidence; implementation remains gated.
+7. Preserve live user bundles, profiles and unrelated work. Rediscover processes, build paths, disk space and file claims before execution; historical PIDs and free-space numbers are not operating instructions. Keep builds incremental and never overwrite a running bundle.
+8. Existing paid-only OpenCode dispatch preferences remain in the historical orchestration brief for work using that provider. Rediscover available tools/models at dispatch; old catalog prices, session IDs and runtime-specific commands are not current facts.
+
+## Gaps, conflicts, or redundancies to fix
+
+| Conflict found | Reconciled treatment |
 |---|---|
-| CEF plus App Sandbox blocks distribution | Decide DEC-1 early; validate the sandbox path on a clean Mac before building monetization around it |
-| A license server becomes a single point of failure | Prefer signed offline licenses; make validation fail closed but explain the recovery path |
-| Telemetry contradicts the product's trust story | Opt-in only, content-free schema, local buffer, visible kill switch, published schema |
-| Multi-window breaks the single-controller assumptions in `BrowserController` | Model the controller-per-window change before E1; add window-count regression tests first |
-| CEF omits a cross-origin OOPIF from the frame tree, so the Beefree-style canvas stays CDP-only | S10 is a stop-condition spike: measure on the pinned CEF, document the limit, and do not advertise OOPIF reads until it passes |
-| A framework ignores the dispatched `input`/`change`, so `set_field` does not replace a scope write | The fixture measures it; `verified: false` is the honest result; CDP remains the documented fallback for that page |
-| `get_field`/`set_field` become a credential path | Refuse password and file inputs, cap the value, keep the script fixed and non-extensible, and require security-review sign-off in S14 |
-| A full-page capture fights a responsive page or leaks a metrics override | Restore in `defer`, serialize captures per tab, clamp and report `is_truncated`, and test the restored viewport after success and timeout |
-| The status file goes stale and doctor reports a holder who is gone | Cross-check host pid, `startedAt`, and socket inode; make stale a distinct exit code; never treat a missing file as "no client" |
-| `crab doctor --reclaim` kills a process that is not the holder | Restrict to a confirmed `crab`/`crab-mcp` pid, require confirmation or `--yes`, never signal the browser, and test the refusal path |
-| The disabled command set grows faster than it shrinks | Enforce the WS-E rule: every unimplemented ID has an owner and milestone or is removed |
-| Release automation is exercised for the first time under deadline | Run A1 on a throwaway version before the first real release; keep the notarization result and installer logs |
-| Update install introduces a code-execution path | Verify Developer ID signature and version monotonicity before replacement; refuse downgrades and unsigned payloads |
+| `PIPELINE.md`, `ROADMAP.md`, `HANDOVER.md` and the orchestrator each describe an executable queue | This document owns scheduling. Those documents supply rules, inventory, specifications and history only. |
+| Older master gap register/next actions requeue CI, logging, crash diagnostics, E1 multi-window and WS-G | Remove from active work. Retain implementation/evidence in history; current regression checks still apply. |
+| Older pipeline queues Library and multi-window, and calls Print/screenshots blocked | Library was deliberately removed; multi-window, Print/PDF and screenshots have product implementations. Candidate parity and remaining live checks are separate tasks. |
+| DEC-4 says updates only open a URL | A4 has local verified download, signature verification, atomic installation and relaunch. Distribution/notarized acceptance and feed publication remain open. |
+| Interaction/browser-decision snapshots imply all later waves or provenance work are absent | Cooperation, feedback, handoff and provenance/injection code already exist. Re-audit each remaining acceptance criterion before scheduling an extension; do not replay whole waves. |
+| The Rust handover and Rune/Harbour specifications carry the older gate-first dependencies | Latest user direction activates their implementation now. Preserve genuine bridge/host/ownership prerequisites and cutover acceptance; remove the blanket 75-case start prerequisite. No daemon implementation is claimed. |
+| Basic-browser status still calls persistence intermittent | Corrected clean-shutdown timing supersedes that diagnosis; retain incomplete reliability coverage and intermittent shutdown hang. |
+| A planned script is written like a runnable check | `verify-find.py`, `verify-pdf-save.py`, `bench_rel04.py`, `verify-lifecycle-20x.py` are not present. Their work belongs to the relevant slice, not today's verification commands. |
 
----
+### Decision register
 
-## 7. Non-goals
+| ID | State and next decision |
+|---|---|
+| DEC-1 / F1 | Release channel/runtime posture must match the actual signed artifact. Existing Developer ID distribution path and local sandbox checks exist; notarized and clean-Mac acceptance remain open. Consult [SIGNING.md](SIGNING.md), rediscover credential availability. |
+| DEC-2 / C1 | Price, trial, refund policy, limits and entitlement model remain undecided. C2–C5 depend on that decision; do not invent a paid boundary. |
+| DEC-3 | Remote crash/usage collection remains a product/privacy decision. Local opt-in crash reports and diagnostics already exist. D1–D5 require an explicit posture; no page-content analytics or session replay. |
+| DEC-4 | Verified in-app updater is implemented locally. Remaining decisions concern owned feed/archive publication and release operations, not rebuilding the installer. |
+| DEC-5 | Closed: shared workspace, controller per window. |
+| D-KIT-1 / D-KIT-2 | Before KIT-02, settle session capability versus per-origin allowlist and post-settle enforcement scope. Proposed `navigate:private-network` is not an implemented/approved final contract. |
+| G0 / VG-14 | G0 remains incomplete as acceptance evidence. Development can proceed under the latest user priority; Rust-owned store migration and per-journey acceptance replace the blanket start prerequisite. Remaining case scope changes still require exact recorded decisions. |
 
-- Do not bundle a model or add a first-party AI backend. The product's position is that the agent is the one the person already uses (`Package.swift` and the agent surface depend on this).
-- Do not enable CDP or tier-2 HTTP by default. Both stay fail-closed opt-ins.
-- Do not put page content, URLs, titles, or search queries into logs, telemetry, or audit records.
-- Do not gate browsing or the authorization boundary behind a license.
-- Do not add a second mutation path for agent actions; the controller remains the only writer.
+## Existing code/product references to reuse or extend
 
----
+| Work | Existing seam and reference |
+|---|---|
+| Profiles, popup/navigation policy, Find, printing, downloads | Candidate [Host.swift](spike/rune-cef/cef-host/Sources/CrabRuneCEF/Host.swift), [Rune shell](spike/rune-cef/src/main.rs), [isolated preparation](spike/rune-cef/prepare-cef150-evaluation.py), [patches](spike/rune-cef/patches), existing `Vendor/CefSwift/Sources/CefKit/CefBrowser.swift` APIs. Preserve async creation/close lifetime and exact browser identity. |
+| Application state and store-backed validation | [Workspace.swift](Sources/BaseKit/Workspace.swift), [BrowserController.swift](Sources/Features/BrowserController.swift), [WindowRegistry.swift](Sources/Features/WindowRegistry.swift), [Settings.swift](Sources/BaseKit/Settings.swift). Port their contracts and fixtures into Rust; transfer ownership to one Rust state/store owner without a new Swift projection bridge. |
+| Agent reads/actions/authority | [AgentSurfaceHost.swift](Sources/AgentSurface/AgentSurfaceHost.swift), [ToolCatalog.swift](Sources/AgentSurface/ToolCatalog.swift), [PolicyEngine.swift](Sources/AgentSurface/PolicyEngine.swift), BaseKit agent protocols, [EngineTab.swift](Sources/EngineBridge/EngineTab.swift). Paged reads, batching/diffs, content-quiet waits, session-owned spaces/tabs, reserved slots and idle leases are existing behavior. |
+| Eval integrity | [case.py](evals/crab_eval/case.py), [gates.py](evals/crab_eval/gates.py), [record.py](evals/crab_eval/record.py), [plan.py](evals/crab_eval/plan.py), current drivers/fixtures. Extend this harness; do not create a second model runner. |
+| Release, trust and regression checks | [check.sh](scripts/check.sh), [release.sh](scripts/release.sh), [release threat model](RELEASE-THREAT-MODEL.md), [signing runbook](SIGNING.md), [install page](INSTALL.md). |
+| Source evidence and acceptance | [gate ledger](spike/rune-cef/gate-ledger.json), [ledger verifier](spike/rune-cef/verify-gate-ledger.py), [checklist](.plan/basic-browser-validation.md), per-run receipts. Documentary status never overrides missing evidence. |
 
-## 8. Immediate next actions (this week)
+## API impact and validation notes
 
-1. Write DEC-1–DEC-5 and C1; assign an owner to each.
-2. Run A1 with real credentials and record every failure; this is the longest-lead item and it validates the distribution runtime policy.
-3. Land B1 (CI running `scripts/check.sh`) so the rest of the work cannot regress silently.
-4. Land B3's logging facade and the first five categories before adding monetization, so purchase and update failures are diagnosable.
-5. Before the next external agent session, land WS-G's S1–S5: a published holder, a refusal that names it, a repl lease, an explicit reclaim, and `crab doctor`. The session-5 socket blocker cost more than every page gap combined.
-6. Cut the E1 design note (controller-per-window) before touching `cmd.newWindow`. Done 2026-10-29: [`.plan/e1-controller-per-window.md`](.plan/e1-controller-per-window.md) designs one shared workspace with one controller per window and is blocked on DEC-5.
+The current 69-tool agent-facing API, capabilities, transports and production defaults remain unchanged. The isolated Rune consumer now calls Rust-owned workspace and native CEF APIs directly, including helper startup, viewport/focus and deferred close/shutdown. The Rust MCP wire library and the opt-in connected in-process read provider establish the first compatible agent slice; a production-connected Rust agent backend and production cutover remain pending. The abandoned Swift UI callback bridge is not an active implementation. The 69-tool contract is the comparison baseline. `T0/T1` extraction and `U*` migration must preserve agent-facing semantics; any deliberate contract extension updates `AGENT-SURFACE.md`, catalogue fixtures, policy, tests and threat review together.
 
----
+KIT-02 would change the navigation capability/policy contract. ARD-05/07 and S31/S34/S36 may extend existing read/action payloads. Their future scope must be verified against the implementation at dispatch, including already-present provenance/injection signals; historical proposals do not prove a missing feature.
 
-## 9. Evidence base
+Re-run `python3 spike/rune-cef/verify-gate-ledger.py` after evidence changes. It validates statuses, IDs and hashes; it is not live browser acceptance. Current offline commands also include `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s spike/rune-cef -p test_verify_gate_ledger.py` and `./scripts/check.sh`. Live/model evals and parity measurements remain manual and outside `check.sh`.
 
-This plan is derived from the code and runtime audit of 2026-10-28: `Package.swift`; 308 Swift files under `Sources` and `Tests`; `scripts/check.sh`, `scripts/release.sh`, `scripts/test-count.sh`, and the entitlement files; `swift build`; `swift test` (735 XCTest + 798 swift-testing, 0 failures); `spctl` on `dist/CrabScape.app`; and a launch of the bundle with a scratch support directory driven through `crab open_tab`, `wait_for_navigation`, and `get_page_text`. Markdown documents were not used as evidence for the gap findings; they are referenced only where this plan needs to point at an existing contract.
+## Final adjusted plan, summarized
 
+### Active program — Rust foundation, Rune browser and Harbour
 
-## UI/UX continuation — 2026-10-31
+**Swarm execution, 2026-11-14:** three persistent subagents, parent integration. The first batch delivered the Rune preview and initial MCP wire crate. The completed foundation batch adds Rust-owned state and native bootstrap, extends wire compatibility, and integrates real Find. New Swift callback bridge scaffolding was stopped and removed from the active tree after the user's clarification; unrelated Swift work was preserved. The completed agent batch adds the Rust owned-tab action/wait/rendered-read provider and native Find. The latest batch adds native permission review and download lifecycle, with actual cleanup and shutdown evidence; keyboard gaps remain explicit. Follow the Next dispatch below for remaining work.
 
-Agent workspace hill-climb completed: replies before administration, compact composer and speaker
-labels, bounded task history, and one stateful tab-access card with Take over. Direct blind comparison
-of eight states at three sizes: 39.17 → 75.33/100, no viewport regression. Two run-state regressions
-were fixed (live dismissal allowing another run; arbitrary shared-tab targeting). Native QA exposed
-and fixed excerpt-only chat routing via `select_page_session(turn_id)`, preserving browser authority.
-All 1,730 tests and the real CEF cooperation/draft-relaunch check pass. Evidence, rejected capture
-incidents, limitations and next headroom: [workspace recovery ledger](hillclimb/workspace-recovery-ledger.md).
+| Owner / actual model | Owned work and files | Done when |
+|---|---|---|
+| `rust_foundation` / `gpt-6-luna`, high | Initial T1a contract expansion plus U5.1 Rust-owned state; `rust/crab-protocol/**`, then `rust/crab-state/**` | Current wire fixtures pass; typed v7 workspace/topology and selection transitions run entirely in Rust, preserve untouched fields, reject stale/foreign IDs and unsupported schemas; no live store writes. |
+| `host_contract_review` / `gpt-6-luna`, high | Native Rust replacement foundation; `rust/crab-cef/**` | Pinned Rust CEF bindings, helper, pump and retained native browser lifecycle run without Swift linkage; independent ownership, shortcut and close review informed the final fixes. |
+| `harbour_rune` / `gpt-6-luna`, high | Harbour Find plus Swift-free Rune/bootstrap cutover mapping; `spike/rune-cef/src/main.rs`, `harbour.rs`, then read-only native integration review | Find uses real callbacks, correct dynamic viewport/focus and final counts/no-match; identify exact Rust replacements for current Swift FFI families and NSApplication/pump/AX lifetime. |
+| Parent / current chat | Cargo/package integration, direct-CEF/state contract decisions, builds, live verification and this canonical record | Integrated Rust state with the Rune consumer, packaged the Rust host/helpers, verified real native browsing and three clean exit paths; retain fallback and full-migration deletion gates. |
 
+**Ownership and execution rules:** Rust UI consumes Rust-owned state; no new Swift application/store projection bridge. During replacement, never run two writers against the same store. Preserve legacy wire/store behavior through differential fixtures; unsupported or unported schema paths must refuse. Shared files/Cargo.lock updates are serialized, with one focused independent review and fixes. Keep builds incremental and reuse verified CEF inputs; no new engine download or live-profile mutation.
 
-## UI simplification and field notes 7 — 2026-10-31
+**Completed foundation batch:** [Rust receipt](spike/rune-cef/rust-foundation-validation.json) records **27 passing Rust tests**: 12 protocol, 11 state and 4 native foundation tests; workspace formatting and all-target checks passed. `crab-state` decodes an actual sanitized Swift JSONEncoder v7 fixture, preserves unported fields and performs transactional typed selection in memory. `crab-cef` loads the pinned CEF 150 framework, verifies version/API/hash and installs `CrabCefRustApplication` with the required protocol hierarchy on the main thread. Its binary links no Swift runtime or `libCrabRuneCEF`. It does **not** execute helpers, initialize CEF, run a pump or create a browser. No disk persistence or Rust daemon is claimed; CI is configured, not remotely exercised.
 
-The next guarded hillclimb removes repeated info text, duplicate next-action helpers and connection
-furniture. Direct blind comparison:61.42→73.42 (+12.00), every viewport improves. The quieter trace
-experiment was reverted because optional diagnostics lacked a visible retrieval affordance.
-[Guarded ledger](hillclimb/workspace-guarded-ledger.md).
+**Completed visible batch:** [Find receipt](spike/rune-cef/harbour-find-validation.json) records a rebuilt, separately signed preview and **18 passing Rune tests**. Live CUA verified Command-F from a chat draft, a real highlighted match with “Match 1 of 1”, truthful no-match feedback, Escape/viewport restoration and unchanged draft across close/reopen. The preview is left open; its existing Swift native host remains transitional. The [first-page receipt](spike/rune-cef/harbour-first-page-validation.json) preserves earlier navigation/tab/native-input/clean-quit evidence and its exact source archive; the earlier 113 native tests remain historical evidence, not a rerun for this batch. Those receipts predate the Swift-free native host below. Agent delivery, Snip, persistence, adaptive UI/IME/VoiceOver and the broader gate remain open. Neither receipt promotes a checklist case.
 
-[Session-7 reconciliation](.plan/field-notes-7.md) separates already-built status/observer features
-from the remaining explicit page-reveal problem. The MCP startup-refusal gap is fixed using the
-existing holder diagnostic with stale/self protection and three real-process regressions. External
-relay ownership and multi-writer arbitration remain separate from this UI/diagnostic change.
+Develop the replacement in isolated/internal builds while the Swift product remains the usable fallback. Coordinate shared Rust protocol, state and host files; UI work does **not** wait for the entire daemon extraction. Rust owns new application behavior; preserve one active store writer during replacement. Earlier blanket G0 dependencies in the linked specifications are superseded by the priority decision above; their technical and acceptance requirements still apply.
 
-## Field notes 8 — coordination reliability — 2026-10-31
+| Order / IDs | Deliverable | Completion evidence |
+|---|---|---|
+| **Start: U0.1, U0.2, U0.5 + T0.1 / T1a.1–T1a.4** | Reuse the proven Rune code, pinned CEF inputs and host behavior as migration references rather than repeat feasibility from scratch; replace the Swift host. Establish the product Rust workspace/CI and current contract/state fixtures; map the first browsing journey and approved Harbour page. Reconcile historical 68-tool references to today's 69-tool fixture. | Reproducible Rust build/test; pinned host/framework revisions; sanitized Swift-derived fixtures and a concrete first-page feature map. Baseline capture/measurement is bounded support, not a new full validation phase. |
+| **First visible work: HAR-1 / U1.3 → HAR-2 / U2.1–U2.2** | Implement approved dark materials, compact controls, native window-control clearance, navigation rail, contextual sidebar, central **real CEF page** and right chat/composer on one Rune page. Reuse working Rune navigation/tab code; the new consumer now uses the accepted first Rust host slice, while the earlier Swift-host preview remains a fallback during full parity work. Stage chat interactions honestly until the real cooperation bridge is connected. | Review the saved approved page against a running Rune build. Verify address entry, back/forward/reload, real tab selection, resize/collapse and draft retention. Keep disabled/unavailable states explicit; do not simulate successful agent delivery. One-page scope precedes wider screens. |
+| Foundation: T1a/T1b + U5.1–U5.2 | Port typed IDs, topology, state transitions and codecs into `crab-state`; wire Rune to that Rust owner. Extend existing seams for compatibility, without adding a new Swift UI bridge or throwaway probe stores. | Source-derived/differential fixtures, preserved IDs/unknown untouched fields, explicit schema support/refusal, exact transitions and one writer. Atomic v7 save/recovery/private projection is implemented and accepted only in the disposable preview; complete codecs/migrations and real-store acceptance remain required. |
+| Real browsing: U1.2 / U1.4–U1.6 → U2.1–U2.4 | Complete the host/geometry, focus/overlay/menu/accessibility foundation, omnibox/suggestions, tabs/spaces, pane layout, Find/palette/error recovery. Fold the pending V2 layout/divider repaint retest into this host work. | Launch → browse → organize → split → recover → relaunch in the internal Rune build; peer draft/focus preservation, real native input and targeted checklist receipts. Keyboard/IME/AX and geometry are acceptance, not later visual polish. |
+| Rust agent service: T1b → T1c.3–T1c.4 → T1d.1–T1d.5 | Port policy/session/audit/catalog logic and bridge projections, then read family and act→wait→read vertical slice, remaining tool families, transports and CLI. Rust browser/CEF ownership is required in parallel; the current Swift host is a temporary comparison/fallback, not a retained owner. | Existing 69-tool wire, refusal/error shapes, grants, discovery and digest-only audit match golden fixtures. An opt-in backend completes real browser calls and survives daemon failure without losing browsing. No early production default flip. |
+| Cooperation + Snip: U3.1–U3.4 / HAR-3–HAR-5 | Connect the real agent status/chat/review/authority journey to the Rust agent/backend contract, without a new Swift application callback bridge. Prove actual pixel capture and bounded image attachment, then claw select → review → attach → explicit Send. Capture/attachment feasibility can proceed while daemon families migrate; delivery waits for its actual contract. | Connect → ask → decision → act/handback → review → disconnect. Correct page/recipient/image, cancellation/private limits and visible retry states; no focus takeover, implicit tab grant or capture-content logging. |
+| Full UI: U4.1–U4.6 / HAR-6 | Expand the accepted page's components to settings, stores, terminal, permissions, recovery, native integrations and adaptive layouts. | Every current mounted surface/command has a reviewed replacement; terminal/PTY and native behavior work; light/dark/text-scale and small-window boundaries preserve drafts and page space. |
+| Rust application ownership: U5.1–U5.4 | **Active now:** typed models/geometry/ranking, store codecs and transitions; then effect/window coordination and ownership transfer. Connect Rune to the Rust state machine as slices become real. | Stable IDs/schema compatibility, atomic save/recovery/corrupt/newer-version refusal, private omission and exactly one writer; replay/live parity before taking over real stores. |
+| Required native replacement: RUST-CEF-1..4 | Rust CEF loader/bindings → helper process/bootstrap/pump → windowed browser/view/input/AX → full native permission/dialog/download/profile/lifecycle families. Replace `libCrabRuneCEF` and the old CEFApplication adapter; maintain a typed Rust engine boundary. | Actual pinned API verification first; then a real rendered page and trusted input/clean shutdown without any app-owned Swift library, followed by the full compatibility matrix. An API hash query alone is not a browser-host pass. |
+| Cutover/cleanup: T1d.6–T1d.7 + U6.1–U6.4 | After acceptance, package/sign the Rust architecture, test rollback, enable internal/opt-in/default rollout and remove all replaced Swift UI/state/agent/CEF/terminal sources and build paths. | Browser checklist and release conditions below, boundary smoke on packaged artifacts, reliable lifecycle, parity and an explicit rollback bundle. No deletion merely because a demo renders. Final app builds/packages/tests through Cargo without Swift commands; shipped binaries do not link the app-owned Swift host or Swift runtime; active build/CI has no CefSwift/SwiftTerm dependency. |
 
-The [session-8 reconciliation](.plan/field-notes-8.md) records the successful 178-contact Crab-only
-batch and all nine findings. This pass fixes dead-browser status, idle repl disconnects, bounded CLI
-waits, inspectable tab authority, missing writer attribution for field/coordinate input, and explicit
-element-only verification. Observer writes now fail before they can acquire tab ownership. Native
-select cancellation, selector-rich/scoped handles, named graceful reclaim, and external FIFO relay
-supervision remain open with concrete acceptance fixtures. No additional UI helpers are introduced.
+**Completed Swift-free browsing slice, 2026-11-14:** [validation receipt](spike/rune-cef/rust-native-browser-validation.json). `crab-rust-browser` consumes `crab-state` directly and uses `crab-cef/native-host`; Cargo excludes both the Swift host and old Objective-C bootstrap. Rust owns bootstrap/open/select/close/URL transitions and address resolution. The pinned CEF 150 host, Rust helper, external pump, retained native views and explicit shutdown are implemented. **46 Rust core tests + 3 Rune consumer tests pass**, along with formatting and all-target checks. Browser, five helper executables and CEF framework pass the linkage audit; the internal ad-hoc bundle passes deep signature verification.
 
-## Native page controls — 2026-10-31
+Live V7 checks pass for trusted page typing/clicking, page → Cmd-L → address focus, HTTPS navigation/Back, two retained tabs and a preserved chat draft, native titlebar zoom/restore with page layout retained, two-tab Close, native titlebar Close and Cmd-Q from the page. All three exit runs reach `cef_shutdown`, report zero owned browsers and leave no browser/helper process. A separate final launch is left open for review. Earlier KVO/protocol/selector failures, the child-view close cycle and a keychain-blocked shutdown are preserved as failed iterations, not successes. The disposable profile now explicitly uses the same mock-keychain policy as the existing development browser; real-profile/keychain acceptance is not claimed.
 
-Native JavaScript dialogs now have asynchronous tab-bound sheets and explicit read/respond actions,
-with one-shot identity, reset handling and the same tab authority as other page input. Semantic
-`select_option` chooses by label/value without opening the native menu. Element metadata identifies
-native pickers so pointer/key calls can direct the client to selection, platform field writes or
-person file selection. Custom ARIA widgets retain normal input. A field event that opens a dialog
-releases its tool with an interrupted-action error rather than parking the writer. Acceptance,
-remaining native classes and final evidence: [native controls](.plan/native-controls.md).
+**Completed native flows and persistence batch, 2026-11-14 (user: “Go”):** [V11 validation receipt](spike/rune-cef/rust-native-flows-validation.json). Three persistent subagents delivered the native dialog/close contract, Rust store and accessibility boundary; the parent integrated and exercised the signed app. **61 Rust core tests + 10 Rune consumer tests pass**, with core all-feature/all-target checks, consumer all-target checks, core formatting and targeted consumer formatting. Whole-spike formatting also traverses untouched pinned Rune/vendor and historical spike files and fails there; no dependency formatting changes were made. Signed browser, five helpers and CEF pass linkage checks without Swift or the former host, and the V11 bundle passes deep strict signature verification. Compile receipts bind all consumer modules, core source and the unchanged pinned Rune/vendor tree; framework signature reuse is verified against its parent receipts.
 
-## Field notes 9 and 10 — row addressing, select honesty, coordinates, and tab handles — 2026-11-01
+V10 live evidence covers quiet delayed alerts without draft/selection takeover, confirm/prompt accept/cancel (Unicode paste), exact-request Review, local tab Stay/retry Leave, mixed Rune/Chromium accessibility, concealed paused-tab restoration and pointer input behind a concealed peer. V11 verifies actual native titlebar Close → Review → Stay with keyboard resumed, serial global Leave → Stay, and correct address selection after the accepted active tab closes. Rust intercepts native window close before Rune hides the host. V8's false detached-view error and V9's hide/show focus and close failures remain recorded as failed iterations; V10's stale toolbar URL was fixed and retested in V11.
 
-The [session-9/10 reconciliation](.plan/field-notes-9-10.md) turns five field findings into three
-surface changes, one pinned rule and one partly-explained result, without adding helper rows:
+The store now holds a cooperative cross-process writer lock, writes mode-0600 same-directory atomic checkpoints with fsync, refuses corrupt/newer data, supports deliberate same-directory recovery without overwriting the corrupt primary, and projects private/agent omission. Those filesystem behaviors are unit-tested; the live consumer supports only its own disposable v7 single-window/single-space/profile topology. V11 launch → edit tabs → clean quit → same-build restore preserves IDs **8/12**, both distinct URLs and active tab **12**. Both exit runs drain all browsers, remove the native close interceptor, reach CEF shutdown and leave zero candidate/helper processes. A separate final launch is left open showing deliberate page-confirmation review. Chat drafts remain session-only; real-profile recovery, complete codecs/migrations, IME composition and VoiceOver are unaccepted. Preserve V7 and the older Swift/Harbour comparison bundles and profiles.
 
-- **A plain-text row is addressable.** `get_element_handles` takes an optional `selector`; every
-  visible match becomes addressable, including a `<strong>` row that carries no interactive role.
-  Elements report `tag`/`id`/`name` for identity, and an invalid selector is its own refusal rather
-  than an empty page. This is the batch form of `get_dom_outline` → `wait_for_selector`, and it
-  closes N7/N8's "repeated row with no handle".
-- **`set_field` cannot silently empty a `<select>`.** A value no option holds is refused before the
-  control is touched, with no events dispatched and the previous selection intact; the repair named
-  is `select_option` with the visible label. This is the VAN failure in `FIELD-NOTES-9.md` §2.
-- **A screenshot can be aimed at.** `screenshot` reports `css_width`/`css_height`, the captured area
-  in CSS pixels. For the viewport capture that covers the image, and a content point converts with
-  `css_width / width` (the content starts at the image's origin; a scrollbar gutter only occupies its
-  last pixels), so a pixel read off the image converts instead of landing on the pane's right rail
-  (`FIELD-NOTES-10.md` §2). For a full-page capture the height is the document's, and y is **not** a
-  `click_at` point.
-- **A live `tb_…` handle is pinned as canonicalised.** A live engine handle is resolved to the durable
-  `si_…` once at the tool entry, before policy and the seams; the inline rule is now a named helper
-  with a positive and a negative (foreign-profile) regression, and a stale handle still fails under
-  its own name (`FIELD-NOTES-9.md` §4). The note's separate `si_…` identity loss after a rearrange
-  remains open.
-- **An empty `list_downloads` is partly explained.** The store is profile-scoped, so a download
-  started in a person's shared tab is recorded under that person's profile and is invisible to the
-  session; an agent-controlled tab is denied outright. That explains an empty list, not the
-  Chromium-style temp filename also reported in the Drive session — that remains open with a named
-  next fixture, and no rename heuristic is added over a file the engine may still be finalising.
+**Completed Rust agent read batch, 2026-11-14 (user: “Go”):** [V13 validation receipt](spike/rune-cef/rust-agent-read-validation.json). `crab-agent` now supplies the Swift-derived grant/policy/session/digest-audit core and browser-model projections. Three persistent subagents owned authority/wire compatibility, read/catalogue projections and CEF observations/independent endpoint tests; the parent integrated the opt-in provider and live Rune preview. **86 workspace tests + 10 consumer tests pass**: agent authority 8, reads 4, wire 4, endpoint 5; CEF 25, protocol 12, state 28. Core all-feature/all-target checks, formatting, source catalogue generation and targeted consumer formatting pass. The nested child lock probe is not counted twice. The final signed browser, five helpers and CEF framework pass linkage checks without Swift/the old host and deep strict signature verification; compile provenance binds all 67 source inputs and the unchanged pinned Rune/vendor tree.
 
-Acceptance: `scripts/field-notes-9-10-smoke.sh` against a scratch bundle (three plain-text rows with
-identity, a passage-handle click, invalid-scope refusal, unmatched/matched select writes, the
-`css_width` ↔ outline/native check at 1.2× zoom, and a full-page document-size check). It joins
-`scripts/local-smoke.sh`. Tests and the open
-dotfile fixture: [.plan/field-notes-9-10.md](.plan/field-notes-9-10.md).
+The complete **69-tool catalogue** and current revision metadata remain compatible. Exactly seven tools execute: `list_windows`, `list_spaces`, `list_tabs`, `get_tab`, `get_active_context`, `list_profiles`, `capabilities`. Unsupported read families return a typed unavailable result rather than fabricated data. Transport-owned singleton `read:sidebar` grants, actual nonprivate agent-profile resolution and policy deny acting, page-text and foreign-profile requests. CEF supplies measured progress/mute/zoom and typed main-frame load failure; no CEF pointer or second workspace owner crosses into connection workers. `unresponsive: false` means no DOM read-timeout is recorded, not that a DOM health probe passed. The local endpoint uses a private directory, mode-0600 socket/discovery/audit, bounded clients/lines/replies and cancellation checks; audit stores sorted-argument SHA-256 and validated target IDs, never raw arguments or page values. Full approvals/shared leases/cooperation/session parity remains open.
 
-## Multiple agents at once — 2026-11-01
+V12 and final V13 each complete 18 actual MCP requests against the pinned Rust CEF host, including all-69 discovery, real reads, typed refusals and audit privacy. Native trusted typing while connected, disconnect to zero visible clients, retained page/draft and trusted clicking afterward pass. V12 Cmd-Q drains CEF, leaves zero owned processes and removes its discovery/socket/private directory. V13 only corrects the sidebar to the actual active-space title; its Rust workspace/backend/CEF sources match V12 exactly. V13 is left open for review, so **no V13 shutdown audit is claimed**. The agent preview is explicitly opt-in and session-only, with its own agent profile/cache; V11's disposable persistence remains a separate accepted slice. Real profiles and production defaults are untouched. Earlier malformed interpolated schemas, BSD socket backpressure and wire error/size gaps were repaired and regression-tested, with failed iterations retained in the receipt.
 
-The single stdio writer slot is gone. The writer socket serves up to **four** concurrent clients
-(matching the tier-2 HTTP cap), each a distinct `as_…` session with its own grant, approvals, event
-subscription, page sessions and work items. The read-only socket serves up to four observers. The
-safety model did not change: a tab opened by one session is `owned_by_other_session` to another
-(readable through the model, refused for actions), a person-shared tab belongs to the session it was
-shared with, and the controller's per-tab single-writer rule is still the only thing that decides who
-may act. There is no global mutation queue and no interleaving of two agents on one page.
+**Completed owned-tab/read/Find batch, 2026-11-15:** [V17 acceptance receipt](spike/rune-cef/rust-agent-journey-validation.json) binds the signed bundle, 79 source/build inputs, pinned Rune/vendor tree, CEF framework receipt chain, archived sources, 126 passing tests and actual UI/MCP evidence. The opt-in `--agent-journey` endpoint executes eleven tools: the seven earlier browser-model/capability tools plus `open_tab`, `navigate`, `wait_for_navigation` and `get_page_text`. The separate read-only endpoint and complete 69-tool catalogue remain compatible. The transport supplies the exact immutable `act:tabs(own)`, `read:page`, `read:sidebar` grant; ephemeral ownership belongs to one connection in the dedicated nonprivate disposable agent profile. Foreground/shared/foreign-tab actions, file/script navigation and unsupported action tools are refused. Disconnect cancels pending reads and detaches ownership while retaining tabs; it cannot undo navigation or script work already issued.
 
-- `agent-status.json` now carries `stdio_clients` and `read_only_clients` arrays plus per-socket
-  capacities; the singular `stdio_client`/`read_only_client` keys remain as a v1 projection of the
-  first client. `crab status` prints `clients: N/4` and names each; `crab doctor` is **healthy with
-  clients below capacity** and `contended` (exit 2) only when the socket is unavailable or at capacity.
-- A capacity refusal names every client and the repair, instead of a generic "another client" close.
-- `crab doctor --reclaim` still works for one attached client; with several it requires `--all` or
-  `--pid <pid>` so a person cannot signal every agent by accident. Targets remain kernel-confirmed
-  `crab`/`crab-mcp` processes, never the browser and never an unconfirmed pid.
-- Acceptance: `scripts/doctor-smoke.sh` attaches a repl and proves a second `crab exec` succeeds
-  alongside it, then reclaims; `scripts/install-page-smoke.sh` does the same in the install walk;
-  `AgentStatusTests` proves two live clients in the status record, one leaving without evicting the
-  other, and a real `crab-mcp` refused at capacity by name.
+The fixed top-document rendered-text read is asynchronous and UTF-8 bounded, with browser/frame/URL/document-version/nonce checks and a mutation token for pagination. Live acceptance covers Unicode windows, stale mutation tokens, long-select collapse/expansion, hidden/script/password exclusion, redirects, timeout health evidence/recovery, cross-session refusal and cancellation. Frames and `content_quiet` return typed unavailable results; the source-compatible mutation token observes child/text changes, not attributes or CSS-only changes. Audit retains argument digests and validated targets without raw page text/URLs. The real V17 MCP run completes 45 requests plus an abandoned/canceled read and 42 tool-audit events.
 
-The multi-client change supersedes WS-G S2's single-client refusal; the status/reclaim machinery from
-S1–S5 remains the observability layer.
+Native Find now runs entirely on the Rust host: real three-match highlights, Next 1 → 2, Previous 2 → 1, no-match feedback, Command-F from a native page, immediate Escape and trusted typing back into the same page input, plus preserved draft focus. Find retains its focus through both agents' background opens. V14–V16 remain preserved as superseded iterations: changed CEF search identifiers initially dropped Next results; a same-poll focus retry failed; forcing the outer CEF responder broke page typing; then a second concealed browser stole Find focus. V17 accepts incremental callback IDs, defers physical focus until after Rune commits, preserves CEF's embedded responder and vetoes focus during background creation/while concealed. V14–V17 each have actual clean-exit/zero-owned-process and private endpoint cleanup evidence. The same V17 bundle was relaunched and left open with Find visible; session-only agent tabs/drafts reset as designed. No real profile, production default or Swift shipping path changed.
 
-## Field-notes follow-up — 2026-11-01
+**Completed native permission/download batch, 2026-11-15:** [V20 acceptance receipt](spike/rune-cef/rust-native-services-validation.json) binds the signed Rust-only bundle, all 88 archived build inputs, pinned Rune/CEF chain, 142 passing Rust tests, UI captures and actual lifecycle callbacks. Postbuild changes are limited to noncompiled validation/fixture support: the external verifier now validates the completed slow-file edge case and the separate direct-click denial session, and the optional TLS fixture generates its private identity locally instead of checking in a key. The original 88 inputs remain archived. All executable/native source inputs still match the build. V18 is retained as diagnostic history; V19 was never launched after a test-import formatting failure. V20 ignores download-triggered ERR_ABORTED status and restores Rune focus after the physical handoff.
 
-Four gaps from the session-9/10 list, plus the ordinary download path:
+Permission arrival uses a quiet Needs response badge without stealing the message draft. Review is bound to an exact request/browser/document, with origin and kind visible and Deny focused. Escape dismisses and restores the draft; navigation invalidates stale requests. Actual synthetic camera Allow produces one video track, and Stop ends it. Location is only denied/dismissed; no real hardware or OS privacy grant was exercised. The initial Return-on-Deny attempt did not activate the control: a separate same-binary relaunch verifies direct-click Deny and clean shutdown. **Return activation and Tab containment remain observed keyboard gaps.** IME, VoiceOver and narrow-layout qualification remain open.
 
-- **Stale bundle is visible.** `agent-status.json` publishes a `build` block (version, build number,
-  tool count and a SHA-256 of the sorted tool names). `crab status` prints it; `crab doctor` and
-  `crab status` warn when the app's digest differs from the catalogue the CLI was built from, and a
-  record with no `build` says it predates the check. That turns FN9 §1 from a manual mtime ritual
-  into a visible fact.
-- **A wedged tab is honest.** A page read that times out records `lastPageReadTimedOutAt`;
-  `get_tab.live` reports `unresponsive: true` and `last_page_read_timed_out_at` even when
-  `is_loading: false, progress: 1`. A later successful read clears it.
-- **Identity survives a pane rearrange.** `AgentPageActionTests` pins `set_pane_width` against every
-  durable `si_…` id; the field note's lost id was a stale client, not a model re-mint.
-- **`press_key` takes modifiers and single-character keys.** `⌘E` is `key: "e"`, `modifiers: "cmd"`;
-  named keys accept modifiers too. An Option combination macOS treats as a dead key can reach the page
-  as `key: "Dead"`, with the modifiers still delivered; the live smoke checks Cmd+E end to end.
-  Unknown modifiers are refused, and a backend that cannot send them throws `unsupported` rather than
-  sending the unmodified key.
-- **The ordinary download path is measured.** `scripts/download-smoke.sh` (debug bundle) proves a
-  `Content-Disposition` attachment and a blob `download="photo.jpg"` both land under their chosen
-  names with no Chromium temp sibling. The Drive `.com.chesterhillsolutions.crabscape.*` file is
-  therefore not the destination policy or a plain blob download; the open hypothesis is an
-  interrupted/finalising download (slow download + quit fixture). No rename heuristic is added
-  without that repro.
+The private Rust download store allocates sanitized per-transfer destinations and separates cancel intent from confirmed terminal state. Four deterministic files, including Unicode and unknown-length downloads, match their expected bytes. Explicit cancellation, exact-tab close and window quit each reach actual CEF Canceled callbacks and remove incomplete files; interrupted response reason 38 also confirms cleanup. A transfer completed after close review opened and stays complete with its bytes intact; the Close now state was observed live, while the retained completion snapshot was taken after dismissing review. Both the main and supplemental denial sessions drain CEF owners, leave zero owned preview processes and remove their private endpoint credentials. The same V20 bundle is now open in a third screenshot session with simulated-camera review and a completed download visible. One actual MCP regression completes 45 requests plus a canceled read and 42 audit events; eleven tools execute, with all 69 descriptors available. This is bounded preview acceptance, not a full native or Swift removal gate.
 
-Acceptance: `./scripts/check.sh` (1,796 tests), `scripts/download-smoke.sh` against
-`dist/CrabScape-Download.app`, and the existing live smokes.
+**Next dispatch:** repair Return activation and Tab containment in the native reviews with actual trusted-keyboard acceptance, then implement profile/request-context switching with one storage writer and prove cookie/cache/permission/download isolation, switching and close behavior in disposable profiles. Continue authentication and the remaining native families against their existing behavior contracts. Carry adaptive layout, IME and VoiceOver acceptance through these journeys. Extend agent actions only with their real approval/lease/document-identity backends; daemon/provider IPC, production transports/discovery/CLI/supervision, cooperation/chat delivery and Snip remain required. Full panes, terminal, remaining stores/migrations, distribution signing/keychain/release acceptance and production Swift removal remain open. **No browser-checklist case is promoted; the 75-case ledger remains 0 Pass, 44 Partial, 31 Not run, and AUTH-05 is unchanged.**
 
-## Native interaction surfaces — 2026-11-02
+### Acceptance carried into the migration
 
-The browser used to handle one native surface generically (JavaScript dialogs) and left the rest
-implicit: a file chooser had no engine handler, and an HTTP auth challenge was cancelled by the kit's
-default before the app saw it. A tab could therefore be visibly waiting while the agent only saw a
-timeout.
+| IDs / evidence | Outstanding acceptance; when to address |
+|---|---|
+| VG-00/01, SET-01..05 | Ledger/verifier exist; refresh the Swift baseline before a current-tree comparison and complete normal quit/relaunch/interactions. Preserve historical binary identities and source drift. |
+| VG-02..06r/06, VG-15/16; AUTH-03/04/05 | Carry bounded profile/Find/PDF evidence forward; retain isolated-pair/Incognito/crash/restart/refcount/renderer-ID and shutdown gaps. AUTH-05 remains Not run under the explicit exception; no partial clear action. |
+| VG-07/08/09/10 | Reuse implemented V2 source/fixtures. Test navigation, redirects/popups/TLS, clipboard/drag/forms, web/media and pane/focus/geometry as those journeys land. Rebuild and verify the pending repaint repair; no case promotion from old observations. |
+| VG-11/12/13; REL-01..05 / AX-01..04 | Renderer/crash/occlusion/sleep resilience, keyboard-only/VoiceOver/200% scale, sustained use and 20 clean launch/browse/quit cycles with no helper/PTY leaks before cutover. Missing benchmark/lifecycle helpers remain planned work. |
+| ARD-03a / REL-04 | Measure interleaved launch, usable page, tab paint/input/resize, CPU/wakeups/full-process memory at 1/10/20 tabs. At least six launches and two sessions each; record versions/signing/viewport/occlusion/pump/exclusions/ranges. CEF 148 versus 150 is a combined-change comparison, not proof of UI-only cost. |
+| KIT-01 | Add the same-recipe tool-result comparator when both builds expose comparable agent endpoints. Missing endpoint/run remains unmeasured; altered-result control must fail. Manual measurement, outside `check.sh`. This supports extraction parity rather than blocking UI implementation. |
+| VG-14; STORE-01..06 / TAB-02 / MAC-02..05 | Validate migrated store/native journeys through the Rust owner against existing store contracts and differential fixtures; preserve one writer. Record any additional scope exception by exact case ID. |
 
-The surface contract is now one model (`EngineNativeSurface`) with an owner and a blocking flag, read
-by `get_surfaces`:
+**Cutover/release acceptance remains open:** every required case has current evidence and Pass, except the explicitly exempted AUTH-05; accessibility defects resolved; regression/release checks pass; the same signed candidate completes real browsing and repeated lifecycle without lost work or leaked processes. Partial/Blocked/Not run never count as Pass. Keep all 75 ledger IDs and AUTH-05's Not run status. This acceptance condition governs replacing the usable app and release, **not permission to develop Rust/Rune/Harbour now**.
 
-- **Agent-owned**: `alert`, `confirm`, `prompt`, `before_unload` — answered with `handle_dialog`.
-- **Person-owned, blocking**: `file_chooser` (a real `NSOpenPanel`/`NSSavePanel` sheet, via a new
-  `on_file_dialog` bridge in the pinned CefSwift) and `http_auth` (an `NSAlert` credential sheet).
-  The agent may `cancel_surface`, never answer; paths and credentials never enter the agent wire,
-  audit log or status file.
-- **Person-owned, non-blocking**: `permission` — the existing cooperation notice, now named in the
-  same list so a site that is not working has an explanation.
+### Supporting agent improvements — follow measured need
 
-Any blocking surface refuses page work with `NativeControlError.surfacePending` naming its ID and
-kind. Closing a tab cancels a pending chooser/challenge, and CEF reset/navigation invalidates the
-callback rather than answering a new page. `scripts/native-surfaces-smoke.sh` proves a
-page-triggered chooser and a Basic-auth challenge are visible, blocking and cancellable over the real
-socket without choosing a file or supplying a credential.
+These do not displace the Rust/Rune/Harbour program. Reuse completed cooperation, feedback, handoff, provenance and read/action code; scope only unmet behavior.
 
-Acceptance: `./scripts/check.sh`, `scripts/native-surfaces-smoke.sh` and the existing native-controls
-fixture.
+| IDs | Work and dependency |
+|---|---|
+| ARD-01a → ARD-01b | Before relying on eval scores: independently failing verdict controls, immutable batch metrics, UTF-8 bytes, elapsed versus tool time and complete local call/model records. Mocked/offline tests first. |
+| ARD-02 → ARD-04 / S37 stage 1 | After trustworthy eval records: pinned local task servers, independent checks/reset/deadlines/teardown, scripted controls and compact recipes. [Detailed acceptance](PLAN-HISTORY.md#ardia-adoption--prioritized-2026-11-11). |
+| S28/S30; S31–S36 | Targeted live shortcut/undo checks and measured drag/hover, provenance, CDP-target, owned-file, persistent-profile or select-mode gaps. Recheck implementation before porting/adding; update the contract and authority review with real extensions. |
+| ARD-05/06/07; ARD-03b; S37 remainder | Scoped reads/virtualized collection/control-state diffs only after a task exposes a gap; ratchet counters only once repeatable. External suites follow reliable local results; policy refusal is blocked, not failure or completion. No automatic paid matrix. |
+| Interaction remainder | Revalidate the [interaction specification](INTERACTION-SURFACE-PLAN.md) against existing code and carry unmet criteria into the corresponding U3/HAR journey, not a second wave queue. |
+
+### Release, commercial and deferred register
+
+Preserve stable WS-A..I and task IDs from [the historical task contracts](PLAN-HISTORY.md#3-workstreams-and-ordered-backlog). They do not create a second active queue.
+
+| Stream / IDs | Remaining obligation |
+|---|---|
+| WS-A / A1–A6; WS-B / B2 | A1 Developer ID/notary success and A2 clean-Mac acceptance; A3 owned HTTPS archive/feed; A4 notarized updater acceptance; A5 published install walk; A6 real feed supersession/rollback exercise. CI release workflow is configured, awaiting the credential/artifact path. Local installer, manifest, rollback runbook and install instructions already exist. |
+| WS-F / F1–F4, KIT-02 | Match sandbox/keychain/helper entitlements to the distribution decision; rerun boundary/isolation/audit/token checks on signed/stapled artifacts. KIT-02 is a pending release-security slice: destination classification, encoded forms, grants/confirmation, redirect/popup enforcement and agreed post-settle policy. Prove zero refused-hop requests; retain DNS/rebinding/subresource residuals. Existing FilterList/person navigation stays separate. |
+| WS-C / C1–C5 | Decide commercial model, then activation/offline validation, purchase/restore UI, one entitlement gate and refund/revocation runbook. Core browsing and the safety boundary are never paywalled. |
+| WS-D / D1–D5 | After DEC-3: reviewed content-free event schema, opt-in collection/kill switch, activation/retention/crash-free definitions and matching privacy statement. Local crash reports/diagnostic export are already implemented. |
+| WS-B/E/G/H/I and later field follow-ups | CI/logging/test-count checks, command completeness, multi-window/Little Window, profile/folder/archive surfaces, core cooperation/page sessions and agent reachability have recorded implementations. Keep regression/live obligations; do not requeue them from old gap tables. Unmet UX/store/authority acceptance must be named explicitly before dispatch. |
+| MCE-01..MCE-06 | MCE-01..05 and local/container MCE-06 implemented. Hosted deployment, inbox binding and real ChatGPT verify/deliver/unsubscribe remain open in [the integration specification](.plan/mcp-events-integration.md). No hosted service or real-profile binding is claimed; deployment is a separate concrete action requiring its existing approval context. |
+| Deferred/rejected | No Kitesurf backend/second engine/WebMCP, generic eval/JS, remote browser principal or production telemetry service without DEC-3. A Chrome-framework investigation remains conditional on a documented CEF blocker and explicit engine decision. No App Store work without a channel decision. |
+
+## Handover items for engineering, enumerated
+
+1. **Start from the active Rust/Rune/Harbour program.** Read the latest priority decision above, inspect `git status`, `.board/claims.json`, current build identities and hot-file ownership. Preserve the working Swift fallback, live profiles and unrelated dirty work. Historical PIDs and model catalogs are not current operating instructions.
+2. **Extend the verified Rust/Rune browsing and agent journeys.** Reuse the accepted Rust CEF owner, topology/state, native Find and bounded owned-tab provider; advance the remaining native families. Retain live navigation/tab/draft checks and complete adaptive/IME/AX acceptance. Chat delivery stays unavailable until its real contract is connected.
+3. **Port remaining contracts and stores alongside UI work.** Extend current 69-tool fixtures and Rust transitions/codecs against the accepted pinned CEF host. Use the existing Swift implementation for differential behavior checks, without a new permanent bridge. Keep one store writer; full daemon extraction is not a prerequisite for visual/native progress.
+4. **Port complete journeys and attach their acceptance.** Continue the daemon, U2/U3, Snip and remaining UI/state slices using the order above. Carry browser/AX/lifecycle gaps into the relevant work; refresh the comparison baseline when needed. Retain AUTH-05's exact exception and require complete evidence before cutover/default changes or deleting legacy paths.
+5. **Update one schedule as work lands.** Change baseline/status/next action here, evidence in the ledger, affected contract/spec and required tests together. Keep receipts immutable, preserve historical failures and prevent supporting documents from creating competing active queues.

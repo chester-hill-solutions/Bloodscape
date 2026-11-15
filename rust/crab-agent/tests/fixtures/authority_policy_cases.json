@@ -1,0 +1,43 @@
+{
+  "cases": [
+    {
+      "decision": {
+        "decision": "allow"
+      },
+      "name": "allow"
+    },
+    {
+      "decision": {
+        "decision": "deny",
+        "missing": "act:tabs(own)",
+        "reason": "open_tab needs 'act:tabs(own)', which this session's grant does not hold."
+      },
+      "declared": "act:tabs(own)",
+      "missing": "act:tabs(own)",
+      "name": "missing",
+      "reason": "open_tab needs 'act:tabs(own)', which this session's grant does not hold.",
+      "tool": "open_tab"
+    },
+    {
+      "decision": {
+        "decision": "deny",
+        "missing": "read:sidebar",
+        "reason": "get_tab requires 'read:sidebar', but the request declared 'act:tabs(own)'. A capability the caller chooses is not an authorization."
+      },
+      "declared": "act:tabs(own)",
+      "missing": "read:sidebar",
+      "name": "mapping-mismatch",
+      "reason": "get_tab requires 'read:sidebar', but the request declared 'act:tabs(own)'. A capability the caller chooses is not an authorization.",
+      "tool": "get_tab"
+    },
+    {
+      "decision": {
+        "decision": "deny",
+        "missing": "execute:javascript",
+        "reason": "The agent surface cannot navigate to this URL scheme."
+      },
+      "name": "unsafe-scheme"
+    }
+  ],
+  "provenance": "Reason strings and decision wire forms copied from PolicyEngine.evaluate and PolicyDecision.Codable in Sources/AgentSurface/PolicyEngine.swift."
+}

@@ -1,0 +1,470 @@
+use crab_state::{
+    EngineProfileID, PaneID, SelectionError, SidebarItemID, SpaceID, WindowID, WorkspaceDocument,
+};
+use serde_json::Value;
+
+const V7: &str = include_str!("fixtures/workspace-v7.json");
+const SWIFT_ORACLE_V7: &str = include_str!("fixtures/workspace-v7-swift-encoded.json");
+
+#[test]
+fn current_swift_json_encoder_v7_fixture_decodes_and_round_trips() {
+    let input: Value = serde_json::from_str(SWIFT_ORACLE_V7).unwrap();
+    let document = WorkspaceDocument::from_json(SWIFT_ORACLE_V7).unwrap();
+
+    assert_eq!(document.to_value().unwrap(), input);
+    assert_eq!(
+        serde_json::from_str::<Value>(&document.to_json().unwrap()).unwrap(),
+        input
+    );
+}
+
+#[test]
+fn decodes_and_reencodes_sanitized_v7_without_losing_unported_fields() {
+    let input: Value = serde_json::from_str(V7).unwrap();
+    let document = WorkspaceDocument::from_json(V7).unwrap();
+    assert_eq!(document.to_value().unwrap(), input);
+    assert_eq!(document.workspace().windows.len(), 2);
+    assert_eq!(document.workspace().windows[0].spaces.len(), 2);
+
+    let serialized = document.to_json().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&serialized).unwrap(), input);
+    assert_eq!(
+        document.workspace().windows[0].spaces[0].unpinned[0].url(),
+        Some("https://a.example/")
+    );
+    assert_eq!(
+        document.workspace().windows[0].spaces[0].unpinned[0].title(),
+        "a.example"
+    );
+}
+
+#[test]
+fn refuses_legacy_and_future_schema_versions_before_decoding_documents() {
+    for version in [1, 6, 8, 999] {
+        let input = serde_json::json!({"schemaVersion": version, "document": {"discard": true}});
+        assert_eq!(
+            WorkspaceDocument::from_value(input),
+            Err(SelectionError::UnsupportedSchemaVersion(version))
+        );
+    }
+    assert!(WorkspaceDocument::from_json("not json").is_err());
+}
+
+#[test]
+fn selecting_space_and_item_updates_one_rust_owned_document() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = WindowID::new("ws_main");
+    let work = SpaceID::new("sp_work");
+    let work_item = SidebarItemID::new("si_work_other");
+
+    assert!(document.select_space(&window, &work).unwrap());
+    assert!(document.select_item(&window, &work, &work_item).unwrap());
+
+    let state = &document.workspace().windows[0];
+    assert_eq!(state.active_space_id.as_ref(), Some(&work));
+    assert_eq!(
+        state.spaces[1].active_pane_id.as_ref().unwrap().as_str(),
+        "pn_work"
+    );
+    assert_eq!(state.spaces[1].content[0].item_id, work_item);
+    assert_eq!(state.spaces[1].content.len(), 1);
+    assert_eq!(
+        document.to_value().unwrap()["document"]["windows"][0]["futureWindowField"],
+        "preserve-me"
+    );
+}
+
+#[test]
+fn selecting_the_already_active_space_is_a_no_op() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let original = document.clone();
+    assert!(!document
+        .select_space(&WindowID::new("ws_main"), &SpaceID::new("sp_home"))
+        .unwrap());
+    assert_eq!(document, original);
+}
+
+#[test]
+fn selecting_an_item_already_shown_activates_its_existing_pane() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let changed = document
+        .select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_b"),
+        )
+        .unwrap();
+    assert!(changed);
+    let space = &document.workspace().windows[0].spaces[0];
+    assert_eq!(space.active_pane_id.as_ref().unwrap().as_str(), "pn_right");
+    assert_eq!(
+        space.content.len(),
+        2,
+        "selection must not duplicate an existing item pane"
+    );
+    assert_eq!(space.content[0].item_id.as_str(), "si_a");
+    assert_eq!(space.content[1].item_id.as_str(), "si_b");
+}
+
+#[test]
+fn selecting_a_new_item_reuses_the_active_pane_and_keeps_other_panes() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let changed = document
+        .select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_c"),
+        )
+        .unwrap();
+    assert!(changed);
+    let space = &document.workspace().windows[0].spaces[0];
+    assert_eq!(space.content.len(), 2);
+    assert_eq!(space.content[0].id.as_str(), "pn_left");
+    assert_eq!(space.content[0].item_id.as_str(), "si_c");
+    assert_eq!(space.content[1].item_id.as_str(), "si_b");
+}
+
+#[test]
+fn stale_cross_window_and_noncurrent_ids_fail_without_mutation() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let stale = document.clone();
+    assert_eq!(
+        document.select_space(&WindowID::new("ws_gone"), &SpaceID::new("sp_home")),
+        Err(SelectionError::UnknownWindow)
+    );
+    assert_eq!(document, stale);
+
+    assert_eq!(
+        document.select_space(&WindowID::new("ws_main"), &SpaceID::new("sp_other")),
+        Err(SelectionError::SpaceBelongsToAnotherWindow)
+    );
+    assert_eq!(document, stale);
+
+    assert_eq!(
+        document.select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_remote"),
+        ),
+        Err(SelectionError::ItemBelongsToAnotherWindow)
+    );
+    assert_eq!(document, stale);
+
+    assert_eq!(
+        document.select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_work"),
+        ),
+        Err(SelectionError::ItemIsNotInCurrentSpace)
+    );
+    assert_eq!(document, stale);
+
+    assert_eq!(
+        document.select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_stale"),
+        ),
+        Err(SelectionError::UnknownItem)
+    );
+    assert_eq!(document, stale);
+}
+
+#[test]
+fn selecting_items_in_an_inactive_space_is_refused_transactionally() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let original = document.clone();
+    assert_eq!(
+        document.select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_work"),
+            &SidebarItemID::new("si_work"),
+        ),
+        Err(SelectionError::SpaceIsNotActive)
+    );
+    assert_eq!(document, original);
+}
+
+#[test]
+fn selecting_from_swift_displayed_fallback_space_works_when_stored_id_is_stale() {
+    let mut input: Value = serde_json::from_str(V7).unwrap();
+    input["document"]["windows"][0]["activeSpaceID"] =
+        serde_json::json!({"rawValue": "sp_removed"});
+    let mut document = WorkspaceDocument::from_value(input).unwrap();
+
+    assert!(document
+        .select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_c"),
+        )
+        .unwrap());
+    assert_eq!(
+        document.workspace().windows[0]
+            .active_space()
+            .unwrap()
+            .id
+            .as_str(),
+        "sp_home"
+    );
+    assert_eq!(
+        document.workspace().windows[0]
+            .active_space_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "sp_removed"
+    );
+    assert_eq!(
+        document.current_url(&WindowID::new("ws_main")),
+        Some("https://c.example/")
+    );
+}
+
+#[test]
+fn item_selection_without_a_pane_is_refused_without_state_change() {
+    let mut input: Value = serde_json::from_str(V7).unwrap();
+    input["document"]["windows"][0]["spaces"][0]["content"] = Value::Array(vec![]);
+    input["document"]["windows"][0]["spaces"][0]["activePaneID"] = Value::Null;
+    let mut document = WorkspaceDocument::from_value(input).unwrap();
+    let original = document.clone();
+    assert_eq!(
+        document.select_item(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_a"),
+        ),
+        Err(SelectionError::NoPaneAvailable)
+    );
+    assert_eq!(document, original);
+}
+
+#[test]
+fn missing_optional_selection_ids_follow_current_swift_decode_defaults() {
+    let mut input: Value = serde_json::from_str(V7).unwrap();
+    input["document"]["windows"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("activeSpaceID");
+    input["document"]["windows"][0]["spaces"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("activePaneID");
+
+    let document = WorkspaceDocument::from_value(input).unwrap();
+    let window = &document.workspace().windows[0];
+    assert_eq!(window.active_space_id.as_ref().unwrap().as_str(), "sp_home");
+    assert_eq!(
+        window.spaces[0].active_pane_id.as_ref().unwrap().as_str(),
+        "pn_left"
+    );
+}
+
+fn empty_browser() -> WorkspaceDocument {
+    WorkspaceDocument::bootstrap_single_tab(
+        EngineProfileID::new("pf_demo"),
+        "Default",
+        "storage-demo",
+        WindowID::new("ws_demo"),
+        SpaceID::new("sp_demo"),
+        PaneID::new("pn_demo"),
+        SidebarItemID::new("si_demo"),
+        "New Tab",
+        None,
+    )
+}
+
+#[test]
+fn bootstrap_is_a_swift_shaped_v7_single_tab_document() {
+    let doc = empty_browser();
+    let value = doc.to_value().unwrap();
+    assert_eq!(value["schemaVersion"], 7);
+    assert_eq!(
+        value["document"]["profiles"][0]["id"]["rawValue"],
+        "pf_demo"
+    );
+    assert_eq!(value["document"]["windows"][0]["id"]["rawValue"], "ws_demo");
+    assert_eq!(
+        value["document"]["windows"][0]["spaces"][0]["unpinned"][0]["content"]["kind"],
+        "tab"
+    );
+    assert_eq!(
+        value["document"]["windows"][0]["spaces"][0]["unpinned"][0]["content"]["value"]
+            ["isAudible"],
+        false
+    );
+    assert_eq!(doc.current_url(&WindowID::new("ws_demo")), None);
+    assert_eq!(
+        doc.tabs(&WindowID::new("ws_demo"), &SpaceID::new("sp_demo"))
+            .unwrap()[0]
+            .is_active,
+        true
+    );
+    assert_eq!(WorkspaceDocument::from_value(value).unwrap(), doc);
+}
+
+#[test]
+fn open_select_update_and_projection_share_the_document_owner() {
+    let mut doc = empty_browser();
+    let window = WindowID::new("ws_demo");
+    let space = SpaceID::new("sp_demo");
+    let first = SidebarItemID::new("si_demo");
+    let second = SidebarItemID::new("si_two");
+    doc.open_tab(
+        &window,
+        &space,
+        PaneID::new("pn_two"),
+        second.clone(),
+        Some("Second".into()),
+        Some("https://two.example/".into()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(doc.active_item(&window).unwrap().id, first);
+    assert_eq!(doc.current_url(&window), None);
+    assert!(doc.select_item(&window, &space, &second).unwrap());
+    assert_eq!(doc.active_item(&window).unwrap().id, second);
+    assert_eq!(doc.current_url(&window), Some("https://two.example/"));
+
+    doc.update_tab_url(&second, Some("https://updated.example/path".into()))
+        .unwrap();
+    let tabs = doc.tabs(&window, &space).unwrap();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[1].title, "Second");
+    assert_eq!(tabs[1].url.as_deref(), Some("https://updated.example/path"));
+    assert!(tabs[1].is_active);
+}
+
+#[test]
+fn close_active_tab_falls_back_and_archives_only_after_last_pane_closes() {
+    let mut doc = empty_browser();
+    let window = WindowID::new("ws_demo");
+    let space = SpaceID::new("sp_demo");
+    let first = SidebarItemID::new("si_demo");
+    let second = SidebarItemID::new("si_two");
+    doc.open_tab(
+        &window,
+        &space,
+        PaneID::new("pn_two"),
+        second.clone(),
+        Some("Second".into()),
+        Some("https://two.example/".into()),
+        true,
+    )
+    .unwrap();
+
+    assert!(doc
+        .close_tab(&window, &space, &second, true, 123.5)
+        .unwrap());
+    assert_eq!(doc.active_item(&window).unwrap().id, first);
+    assert_eq!(doc.workspace().archive.len(), 1);
+    assert_eq!(doc.workspace().archive[0]["id"]["rawValue"], "si_two");
+    assert_eq!(doc.workspace().archive[0]["archivedAt"], 123.5);
+
+    assert!(doc
+        .close_tab(&window, &space, &first, false, 999.0)
+        .unwrap());
+    assert_eq!(doc.workspace().windows[0].spaces[0].content.len(), 0);
+    assert_eq!(doc.workspace().windows[0].spaces[0].active_pane_id, None);
+    assert_eq!(doc.workspace().archive.len(), 1);
+    assert_eq!(doc.active_item(&window), None);
+}
+
+#[test]
+fn open_tab_does_not_reuse_an_archived_stable_id() {
+    let mut doc = empty_browser();
+    let window = WindowID::new("ws_demo");
+    let space = SpaceID::new("sp_demo");
+    let item = SidebarItemID::new("si_demo");
+    doc.close_tab(&window, &space, &item, true, 1.0).unwrap();
+    let archived = doc.clone();
+    assert_eq!(
+        doc.open_tab(
+            &window,
+            &space,
+            PaneID::new("pn_reused"),
+            item,
+            None,
+            Some("https://again.example/".into()),
+            true,
+        ),
+        Err(SelectionError::DuplicateID)
+    );
+    assert_eq!(doc, archived);
+}
+
+#[test]
+fn close_tab_refuses_non_tab_items_without_mutating_the_document() {
+    let mut input: Value = serde_json::from_str(V7).unwrap();
+    input["document"]["windows"][0]["spaces"][0]["unpinned"][0]["content"] =
+        serde_json::json!({"kind": "easel", "value": {"title": "Board", "revision": 0}});
+    let mut document = WorkspaceDocument::from_value(input).unwrap();
+    let original = document.clone();
+    assert_eq!(
+        document.close_tab(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_a"),
+            true,
+            1.0,
+        ),
+        Err(SelectionError::ItemIsNotTab)
+    );
+    assert_eq!(document, original);
+}
+
+#[test]
+fn open_and_close_stale_or_cross_window_ids_are_transactional() {
+    let mut doc = empty_browser();
+    let before = doc.clone();
+    assert_eq!(
+        doc.open_tab(
+            &WindowID::new("ws_demo"),
+            &SpaceID::new("sp_missing"),
+            PaneID::new("pn_x"),
+            SidebarItemID::new("si_x"),
+            None,
+            None,
+            true,
+        ),
+        Err(SelectionError::UnknownSpace)
+    );
+    assert_eq!(doc, before);
+    assert_eq!(
+        doc.close_tab(
+            &WindowID::new("ws_other"),
+            &SpaceID::new("sp_demo"),
+            &SidebarItemID::new("si_demo"),
+            true,
+            1.0,
+        ),
+        Err(SelectionError::UnknownWindow)
+    );
+    assert_eq!(doc, before);
+    assert_eq!(
+        doc.close_tab(
+            &WindowID::new("ws_demo"),
+            &SpaceID::new("sp_demo"),
+            &SidebarItemID::new("si_stale"),
+            true,
+            1.0,
+        ),
+        Err(SelectionError::UnknownItem)
+    );
+    assert_eq!(doc, before);
+
+    let mut populated = WorkspaceDocument::from_json(V7).unwrap();
+    let populated_before = populated.clone();
+    assert_eq!(
+        populated.close_tab(
+            &WindowID::new("ws_main"),
+            &SpaceID::new("sp_home"),
+            &SidebarItemID::new("si_remote"),
+            true,
+            1.0,
+        ),
+        Err(SelectionError::ItemBelongsToAnotherWindow)
+    );
+    assert_eq!(populated, populated_before);
+}

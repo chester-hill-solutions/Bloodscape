@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-14T20:42:32.095464+00:00",
+  "scope": "Harbour Find UI with existing transitional Swift CEF host; not Swift-free browser hosting or complete Find acceptance",
+  "status": "bounded-pass",
+  "app_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/.cache/CrabRuneHarbour-Find.app",
+  "app_bundle_id": "com.chesterhillsolutions.rune-harbour-find-20261114",
+  "preview_left_open": true,
+  "provenance": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/.cache/harbour-find-build-provenance.json",
+    "sha256": "ce7228f0661ef1787e8a3ac1261b169693716344ae8316fe72a63b37cbf804ae"
+  },
+  "binary_sha256": "8b756b487bb3ded98759e6aa7cb413e5398050807dec8ea6fa8f133507f26cb2",
+  "native_library_sha256": "c834866e148cc6b5181dd8df1ea48af3afe2d4b3172cac2a2056084f97bbb3cf",
+  "screenshot": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/harbour-find-preview.png",
+    "sha256": "6e25b2b14ca41ea0c59c2a3681a97527504bfedc162fa6aed815437c6196419c"
+  },
+  "accessibility_snapshot": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/harbour-find-ax.txt",
+    "sha256": "d73daa3bb7fb3a8fa777b79155bef5e45c85107b234f6cf8c23d09a7574687f4"
+  },
+  "automated_checks": {
+    "cef_build": "pass",
+    "rune_tests_passed": 18,
+    "signature": "ad-hoc codesign strict verification passed"
+  },
+  "tests": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/harbour-evaluation/evidence/crab-harbour-find-tests.log",
+    "sha256": "a276b230fc3c3c78a8ecebc08439b641f582f6cc0fde12bebeed63b3e65387df"
+  },
+  "manual_cua_observations": [
+    "Command-F focuses real Find field from chat draft",
+    "disposable returns Match 1 of 1 and highlights actual right-page content",
+    "__absent_rust_find__ returns No matches found",
+    "Escape removes Find row, restores browser viewport and focuses right web page",
+    "Rust-only draft survives Find remains unchanged across searches and close/reopen",
+    "Find row reserves extra vertical space while sidebars/chat remain visible"
+  ],
+  "limits": [
+    "Existing Swift native host is retained only as a transitional preview",
+    "This session did not verify normal quit/relaunch of the Find build",
+    "Full multi-pane/IME/VoiceOver/keyboard/accessibility and lifecycle matrix remains open"
+  ],
+  "gate_case_promotions": 0
+}

@@ -13,9 +13,19 @@ exclude = [".cache/rune"]
 rune = { path = ".cache/rune/crates/rune" }
 raw-window-handle = "0.6.2"
 serde_json = "=1.0.154"
+crab-state = { path = "../../rust/crab-state", optional = true }
+crab-cef = { path = "../../rust/crab-cef", optional = true }
+crab-agent = { path = "../../rust/crab-agent", optional = true }
+crab-protocol = { path = "../../rust/crab-protocol", optional = true }
+
+[[bin]]
+name = "crab-rust-browser"
+path = "src/rust_browser.rs"
+required-features = ["rust-cef"]
 
 [features]
 cef = []
+rust-cef = ["dep:crab-state", "dep:crab-cef", "crab-cef/native-host", "dep:crab-agent", "dep:crab-protocol"]
 
 # Rune's dependency-level patch does not propagate to this workspace.
 [patch.crates-io]

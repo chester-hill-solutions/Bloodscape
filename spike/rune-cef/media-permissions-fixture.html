@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local media permissions fixture</title>
+  <style>
+    body { max-width: 44rem; margin: 1.5rem auto; padding: 0 1rem; font: 15px/1.4 system-ui, sans-serif; }
+    label { display: block; margin: .6rem 0 .25rem; }
+    input, button { font: inherit; }
+    button { margin: .35rem .35rem .35rem 0; }
+    output { display: block; min-height: 1.4em; overflow-wrap: anywhere; }
+    section { margin: .8rem 0; padding: .7rem; border: 1px solid #bbb; }
+    .embedded body { max-width: none; margin: 7px; padding: 0; font-size: 13px; }
+    .embedded section { margin: .35rem 0; padding: .4rem; }
+    .embedded label { margin: .25rem 0 .15rem; }
+    .embedded button { margin: .2rem .2rem .2rem 0; }
+    .embedded h1 { font-size: 17px; margin: 0 0 4px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Local media permissions fixture</h1>
+    <p>This page requests browser media access. It does not record or transmit media. It reports only track kind and state counts.</p>
+    <label for="media-draft">Media page draft</label>
+    <input id="media-draft" value="media-permission-draft" autocomplete="off">
+    <button id="test-page-click" type="button">Test page click</button>
+    <output id="click-status" aria-live="polite">No page click yet.</output>
+    <p><a href="#media-result">Jump to media result</a> · <a href="/page/a">Open Page A to test navigation</a></p>
+    <section>
+      <h2>Media requests</h2>
+      <button id="request-camera" type="button">Request camera</button>
+      <button id="request-microphone" type="button">Request microphone</button>
+      <button id="request-both" type="button">Request camera and microphone</button>
+      <button id="schedule-both" type="button">Schedule combined request</button>
+      <button id="stop-media" type="button">Stop media</button>
+      <p id="pending-count" aria-live="polite">Requests pending: 0</p>
+      <output id="media-result" aria-live="polite">No media request made.</output>
+      <output id="track-counts" aria-live="polite">No tracks active.</output>
+      <output id="permission-states" aria-live="polite">Permission state unavailable.</output>
+    </section>
+  </main>
+  <script>
+    const documentId = crypto.randomUUID();
+    const origin = location.origin;
+    const frameParameter = new URLSearchParams(location.search).get('frame');
+    const frameLabel = frameParameter === 'a' ? 'A' : frameParameter === 'b' ? 'B' : null;
+    const frameMetadata = frameLabel ? {frame_label: frameLabel} : {};
+    let nextSequence = 0;
+    let pending = 0;
+    const activeStreams = new Map();
+    const draft = document.querySelector('#media-draft');
+    const pendingOutput = document.querySelector('#pending-count');
+    const resultOutput = document.querySelector('#media-result');
+    const trackOutput = document.querySelector('#track-counts');
+    const setPending = () => { pendingOutput.textContent = `Requests pending: ${pending}`; };
+
+    if (frameLabel) {
+      document.documentElement.classList.add('embedded');
+      document.title = `Frame ${frameLabel} media permissions fixture`;
+      document.querySelector('h1').textContent = `Frame ${frameLabel} media permissions`;
+      document.querySelector('#request-camera').textContent = `Frame ${frameLabel} request camera`;
+      document.querySelector('#request-microphone').textContent = `Frame ${frameLabel} request microphone`;
+      document.querySelector('#request-both').textContent = `Frame ${frameLabel} request camera and microphone`;
+      document.querySelector('#schedule-both').textContent = `Frame ${frameLabel} schedule combined request`;
+      document.querySelector('#stop-media').textContent = `Frame ${frameLabel} stop media`;
+    }
+
+    document.querySelector('#test-page-click').addEventListener('click', event => {
+      document.querySelector('#click-status').textContent = `Page click trusted: ${event.isTrusted}`;
+      console.log('RUNE_CEF_CLICK ' + JSON.stringify({slot: 'media-permission', trusted: event.isTrusted, ...frameMetadata}));
+    });
+    draft.addEventListener('input', event => {
+      console.log('RUNE_CEF_INPUT ' + JSON.stringify({slot: 'media-permission', trusted: event.isTrusted, value: draft.value, ...frameMetadata}));
+    });
+
+    function trackCounts(tracks) {
+      const counts = {audio: {live: 0, ended: 0}, video: {live: 0, ended: 0}};
+      for (const track of tracks) {
+        if (!(track.kind in counts)) continue;
+        counts[track.kind][track.readyState === 'ended' ? 'ended' : 'live']++;
+      }
+      return counts;
+    }
+
+    function renderTracks() {
+      const tracks = Array.from(activeStreams.values()).flatMap(entry => entry.stream.getTracks());
+      const counts = trackCounts(tracks);
+      trackOutput.textContent = `Active tracks: audio ${counts.audio.live}, video ${counts.video.live}; ` +
+        `ended tracks: audio ${counts.audio.ended}, video ${counts.video.ended}.`;
+    }
+
+    async function requestMedia(kinds, trusted) {
+      const sequence = ++nextSequence;
+      const requestedKinds = [...kinds].sort();
+      const constraints = {audio: requestedKinds.includes('audio'), video: requestedKinds.includes('video')};
+      pending++;
+      setPending();
+      resultOutput.textContent = `Media request ${sequence} pending (${requestedKinds.join(' + ')}).`;
+      console.log('RUNE_CEF_MEDIA_REQUEST ' + JSON.stringify({
+        document_id: documentId, sequence, origin, requested_kinds: requestedKinds,
+        phase: 'requested', trusted_trigger: trusted, ...frameMetadata
+      }));
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        activeStreams.set(sequence, {stream, requestedKinds});
+        const counts = trackCounts(stream.getTracks());
+        pending--;
+        setPending();
+        renderTracks();
+        resultOutput.textContent = `Media request ${sequence} completed.`;
+        console.log('RUNE_CEF_MEDIA_RESULT ' + JSON.stringify({
+          document_id: documentId, sequence, origin, requested_kinds: requestedKinds,
+          outcome: 'success', track_counts: counts, ...frameMetadata
+        }));
+      } catch (error) {
+        pending--;
+        setPending();
+        const outcome = error?.name === 'NotAllowedError' || error?.name === 'PermissionDeniedError'
+          ? 'denied' : 'error';
+        resultOutput.textContent = `Media request ${sequence}: ${outcome}.`;
+        console.log('RUNE_CEF_MEDIA_RESULT ' + JSON.stringify({
+          document_id: documentId, sequence, origin, requested_kinds: requestedKinds,
+          outcome, error_name: typeof error?.name === 'string' ? error.name : 'UnknownError', ...frameMetadata
+        }));
+      }
+    }
+
+    document.querySelector('#request-camera').addEventListener('click', event => {
+      console.log('RUNE_CEF_CLICK ' + JSON.stringify({slot: 'media-permission', action: 'request-camera', trusted: event.isTrusted, ...frameMetadata}));
+      if (event.isTrusted) requestMedia(['video'], true);
+    });
+    document.querySelector('#request-microphone').addEventListener('click', event => {
+      console.log('RUNE_CEF_CLICK ' + JSON.stringify({slot: 'media-permission', action: 'request-microphone', trusted: event.isTrusted, ...frameMetadata}));
+      if (event.isTrusted) requestMedia(['audio'], true);
+    });
+    document.querySelector('#request-both').addEventListener('click', event => {
+      console.log('RUNE_CEF_CLICK ' + JSON.stringify({slot: 'media-permission', action: 'request-both', trusted: event.isTrusted, ...frameMetadata}));
+      if (event.isTrusted) requestMedia(['audio', 'video'], true);
+    });
+    document.querySelector('#schedule-both').addEventListener('click', event => {
+      console.log('RUNE_CEF_CLICK ' + JSON.stringify({slot: 'media-permission', action: 'schedule-both', trusted: event.isTrusted, ...frameMetadata}));
+      if (!event.isTrusted) return;
+      resultOutput.textContent = 'Combined media request scheduled.';
+      setTimeout(() => requestMedia(['audio', 'video'], false), 3000);
+    });
+    document.querySelector('#stop-media').addEventListener('click', event => {
+      console.log('RUNE_CEF_CLICK ' + JSON.stringify({slot: 'media-permission', action: 'stop-media', trusted: event.isTrusted, ...frameMetadata}));
+      if (!event.isTrusted) return;
+      const stopped = Array.from(activeStreams.entries());
+      for (const [, entry] of stopped) {
+        for (const track of entry.stream.getTracks()) track.stop();
+      }
+      for (const [sequence, entry] of stopped) {
+        console.log('RUNE_CEF_MEDIA_STOPPED ' + JSON.stringify({
+          document_id: documentId, sequence, origin, requested_kinds: entry.requestedKinds,
+          stopped_track_counts: trackCounts(entry.stream.getTracks()), ...frameMetadata
+        }));
+      }
+      activeStreams.clear();
+      const stoppedTracks = stopped.flatMap(([, entry]) => entry.stream.getTracks());
+      const stoppedCounts = trackCounts(stoppedTracks);
+      trackOutput.textContent = `Active tracks: audio 0, video 0; stopped tracks: ` +
+        `audio ${stoppedCounts.audio.ended} ended, video ${stoppedCounts.video.ended} ended.`;
+      resultOutput.textContent = 'Active media stopped.';
+    });
+
+    if (navigator.permissions?.query) {
+      const states = new Map();
+      const renderStates = () => {
+        document.querySelector('#permission-states').textContent = `Permission state: ${
+          ['camera', 'microphone'].map(name => `${name}: ${states.get(name) || 'unavailable'}`).join('; ')
+        }.`;
+      };
+      Promise.all(['camera', 'microphone'].map(async name => {
+        try {
+          const status = await navigator.permissions.query({name});
+          states.set(name, status.state);
+          status.addEventListener('change', () => {
+            states.set(name, status.state);
+            renderStates();
+          });
+        } catch (_) {
+          states.set(name, 'unavailable');
+        }
+      })).then(renderStates);
+    }
+  </script>
+</body>
+</html>

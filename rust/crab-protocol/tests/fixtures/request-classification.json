@@ -1,0 +1,12 @@
+[
+  {"name":"blank","line":"   ","classification":"blank"},
+  {"name":"malformed","line":"{ this is not json","classification":"malformed"},
+  {"name":"array","line":"[1,2,3]","classification":"not_object"},
+  {"name":"string","line":"\"just a string\"","classification":"not_object"},
+  {"name":"number","line":"42","classification":"not_object"},
+  {"name":"boolean","line":"true","classification":"not_object"},
+  {"name":"null","line":"null","classification":"not_object"},
+  {"name":"response object","line":"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}","classification":"not_request"},
+  {"name":"notification","line":"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}","classification":"notification"},
+  {"name":"request","line":"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}","classification":"request"}
+]

@@ -1,0 +1,153 @@
+{
+  "schema": 1,
+  "validation_scope": "BV56 synthetic media iframe lifecycle and callback isolation; prototype only",
+  "positive_run": {
+    "artifact": "spike/rune-cef/.cache/bv56-frame-lifecycle-result.json",
+    "sha256": "807118e09384d3912547bb6d4b3754e734e11700cffa676c98bbae1c93901d94",
+    "log": "spike/rune-cef/.cache/bv56-media-frames.log",
+    "log_sha256": "1fed36a42d38c2e4a0b2c35895223dabed71b910027d63005a60906abf824989",
+    "checker_sha256": "4d5fdfad3be8580c695c64f7fce61165873b910302bcbd1b55680fab88f0ed58",
+    "startup_manifest": "spike/rune-cef/.cache/bv56-build-provenance.json",
+    "startup_manifest_sha256": "6c88739aad1d1022b8f8f65312d97aee6eb8f178e03c8e9c379fa76b66be7694",
+    "provenance": {
+      "source_sha256": "f661856f87e72d8902fed6f5b976738a548bd94f47af9e5206c433dbd8b7db9a",
+      "build_binary_sha256": "48cd5ae09b0fe9e6947eebbe1426f81e43ba9dd2161475c1d3f47f32676e3360",
+      "packaged_binary_sha256": "c22f72a24788559bcbc345c1b3fcc5a06f07c78fbc984d2e133b92a08f9fc661",
+      "native_library_sha256": "5f612b8368e04b490af4bbc925bb1e822384735b97c8f626c676c56d62ed5445",
+      "native_library_path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/.cache/cef150-evaluation/workspace/spike/rune-cef/cef-host/.build/arm64-apple-macosx/debug/libCrabRuneCEF.dylib"
+    },
+    "checks": {
+      "synthetic_profile_requires_native_callbacks": true,
+      "exact_media_kind_masks_and_owner_tab_identity": true,
+      "camera_microphone_and_combined_decisions": false,
+      "original_request_results_and_track_counts": false,
+      "background_window_and_tab_peer_focus": false,
+      "stop_revokes_capture_and_requires_new_review": false,
+      "navigation_reload_stop_close_document_replacement_and_quit": false,
+      "host_retained_media_cleanup_and_cef_shutdown": true,
+      "iframe_origins_and_frame_scoped_callback_identity": true,
+      "frame_a_camera_allow_stop": true,
+      "frame_a_camera_and_frame_b_combined_allow_stop": false,
+      "same_document_fragment_pending_block_preserves_frame": true,
+      "overlapping_frame_a_remove_aborts_only_a_and_b_continues": true,
+      "same_origin_frame_replacement_cancels_old_and_reviews_new": true,
+      "cross_origin_frame_replacement_cancels_old_and_reviews_new": true,
+      "top_level_camera_allow_stop_regression": true,
+      "frame_b_combined_completion_included": false,
+      "frame_b_combined_safe_abort_after_active_observation": true
+    },
+    "startup_checker": {
+      "path": "spike/rune-cef/.cache/bv56-startup-verify-media-permissions.py",
+      "sha256": "b7c94999a4471bca5a6c72cefbe47eb8ecc638777e5d6b75d113fdd929ef27dd"
+    }
+  },
+  "full_frames_mode": {
+    "passed": false,
+    "artifact": "spike/rune-cef/.cache/bv56-frames-final.err",
+    "error_sha256": "9e8573a36eb2481c0e42857a9fc94a1503c5345e8952331df8dbbad34b77aa71",
+    "failure": "No original page result for stalled cross-origin Frame B camera+microphone request EB290391-F147-4466-80B4-B97D113961B5 after native Allow; CEF reported audio and video active, but the page promise did not settle.",
+    "safe_abort": "Parent used native document-reload Stop sharing; later CEF observer reported both tracks inactive. This is evidence of an abort path, not completed combined-media success."
+  },
+  "negative_controls": {
+    "script": "spike/rune-cef/.cache/bv56-frame-negative-controls.py",
+    "script_sha256": "9c7dd66415d501b81dee75e54bc17995a25b3a491fe9cc43ea85e277c9b35744",
+    "results": "spike/rune-cef/.cache/bv56-frame-negative-controls.json",
+    "results_sha256": "d156fe682f8e45c8854e9d71377752b4cab399ec23029b7af3a852c66f0524be",
+    "all_rejected": true,
+    "cases": [
+      {
+        "name": "wrong-terminal-frame-id",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: MEDIA_PERMISSION_INVALIDATED changed frame_id for media request EA18D63B-D8C1-47AA-B5B0-C3D3922A1864",
+        "mutated_log_sha256": "0063bc5028a058e09db66f2f5bfdf68d5caa578f10b9e74027f58a53f32a5931"
+      },
+      {
+        "name": "wrong-required-action-owner",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: Missing pending Frame A fragment navigation followed by Block",
+        "mutated_log_sha256": "5d397deffd21c7f0065f65f0c322ad47d32312c4a6fe44f569f28e2418d54381"
+      },
+      {
+        "name": "missing-matching-frame-detach",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: Removing Frame A with its Review open must abort that exact pending sheet",
+        "mutated_log_sha256": "f5581e87a893c7118e365745e6e052c396477c56b8cd440b79a5b832cec3c774"
+      },
+      {
+        "name": "wrong-sibling-terminal-frame-id",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: MEDIA_PERMISSION_RESOLVED changed frame_id for media request 689A60F1-A95E-4C01-AA24-F6176C17395F",
+        "mutated_log_sha256": "18be88b05512b7f2ff8aa9f09aad8332eb47ce92a00048687a38b5defd9d0b25"
+      },
+      {
+        "name": "missing-stalled-capture-inactive-state",
+        "rejected": true,
+        "stderr_excerpt": "AssertionError: Both tracks must be inactive before another fixture request",
+        "mutated_log_sha256": "d85fb447207f25815c65e17f07ade1e72718ba837306859236748c8a8033d317"
+      }
+    ]
+  },
+  "verification_tests": {
+    "native_xctest_count": 18,
+    "swift_testing_count": 15,
+    "native_total_passed": 33,
+    "native_log": "spike/rune-cef/.cache/bv56-native-tests-attempt2.log",
+    "native_log_sha256": "d510fb60b9591c3a43d2d9e417a23a07addc73090453c96d48e76cad5a7d4789",
+    "fixture_test_count": 13,
+    "fixture_log": "spike/rune-cef/.cache/bv18c-fixture-tests.log",
+    "fixture_log_sha256": "2a2f1aaa96e1afe5792491ed9efe965291f160a2c5bccec48d89067d2fb2cbe2",
+    "provenance_test_count": 5,
+    "provenance_log": "spike/rune-cef/.cache/bv18c-fixture-tests.log",
+    "provenance_log_sha256": "2a2f1aaa96e1afe5792491ed9efe965291f160a2c5bccec48d89067d2fb2cbe2",
+    "fixture_and_provenance_total_passed": 18
+  },
+  "historical_attempts": {
+    "initial_patch_dry_run": {
+      "path": "spike/rune-cef/.cache/bv56-patch-dry-run-attempt1.log",
+      "sha256": "8935264f2546c3018a08a82c8378c2877c18c8d3ac799dbb53442e4614ce768d",
+      "note": "Initial dry run had failed patch hunks; final preparation/build used the corrected patch."
+    },
+    "initial_native_test_attempt": {
+      "path": "spike/rune-cef/.cache/bv56-native-tests.log",
+      "sha256": "e5e4c94ccdb5fe1859b9126609c760511deb6f1f3cc6d42c211147a6ae7ba408",
+      "note": "Earlier test attempt failed; corrected harness was rerun with all 18 XCTest and 15 Swift Testing cases passing."
+    },
+    "initial_checker_replay": {
+      "path": "spike/rune-cef/.cache/bv56-frames.err",
+      "sha256": "49d36bfa87ef8d528ecdd1cf895f4d080891f07f501768834ec9b0b19fc74929",
+      "note": "Replay exposed missing exactly_one helper; fixed without changing full capture assertions. A separate lifecycle mode explicitly excludes combined completion; its output flag was corrected before final replay/negative controls."
+    }
+  },
+  "media_probe": {
+    "sample_path": "spike/rune-cef/.cache/bv56-audio-helper-sample.txt",
+    "sample_sha256": "eab3a7bc751164b79a7fa6f115db52769eab2e511e0b2ef4182b120910b64149",
+    "observation": "A two-second sample shows AudioService waiting in a synchronous CoreAudio HasProperty call while the page combined-stream promise was pending. CEF reported audio/video active about 228 seconds before the browser reload-to-stop action; the sample does not establish an uninterrupted HAL wait for that whole interval or its underlying cause. No hardware identity or media contents were collected."
+  },
+  "scope_limits": {
+    "synthetic_media_only": true,
+    "frame_lifecycle_bounded_mode_only": true,
+    "combined_capture_completion_verified": false,
+    "real_device_access_verified": false,
+    "real_os_permission_verified": false,
+    "full_SEC01_passed": false,
+    "full_75_case_matrix_passed": false,
+    "production_migration_gate_passed": false
+  },
+  "restored_package": {
+    "manifest_path": "spike/rune-cef/.cache/bv56-restored-provenance.json",
+    "manifest_sha256": "873ea088520cb0603f9860e0fef31c8717f63490c8c82e6f0c1a39cbdb72694d",
+    "compiled_source_native_raw_and_signed_binary_unchanged": true,
+    "changed_runtime_inputs": [
+      "spike/rune-cef/verify-media-permissions.py"
+    ],
+    "synthetic_media": true,
+    "windows": true,
+    "tabs": true
+  },
+  "shutdown_observation": {
+    "candidate_and_helpers_stopped": true,
+    "owned_fixture_server_stopped": true,
+    "user_caffeinate_pid_4062_untouched": true
+  },
+  "historical_replay_requirements": "With the candidate stopped and the matching compiled sources/binaries retained, use the archived BV56 startup manifest for historical semantic replay, then restore the final manifest in a finally block. The final package differs only in its runtime checker hash; retain startup and replay checker hashes separately."
+}

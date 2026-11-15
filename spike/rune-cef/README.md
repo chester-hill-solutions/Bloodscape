@@ -1,10 +1,111 @@
 # Rune + CEF feasibility spike — disposable
 
-Question: can Rune's ordinary native shell coexist with the browser's existing
-`CEFApplication` and host a real, interactive windowed Chromium child view?
+> **Active replacement, 2026-11-14:** `crab-rust-browser` selects the Swift-free `rust-cef` backend and consumes `rust/crab-state` directly. Its native CEF host/helpers live in `rust/crab-cef`. The V11 [native flow receipt](rust-native-flows-validation.json) records 61 foundation tests (21 CEF, 12 protocol, 28 state) plus 10 consumer tests, and bounded live acceptance for native Review of alert/confirm/prompt, request-ID matching, Stay/Leave serial quit, titlebar-close interception, merged Rune/Chromium accessibility, and concealed-tab hit testing. The store uses the atomic v7 format with its own disposable single-profile topology. Unicode paste passed; full IME and VoiceOver remain open. V11 also passed clean quit and same-build restore of IDs 8 and 12 with distinct URLs and item 12 active; zero owned processes were observed twice. The V11 review preview remains preserved and open; V17 is a separate journey candidate. The earlier [first Swift-free browsing slice](rust-native-browser-validation.json) and transitional Swift-host Harbour receipts ([first page](harbour-first-page-validation.json), [Find](harbour-find-validation.json)) remain historical evidence. Send and Snip remain unavailable. No ledger gates are promoted: real-profile/keychain acceptance, full Swift-free product cutover, and the remaining browser gate remain open. [MASTER-PLAN.md](../../MASTER-PLAN.md) is the sole active execution plan.
 
-This is isolated from the product package, real profiles, agent transport and
-shipping bundles. No migration has been enabled in the browser.
+This directory retains the historical Rune/CEF feasibility work. The current
+application candidate is the opt-in Swift-free Rust browser; this spike remains
+isolated from the product package, real profiles, production transports and
+shipping bundles.
+
+## Swift-free internal candidate
+
+The V11 native flow receipt remains historical evidence. It covers the
+disposable v7 store and the bounded dialog, accessibility and close flows
+described above; it does not establish product migration or full IME/VoiceOver
+acceptance.
+
+### V17 own-tab journey acceptance
+
+The pagination mutation token tracks child and text changes; attribute/CSS-only
+changes do not advance it.
+
+The current opt-in candidate is packaged with
+`package-rust-browser.py --agent-journey`. Eleven tools execute while all 69
+catalog descriptors remain discoverable: `capabilities`, six browser-state
+reads, and `open_tab`, `navigate`, `wait_for_navigation`, and `get_page_text`.
+The preview uses a disposable nonprivate agent profile and connection-owned
+tabs. New tabs open in the background; navigation refuses the foreground tab.
+Page text is plain text from one fixed top-document script (8 KiB default,
+32 KiB maximum). Pagination uses a mutation-generation token; document identity
+and session ownership are rechecked. Child frames, arbitrary JavaScript, and
+`content_quiet` waits are unavailable. Disconnect cancels pending work and
+unclaims tabs without closing them.
+
+The V17 actual-CEF verifier passed, completing 45 MCP requests
+plus one abandoned/canceled read and recorded 42 audit events. Native Find
+verified three matches, Next 1→2, Shift-Return 2→1, a no-match result, and
+Escape restoring the draft and native keyboard input. V16's concurrent
+background-open focus failure is fixed: CEF `on_set_focus` vetoes hidden/new
+browser focus, and Find stays focused through background opens A and B. Cmd-Q
+left zero owned processes and removed the socket, discovery record, and private
+parent directory. No page markers appeared in runtime, CEF, or audit logs.
+
+The Rust suites pass 126 tests (113 workspace, 13 consumer; 38 CEF tests, with
+the nested child probe counted once). The final
+[V17 journey receipt](rust-agent-journey-validation.json) records acceptance.
+V14-V16 remain historical journey runs, including the Find focus failures
+fixed here. The preview is bounded evidence, not full migration or ledger
+promotion. `MASTER-PLAN.md` is the sole active execution queue.
+
+### V20 native permission and download services
+
+The V20 actual-CEF run completed 45 MCP requests plus one abandoned read and
+recorded 42 audit events. Quiet permission arrival and Escape preserved the
+message draft. Direct-click geolocation Deny passed in a separate same-binary
+session;
+fake camera Allow produced one video track, and Stop reduced it to zero. The run
+used fake devices and made no real hardware capture or OS permission grant.
+Four required downloads completed with matching bytes. Explicit cancel, tab
+cancel, and window quit each ended as CEF-canceled with successful cleanup of
+private partial directories; interrupted reason 38 cleaned its partial
+directory too. A slow completion preserved its bytes after close review opened. Final quit reported zero owned CEF instances. Eleven tools execute while
+all 69 catalog entries remain available.
+
+The final suite has 142 tests (129 workspace, including 54 CEF; 13 consumer).
+See the [V20 native services receipt](rust-native-services-validation.json).
+V18 remains diagnostic history; V19 was not launched after a format-only
+failure, and V20 is the accepted candidate. Return activation and Tab containment
+failed and remain open. IME, VoiceOver, narrow-layout, real hardware/OS grants,
+profile/authentication, Open/Reveal, persisted history, and full Swift-free
+product cutover remain unverified. The historical V17 preview remains open;
+V20 does not imply it was closed. `MASTER-PLAN.md` remains the sole active
+execution queue.
+
+#### Historical V12/V13 read-only endpoint
+
+V12/V13 used the distinct opt-in `--agent-read` surface; its live evidence is
+in [the read-only endpoint receipt](rust-agent-read-validation.json). Those
+runs remain read-only history and are not evidence for the V17 journey tools.
+
+To rebuild from the repository root with the existing cached toolchain/CEF:
+
+```sh
+export CARGO_HOME="$PWD/spike/rune-cef/.cache/cargo"
+export RUSTUP_HOME="$PWD/spike/rune-cef/.cache/rustup"
+export PATH="$CARGO_HOME/bin:$PATH"
+export RUSTUP_TOOLCHAIN=1.99.1
+export CARGO_TARGET_DIR="$PWD/spike/rune-cef/.cache/harbour-evaluation/workspace/spike/rune-cef/target"
+export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+cargo build --manifest-path spike/rune-cef/Cargo.toml --features rust-cef --bin crab-rust-browser --locked --offline
+cargo build --manifest-path rust/Cargo.toml -p crab-cef --features native-host --bin crab-cef-helper --locked --offline
+python3 spike/rune-cef/package-rust-browser.py \
+  --browser "$CARGO_TARGET_DIR/debug/crab-rust-browser" \
+  --helper "$CARGO_TARGET_DIR/debug/crab-cef-helper" \
+  --framework 'spike/rune-cef/.cache/cef150-evaluation/extracted/cef_binary_150.0.9+g81b0088+chromium-150.0.7871.46_macosarm64_minimal/Release/Chromium Embedded Framework.framework' \
+  --output spike/rune-cef/.cache/CrabRustBrowser-local.app
+```
+
+The packager refuses to overwrite an existing output. Each output stem gets its
+own bundle identifier and disposable support directory, so candidates can be
+distinguished by output name. `--fixture PATH` selects the local HTML fixture
+(the default is `rust-browser-fixture.html`). For audited builds,
+`--compile-receipt PATH` checks source and binary hashes against a compile
+receipt. The default framework path is cloned and ad-hoc signed for internal
+evaluation. To preserve the signature of an already signed embedded CEF clone,
+pass `--reuse-framework-signature --framework-source-receipt PATH`; the
+packager verifies the source receipt points to that framework and checks its
+signature before reusing it. This recipe is not a distribution or real-profile
+cutover.
 
 ## Results, 2026-11-11
 
@@ -28,6 +129,9 @@ shipping bundles. No migration has been enabled in the browser.
 | Resize and paused-alert hide/show | **PASS, bounded live observation** | Native titlebar resize preserves browser identities and field values. Logical concealment uses alpha zero, AX hidden state and hit-test exclusion while leaving the CEF native view unhidden. During a paused alert, the same pending request and the requesting page's AX subtree remain available after show, before Review; peer selection, typing and marked composition remain intact. Earlier `NSView.isHidden` experiments lost the paused page's AX cache and are historical, superseded diagnostics. |
 | Browser address/navigation | **PASS, bounded live sequence** | Strict provenance-bound navigation and paused-alert accessibility verifiers pass. Immediate typed URLs on both panes, draft retention through polling and Escape restore, page-click address sync, history, redirect, slow-load Stop, Reload, 503 and refused-connection attempted URL all passed. This does not pass the 75-case gate. |
 | File selection and cross-origin input | **PASS, bounded CEF 150 regression** | Single and multiple selections retain their DOM FileLists after a trusted chooser Cancel, with no extra input/change events. Two generated uploads reached the local fixture with matching filenames, sizes and hashes. Cross-origin keyboard editing and Unicode paste pass. Broader FILE-03 coverage remains open. The old CEF 148 cancellation failure remains as historical evidence. |
+| Download cancellation and interruption | **PASS, bounded lifecycle** | A live slow download was canceled after partial progress; a second was interrupted by the fixture's content-length mismatch. Both partial directories were removed. CEF reports zero terminal bytes for both outcomes, so partial progress is proven from the cancel intent/accepted receipt and the exact interrupted payload byte count is not claimed. Five repeated policy callbacks reused the same download identity and destination. Close/quit during an active transfer remains unverified. See [BV-63](bv63-download-lifecycle-validation.json). |
+| PDF viewing and HTTPS | **PASS, bounded separate runs** | The loopback PDF displayed three pages and passed page, zoom, scroll, Return/Back, Download and Print/Cancel observations; its saved file matched the fixture. A separate final candidate loaded one W3C HTTPS PDF and downloaded 13,264 bytes matching a verified reference hash. Reopening downloads, Save As, print output and broader WEB-04 remain untested. See [BV-66](bv66-pdf-validation.json). |
+| Page find controls | **PASS, bounded; AX action reliability partial** | Single Return, Next/Previous, Shift-Return, spaces, Escape text retention, Cmd-F repeat, Cmd-L, pane/tab switches and reload target retention passed on the final candidate. Four native focus receipts succeeded. Batched AX Next/Close after a pane switch produced no native request; pointer retry worked. This unisolated AX-action failure and the prototype bridge's lack of exposed CEF find-result callbacks keep MAC-01 partial. See [BV-64](bv64-find-validation.json). |
 | Quiet HTTP authentication | **PASS, bounded live sequence** | Arrival preserves peer focus, selection and continued typing; deliberate Review alone opens labeled username/secure-password fields. Cancel returns to the peer. Wrong credentials produce a quiet retry; valid fixture credentials succeed. Navigation, Stop and page close cancel waiting callbacks. Six callback identities resolve once, followed by clean shutdown. |
 | VoiceOver | **NOT VERIFIED** | VoiceOver was temporarily enabled, but desktop tooling could not expose its navigation/search panel or spoken output, so no navigation pass is claimed. VoiceOver was restored off. Canadian input source, input-menu setting, Globe-key action and English (Canada) dictation setting were also restored. |
 | Remaining browser matrix | **NOT VALIDATED** | Other IME scenarios, actual VoiceOver, OS notifications/background activation, overlays beyond the paused-alert observation, full tab/window workflows and the 75-case gate remain open. |
@@ -57,6 +161,151 @@ See [BV-38 consolidated evidence](bv38-window-validation.json), including the
 historical failure and final-source fingerprints. The tested multi-window/tab
 configuration is restored; the app, helpers and fixture server are stopped.
 Broader window workflows and the full 75-case migration gate remain open.
+
+Generic geolocation prompts now have **bounded quiet Block/Dismiss acceptance**
+in the isolated CEF 150 prototype. A request remains pending while the page and
+foreground editor stay usable; deliberate Review completes the original request.
+Background windows/tabs retain selection and typing. Navigation, Reload, Stop,
+tab close, native dismissal and quit with an open sheet clean up the matching
+callback. JS alerts/authentication, local/global Stay and both legacy modes were
+rechecked. All 27 native tests pass. See [BV-40 permission evidence](bv40-permissions-validation.json).
+That BV-40 scope excludes Allow and device permissions. The newer media slice
+below extends the prototype; the 75-case migration gate stays open.
+
+Top-level camera and microphone requests now have **bounded synthetic-device
+acceptance**: quiet Review with Block, Dismiss/Escape and Allow Once; exact camera,
+microphone and combined streams; page Stop; native capture-state indicators in
+chrome/tabs/windows; and explicit browser document reload to stop sharing.
+Navigation, Reload, Stop, tab close, document replacement and quit clean up pending
+callbacks. Background selection/typing, same-document retry, separate incognito
+browser contexts, alert/auth/location and Stay/legacy regressions were checked.
+All 32 native tests pass. See [BV-54 media evidence](bv54-media-validation.json).
+The initial microphone stream took about 32 seconds; warm combined startup was
+subsecond. Performance remains unvalidated.
+
+At BV-54, physical-device approval was pending. Tool review rejected a real-camera grant,
+yet a live track was subsequently observed and immediately stopped; its cause is
+unverified and it is excluded from pass claims. The fixture records no media and
+uploads none. With subsequent explicit user approval, [BV-55](bv55-platform-media-validation.json)
+passed non-synthetic camera Allow, Stop, fresh Review and Block, with clean quit.
+Camera authorization was already present; device identity was not collected.
+Microphone and combined requests stalled before any Host permission receipt;
+two audio-helper samples show a synchronous CoreAudio/HAL wait. Their platform
+checks remain open. OS denial, full embedded-frame capture,
+remembered-grant revocation and persistent-profile isolation remain open. Desktop
+capture keeps the existing denial fallback. The final stopped
+package uses windows/tabs enabled and synthetic devices enabled.
+
+Embedded device requests use the same quiet Review queue. The earlier [BV-56
+attempt](bv56-frame-media-validation.json) had bounded lifecycle evidence but
+failed full frame acceptance because cross-origin combined capture did not
+return its page result. That incomplete attempt is superseded by the later strict
+BV-62 run below; retain the original failure as diagnostic history. The full
+75-case gate remains open.
+
+[BV-62 frame validation](bv62-frame-media-validation.json) passes the strict
+two-window iframe sequence: Frame A camera Allow/Stop, cross-origin Frame B
+combined Allow/Stop, fragment retention, exact-frame cancellation with its sheet
+open, surviving sibling request, same/cross-origin replacement with fresh
+Review, and the top-level regression. All ten native permission requests were
+correlated; five altered-log controls were rejected. The run's source snapshot is
+the pre-integration `0ace9bd…` candidate, so this evidence is not attributed to
+the later BV-63 download build. The 75-case gate remains open.
+
+The [audio host comparison](bv57-audio-host-comparison.json) reproduces the
+microphone/combined startup stall with both Rune and an AppKit-only shell sharing
+the same CEF 150 native library, helper, framework and fixture. Camera completes
+in both; audio requests exceed a measured 60-second post-Allow bound and are
+aborted by reload. A standalone CoreAudio configuration program also waits while
+assigning the default USB input to an AudioUnit, without CEF or Rune and without
+starting capture. Deferring initialization does not resolve that wait. This
+isolates an attachment failure on the current audio route; it does not establish
+an audio fix or complete the browser gate.
+
+[BV-59 recovery attempts](bv59-audio-recovery.json) timed out at that same
+native attachment call. The Sound pane did not apply an alternate input, and
+Activity Monitor quit attempts did not restart CoreAudio. A terminal restart
+requires local administrator authentication. The original candidate is unchanged;
+microphone and combined capture still needed verification at that point.
+
+[BV-61 media recovery](bv61-media-recovery.json) now passes the native attachment
+probe after the user reported microphone access. Separate top-level synthetic
+and non-synthetic runs each complete camera, microphone and combined capture,
+then trusted Stop ends every requested track and native capture becomes inactive.
+Both quit cleanly. No audio-service restart or route change was performed; the
+exact permission change/root cause is not established. A checker ordering error
+was corrected with seven regressions, while historical audio stalls remain
+classified as failures. Original package settings/provenance were restored.
+Full iframe capture and OS/device permission coverage still need acceptance.
+
+[BV-60 download validation](bv60-downloads-validation.json) passes six real-link
+cases: ASCII, same-name repeat, redirect, Unicode name, unknown content length
+and a deterministic 2 MiB response. The allocator's reproduced Unicode filename
+loss is fixed; separate destination directories prevent repeated names from
+overwriting each other. The verifier checks trusted clicks, exact callback
+ownership, contained paths, actual bytes/hashes and clean shutdown. Native,
+fixture, verifier and provenance checks pass (34 + 18 + 10 + 5). The page and
+peer draft remained intact. Download cancellation/recovery, reveal/open,
+destination selection and large-file stress coverage remain open.
+
+[BV-63 download lifecycle validation](bv63-download-lifecycle-validation.json)
+adds a live partial cancellation and a fixture-induced content-length mismatch.
+The cancel intent and accepted receipt agree on partial progress; the terminal
+CEF byte counter resets to zero for both outcomes. The interruption reason is
+`SERVER_CONTENT_LENGTH_MISMATCH` (38), but no exact interrupted payload count is
+claimed. Both partial directories were removed, and five retry policy callbacks
+reuse one download identity/destination between a single start and finish. The
+superseded initial diagnostic (seven starts, two finishes) remains preserved.
+The run records 41 native, 21 fixture, 13 lifecycle-checker and five provenance
+checks (80 total); it is a bounded pass, not a full FILE-02 or 75-case pass.
+Definitive browser close/quit while a download remains active is still unconfirmed.
+The exact BV-63 source/runtime snapshot is archived in
+`.cache/bv63-source-snapshot`; the later Find-control candidate is separate and
+is not represented by this download result.
+
+[BV-66 PDF validation](bv66-pdf-validation.json) records two separate bounded
+runs. The loopback journey used source fingerprint `0795a772…` and the archived
+snapshot at `.cache/bv64-fixed-source-snapshot`. The built-in viewer
+showed a three-page document with accessible page text. Page 3 displayed the
+Finish text, native scrolling changed the page to 2, and returning to page 1
+showed the first page. The PDF Return link navigated to the fixture and browser
+Back restored the viewer. Native Download saved 1,576 bytes matching the exact
+fixture SHA-256. Print opened the native dialog; after a stale first Cancel
+attempt was refreshed, Cancel returned to the PDF while preserving the peer
+draft. The native log separately records one trusted click, one completed
+download, matching identity and bytes, and clean zero-browser quit. A separate
+HTTPS candidate (`591d8c…`) loaded the W3C dummy PDF in the built-in viewer and
+downloaded 13,264 bytes matching a default-TLS-verified reference hash. Its
+native log records the navigation, completed download, matching identity/bytes
+and clean zero-browser quit. The two source manifests remain distinct. Reopening
+downloads, Save As, print output, additional HTTPS PDFs and external-app fallback
+remain untested; WEB-04, FILE-05 and the 75-case gate stay open.
+
+[BV-64 Find validation](bv64-find-validation.json) records the final bounded
+repair on source `591d8c…`: query spacing and Escape focus retention now pass,
+and all four native focus receipts identify the selected browser. The earlier
+deferred attempt could not focus the outer CEF view; the final implementation
+targets the actual receipt responder. Batched AX Next/Close after pane switching
+still produced no native request while pointer retry worked, an unisolated AX
+action failure. CEF has a find-result handler, but the current prototype bridge
+does not expose it; result counts and no-match feedback remain unvalidated, so
+MAC-01 and the full 75-case gate remain partial/open.
+
+`appkit-host-control.py` builds, installs, reports and restores the diagnostic
+shell. Installation requires the disposable app/helpers to be stopped and refuses
+to overwrite a retained backup. The original executable, Info.plist, signature
+metadata and provenance are restored exactly after comparison. The external
+`observe-media-startup.py` and `verify-media-startup.py` bind event timing to raw
+log bytes and distinguish a completed stream from an explicitly timed-out stage.
+Native property/attachment probes and the metadata-only property tracer live in
+`native/`; they are diagnostic artifacts, not an audio workaround.
+
+To recover build space, thirteen inactive historical binary snapshots were
+losslessly compressed as sibling `.gz` files after checking their decompressed
+SHA-256 values. Sources, manifests and logs remain in place. The recovery map is
+`.cache/bv64-lossless-binary-archives.json`: run `gzip -dk` on the desired archive,
+verify the restored SHA-256 against that record, then `chmod 755` the executable
+before using a historical restore command. The current packaged app is unaffected.
 
 Further work is governed by the [75-case basic-browser validation gate](../../.plan/basic-browser-validation.md).
 Complete that gate before further migration or redesign; the narrow passes here
@@ -345,21 +594,19 @@ The refresh replaces only canonical prototype source paths; it leaves the
 isolated CEF 150 wrapper and generated build, cache, target and profile data in
 place. Rebuild the refreshed sources before launching the candidate.
 
-## Next evidence, in order
+Preparation also applies and reverse-verifies
+`patches/cef-permission-async.patch` and then
+`patches/cef-media-permission-async.patch` inside the disposable Vendor copy. The
+prototype's permission callback API requires this prepared workspace; the primary
+Vendor copy and production CEF 148 pin are unchanged. Patch verification uses
+path-local checks so a workspace without its own Git repository cannot silently
+skip the changes.
 
-1. Continue the full browser matrix with permission surfaces, broader file/auth
-   cases, persistence and window workflows beyond the two-window BV-38 sequence.
-2. Extend mixed AX validation to independently observable VoiceOver navigation,
-   OS notifications/background activation, and remaining modal combinations.
-3. Do not casually replace winit's `contentView` with a wrapper: winit 0.30.13's
-   window delegate internally casts its content view to `WinitView`. A sibling
-   host or explicit adapter integration needs a supported lifetime/type contract.
-4. Measure display scale, input latency, startup, idle CPU and frame pacing.
-5. Verify additional IME paths, VoiceOver navigation, clipboard/app shortcuts and Dock/relaunch
-   paths. Validate native menus, files, permissions and full modal composition.
-6. Choose/ratify the ordinary Rune route only after those gates pass; use the
-   embedded `LayerHost` fallback if a bounded ordinary-host solution fails.
-   Keep off-screen rendering a separate decision.
+## Execution tracking
+
+The historical spike records bounded experiments and their limitations. It does
+not maintain a parallel work queue. `MASTER-PLAN.md` is the sole active plan;
+V17 native Find Next/Cmd-F acceptance is recorded above; all future work follows MASTER-PLAN.md.
 
 ## Primary sources
 
@@ -370,3 +617,15 @@ place. Rebuild the refreshed sources before launching the candidate.
 * [Migration plan](../../.plan/rune-ui-migration.md)
 
 winit crate checksum: `a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d`.
+
+### Validation artifact availability
+
+The checked-in receipts index the recorded local runs by hash. Raw screenshots,
+AX captures, runtime/test logs, compiled-source archives and packaged apps live
+in the ignored `.cache/` directory and are not included in Git. Reproducing a
+journey creates new local evidence; a receipt is not a downloadable capture
+archive or release bundle.
+
+The optional loopback HTTPS fixture generates its own untrusted certificate and
+private key locally under `.cache/fixture-tls/`. No TLS private key is shipped
+in Git, and the fixture does not install a trust anchor.

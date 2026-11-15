@@ -1,0 +1,19 @@
+//! The first portable Rust-owned workspace state slice.
+//!
+//! It decodes the current v7 envelope, keeps modeled topology typed, preserves
+//! unported fields, and implements in-memory browsing transitions and address
+//! resolution. It does not read/write files or claim v1-v6 migration support.
+
+mod document;
+mod model;
+mod omnibox;
+mod store;
+
+pub use document::{SelectionError, TabProjection, WorkspaceDocument, WORKSPACE_SCHEMA_VERSION};
+pub use model::{
+    ContentPane, EngineProfileID, ItemKind, PaneArrangement, PaneID, PaneWidthMode, SidebarItem,
+    SidebarItemContent, SidebarItemID, Space, SpaceID, SpaceTheme, Window, WindowID, WindowMode,
+    Workspace,
+};
+pub use omnibox::{resolve_address, AddressKind, ResolvedAddress};
+pub use store::{LoadOutcome, StoreError, WorkspaceFileStore};
