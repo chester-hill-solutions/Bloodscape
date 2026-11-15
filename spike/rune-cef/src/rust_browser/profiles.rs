@@ -14,12 +14,16 @@ const SPACE_A_ID: &str = "sp_rust_profile_a";
 const SPACE_B_ID: &str = "sp_rust_profile_b";
 const PROFILE_A_STORAGE: &str = "rust-profile-a-disposable";
 const PROFILE_B_STORAGE: &str = "rust-profile-b-disposable";
+const PRIVATE_STORAGE: &str = "rust-private-session";
 
 #[derive(Default)]
 pub(super) struct ProfileUi {
     pub(super) enabled: bool,
     drafts: BTreeMap<SpaceID, String>,
     pending_response_profiles: std::collections::BTreeSet<String>,
+    pub(super) private_preview: bool,
+    pub(super) private_profile_id: Option<String>,
+    pub(super) private_space_id: Option<SpaceID>,
 }
 
 pub(super) fn enabled(state: &State) -> bool {
@@ -101,7 +105,213 @@ pub(super) fn configure(state: &mut State) -> Result<(), String> {
     state.profile_ui.enabled = true;
     state.profile_ui.drafts.clear();
     state.profile_ui.pending_response_profiles.clear();
+    state.profile_ui.private_preview = false;
+    state.profile_ui.private_profile_id = None;
+    state.profile_ui.private_space_id = None;
     validate_document(&state.document)
+}
+
+/// Enable the dedicated private-profile preview on top of the unchanged V23
+/// two-profile topology. Private tabs are held only in memory and are projected
+/// out by the existing WorkspaceFileStore.
+pub(super) fn configure_private(state: &mut State) -> Result<(), String> {
+    configure(state)?;
+    state.profile_ui.private_preview = true;
+    state.document =
+        append_fresh_private_entries(state, state.document.clone(), state.initial_url.clone())?;
+    validate_private_document(&state.document)
+}
+
+pub(super) fn private_preview_enabled(state: &State) -> bool {
+    state.profile_ui.private_preview
+}
+
+pub(super) fn validate_private_document(document: &WorkspaceDocument) -> Result<(), String> {
+    let workspace = document.workspace();
+    if workspace.windows.len() != 1
+        || workspace.windows[0].id.as_str() != WINDOW_ID
+        || workspace.windows[0].mode != crab_state::WindowMode::Normal
+        || workspace.profiles.len() != 3
+    {
+        return Err("This private preview can restore only its own A/B plus private workspace; the file was preserved.".into());
+    }
+    validate_document(&persistent_projection_for_validation(document)?)?;
+    let private_profile = workspace.profiles.get(2).expect("profile count checked");
+    let private_id = private_profile
+        .get("id")
+        .and_then(|value| value.get("rawValue"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Private profile identity is missing".to_owned())?;
+    if !private_id.starts_with("pf_rust_private_")
+        || profile_storage_id(private_profile) != Some(PRIVATE_STORAGE)
+        || private_profile.get("isIncognito").and_then(Value::as_bool) != Some(true)
+        || private_profile
+            .get("isAgentProfile")
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
+        return Err("Private profile metadata is malformed".into());
+    }
+    let window = &workspace.windows[0];
+    if window.spaces.len() != 3 {
+        return Err("Private preview must have exactly one session-only space".into());
+    }
+    let private_space = window
+        .spaces
+        .iter()
+        .find(|space| space.profile_id.as_str() == private_id)
+        .ok_or_else(|| "Private profile space is missing".to_owned())?;
+    if !private_space.id.as_str().starts_with("sp_rust_private_")
+        || private_space.title != "Private · Session only"
+        || private_space.content.len() != 1
+        || private_space
+            .item(&private_space.content[0].item_id)
+            .is_none()
+    {
+        return Err("Private profile space is malformed".into());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_private_persisted_document(
+    document: &WorkspaceDocument,
+) -> Result<(), String> {
+    // WorkspaceFileStore removes incognito profiles, spaces, and active-space
+    // selection before writing. A loaded private-preview workspace is therefore
+    // the unchanged persistent A/B projection.
+    validate_document(document)
+}
+
+fn persistent_projection_for_validation(
+    document: &WorkspaceDocument,
+) -> Result<WorkspaceDocument, String> {
+    let mut value = document.to_value().map_err(|error| error.to_string())?;
+    let workspace = value
+        .get_mut("document")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Profile preview workspace is malformed".to_owned())?;
+    workspace
+        .get_mut("profiles")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "Profile preview list is malformed".to_owned())?
+        .retain(|profile| profile.get("isIncognito").and_then(Value::as_bool) != Some(true));
+    let window = workspace
+        .get_mut("windows")
+        .and_then(Value::as_array_mut)
+        .and_then(|windows| windows.first_mut())
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Profile preview window is malformed".to_owned())?;
+    window
+        .get_mut("spaces")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?
+        .retain(|space| {
+            space
+                .get("profileID")
+                .and_then(|id| id.get("rawValue"))
+                .and_then(Value::as_str)
+                != Some(
+                    document
+                        .workspace()
+                        .profiles
+                        .get(2)
+                        .and_then(|profile| profile.get("id"))
+                        .and_then(|id| id.get("rawValue"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )
+        });
+    window["activeSpaceID"] = json!({"rawValue": SPACE_A_ID});
+    WorkspaceDocument::from_value(value).map_err(|error| error.to_string())
+}
+
+/// Recreate the private context after the store has loaded its A/B-only
+/// projection. The caller sets `state.next_id` from that projection first.
+pub(super) fn restore_private_document(
+    state: &mut State,
+    document: WorkspaceDocument,
+) -> Result<WorkspaceDocument, String> {
+    if !private_preview_enabled(state) {
+        return Err("Private profile preview is not enabled".into());
+    }
+    validate_private_persisted_document(&document)?;
+    append_fresh_private_entries(state, document, "about:blank".into())
+}
+
+pub(super) fn is_private_active(state: &State) -> bool {
+    state
+        .profile_ui
+        .private_space_id
+        .as_ref()
+        .is_some_and(|space| &state.space == space)
+}
+
+fn append_fresh_private_entries(
+    state: &mut State,
+    document: WorkspaceDocument,
+    initial_url: String,
+) -> Result<WorkspaceDocument, String> {
+    let token = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let nonce = format!("{token:x}-{}", std::process::id());
+    let profile_id = format!("pf_rust_private_{nonce}");
+    let space_id = SpaceID::new(format!("sp_rust_private_{nonce}"));
+    let tab_id = format!("si_rust_private_{nonce}_tab");
+    let pane_id = format!("pn_rust_private_{nonce}_pane");
+    let private_template = WorkspaceDocument::bootstrap_single_tab(
+        EngineProfileID::new(profile_id.clone()),
+        "Private",
+        PRIVATE_STORAGE,
+        WindowID::new(WINDOW_ID),
+        space_id.clone(),
+        PaneID::new(pane_id.clone()),
+        SidebarItemID::new(tab_id.clone()),
+        "Private tab",
+        Some(initial_url),
+    );
+    let mut template = private_template
+        .to_value()
+        .map_err(|error| error.to_string())?;
+    let template_workspace = template
+        .get_mut("document")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Private profile template is malformed".to_owned())?;
+    template_workspace["profiles"][0]["name"] = json!("Private");
+    template_workspace["profiles"][0]["isIncognito"] = json!(true);
+    template_workspace["profiles"][0]["isAgentProfile"] = json!(false);
+    template_workspace["windows"][0]["spaces"][0]["title"] = json!("Private · Session only");
+    let private_profile = template_workspace["profiles"][0].clone();
+    let private_space = template_workspace["windows"][0]["spaces"][0].clone();
+
+    let mut value = document.to_value().map_err(|error| error.to_string())?;
+    let workspace = value
+        .get_mut("document")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Profile preview workspace is malformed".to_owned())?;
+    workspace
+        .get_mut("profiles")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "Profile preview list is malformed".to_owned())?
+        .push(private_profile);
+    let window = workspace
+        .get_mut("windows")
+        .and_then(Value::as_array_mut)
+        .and_then(|windows| windows.first_mut())
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| "Profile preview window is malformed".to_owned())?;
+    let spaces = window
+        .get_mut("spaces")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?;
+    spaces.push(private_space);
+
+    state.profile_ui.private_profile_id = Some(profile_id);
+    state.profile_ui.private_space_id = Some(space_id);
+    let document = WorkspaceDocument::from_value(value).map_err(|error| error.to_string())?;
+    validate_private_document(&document)?;
+    Ok(document)
 }
 
 fn profile_record(id: &str, storage_id: &str, name: &str) -> Value {
@@ -222,6 +432,7 @@ fn select_profile_space(state: &mut State, space_id: SpaceID, tx: &mut Tx) {
         || state.close_flow.window_closing()
         || state.find.open
         || native_flows::review_open(state)
+        || auth_flows::review_open(state)
         || state.space == space_id
     {
         return;
@@ -236,7 +447,11 @@ pub(super) fn select_for_review(
     item: &SidebarItemID,
     tx: &mut Tx,
 ) -> Result<(), String> {
-    if !enabled(state) || state.review.is_some() || native_flows::review_open(state) {
+    if !enabled(state)
+        || state.review.is_some()
+        || native_flows::review_open(state)
+        || auth_flows::review_open(state)
+    {
         return Err("Profile selection is unavailable while another review is open".into());
     }
     let workspace = state.document.workspace();
@@ -259,6 +474,7 @@ fn select_profile_space_internal(
         || state.review.is_some()
         || state.find.open
         || native_flows::review_open(state)
+        || auth_flows::review_open(state)
         || (!allow_window_close && state.close_flow.window_closing())
     {
         return Err("Profile selection is unavailable right now".into());
@@ -282,6 +498,7 @@ fn select_profile_space_internal(
     }
     state.space = space_id.clone();
     native_flows::profile_changed(state);
+    auth_flows::profile_changed(state);
     if !allow_window_close {
         state.pending_dialogs.clear();
     }
@@ -314,46 +531,59 @@ pub(super) fn bar(state: &State) -> El {
         return el().h(0.0);
     }
     let p = harbour::palette();
-    let buttons = [(SPACE_A_ID, "Profile A"), (SPACE_B_ID, "Profile B")]
-        .into_iter()
-        .map(|(id, label)| {
-            let space_id = SpaceID::new(id);
-            let selected = state.space == space_id;
-            let pending = spec_for_space(state, &space_id)
-                .ok()
-                .is_some_and(|profile| {
-                    state
-                        .profile_ui
-                        .pending_response_profiles
-                        .contains(profile.id.as_str())
-                });
-            let label = if pending {
-                format!("{label} · Needs response")
-            } else {
-                label.to_owned()
-            };
-            let key = format!("rust-profile-{id}");
-            el().key(key)
-                .role("tab")
-                .label(label.clone())
-                .focusable(true)
-                .focus_selected(selected)
-                .disabled(
-                    state.review.is_some()
-                        || state.close_flow.window_closing()
-                        || state.find.open
-                        || native_flows::review_open(state),
-                )
-                .h(34.0)
-                .min_h(34.0)
-                .w_full()
-                .radius(5.0)
-                .fill(if selected { p.selected } else { p.control })
-                .child(text(label).color(if selected { p.focus } else { p.text }))
-                .on_press_tx(move |state: &mut State, tx| {
-                    select_profile_space(state, space_id.clone(), tx)
-                })
-        });
+    let mut entries = vec![
+        (SpaceID::new(SPACE_A_ID), "Profile A".to_owned(), false),
+        (SpaceID::new(SPACE_B_ID), "Profile B".to_owned(), false),
+    ];
+    if private_preview_enabled(state) {
+        if let Some(space) = state.profile_ui.private_space_id.clone() {
+            entries.push((space, "Private · Session only".to_owned(), true));
+        }
+    }
+    let buttons = entries.into_iter().map(|(space_id, base_label, private)| {
+        let id = space_id.as_str().to_owned();
+        let selected = state.space == space_id;
+        let pending = spec_for_space(state, &space_id)
+            .ok()
+            .is_some_and(|profile| {
+                state
+                    .profile_ui
+                    .pending_response_profiles
+                    .contains(profile.id.as_str())
+            });
+        let label = if pending {
+            format!("{base_label} · Needs response")
+        } else {
+            base_label
+        };
+        let key = format!("rust-profile-{id}");
+        el().key(key)
+            .role("tab")
+            .label(label.clone())
+            .focusable(true)
+            .focus_selected(selected)
+            .disabled(
+                state.review.is_some()
+                    || state.close_flow.window_closing()
+                    || state.find.open
+                    || native_flows::review_open(state)
+                    || auth_flows::review_open(state),
+            )
+            .h(if private { 44.0 } else { 34.0 })
+            .min_h(if private { 44.0 } else { 34.0 })
+            .w_full()
+            .radius(5.0)
+            .fill(if selected { p.selected } else { p.control })
+            .child(
+                text(label)
+                    .w_full()
+                    .wrap()
+                    .color(if selected { p.focus } else { p.text }),
+            )
+            .on_press_tx(move |state: &mut State, tx| {
+                select_profile_space(state, space_id.clone(), tx)
+            })
+    });
     col()
         .key("rust-profile-bar")
         .role("tablist")
@@ -390,6 +620,13 @@ pub(super) fn poll(state: &mut State, _tx: &mut Tx) -> bool {
             .collect::<Vec<_>>()
     };
     requests.extend(permission_requests);
+    requests.extend(
+        state
+            .browsers
+            .values()
+            .copied()
+            .filter(|browser| auth_flows::needs_response(state, *browser)),
+    );
 
     let mut visible_profiles = std::collections::BTreeSet::new();
     let mut slot = state.engine.borrow_mut();

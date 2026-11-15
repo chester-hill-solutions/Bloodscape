@@ -58,6 +58,9 @@ AUTH_BODY = (b'<!doctype html><meta charset="utf-8"><title>Basic auth fixture</t
              b'<h1>Basic authentication accepted</h1>'
              b'<script>console.log("RUNE_CEF_AUTH_FIXTURE_ACCEPTED")</script>')
 EXPECTED_AUTH = "Basic " + base64.b64encode(b"fixture:fixture").decode("ascii")
+AUTH_REJECT_REALM = "Rejected local fixture"
+AUTH_DELAYED_REALM = "Delayed local fixture"
+AUTH_DELAY_SECONDS = 6.0
 PROFILE_STORAGE_COOKIE = "rune_profile_slot"
 PROFILE_STORAGE_VALUE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PROFILE_STORAGE_BODY_LIMIT = 4096
@@ -459,6 +462,21 @@ class FixtureHandler(BaseHTTPRequestHandler):
         body = json.dumps({"error": message}, separators=(",", ":")).encode("utf-8")
         self._send(status, body, "application/json; charset=utf-8")
 
+    def _send_basic_auth_challenge(self, realm):
+        # Never record or reflect Authorization values. The only accepted
+        # credentials are the published synthetic fixture pair above.
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", f'Basic realm="{realm}", charset="UTF-8"')
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _serve_basic_auth(self, realm, always_reject=False):
+        if not always_reject and self.headers.get("Authorization") == EXPECTED_AUTH:
+            self._send(200, AUTH_BODY)
+        else:
+            self._send_basic_auth_challenge(realm)
+
     def _render_auth_session_page(self):
         record = self._cookie_session()
         state_name = self._cookie_state_name()
@@ -738,14 +756,17 @@ if (window.opener) window.opener.postMessage(payload, location.origin);
                 if path.endswith("unknown"):
                     self.close_connection = True
         elif path == "/auth":
-            if self.headers.get("Authorization") != EXPECTED_AUTH:
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="Local fixture", charset="UTF-8"')
-                self.send_header("Content-Length", "0")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-            else:
+            self._serve_basic_auth("Local fixture")
+        elif path == "/auth-reject":
+            self._serve_basic_auth(AUTH_REJECT_REALM, always_reject=True)
+        elif path == "/auth-delayed":
+            if self.headers.get("Authorization") == EXPECTED_AUTH:
                 self._send(200, AUTH_BODY)
+            else:
+                # A fixed delay lets the native harness issue this request in a
+                # background tab and observe the later challenge deterministically.
+                time.sleep(AUTH_DELAY_SECONDS)
+                self._send_basic_auth_challenge(AUTH_DELAYED_REALM)
         elif path == "/upload":
             self._send(200, b'<!doctype html><meta charset="utf-8"><title>Upload fixture</title><h1>Upload fixture</h1><form action="/upload" method="post" enctype="multipart/form-data"><label for="upload-file">Choose a disposable local file</label><input id="upload-file" name="file" type="file"><button type="submit">Send file</button></form>')
         elif path == "/beforeunload":

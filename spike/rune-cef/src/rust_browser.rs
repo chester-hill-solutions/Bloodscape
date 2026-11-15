@@ -4,6 +4,8 @@
 mod agent;
 #[path = "rust_browser/agent_journey.rs"]
 mod agent_journey;
+#[path = "rust_browser/auth_flows.rs"]
+mod auth_flows;
 #[path = "rust_browser/dialogs.rs"]
 mod dialogs;
 #[path = "rust_browser/find_ui.rs"]
@@ -53,6 +55,7 @@ struct State {
     journey: agent::JourneyState,
     find: find_ui::FindState,
     native_flows: native_flows::NativeFlows,
+    auth_flows: auth_flows::AuthFlows,
     profile_ui: profiles::ProfileUi,
     window: WindowID,
     space: SpaceID,
@@ -104,6 +107,7 @@ impl State {
             journey: agent::JourneyState::default(),
             find: find_ui::FindState::default(),
             native_flows: native_flows::NativeFlows::default(),
+            auth_flows: auth_flows::AuthFlows::default(),
             profile_ui: profiles::ProfileUi::default(),
             window,
             space,
@@ -222,7 +226,9 @@ impl State {
                     }
                 }
             };
-            if let Err(error) = runtime.set_visible(id, tab.is_active) {
+            if let Err(error) =
+                runtime.set_visible(id, tab.is_active && !auth_flows::review_open(self))
+            {
                 let message = error.to_string();
                 changed |= self.notice != message;
                 self.notice = message;
@@ -256,6 +262,7 @@ fn window_has_tabs(state: &State) -> bool {
 }
 
 fn request_close(state: &mut State, tx: &mut Tx) {
+    auth_flows::cancel_review(state, tx);
     if native_flows::guard_close(state, native_flows::CloseIntent::Window, tx) {
         return;
     }
@@ -351,6 +358,9 @@ fn advance_close(state: &mut State) {
 }
 
 fn select_tab(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
+    if auth_flows::review_open(state) {
+        return;
+    }
     if state.close_flow.window_closing() {
         return;
     }
@@ -382,6 +392,9 @@ fn select_tab(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
 }
 
 fn new_tab(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) {
+        return;
+    }
     if state.close_flow.window_closing() {
         return;
     }
@@ -408,6 +421,9 @@ fn new_tab(state: &mut State, tx: &mut Tx) {
 }
 
 fn close_tab(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) {
+        return;
+    }
     if !state.close_flow.idle() {
         return;
     }
@@ -455,6 +471,9 @@ fn submitted_url(input: &str) -> Result<String, &'static str> {
 }
 
 fn navigate(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) {
+        return;
+    }
     let url = match submitted_url(&state.address.text) {
         Ok(url) => url,
         Err(error) => {
@@ -483,6 +502,9 @@ fn navigate(state: &mut State, tx: &mut Tx) {
 }
 
 fn focus_location(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) {
+        return;
+    }
     state.draft.focused = false;
     state.address.focused = true;
     state.address.set_selection(0, state.address.text.len());
@@ -495,6 +517,16 @@ fn focus_location(state: &mut State, tx: &mut Tx) {
 }
 
 fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if auth_flows::key(state, event, tx) {
+        return true;
+    }
+    if auth_flows::review_open(state) {
+        if event.is_command('q') {
+            request_close(state, tx);
+            return true;
+        }
+        return false;
+    }
     if native_flows::key(state, event, tx) {
         return true;
     }
@@ -509,7 +541,7 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.is_command('f') {
-        if !native_flows::review_open(state) {
+        if !native_flows::review_open(state) && !auth_flows::review_open(state) {
             find_ui::open(state, tx);
         }
         return true;
@@ -562,10 +594,13 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         if state.close_flow.window_closing() {
             continue;
         }
+        if auth_flows::review_open(state) && !matches!(command, ApplicationCommand::Quit) {
+            continue;
+        }
         match command {
             ApplicationCommand::FocusLocation => focus_location(state, tx),
             ApplicationCommand::FocusFind => {
-                if !native_flows::review_open(state) {
+                if !native_flows::review_open(state) && !auth_flows::review_open(state) {
                     find_ui::open(state, tx);
                 }
             }
@@ -651,6 +686,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed |= profiles::poll(state, tx);
     changed |= persistence::poll(state, tx);
     changed |= find_ui::poll(state, tx);
+    changed |= auth_flows::refresh(state, tx);
     changed |= native_flows::refresh(state, tx);
     if state.close_flow.window_closing() && state.close_flow.drained() {
         agent::stop(state);
@@ -716,7 +752,8 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             || state.draft.focused
             || state.dialog_prompt.focused
             || state.find.query.focused
-            || native_flows::review_open(state);
+            || native_flows::review_open(state)
+            || auth_flows::review_open(state);
         if chrome_focused && !state.chrome_focused {
             let _ = runtime.focus(id, false);
         }
@@ -746,7 +783,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     let p = harbour::palette();
     let available = matches!(*state.attached.borrow(), AttachmentState::Ready)
         && state.active_browser().is_some()
-        && !state.close_flow.window_closing();
+        && !state.close_flow.window_closing()
+        && !auth_flows::review_open(state);
     let button = |key: &'static str, label: &'static str, width: f32, enabled: bool| {
         el().key(key)
             .role("button")
@@ -792,6 +830,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     .iter()
                     .any(|request| request.browser_id == *browser)
                     || native_flows::needs_response(state, *browser)
+                    || auth_flows::needs_response(state, *browser)
             });
             let label = if needs_response {
                 format!("{} · Needs response", tab.title)
@@ -803,6 +842,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .label(label.clone())
                 .focusable(true)
                 .focus_selected(tab.is_active)
+                .disabled(auth_flows::review_open(state))
                 .w_full()
                 .h(34.0)
                 .radius(5.0)
@@ -849,7 +889,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 "rust-new-tab",
                 "+  New tab",
                 140.0,
-                !state.close_flow.window_closing(),
+                !state.close_flow.window_closing() && !auth_flows::review_open(state),
             )
             .on_press_tx(new_tab),
         )
@@ -858,7 +898,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 "rust-close-tab",
                 "Close tab",
                 140.0,
-                state.close_flow.idle(),
+                state.close_flow.idle() && !auth_flows::review_open(state),
             )
             .on_press_tx(close_tab),
         )
@@ -949,10 +989,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         } else {
             "Close waiting for a page response".to_owned()
         }
+    } else if auth_flows::review_open(state) {
+        "Review sign-in".to_owned()
     } else if let AttachmentState::Failed(error) = &*state.attached.borrow() {
         format!("Browser unavailable · {error}")
     } else if !state.notice.is_empty() {
         state.notice.clone()
+    } else if profiles::is_private_active(state) && state.active_id().is_none() {
+        "Private session ended · Open a new tab to start again".to_owned()
     } else if !available {
         "Starting browser".to_owned()
     } else if state.loading {
@@ -998,6 +1042,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     let draft = text_input(&state.draft, type_::BODY)
         .key("rust-draft")
         .label("Message draft")
+        .disabled(auth_flows::review_open(state))
         .w_full()
         .h(104.0)
         .padding(8.0)
@@ -1024,12 +1069,15 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(el().h(1.0).w_full().fill(p.line))
         .child(draft)
         .child(button("rust-send", "Send", 80.0, false))
+        .child(auth_flows::panel(state))
         .child(native_flows::panel(state))
-        .child(if native_flows::review_open(state) {
-            el().h(0.0)
-        } else {
-            dialogs::panel(state)
-        });
+        .child(
+            if native_flows::review_open(state) || auth_flows::review_open(state) {
+                el().h(0.0)
+            } else {
+                dialogs::panel(state)
+            },
+        );
     row()
         .key("rust-harbour")
         .w_full()
@@ -1091,6 +1139,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let attached = Rc::new(RefCell::new(AttachmentState::Pending));
     let mut startup_state = State::new(engine.clone(), attached.clone(), url.clone());
     let profile_preview = std::env::var("CRAB_RUST_PROFILE_PREVIEW").as_deref() == Ok("1");
+    let private_preview = std::env::var("CRAB_RUST_PRIVATE_PROFILE_PREVIEW").as_deref() == Ok("1");
+    if private_preview && !profile_preview {
+        return Err("Private preview requires the dedicated profile preview.".into());
+    }
     if profile_preview
         && (std::env::var("CRAB_RUST_AGENT_READ").as_deref() == Ok("1")
             || std::env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1"))
@@ -1103,7 +1155,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         agent::configure(&mut startup_state, &support)?;
     } else {
         if profile_preview {
-            profiles::configure(&mut startup_state)?;
+            if private_preview {
+                profiles::configure_private(&mut startup_state)?;
+            } else {
+                profiles::configure(&mut startup_state)?;
+            }
         }
         let store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
         let restored = store.load()?;

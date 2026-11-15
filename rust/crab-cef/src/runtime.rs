@@ -25,6 +25,14 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
+pub use crate::auth::{AuthChallengeId, AuthResolution, PendingAuthChallenge};
+#[path = "runtime_auth.rs"]
+mod auth_runtime;
+use auth_runtime::{
+    cancel_auth_for_browser, cancel_auth_record, cancel_auth_records, next_auth_challenge_id,
+    AuthChallengeMetadata, PendingAuthCallback, PendingAuthChallengeRecord, PendingAuthStore,
+};
+
 const _: () = assert!(cef150::CRAB_CEF_BINDINGS_API_VERSION == crate::STABLE_API_VERSION as u32);
 
 /// Callback used to wake the Rune main loop after CEF schedules work.
@@ -542,6 +550,9 @@ pub enum CefError {
     UnknownPermission(PermissionRequestId),
     InvalidPermissionDecision(PermissionRequestId),
     StalePermission(PermissionRequestId),
+    UnknownAuthChallenge(AuthChallengeId),
+    StaleAuthChallenge(AuthChallengeId),
+    InvalidAuthCredentials,
     DownloadStoreUnavailable(String),
     UnknownDownload(crate::downloads::DownloadKey),
     DownloadCancellationUnavailable(crate::downloads::DownloadKey),
@@ -624,6 +635,15 @@ impl std::fmt::Display for CefError {
             }
             Self::StalePermission(id) => {
                 write!(f, "permission request {} is no longer current", id.0)
+            }
+            Self::UnknownAuthChallenge(id) => {
+                write!(f, "unknown or stale authentication challenge {}", id.0)
+            }
+            Self::StaleAuthChallenge(id) => {
+                write!(f, "authentication challenge {} is no longer current", id.0)
+            }
+            Self::InvalidAuthCredentials => {
+                f.write_str("authentication credentials exceed the native input limit")
             }
             Self::DownloadStoreUnavailable(error) => {
                 write!(f, "download store is unavailable: {error}")
@@ -726,6 +746,8 @@ struct RuntimeShared {
     close_ready: Mutex<std::collections::HashSet<BrowserId>>,
     dialogs: PendingDialogStore,
     permissions: PendingPermissionStore,
+    auth_challenges: PendingAuthStore,
+    auth_profiles: Mutex<std::collections::HashMap<BrowserId, ProfileSpec>>,
     downloads: Mutex<Option<Arc<DownloadRuntimeState>>>,
     download_callbacks:
         Mutex<std::collections::BTreeMap<crate::downloads::DownloadKey, RetainedDownloadCallback>>,
@@ -757,6 +779,8 @@ impl RuntimeShared {
             close_ready: Mutex::new(std::collections::HashSet::new()),
             dialogs: PendingDialogStore::default(),
             permissions: PendingPermissionStore::default(),
+            auth_challenges: PendingAuthStore::default(),
+            auth_profiles: Mutex::new(std::collections::HashMap::new()),
             downloads: Mutex::new(None),
             download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
             download_errors: Mutex::new(std::collections::BTreeMap::new()),
@@ -845,6 +869,9 @@ impl RuntimeShared {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(id);
         }
+        if cancelled {
+            self.auth_challenges.set_closing(id, false);
+        }
         cancelled
     }
 
@@ -871,12 +898,18 @@ impl RuntimeShared {
     }
 
     fn finish_close(&self, id: BrowserId) {
+        self.auth_challenges.mark_closed(id);
+        self.auth_profiles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
         self.clear_close_request(id, false);
         self.cancelled_close_requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
         cancel_pending_dialogs(self, id, false);
+        cancel_auth_for_browser(self, id, "close");
         drop(self.permissions.cancel_browser(id));
         if let Some(downloads) = self
             .downloads
@@ -974,6 +1007,7 @@ struct BrowserProcessObject {
 struct ClientObject {
     interface: cef150::cef_client_t,
     refs: std::sync::atomic::AtomicUsize,
+    request: *mut RequestObject,
     life_span: *mut LifeSpanObject,
     load: *mut LoadObject,
     display: *mut DisplayObject,
@@ -982,6 +1016,13 @@ struct ClientObject {
     js_dialog: *mut JsDialogObject,
     permission: *mut PermissionObject,
     download: *mut DownloadObject,
+}
+
+#[repr(C)]
+struct RequestObject {
+    interface: cef150::_cef_request_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
 }
 
 #[repr(C)]
@@ -1152,6 +1193,15 @@ ref_count_callbacks!(
     cleanup_client
 );
 ref_count_callbacks!(
+    request_add_ref,
+    request_release,
+    request_has_one_ref,
+    request_has_at_least_one_ref,
+    cef150::_cef_request_handler_t,
+    RequestObject,
+    cleanup_request
+);
+ref_count_callbacks!(
     life_add_ref,
     life_release,
     life_has_one_ref,
@@ -1212,6 +1262,7 @@ unsafe fn cleanup_app(owner: Box<AppObject>) {
 unsafe fn cleanup_browser_process(_owner: Box<BrowserProcessObject>) {}
 unsafe fn cleanup_client(owner: Box<ClientObject>) {
     unsafe {
+        release_base(&mut (*owner.request).interface.base);
         release_base(&mut (*owner.life_span).interface.base);
         release_base(&mut (*owner.load).interface.base);
         release_base(&mut (*owner.display).interface.base);
@@ -1222,6 +1273,7 @@ unsafe fn cleanup_client(owner: Box<ClientObject>) {
         release_base(&mut (*owner.download).interface.base);
     }
 }
+unsafe fn cleanup_request(_owner: Box<RequestObject>) {}
 unsafe fn cleanup_life_span(_owner: Box<LifeSpanObject>) {}
 unsafe fn cleanup_load(_owner: Box<LoadObject>) {}
 unsafe fn cleanup_display(_owner: Box<DisplayObject>) {}
@@ -1336,11 +1388,50 @@ fn new_cef_app(shared: Arc<RuntimeShared>) -> *mut cef150::cef_app_t {
             app_has_at_least_one_ref,
         );
     }
+    object.interface.on_before_command_line_processing = Some(on_before_command_line_processing);
     object.interface.get_browser_process_handler = Some(get_browser_process_handler);
     Box::into_raw(object).cast::<cef150::cef_app_t>()
 }
 
+unsafe extern "C" fn on_before_command_line_processing(
+    _self_: *mut cef150::cef_app_t,
+    process_type: *const cef150::cef_string_t,
+    command_line: *mut cef150::_cef_command_line_t,
+) {
+    if command_line.is_null() {
+        return;
+    }
+    let process_type = bounded_cef_string(process_type, 128);
+    if !process_type.is_empty() {
+        return;
+    }
+    let Some(append_switch) = (unsafe { (*command_line).append_switch }) else {
+        return;
+    };
+    let mut switch_name = Utf16::new("disable-chrome-login-prompt");
+    let switch_name = switch_name.raw();
+    unsafe { append_switch(command_line, &switch_name) };
+}
+
 fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
+    let mut request = Box::new(RequestObject {
+        interface: cef150::_cef_request_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut request.interface.base,
+            core::mem::size_of::<cef150::_cef_request_handler_t>(),
+            request_add_ref,
+            request_release,
+            request_has_one_ref,
+            request_has_at_least_one_ref,
+        );
+    }
+    request.interface.get_auth_credentials = Some(on_get_auth_credentials);
+    let request = Box::into_raw(request);
+
     let mut life = Box::new(LifeSpanObject {
         interface: cef150::cef_life_span_handler_t::default(),
         refs: std::sync::atomic::AtomicUsize::new(1),
@@ -1502,6 +1593,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     let mut client = Box::new(ClientObject {
         interface: cef150::cef_client_t::default(),
         refs: std::sync::atomic::AtomicUsize::new(1),
+        request,
         life_span: life,
         load,
         display,
@@ -1521,6 +1613,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
             client_has_at_least_one_ref,
         );
     }
+    client.interface.get_request_handler = Some(get_request_handler);
     client.interface.get_life_span_handler = Some(get_life_span_handler);
     client.interface.get_load_handler = Some(get_load_handler);
     client.interface.get_display_handler = Some(get_display_handler);
@@ -1542,6 +1635,124 @@ unsafe extern "C" fn get_browser_process_handler(
     unsafe { app_add_child_ref(&mut (*app.browser_process).interface.base) };
     app.browser_process
         .cast::<cef150::cef_browser_process_handler_t>()
+}
+
+unsafe extern "C" fn get_request_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_request_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.request).interface.base) };
+    client.request.cast::<cef150::_cef_request_handler_t>()
+}
+
+unsafe extern "C" fn on_get_auth_credentials(
+    self_: *mut cef150::_cef_request_handler_t,
+    browser_ptr: *mut cef150::_cef_browser_t,
+    origin_url: *const cef150::cef_string_t,
+    is_proxy: i32,
+    host: *const cef150::cef_string_t,
+    port: i32,
+    realm: *const cef150::cef_string_t,
+    scheme: *const cef150::cef_string_t,
+    callback_ptr: *mut cef150::_cef_auth_callback_t,
+) -> i32 {
+    let Some(callback) = PendingAuthCallback::new(callback_ptr) else {
+        return 0;
+    };
+    let Some(owner) = (unsafe { self_.cast::<RequestObject>().as_ref() }) else {
+        return 0;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return 0;
+    };
+    let Some(browser_id) = browser_id(browser.as_ptr()) else {
+        return 0;
+    };
+    if !callback.can_continue() || !callback.can_cancel() || port < 0 || port > u16::MAX as i32 {
+        return 0;
+    }
+    let Some(document_version) = owner
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&browser_id)
+        .filter(|snapshot| !snapshot.closed)
+        .map(|snapshot| snapshot.document_version)
+    else {
+        return 0;
+    };
+    let Some(profile) = owner
+        .shared
+        .auth_profiles
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&browser_id)
+        .cloned()
+    else {
+        return 0;
+    };
+    let Ok(id) = next_auth_challenge_id() else {
+        return 0;
+    };
+    let Some(origin_url) =
+        crate::auth::sanitized_origin_url(&bounded_cef_string(origin_url, MAX_AUTH_FIELD_UNITS))
+    else {
+        return 0;
+    };
+    let metadata = AuthChallengeMetadata {
+        id,
+        browser_id,
+        profile: profile.clone(),
+        document_version,
+        origin_url,
+        is_proxy: is_proxy != 0,
+        host: bounded_cef_string(host, MAX_AUTH_FIELD_UNITS),
+        port,
+        realm: (!realm.is_null()).then(|| bounded_cef_string(realm, MAX_AUTH_FIELD_UNITS)),
+        scheme: (!scheme.is_null()).then(|| bounded_cef_string(scheme, MAX_AUTH_FIELD_UNITS)),
+    };
+    if metadata.host.is_empty() {
+        return 0;
+    }
+    let record = PendingAuthChallengeRecord { metadata, callback };
+    if owner.shared.auth_challenges.insert(record).is_err() {
+        return 0;
+    }
+    let still_current = owner
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&browser_id)
+        .is_some_and(|snapshot| !snapshot.closed && snapshot.document_version == document_version)
+        && owner
+            .shared
+            .auth_profiles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&browser_id)
+            == Some(&profile);
+    if !still_current {
+        if let Some(record) = owner.shared.auth_challenges.take(id) {
+            record.callback.cancel();
+            drop(record);
+        }
+        // Once accepted, all cancellation is explicit through the retained
+        // callback; returning true avoids a second implicit CEF cancellation.
+        return 1;
+    }
+    eprintln!(
+        "crab-cef: auth challenge pending id={} browser_id={} profile_id={} document_version={}",
+        id.0,
+        browser_id.0,
+        profile.id.as_str(),
+        document_version
+    );
+    owner.shared.wake();
+    1
 }
 
 unsafe fn app_add_child_ref(base: *mut cef150::cef_base_ref_counted_t) {
@@ -1645,6 +1856,8 @@ const MAX_PERMISSION_ORIGIN_UNITS: usize = 2048;
 const MAX_PERMISSION_FRAME_ID_UNITS: usize = 256;
 const MAX_PENDING_PERMISSIONS: usize = 32;
 const MAX_PENDING_PERMISSIONS_PER_BROWSER: usize = 8;
+const MAX_AUTH_FIELD_UNITS: usize = 2048;
+const MAX_AUTH_CREDENTIAL_UNITS: usize = 4096;
 
 fn next_permission_request_id() -> Result<PermissionRequestId, CefError> {
     NEXT_PERMISSION_REQUEST_ID
@@ -2448,12 +2661,27 @@ fn accept_find_identifier(active: &mut ActiveFind, identifier: i32, final_update
 }
 
 fn begin_document_navigation(shared: &RuntimeShared, browser_id: BrowserId) {
-    update_browser_snapshot(shared, browser_id, |snapshot| {
-        snapshot.document_version = snapshot.document_version.saturating_add(1);
+    let document_version = shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&browser_id)
+        .map_or(1, |snapshot| snapshot.document_version.saturating_add(1));
+    cancel_auth_records(
+        shared
+            .auth_challenges
+            .cancel_before_document(browser_id, document_version),
+        "navigation",
+    );
+    {
+        let mut snapshots = shared.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = snapshots.entry(browser_id).or_default();
+        snapshot.document_version = document_version;
         snapshot.loading = true;
         snapshot.failure = None;
         snapshot.error = None;
-    });
+    }
+    shared.wake();
     cancel_page_text_for_browser(shared, browser_id, CefError::PageDocumentChanged);
     dismiss_permission_records(shared.permissions.cancel_browser(browser_id));
     clear_find_for_browser(shared, browser_id);
@@ -2651,11 +2879,11 @@ unsafe extern "C" fn on_before_close(
     };
     if let Some(id) = browser_id(browser.as_ptr()) {
         eprintln!("crab-cef: browser before-close id={}", id.0);
-        owner.shared.finish_close(id);
         update_browser_snapshot(&owner.shared, id, |state| {
             state.loading = false;
             state.closed = true;
         });
+        owner.shared.finish_close(id);
     }
 }
 
@@ -3480,6 +3708,7 @@ struct RuntimeCore {
     native_window_close_guard: Option<crate::macos_application::NativeWindowCloseGuard>,
     browsers: std::collections::HashMap<BrowserId, BrowserNative>,
     profile_contexts: BTreeMap<ProfileId, ProfileContext>,
+    profile_storage_modes: BTreeMap<ProfileId, ProfileStorage>,
     browser_profiles: std::collections::HashMap<BrowserId, ProfileSpec>,
     profile_cache_root: PathBuf,
     initialized: bool,
@@ -3492,6 +3721,8 @@ struct ProfileContext {
     readiness: Arc<ProfileContextReadiness>,
     _persistent_path: Option<PathBuf>,
     cache_path_verified: bool,
+    identity_verified: bool,
+    active_browser_seen: bool,
 }
 
 type SandboxInitializeFn = unsafe extern "C" fn(i32, *mut *mut core::ffi::c_char) -> *mut c_void;
@@ -3799,6 +4030,8 @@ fn request_close(
     if !shared.begin_close_request(id) {
         return Ok(());
     }
+    shared.auth_challenges.set_closing(id, true);
+    cancel_auth_for_browser(shared, id, "close_request");
     let browser_ref = browser.cef_browser.as_ref();
     let host = browser_ref
         .get_host
@@ -3831,14 +4064,51 @@ fn release_closed_browsers(core: &mut RuntimeCore) {
     for id in closed {
         core.browsers.remove(&id);
     }
+    retire_unused_in_memory_profiles(core);
+}
+
+fn retire_unused_in_memory_profiles(core: &mut RuntimeCore) {
+    let unused = core
+        .profile_contexts
+        .iter()
+        .filter_map(|(profile_id, context)| {
+            let has_live_browser = core.browser_profiles.iter().any(|(browser_id, profile)| {
+                profile.id == *profile_id && core.browsers.contains_key(browser_id)
+            });
+            should_retire_profile_context(
+                context.spec.storage,
+                context.active_browser_seen,
+                has_live_browser,
+            )
+            .then_some(profile_id.clone())
+        })
+        .collect::<Vec<_>>();
+    for id in unused {
+        if core.profile_contexts.remove(&id).is_some() {
+            core.browser_profiles.retain(|_, profile| profile.id != id);
+            eprintln!(
+                "crab-cef: in-memory profile context retired profile_id={}",
+                id.as_str()
+            );
+        }
+    }
+}
+
+fn should_retire_profile_context(
+    storage: ProfileStorage,
+    active_browser_seen: bool,
+    has_live_browser: bool,
+) -> bool {
+    storage == ProfileStorage::InMemory && active_browser_seen && !has_live_browser
 }
 
 fn ensure_profile_context<'a>(
     core: &'a mut RuntimeCore,
     spec: &ProfileSpec,
 ) -> Result<&'a ProfileContext, CefError> {
+    register_profile_storage_mode(&mut core.profile_storage_modes, &spec.id, spec.storage)?;
     if core.profile_contexts.contains_key(&spec.id) {
-        let (existing_storage, ready, cache_path_verified) = core
+        let (existing_storage, ready, cache_path_verified, identity_verified) = core
             .profile_contexts
             .get(&spec.id)
             .map(|existing| {
@@ -3846,12 +4116,16 @@ fn ensure_profile_context<'a>(
                     existing.spec.storage,
                     existing.readiness.ready.load(Ordering::Acquire),
                     existing.cache_path_verified,
+                    existing.identity_verified,
                 )
             })
             .expect("profile context presence checked");
         validate_profile_storage(&spec.id, existing_storage, spec.storage)?;
         if !ready {
             return Err(CefError::ProfileContextNotReady(spec.id.clone()));
+        }
+        if !identity_verified {
+            verify_profile_context_identity(core, &spec.id)?;
         }
         if !cache_path_verified {
             verify_profile_cache_path(core, &spec.id)?;
@@ -3893,6 +4167,8 @@ fn ensure_profile_context<'a>(
             readiness,
             _persistent_path: persistent_path,
             cache_path_verified: false,
+            identity_verified: false,
+            active_browser_seen: false,
         },
     );
     let ready = core
@@ -3905,11 +4181,58 @@ fn ensure_profile_context<'a>(
     if !ready {
         return Err(CefError::ProfileContextNotReady(spec.id.clone()));
     }
+    verify_profile_context_identity(core, &spec.id)?;
     verify_profile_cache_path(core, &spec.id)?;
     Ok(core
         .profile_contexts
         .get(&spec.id)
         .expect("inserted profile context"))
+}
+
+fn verify_profile_context_identity(core: &mut RuntimeCore, id: &ProfileId) -> Result<(), CefError> {
+    let (context_ptr, is_global) = {
+        let profile = core
+            .profile_contexts
+            .get(id)
+            .ok_or_else(|| CefError::ProfileContextCreationFailed(id.clone()))?;
+        let context = profile.context.as_ref();
+        let is_global = context
+            .is_global
+            .ok_or_else(|| CefError::ProfileContextCreationFailed(id.clone()))?;
+        let is_global = unsafe { is_global(profile.context.as_ptr()) } != 0;
+        (profile.context.as_ptr(), is_global)
+    };
+    if is_global {
+        return Err(CefError::ProfileStorage(
+            "named profile resolved to CEF's global request context".into(),
+        ));
+    }
+    for (other_id, other_profile) in &core.profile_contexts {
+        if other_id == id || !other_profile.readiness.ready.load(Ordering::Acquire) {
+            continue;
+        }
+        let Some(is_same) = other_profile.context.as_ref().is_same else {
+            return Err(CefError::ProfileContextCreationFailed(id.clone()));
+        };
+        // `is_same` receives its `other` argument as a transferred CEF ref.
+        unsafe { app_add_child_ref(&mut (*other_profile.context.as_ptr()).base.base) };
+        if unsafe { is_same(context_ptr, other_profile.context.as_ptr()) } != 0 {
+            return Err(CefError::ProfileStorage(format!(
+                "profile {} shares a CEF request context with {}",
+                id.as_str(),
+                other_id.as_str()
+            )));
+        }
+    }
+    core.profile_contexts
+        .get_mut(id)
+        .ok_or_else(|| CefError::ProfileContextCreationFailed(id.clone()))?
+        .identity_verified = true;
+    eprintln!(
+        "crab-cef: profile context identity verified profile_id={}",
+        id.as_str()
+    );
+    Ok(())
 }
 
 fn verify_profile_cache_path(core: &mut RuntimeCore, id: &ProfileId) -> Result<(), CefError> {
@@ -3960,6 +4283,19 @@ fn validate_profile_storage(
             existing,
             requested,
         })
+    }
+}
+
+fn register_profile_storage_mode(
+    modes: &mut BTreeMap<ProfileId, ProfileStorage>,
+    profile: &ProfileId,
+    requested: ProfileStorage,
+) -> Result<(), CefError> {
+    if let Some(existing) = modes.get(profile).copied() {
+        validate_profile_storage(profile, existing, requested)
+    } else {
+        modes.insert(profile.clone(), requested);
+        Ok(())
     }
 }
 
@@ -4200,6 +4536,7 @@ impl CefRuntime {
                 native_window_close_guard: None,
                 browsers: std::collections::HashMap::new(),
                 profile_contexts: BTreeMap::new(),
+                profile_storage_modes: BTreeMap::new(),
                 browser_profiles: std::collections::HashMap::new(),
                 profile_cache_root: paths.cache.clone(),
                 initialized: true,
@@ -4258,6 +4595,10 @@ impl CefRuntime {
             return Err(CefError::ContextNotReady);
         }
         let request_context = ensure_profile_context(core, profile)?.context.as_ptr();
+        core.profile_contexts
+            .get_mut(&profile.id)
+            .expect("profile context was just ensured")
+            .active_browser_seen = true;
         let parent = core
             .parent_view
             .as_ref()
@@ -4291,7 +4632,13 @@ impl CefRuntime {
         };
         let browser = OwnedCef::new(raw_browser).ok_or(CefError::BrowserCreationFailed)?;
         let id = browser_id(browser.as_ptr()).ok_or(CefError::BrowserCreationFailed)?;
+        core.shared.auth_challenges.register_browser(id, 0);
         core.browser_profiles.insert(id, profile.clone());
+        core.shared
+            .auth_profiles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, profile.clone());
         if core.shared.creating_hidden_browser.load(Ordering::Acquire) {
             core.shared.set_browser_hidden(id, true);
         }
@@ -4493,8 +4840,9 @@ impl CefRuntime {
         result
     }
 
-    /// Return the immutable profile assignment even after the browser closes.
-    /// Download history uses this to retain the storage identity of old tabs.
+    /// Return the immutable profile assignment after a browser closes. Persistent
+    /// assignments remain available for download history; private assignments
+    /// are forgotten when their last browser and request context are retired.
     pub fn browser_profile(&self, id: BrowserId) -> Result<ProfileSpec, CefError> {
         self.core
             .as_ref()
@@ -5109,6 +5457,125 @@ impl CefRuntime {
         Ok(core.shared.permissions.snapshots())
     }
 
+    /// Pending HTTP authentication challenges in newest-first arrival order.
+    /// The projection contains challenge metadata only, never credentials.
+    pub fn pending_auth_challenges(&self) -> Result<Vec<PendingAuthChallenge>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let mut result = Vec::new();
+        for metadata in core.shared.auth_challenges.snapshots() {
+            let current = core
+                .shared
+                .snapshots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&metadata.browser_id)
+                .is_some_and(|snapshot| {
+                    !snapshot.closed && snapshot.document_version == metadata.document_version
+                });
+            let active_profile = core
+                .shared
+                .auth_profiles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&metadata.browser_id)
+                == Some(&metadata.profile);
+            if !current || !active_profile {
+                if let Some(record) = core.shared.auth_challenges.take(metadata.id) {
+                    cancel_auth_record(record, "stale_projection");
+                }
+                continue;
+            }
+            result.push(PendingAuthChallenge {
+                id: metadata.id,
+                browser_id: metadata.browser_id,
+                profile: metadata.profile,
+                document_version: metadata.document_version,
+                origin_url: metadata.origin_url,
+                is_proxy: metadata.is_proxy,
+                host: metadata.host,
+                port: metadata.port,
+                realm: metadata.realm,
+                scheme: metadata.scheme,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Resolve exactly one challenge for the document and profile that opened
+    /// it. Credentials are passed only to CEF and are never logged or stored.
+    pub fn resolve_auth_challenge(
+        &mut self,
+        id: AuthChallengeId,
+        resolution: AuthResolution,
+    ) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let metadata = core
+            .shared
+            .auth_challenges
+            .get(id)
+            .ok_or(CefError::UnknownAuthChallenge(id))?;
+        let current = core
+            .shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&metadata.browser_id)
+            .is_some_and(|snapshot| {
+                !snapshot.closed && snapshot.document_version == metadata.document_version
+            });
+        let active_profile = core
+            .shared
+            .auth_profiles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&metadata.browser_id)
+            == Some(&metadata.profile);
+        if !current || !active_profile {
+            if let Some(record) = core.shared.auth_challenges.take(id) {
+                cancel_auth_record(record, "stale_resolution");
+            }
+            return Err(CefError::StaleAuthChallenge(id));
+        }
+        if let AuthResolution::Provide { username, password } = &resolution {
+            if username.encode_utf16().count() > MAX_AUTH_CREDENTIAL_UNITS
+                || password.encode_utf16().count() > MAX_AUTH_CREDENTIAL_UNITS
+            {
+                return Err(CefError::InvalidAuthCredentials);
+            }
+        }
+        let record = core
+            .shared
+            .auth_challenges
+            .take(id)
+            .ok_or(CefError::UnknownAuthChallenge(id))?;
+        match resolution {
+            AuthResolution::Cancel => {
+                eprintln!(
+                    "crab-cef: auth challenge resolved id={} browser_id={} profile_id={} document_version={} resolution=cancel",
+                    id.0,
+                    metadata.browser_id.0,
+                    metadata.profile.id.as_str(),
+                    metadata.document_version
+                );
+                record.callback.cancel();
+            }
+            AuthResolution::Provide { username, password } => {
+                eprintln!(
+                    "crab-cef: auth challenge resolved id={} browser_id={} profile_id={} document_version={} resolution=provide",
+                    id.0,
+                    metadata.browser_id.0,
+                    metadata.profile.id.as_str(),
+                    metadata.document_version
+                );
+                record.callback.continue_with(&username, &password);
+            }
+        }
+        core.shared.schedule_work(0);
+        Ok(())
+    }
+
     /// Answer one exact permission request. Before an allow, the owning browser,
     /// document, origin and (for media requests) frame are revalidated.
     pub fn resolve_permission(
@@ -5471,6 +5938,7 @@ impl CefRuntime {
             }
             return Ok(false);
         }
+        cancel_auth_records(core.shared.auth_challenges.begin_shutdown(), "shutdown");
         release_closed_browsers(core);
         if !core.browsers.is_empty() {
             return Ok(false);
@@ -5559,6 +6027,104 @@ impl Drop for CefRuntime {
 mod tests {
     use super::*;
 
+    struct AuthCallbackCounters {
+        references: AtomicUsize,
+        released: AtomicUsize,
+        continued: AtomicUsize,
+        cancelled: AtomicUsize,
+    }
+
+    impl AuthCallbackCounters {
+        const fn new() -> Self {
+            Self {
+                references: AtomicUsize::new(0),
+                released: AtomicUsize::new(0),
+                continued: AtomicUsize::new(0),
+                cancelled: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    static AUTH_COUNTERS: AuthCallbackCounters = AuthCallbackCounters::new();
+    static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[repr(C)]
+    struct FakeAuthCallback {
+        interface: cef150::_cef_auth_callback_t,
+        references: AtomicUsize,
+        counters: &'static AuthCallbackCounters,
+    }
+
+    unsafe extern "C" fn fake_auth_release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        let pointer = base.cast::<FakeAuthCallback>();
+        let fake = unsafe { &*pointer };
+        let remaining = fake.references.fetch_sub(1, Ordering::SeqCst) - 1;
+        if remaining == 0 {
+            let fake = unsafe { Box::from_raw(pointer) };
+            fake.counters.references.fetch_sub(1, Ordering::SeqCst);
+            fake.counters.released.fetch_add(1, Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "C" fn fake_auth_continue(
+        self_: *mut cef150::_cef_auth_callback_t,
+        _username: *const cef150::cef_string_t,
+        _password: *const cef150::cef_string_t,
+    ) {
+        unsafe { &*self_.cast::<FakeAuthCallback>() }
+            .counters
+            .continued
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn fake_auth_cancel(self_: *mut cef150::_cef_auth_callback_t) {
+        unsafe { &*self_.cast::<FakeAuthCallback>() }
+            .counters
+            .cancelled
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn fake_auth_callback() -> *mut cef150::_cef_auth_callback_t {
+        AUTH_COUNTERS.references.fetch_add(1, Ordering::SeqCst);
+        let mut fake = Box::new(FakeAuthCallback {
+            interface: cef150::_cef_auth_callback_t::default(),
+            references: AtomicUsize::new(1),
+            counters: &AUTH_COUNTERS,
+        });
+        fake.interface.base.size = core::mem::size_of::<cef150::_cef_auth_callback_t>();
+        fake.interface.base.release = Some(fake_auth_release);
+        fake.interface.cont = Some(fake_auth_continue);
+        fake.interface.cancel = Some(fake_auth_cancel);
+        Box::into_raw(fake).cast()
+    }
+
+    fn pending_auth_record(
+        browser_id: BrowserId,
+        document_version: u64,
+    ) -> PendingAuthChallengeRecord {
+        PendingAuthChallengeRecord {
+            metadata: AuthChallengeMetadata {
+                id: next_auth_challenge_id().unwrap(),
+                browser_id,
+                profile: ProfileSpec {
+                    id: ProfileId::new("auth-test-profile").unwrap(),
+                    storage: ProfileStorage::Persistent,
+                },
+                document_version,
+                origin_url: "https://auth.example.test".into(),
+                is_proxy: false,
+                host: "auth.example.test".into(),
+                port: 443,
+                realm: Some("private area".into()),
+                scheme: Some("basic".into()),
+            },
+            callback: PendingAuthCallback::new(fake_auth_callback()).unwrap(),
+        }
+    }
+
     #[test]
     fn profile_ids_reject_path_syntax_and_storage_mode_is_immutable() {
         for bad in [
@@ -5596,6 +6162,126 @@ mod tests {
                 requested: ProfileStorage::InMemory,
             })
         );
+    }
+
+    #[test]
+    fn in_memory_retirement_does_not_allow_profile_storage_mode_changes() {
+        let profile = ProfileId::new("private-session").unwrap();
+        let mut modes = BTreeMap::new();
+        register_profile_storage_mode(&mut modes, &profile, ProfileStorage::InMemory).unwrap();
+        // The live context is retired, but the runtime-lifetime mode registry
+        // remains authoritative for this profile ID.
+        assert!(
+            validate_profile_storage(&profile, modes[&profile], ProfileStorage::Persistent)
+                .is_err()
+        );
+        assert!(
+            register_profile_storage_mode(&mut modes, &profile, ProfileStorage::InMemory).is_ok()
+        );
+    }
+
+    #[test]
+    fn auth_callback_is_resolved_once_and_released_once() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap();
+        let continued_before = AUTH_COUNTERS.continued.load(Ordering::SeqCst);
+        let cancelled_before = AUTH_COUNTERS.cancelled.load(Ordering::SeqCst);
+        let released_before = AUTH_COUNTERS.released.load(Ordering::SeqCst);
+        let callback = PendingAuthCallback::new(fake_auth_callback()).unwrap();
+        callback.continue_with("user", "secret");
+        drop(callback);
+        assert_eq!(
+            AUTH_COUNTERS.continued.load(Ordering::SeqCst) - continued_before,
+            1
+        );
+        assert_eq!(
+            AUTH_COUNTERS.cancelled.load(Ordering::SeqCst) - cancelled_before,
+            0
+        );
+        assert_eq!(
+            AUTH_COUNTERS.released.load(Ordering::SeqCst) - released_before,
+            1
+        );
+    }
+
+    #[test]
+    fn auth_document_invalidation_rejects_late_io_arrival_without_second_callback() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap();
+        let store = PendingAuthStore::default();
+        let browser = BrowserId(901);
+        store.register_browser(browser, 0);
+        let first = pending_auth_record(browser, 0);
+        let first_id = first.metadata.id;
+        assert!(store.insert(first).is_ok());
+        let cancel_before = AUTH_COUNTERS.cancelled.load(Ordering::SeqCst);
+        let invalidated = store.cancel_before_document(browser, 1);
+        assert_eq!(invalidated.len(), 1);
+        cancel_auth_records(invalidated, "test_navigation");
+        assert_eq!(
+            AUTH_COUNTERS.cancelled.load(Ordering::SeqCst) - cancel_before,
+            1
+        );
+        assert!(store.get(first_id).is_none());
+
+        let late = pending_auth_record(browser, 0);
+        let late_callback_releases = AUTH_COUNTERS.released.load(Ordering::SeqCst);
+        let rejected = store
+            .insert(late)
+            .expect_err("old document challenge was accepted");
+        drop(rejected);
+        assert_eq!(
+            AUTH_COUNTERS.cancelled.load(Ordering::SeqCst) - cancel_before,
+            1
+        );
+        assert_eq!(
+            AUTH_COUNTERS.released.load(Ordering::SeqCst) - late_callback_releases,
+            1
+        );
+    }
+
+    #[test]
+    fn auth_close_and_shutdown_gates_reject_late_callbacks() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap();
+        let store = PendingAuthStore::default();
+        let browser = BrowserId(902);
+        store.register_browser(browser, 0);
+        store.set_closing(browser, true);
+        let before = AUTH_COUNTERS.cancelled.load(Ordering::SeqCst);
+        let rejected = store
+            .insert(pending_auth_record(browser, 0))
+            .expect_err("closing browser accepted new auth challenge");
+        drop(rejected);
+        assert_eq!(AUTH_COUNTERS.cancelled.load(Ordering::SeqCst), before);
+
+        store.set_closing(browser, false);
+        store.begin_shutdown();
+        let rejected = store
+            .insert(pending_auth_record(browser, 0))
+            .expect_err("shutting-down runtime accepted new auth challenge");
+        drop(rejected);
+    }
+
+    #[test]
+    fn only_used_in_memory_profiles_retire_after_the_last_browser_closes() {
+        assert!(!should_retire_profile_context(
+            ProfileStorage::InMemory,
+            false,
+            false
+        ));
+        assert!(!should_retire_profile_context(
+            ProfileStorage::InMemory,
+            true,
+            true
+        ));
+        assert!(should_retire_profile_context(
+            ProfileStorage::InMemory,
+            true,
+            false
+        ));
+        assert!(!should_retire_profile_context(
+            ProfileStorage::Persistent,
+            true,
+            false
+        ));
     }
 
     #[repr(C)]
@@ -6328,6 +7014,8 @@ mod tests {
             close_ready: Mutex::new(std::collections::HashSet::new()),
             dialogs: PendingDialogStore::default(),
             permissions: PendingPermissionStore::default(),
+            auth_challenges: PendingAuthStore::default(),
+            auth_profiles: Mutex::new(std::collections::HashMap::new()),
             downloads: Mutex::new(None),
             download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
             download_errors: Mutex::new(std::collections::BTreeMap::new()),
@@ -6449,6 +7137,8 @@ mod tests {
             close_ready: Mutex::new(std::collections::HashSet::new()),
             dialogs: PendingDialogStore::default(),
             permissions: PendingPermissionStore::default(),
+            auth_challenges: PendingAuthStore::default(),
+            auth_profiles: Mutex::new(std::collections::HashMap::new()),
             downloads: Mutex::new(None),
             download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
             download_errors: Mutex::new(std::collections::BTreeMap::new()),
@@ -6486,6 +7176,8 @@ mod tests {
             close_ready: Mutex::new(std::collections::HashSet::new()),
             dialogs: PendingDialogStore::default(),
             permissions: PendingPermissionStore::default(),
+            auth_challenges: PendingAuthStore::default(),
+            auth_profiles: Mutex::new(std::collections::HashMap::new()),
             downloads: Mutex::new(None),
             download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
             download_errors: Mutex::new(std::collections::BTreeMap::new()),

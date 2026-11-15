@@ -178,7 +178,7 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
 
     // A deliberate JavaScript dialog Review takes priority over this panel.
     // Keep the native request pending so it can be reviewed afterward.
-    if state.review.is_some() {
+    if state.review.is_some() || auth_flows::review_open(state) {
         if state.native_flows.review.take().is_some() {
             state.dialog_prompt.focused = false;
             state.notice = "Permission review paused while a page request is open".into();
@@ -406,6 +406,7 @@ fn settle_deferred_focus(state: &mut State, tx: &mut Tx) -> bool {
 fn open_permission_review(state: &mut State, id: PermissionRequestId, tx: &mut Tx) {
     if state.find.open
         || state.review.is_some()
+        || auth_flows::review_open(state)
         || state.native_flows.confirmation.is_some()
         || state.close_flow.window_closing()
     {
@@ -671,7 +672,10 @@ pub(super) fn guard_close(state: &mut State, intent: CloseIntent, tx: &mut Tx) -
             }
         }
     }
-    if state.native_flows.review.is_some() || state.review.is_some() {
+    if state.native_flows.review.is_some()
+        || state.review.is_some()
+        || auth_flows::review_open(state)
+    {
         state.notice = "Finish the open request review before closing.".into();
         return true;
     }
@@ -769,7 +773,11 @@ fn request_download_cancel(state: &mut State, key: &DownloadKey) -> bool {
 }
 
 fn begin_download_cancel(state: &mut State, key: DownloadKey, tx: &mut Tx) {
-    if state.native_flows.review.is_some() || state.review.is_some() || state.find.open {
+    if state.native_flows.review.is_some()
+        || state.review.is_some()
+        || auth_flows::review_open(state)
+        || state.find.open
+    {
         state.notice = "Finish the open review before stopping a download.".into();
         return;
     }
@@ -941,7 +949,7 @@ fn download_status(snapshot: &DownloadSnapshot) -> String {
 }
 
 pub(super) fn panel(state: &State) -> El {
-    if state.review.is_some() || state.find.open {
+    if state.review.is_some() || state.find.open || auth_flows::review_open(state) {
         return el().h(0.0);
     }
     let mut panel = col().key("rust-native-flows").w_full().gap(8.0);

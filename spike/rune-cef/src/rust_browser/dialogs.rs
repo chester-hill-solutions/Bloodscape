@@ -59,6 +59,9 @@ pub(super) fn refresh(state: &mut State, pending: Vec<PendingPageDialog>, tx: &m
 }
 
 fn begin_review(state: &mut State, id: PendingDialogId, tx: &mut Tx) {
+    if auth_flows::review_open(state) || native_flows::review_open(state) {
+        return;
+    }
     let Some(pending) = state.pending_dialogs.iter().find(|p| p.id == id).cloned() else {
         return;
     };

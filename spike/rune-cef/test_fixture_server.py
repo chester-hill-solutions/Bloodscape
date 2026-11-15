@@ -558,6 +558,41 @@ class FixtureServerTests(unittest.TestCase):
         self.assertIn(b"Basic authentication accepted", accepted_page)
         self.assertIn(b'console.log("RUNE_CEF_AUTH_FIXTURE_ACCEPTED")', accepted_page)
 
+    def test_basic_auth_rejection_repeats_challenge_without_reflecting_credentials(self):
+        authorization = "Basic " + base64.b64encode(b"fixture:fixture").decode("ascii")
+        status, challenge_headers, challenge_body = self.request("GET", "/auth-reject")
+        self.assertEqual(status, 401)
+        self.assertIn(f'realm="{fixture_server.AUTH_REJECT_REALM}"',
+                      challenge_headers.get("WWW-Authenticate", ""))
+        self.assertEqual(challenge_body, b"")
+        status, retry_headers, retry_body = self.request(
+            "GET", "/auth-reject", headers={"Authorization": authorization})
+        self.assertEqual(status, 401)
+        self.assertIn(f'realm="{fixture_server.AUTH_REJECT_REALM}"',
+                      retry_headers.get("WWW-Authenticate", ""))
+        self.assertEqual(retry_body, b"")
+        self.assertNotIn("Set-Cookie", retry_headers)
+        self.assertNotIn(b"fixture:fixture", retry_body)
+        self.assertNotIn(authorization.encode("ascii"), retry_body)
+
+    def test_basic_auth_delayed_challenge_is_fixed_and_success_uses_same_fixture_pair(self):
+        authorization = "Basic " + base64.b64encode(b"fixture:fixture").decode("ascii")
+        sleeps = []
+        with patch.object(fixture_server.time, "sleep", side_effect=sleeps.append):
+            status, headers, body = self.request("GET", "/auth-delayed")
+        self.assertEqual(status, 401)
+        self.assertEqual(sleeps, [fixture_server.AUTH_DELAY_SECONDS])
+        self.assertIn(f'realm="{fixture_server.AUTH_DELAYED_REALM}"',
+                      headers.get("WWW-Authenticate", ""))
+        self.assertEqual(body, b"")
+
+        with patch.object(fixture_server.time, "sleep", side_effect=AssertionError("unexpected delay")):
+            status, headers, body = self.request(
+                "GET", "/auth-delayed", headers={"Authorization": authorization})
+        self.assertEqual(status, 200)
+        self.assertNotIn("Set-Cookie", headers)
+        self.assertIn(b"Basic authentication accepted", body)
+
     def test_upload_reports_file_metadata_without_echoing_content_and_enforces_limit(self):
         file_content = b"disposable synthetic content"
         payload = (b"--fixture-boundary\r\n"

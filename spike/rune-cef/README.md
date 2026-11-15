@@ -1,6 +1,6 @@
 # Rune + CEF feasibility spike — disposable
 
-> **Active replacement, 2026-11-15:** `crab-rust-browser` uses the Swift-free `rust-cef` backend and `rust/crab-state`; its current opt-in V23 package is the dedicated two-profile preview (`package-rust-browser.py --profiles`). V23 verified A-red/B-blue isolation after restart, a background Profile B permission badge while Profile A's draft retained focus, profile-scoped completed downloads, cross-profile quit with Review→Stay, last-tab close in A while B survived, and two clean exits with zero owned CEF instances. The [V23 receipt](rust-profile-validation.json) records 135 workspace plus 24 consumer tests and 43 fixture cases. Historical receipts describe state at capture time. The V11, V17, and V20 receipts below are retained as history; the earlier [first Swift-free browsing slice](rust-native-browser-validation.json) and transitional Swift-host Harbour receipts ([first page](harbour-first-page-validation.json), [Find](harbour-find-validation.json)) are historical too. In-memory profile storage is not live-qualified; combining profiles with the agent preview is unsupported. Real user profiles, authentication, keychain behavior, full product cutover, and the remaining browser gate stay open. Send and Snip are unavailable. [MASTER-PLAN.md](../../MASTER-PLAN.md) is the sole active execution plan.
+> **Active replacement, 2026-11-15:** `crab-rust-browser` uses the Swift-free `rust-cef` backend and `rust/crab-state`; its current opt-in V25 package is `package-rust-browser.py --private-profiles` (persistent A/B plus a session-only Private profile). Live checks verified private cookie/localStorage/auth-cache sharing followed by fresh private identity and blank restore, persistent A/B markers, and nine fixed-loopback Basic-auth request flows including retry, cancellation, keyboard containment and focus preservation. Two separate clean exits reported zero owned CEF processes and an unlocked workspace writer. The [V25 receipt](rust-auth-private-validation.json) records 141 workspace plus 29 consumer tests and 45 fixture cases; the V24 diagnostic status/harness correction is included in this run. Historical V23/V11/V17/V20 receipts describe capture-time state; the earlier [first Swift-free browsing slice](rust-native-browser-validation.json) and transitional Swift-host Harbour receipts ([first page](harbour-first-page-validation.json), [Find](harbour-find-validation.json)) remain historical. Proxy/Digest and real-provider auth, keychain, broader privacy, IME, VoiceOver, mixed agent/profile mode, full product cutover and the remaining browser gate remain open. Send and Snip are unavailable. [MASTER-PLAN.md](../../MASTER-PLAN.md) is the sole active execution plan.
 
 This directory retains the historical Rune/CEF feasibility work. The current
 application candidate is the opt-in Swift-free Rust browser; this spike remains
@@ -9,31 +9,40 @@ shipping bundles.
 
 ## Swift-free internal candidate
 
-### V23 two-profile acceptance
+### V25 private-profile and authentication acceptance
 
-The opt-in package uses `package-rust-browser.py --profiles`. It keeps Profile A
-and Profile B in two spaces of one workspace and writes into separate direct
-child directories under its disposable support root. On restart, A restored its
-red fixture state and B its blue state. A permission arriving in background B
-showed a Needs response badge without moving focus from A's draft. Completed
-downloads were scoped to their source profile. Global quit reviewed a pending
-request in the other profile; Stay canceled that close, and closing A's last tab
-left B intact. Two exits each ended with zero owned CEF instances. The fixture
-contains 43 cases; 135 workspace tests and 24 consumer tests pass. See the
-[V23 profile receipt](rust-profile-validation.json).
+The current opt-in package uses `package-rust-browser.py --private-profiles`,
+which includes persistent Profile A/B and adds an in-memory Private profile.
+Live checks verified Private cookie, localStorage and auth-cache sharing within
+a session, followed by a fresh private identity, blank tab and draft after
+restart; A/B markers persisted. Nine exact native auth requests passed: A
+success and new-tab sharing; B's default Cancel via Return; rejection/retry
+with fresh-cleared fields; Tab containment and Return submit; Escape cancel;
+delayed B arrival before and after A draft focus; and navigation/captured-tab
+close cancellation. Two clean exits reported zero owned processes and an
+unlocked workspace writer. See the [V25 auth/private receipt](rust-auth-private-validation.json)
+for 141 workspace plus 29 consumer tests and 45 fixture cases.
 
-V22's nested profile-data paths failed restart persistence. V23 uses direct
-child profile directories. The legacy convenience browser constructors keep a
-persistent default profile and may return `ProfileContextNotReady` during
-asynchronous initialization; the caller retries after context readiness.
-`get_cache_path` is configured-path reporting, not proof of backing storage.
-No old global cache is migrated. In-memory profile support is implementation
-and unit-test evidence only. Agent/profile previews cannot be combined, and
-real profiles, auth, keychain behavior, full Swift-free product cutover and the
-remaining browser gate stay open.
-Cleanup removed 55 generated paths, including 43 obsolete app bundles, freeing about
-15 GiB; V23 is the only current package. Older “left open” notes record their
-receipt-time state.
+The auth callback queues nonblocking from CEF's IO thread and resolves one-shot
+requests only for the captured browser, profile and document. Credentials stay
+in secure transient inputs and are not logged or persisted. Acceptance covers
+fixed loopback Basic credentials only; proxy/Digest and real providers remain
+open. V25 is the current package and review copy; earlier receipts keep their
+capture-time state.
+
+The opt-in does not qualify mixed agent/profile mode, real profiles or keychain,
+full privacy guarantees, IME, VoiceOver, full Swift-free product cutover or the
+remaining browser gate. Send and Snip are unavailable. `MASTER-PLAN.md` is the
+sole active execution queue.
+
+#### Historical V23 two-profile acceptance
+
+V23 verified persistent A/B isolation after restart, background permission
+badges without stealing draft focus, profile-scoped downloads, cross-profile
+Review→Stay and last-tab close with the peer profile surviving. Its 43-case
+fixture and 159 tests (135 workspace, 24 consumer) are in the
+[V23 profile receipt](rust-profile-validation.json). V25 adds the private
+session and auth coverage above.
 
 The V11 native flow receipt remains historical evidence. It covers the
 disposable v7 store and bounded dialog, accessibility, and close flows; it does

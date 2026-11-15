@@ -3,6 +3,8 @@ use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
 
 #[cfg(all(target_os = "macos", feature = "native-host"))]
+pub mod auth;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
 mod cef150;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod downloads;

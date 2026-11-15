@@ -65,7 +65,9 @@ pub(super) fn attach(
     restored: Option<WorkspaceDocument>,
 ) -> Result<(), String> {
     if let Some(document) = restored {
-        if profiles::enabled(state) {
+        if profiles::private_preview_enabled(state) {
+            profiles::validate_private_persisted_document(&document)?;
+        } else if profiles::enabled(state) {
             profiles::validate_document(&document)?;
         } else {
             validate_preview(&document)?;
@@ -87,7 +89,11 @@ pub(super) fn attach(
             return Err("Workspace ID sequence is exhausted".into());
         }
         state.next_id = (highest + 1).max(6);
-        state.document = document;
+        state.document = if profiles::private_preview_enabled(state) {
+            profiles::restore_private_document(state, document)?
+        } else {
+            document
+        };
         if state
             .document
             .tabs(&state.window, &state.space)
@@ -202,6 +208,9 @@ pub(super) fn retry(state: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn status(state: &State) -> String {
+    if profiles::is_private_active(state) {
+        return "Private · Session only".into();
+    }
     match state.persistence.as_ref() {
         Some(p) if p.error.is_some() => format!("Unsaved changes · {}", p.error.as_ref().unwrap()),
         Some(p) if p.deadline.is_some() => "Saving locally…".into(),
@@ -349,6 +358,114 @@ mod tests {
             Some("https://example.test/")
         );
         drop(startup);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn private_restore_drops_session_data_and_injects_a_fresh_blank_space() {
+        let path = std::env::temp_dir().join(format!(
+            "crab-rune-private-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = path.join("workspace-v7.json");
+        let mut original = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/start".into(),
+        );
+        profiles::configure_private(&mut original).unwrap();
+        let private_space = original.profile_ui.private_space_id.clone().unwrap();
+        let original_private_profile = original.profile_ui.private_profile_id.clone().unwrap();
+        let original_private_tab = original
+            .document
+            .tabs(&original.window, &private_space)
+            .unwrap()[0]
+            .id
+            .clone();
+        original
+            .document
+            .open_tab(
+                &original.window,
+                &SpaceID::new("sp_rust_profile_a"),
+                PaneID::new("00000000-0000-4000-8000-000000000011"),
+                SidebarItemID::new("00000000-0000-4000-8000-000000000012"),
+                Some("A extra tab".into()),
+                Some("https://a-extra.example/".into()),
+                true,
+            )
+            .unwrap();
+        original.draft.replace_text("private draft secret");
+        let mut document_value = original.document.to_value().unwrap();
+        document_value["document"]["windows"][0]["activeSpaceID"] =
+            serde_json::json!({"rawValue": private_space.as_str()});
+        document_value["document"]["windows"][0]["spaces"][2]["unpinned"][0]["content"]["value"]
+            ["url"] = serde_json::json!("https://private-secret.example/private-path");
+        original.document = WorkspaceDocument::from_value(document_value).unwrap();
+
+        let store = WorkspaceFileStore::acquire(&file).unwrap();
+        store.save(&original.document).unwrap();
+        let disk = std::fs::read_to_string(&file).unwrap();
+        assert!(!disk.contains("private-secret.example"));
+        assert!(!disk.contains("private draft secret"));
+        assert!(!disk.contains(original_private_profile.as_str()));
+        assert!(!disk.contains(original_private_tab.as_str()));
+        let restored = store.load().unwrap().unwrap();
+        profiles::validate_private_persisted_document(&restored).unwrap();
+        assert_eq!(
+            restored.workspace().windows[0]
+                .active_space_id_for_selection()
+                .unwrap()
+                .as_str(),
+            "sp_rust_profile_a"
+        );
+        assert_eq!(
+            restored
+                .tabs(
+                    &WindowID::new("ws_rust_profiles"),
+                    &SpaceID::new("sp_rust_profile_a")
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let mut startup = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/start".into(),
+        );
+        profiles::configure_private(&mut startup).unwrap();
+        attach(&mut startup, store, Some(restored)).unwrap();
+        assert_eq!(startup.space.as_str(), "sp_rust_profile_a");
+        assert!(startup.draft.text.is_empty());
+        let fresh_private_space = startup.profile_ui.private_space_id.clone().unwrap();
+        assert_ne!(fresh_private_space, private_space);
+        let fresh_private_profile = startup.profile_ui.private_profile_id.as_deref().unwrap();
+        assert_ne!(fresh_private_profile, original_private_profile);
+        let private_tabs = startup
+            .document
+            .tabs(&startup.window, &fresh_private_space)
+            .unwrap();
+        assert_eq!(private_tabs.len(), 1);
+        assert_ne!(private_tabs[0].id, original_private_tab);
+        assert_eq!(private_tabs[0].url.as_deref(), Some("about:blank"));
+        assert_eq!(
+            startup
+                .document
+                .tabs(&startup.window, &SpaceID::new("sp_rust_profile_a"))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(status(&startup), "Saved locally");
+        startup.space = fresh_private_space;
+        assert_eq!(status(&startup), "Private · Session only");
+        drop(startup);
+        drop(original);
         std::fs::remove_dir_all(path).unwrap();
     }
 }

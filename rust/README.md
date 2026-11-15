@@ -12,31 +12,42 @@ This is the foundation of the Swift-free replacement described in
   browser host, helper entry point, event pump and explicit close/shutdown path.
   Native hosting is enabled by the `native-host` feature.
 
-## V23 two-profile preview
+## V25 private-profile and authentication preview
 
-The current packaged candidate is the V23 two-profile preview. It uses one
-workspace with isolated Profile A and Profile B spaces. Live checks verified
-independent A-red/B-blue state after restart, a background Profile B permission
-badge without moving focus from Profile A's draft, profile-scoped completed
-downloads, cross-profile global quit with Review→Stay, and closing Profile A's
-last tab while Profile B remained. Both clean exits reported zero owned CEF
-instances. The fixture has 43 cases. The [V23 profile receipt](../spike/rune-cef/rust-profile-validation.json)
-records the run; historical receipts describe their state at capture time.
+The current review candidate is V25, packaged with `--private-profiles` (which
+includes the persistent A/B spaces). Its live checks verified session-only
+Private cookie, localStorage, and auth-cache sharing. Closing its last tab
+retired the context; reopening cleared those values and required sign-in again.
+Restart created a fresh private identity, blank tab, and draft; A/B markers persisted. Native
+Basic-auth review handled nine exact request IDs: success and new-tab sharing in
+A; default Cancel in B; rejection and retry with a cleared form; Tab/Return
+submission; Escape cancellation; delayed B arrivals without stealing A draft
+focus; and navigation or captured-tab-close cancellation. V25 also passed two
+clean exits with zero owned CEF processes and an unlocked workspace writer.
 
-The suites pass 135 workspace tests plus 24 consumer tests (159 total). The
-V23 build fixes the V22 nested profile-data path failure by using direct child
-directories. Existing convenience browser constructors still use a persistent
-default context and can return `ProfileContextNotReady` while a profile is
-initializing. Reported cache paths reflect configured paths; they do not prove
-that storage was written there. No old global cache is migrated. In-memory
-profiles are covered by implementation and unit tests, not live acceptance.
-Combining the agent and two-profile previews, real profiles, authentication,
-keychain behavior, and full Swift-free product cutover remain open. Send and
-Snip are unavailable in the preview. `MASTER-PLAN.md` remains the sole active
-execution queue.
+The native auth queue is nonblocking on CEF's IO thread and resolves each
+request once, fenced by browser, profile, and document. Credentials remain in
+secure transient fields and are not logged or persisted. The run covers fixed
+loopback Basic credentials only; proxy/Digest, real providers, keychain and
+broader privacy guarantees remain open. The 45-case fixture and 170 Rust tests
+(141 workspace plus 29 consumer) are recorded in the [V25 auth/private
+receipt](../spike/rune-cef/rust-auth-private-validation.json). The review copy
+is left open; the clean-exit checks were separate runs.
 
-Any “left open” statements in the historical V11, V17, V20, and V21 notes below
-describe the state recorded by those receipts, not the current V23 app state.
+`--private-profiles` retains persistent A/B and adds an in-memory Private
+profile. It does not qualify mixed agent/profile mode, IME, VoiceOver, real
+profiles, full Swift-free product cutover, or the remaining browser gate. Send
+and Snip are unavailable. `MASTER-PLAN.md` remains the sole active execution
+queue. Historical “left open” notes below describe their receipt-time state.
+
+### Historical V23 two-profile preview
+
+V23 verified A-red/B-blue persistence, background permission badges without
+moving draft focus, profile-scoped downloads, cross-profile quit with
+Review→Stay, and last-tab close while the peer profile survived. Its receipt is
+[here](../spike/rune-cef/rust-profile-validation.json); it records 135 workspace
+and 24 consumer tests plus 43 fixture cases. V25 extends this preview with the
+private profile and auth review.
 
 ### Historical V11 native shell baseline
 

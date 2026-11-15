@@ -17,29 +17,35 @@ cargo run --offline -p crab-cef --bin crab-cef-probe -- \
 
 The expected CEF/Chromium tuple and API hash are copied from the passed `spike/rune-cef/.cache/cef150-evaluation/framework-api-check.json` and matching `preparation.json` receipt. This is evidence for the cached CEF 150 evaluation framework only; it does not change production CefSwift/CEF 148.
 
-## V23 profile runtime
+## V25 profile and authentication runtime
 
-The current V23 preview assigns each browser a validated `ProfileSpec`. The
-two-profile Rune workspace uses separate persistent Profile A and Profile B
-contexts in its private disposable support directory. The V23 run verified
-that A-red and B-blue remain isolated after restart, that a background Profile
-B permission request does not steal Profile A draft focus, and that completed
-downloads are scoped to their originating profile. Cross-profile quit with
-Review→Stay and last-tab close in A while B survives also passed; two clean
-exits reported zero owned CEF instances. The 43-case fixture and 159 tests
-(135 workspace, 24 consumer) are recorded in the [V23 profile
-receipt](../../spike/rune-cef/rust-profile-validation.json).
+V25 live acceptance covers persistent Profile A/B plus an opt-in in-memory
+Private profile. Private cookie, localStorage and auth cache shared within the
+session and were discarded when its last tab closed. After restart a fresh
+private identity opened `about:blank` with no
+restored draft, while A/B markers persisted. Authentication uses a
+nonblocking IO-thread queue and one-shot resolution fenced by request ID,
+browser, profile and document. Nine exact native Basic-auth challenges were verified,
+including retry, keyboard containment, delayed background arrival, navigation
+and captured-tab-close cancellation. Credentials are held in secure transient
+fields and never logged or persisted. Two clean exits reported zero owned CEF
+processes and an unlocked writer. See the [V25 auth/private receipt](../../spike/rune-cef/rust-auth-private-validation.json)
+for the 45-case fixture and 170 Rust tests (141 workspace, 29 consumer).
 
-Profile request contexts initialize asynchronously. `create_browser` and the
-background convenience wrapper use the persistent default profile; callers
-may receive `ProfileContextNotReady` and should retry after the context-ready
-callback. `get_cache_path` reports the configured path, not proof of the
-backing directory or persisted contents. V23 corrected the V22 nested-path
-restart failure with direct child profile directories. No old global cache is
-migrated. In-memory storage has implementation and unit coverage only; it was
-not live-qualified. Real user profiles, authentication and keychain behavior
-remain open, and the agent preview cannot be combined with the two-profile
-preview.
+The package flag `--private-profiles` implies the persistent A/B preview and
+adds the session-only profile. Only fixed-loopback Basic credentials are
+qualified. Proxy/Digest, real providers, keychain behavior, broader privacy,
+IME, VoiceOver, mixed agent/profile mode and full product cutover remain open.
+
+### Historical V23 profile runtime
+
+V23 verified persistent A/B isolation across restart, profile-scoped downloads,
+background permission badges that preserve draft focus, cross-profile
+Review→Stay, and last-tab close with the peer profile surviving. Its 43-case
+fixture and 159 tests are in the [V23 receipt](../../spike/rune-cef/rust-profile-validation.json).
+The convenience constructors use a persistent default profile and can return
+`ProfileContextNotReady` during asynchronous context initialization. The V23
+receipt's cache-path and migration notes describe that version's evidence.
 
 ## Historical V17 own-tab journey preview
 
