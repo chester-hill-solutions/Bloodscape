@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-15T22:04:25.782522+00:00",
+  "result": "bounded_pass",
+  "scope": "R3.1 Harbour tab organization and current-space open-tab address picker on the Rust product; full R3, migration and release remain open",
+  "canonical_plan": "MASTER-PLAN.md",
+  "source_commit": "5aaa44e7a84eb02af3e0f89630ada1f1aa902002",
+  "branch": "codex/rust-rune-native-services",
+  "build": {
+    "app_path": "/Users/ladmin/WebProjects/crab-browser/dist/CrabScape-Harbour-V29.app",
+    "bundle_identifier": "com.chesterhillsolutions.crabscape.harbour-v29",
+    "profile": "dev",
+    "toolchain": "1.99.1",
+    "compile_inputs": 86,
+    "build_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/build.json",
+      "sha256": "2ea0c407db16173be4c3ab45461c062ba8e57dd471ddfe45bd9e96eca91f295a"
+    },
+    "compile_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/build-compile.json",
+      "sha256": "7f1f35674b0025c245e65ac93207c571d78ed0c37522b62334ab11a9914198bf"
+    },
+    "complete_compile_source_archive": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/compile-sources.tar.gz",
+      "sha256": "d5447eb4d8d17cf96d91d5cc07e8e7115c333b0e20e54965925ca34eb8e70ba9"
+    },
+    "source_manifest": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/compile-source-manifest.json",
+      "sha256": "c34662dbe18fef3701dbddc75c8d5ced3a4b04c76c61f59f92b1491a4ddd8ca5"
+    },
+    "package_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/package-receipt.json",
+      "sha256": "eaf1a10a970dd1df7155fc3fefa12908e4c18b756999c76c51cc93b88343e2e8"
+    },
+    "browser_compile_sha256": "6550fae460c5904cf158a925f11972e926c9efedce51eb70a5164217a18eeae2",
+    "browser_packaged_sha256": "756b50f8003c0f46d4623eb6bfe0eb080131c677f510ede88676f1ea3d40cf35",
+    "helper_aliases": 5,
+    "cef_version": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "cef_api_version": 14800,
+    "cef_api_mac_hash": "c4a25b0e7f0beb51b9f5db9fb75904d11dd856a1",
+    "rune_and_wgpu_hal_git_revision": "cfd4340f700f4534bfd56af4923cde925a512682",
+    "signature": "ad-hoc; packager codesign --verify --deep --strict passed",
+    "linkage": "packager checks browser/helper for no libswift or libCrabRuneCEF",
+    "disposable_mock_keychain": true,
+    "support_directory": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/profiles/harbour-v29"
+  },
+  "checks": {
+    "rust_format": "pass",
+    "rust_workspace_all_features_all_targets_check": "pass",
+    "distinct_rust_tests": 201,
+    "core_tests": 146,
+    "application_tests": 55,
+    "nested_lock_probe_child_counted_once": true,
+    "sdk_and_packaging_tests": 13,
+    "test_log": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/tests.log",
+      "sha256": "739cf944aa905edcad493574db102af098a954512a3550869684ddb44cb0de47"
+    },
+    "check_log": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/check.log",
+      "sha256": "fd5ef793e010ba412d1a383e26c7383ad4e4a6b7b865af86ad28923d19d93a01"
+    },
+    "format_log": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/fmt.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "sdk_packaging_log": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/package-tests.log",
+      "sha256": "0de333de4d44187cd53465b0e27515eb4bf2c74d093397272fb2564b48c50155"
+    },
+    "all_compile_inputs_match_source_commit": true,
+    "packaged_browser_and_five_helper_hashes_match_receipt": true,
+    "complete_archive_matches_all_86_compile_sources": true,
+    "provenance_assertions": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/provenance-checks.json",
+      "sha256": "de4b868e988e4bf87c31fa3d53e608fd8579767afe3319843f920faa1b478848"
+    },
+    "current_candidate_clean_export": "not rerun; prior V26 clean-export acceptance remains historical",
+    "remote_ci": "configured; not observed",
+    "controlled_page_and_draft_values_absent_from_runtime_and_audit_logs": true
+  },
+  "live": {
+    "input": "trusted CUA native input and actual CEF; isolated disposable file/loopback fixtures",
+    "accepted": [
+      "Unicode rename and Use page title; custom title wins over live title",
+      "Pin/unpin inserts the same item at the destination tier start; earlier/later preserves same-tier order",
+      "Organization and picker switching retain browser identity and native form input",
+      "Untitled blank New Tab focuses address; New Tab label is searchable in the open-tab picker",
+      "Current-space title/URL matching and Down/Return selection; Escape and native-page click dismissal",
+      "Unsupported address refused; cancel and tab switch clear its stale validation notice",
+      "Two background agent clients preserve rename typing and cancellation back to the personal chat draft",
+      "Quiet JavaScript alert preserves editor focus; deliberate Review transfers focus to Continue",
+      "Personal B and Private tabs excluded from personal A picker results",
+      "Private last-tab close retires context; new blank tab accepts immediate address navigation",
+      "Agent disconnect leaves actual rendered pages live; unretained tabs omitted on restart",
+      "Personal custom names, pin tier, order, IDs and active A selection survive restart; fresh Private identity"
+    ],
+    "native_assertions": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/native-evidence-checks.json",
+      "sha256": "4d8d7d73468e259e6b25d7376a4e19b441b51bc9e1f78875ae3d977004413bbd"
+    },
+    "agent_verifier": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/agent-journey.json",
+      "sha256": "fba0b156ff45fd0110f61df2c8744f1a6ef07a93b4607fda4250b85bd05cb589"
+    },
+    "agent_request_summaries": 62,
+    "tool_descriptors": 69,
+    "executable_tools": 11,
+    "captured_audit_entries": 59,
+    "audit_capture": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/agent-audit-captured.jsonl",
+      "sha256": "b01df08aa00e83652919b4a821dbc29fa4c734d49794d61f7351d358e689642b"
+    },
+    "all_agent_clients_disconnected": true,
+    "authority": "profile filter denied with act:profile missing; foreign space and private item refused; personal page payload withheld",
+    "native_capture_pairs": 43
+  },
+  "lifecycle": {
+    "audited_clean_exits": 2,
+    "first_exit": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/first-quit-audit.json",
+      "sha256": "f5cdabd6ecdd6407d35c074a12d2494b1cd2c0c01b547e783f2717150e731db9"
+    },
+    "second_exit": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/second-quit-audit.json",
+      "sha256": "df9b883bd6d212bd1167b844981fefe7724f9ed4a07cd9588cf77ee227e5f2b5"
+    },
+    "owned_processes_after_each_audited_exit": 0,
+    "writer_released_after_each_audited_exit": true,
+    "discovery_and_socket_removed_after_each_audited_exit": true,
+    "private_and_ephemeral_agent_projection_verified_on_disk": true,
+    "current_review_session": "third launch left open; the two clean-exit claims apply to preceding runs",
+    "current_screenshot": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/43-current-harbour.jpg",
+      "sha256": "38e185b58e1fa8c8d01c27926a5b441ae4e4f458de13913d5bcee558b606399e"
+    }
+  },
+  "provenance": {
+    "artifact_index": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/artifact-index.json",
+      "sha256": "b3db102e269a38373c3374528c1b209f5e7d59cd53d5d6b0ba800d4511e53b80"
+    },
+    "immutable_artifacts": 115,
+    "prior_diagnostics": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/prior-diagnostics.json",
+      "sha256": "fde3e0521fe7c2ca68cf60cd7f80ab5853969cb9d335c9f5c92e68cf184b35a8"
+    },
+    "prior_v27": "diagnostic focus failure fixed in V28; signed binaries and exact organization.rs retained, but exact main.rs and complete V27 source archive unavailable",
+    "prior_v28": "complete 86-input source archive and partial native acceptance retained; final fixes validated in V29"
+  },
+  "cleanup": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/harbour-v29/cleanup.json",
+    "sha256": "fcb77f4b2e94a88fff311a3232deff974a7205c1b0f1a14daace98de063d3db4"
+  },
+  "preserved_unrelated_modified_files": 10,
+  "gate_ledger": {
+    "cases": 75,
+    "Pass": 0,
+    "Partial": 44,
+    "Not run": 31,
+    "Fail": 0,
+    "Blocked": 0,
+    "changed": false
+  },
+  "AUTH05_exception": "spike/rune-cef/auth05-gate-exception.json unchanged",
+  "limitations": [
+    "Full R3 and full Swift retirement remain open; next R3.2 is space/folder organization",
+    "Open-tab suggestions cover the current space only; no history/bookmark suggestions",
+    "Native capture was 1280x860 content points; compact resize attempts did not establish a smaller layout",
+    "IME composition and full VoiceOver remain unqualified",
+    "Full release-profile performance, real profiles/keychain, signing/notarization/distribution and remote CI remain open",
+    "Reducer permits folder-member rename; pin/reorder is explicitly unavailable; full folder journey remains open and top-app organization is refused",
+    "Send and Snip remain unavailable until their backend contracts execute",
+    "Two clean quits do not satisfy the twenty-run release lifecycle obligation"
+  ]
+}

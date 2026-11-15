@@ -6,7 +6,7 @@ A macOS browser built so that **agents can drive it safely** — not a browser w
 bolt-on, but one where the agent surface and the safety boundary were designed into the structure
 before the first feature.
 
-Status: the Rust/Rune product target is active with bounded V26 personal/private/agent acceptance. Full product replacement, Swift retirement and release remain open; see [MASTER-PLAN.md](MASTER-PLAN.md). Older live-app reports below describe historical Swift evidence.
+Status: the Rust/Rune product target is active with bounded V29 Harbour tab/picker and personal/private/agent acceptance. Full product replacement, Swift retirement and release remain open; see [MASTER-PLAN.md](MASTER-PLAN.md). Older live-app reports below describe historical Swift evidence.
 
 ---
 
@@ -51,9 +51,9 @@ page-level, two surfaces" split.
 
 ## Status today
 
-For the baseline, ownership, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. The primary application is now `rust/crab-app` / `crabscape`. V26 combines personal A/B, Private and a dedicated Agent profile under one workspace writer. A clean source export builds and packages identical browser/helper bytes through the pinned Rust/CEF path, with no Swift commands or host.
+For the baseline, ownership, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. The primary application is now `rust/crab-app` / `crabscape`. V26 combines personal A/B, Private and a dedicated Agent profile under one workspace writer. Its recorded clean source export built and packaged identical browser/helper bytes through the pinned Rust/CEF path, with no Swift commands or host.
 
-The [V26 receipt](spike/rune-cef/rust-product-validation.json) records 180 distinct Rust tests, 13 SDK/packaging checks, the live owned-tab/refusal journey, preserved personal typing, persistent A/B and fresh Private/agent restore, and two clean exits. All 69 descriptors remain discoverable and eleven tools execute. Harbour browser journeys are next; full service/tool/store/native parity, real profiles, distribution and complete Swift retirement remain open. Historical Swift capabilities below supply behavior references; maintaining or rebuilding Swift does not gate Rust work.
+The [V29 receipt](spike/rune-cef/rust-harbour-validation.json) records 201 distinct Rust tests, 13 SDK/packaging checks, native organization/picker journeys, preserved page input and personal typing, profile boundaries, restored tab names/pins/order and two clean exits. The [V26 receipt](spike/rune-cef/rust-product-validation.json) retains the earlier product promotion and clean-export evidence. All 69 descriptors remain discoverable and eleven tools execute. V29 adds tab rename/pin/reorder, live titles and a current-space address picker; space/folder organization is next. Full service/tool/store/native parity, real profiles, distribution and complete Swift retirement remain open. Historical Swift capabilities below supply behavior references; maintaining or rebuilding Swift does not gate Rust work.
 
 ### Historical Swift capability inventory
 
@@ -611,7 +611,7 @@ ten minutes against a 30-minute job ceiling.
 | [`FIELD-NOTES-5.md`](FIELD-NOTES-5.md) | A two-hour VAN Targeted Email session over CDP: what held, the socket holder nobody could see, and the page verbs the surface lacked |
 | [`FIELD-NOTES-6.md`](FIELD-NOTES-6.md) | Two days of VAN and HubSpot campaign work over CDP: the quoted-value gap in the repl, a compact status, and the repeat findings that became WS-I |
 | [`MASTER-PLAN.md`](MASTER-PLAN.md) | **Sole active execution plan:** checked baseline, browser gate, ordered remaining work, decisions and handover |
-| [`rust/README.md`](rust/README.md) | Initial Rust MCP wire crate, compatibility fixtures and offline build/test commands; not a daemon cutover |
+| [`rust/README.md`](rust/README.md) | Primary Rust/Rune product build, pinned CEF packaging, checks and bounded acceptance |
 | [`PLAN-HISTORY.md`](PLAN-HISTORY.md) | Preserved previous master plan and historical task contracts; not an active queue |
 | [`INSTALL.md`](INSTALL.md) | The stranger's install and first-run page: source build or release, Gatekeeper, connecting one agent, troubleshooting, uninstall |
 | [`RELEASE-THREAT-MODEL.md`](RELEASE-THREAT-MODEL.md) | The F5 release review gate: every endpoint, entitlement, network call and persisted field a release ships |

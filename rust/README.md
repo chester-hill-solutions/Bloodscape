@@ -92,16 +92,24 @@ them; live Swift execution is not required for Rust checks.
 
 ## Recorded acceptance
 
-[V26 product acceptance](../spike/rune-cef/rust-product-validation.json) records
-180 distinct Rust tests (142 core + 38 app), 13 SDK/packaging checks, a clean
-source-export build/package with identical binary hashes, and the actual CEF
-mixed-profile agent journey. Personal typing kept focus during background agent
-work; disconnect left agent tabs live. Restart kept A/B markers, recreated
-Private with a fresh identity and empty storage/draft, and omitted unretained
-agent tabs. Two audited exits left zero owned processes, an unlocked writer and
-no endpoint. V26 is left open in a third review session; the temporary clean
-proof bundle and superseded V25 preview were removed. The clean build was dev;
-remote CI and release/distribution acceptance are not claimed.
+[V29 Harbour acceptance](../spike/rune-cef/rust-harbour-validation.json) records
+201 distinct Rust tests (146 core + 55 app), 13 SDK/packaging checks and the
+packaged native rename/pin/reorder, live-title, blank-tab and current-space
+address-picker journeys. Page inputs and chat drafts kept focus and values;
+explicit native review took focus correctly. The mixed-profile agent verifier
+passed 62 request summaries with 59 digest-only audit entries. Names, pins and
+order survived restart; Private and unretained Agent tabs were omitted from
+the saved workspace. Two audited exits left zero owned processes, an unlocked
+writer and no endpoint. V29 is open in a third review session. Superseded
+V26/V27/V28 generated previews were removed, with profiles and evidence retained.
+
+The earlier [V26 product acceptance](../spike/rune-cef/rust-product-validation.json)
+records the R1/R2 promotion and a clean source-export build/package with identical
+browser/helper hashes. That clean-export result applies to V26. Use a separate
+Cargo target directory for source-export checks: test binaries may embed their
+checkout path for fixture reads. V29 has a complete 86-input compile-source archive.
+Remote CI, release/distribution, compact-layout, IME and VoiceOver acceptance
+remain open; R3.2 next adds space/folder organization through the same Rust owners.
 
 Historical receipts describe bounded capture-time acceptance, not the current
 process inventory or a distribution pass. The V25 [authentication/private
