@@ -59,7 +59,8 @@ python3 scripts/package-rust-app.py \
   --disposable --private-profiles --agent-journey
 ```
 
-`--disposable` explicitly selects Chromium’s mock keychain. Profile flags enable
+`--disposable` explicitly selects Chromium’s mock keychain and a separate
+`CrabScape Rust Disposable` default support directory. Profile flags enable
 persistent A/B spaces, an optional in-memory Private space, and an optional
 dedicated nonprivate Agent space. Agent mode is opt-in. Its immutable session
 grant binds the exact Agent profile; personal/private page content is outside
@@ -90,6 +91,17 @@ Sanitized compatibility fixtures retain their source-derived provenance beside
 them; live Swift execution is not required for Rust checks.
 
 ## Recorded acceptance
+
+[V26 product acceptance](../spike/rune-cef/rust-product-validation.json) records
+180 distinct Rust tests (142 core + 38 app), 13 SDK/packaging checks, a clean
+source-export build/package with identical binary hashes, and the actual CEF
+mixed-profile agent journey. Personal typing kept focus during background agent
+work; disconnect left agent tabs live. Restart kept A/B markers, recreated
+Private with a fresh identity and empty storage/draft, and omitted unretained
+agent tabs. Two audited exits left zero owned processes, an unlocked writer and
+no endpoint. V26 is left open in a third review session; the temporary clean
+proof bundle and superseded V25 preview were removed. The clean build was dev;
+remote CI and release/distribution acceptance are not claimed.
 
 Historical receipts describe bounded capture-time acceptance, not the current
 process inventory or a distribution pass. The V25 [authentication/private

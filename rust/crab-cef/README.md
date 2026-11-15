@@ -1,5 +1,9 @@
 # `crab-cef`
 
+The primary product composition is now [`crab-app`](../crab-app); see the
+[product commands and V26 acceptance](../README.md). Sections below retain
+capture-time native/provider evidence and its limits.
+
 Swift-free Rust bindings and a main-thread, windowed CEF C API host for the
 validated isolated CEF 150.0.9 framework. The host uses the normal CEF child
 `NSView` embedded in a Rune supplied parent; it does not use OSR or Swift.
@@ -17,7 +21,7 @@ cargo run --offline -p crab-cef --bin crab-cef-probe -- \
 
 The expected CEF/Chromium tuple and API hash are copied from the passed `spike/rune-cef/.cache/cef150-evaluation/framework-api-check.json` and matching `preparation.json` receipt. This is evidence for the cached CEF 150 evaluation framework only; it does not change production CefSwift/CEF 148.
 
-## V25 profile and authentication runtime
+## Historical V25 profile and authentication runtime
 
 V25 live acceptance covers persistent Profile A/B plus an opt-in in-memory
 Private profile. Private cookie, localStorage and auth cache shared within the

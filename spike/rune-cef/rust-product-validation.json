@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-11-15T20:44:20.666665+00:00",
+  "result": "bounded_pass",
+  "scope": "R1 Rust product development promotion and R2 mixed personal/private/agent integration; not full product parity or release",
+  "canonical_plan": "MASTER-PLAN.md",
+  "source_commit": "9b9073165782bbb0208c9264d23dd76f543d887a",
+  "branch": "codex/rust-rune-native-services",
+  "build": {
+    "app_path": "/Users/ladmin/WebProjects/crab-browser/dist/CrabScape-Rust-V26.app",
+    "bundle_identifier": "com.chesterhillsolutions.crabscape.rust-product-v26",
+    "profile": "dev",
+    "compile_inputs": 83,
+    "build_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/build.json",
+      "sha256": "77980abeb50d748f21b78ec9a8213bc600dd8789aef58229f2d57dcbcb63e29a"
+    },
+    "compile_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/build-compile.json",
+      "sha256": "dd01b7710c7526f5807f3b8f849d5bd65d3203915a2594d6c00ac7d10fc280eb"
+    },
+    "package_receipt": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/package-receipt.json",
+      "sha256": "9e84bae27450f44b9ee0872d5989dd637fb1e3c1c5e69b511fd1fef5e5e541b6"
+    },
+    "browser_compile_sha256": "3604a51a357f6059046c397dea9424de7241a2ae43e7e21e55865d36d1acad2c",
+    "browser_packaged_sha256": "144124de0c4dc24f36b0bd11bae1e4cbb63299476559a71dcec76358a7007b2a",
+    "helper_aliases": 5,
+    "cef_version": "150.0.9+g81b0088+chromium-150.0.7871.46",
+    "cef_api_version": 14800,
+    "cef_api_mac_hash": "c4a25b0e7f0beb51b9f5db9fb75904d11dd856a1",
+    "rune_and_wgpu_hal_git_revision": "cfd4340f700f4534bfd56af4923cde925a512682",
+    "pinned_sdk_preparation": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/pinned-sdk-preparation.json",
+      "sha256": "aa132b5eaa25fdfc8186c7ff4dea85f1a55e8d44d6a9e090f412cd3fcc2425c2"
+    },
+    "mock_keychain_explicitly_selected": true,
+    "profile_support_directory": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/profiles/product-v26",
+    "signature": "ad-hoc; codesign --verify --deep --strict passed",
+    "linkage": "browser and Rust helper checked by the packager: no libswift or libCrabRuneCEF"
+  },
+  "checks": {
+    "rust_format": "pass",
+    "rust_workspace_all_features_all_targets_check": "pass",
+    "distinct_rust_tests": 180,
+    "core_tests": 142,
+    "application_tests": 38,
+    "nested_lock_probe_child_counted_once": true,
+    "sdk_and_packaging_tests": 13,
+    "help_and_version_before_cef": "pass",
+    "source_receipt_binary_and_cef_drift_negative_controls": "pass",
+    "clean_checkout": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/clean-checkout-validation.json",
+      "sha256": "7f0f41d903bd02bdd76b602d3814cd1ac08283a51b47a0a2f81c3eae39050945"
+    },
+    "clean_checkout_rust_and_python_checks": "pass",
+    "clean_checkout_build_and_package": "pass; package not launched",
+    "clean_checkout_browser_and_helper_bytes_match_v26": true,
+    "remote_ci": "configured with app checks/build/package; not observed",
+    "controlled_page_and_draft_values_absent_from_runtime_and_audit_logs": true
+  },
+  "live": {
+    "input": "trusted CUA native input and actual CEF; controlled disposable loopback fixtures",
+    "topology": "one workspace document/writer: persistent personal A/B, in-memory session Private, dedicated nonprivate Agent",
+    "agent_verifier": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/agent-journey-attempt2.json",
+      "sha256": "4a9f882cb43e837aa01fbed2131f6f1039c7fedd410e296542db6356cd9be4f0"
+    },
+    "agent_request_summaries": 61,
+    "tool_descriptors": 69,
+    "executable_tools": 11,
+    "profile_filter_refusal": "denied with missing_capability=act:profile",
+    "known_foreign_space_filter_refusal": "foreign_space",
+    "private_item_page_and_navigation_refusal": "foreign_item",
+    "foreign_active_page_payload_withheld": true,
+    "session_ownership_navigation_pagination_timeout_recovery_and_disconnect": "pass",
+    "personal_draft_focus_and_typing_during_agent_connection": "pass; native snapshots before/after and additional typed text",
+    "background_agent_tabs_after_disconnect": "three tabs including the initial unowned Agent tab remained live; selecting the owned page showed rendered CEF content",
+    "persistence": "A/B cookies and localStorage survived restart; personal tab IDs and active A selection retained",
+    "private_restart": "fresh identity, blank tab, no prior draft; cookie/localStorage unset on explicit revisit",
+    "agent_restart": "unretained tabs omitted by the existing store; one fresh blank Agent tab",
+    "native_assertions": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/native-evidence-checks.json",
+      "sha256": "47949ad894fda6cbcadbafa97672cacca44e4a5ca679ab08a3cb2511a237d724"
+    },
+    "audit_capture": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/agent-audit-captured.jsonl",
+      "sha256": "457001758154d5b2b6541072096e62205b44aaf1474feac7c580b0435e7dc9e1"
+    },
+    "audit": "85 captured digest-only entries; no raw URL, page marker or late-report text in audit",
+    "harness_corrections": [
+      "The first mixed verifier expected a provider-level foreign_item for an explicit profile filter; existing endpoint policy correctly denies act:profile first. The verifier now requires that exact refusal.",
+      "The first Agent request context may still be initializing. The verifier retries only that exact transient open_tab error, bounded to 30 seconds; the failed transaction commits no tab."
+    ]
+  },
+  "lifecycle": {
+    "audited_clean_exits": 2,
+    "first_exit": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/first-quit-audit.json",
+      "sha256": "e77bd9c17234333924023599820f6b3dfa003cca39442f330ce78063b36194a4"
+    },
+    "second_exit": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/second-quit-audit.json",
+      "sha256": "5cc1cb4abf28d8a46309b35b401441d34618f215a2dd630ac35a01aa700bfd4b"
+    },
+    "owned_processes_after_each_audited_exit": 0,
+    "writer_lock_released_after_each_audited_exit": true,
+    "endpoint_and_discovery_removed_after_each_audited_exit": true,
+    "private_and_ephemeral_agent_projection_verified_on_disk": true,
+    "current_review_session": "third launch left open; clean-exit claims apply to the two preceding runs",
+    "current_screenshot": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/20-current-product.jpg",
+      "sha256": "90e02b9bdfca0ec672c7eec2dbd6b85775518c9ac8f8381bf3fb8ae67f25c174"
+    }
+  },
+  "provenance": {
+    "source_archive_manifest": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/source-archive-manifest.json",
+      "sha256": "06d2ed061963efb0a86c5903d662f644865fa86f5a1a9bf478ae8b2780f52325"
+    },
+    "source_archive_input_count": 88,
+    "artifact_index": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/artifact-index.json",
+      "sha256": "dec392900c639955f00e857e86ffa8363bfc68a775a64926d4fccb595affe455"
+    },
+    "immutable_artifacts": 76,
+    "active_mutable_runtime_fixture_logs_and_profile_data_not_hashed_as_immutable": true
+  },
+  "cleanup": {
+    "path": "/Users/ladmin/WebProjects/crab-browser/.cache/crab-rust/evidence/product-v26/cleanup.json",
+    "sha256": "0f701a4de7fd1e781eedce39dce6981ad06627648c7215b40993ccf4d4f457bd"
+  },
+  "release_ledger": {
+    "path": "spike/rune-cef/gate-ledger.json",
+    "sha256": "036e2dfa4f4cab9e63513793590b7ef9bb036b0ad8a2a143a129f3227ca9df8b",
+    "cases": 75,
+    "status_counts": {
+      "Pass": 0,
+      "Partial": 44,
+      "Not run": 31,
+      "Fail": 0,
+      "Blocked": 0
+    },
+    "promoted_cases": 0,
+    "auth05_exception": {
+      "path": "/Users/ladmin/WebProjects/crab-browser/spike/rune-cef/auth05-gate-exception.json",
+      "sha256": "91f32b3a73d8ca36777955319bc5411911c28019a6515a0f5fdbb7cfa5559852"
+    },
+    "auth05_unchanged": true
+  },
+  "limits": [
+    "Development-mode candidate and disposable fixture profiles only; system-keychain selection is configured/tested, but actual keychain/real-provider/real-store migration is not qualified.",
+    "Full retained tool/service/CLI, stores, topology, native families and terminal replacement remain open.",
+    "IME, VoiceOver, adaptive layouts, crash/sleep/performance, repeated release lifecycle, clean-Mac install/update/recovery and distribution signing/notarization remain open.",
+    "Send and Snip remain unavailable; no delivery or capture was simulated.",
+    "V25 native Basic-auth/private-context evidence remains capture-time evidence; this run adds mixed-product composition, not new proxy/Digest/real-provider auth acceptance.",
+    "Legacy release/baseline artifacts, unported Swift source, unrelated dirty work and all profile data were preserved. Complete Swift retirement remains R7."
+  ]
+}

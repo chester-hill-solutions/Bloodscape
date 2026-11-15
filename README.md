@@ -6,7 +6,7 @@ A macOS browser built so that **agents can drive it safely** — not a browser w
 bolt-on, but one where the agent surface and the safety boundary were designed into the structure
 before the first feature.
 
-Status: Rust/Rune development is active with bounded V25 acceptance. Full product replacement, Swift retirement and release remain open; see [MASTER-PLAN.md](MASTER-PLAN.md). Older live-app reports below describe historical Swift evidence.
+Status: the Rust/Rune product target is active with bounded V26 personal/private/agent acceptance. Full product replacement, Swift retirement and release remain open; see [MASTER-PLAN.md](MASTER-PLAN.md). Older live-app reports below describe historical Swift evidence.
 
 ---
 
@@ -51,9 +51,9 @@ page-level, two surfaces" split.
 
 ## Status today
 
-For the baseline, ownership, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. Rust/Rune is the primary engineering target; the complete application, CEF host/helpers, state/stores and agent service/CLI must become Swift-free. V25 records bounded Rust browsing, agent/Find, permissions/downloads, authentication and private-session acceptance. Next is productizing the existing consumer in the Cargo workspace and combining agent/profile journeys, while Harbour work advances. Full product cutover and Swift retirement remain open. Historical Swift capabilities below supply behavior references; maintaining or rebuilding Swift does not gate Rust work.
+For the baseline, ownership, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. The primary application is now `rust/crab-app` / `crabscape`. V26 combines personal A/B, Private and a dedicated Agent profile under one workspace writer. A clean source export builds and packages identical browser/helper bytes through the pinned Rust/CEF path, with no Swift commands or host.
 
-V25’s recorded Rust checks are 170 Rust tests and 45 fixture tests. Its provider advertises 69 descriptors and executes eleven tools; complete application/service parity is still open.
+The [V26 receipt](spike/rune-cef/rust-product-validation.json) records 180 distinct Rust tests, 13 SDK/packaging checks, the live owned-tab/refusal journey, preserved personal typing, persistent A/B and fresh Private/agent restore, and two clean exits. All 69 descriptors remain discoverable and eleven tools execute. Harbour browser journeys are next; full service/tool/store/native parity, real profiles, distribution and complete Swift retirement remain open. Historical Swift capabilities below supply behavior references; maintaining or rebuilding Swift does not gate Rust work.
 
 ### Historical Swift capability inventory
 

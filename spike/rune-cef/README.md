@@ -1,17 +1,12 @@
 # Rune + CEF feasibility spike — disposable
 
-> **Active replacement, 2026-11-15:** `crab-rust-browser` uses the Swift-free `rust-cef` backend and `rust/crab-state`; its current opt-in V25 package is `package-rust-browser.py --private-profiles` (persistent A/B plus a session-only Private profile). Live checks verified private cookie/localStorage/auth-cache sharing followed by fresh private identity and blank restore, persistent A/B markers, and nine fixed-loopback Basic-auth request flows including retry, cancellation, keyboard containment and focus preservation. Two separate clean exits reported zero owned CEF processes and an unlocked workspace writer. The [V25 receipt](rust-auth-private-validation.json) records 141 workspace plus 29 consumer tests and 45 fixture cases; the V24 diagnostic status/harness correction is included in this run. Historical V23/V11/V17/V20 receipts describe capture-time state; the earlier [first Swift-free browsing slice](rust-native-browser-validation.json) and transitional Swift-host Harbour receipts ([first page](harbour-first-page-validation.json), [Find](harbour-find-validation.json)) remain historical. Proxy/Digest and real-provider auth, keychain, broader privacy, IME, VoiceOver, mixed agent/profile mode, full product cutover and the remaining browser gate remain open. Send and Snip are unavailable. [MASTER-PLAN.md](../../MASTER-PLAN.md) is the sole active execution plan.
-
-This directory retains the historical Rune/CEF feasibility work. The current
-application candidate is the opt-in Swift-free Rust browser; this spike remains
-isolated from the product package, real profiles, production transports and
-shipping bundles.
+> **Product promotion, 2026-11-15:** The primary Rust/Rune application is now [`rust/crab-app`](../../rust/crab-app), built and packaged through the [product commands](../../rust/README.md). The [V26 receipt](rust-product-validation.json) records the integrated personal/private/agent journey, clean-export build/package, 180 Rust tests, 13 SDK/packaging tests and two clean exits. This spike retains fixtures and historical receipts; its Rust compatibility target points at the product source and its packager delegates to the shared implementation. [MASTER-PLAN.md](../../MASTER-PLAN.md) remains the sole execution plan. Historical acceptance below does not describe the current process inventory or distribution status.
 
 ## Swift-free internal candidate
 
-### V25 private-profile and authentication acceptance
+### Historical V25 private-profile and authentication acceptance
 
-The current opt-in package uses `package-rust-browser.py --private-profiles`,
+The V25 opt-in package used `package-rust-browser.py --private-profiles`,
 which includes persistent Profile A/B and adds an in-memory Private profile.
 Live checks verified Private cookie, localStorage and auth-cache sharing within
 a session, followed by a fresh private identity, blank tab and draft after

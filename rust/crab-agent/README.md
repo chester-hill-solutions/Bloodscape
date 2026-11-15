@@ -1,5 +1,9 @@
 # `crab-agent`
 
+The primary product composition is now [`crab-app`](../crab-app); see the
+[product commands and V26 acceptance](../README.md). Sections below retain
+capture-time native/provider evidence and its limits.
+
 Reusable MCP authority, session, audit, catalog-wire, read-provider and bounded
 own-tab journey code for the Swift-free Rust application. The complete 69-tool
 catalog remains discoverable; 11 tools execute in the opt-in preview:
@@ -7,7 +11,7 @@ catalog remains discoverable; 11 tools execute in the opt-in preview:
 `list_tabs`, `get_tab`, `get_active_context`, `list_profiles`), and four own-tab
 tools (`open_tab`, `navigate`, `wait_for_navigation`, `get_page_text`).
 
-## V17 journey acceptance
+## Historical V17 journey acceptance
 
 The pagination mutation token tracks child and text changes; attribute/CSS-only
 changes do not advance it.
