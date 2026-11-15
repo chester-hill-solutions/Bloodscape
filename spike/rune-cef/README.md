@@ -1,6 +1,6 @@
 # Rune + CEF feasibility spike — disposable
 
-> **Active replacement, 2026-11-14:** `crab-rust-browser` selects the Swift-free `rust-cef` backend and consumes `rust/crab-state` directly. Its native CEF host/helpers live in `rust/crab-cef`. The V11 [native flow receipt](rust-native-flows-validation.json) records 61 foundation tests (21 CEF, 12 protocol, 28 state) plus 10 consumer tests, and bounded live acceptance for native Review of alert/confirm/prompt, request-ID matching, Stay/Leave serial quit, titlebar-close interception, merged Rune/Chromium accessibility, and concealed-tab hit testing. The store uses the atomic v7 format with its own disposable single-profile topology. Unicode paste passed; full IME and VoiceOver remain open. V11 also passed clean quit and same-build restore of IDs 8 and 12 with distinct URLs and item 12 active; zero owned processes were observed twice. The V11 review preview remains preserved and open; V17 is a separate journey candidate. The earlier [first Swift-free browsing slice](rust-native-browser-validation.json) and transitional Swift-host Harbour receipts ([first page](harbour-first-page-validation.json), [Find](harbour-find-validation.json)) remain historical evidence. Send and Snip remain unavailable. No ledger gates are promoted: real-profile/keychain acceptance, full Swift-free product cutover, and the remaining browser gate remain open. [MASTER-PLAN.md](../../MASTER-PLAN.md) is the sole active execution plan.
+> **Active replacement, 2026-11-15:** `crab-rust-browser` uses the Swift-free `rust-cef` backend and `rust/crab-state`; its current opt-in V23 package is the dedicated two-profile preview (`package-rust-browser.py --profiles`). V23 verified A-red/B-blue isolation after restart, a background Profile B permission badge while Profile A's draft retained focus, profile-scoped completed downloads, cross-profile quit with Review→Stay, last-tab close in A while B survived, and two clean exits with zero owned CEF instances. The [V23 receipt](rust-profile-validation.json) records 135 workspace plus 24 consumer tests and 43 fixture cases. Historical receipts describe state at capture time. The V11, V17, and V20 receipts below are retained as history; the earlier [first Swift-free browsing slice](rust-native-browser-validation.json) and transitional Swift-host Harbour receipts ([first page](harbour-first-page-validation.json), [Find](harbour-find-validation.json)) are historical too. In-memory profile storage is not live-qualified; combining profiles with the agent preview is unsupported. Real user profiles, authentication, keychain behavior, full product cutover, and the remaining browser gate stay open. Send and Snip are unavailable. [MASTER-PLAN.md](../../MASTER-PLAN.md) is the sole active execution plan.
 
 This directory retains the historical Rune/CEF feasibility work. The current
 application candidate is the opt-in Swift-free Rust browser; this spike remains
@@ -9,12 +9,37 @@ shipping bundles.
 
 ## Swift-free internal candidate
 
-The V11 native flow receipt remains historical evidence. It covers the
-disposable v7 store and the bounded dialog, accessibility and close flows
-described above; it does not establish product migration or full IME/VoiceOver
-acceptance.
+### V23 two-profile acceptance
 
-### V17 own-tab journey acceptance
+The opt-in package uses `package-rust-browser.py --profiles`. It keeps Profile A
+and Profile B in two spaces of one workspace and writes into separate direct
+child directories under its disposable support root. On restart, A restored its
+red fixture state and B its blue state. A permission arriving in background B
+showed a Needs response badge without moving focus from A's draft. Completed
+downloads were scoped to their source profile. Global quit reviewed a pending
+request in the other profile; Stay canceled that close, and closing A's last tab
+left B intact. Two exits each ended with zero owned CEF instances. The fixture
+contains 43 cases; 135 workspace tests and 24 consumer tests pass. See the
+[V23 profile receipt](rust-profile-validation.json).
+
+V22's nested profile-data paths failed restart persistence. V23 uses direct
+child profile directories. The legacy convenience browser constructors keep a
+persistent default profile and may return `ProfileContextNotReady` during
+asynchronous initialization; the caller retries after context readiness.
+`get_cache_path` is configured-path reporting, not proof of backing storage.
+No old global cache is migrated. In-memory profile support is implementation
+and unit-test evidence only. Agent/profile previews cannot be combined, and
+real profiles, auth, keychain behavior, full Swift-free product cutover and the
+remaining browser gate stay open.
+Cleanup removed 55 generated paths, including 43 obsolete app bundles, freeing about
+15 GiB; V23 is the only current package. Older “left open” notes record their
+receipt-time state.
+
+The V11 native flow receipt remains historical evidence. It covers the
+disposable v7 store and bounded dialog, accessibility, and close flows; it does
+not establish product migration or full IME/VoiceOver acceptance.
+
+### Historical V17 own-tab journey acceptance
 
 The pagination mutation token tracks child and text changes; attribute/CSS-only
 changes do not advance it.
@@ -47,7 +72,7 @@ V14-V16 remain historical journey runs, including the Find focus failures
 fixed here. The preview is bounded evidence, not full migration or ledger
 promotion. `MASTER-PLAN.md` is the sole active execution queue.
 
-### V20 native permission and download services
+### Historical V20 native permission and download services
 
 The V20 actual-CEF run completed 45 MCP requests plus one abandoned read and
 recorded 42 audit events. Quiet permission arrival and Escape preserved the
@@ -64,11 +89,11 @@ all 69 catalog entries remain available.
 The final suite has 142 tests (129 workspace, including 54 CEF; 13 consumer).
 See the [V20 native services receipt](rust-native-services-validation.json).
 V18 remains diagnostic history; V19 was not launched after a format-only
-failure, and V20 is the accepted candidate. Return activation and Tab containment
-failed and remain open. IME, VoiceOver, narrow-layout, real hardware/OS grants,
+failure. Return activation and Tab containment failed at V20; the later
+[V21 keyboard receipt](rust-keyboard-validation.json) records the bounded
+keyboard pass. IME, VoiceOver, narrow-layout, real hardware/OS grants,
 profile/authentication, Open/Reveal, persisted history, and full Swift-free
-product cutover remain unverified. The historical V17 preview remains open;
-V20 does not imply it was closed. `MASTER-PLAN.md` remains the sole active
+product cutover remain unverified. The V17 preview was open at V20 capture and was subsequently closed during cleanup. `MASTER-PLAN.md` remains the sole active
 execution queue.
 
 #### Historical V12/V13 read-only endpoint

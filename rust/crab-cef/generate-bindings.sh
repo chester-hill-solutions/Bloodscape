@@ -16,8 +16,8 @@ test -f "$CEF_ROOT/include/capi/cef_app_capi.h"
 
 "$BINDGEN" "$CRAB_CEF_DIR/src/cef150_wrapper.h" \
   --output "$CRAB_CEF_DIR/src/cef150.rs" \
-  --allowlist-function 'cef_(execute_process|initialize|shutdown|do_message_loop_work|browser_host_create_browser_sync|string_userfree_utf16_free)' \
-  --allowlist-type 'cef_(main_args|settings|app|browser_process_handler|client|display_handler|life_span_handler|load_handler|browser|browser_host|frame|window_info|browser_settings|base_ref_counted|string|rect)_t' \
+  --allowlist-function 'cef_(execute_process|initialize|shutdown|do_message_loop_work|browser_host_create_browser_sync|request_context_create_context|string_userfree_utf16_free)' \
+  --allowlist-type 'cef_(main_args|settings|request_context_settings|request_context_handler|request_context|app|browser_process_handler|client|display_handler|life_span_handler|load_handler|browser|browser_host|frame|window_info|browser_settings|base_ref_counted|string|rect)_t' \
   --allowlist-var 'CRAB_CEF_BINDINGS_API_VERSION' \
   --no-doc-comments \
   --formatter rustfmt \

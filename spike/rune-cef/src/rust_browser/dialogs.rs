@@ -69,10 +69,20 @@ fn begin_review(state: &mut State, id: PendingDialogId, tx: &mut Tx) {
             .iter()
             .find_map(|(item, browser)| (*browser == pending.browser_id).then(|| item.clone()));
         if let Some(item) = item {
-            // Review is deliberate; arrival never switches tabs.
-            let _ = state
+            // Explicit Review may select a queued request in a concealed profile.
+            if profiles::enabled(state) {
+                if let Err(error) = profiles::select_for_review(state, &item, tx) {
+                    state.notice = error;
+                    return;
+                }
+            }
+            if let Err(error) = state
                 .document
-                .select_item(&state.window, &state.space, &item);
+                .select_item(&state.window, &state.space, &item)
+            {
+                state.notice = error.to_string();
+                return;
+            }
             state.sync_browsers();
         }
     }

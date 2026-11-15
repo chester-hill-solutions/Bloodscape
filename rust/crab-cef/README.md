@@ -17,7 +17,31 @@ cargo run --offline -p crab-cef --bin crab-cef-probe -- \
 
 The expected CEF/Chromium tuple and API hash are copied from the passed `spike/rune-cef/.cache/cef150-evaluation/framework-api-check.json` and matching `preparation.json` receipt. This is evidence for the cached CEF 150 evaluation framework only; it does not change production CefSwift/CEF 148.
 
-## V17 own-tab journey preview
+## V23 profile runtime
+
+The current V23 preview assigns each browser a validated `ProfileSpec`. The
+two-profile Rune workspace uses separate persistent Profile A and Profile B
+contexts in its private disposable support directory. The V23 run verified
+that A-red and B-blue remain isolated after restart, that a background Profile
+B permission request does not steal Profile A draft focus, and that completed
+downloads are scoped to their originating profile. Cross-profile quit with
+Review→Stay and last-tab close in A while B survives also passed; two clean
+exits reported zero owned CEF instances. The 43-case fixture and 159 tests
+(135 workspace, 24 consumer) are recorded in the [V23 profile
+receipt](../../spike/rune-cef/rust-profile-validation.json).
+
+Profile request contexts initialize asynchronously. `create_browser` and the
+background convenience wrapper use the persistent default profile; callers
+may receive `ProfileContextNotReady` and should retry after the context-ready
+callback. `get_cache_path` reports the configured path, not proof of the
+backing directory or persisted contents. V23 corrected the V22 nested-path
+restart failure with direct child profile directories. No old global cache is
+migrated. In-memory storage has implementation and unit coverage only; it was
+not live-qualified. Real user profiles, authentication and keychain behavior
+remain open, and the agent preview cannot be combined with the two-profile
+preview.
+
+## Historical V17 own-tab journey preview
 
 The pagination mutation token tracks child and text changes; attribute/CSS-only
 changes do not advance it.
@@ -50,7 +74,7 @@ the nested child probe counted once). See the final
 V14-V16 Find focus failures are retained as historical iterations. This is
 bounded preview evidence, not full migration or a ledger promotion.
 
-## V20 native permission and download services
+## Historical V20 native permission and download services
 
 The V20 actual-CEF run completed 45 MCP requests plus one abandoned read and
 recorded 42 audit events. Quiet permission arrival and Escape preserved the
@@ -67,11 +91,13 @@ directory. A slow completion preserved its bytes after close review opened. Fina
 The final suite has 142 tests (129 workspace, including 54 CEF; 13 consumer).
 See the [V20 native services receipt](../../spike/rune-cef/rust-native-services-validation.json).
 V18 remains diagnostic history; V19 was not launched after a format-only
-failure, and V20 is the accepted candidate. Return activation and Tab containment
-failed and remain open. IME, VoiceOver, narrow-layout, real hardware/OS grants,
+failure. Return activation and Tab containment failed at V20; the later
+[V21 keyboard receipt](../../spike/rune-cef/rust-keyboard-validation.json)
+records the bounded keyboard pass. IME, VoiceOver, narrow-layout, real hardware/OS grants,
 profile/authentication, Open/Reveal, persisted history, and complete Swift-free
-product cutover remain unverified. The V17 preview remains open; V20 does not
-imply it was closed. `MASTER-PLAN.md` is the sole active execution queue.
+product cutover remain unverified. The V17 preview was open at the V20 capture;
+that historical state does not describe V23. `MASTER-PLAN.md` is the sole active
+execution queue.
 
 ### Historical V12/V13 read-only endpoint
 

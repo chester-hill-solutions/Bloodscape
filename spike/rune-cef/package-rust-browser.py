@@ -56,6 +56,7 @@ def main():
     parser.add_argument("--display-name", help="distinct native application name for an internal candidate")
     parser.add_argument("--agent-read", action="store_true", help="enable session-only disposable agent-profile read provider")
     parser.add_argument("--agent-journey", action="store_true", help="enable a separate session-owned background tab/read provider")
+    parser.add_argument("--profiles", action="store_true", help="enable the dedicated persistent two-profile preview")
     parser.add_argument("--fake-media", action="store_true", help="use simulated camera/microphone devices; permission review remains required")
     parser.add_argument("--fixture", type=Path,
                         default=Path(__file__).with_name("rust-browser-fixture.html"))
@@ -64,6 +65,8 @@ def main():
                         help="clone a previously verified signed framework without rewriting it")
     parser.add_argument("--framework-source-receipt", type=Path)
     args = parser.parse_args()
+    if args.profiles and (args.agent_read or args.agent_journey):
+        parser.error("select either the dedicated profile or agent preview")
     if args.agent_read and args.agent_journey:
         parser.error("select either the read-only or owned-tab provider")
     browser, helper, framework = (
@@ -152,6 +155,8 @@ def main():
         environment["CRAB_RUST_AGENT_READ"] = "1"
     if args.agent_journey:
         environment["CRAB_RUST_AGENT_JOURNEY"] = "1"
+    if args.profiles:
+        environment["CRAB_RUST_PROFILE_PREVIEW"] = "1"
     if args.fake_media:
         environment["CRAB_RUST_FAKE_MEDIA"] = "1"
     plist(contents / "Info.plist", name, identifier, environment=environment, display_name=args.display_name)
@@ -193,6 +198,7 @@ def main():
         "sources": {},
         "agent_read_preview": args.agent_read,
         "agent_journey_preview": args.agent_journey,
+        "profile_preview": args.profiles,
     }
     inputs = [p for p in (root / "rust").rglob("*")
               if p.is_file() and p.suffix in {".rs", ".toml", ".lock", ".h", ".py"}] + [

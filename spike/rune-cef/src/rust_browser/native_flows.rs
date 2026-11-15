@@ -62,6 +62,8 @@ pub(super) struct NativeFlows {
     permissions: Vec<PendingPermission>,
     review: Option<PermissionReview>,
     downloads: Vec<DownloadSnapshot>,
+    all_downloads: Vec<DownloadSnapshot>,
+    visible_profile: Option<crab_cef::runtime::ProfileSpec>,
     download_error: Option<String>,
     download_order: Vec<DownloadKey>,
     confirmation: Option<Confirmation>,
@@ -77,6 +79,8 @@ impl Default for NativeFlows {
             permissions: Vec::new(),
             review: None,
             downloads: Vec::new(),
+            all_downloads: Vec::new(),
+            visible_profile: None,
             download_error: None,
             download_order: Vec::new(),
             confirmation: None,
@@ -92,6 +96,19 @@ pub(super) fn review_open(state: &State) -> bool {
     state.native_flows.review.is_some() || state.native_flows.confirmation.is_some()
 }
 
+/// Clear profile-local projections synchronously so the next rendered frame
+/// cannot show the previous profile's permissions or file names.
+pub(super) fn profile_changed(state: &mut State) {
+    state.native_flows.permissions.clear();
+    state.native_flows.downloads.clear();
+    state.native_flows.download_order.clear();
+    state.native_flows.visible_profile = None;
+    state.native_flows.review = None;
+    state.native_flows.confirmation = None;
+    state.native_flows.deferred_focus = None;
+    state.native_flows.defer_focus_once = false;
+}
+
 pub(super) fn needs_response(state: &State, browser: BrowserId) -> bool {
     state
         .native_flows
@@ -104,22 +121,58 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
     if state.shutdown {
         return false;
     }
+    let profile = profiles::spec_for_space(state, &state.space).ok();
     let (permissions, download_result) = {
         let mut slot = state.engine.borrow_mut();
         let Some(runtime) = slot.as_mut() else {
             return false;
         };
-        (
-            runtime.pending_permissions().unwrap_or_default(),
-            runtime.downloads(),
-        )
+        let belongs = |browser| {
+            profile.as_ref().is_some_and(|profile| {
+                runtime.browser_profile(browser).ok().as_ref() == Some(profile)
+            })
+        };
+        let permissions = runtime
+            .pending_permissions()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|request| belongs(request.browser_id))
+            .collect::<Vec<_>>();
+        let downloads = runtime.downloads().map(|all| {
+            let visible = all
+                .iter()
+                .filter(|snapshot| belongs(BrowserId(snapshot.key.browser_id)))
+                .cloned()
+                .collect::<Vec<_>>();
+            (all, visible)
+        });
+        (permissions, downloads)
     };
-    let (downloads, download_error) = match download_result {
-        Ok(downloads) => (downloads, None),
-        Err(error) => (Vec::new(), Some(error.to_string())),
+    let (all_downloads, downloads, download_error) = match download_result {
+        Ok((all, visible)) => (all, visible, None),
+        Err(error) => (Vec::new(), Vec::new(), Some(error.to_string())),
     };
-    let mut changed = state.native_flows.permissions != permissions
-        || state.native_flows.download_error != download_error;
+    let profile_changed = state.native_flows.visible_profile != profile;
+    let mut changed = profile_changed
+        || state.native_flows.permissions != permissions
+        || state.native_flows.download_error != download_error
+        || state.native_flows.all_downloads.len() != all_downloads.len()
+        || state
+            .native_flows
+            .all_downloads
+            .iter()
+            .zip(&all_downloads)
+            .any(|(old, new)| !download_snapshot_eq(old, new));
+    state.native_flows.all_downloads = all_downloads;
+    if profile_changed {
+        state.native_flows.downloads.clear();
+        state.native_flows.download_order.clear();
+        state.native_flows.review = None;
+        state.native_flows.confirmation = None;
+        state.native_flows.deferred_focus = None;
+        state.native_flows.defer_focus_once = false;
+        state.native_flows.visible_profile = profile;
+    }
     state.native_flows.download_error = download_error;
     state.native_flows.permissions = permissions;
 
@@ -627,7 +680,7 @@ pub(super) fn guard_close(state: &mut State, intent: CloseIntent, tx: &mut Tx) -
     }
     let keys = state
         .native_flows
-        .downloads
+        .all_downloads
         .iter()
         .filter(|download| {
             active_download(download) && intent_matches_download(state, &intent, download)
@@ -642,7 +695,7 @@ pub(super) fn guard_close(state: &mut State, intent: CloseIntent, tx: &mut Tx) -
         .filter_map(|key| {
             state
                 .native_flows
-                .downloads
+                .all_downloads
                 .iter()
                 .find(|snapshot| snapshot.key == *key)
                 .map(|snapshot| snapshot.name.clone())
@@ -677,7 +730,7 @@ fn intent_matches_download(
 fn request_download_cancel(state: &mut State, key: &DownloadKey) -> bool {
     if !state
         .native_flows
-        .downloads
+        .all_downloads
         .iter()
         .find(|snapshot| snapshot.key == *key)
         .is_some_and(active_download)
@@ -691,11 +744,12 @@ fn request_download_cancel(state: &mut State, key: &DownloadKey) -> bool {
         .map(|runtime| runtime.cancel_download(key.clone()));
     match result {
         Some(Ok(())) => {
-            if let Some(snapshot) = state
-                .native_flows
-                .downloads
+            let flows = &mut state.native_flows;
+            for snapshot in flows
+                .all_downloads
                 .iter_mut()
-                .find(|snapshot| snapshot.key == *key)
+                .chain(flows.downloads.iter_mut())
+                .filter(|snapshot| snapshot.key == *key)
             {
                 if let DownloadPhase::InProgress { cancel_requested } = &mut snapshot.phase {
                     *cancel_requested = true;
@@ -937,7 +991,7 @@ pub(super) fn panel(state: &State) -> El {
                     .filter(|key| {
                         state
                             .native_flows
-                            .downloads
+                            .all_downloads
                             .iter()
                             .find(|snapshot| snapshot.key == **key)
                             .is_some_and(active_download)
@@ -950,7 +1004,7 @@ pub(super) fn panel(state: &State) -> El {
                         .filter_map(|key| {
                             state
                                 .native_flows
-                                .downloads
+                                .all_downloads
                                 .iter()
                                 .find(|snapshot| snapshot.key == *key)
                         })

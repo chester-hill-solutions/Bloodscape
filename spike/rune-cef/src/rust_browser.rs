@@ -15,6 +15,8 @@ mod lifecycle;
 mod native_flows;
 #[path = "rust_browser/persistence.rs"]
 mod persistence;
+#[path = "rust_browser/profiles.rs"]
+mod profiles;
 use lifecycle::CloseFlow;
 
 use crab_cef::runtime::{
@@ -51,6 +53,7 @@ struct State {
     journey: agent::JourneyState,
     find: find_ui::FindState,
     native_flows: native_flows::NativeFlows,
+    profile_ui: profiles::ProfileUi,
     window: WindowID,
     space: SpaceID,
     next_id: u64,
@@ -101,6 +104,7 @@ impl State {
             journey: agent::JourneyState::default(),
             find: find_ui::FindState::default(),
             native_flows: native_flows::NativeFlows::default(),
+            profile_ui: profiles::ProfileUi::default(),
             window,
             space,
             next_id: 6,
@@ -152,6 +156,7 @@ impl State {
             .document
             .tabs(&self.window, &self.space)
             .unwrap_or_default();
+        let active = self.active_browser();
         let engine = self.engine.clone();
         let mut slot = engine.borrow_mut();
         let Some(runtime) = slot.as_mut() else {
@@ -161,17 +166,43 @@ impl State {
             return false;
         }
         let mut changed = false;
+        // Retain native resources for other spaces, but never leave them visible.
+        for browser in self
+            .browsers
+            .values()
+            .copied()
+            .filter(|id| Some(*id) != active)
+        {
+            if let Err(error) = runtime.set_visible(browser, false) {
+                self.notice = error.to_string();
+            }
+        }
         for tab in tabs {
+            let profile = match profiles::spec_for_item(self, &tab.id) {
+                Ok(profile) => profile,
+                Err(error) => {
+                    self.notice = error;
+                    continue;
+                }
+            };
             let id = if let Some(id) = self.browsers.get(&tab.id) {
+                if runtime.browser_profile(*id).ok().as_ref() != Some(&profile) {
+                    self.notice = "This tab's profile no longer matches its browser.".into();
+                    let _ = runtime.set_visible(*id, false);
+                    continue;
+                }
                 *id
             } else {
-                match runtime
-                    .create_browser(self.viewport, tab.url.as_deref().unwrap_or("about:blank"))
-                {
+                match runtime.create_browser_in_profile(
+                    &profile,
+                    self.viewport,
+                    tab.url.as_deref().unwrap_or("about:blank"),
+                ) {
                     Ok(id) => {
                         eprintln!(
-                            "RUST_BROWSER_CREATED item={} browser={id:?}",
-                            tab.id.as_str()
+                            "RUST_BROWSER_CREATED item={} browser={id:?} profile={}",
+                            tab.id.as_str(),
+                            profile.id.as_str()
                         );
                         self.browsers.insert(tab.id.clone(), id);
                         self.notice.clear();
@@ -179,7 +210,12 @@ impl State {
                         id
                     }
                     Err(error) => {
-                        let message = error.to_string();
+                        let message = match error {
+                            crab_cef::runtime::CefError::ProfileContextNotReady(_) => {
+                                "Opening profile…".to_owned()
+                            }
+                            error => error.to_string(),
+                        };
                         changed |= self.notice != message;
                         self.notice = message;
                         continue;
@@ -204,6 +240,21 @@ fn initial_state() -> State {
     )
 }
 
+fn window_has_tabs(state: &State) -> bool {
+    state
+        .document
+        .workspace()
+        .window(&state.window)
+        .is_some_and(|window| {
+            window.spaces.iter().any(|space| {
+                state
+                    .document
+                    .tabs(&state.window, &space.id)
+                    .is_some_and(|tabs| !tabs.is_empty())
+            })
+        })
+}
+
 fn request_close(state: &mut State, tx: &mut Tx) {
     if native_flows::guard_close(state, native_flows::CloseIntent::Window, tx) {
         return;
@@ -217,12 +268,26 @@ fn request_close_confirmed(state: &mut State, tx: &mut Tx) {
             tx.wake_after(Duration::from_millis(1));
             return;
         }
+        let active = state.active_id();
         let mut items = state
             .document
-            .tabs(&state.window, &state.space)
+            .workspace()
+            .window(&state.window)
+            .map(|window| {
+                window
+                    .spaces
+                    .iter()
+                    .flat_map(|space| {
+                        state
+                            .document
+                            .tabs(&state.window, &space.id)
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
-        // Ask the current page first. A single Stay stops the remaining queue.
-        items.sort_by_key(|tab| !tab.is_active);
+        // The whole window closes, including concealed profile spaces.
+        items.sort_by_key(|tab| Some(&tab.id) != active.as_ref());
         state
             .close_flow
             .request_window(items.into_iter().map(|tab| tab.id));
@@ -248,11 +313,15 @@ fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
     let active_closed = state.active_id().as_ref() == Some(item);
     state.browsers.remove(item);
     state.close_flow.closed(item);
-    if let Err(error) = state
+    if let Some((window, space)) = state
         .document
-        .close_tab(&state.window, &state.space, item, false, 0.0)
+        .workspace()
+        .item_location(item)
+        .map(|(window, space)| (window.clone(), space.clone()))
     {
-        state.notice = error.to_string();
+        if let Err(error) = state.document.close_tab(&window, &space, item, false, 0.0) {
+            state.notice = error.to_string();
+        }
     }
     // The close queue can move to a peer while navigation is disabled. Keep
     // its address truthful without replacing an in-progress address draft.
@@ -544,7 +613,20 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         (
             closed,
             cancelled,
-            runtime.pending_dialogs().unwrap_or_default(),
+            runtime
+                .pending_dialogs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|request| {
+                    state.close_flow.window_closing()
+                        || profiles::spec_for_space(state, &state.space)
+                            .ok()
+                            .is_some_and(|profile| {
+                                runtime.browser_profile(request.browser_id).ok().as_ref()
+                                    == Some(&profile)
+                            })
+                })
+                .collect(),
         )
     };
     for id in cancelled {
@@ -562,17 +644,11 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     changed |= dialogs::refresh(state, pending, tx);
     advance_close(state);
-    if !state.close_flow.window_closing()
-        && state.close_flow.idle()
-        && state
-            .document
-            .tabs(&state.window, &state.space)
-            .unwrap_or_default()
-            .is_empty()
-    {
+    if !state.close_flow.window_closing() && state.close_flow.idle() && !window_has_tabs(state) {
         request_close(state, tx);
     }
     changed |= state.sync_browsers();
+    changed |= profiles::poll(state, tx);
     changed |= persistence::poll(state, tx);
     changed |= find_ui::poll(state, tx);
     changed |= native_flows::refresh(state, tx);
@@ -742,6 +818,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .padding(8.0)
         .gap(6.0)
         .fill(p.sidebar)
+        .child(profiles::bar(state))
         .child(
             text(
                 state
@@ -1013,11 +1090,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Rc::new(RefCell::new(None));
     let attached = Rc::new(RefCell::new(AttachmentState::Pending));
     let mut startup_state = State::new(engine.clone(), attached.clone(), url.clone());
+    let profile_preview = std::env::var("CRAB_RUST_PROFILE_PREVIEW").as_deref() == Ok("1");
+    if profile_preview
+        && (std::env::var("CRAB_RUST_AGENT_READ").as_deref() == Ok("1")
+            || std::env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1"))
+    {
+        return Err("Select either the dedicated profile or agent preview.".into());
+    }
     if std::env::var("CRAB_RUST_AGENT_READ").as_deref() == Ok("1")
         || std::env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1")
     {
         agent::configure(&mut startup_state, &support)?;
     } else {
+        if profile_preview {
+            profiles::configure(&mut startup_state)?;
+        }
         let store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
         let restored = store.load()?;
         persistence::attach(&mut startup_state, store, restored)?;
@@ -1102,6 +1189,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_tab_is_removed_from_its_actual_profile_space() {
+        let mut state = initial_state();
+        profiles::configure(&mut state).unwrap();
+        let spaces = state
+            .document
+            .workspace()
+            .window(&state.window)
+            .unwrap()
+            .spaces
+            .clone();
+        let current = state.active_id().unwrap();
+        let peer = state.document.tabs(&state.window, &spaces[1].id).unwrap()[0]
+            .id
+            .clone();
+        state.browsers.insert(peer.clone(), BrowserId(9));
+        commit_closed_tab(&mut state, &peer);
+        assert!(
+            state
+                .document
+                .tabs(&state.window, &spaces[1].id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(state.active_id(), Some(current));
+        assert_eq!(state.space, spaces[0].id);
+        assert!(
+            window_has_tabs(&state),
+            "closing one profile's last tab must retain peers"
+        );
+        assert!(!state.browsers.contains_key(&peer));
+    }
+
+    #[test]
+    fn window_quit_drains_tabs_from_every_profile_space() {
+        let mut state = initial_state();
+        profiles::configure(&mut state).unwrap();
+        let mut tx = Tx::default();
+        request_close_confirmed(&mut state, &mut tx);
+        assert!(state.close_flow.drained());
+        assert!(!window_has_tabs(&state));
+        assert!(
+            state.notice.is_empty(),
+            "off-space close must not produce a space mismatch"
+        );
+        assert_eq!(state.document.workspace().profiles.len(), 2);
+    }
 
     #[test]
     fn address_submission_preserves_supported_urls_and_refuses_executable_schemes() {

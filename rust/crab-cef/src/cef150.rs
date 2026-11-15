@@ -697,6 +697,52 @@ impl Default for _cef_settings_t {
 pub type cef_settings_t = _cef_settings_t;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct _cef_request_context_settings_t {
+    pub size: usize,
+    pub cache_path: cef_string_t,
+    pub persist_session_cookies: core::ffi::c_int,
+    pub accept_language_list: cef_string_t,
+    pub cookieable_schemes_list: cef_string_t,
+    pub cookieable_schemes_exclude_defaults: core::ffi::c_int,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _cef_request_context_settings_t"]
+        [::core::mem::size_of::<_cef_request_context_settings_t>() - 96usize];
+    ["Alignment of _cef_request_context_settings_t"]
+        [::core::mem::align_of::<_cef_request_context_settings_t>() - 8usize];
+    ["Offset of field: _cef_request_context_settings_t::size"]
+        [::core::mem::offset_of!(_cef_request_context_settings_t, size) - 0usize];
+    ["Offset of field: _cef_request_context_settings_t::cache_path"]
+        [::core::mem::offset_of!(_cef_request_context_settings_t, cache_path) - 8usize];
+    ["Offset of field: _cef_request_context_settings_t::persist_session_cookies"][::core::mem::offset_of!(
+        _cef_request_context_settings_t,
+        persist_session_cookies
+    ) - 32usize];
+    ["Offset of field: _cef_request_context_settings_t::accept_language_list"]
+        [::core::mem::offset_of!(_cef_request_context_settings_t, accept_language_list) - 40usize];
+    ["Offset of field: _cef_request_context_settings_t::cookieable_schemes_list"][::core::mem::offset_of!(
+        _cef_request_context_settings_t,
+        cookieable_schemes_list
+    ) - 64usize];
+    ["Offset of field: _cef_request_context_settings_t::cookieable_schemes_exclude_defaults"][::core::mem::offset_of!(
+        _cef_request_context_settings_t,
+        cookieable_schemes_exclude_defaults
+    )
+        - 88usize];
+};
+impl Default for _cef_request_context_settings_t {
+    fn default() -> Self {
+        let mut s = ::core::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            ::core::ptr::write_bytes(s.as_mut_ptr(), 0, 1);
+            s.assume_init()
+        }
+    }
+}
+pub type cef_request_context_settings_t = _cef_request_context_settings_t;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct _cef_browser_settings_t {
     pub size: usize,
     pub windowless_frame_rate: core::ffi::c_int,
@@ -5229,6 +5275,13 @@ const _: () = {
     ["Offset of field: _cef_request_context_t::clear_http_cache"]
         [::core::mem::offset_of!(_cef_request_context_t, clear_http_cache) - 264usize];
 };
+pub type cef_request_context_t = _cef_request_context_t;
+unsafe extern "C" {
+    pub fn cef_request_context_create_context(
+        settings: *const _cef_request_context_settings_t,
+        handler: *mut _cef_request_context_handler_t,
+    ) -> *mut cef_request_context_t;
+}
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct _cef_browser_t {
@@ -8993,6 +9046,7 @@ const _: () = {
         get_resource_request_handler
     ) - 48usize];
 };
+pub type cef_request_context_handler_t = _cef_request_context_handler_t;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct _cef_browser_process_handler_t {

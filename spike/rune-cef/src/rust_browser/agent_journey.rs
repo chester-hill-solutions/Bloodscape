@@ -238,13 +238,21 @@ impl JourneyProvider<'_> {
                     )
                     .map_err(|e| failed("state_unavailable", e.to_string()))?;
                 let actual = url.as_deref().unwrap_or("about:blank");
+                let profile = profiles::spec_for_space(self.state, &self.state.space)
+                    .map_err(|error| failed("state_unavailable", error))?;
+                if profile.id.as_str() != call.grant.profile_id.raw_value {
+                    return Err(failed(
+                        "foreign_item",
+                        "The browser profile differs from this session.",
+                    ));
+                }
                 let browser = self
                     .state
                     .engine
                     .borrow_mut()
                     .as_mut()
                     .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
-                    .create_background_browser(self.state.viewport, actual)
+                    .create_background_browser_in_profile(&profile, self.state.viewport, actual)
                     .map_err(native_error)?;
                 if let Err(e) = self
                     .state

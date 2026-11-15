@@ -65,10 +65,23 @@ pub(super) fn attach(
     restored: Option<WorkspaceDocument>,
 ) -> Result<(), String> {
     if let Some(document) = restored {
-        validate_preview(&document)?;
+        if profiles::enabled(state) {
+            profiles::validate_document(&document)?;
+        } else {
+            validate_preview(&document)?;
+        }
         let window = &document.workspace().windows[0];
         state.window = window.id.clone();
-        state.space = window.spaces[0].id.clone();
+        state.space = if profiles::enabled(state) {
+            window
+                .active_space_id_for_selection()
+                .cloned()
+                .ok_or_else(|| {
+                    "Profile preview has no active space; the file was preserved.".to_owned()
+                })?
+        } else {
+            window.spaces[0].id.clone()
+        };
         let highest = highest_counter(&document.to_value().map_err(|e| e.to_string())?);
         if highest >= 999_999_999_997 {
             return Err("Workspace ID sequence is exhausted".into());
@@ -295,6 +308,47 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].id, stayed);
         drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn profile_restore_uses_active_space_and_keeps_legacy_validator_strict() {
+        let path = std::env::temp_dir().join(format!(
+            "crab-rune-profile-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let file = path.join("workspace-v7.json");
+        let mut configured = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/".into(),
+        );
+        profiles::configure(&mut configured).unwrap();
+        let mut value = configured.document.to_value().unwrap();
+        value["document"]["windows"][0]["activeSpaceID"] =
+            serde_json::json!({"rawValue": "sp_rust_profile_b"});
+        let restored = WorkspaceDocument::from_value(value).unwrap();
+        assert!(validate_preview(&restored).is_err());
+        let store = WorkspaceFileStore::acquire(&file).unwrap();
+        store.save(&restored).unwrap();
+
+        let mut startup = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/".into(),
+        );
+        profiles::configure(&mut startup).unwrap();
+        attach(&mut startup, store, Some(restored)).unwrap();
+        assert_eq!(startup.space.as_str(), "sp_rust_profile_b");
+        assert_eq!(
+            startup.document.current_url(&startup.window),
+            Some("https://example.test/")
+        );
+        drop(startup);
         std::fs::remove_dir_all(path).unwrap();
     }
 }

@@ -678,6 +678,89 @@ class FixtureServerTests(unittest.TestCase):
         self.assertIn("localStorage.getItem", page)
         self.assertIn("RUNE_CEF_VG16_STORAGE_CHECK", page)
 
+    def test_profile_storage_fixture_is_user_driven_and_uses_local_same_origin_routes(self):
+        status, headers, body = self.request("GET", "/profile-storage")
+        page = body.decode("utf-8")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn('<label for="profile-value">Profile value</label>', page)
+        self.assertIn('id="profile-value" name="value"', page)
+        self.assertIn("Save profile state", page)
+        self.assertIn("Refresh profile state", page)
+        self.assertIn("Server cookie: unset", page)
+        self.assertIn("Local storage: unset", page)
+        self.assertIn('localStorage.setItem(STORAGE_KEY, value)', page)
+        self.assertIn('fetch("/profile-storage/state"', page)
+        self.assertNotIn("/control/", page)
+        self.assertNotIn("http://", page)
+        self.assertNotIn("https://", page)
+
+    def test_profile_storage_cookie_round_trip_is_http_only_and_server_state_is_stateless(self):
+        status, _, body = self.request("GET", "/profile-storage/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"value": None})
+
+        status, headers, body = self.request(
+            "POST", "/profile-storage/state", json.dumps({"value": "profile_A-1"}),
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"saved": True})
+        cookie = headers["Set-Cookie"]
+        self.assertIn(f"{fixture_server.PROFILE_STORAGE_COOKIE}=profile_A-1", cookie)
+        self.assertIn("Max-Age=86400", cookie)
+        self.assertIn("Path=/", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Lax", cookie)
+        self.assertNotIn("Secure", cookie)
+
+        status, _, body = self.request("GET", "/profile-storage/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"value": None}, "server must not keep a parallel profile store")
+        status, _, body = self.request("GET", "/profile-storage/state", headers={
+            "Cookie": self.cookie_pair(cookie),
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"value": "profile_A-1"})
+
+        status, headers, _ = self.request(
+            "POST", "/profile-storage/state", json.dumps({"value": "profile_B-2"}),
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        second_cookie = self.cookie_pair(headers["Set-Cookie"])
+        for cookie_header, expected in ((self.cookie_pair(cookie), "profile_A-1"),
+                                        (second_cookie, "profile_B-2")):
+            status, _, body = self.request("GET", "/profile-storage/state", headers={
+                "Cookie": cookie_header,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"value": expected})
+
+    def test_profile_storage_route_validates_markers_and_supports_cookie_clear(self):
+        for value in ("bad value", "../escape", "x" * 65, 12, False):
+            status, headers, body = self.request(
+                "POST", "/profile-storage/state", json.dumps({"value": value}),
+                {"Content-Type": "application/json"})
+            self.assertEqual(status, 400, value)
+            self.assertNotIn("Set-Cookie", headers)
+            self.assertIn(b"Profile value", body)
+
+        status, headers, _ = self.request(
+            "POST", "/profile-storage/state", b'{"value":null}',
+            {"Content-Type": "application/json"})
+        self.assertEqual(status, 200)
+        self.assertIn(f"{fixture_server.PROFILE_STORAGE_COOKIE}=; Max-Age=0", headers["Set-Cookie"])
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+
+    def test_profile_storage_route_bounds_body_and_rejects_invalid_json(self):
+        status, _, _ = self.request("POST", "/profile-storage/state", b"not-json",
+                                    {"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+        status, _, body = self.request("POST", "/profile-storage/state",
+                                       b" " * (fixture_server.PROFILE_STORAGE_BODY_LIMIT + 1),
+                                       {"Content-Type": "application/json"})
+        self.assertEqual(status, 413)
+        self.assertIn(b"too large", body)
+
     def test_auth_session_login_sets_disposable_cookie_and_marker(self):
         status, headers, _ = self.login()
         self.assertEqual(status, 303)

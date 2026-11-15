@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Disposable profile storage fixture</title>
+</head>
+<body>
+  <main>
+    <h1>Disposable profile storage</h1>
+    <p>Save a marker in this browser profile, then open this page in another profile to compare it.</p>
+    <form id="profile-form">
+      <label for="profile-value">Profile value</label>
+      <input id="profile-value" name="value" type="text" maxlength="64"
+             pattern="[A-Za-z0-9_-]{1,64}" autocomplete="off"
+             aria-describedby="value-help" required>
+      <p id="value-help">Use 1 to 64 letters, numbers, underscores, or hyphens.</p>
+      <button type="submit">Save profile state</button>
+      <button id="refresh-state" type="button">Refresh profile state</button>
+    </form>
+    <section aria-labelledby="state-heading">
+      <h2 id="state-heading">Stored values</h2>
+      <p><output id="server-cookie" aria-live="polite">Server cookie: unset</output></p>
+      <p><output id="local-storage" aria-live="polite">Local storage: unset</output></p>
+      <p id="status" role="status" aria-live="polite"></p>
+    </section>
+  </main>
+  <script>
+    "use strict";
+
+    const STORAGE_KEY = "rune_profile_slot";
+    const form = document.querySelector("#profile-form");
+    const input = document.querySelector("#profile-value");
+    const serverOutput = document.querySelector("#server-cookie");
+    const localOutput = document.querySelector("#local-storage");
+    const status = document.querySelector("#status");
+
+    function showLocalStorage() {
+      const value = localStorage.getItem(STORAGE_KEY);
+      localOutput.textContent = `Local storage: ${value || "unset"}`;
+      if (value) input.value = value;
+    }
+
+    async function refreshProfileState() {
+      showLocalStorage();
+      const response = await fetch("/profile-storage/state", { cache: "no-store" });
+      if (!response.ok) throw new Error("Could not read server cookie state.");
+      const state = await response.json();
+      serverOutput.textContent = `Server cookie: ${state.value || "unset"}`;
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!form.reportValidity()) return;
+      const value = input.value;
+      status.textContent = "Saving profile state…";
+      try {
+        localStorage.setItem(STORAGE_KEY, value);
+        const response = await fetch("/profile-storage/state", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ value })
+        });
+        if (!response.ok) throw new Error("The fixture rejected this value.");
+        await refreshProfileState();
+        status.textContent = "Profile state saved.";
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+
+    document.querySelector("#refresh-state").addEventListener("click", async () => {
+      status.textContent = "Refreshing profile state…";
+      try {
+        await refreshProfileState();
+        status.textContent = "Profile state refreshed.";
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+
+    refreshProfileState().catch((error) => { status.textContent = error.message; });
+  </script>
+</body>
+</html>

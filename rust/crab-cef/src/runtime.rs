@@ -4,6 +4,7 @@
 //! come from the checked-in bindings generated from the pinned CEF 150.0.9
 //! headers in `cef150.rs`.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -28,6 +29,51 @@ const _: () = assert!(cef150::CRAB_CEF_BINDINGS_API_VERSION == crate::STABLE_API
 
 /// Callback used to wake the Rune main loop after CEF schedules work.
 pub type Waker = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Validated identity for one browser storage context.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ProfileId(String);
+
+impl ProfileId {
+    pub fn new(value: &str) -> Result<Self, CefError> {
+        let valid = !value.is_empty()
+            && value.len() <= 64
+            && !value.starts_with('.')
+            && value != "."
+            && value != ".."
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        valid
+            .then(|| Self(value.to_owned()))
+            .ok_or_else(|| CefError::InvalidProfileId(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileStorage {
+    Persistent,
+    InMemory,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileSpec {
+    pub id: ProfileId,
+    pub storage: ProfileStorage,
+}
+
+impl ProfileSpec {
+    fn default_profile() -> Self {
+        Self {
+            id: ProfileId("default".into()),
+            storage: ProfileStorage::Persistent,
+        }
+    }
+}
 
 /// Filesystem locations for one isolated CEF runtime.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -467,6 +513,17 @@ pub struct CefRuntime {
 pub enum CefError {
     WrongThread,
     InvalidPath(PathBuf),
+    InvalidProfileId(String),
+    ProfileModeConflict {
+        profile: ProfileId,
+        existing: ProfileStorage,
+        requested: ProfileStorage,
+    },
+    ProfileContextCreationFailed(ProfileId),
+    ProfileContextNotReady(ProfileId),
+    ProfileStorage(String),
+    UnknownProfile(BrowserId),
+    BrowserProfileMismatch(ProfileId),
     InvalidRect,
     ParentViewNotAttached,
     ParentViewUnavailable,
@@ -510,6 +567,35 @@ impl std::fmt::Display for CefError {
         match self {
             Self::WrongThread => f.write_str("CEF operation must run on the main thread"),
             Self::InvalidPath(path) => write!(f, "invalid CEF runtime path: {}", path.display()),
+            Self::InvalidProfileId(id) => write!(f, "invalid browser profile ID: {id}"),
+            Self::ProfileModeConflict {
+                profile,
+                existing,
+                requested,
+            } => write!(
+                f,
+                "profile {} already uses {existing:?} storage and cannot switch to {requested:?}",
+                profile.as_str()
+            ),
+            Self::ProfileContextCreationFailed(profile) => write!(
+                f,
+                "CEF could not create request context for profile {}",
+                profile.as_str()
+            ),
+            Self::ProfileContextNotReady(profile) => write!(
+                f,
+                "CEF request context for profile {} is still initializing",
+                profile.as_str()
+            ),
+            Self::ProfileStorage(error) => write!(f, "profile storage is unavailable: {error}"),
+            Self::UnknownProfile(browser) => {
+                write!(f, "no retained profile identity for browser {}", browser.0)
+            }
+            Self::BrowserProfileMismatch(profile) => write!(
+                f,
+                "CEF browser request context did not match profile {}",
+                profile.as_str()
+            ),
             Self::InvalidRect => f.write_str("browser rectangle must be finite and non-empty"),
             Self::ParentViewNotAttached => {
                 f.write_str("attach the Rune root NSView before creating a browser")
@@ -614,6 +700,10 @@ type CefCreateBrowserSyncFn = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
 ) -> *mut cef150::cef_browser_t;
+type CefCreateRequestContextFn = unsafe extern "C" fn(
+    *const cef150::_cef_request_context_settings_t,
+    *mut cef150::_cef_request_context_handler_t,
+) -> *mut cef150::_cef_request_context_t;
 type CefStringUserFreeFn = unsafe extern "C" fn(cef150::cef_string_userfree_t);
 
 #[derive(Clone, Copy)]
@@ -622,6 +712,7 @@ struct CefApi {
     shutdown: CefShutdownFn,
     do_message_loop_work: CefDoMessageLoopWorkFn,
     create_browser_sync: CefCreateBrowserSyncFn,
+    create_request_context: CefCreateRequestContextFn,
     free_userfree_string: CefStringUserFreeFn,
 }
 
@@ -949,6 +1040,18 @@ struct DownloadObject {
     shared: Arc<RuntimeShared>,
 }
 
+struct ProfileContextReadiness {
+    ready: AtomicBool,
+    shared: Arc<RuntimeShared>,
+}
+
+#[repr(C)]
+struct ProfileContextHandlerObject {
+    interface: cef150::_cef_request_context_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    readiness: Arc<ProfileContextReadiness>,
+}
+
 macro_rules! ref_count_callbacks {
     ($add:ident, $release:ident, $one:ident, $many:ident, $interface:ty, $owner:ty, $cleanup:path) => {
         unsafe extern "C" fn $add(base: *mut cef150::cef_base_ref_counted_t) {
@@ -1020,6 +1123,15 @@ ref_count_callbacks!(
     cef150::_cef_download_handler_t,
     DownloadObject,
     cleanup_download
+);
+ref_count_callbacks!(
+    profile_context_add_ref,
+    profile_context_release,
+    profile_context_has_one_ref,
+    profile_context_has_at_least_one_ref,
+    cef150::_cef_request_context_handler_t,
+    ProfileContextHandlerObject,
+    cleanup_profile_context_handler
 );
 ref_count_callbacks!(
     process_add_ref,
@@ -1118,6 +1230,52 @@ unsafe fn cleanup_find(_owner: Box<FindObject>) {}
 unsafe fn cleanup_js_dialog(_owner: Box<JsDialogObject>) {}
 unsafe fn cleanup_permission(_owner: Box<PermissionObject>) {}
 unsafe fn cleanup_download(_owner: Box<DownloadObject>) {}
+unsafe fn cleanup_profile_context_handler(_owner: Box<ProfileContextHandlerObject>) {}
+
+fn new_profile_context_handler(
+    shared: Arc<RuntimeShared>,
+) -> (
+    *mut cef150::_cef_request_context_handler_t,
+    Arc<ProfileContextReadiness>,
+) {
+    let readiness = Arc::new(ProfileContextReadiness {
+        ready: AtomicBool::new(false),
+        shared,
+    });
+    let mut object = Box::new(ProfileContextHandlerObject {
+        interface: cef150::_cef_request_context_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        readiness: readiness.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut object.interface.base,
+            core::mem::size_of::<cef150::_cef_request_context_handler_t>(),
+            profile_context_add_ref,
+            profile_context_release,
+            profile_context_has_one_ref,
+            profile_context_has_at_least_one_ref,
+        );
+    }
+    object.interface.on_request_context_initialized = Some(on_request_context_initialized);
+    (Box::into_raw(object).cast(), readiness)
+}
+
+unsafe extern "C" fn on_request_context_initialized(
+    self_: *mut cef150::_cef_request_context_handler_t,
+    context_ptr: *mut cef150::_cef_request_context_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<ProfileContextHandlerObject>().as_ref() }) else {
+        return;
+    };
+    // The CEF callback exposes a +1 request-context reference for the duration
+    // of this callback; immediately guard it so every return releases it.
+    let Some(_context) = OwnedCef::new(context_ptr) else {
+        return;
+    };
+    owner.readiness.ready.store(true, Ordering::Release);
+    owner.readiness.shared.wake();
+}
 
 unsafe fn release_base(base: *mut cef150::cef_base_ref_counted_t) {
     if let Some(release) = unsafe { base.as_ref() }.and_then(|base| base.release) {
@@ -3321,7 +3479,19 @@ struct RuntimeCore {
     accessibility_bridge: Option<crate::macos_accessibility::AccessibilityBridge>,
     native_window_close_guard: Option<crate::macos_application::NativeWindowCloseGuard>,
     browsers: std::collections::HashMap<BrowserId, BrowserNative>,
+    profile_contexts: BTreeMap<ProfileId, ProfileContext>,
+    browser_profiles: std::collections::HashMap<BrowserId, ProfileSpec>,
+    profile_cache_root: PathBuf,
     initialized: bool,
+}
+
+struct ProfileContext {
+    spec: ProfileSpec,
+    context: OwnedCef<cef150::_cef_request_context_t>,
+    _handler: OwnedCef<cef150::_cef_request_context_handler_t>,
+    readiness: Arc<ProfileContextReadiness>,
+    _persistent_path: Option<PathBuf>,
+    cache_path_verified: bool,
 }
 
 type SandboxInitializeFn = unsafe extern "C" fn(i32, *mut *mut core::ffi::c_char) -> *mut c_void;
@@ -3568,6 +3738,13 @@ unsafe fn resolve_api(framework: &crate::LoadedFramework) -> Result<CefApi, CefE
                 "cef_browser_host_create_browser_sync",
             )?
         },
+        create_request_context: unsafe {
+            resolve(
+                framework,
+                b"cef_request_context_create_context\0",
+                "cef_request_context_create_context",
+            )?
+        },
         free_userfree_string: unsafe {
             resolve(
                 framework,
@@ -3653,6 +3830,136 @@ fn release_closed_browsers(core: &mut RuntimeCore) {
         .collect::<Vec<_>>();
     for id in closed {
         core.browsers.remove(&id);
+    }
+}
+
+fn ensure_profile_context<'a>(
+    core: &'a mut RuntimeCore,
+    spec: &ProfileSpec,
+) -> Result<&'a ProfileContext, CefError> {
+    if core.profile_contexts.contains_key(&spec.id) {
+        let (existing_storage, ready, cache_path_verified) = core
+            .profile_contexts
+            .get(&spec.id)
+            .map(|existing| {
+                (
+                    existing.spec.storage,
+                    existing.readiness.ready.load(Ordering::Acquire),
+                    existing.cache_path_verified,
+                )
+            })
+            .expect("profile context presence checked");
+        validate_profile_storage(&spec.id, existing_storage, spec.storage)?;
+        if !ready {
+            return Err(CefError::ProfileContextNotReady(spec.id.clone()));
+        }
+        if !cache_path_verified {
+            verify_profile_cache_path(core, &spec.id)?;
+        }
+        return Ok(core
+            .profile_contexts
+            .get(&spec.id)
+            .expect("profile context presence checked"));
+    }
+
+    let persistent_path = match spec.storage {
+        ProfileStorage::Persistent => Some(
+            crate::profiles::persistent_cache_path(&core.profile_cache_root, spec.id.as_str())
+                .map_err(|error| CefError::ProfileStorage(error.to_string()))?,
+        ),
+        ProfileStorage::InMemory => None,
+    };
+    let mut settings = cef150::_cef_request_context_settings_t::default();
+    settings.size = core::mem::size_of::<cef150::_cef_request_context_settings_t>();
+    let mut path_string = persistent_path
+        .as_ref()
+        .map(|path| Utf16::new(&path.to_string_lossy()));
+    if let Some(path) = path_string.as_mut() {
+        settings.cache_path = path.raw();
+    }
+
+    let (handler_ptr, readiness) = new_profile_context_handler(core.shared.clone());
+    let handler = OwnedCef::new(handler_ptr)
+        .ok_or_else(|| CefError::Native("allocate request-context handler failed".into()))?;
+    let context_ptr = unsafe { (core.api.create_request_context)(&settings, handler.as_ptr()) };
+    let context = OwnedCef::new(context_ptr)
+        .ok_or_else(|| CefError::ProfileContextCreationFailed(spec.id.clone()))?;
+    core.profile_contexts.insert(
+        spec.id.clone(),
+        ProfileContext {
+            spec: spec.clone(),
+            context,
+            _handler: handler,
+            readiness,
+            _persistent_path: persistent_path,
+            cache_path_verified: false,
+        },
+    );
+    let ready = core
+        .profile_contexts
+        .get(&spec.id)
+        .expect("inserted profile context")
+        .readiness
+        .ready
+        .load(Ordering::Acquire);
+    if !ready {
+        return Err(CefError::ProfileContextNotReady(spec.id.clone()));
+    }
+    verify_profile_cache_path(core, &spec.id)?;
+    Ok(core
+        .profile_contexts
+        .get(&spec.id)
+        .expect("inserted profile context"))
+}
+
+fn verify_profile_cache_path(core: &mut RuntimeCore, id: &ProfileId) -> Result<(), CefError> {
+    let profile = core
+        .profile_contexts
+        .get_mut(id)
+        .ok_or_else(|| CefError::ProfileContextCreationFailed(id.clone()))?;
+    // CEF GetCachePath echoes configuration, including after an internal OTR
+    // fallback. Direct-child validation and live restart tests prove more than this getter.
+    let get_cache_path = profile
+        .context
+        .as_ref()
+        .get_cache_path
+        .ok_or_else(|| CefError::ProfileContextCreationFailed(id.clone()))?;
+    let reported = unsafe {
+        read_userfree_string(
+            core.shared.free_userfree_string,
+            get_cache_path(profile.context.as_ptr()),
+        )
+    };
+    let matches =
+        crate::profiles::cache_path_matches(profile._persistent_path.as_deref(), &reported);
+    if !matches {
+        return Err(CefError::ProfileStorage(
+            "CEF request context cache path did not match the requested profile storage".into(),
+        ));
+    }
+    profile.cache_path_verified = true;
+    eprintln!(
+        "crab-cef: profile cache configuration verified profile_id={} storage={:?} direct_child={}",
+        profile.spec.id.as_str(),
+        profile.spec.storage,
+        matches!(profile.spec.storage, ProfileStorage::Persistent)
+    );
+    Ok(())
+}
+
+fn validate_profile_storage(
+    profile: &ProfileId,
+    existing: ProfileStorage,
+    requested: ProfileStorage,
+) -> Result<(), CefError> {
+    if existing == requested {
+        Ok(())
+    } else {
+        Err(CefError::ProfileModeConflict {
+            profile: profile.clone(),
+            existing,
+            requested,
+        })
     }
 }
 
@@ -3892,6 +4199,9 @@ impl CefRuntime {
                 accessibility_bridge: None,
                 native_window_close_guard: None,
                 browsers: std::collections::HashMap::new(),
+                profile_contexts: BTreeMap::new(),
+                browser_profiles: std::collections::HashMap::new(),
+                profile_cache_root: paths.cache.clone(),
                 initialized: true,
             }),
             _main_thread_only: std::marker::PhantomData,
@@ -3930,6 +4240,15 @@ impl CefRuntime {
     }
 
     pub fn create_browser(&mut self, bounds: Rect, url: &str) -> Result<BrowserId, CefError> {
+        self.create_browser_in_profile(&ProfileSpec::default_profile(), bounds, url)
+    }
+
+    pub fn create_browser_in_profile(
+        &mut self,
+        profile: &ProfileSpec,
+        bounds: Rect,
+        url: &str,
+    ) -> Result<BrowserId, CefError> {
         let _mtm = main_thread()?;
         if !bounds.is_valid() {
             return Err(CefError::InvalidRect);
@@ -3938,6 +4257,7 @@ impl CefRuntime {
         if !core.shared.context_ready.load(Ordering::Acquire) {
             return Err(CefError::ContextNotReady);
         }
+        let request_context = ensure_profile_context(core, profile)?.context.as_ptr();
         let parent = core
             .parent_view
             .as_ref()
@@ -3956,6 +4276,9 @@ impl CefRuntime {
         // The C API takes ownership of one client reference for each browser
         // request (including a rejected request). RuntimeCore keeps its own +1.
         unsafe { app_add_child_ref(&mut (*core.client.as_ptr()).base) };
+        // The C API owns this extra context reference for the browser request;
+        // RuntimeCore keeps the profile's original +1 until shutdown.
+        unsafe { app_add_child_ref(&mut (*request_context).base.base) };
         let raw_browser = unsafe {
             (core.api.create_browser_sync)(
                 &window_info,
@@ -3963,11 +4286,12 @@ impl CefRuntime {
                 &cef_url,
                 &browser_settings,
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                request_context.cast(),
             )
         };
         let browser = OwnedCef::new(raw_browser).ok_or(CefError::BrowserCreationFailed)?;
         let id = browser_id(browser.as_ptr()).ok_or(CefError::BrowserCreationFailed)?;
+        core.browser_profiles.insert(id, profile.clone());
         if core.shared.creating_hidden_browser.load(Ordering::Acquire) {
             core.shared.set_browser_hidden(id, true);
         }
@@ -3991,6 +4315,36 @@ impl CefRuntime {
             );
             return Err(CefError::BrowserCreationFailed);
         };
+        let actual_context = host
+            .as_ref()
+            .get_request_context
+            .map(|get_context| unsafe { get_context(host.as_ptr()) })
+            .and_then(OwnedCef::new);
+        let context_matches = actual_context
+            .as_ref()
+            .is_some_and(|actual| request_contexts_match(actual, request_context));
+        drop(actual_context);
+        if !context_matches {
+            core.browsers.insert(
+                id,
+                BrowserNative {
+                    cef_browser: browser,
+                    view: None,
+                },
+            );
+            let _ = request_close(
+                &core.shared,
+                id,
+                core.browsers.get(&id).expect("browser just inserted"),
+            );
+            return Err(CefError::BrowserProfileMismatch(profile.id.clone()));
+        }
+        eprintln!(
+            "crab-cef: profile context verified browser_id={} profile_id={} storage={:?} is_same=true",
+            id.0,
+            profile.id.as_str(),
+            profile.storage
+        );
         let window_handle = host
             .as_ref()
             .get_window_handle
@@ -4089,6 +4443,15 @@ impl CefRuntime {
         bounds: Rect,
         url: &str,
     ) -> Result<BrowserId, CefError> {
+        self.create_background_browser_in_profile(&ProfileSpec::default_profile(), bounds, url)
+    }
+
+    pub fn create_background_browser_in_profile(
+        &mut self,
+        profile: &ProfileSpec,
+        bounds: Rect,
+        url: &str,
+    ) -> Result<BrowserId, CefError> {
         let _mtm = main_thread()?;
         let (window, first_responder) = {
             let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
@@ -4111,7 +4474,7 @@ impl CefRuntime {
         // CEF may request focus synchronously during creation; veto all such
         // requests until the new browser ID is recorded as hidden.
         let hidden_creation = HiddenBrowserCreation::begin(shared.clone());
-        let created = self.create_browser(bounds, url);
+        let created = self.create_browser_in_profile(profile, bounds, url);
         let result = match created {
             Ok(id) => {
                 shared.set_browser_hidden(id, true);
@@ -4128,6 +4491,18 @@ impl CefRuntime {
         drop(hidden_creation);
         let _ = window.makeFirstResponder(first_responder.as_deref());
         result
+    }
+
+    /// Return the immutable profile assignment even after the browser closes.
+    /// Download history uses this to retain the storage identity of old tabs.
+    pub fn browser_profile(&self, id: BrowserId) -> Result<ProfileSpec, CefError> {
+        self.core
+            .as_ref()
+            .ok_or(CefError::NotInitialized)?
+            .browser_profiles
+            .get(&id)
+            .cloned()
+            .ok_or(CefError::UnknownProfile(id))
     }
 
     pub fn load_url(&mut self, id: BrowserId, url: &str) -> Result<(), CefError> {
@@ -5110,6 +5485,10 @@ impl CefRuntime {
                 CefError::Native(format!("remove native accessibility bridge: {error}"))
             })?;
         }
+        // Contexts own profile handlers and CEF cache state. Release them only
+        // after every browser has completed on_before_close, and before CEF
+        // tears down its request-context manager.
+        core.profile_contexts.clear();
         eprintln!("crab-cef: shutdown begin live_browsers=0 retained_browser_owners=0");
         unsafe { (core.api.shutdown)() };
         eprintln!("crab-cef: shutdown complete");
@@ -5123,6 +5502,20 @@ impl CefRuntime {
         self.core.take();
         Ok(true)
     }
+}
+
+fn request_contexts_match(
+    actual: &OwnedCef<cef150::_cef_request_context_t>,
+    requested: *mut cef150::_cef_request_context_t,
+) -> bool {
+    let Some(is_same) = actual.as_ref().is_same else {
+        return false;
+    };
+    // CEF's C-to-C++ conversion consumes a transferred +1 for refcounted
+    // "other" parameters (the same rule as browser creation). Protect the
+    // profile registry's owned reference with a per-call transfer reference.
+    unsafe { app_add_child_ref(&mut (*requested).base.base) };
+    unsafe { is_same(actual.as_ptr(), requested) != 0 }
 }
 
 impl CefRuntime {
@@ -5165,6 +5558,161 @@ impl Drop for CefRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_ids_reject_path_syntax_and_storage_mode_is_immutable() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a/b",
+            "a\\b",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(
+                ProfileId::new(bad).is_err(),
+                "accepted invalid profile ID {bad:?}"
+            );
+        }
+        let profile = ProfileId::new("work-profile.2").unwrap();
+        assert_eq!(profile.as_str(), "work-profile.2");
+        assert!(validate_profile_storage(
+            &profile,
+            ProfileStorage::Persistent,
+            ProfileStorage::Persistent
+        )
+        .is_ok());
+        assert_eq!(
+            validate_profile_storage(
+                &profile,
+                ProfileStorage::Persistent,
+                ProfileStorage::InMemory
+            ),
+            Err(CefError::ProfileModeConflict {
+                profile,
+                existing: ProfileStorage::Persistent,
+                requested: ProfileStorage::InMemory,
+            })
+        );
+    }
+
+    #[repr(C)]
+    struct FakeRequestContext {
+        base: cef150::cef_base_ref_counted_t,
+        releases: Arc<AtomicUsize>,
+    }
+
+    unsafe extern "C" fn fake_context_release(base: *mut cef150::cef_base_ref_counted_t) -> i32 {
+        let context = unsafe { Box::from_raw(base.cast::<FakeRequestContext>()) };
+        context.releases.fetch_add(1, Ordering::SeqCst);
+        1
+    }
+
+    unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
+
+    #[repr(C)]
+    struct FakeContextForIdentity {
+        interface: cef150::_cef_request_context_t,
+        refs: AtomicUsize,
+        identity: usize,
+    }
+
+    static PROFILE_CONTEXT_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+    fn fake_identity_context(
+        identity: usize,
+        is_same: Option<
+            unsafe extern "C" fn(
+                *mut cef150::_cef_request_context_t,
+                *mut cef150::_cef_request_context_t,
+            ) -> i32,
+        >,
+    ) -> OwnedCef<cef150::_cef_request_context_t> {
+        let mut context = Box::new(FakeContextForIdentity {
+            interface: cef150::_cef_request_context_t::default(),
+            refs: AtomicUsize::new(1),
+            identity,
+        });
+        context.interface.base.base.add_ref = Some(fake_profile_context_add_ref);
+        context.interface.base.base.release = Some(fake_profile_context_release);
+        context.interface.is_same = is_same;
+        OwnedCef::new(Box::into_raw(context).cast()).unwrap()
+    }
+
+    unsafe extern "C" fn fake_profile_context_add_ref(base: *mut cef150::cef_base_ref_counted_t) {
+        unsafe { &*base.cast::<FakeContextForIdentity>() }
+            .refs
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn fake_profile_context_release(
+        base: *mut cef150::cef_base_ref_counted_t,
+    ) -> i32 {
+        let context = unsafe { &*base.cast::<FakeContextForIdentity>() };
+        if context.refs.fetch_sub(1, Ordering::SeqCst) == 1 {
+            drop(unsafe { Box::from_raw(base.cast::<FakeContextForIdentity>()) });
+            PROFILE_CONTEXT_RELEASES.fetch_add(1, Ordering::SeqCst);
+            1
+        } else {
+            0
+        }
+    }
+
+    unsafe extern "C" fn fake_profile_context_is_same(
+        self_: *mut cef150::_cef_request_context_t,
+        other: *mut cef150::_cef_request_context_t,
+    ) -> i32 {
+        let same = unsafe { &*self_.cast::<FakeContextForIdentity>() }.identity
+            == unsafe { &*other.cast::<FakeContextForIdentity>() }.identity;
+        // Model the pinned CAPI's transferred +1 for a refcounted "other".
+        unsafe { release_base(&mut (*other).base.base) };
+        i32::from(same)
+    }
+
+    #[test]
+    fn request_context_identity_check_preserves_registry_reference() {
+        PROFILE_CONTEXT_RELEASES.store(0, Ordering::SeqCst);
+        let actual = fake_identity_context(17, Some(fake_profile_context_is_same));
+        let requested = fake_identity_context(17, None);
+        assert!(request_contexts_match(&actual, requested.as_ptr()));
+        assert_eq!(
+            unsafe { &*requested.as_ptr().cast::<FakeContextForIdentity>() }
+                .refs
+                .load(Ordering::SeqCst),
+            1,
+            "the CEF is_same transfer must not consume the profile-owned reference"
+        );
+        drop(actual);
+        drop(requested);
+        assert_eq!(PROFILE_CONTEXT_RELEASES.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn request_context_initialized_callback_marks_ready_wakes_and_releases_argument() {
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_count_for_callback = wake_count.clone();
+        *shared.waker.lock().unwrap() = Some(Arc::new(move || {
+            wake_count_for_callback.fetch_add(1, Ordering::SeqCst);
+        }));
+        let (handler, readiness) = new_profile_context_handler(shared);
+        let releases = Arc::new(AtomicUsize::new(0));
+        let context = Box::new(FakeRequestContext {
+            base: cef150::cef_base_ref_counted_t {
+                release: Some(fake_context_release),
+                ..Default::default()
+            },
+            releases: releases.clone(),
+        });
+        let context = Box::into_raw(context).cast::<cef150::_cef_request_context_t>();
+        unsafe { on_request_context_initialized(handler, context) };
+        assert!(readiness.ready.load(Ordering::Acquire));
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        unsafe { release_base(handler.cast()) };
+    }
 
     #[test]
     fn permission_masks_are_exact_and_requests_list_newest_first() {

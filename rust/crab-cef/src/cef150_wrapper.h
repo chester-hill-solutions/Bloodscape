@@ -13,4 +13,5 @@ enum { CRAB_CEF_BINDINGS_API_VERSION = CEF_API_VERSION };
 #include "include/capi/cef_life_span_handler_capi.h"
 #include "include/capi/cef_load_handler_capi.h"
 #include "include/capi/cef_frame_capi.h"
+#include "include/capi/cef_request_context_capi.h"
 #include "include/internal/cef_string_types.h"

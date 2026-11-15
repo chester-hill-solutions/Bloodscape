@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import html
 import json
+import re
 import secrets
 import ssl
 import sys
@@ -36,6 +37,7 @@ PDF_JOURNEY_PAGE = (ROOT / "pdf-fixture.html").read_bytes()
 PDF_FIXTURE_BODY = (ROOT / "pdf-fixture.pdf").read_bytes()
 CAPABILITIES_PAGE = (ROOT / "capabilities-fixture.html").read_text(encoding="utf-8")
 AUTH_SESSION_PAGE = (ROOT / "auth-session-fixture.html").read_bytes()
+PROFILE_STORAGE_PAGE = (ROOT / "profile-storage-fixture.html").read_bytes()
 WEBSOCKET_PAGE = (ROOT / "websocket-fixture.html").read_bytes()
 WEB_PLATFORM_PAGE = (ROOT / "web-platform-fixture.html").read_bytes()
 WORKER_FIXTURE = (ROOT / "worker-fixture.js").read_bytes()
@@ -56,6 +58,9 @@ AUTH_BODY = (b'<!doctype html><meta charset="utf-8"><title>Basic auth fixture</t
              b'<h1>Basic authentication accepted</h1>'
              b'<script>console.log("RUNE_CEF_AUTH_FIXTURE_ACCEPTED")</script>')
 EXPECTED_AUTH = "Basic " + base64.b64encode(b"fixture:fixture").decode("ascii")
+PROFILE_STORAGE_COOKIE = "rune_profile_slot"
+PROFILE_STORAGE_VALUE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PROFILE_STORAGE_BODY_LIMIT = 4096
 
 # Fixed, disposable, loopback-only account fixture values. These are intentionally
 # published constants: they never correspond to a real account or secret.
@@ -560,6 +565,19 @@ if (window.opener) window.opener.postMessage(payload, location.origin);
                 self._send_auth_error(404, "unknown fixture control route")
         elif path == "/auth-session":
             self._send(200, self._render_auth_session_page())
+        elif path == "/profile-storage":
+            self._send(200, PROFILE_STORAGE_PAGE)
+        elif path == "/profile-storage/state":
+            cookie_value = None
+            for part in self.headers.get("Cookie", "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == PROFILE_STORAGE_COOKIE:
+                    cookie_value = value
+                    break
+            if not cookie_value or not PROFILE_STORAGE_VALUE.fullmatch(cookie_value):
+                cookie_value = None
+            body = json.dumps({"value": cookie_value}, separators=(",", ":")).encode("utf-8")
+            self._send(200, body, "application/json; charset=utf-8")
         elif path == "/vg16/storage/seed":
             body = self._render_vg16_storage_page(seed=True)
             cookie = (f"{VG16_DURABLE_COOKIE}={VG16_DURABLE_COOKIE_VALUE}; "
@@ -792,6 +810,43 @@ if (window.opener) window.opener.postMessage(payload, location.origin);
             body = json.dumps(self.server.auth_state.snapshot(),
                               sort_keys=True, separators=(",", ":")).encode("utf-8")
             self._send(200, body, "application/json; charset=utf-8")
+            return
+        if path == "/profile-storage/state":
+            try:
+                length = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                length = -1
+            if length < 0:
+                self._send(411, b'{"error":"Content-Length required"}', "application/json; charset=utf-8")
+                return
+            if length > PROFILE_STORAGE_BODY_LIMIT:
+                self._send(413, b'{"error":"Profile storage request is too large"}',
+                           "application/json; charset=utf-8")
+                self.close_connection = True
+                return
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self._send(400, b'{"error":"Incomplete profile storage request"}',
+                           "application/json; charset=utf-8")
+                return
+            try:
+                payload = json.loads(raw)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                payload = None
+            if (not isinstance(payload, dict) or set(payload) != {"value"}
+                    or (payload["value"] is not None
+                        and (not isinstance(payload["value"], str)
+                             or PROFILE_STORAGE_VALUE.fullmatch(payload["value"]) is None))):
+                self._send(400, b'{"error":"Profile value must be 1 to 64 letters, numbers, underscores, or hyphens, or null to clear"}',
+                           "application/json; charset=utf-8")
+                return
+            if payload["value"] is None:
+                cookie = f"{PROFILE_STORAGE_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+            else:
+                cookie = (f"{PROFILE_STORAGE_COOKIE}={payload['value']}; Max-Age=86400; "
+                          "Path=/; HttpOnly; SameSite=Lax")
+            body = b'{"saved":true}'
+            self._send(200, body, "application/json; charset=utf-8", headers=[("Set-Cookie", cookie)])
             return
         if path == "/auth-session/login":
             form = self._read_auth_form()
