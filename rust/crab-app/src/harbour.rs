@@ -42,6 +42,8 @@ pub struct Palette {
     pub secondary: Color,
     /// Hover/raised step between `control` and `selected`.
     pub hover: Color,
+    /// Pressed step: one more than hover, so a press visibly settles.
+    pub pressed: Color,
     pub blue: Color,
     pub focus: Color,
     pub error: Color,
@@ -58,6 +60,7 @@ pub fn palette() -> Palette {
         text: rune::color::hex("#e8eaef").expect("valid Harbour color"),
         secondary: rune::color::hex("#afb5bf").expect("valid Harbour color"),
         hover: rune::color::hex("#2b2e36").expect("valid Harbour color"),
+        pressed: rune::color::hex("#33353c").expect("valid Harbour color"),
         blue: rune::color::hex("#2b7cda").expect("valid Harbour color"),
         focus: rune::color::hex("#78b4ff").expect("valid Harbour color"),
         error: rune::color::hex("#ff8f86").expect("valid Harbour color"),

@@ -1074,6 +1074,10 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .border(1.0, p.line)
             .radius(4.0)
             .fill(p.control)
+            .hover(p.hover)
+            .press(p.pressed)
+            .press_scale(0.97)
+            .focus_ring(1.0, 1.0, p.focus)
             .child(text(label).color(p.text))
     };
     let rail = col()
