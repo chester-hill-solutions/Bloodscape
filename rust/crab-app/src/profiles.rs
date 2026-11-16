@@ -762,7 +762,7 @@ fn rename_current_profile(state: &mut State) -> bool {
 
 /// Opens one session-only private space per window, reusing the existing one
 /// exactly as the shipped behaviour does.
-fn open_private_space(state: &mut State, tx: &mut Tx) {
+pub(super) fn open_private_space(state: &mut State, tx: &mut Tx) {
     if switcher_blocked(state) {
         return;
     }

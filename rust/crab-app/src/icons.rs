@@ -88,3 +88,9 @@ pub static MESSAGE: Icon = Icon {
     view: 16.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10v7H7l-4 3z"/></g>"#,
 };
+
+pub static SETTINGS: Icon = Icon {
+    name: "settings",
+    view: 16.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 2.5h2.6l.4 1.6 1.5.9 1.5-.7 1.3 2.3-1.2 1v1.8l1.2 1-1.3 2.3-1.5-.7-1.5.9-.4 1.6H6.7l-.4-1.6-1.5-.9-1.5.7-1.3-2.3 1.2-1V6.6l-1.2-1 1.3-2.3 1.5.7 1.5-.9z"/><circle cx="8" cy="8" r="2"/></g>"#,
+};

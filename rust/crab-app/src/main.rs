@@ -15,6 +15,7 @@ mod omnibox;
 mod organization;
 mod persistence;
 mod profiles;
+mod settings;
 mod ui;
 use lifecycle::CloseFlow;
 
@@ -71,6 +72,7 @@ struct State {
     auth_flows: auth_flows::AuthFlows,
     profile_ui: profiles::ProfileUi,
     library: library::LibraryState,
+    settings: settings::SettingsState,
     organization: organization::OrganizationState,
     omnibox: omnibox::OmniboxState,
     observed_titles: BTreeMap<SidebarItemID, String>,
@@ -133,6 +135,7 @@ impl State {
             auth_flows: auth_flows::AuthFlows::default(),
             profile_ui: profiles::ProfileUi::default(),
             library: library::LibraryState::default(),
+            settings: settings::SettingsState::default(),
             organization: organization::OrganizationState::default(),
             omnibox: omnibox::OmniboxState::default(),
             observed_titles: BTreeMap::new(),
@@ -1065,7 +1068,11 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         && state.active_browser().is_some()
         && !state.close_flow.window_closing()
         && !auth_flows::review_open(state);
-    let rail_selection = library::rail_selection(state);
+    let rail_selection = if settings::is_open(state) {
+        [false; 4]
+    } else {
+        library::rail_selection(state)
+    };
     let rail_item = |icon: &'static rune::Icon, label: &'static str, selected: bool| {
         ui::RailItem::new(icon, label).selected(selected).build()
     };
@@ -1089,7 +1096,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             rail_item(&icons::DOC, "Page", rail_selection[0])
                 .key("rust-rail-page")
                 .on_press_tx(|state: &mut State, tx: &mut Tx| {
-                    if library::is_open(state) {
+                    if settings::is_open(state) {
+                        settings::close(state);
+                    } else if library::is_open(state) {
                         library::close(state, tx);
                     }
                 }),
@@ -1097,23 +1106,32 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(
             rail_item(&icons::CLOCK, "History", rail_selection[1])
                 .key("rust-rail-history")
-                .on_press_tx(library::open_history),
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    settings::close(state);
+                    library::open_history(state, tx);
+                }),
         )
         .child(
             rail_item(&icons::BOOK, "Bookmarks", rail_selection[2])
                 .key("rust-rail-bookmarks")
-                .on_press_tx(library::open_bookmarks),
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    settings::close(state);
+                    library::open_bookmarks(state, tx);
+                }),
         )
         .child(
             rail_item(&icons::DOWNLOAD, "Downloads", rail_selection[3])
                 .key("rust-rail-downloads")
-                .on_press_tx(library::open_downloads),
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    settings::close(state);
+                    library::open_downloads(state, tx);
+                }),
         )
         .child(el().h(0.0).grow(1.0))
         .child(
-            rail_item(&icons::CLOSE, "Close", false)
-                .key("rust-close")
-                .on_press_tx(request_close),
+            rail_item(&icons::SETTINGS, "Settings", settings::is_open(state))
+                .key("rust-rail-settings")
+                .on_press_tx(settings::toggle),
         )
         .child(el().h(6.0));
     let space_title = state
@@ -1223,7 +1241,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .min_w(154.0)
         .h_full()
         .fill(p.sidebar);
-    let context = if library::is_open(state) {
+    let context = if settings::is_open(state) {
+        settings::sidebar(state)
+    } else if library::is_open(state) {
         library::sidebar(state)
     } else {
         tabs_sidebar

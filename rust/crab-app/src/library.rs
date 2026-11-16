@@ -39,6 +39,13 @@ impl Default for LibraryState {
     }
 }
 
+/// Leave the Library when another context surface takes the column.
+pub(super) fn dismiss(state: &mut State) {
+    state.library.open = false;
+    state.library.query.focused = false;
+    state.library.focus_pending = false;
+}
+
 pub(super) fn is_open(state: &State) -> bool {
     state.library.open
 }
