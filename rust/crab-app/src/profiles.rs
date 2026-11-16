@@ -972,7 +972,10 @@ pub(super) fn bar(state: &State) -> El {
         .w_full()
         .gap(5.0)
         .child(
-            kit_nav(label, !blocked, 138.0)
+            ui::NavItem::new(label)
+                .enabled(!blocked)
+                .width(138.0)
+                .build()
                 .key("rust-profile-open")
                 .label(format!("Profiles, currently {name}"))
                 .on_press_tx(|state: &mut State, tx| open_switcher(state, tx)),
@@ -1017,17 +1020,15 @@ fn switcher_panel(state: &State) -> El {
         } else {
             let id = profile.id.clone();
             row = row.child(
-                kit_push(
-                    "Switch",
-                    rune_kit::ButtonVariant::GhostMuted,
-                    rune_kit::ControlSize::Regular,
-                    !blocked,
-                    None,
-                )
-                .w_full()
-                .key(format!("rust-profile-switch-{}", profile.id.as_str()))
-                .label(format!("Switch to {}", profile.name))
-                .on_press_tx(move |state: &mut State, tx| switch_to_profile(state, &id, tx)),
+                ui::Button::new("Switch")
+                    .variant(ui::ButtonVariant::Ghost)
+                    .size(ui::ButtonSize::Xs)
+                    .enabled(!blocked)
+                    .build()
+                    .w_full()
+                    .key(format!("rust-profile-switch-{}", profile.id.as_str()))
+                    .label(format!("Switch to {}", profile.name))
+                    .on_press_tx(move |state: &mut State, tx| switch_to_profile(state, &id, tx)),
             );
         }
         row
@@ -1055,52 +1056,44 @@ fn switcher_panel(state: &State) -> El {
                     .color(p.error),
                 )
                 .child(
-                    kit_push(
-                        "Delete profile",
-                        rune_kit::ButtonVariant::Danger,
-                        rune_kit::ControlSize::Regular,
-                        true,
-                        None,
-                    )
-                    .w_full()
-                    .key("rust-profile-delete-confirm")
-                    .label(format!("Confirm deleting {}", profile.name))
-                    .on_press_tx(|state: &mut State, tx| {
-                        delete_current_profile(state, tx);
-                    }),
+                    ui::Button::new("Delete profile")
+                        .variant(ui::ButtonVariant::Destructive)
+                        .size(ui::ButtonSize::Xs)
+                        .build()
+                        .w_full()
+                        .key("rust-profile-delete-confirm")
+                        .label(format!("Confirm deleting {}", profile.name))
+                        .on_press_tx(|state: &mut State, tx| {
+                            delete_current_profile(state, tx);
+                        }),
                 )
                 .child(
-                    kit_push(
-                        "Cancel",
-                        rune_kit::ButtonVariant::GhostMuted,
-                        rune_kit::ControlSize::Regular,
-                        true,
-                        None,
-                    )
-                    .w_full()
-                    .key("rust-profile-delete-cancel")
-                    .label("Keep this profile")
-                    .on_press_tx(|state: &mut State, _tx| {
-                        state.profile_ui.switcher.confirm_delete = None;
-                    }),
+                    ui::Button::new("Cancel")
+                        .variant(ui::ButtonVariant::Ghost)
+                        .size(ui::ButtonSize::Xs)
+                        .build()
+                        .w_full()
+                        .key("rust-profile-delete-cancel")
+                        .label("Keep this profile")
+                        .on_press_tx(|state: &mut State, _tx| {
+                            state.profile_ui.switcher.confirm_delete = None;
+                        }),
                 );
         } else {
             let id = profile.id.as_str().to_owned();
             let name = profile.name.clone();
             delete_block = delete_block.child(
-                kit_push(
-                    "Delete this profile",
-                    rune_kit::ButtonVariant::GhostMuted,
-                    rune_kit::ControlSize::Regular,
-                    !blocked,
-                    None,
-                )
-                .w_full()
-                .key("rust-profile-delete")
-                .label(format!("Delete profile {name}"))
-                .on_press_tx(move |state: &mut State, _tx| {
-                    state.profile_ui.switcher.confirm_delete = Some(id.clone());
-                }),
+                ui::Button::new("Delete this profile")
+                    .variant(ui::ButtonVariant::DestructiveOutline)
+                    .size(ui::ButtonSize::Xs)
+                    .enabled(!blocked)
+                    .build()
+                    .w_full()
+                    .key("rust-profile-delete")
+                    .label(format!("Delete profile {name}"))
+                    .on_press_tx(move |state: &mut State, _tx| {
+                        state.profile_ui.switcher.confirm_delete = Some(id.clone());
+                    }),
             );
         }
     }
@@ -1152,13 +1145,11 @@ fn switcher_panel(state: &State) -> El {
                 .key(SWITCHER_NAME_KEY),
         )
         .child(
-            kit_push(
-                "Create",
-                rune_kit::ButtonVariant::Outline,
-                rune_kit::ControlSize::Regular,
-                create_enabled,
-                None,
-            )
+            ui::Button::new("Create")
+                .variant(ui::ButtonVariant::Outline)
+                .size(ui::ButtonSize::Xs)
+                .enabled(create_enabled)
+                .build()
             .w_full()
             .key("rust-profile-create")
             .label("Create profile")
@@ -1181,13 +1172,11 @@ fn switcher_panel(state: &State) -> El {
                 .key(SWITCHER_RENAME_KEY),
         )
         .child(
-            kit_push(
-                "Rename",
-                rune_kit::ButtonVariant::Outline,
-                rune_kit::ControlSize::Regular,
-                !blocked,
-                None,
-            )
+            ui::Button::new("Rename")
+                .variant(ui::ButtonVariant::Outline)
+                .size(ui::ButtonSize::Xs)
+                .enabled(!blocked)
+                .build()
             .w_full()
             .key("rust-profile-rename")
             .label("Rename profile")
@@ -1197,13 +1186,11 @@ fn switcher_panel(state: &State) -> El {
         )
         .child(delete_block)
         .child(
-            kit_push(
-                "New private space",
-                rune_kit::ButtonVariant::Outline,
-                rune_kit::ControlSize::Regular,
-                !blocked,
-                None,
-            )
+            ui::Button::new("New private space")
+                .variant(ui::ButtonVariant::Outline)
+                .size(ui::ButtonSize::Xs)
+                .enabled(!blocked)
+                .build()
             .w_full()
             .key("rust-profile-private")
             .label("New private space")
@@ -1213,17 +1200,14 @@ fn switcher_panel(state: &State) -> El {
         panel = panel.child(text(error.clone()).w_full().wrap().color(p.error));
     }
     panel.child(
-        kit_push(
-            "Close",
-            rune_kit::ButtonVariant::GhostMuted,
-            rune_kit::ControlSize::Regular,
-            true,
-            None,
-        )
-        .w_full()
-        .key("rust-profile-close")
-        .label("Close profiles")
-        .on_press_tx(|state: &mut State, tx| close_switcher(state, tx)),
+        ui::Button::new("Close")
+            .variant(ui::ButtonVariant::Ghost)
+            .size(ui::ButtonSize::Xs)
+            .build()
+            .w_full()
+            .key("rust-profile-close")
+            .label("Close profiles")
+            .on_press_tx(|state: &mut State, tx| close_switcher(state, tx)),
     )
 }
 
