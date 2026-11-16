@@ -1,27 +1,27 @@
 {
   "schema_version": 1,
-  "recorded_at": "2026-11-16T17:37:26Z",
+  "recorded_at": "2026-11-16T17:42:46Z",
   "result": "pass",
-  "scope": "Packaged Rust profiles and Library: history attribution, bookmark star, Library with history/bookmarks, Profile menu, create, rename, private, switch, delete and restart. Downloads are wired but not part of the verified journey.",
+  "scope": "Packaged Rust profiles and Library: history attribution, bookmark star, download recording, Library panel, Profile menu, create, rename, private, switch, delete and restart",
   "canonical_plan": "MASTER-PLAN.md",
   "design": ".plan/profile-parity.md",
   "verifier": {
     "script": "spike/rune-cef/verify-rust-profiles.py",
-    "script_sha256": "29e96950a8459af4c4b4e14d341a8902e20ad2e0b9950de86b36197fb502cad3",
+    "script_sha256": "1a4e495ae79a4dd02e0fcd808f65621d140e9e770110f9c2e7b74fea39cfa9ff",
     "command": "python3 spike/rune-cef/verify-rust-profiles.py --app <bundle> --support <dir> --output <receipt> --fresh",
     "automation": "macOS accessibility press/value actions and window-id captures; no key events, no focus dependency",
-    "receipt": ".cache/crab-rust/previews/library-verify-p20.json"
+    "receipt": ".cache/crab-rust/previews/dist-library-p20-main.json",
+    "download_receipt": ".cache/crab-rust/previews/dist-library-p20-download.json"
   },
   "build": {
-    "app": ".cache/crab-rust/previews/CrabScape-Library-P20.app",
-    "browser_sha256": "4c29ebe0dd13a3b1a1df6284232161c87cb91d247dad5c2f25ffaeacdbd8b510",
+    "app": "dist/CrabScape-Library-P20.app",
+    "browser_sha256": "54440aa984f391593f37742682eefd9621eb406e7b49376cc60f37bff9e4002a",
     "helper_sha256": "2775de45fd66306f95bd2a6be47e40c77564198961470274ce7e4beecae5e41e",
-    "build_receipt": ".cache/crab-rust/previews/CrabScape-Library-P20-build.json",
-    "build_receipt_sha256": "339937c24c6aa850bd8ee1236e2454d8f2948f238b691bfe0cc20d6d428bb11f",
+    "build_receipt": "dist/CrabScape-Library-P20-build.json",
+    "build_receipt_sha256": "88aca3c03d2a1a09f5fdb6c0ad4d57e9a126e3451a937e1c5fe3f350a77814a4",
     "source_receipt": ".cache/crab-rust/profile-downloads-build.json",
     "source_receipt_sha256": "59052a30c843311907f4e2e383b5afce3865ec80ce68f8a19e62b17dae54cfae",
-    "source_inputs": 92,
-    "browser_compile_sha256": "5993ce0c381ed83ee65febd1e4db275c4010da9e6ecc1089ccc71b39fb533bdb",
+    "source_inputs": 390,
     "bundle_identifier": "com.chesterhillsolutions.crabscape.library-p20"
   },
   "automated": {
@@ -50,38 +50,38 @@
   ],
   "evidence": [
     {
-      "path": ".cache/crab-rust/previews/library-verify-p20-evidence/first-run.png",
-      "sha256": "17b29ccea9e8182f275e019b4a26573a63b805a08679cdf7f8efac2580875257"
+      "path": ".cache/crab-rust/previews/dist-library-p20-main-evidence/first-run.png",
+      "sha256": "8307dda0b7497e92ef0fef32d7d06bdabd37489e1455eba7458be471a61e99b2"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p20-evidence/library.png",
-      "sha256": "ec4fabb0873e40afcbee1da741704cc64f215f4adc537848b1a6984e589b26d7"
+      "path": ".cache/crab-rust/previews/dist-library-p20-main-evidence/library.png",
+      "sha256": "8e210a6e829390a31ca589369a6b00def37d343c7284acc347acdc6c4d8c2a4c"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p20-evidence/created.png",
-      "sha256": "6a1bcc8c6d7bd0a0818d5e56e7131faa725e8b37bf27a2e9efaa3eb8a8e7168a"
+      "path": ".cache/crab-rust/previews/dist-library-p20-main-evidence/created.png",
+      "sha256": "de35fc5f38668edc1471797317e62fcdc60375dfc8228649f66e015bd28c4535"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p20-evidence/private.png",
-      "sha256": "7a0685111c26f51943296467aa62a109db0a981123f0bd2c41fdd84865f983b6"
+      "path": ".cache/crab-rust/previews/dist-library-p20-main-evidence/private.png",
+      "sha256": "bd6f2ecb2d763bf8166d4f7c5ba47aa651476ced3531fcb6ab3b89c333745545"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p20-evidence/delete-confirm.png",
-      "sha256": "a56b172d0e02a4efcfe988c7ab7ba922b72814b400911dbc1e3c12537469effd"
+      "path": ".cache/crab-rust/previews/dist-library-p20-main-evidence/delete-confirm.png",
+      "sha256": "279b1f5ede86dd0e0987136e20034ba5d9e7e52ec0d3698bd35c6c2ec019b323"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p20-evidence/after-delete.png",
-      "sha256": "59006bd613715d7ca02e36f020e096611eba200094b663fbe8c7023594be6023"
+      "path": ".cache/crab-rust/previews/dist-library-p20-main-evidence/after-delete.png",
+      "sha256": "009ef2ae3283e85409c3c39b3f7f2dd5a5410cb9b1656b256c8fb9015ff92512"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p20-evidence/restored.png",
-      "sha256": "df77cd6c705762e6b6fdadac9b476cd0ef31fa0a12aa26a5906efee9544400cc"
+      "path": ".cache/crab-rust/previews/dist-library-p20-main-evidence/restored.png",
+      "sha256": "8307dda0b7497e92ef0fef32d7d06bdabd37489e1455eba7458be471a61e99b2"
     }
   ],
   "limits": [
-    "Library lists/opens/removes history and bookmarks, clears history behind a confirming press; the toolbar star saves/removes the active page.",
-    "Downloads are recorded by the app writer and listed in the Library Downloads tab, but no native journey triggers a real download yet: CEF link naming through System Events is unreliable, so the verifier step is opt-in (--download-fixture) and not part of this pass.",
-    "The promoted dist preview (P19) predates the downloads wiring.",
+    "Library lists/opens/removes history/bookmarks/downloads and clears history behind a confirming press; the toolbar star saves/removes the active page.",
+    "Downloads are verified by launching at a downloadable URL (3-step run); a page-link trigger remains opt-in and unreliable.",
+    "Swift workspace import and R5.1 repair remain open.",
     "Filesystem stores flush immediately on a change; the workspace keeps a short debounce."
   ]
 }

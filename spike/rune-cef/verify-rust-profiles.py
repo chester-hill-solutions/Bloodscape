@@ -195,6 +195,7 @@ class FixtureServer:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}/"
+        self.download_url = f"{self.url}download"
         self.process = subprocess.Popen(
             [sys.executable, str(self.directory / "server.py"), str(self.port)],
             cwd=self.directory,
@@ -442,8 +443,14 @@ def main():
     EVIDENCE = args.output.parent / f"{args.output.stem}-evidence"
     if EVIDENCE.exists():
         shutil.rmtree(EVIDENCE)
-    fixture = FixtureServer() if args.history_fixture else None
-    app = App(app_path, support, args.log, fixture.url if fixture else None)
+    fixture = FixtureServer() if (args.history_fixture or args.download_fixture) else None
+    if fixture is not None and args.download_fixture:
+        start_url = fixture.download_url
+    elif fixture is not None:
+        start_url = fixture.url
+    else:
+        start_url = None
+    app = App(app_path, support, args.log, start_url)
     if args.fresh and support.exists():
         shutil.rmtree(support)
     support.mkdir(parents=True, exist_ok=True)
@@ -452,6 +459,52 @@ def main():
 
     app.launch()
     try:
+        if args.download_fixture:
+            profiles = app.profiles()
+            require([p[0] for p in profiles] == ["Personal"], f"first run made {profiles}")
+            downloads_file = app.support / "downloads.json"
+            deadline = time.time() + 20
+            while time.time() < deadline and not downloads_file.exists():
+                time.sleep(0.25)
+            require(downloads_file.exists(), "the download was not recorded")
+            rows = json.loads(downloads_file.read_text()).get("downloads", [])
+            require(
+                any("fixture" in row.get("fileName", "") for row in rows),
+                f"no fixture row: {rows}",
+            )
+            require(
+                any(row.get("profileID", {}).get("rawValue") == profiles[0][2] for row in rows),
+                "the download was not attributed to its tab's profile",
+            )
+            steps = [
+                "first run: one durable Personal profile",
+                "download: a completed transfer was recorded under its profile",
+            ]
+            evidence = [str(app.screenshot("download.png"))]
+            open_library(app)
+            ax_press(app.pid, "Downloads")
+            ax_wait(app.pid, "Open fixture.txt")
+            evidence.append(str(app.screenshot("downloads-library.png")))
+            steps.append("library: the finished download is listed")
+            app.close()
+            receipt = {
+                "schema_version": 1,
+                "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "result": "pass",
+                "scope": "Packaged Rust downloads: launch at a downloadable URL, record the terminal row, list it in the Library",
+                "automation": "macOS accessibility presses and window-id captures; the download starts from the launch URL so no link press is needed",
+                "build": {
+                    "app": str(app_path),
+                    "executable": app.executable,
+                    "browser_sha256": sha(app_path / "Contents/MacOS" / app.executable),
+                    "helper_sha256": sha(app_path / "Contents/Frameworks/CrabScape Helper.app/Contents/MacOS/CrabScape Helper"),
+                },
+                "steps": steps,
+                "evidence": [{"path": p, "sha256": sha(p)} for p in evidence],
+            }
+            args.output.write_text(json.dumps(receipt, indent=2) + "\n")
+            print(json.dumps({"result": "pass", "mode": "download", "steps": len(steps)}, indent=1))
+            return
         profiles = app.profiles()
         require([p[0] for p in profiles] == ["Personal"], f"first run made {profiles}")
         require(len(app.spaces()) == 1, "first run did not make one space")
