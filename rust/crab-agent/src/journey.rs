@@ -207,6 +207,7 @@ fn require_prefix(field: &'static str, value: &str, prefixes: &[&str]) -> Result
     if prefixes
         .iter()
         .any(|prefix| value.starts_with(prefix) && value.len() > prefix.len())
+        || crate::reads::stable_id_shape(value)
     {
         Ok(())
     } else {

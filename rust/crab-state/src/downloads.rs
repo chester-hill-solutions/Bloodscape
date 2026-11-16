@@ -521,15 +521,21 @@ impl DownloadsFileStore {
 #[cfg(test)]
 mod store_tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     fn directory() -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("crab-downloads-{}-{unique}", std::process::id()));
+        let path = std::env::temp_dir().join(format!(
+            "crab-downloads-{}-{unique}-{}",
+            std::process::id(),
+            TEMP_DIR_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+        ));
         fs::create_dir(&path).unwrap();
         path
     }

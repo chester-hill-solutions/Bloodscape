@@ -418,8 +418,8 @@ pub(super) fn poll_action(
             };
             let report = report?;
             let Some(element) = report.element else {
-                fail_action(core, id, CefError::PageActionNotActionable(id));
-                return Err(CefError::PageActionNotActionable(id));
+                fail_action(core, id, CefError::PageActionNoSuchHandle(id));
+                return Err(CefError::PageActionNoSuchHandle(id));
             };
             let click = matches!(pending.request.action, api::PageAction::Click { .. });
             if !element.visible
@@ -785,6 +785,31 @@ pub(super) fn on_console_message(
     browser: BrowserId,
     message_ptr: *const cef150::cef_string_t,
 ) -> bool {
+    if has_sentinel(message_ptr, api::BOX_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::BOX_SENTINEL) else {
+            return true;
+        };
+        let text = super::utf16_from_cef(message_ptr);
+        let parsed = api::parse_box_report(&text, &nonce);
+        let mut state = shared
+            .interaction
+            .actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = state
+            .pending
+            .values()
+            .find(|pending| pending.nonce == nonce)
+            .map(|pending| pending.id)
+        {
+            state
+                .reports
+                .insert(nonce, parsed.ok_or(CefError::MalformedPageActionReport(id)));
+        }
+        drop(state);
+        shared.wake();
+        return true;
+    }
     if !has_handles_sentinel(message_ptr) {
         return false;
     }
@@ -965,6 +990,21 @@ fn validate_browser(
         return Err(CefError::PageBrowserLoading(browser));
     }
     Ok(())
+}
+
+fn has_sentinel(value: *const cef150::cef_string_t, sentinel: &str) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    let value = unsafe { &*value };
+    if value.str_.is_null() || value.length < sentinel.len() {
+        return false;
+    }
+    let units = unsafe { std::slice::from_raw_parts(value.str_, sentinel.len()) };
+    units
+        .iter()
+        .zip(sentinel.bytes())
+        .all(|(&unit, byte)| unit == u16::from(byte))
 }
 
 fn has_handles_sentinel(value: *const cef150::cef_string_t) -> bool {
@@ -1171,13 +1211,14 @@ fn complete_action(
     id: api::PageActionRequestId,
     result: Result<api::PageActionResult, CefError>,
 ) {
-    shared
+    let mut state = shared
         .interaction
         .actions
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .results
-        .insert(id, result);
+        .unwrap_or_else(|p| p.into_inner());
+    state.pending.remove(&id);
+    state.results.insert(id, result);
+    drop(state);
     shared.wake();
 }
 

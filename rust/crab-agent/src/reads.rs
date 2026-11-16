@@ -830,6 +830,17 @@ fn optional_id(
     }
 }
 
+/// Product documents use the Swift stable-id shape: lowercase UUID strings such
+/// as `00000000-0000-4000-8000-000000000005`. Fixtures use `si_`/`tb_` prefixes.
+pub(crate) fn stable_id_shape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    value.len() == 36
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => *byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
 fn required_id(
     args: &Map<String, Value>,
     field: &'static str,
@@ -848,6 +859,7 @@ fn required_id(
     if prefixes
         .iter()
         .any(|prefix| value.starts_with(prefix) && value.len() > prefix.len())
+        || stable_id_shape(value)
     {
         Ok(value.into())
     } else {

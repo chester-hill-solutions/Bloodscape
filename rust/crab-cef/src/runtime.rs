@@ -582,6 +582,8 @@ pub enum CefError {
     PageActionNotActionable(PageActionRequestId),
     /// Another page action is already running in this browser.
     PageActionBusy(BrowserId),
+    /// The handle named by a page action does not exist in the current document.
+    PageActionNoSuchHandle(PageActionRequestId),
     UnknownPageTextRequest(PageTextRequestId),
     PageTextTimedOut(PageTextRequestId),
     PageDocumentChanged(PageTextRequestId),
@@ -735,6 +737,13 @@ impl std::fmt::Display for CefError {
                     f,
                     "browser {} already has a page action in flight",
                     browser.0
+                )
+            }
+            Self::PageActionNoSuchHandle(id) => {
+                write!(
+                    f,
+                    "page action {} names a handle that is not in the document",
+                    id.0
                 )
             }
             Self::UnknownPageTextRequest(id) => write!(f, "unknown page text request {}", id.0),
