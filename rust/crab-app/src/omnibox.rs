@@ -2,7 +2,7 @@
 //! Navigation policy remains in the existing address resolver and host.
 
 use super::*;
-use crab_state::{AddressKind, ItemKind, resolve_address};
+use crab_state::{AddressKind, EngineProfileID, History, ItemKind, resolve_address};
 
 const MAX_CANDIDATES: usize = 6;
 const SUGGESTION_ROW_HEIGHT: f32 = 40.0;
@@ -15,6 +15,10 @@ enum Target {
     Tab {
         item: SidebarItemID,
         space: SpaceID,
+        profile: String,
+    },
+    History {
+        url: String,
         profile: String,
     },
 }
@@ -71,6 +75,7 @@ pub(super) fn candidates(state: &State) -> Vec<Candidate> {
         &state.space,
         &state.address.text,
         &state.observed_titles,
+        &state.history,
     )
 }
 
@@ -80,6 +85,7 @@ fn candidates_for(
     space_id: &SpaceID,
     query: &str,
     observed_titles: &BTreeMap<SidebarItemID, String>,
+    history: &History,
 ) -> Vec<Candidate> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -110,7 +116,8 @@ fn candidates_for(
     let Some(space) = window.space(space_id) else {
         return rows;
     };
-    let profile = space.profile_id.as_str().to_owned();
+    let profile_id = space.profile_id.clone();
+    let profile = profile_id.as_str().to_owned();
     let folded_query = trimmed.to_lowercase();
     let Some(tabs) = document.tabs(window_id, space_id) else {
         return rows;
@@ -165,9 +172,50 @@ fn candidates_for(
     rows.extend(
         matches
             .into_iter()
-            .take(MAX_CANDIDATES - rows.len())
+            .take(MAX_CANDIDATES.saturating_sub(rows.len()))
             .map(|(_, _, row)| row),
     );
+    // Visits belong to one profile. A private or agent space never suggests
+    // them, and another profile's rows are not this person's to see here.
+    if rows.len() < MAX_CANDIDATES {
+        if let Some(profile) = document
+            .profiles()
+            .ok()
+            .and_then(|profiles| {
+                profiles
+                    .into_iter()
+                    .find(|candidate| candidate.id.as_str() == profile_id.as_str())
+            })
+            .filter(|profile| !profile.is_incognito && !profile.is_agent_profile)
+        {
+            let already_open = document
+                .tabs(window_id, space_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|tab| tab.url)
+                .collect::<std::collections::BTreeSet<_>>();
+            for entry in history.search_in_profile(&profile.id, trimmed, MAX_CANDIDATES) {
+                if rows.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                if already_open.contains(&entry.url) {
+                    continue;
+                }
+                rows.push(Candidate {
+                    target: Target::History {
+                        url: entry.url.clone(),
+                        profile: profile.id.as_str().to_owned(),
+                    },
+                    primary: if entry.title.trim().is_empty() {
+                        entry.url.clone()
+                    } else {
+                        entry.title.clone()
+                    },
+                    detail: entry.url.clone(),
+                });
+            }
+        }
+    }
     rows
 }
 
@@ -281,14 +329,22 @@ fn target_is_current(
     space_id: &SpaceID,
     query: &str,
     observed_titles: &BTreeMap<SidebarItemID, String>,
+    history: &History,
     target: &Target,
 ) -> bool {
     match target {
         Target::Address(captured_query) => {
             captured_query == query
-                && candidates_for(document, window_id, space_id, query, observed_titles)
-                    .iter()
-                    .any(|candidate| &candidate.target == target)
+                && candidates_for(
+                    document,
+                    window_id,
+                    space_id,
+                    query,
+                    observed_titles,
+                    history,
+                )
+                .iter()
+                .any(|candidate| &candidate.target == target)
         }
         Target::Tab {
             item,
@@ -309,9 +365,34 @@ fn target_is_current(
                     .and_then(|window| window.space(space))
                     .and_then(|space| space.item(item))
                     .is_some_and(|item| item.content.kind == ItemKind::Tab)
-                && candidates_for(document, window_id, space_id, query, observed_titles)
-                    .iter()
-                    .any(|candidate| &candidate.target == target)
+                && candidates_for(
+                    document,
+                    window_id,
+                    space_id,
+                    query,
+                    observed_titles,
+                    history,
+                )
+                .iter()
+                .any(|candidate| &candidate.target == target)
+        }
+        Target::History { profile, .. } => {
+            let current_profile = document
+                .workspace()
+                .window(window_id)
+                .and_then(|window| window.space(space_id))
+                .map(|space| space.profile_id.as_str());
+            current_profile == Some(profile.as_str())
+                && candidates_for(
+                    document,
+                    window_id,
+                    space_id,
+                    query,
+                    observed_titles,
+                    history,
+                )
+                .iter()
+                .any(|candidate| &candidate.target == target)
         }
     }
 }
@@ -327,11 +408,13 @@ fn activate(state: &mut State, target: Target, tx: &mut Tx) {
         &state.space,
         &state.address.text,
         &state.observed_titles,
+        &state.history,
         &target,
     ) {
         state.notice = match target {
             Target::Address(_) => "The address changed before the suggestion was selected.".into(),
             Target::Tab { .. } => "That tab is no longer available in this space.".into(),
+            Target::History { .. } => "That visit is no longer available in this profile.".into(),
         };
         dismiss(state, tx);
         return;
@@ -346,6 +429,12 @@ fn activate(state: &mut State, target: Target, tx: &mut Tx) {
             state.omnibox.open = false;
             state.omnibox.selected = None;
             super::select_tab(state, item, tx);
+        }
+        Target::History { url, .. } => {
+            state.omnibox.open = false;
+            state.omnibox.selected = None;
+            state.address.replace_text(&url);
+            super::navigate(state, tx);
         }
     }
 }
@@ -503,7 +592,14 @@ mod tests {
             (SidebarItemID::new("si_a"), "Observed Beta".to_owned()),
             (SidebarItemID::new("si_b"), "Runtime title".to_owned()),
         ]);
-        let rows = candidates_for(&document, &window, &space, "beta", &observed);
+        let rows = candidates_for(
+            &document,
+            &window,
+            &space,
+            "beta",
+            &observed,
+            &History::default(),
+        );
         assert_eq!(rows.len(), MAX_CANDIDATES);
         assert!(matches!(&rows[0].target, Target::Address(_)));
         assert!(rows.iter().any(|row| row.primary == "Custom Beta"));
@@ -520,19 +616,33 @@ mod tests {
             (SidebarItemID::new("si_a"), "Beta current".to_owned()),
             (SidebarItemID::new("si_c"), "Beta hidden".to_owned()),
         ]);
-        let current = candidates_for(&document, &window, &space_a, "beta", &observed);
+        let current = candidates_for(
+            &document,
+            &window,
+            &space_a,
+            "beta",
+            &observed,
+            &History::default(),
+        );
         let ids = current
             .iter()
             .filter_map(|row| match &row.target {
                 Target::Tab { item, profile, .. } => Some((item.as_str(), profile.as_str())),
-                Target::Address(_) => None,
+                Target::Address(_) | Target::History { .. } => None,
             })
             .collect::<Vec<_>>();
         assert!(
             ids.iter()
                 .all(|(id, profile)| *id != "si_c" && *profile == "pf_a")
         );
-        let other = candidates_for(&document, &window, &space_b, "beta", &observed);
+        let other = candidates_for(
+            &document,
+            &window,
+            &space_b,
+            "beta",
+            &observed,
+            &History::default(),
+        );
         assert!(other.iter().any(|row| matches!(&row.target, Target::Tab { item, profile, .. } if item.as_str() == "si_c" && profile == "pf_other")));
     }
 
@@ -571,13 +681,27 @@ mod tests {
             )
             .unwrap();
 
-        let rows = candidates_for(&document, &window, &space, "new tab", &BTreeMap::new());
+        let rows = candidates_for(
+            &document,
+            &window,
+            &space,
+            "new tab",
+            &BTreeMap::new(),
+            &History::default(),
+        );
         assert!(rows.iter().any(|row| {
             row.primary == "New Tab"
                 && matches!(&row.target, Target::Tab { item, .. } if item == &blank)
         }));
 
-        let rows = candidates_for(&document, &window, &space, "about:blank", &BTreeMap::new());
+        let rows = candidates_for(
+            &document,
+            &window,
+            &space,
+            "about:blank",
+            &BTreeMap::new(),
+            &History::default(),
+        );
         assert!(rows.iter().any(|row| {
             row.primary == "about:blank"
                 && matches!(&row.target, Target::Tab { item, .. } if item == &custom_blank)
@@ -620,14 +744,28 @@ mod tests {
                 .cloned(),
         );
         let document = WorkspaceDocument::from_value(value).unwrap();
-        let rows = candidates_for(&document, &window, &space, "beta", &BTreeMap::new());
+        let rows = candidates_for(
+            &document,
+            &window,
+            &space,
+            "beta",
+            &BTreeMap::new(),
+            &History::default(),
+        );
         assert!(rows.iter().all(|row| !matches!(&row.target, Target::Tab { item, .. } if item.as_str() == "si_other_window")));
     }
 
     #[test]
     fn selected_tab_target_is_invalid_after_context_switch() {
         let (document, window, space_a, space_b) = document();
-        let rows = candidates_for(&document, &window, &space_a, "beta", &BTreeMap::new());
+        let rows = candidates_for(
+            &document,
+            &window,
+            &space_a,
+            "beta",
+            &BTreeMap::new(),
+            &History::default(),
+        );
         let target = rows
             .iter()
             .find(|row| matches!(&row.target, Target::Tab { item, .. } if item.as_str() == "si_b"))
@@ -640,6 +778,7 @@ mod tests {
             &space_a,
             "beta",
             &BTreeMap::new(),
+            &History::default(),
             &target
         ));
         assert!(!target_is_current(
@@ -648,6 +787,7 @@ mod tests {
             &space_b,
             "beta",
             &BTreeMap::new(),
+            &History::default(),
             &target
         ));
     }
@@ -655,7 +795,72 @@ mod tests {
     #[test]
     fn empty_query_has_no_fake_navigation_or_tab_rows() {
         let (document, window, space, _) = document();
-        assert!(candidates_for(&document, &window, &space, "  ", &BTreeMap::new()).is_empty());
+        assert!(
+            candidates_for(
+                &document,
+                &window,
+                &space,
+                "  ",
+                &BTreeMap::new(),
+                &History::default(),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn history_suggestions_are_scoped_to_the_space_profile_and_skip_open_tabs() {
+        let (document, window, space_a, space_b) = document();
+        let mut history = History::new(10);
+        history.record(
+            "https://mine.example/beta",
+            "Beta mine",
+            Some(&EngineProfileID::new("pf_a")),
+            1.0,
+        );
+        history.record(
+            "https://theirs.example/beta",
+            "Beta theirs",
+            Some(&EngineProfileID::new("pf_other")),
+            2.0,
+        );
+        let rows = candidates_for(
+            &document,
+            &window,
+            &space_a,
+            "beta",
+            &BTreeMap::new(),
+            &history,
+        );
+        let history_rows = rows
+            .iter()
+            .filter(|row| matches!(&row.target, Target::History { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(history_rows.len(), 1);
+        assert_eq!(
+            matches!(&history_rows[0].target, Target::History { url, profile }
+                if url == "https://mine.example/beta" && profile == "pf_a"),
+            true
+        );
+
+        // The other profile's space sees its own visit, never pf_a's.
+        let other = candidates_for(
+            &document,
+            &window,
+            &space_b,
+            "beta",
+            &BTreeMap::new(),
+            &history,
+        );
+        let other_rows = other
+            .iter()
+            .filter(|row| matches!(&row.target, Target::History { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(other_rows.len(), 1);
+        assert!(
+            matches!(&other_rows[0].target, Target::History { url, profile }
+            if url == "https://theirs.example/beta" && profile == "pf_other")
+        );
     }
 
     #[test]
@@ -667,6 +872,7 @@ mod tests {
             &space,
             "javascript:alert(1)",
             &BTreeMap::new(),
+            &History::default(),
         );
         assert!(rows.is_empty());
         assert_eq!(

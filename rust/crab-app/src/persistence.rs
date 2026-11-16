@@ -1,15 +1,46 @@
 //! One writer for the person's workspace. Store refusal happens before CEF
 //! startup, and a failed flush prevents normal quit from losing edits.
 use super::*;
-use crab_state::WorkspaceFileStore;
+use crab_state::{DEFAULT_HISTORY_LIMIT, History, HistoryFileStore, WorkspaceFileStore};
 use std::time::Instant;
+
+struct HistoryWriter {
+    store: HistoryFileStore,
+    saved: String,
+    observed: String,
+}
 
 pub(super) struct Persistence {
     store: WorkspaceFileStore,
     saved: String,
     observed: String,
+    /// History is convenience state: a failed write is logged and retried, and
+    /// it never blocks the workspace save or a normal quit.
+    history: Option<HistoryWriter>,
     deadline: Option<Instant>,
     pub error: Option<String>,
+}
+
+fn history_json(history: &History) -> Result<String, String> {
+    serde_json::to_string(&history.to_value()).map_err(|error| error.to_string())
+}
+
+/// Loads the visit log and gives it the same one-writer home as the workspace.
+pub(super) fn attach_history(state: &mut State, store: HistoryFileStore) -> Result<(), String> {
+    let history = store
+        .load(DEFAULT_HISTORY_LIMIT)
+        .map_err(|error| error.to_string())?;
+    let saved = history_json(&history)?;
+    state.history = history;
+    let Some(persistence) = state.persistence.as_mut() else {
+        return Err("history must attach after the workspace writer".into());
+    };
+    persistence.history = Some(HistoryWriter {
+        store,
+        observed: saved.clone(),
+        saved,
+    });
+    Ok(())
 }
 
 fn highest_counter(value: &serde_json::Value) -> u64 {
@@ -98,6 +129,7 @@ pub(super) fn attach(
         store,
         observed: saved.clone(),
         saved,
+        history: None,
         deadline: None,
         error: None,
     });
@@ -108,31 +140,49 @@ pub(super) fn flush(state: &mut State) -> bool {
     let Some(persistence) = state.persistence.as_mut() else {
         return true;
     };
-    let current = match state.document.to_json() {
-        Ok(current) => current,
+    // The workspace and history are separate files: either can be dirty alone,
+    // so neither write depends on the other having changed.
+    let mut ok = true;
+    match state.document.to_json() {
+        Ok(current) if current != persistence.saved => {
+            persistence.observed = current.clone();
+            match persistence.store.save(&state.document) {
+                Ok(()) => {
+                    persistence.saved = current;
+                    persistence.error = None;
+                    eprintln!("RUST_WORKSPACE_SAVED");
+                }
+                Err(error) => {
+                    persistence.error = Some(error.to_string());
+                    ok = false;
+                }
+            }
+        }
+        Ok(_) => persistence.error = None,
         Err(error) => {
             persistence.error = Some(error.to_string());
-            return false;
+            ok = false;
         }
-    };
-    if current == persistence.saved {
-        persistence.error = None;
-        return true;
     }
-    persistence.observed = current.clone();
+    if let Ok(current) = history_json(&state.history) {
+        if let Some(writer) = persistence.history.as_mut() {
+            if current != writer.saved {
+                match writer.store.save(&state.history) {
+                    Ok(()) => {
+                        writer.saved = current;
+                        eprintln!("RUST_HISTORY_SAVED");
+                    }
+                    Err(error) => {
+                        // History is convenience state; keep the workspace write
+                        // result and retry on the next flush.
+                        eprintln!("RUST_HISTORY_SAVE_FAILED {error}");
+                    }
+                }
+            }
+        }
+    }
     persistence.deadline = None;
-    match persistence.store.save(&state.document) {
-        Ok(()) => {
-            persistence.saved = current;
-            persistence.error = None;
-            eprintln!("RUST_WORKSPACE_SAVED");
-            true
-        }
-        Err(error) => {
-            persistence.error = Some(error.to_string());
-            false
-        }
-    }
+    ok
 }
 
 pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
@@ -147,9 +197,26 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let Some(persistence) = state.persistence.as_mut() else {
         return false;
     };
-    let changed = current != persistence.observed;
-    if changed {
+    let history_current = history_json(&state.history).ok();
+    let workspace_changed = current != persistence.observed;
+    let history_changed = history_current.as_deref().is_some_and(|current| {
+        persistence
+            .history
+            .as_ref()
+            .is_some_and(|writer| writer.observed != current)
+    });
+    if workspace_changed {
         persistence.observed = current;
+    }
+    if history_changed {
+        if let (Some(writer), Some(current)) =
+            (persistence.history.as_mut(), history_current.as_deref())
+        {
+            writer.observed = current.to_owned();
+        }
+    }
+    let changed = workspace_changed || history_changed;
+    if changed {
         persistence.deadline = Some(Instant::now() + Duration::from_millis(350));
     }
     let Some(deadline) = persistence.deadline else {
@@ -324,6 +391,40 @@ mod tests {
             Some("https://example.test/")
         );
         drop(startup);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_history_only_change_is_flushed_without_touching_the_workspace() {
+        let path = std::env::temp_dir().join(format!(
+            "crab-rune-history-flush-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workspace_file = path.join("workspace-v7.json");
+        let history_file = path.join("history.json");
+        let mut state = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/".into(),
+        );
+        profiles::configure(&mut state).unwrap();
+        let store = WorkspaceFileStore::acquire(&workspace_file).unwrap();
+        attach(&mut state, store, None).unwrap();
+        let history_store = crab_state::HistoryFileStore::acquire(&history_file).unwrap();
+        attach_history(&mut state, history_store).unwrap();
+
+        // A visit alone must reach disk: the workspace did not change.
+        state
+            .history
+            .record("https://visited.example/", "Visited", None, 1.0);
+        assert!(flush(&mut state));
+        let written = std::fs::read_to_string(&history_file).unwrap();
+        assert!(written.contains("https://visited.example/"));
+        drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
 

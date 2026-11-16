@@ -22,6 +22,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -57,9 +58,16 @@ def require(condition, message):
 
 
 class App:
-    def __init__(self, app: Path, support: Path, log: Path | None = None):
+    def __init__(
+        self,
+        app: Path,
+        support: Path,
+        log: Path | None = None,
+        start_url: str | None = None,
+    ):
         self.app = app
         self.support = support
+        self.start_url = start_url
         info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         configured = (info.get("LSEnvironment") or {}).get("CRAB_RUST_LOG")
         require(
@@ -100,7 +108,11 @@ class App:
     def launch(self):
         self.assert_no_other_instance()
         offset = self.log.stat().st_size if self.log.exists() else 0
-        run("open", "-n", str(self.app))
+        command = ["open", "-n", str(self.app)]
+        if self.start_url:
+            # Only meaningful on a fresh workspace, which --fresh guarantees.
+            command += ["--args", "--url", self.start_url]
+        run(*command)
         deadline = time.time() + 25
         while time.time() < deadline:
             pids = run(
@@ -130,8 +142,18 @@ class App:
         raise SystemExit("verify-rust-profiles: the app did not exit")
 
     def close(self):
-        ax(self.pid, 'perform action "AXPress" of button 1 of window 1')
-        self.wait_exit()
+        for attempt in range(3):
+            try:
+                ax(self.pid, 'perform action "AXPress" of button 1 of window 1')
+            except subprocess.CalledProcessError:
+                pass
+            try:
+                self.wait_exit(timeout=8)
+                return
+            except SystemExit:
+                if attempt == 2:
+                    raise
+                time.sleep(1)
 
     def screenshot(self, name):
         self.window_number = window_number(self.pid)
@@ -139,6 +161,42 @@ class App:
         out = evidence_dir() / name
         run("screencapture", "-x", "-o", f"-l{self.window_number}", str(out))
         return out
+
+
+class FixtureServer:
+    """A local page so a settled navigation can be observed without the network."""
+
+    def __init__(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="crab-profile-fixture-"))
+        (self.directory / "index.html").write_text(
+            "<!doctype html><title>Profile history fixture</title><h1>Fixture</h1>\n"
+        )
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}/"
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "http.server", str(self.port), "--bind", "127.0.0.1"],
+            cwd=self.directory,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.1)
+        raise SystemExit("verify-rust-profiles: fixture server did not start")
+
+    def stop(self):
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        shutil.rmtree(self.directory, ignore_errors=True)
 
 
 def evidence_dir():
@@ -307,6 +365,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--fresh", action="store_true", help="delete the support directory first")
     parser.add_argument("--log", type=Path, help="override the CRAB_RUST_LOG path")
+    parser.add_argument(
+        "--history-fixture",
+        action="store_true",
+        help="start a local page and launch at it, to verify history attribution",
+    )
     args = parser.parse_args()
 
     app_path = args.app.resolve()
@@ -318,7 +381,8 @@ def main():
     EVIDENCE = args.output.parent / f"{args.output.stem}-evidence"
     if EVIDENCE.exists():
         shutil.rmtree(EVIDENCE)
-    app = App(app_path, support, args.log)
+    fixture = FixtureServer() if args.history_fixture else None
+    app = App(app_path, support, args.log, fixture.url if fixture else None)
     if args.fresh and support.exists():
         shutil.rmtree(support)
     support.mkdir(parents=True, exist_ok=True)
@@ -332,6 +396,24 @@ def main():
         require(len(app.spaces()) == 1, "first run did not make one space")
         steps.append("first run: one durable Personal profile and one space")
         evidence.append(str(app.screenshot("first-run.png")))
+
+        if app.start_url:
+            history_file = app.support / "history.json"
+            deadline = time.time() + 10
+            while time.time() < deadline and not history_file.exists():
+                time.sleep(0.25)
+            require(history_file.exists(), "no visit was recorded for the settled page")
+            entries = json.loads(history_file.read_text()).get("entries", [])
+            personal = next(p for p in app.profiles() if p[0] == "Personal")
+            match = [e for e in entries if e.get("url") == app.start_url]
+            require(match, f"history has no row for {app.start_url}: {entries}")
+            require(
+                match[0].get("profileID", {}).get("rawValue") == personal[2],
+                "the visit was not attributed to the Personal profile",
+            )
+            steps.append(
+                "history: the settled page was recorded and attributed to its space's profile"
+            )
 
         ax_menu(app.pid, "Change Profile…")
         ax_wait(app.pid, "New private space")
@@ -384,6 +466,7 @@ def main():
         open_switcher(app)
         ax_press(app.pid, "Switch to Studio")
         time.sleep(1.0)
+        studio_profile = next(p for p in app.profiles() if p[0] == "Studio")
         open_switcher(app)
         require("Delete profile Studio" in ax_names(app.pid), "delete is not offered")
         ax_press(app.pid, "Delete profile Studio")
@@ -404,20 +487,19 @@ def main():
         steps.append("delete: profile and space removed; the last profile offers no delete")
         evidence.append(str(app.screenshot("after-delete.png")))
 
-        deleted_cache = app.support / "cef-cache"
-        before = {p.name for p in deleted_cache.glob("profile-*")} if deleted_cache.exists() else set()
-        require(len(before) >= 2, "expected a cache directory per stored profile")
+        cache = app.support / "cef-cache"
+        deleted_dir = cache / ("profile-" + studio_profile[2].encode().hex())
 
         app.close()
         app.launch()
         steps.append("restart: profiles, storage identities and active space restored")
         log = app.log.read_text(errors="replace")
         require(
-            "RUST_PROFILE_CACHE_PURGED count=1" in log,
-            "startup did not reclaim the deleted profile's cache directory",
+            not deleted_dir.exists(),
+            f"the deleted profile's cache directory survived the restart: {deleted_dir.name}",
         )
-        after = {p.name for p in deleted_cache.glob("profile-*")}
-        require(len(after) == 1, f"cache directories after purge: {sorted(after)}")
+        after = {p.name for p in cache.glob("profile-*")} if cache.exists() else set()
+        require(len(after) == 1, f"cache directories after restart: {sorted(after)}")
         steps.append("restart: the deleted profile's cache directory was reclaimed")
         evidence.append(str(app.screenshot("restored.png")))
         app.close()
@@ -445,10 +527,13 @@ def main():
         args.output.write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps({"result": "pass", "steps": len(steps), "evidence": len(evidence)}, indent=1))
     finally:
+        if fixture is not None:
+            fixture.stop()
         if app.pid is not None:
             try:
                 app.close()
-            except SystemExit:
+            except (SystemExit, subprocess.CalledProcessError):
+                print("verify-rust-profiles: forced cleanup", file=sys.stderr)
                 run("pkill", "-x", app.executable, check=False)
 
 

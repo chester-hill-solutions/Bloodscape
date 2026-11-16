@@ -16,7 +16,10 @@ mod profiles;
 use lifecycle::CloseFlow;
 
 use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, ProfileId, Rect};
-use crab_state::{EngineProfileID, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument};
+use crab_state::{
+    EngineProfileID, History, HistoryFileStore, PaneID, SidebarItemID, SpaceID, WindowID,
+    WorkspaceDocument,
+};
 use rune::tok::type_;
 use rune::{
     App, AppSpec, Chrome, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input,
@@ -67,6 +70,10 @@ struct State {
     organization: organization::OrganizationState,
     omnibox: omnibox::OmniboxState,
     observed_titles: BTreeMap<SidebarItemID, String>,
+    /// The person's visit log, with per-profile attribution. A tab records one
+    /// entry per settled address, so repeated polls do not flood it.
+    history: History,
+    recorded_visits: BTreeMap<SidebarItemID, String>,
     window: WindowID,
     space: SpaceID,
     next_id: u64,
@@ -122,6 +129,8 @@ impl State {
             organization: organization::OrganizationState::default(),
             omnibox: omnibox::OmniboxState::default(),
             observed_titles: BTreeMap::new(),
+            history: History::default(),
+            recorded_visits: BTreeMap::new(),
             window,
             space,
             next_id: 6,
@@ -263,6 +272,66 @@ fn initial_state() -> State {
     )
 }
 
+/// Records one visit for the active tab's own profile. Agent and private
+/// profiles are never recorded, and a repeated poll of the same settled address
+/// is not a second visit.
+fn record_settled_visit(state: &mut State, url: &str) {
+    if !History::is_recordable(url) {
+        return;
+    }
+    let Some(item) = state.active_id() else {
+        return;
+    };
+    if state
+        .recorded_visits
+        .get(&item)
+        .is_some_and(|recorded| recorded == url)
+    {
+        return;
+    }
+    let workspace = state.document.workspace();
+    let Some((_, space_id)) = workspace.item_location(&item) else {
+        return;
+    };
+    let Some(space) = workspace
+        .window(&state.window)
+        .and_then(|window| window.space(space_id))
+    else {
+        return;
+    };
+    let profile_id = space.profile_id.clone();
+    let Some(profile) = workspace
+        .profiles
+        .iter()
+        .filter_map(|value| crab_state::Profile::from_value(value).ok())
+        .find(|profile| profile.id == profile_id)
+    else {
+        return;
+    };
+    if profile.is_agent_profile || profile.is_incognito {
+        return;
+    }
+    let title = state
+        .observed_titles
+        .get(&item)
+        .cloned()
+        .unwrap_or_default();
+    if state
+        .history
+        .record(url, &title, Some(&profile_id), seconds_since_2001())
+    {
+        state.recorded_visits.insert(item, url.to_owned());
+    }
+}
+
+fn seconds_since_2001() -> f64 {
+    const REFERENCE_OFFSET: f64 = 978_307_200.0;
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64() - REFERENCE_OFFSET)
+        .unwrap_or_default()
+}
+
 fn chrome_owns_focus(state: &State) -> bool {
     state.address.focused
         || state.draft.focused
@@ -397,6 +466,7 @@ fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
     let active_closed = state.active_id().as_ref() == Some(item);
     state.browsers.remove(item);
     state.observed_titles.remove(item);
+    state.recorded_visits.remove(item);
     state.close_flow.closed(item);
     if let Some((window, space)) = state
         .document
@@ -846,6 +916,9 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             state.can_forward = snapshot.can_go_forward;
             if let Some(error) = snapshot.error {
                 state.notice = error;
+            }
+            if !snapshot.loading {
+                record_settled_visit(state, &snapshot.url);
             }
         }
         // Native page clicks return focus from Rune edits to Chromium. Otherwise
@@ -1333,6 +1406,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
     let restored = store.load()?;
     persistence::attach(&mut startup_state, store, restored)?;
+    let history_store = HistoryFileStore::acquire(support.join("history.json"))
+        .map_err(|error| error.to_string())?;
+    persistence::attach_history(&mut startup_state, history_store)?;
     if let Some(agent_mode) = config.agent_mode {
         agent::configure(&mut startup_state, &support, agent_mode)?;
     }

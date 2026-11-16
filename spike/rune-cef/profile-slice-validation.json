@@ -1,32 +1,32 @@
 {
   "schema_version": 1,
-  "recorded_at": "2026-11-16T15:30:28Z",
+  "recorded_at": "2026-11-16T15:50:36Z",
   "result": "pass",
-  "scope": "Packaged Rust person profiles: first run, Profile menu, create, rename, private, switch, confirmed delete and restart",
+  "scope": "Packaged Rust person profiles: first run, profile menu, create, rename, private, switch, confirmed delete, per-profile history attribution and restart",
   "canonical_plan": "MASTER-PLAN.md",
   "design": ".plan/profile-parity.md",
   "verifier": {
     "script": "spike/rune-cef/verify-rust-profiles.py",
-    "script_sha256": "012554aa3cb245222b3de6041881fbb54195ea1925a90bd9a4315412f68dc1b2",
+    "script_sha256": "0114014d64fe26c168f9bc964029a26a27bf0f2937821b79a9ffd247de67c129",
     "command": "python3 spike/rune-cef/verify-rust-profiles.py --app <bundle> --support <dir> --output <receipt> --fresh",
     "automation": "macOS accessibility press/value actions and window-id captures; no key events, no focus dependency",
-    "receipt": ".cache/crab-rust/previews/profile-verify-p11.json"
+    "receipt": ".cache/crab-rust/previews/profile-verify-p14.json"
   },
   "build": {
-    "app": ".cache/crab-rust/previews/CrabScape-Profiles-P11.app",
-    "browser_sha256": "7b72a857f8f640165f2886621af45fe93ac4659c850623718472e406739b5905",
-    "helper_sha256": "bba08a3f7beb52ef3f43f28fa57eca793707e3be9882c3ede36b3605791674ee",
-    "build_receipt": ".cache/crab-rust/previews/CrabScape-Profiles-P11-build.json",
-    "build_receipt_sha256": "ab2c633dc49357d5f9fb7bcc8b6f6b0866b85adda5d933d61aa6043cf527bc03",
-    "source_receipt": ".cache/crab-rust/profile-menu-build.json",
-    "source_receipt_sha256": "13e52661ee7e9ab6d826269c00d969b4c531c9778020b5c755837055be58054c",
-    "source_inputs": 88,
-    "browser_compile_sha256": "7c33a0ac41760d8f4940047cf8b2ff52c29afe7ff8e0d9e7bfa3b4fcb9448bbb",
-    "bundle_identifier": "com.chesterhillsolutions.crabscape.profiles-p11",
+    "app": ".cache/crab-rust/previews/CrabScape-Profiles-P14.app",
+    "browser_sha256": "df8b3de1ef08e1b348f7aa812aeb7a6975f0cfa796cc12cf218e52150535f098",
+    "helper_sha256": "a3acdaa0d6bf96bd1b143b711d092d6317e4f81f1c0b51a812b2c48e7d1eb832",
+    "build_receipt": ".cache/crab-rust/previews/CrabScape-Profiles-P14-build.json",
+    "build_receipt_sha256": "99b116b3473b9272ef1d0257f5c0168dd74cf7085b174bb4c83a1ce05ee913ba",
+    "source_receipt": ".cache/crab-rust/profile-history-build.json",
+    "source_receipt_sha256": "ea904521a4e95599b8f822f1bf735489afe706de9fc8aaa0e4dc97fc11594273",
+    "source_inputs": 89,
+    "browser_compile_sha256": "f8c57d989a2b35371fe3299be0d6fb34aa72d8a46835ddedf383b2b22d9632f0",
+    "bundle_identifier": "com.chesterhillsolutions.crabscape.profiles-p14",
     "note": "dev profile, ad-hoc signed, unique executable name so accessibility can address this preview while other crabscape builds run"
   },
   "automated": {
-    "workspace_tests": 235,
+    "workspace_tests": 249,
     "app_tests": 66,
     "profile_contract_tests": 13,
     "commands": [
@@ -36,6 +36,7 @@
   },
   "native_journey": [
     "first run: one durable Personal profile and one space",
+    "history: the settled page was recorded and attributed to its space's profile",
     "menu: Profile \u2192 Change Profile opens the switcher without key focus",
     "create: record, storage identity and space landed together",
     "rename: name and space title changed, storage identity unchanged",
@@ -48,35 +49,36 @@
   ],
   "evidence": [
     {
-      "path": ".cache/crab-rust/previews/profile-verify-p11-evidence/first-run.png",
-      "sha256": "44f273c9e486ea5b8d0191ac009db3df1d9ea11456b43d4392efb445cd813661"
+      "path": ".cache/crab-rust/previews/profile-verify-p14-evidence/first-run.png",
+      "sha256": "012cc8074f5a057c5dab19d7d62bd5ad195a677ac6ea5cba511454ad722ec3bc"
     },
     {
-      "path": ".cache/crab-rust/previews/profile-verify-p11-evidence/created.png",
-      "sha256": "1d9f72764637714c03d1d8843f6dcc8b5748ece536f6f84ba4e3a63d64549473"
+      "path": ".cache/crab-rust/previews/profile-verify-p14-evidence/created.png",
+      "sha256": "3aec5533a666e4660d678641dc805f8d35c69084c34f5982cd6fe89ce1190c00"
     },
     {
-      "path": ".cache/crab-rust/previews/profile-verify-p11-evidence/private.png",
-      "sha256": "0f9734f1431836e8a8c839c8319e678f51477e90679ec3b4e84cf85e2a8ed122"
+      "path": ".cache/crab-rust/previews/profile-verify-p14-evidence/private.png",
+      "sha256": "73cf818bbaf26bb32617afe6129794f12de9b942e4a8d0ea5b2fb3997b09e20b"
     },
     {
-      "path": ".cache/crab-rust/previews/profile-verify-p11-evidence/delete-confirm.png",
-      "sha256": "a822d1d2bc46e84d3e9b8a57e25c58e5e77d552b4287098e42a312bfb84e8d77"
+      "path": ".cache/crab-rust/previews/profile-verify-p14-evidence/delete-confirm.png",
+      "sha256": "caa0c0eefcc3f201449b2b97da5443f2c3050a70a4e73f811db5dc4966a53699"
     },
     {
-      "path": ".cache/crab-rust/previews/profile-verify-p11-evidence/after-delete.png",
-      "sha256": "6c9e8732f6d03db62706ccd364bb36a7fffaf3abbedc1a5ed64f6863071fac4c"
+      "path": ".cache/crab-rust/previews/profile-verify-p14-evidence/after-delete.png",
+      "sha256": "8921c2e76356a9c1aa633251cb17a1e77b0e821af00c19e9084934dba213930d"
     },
     {
-      "path": ".cache/crab-rust/previews/profile-verify-p11-evidence/restored.png",
-      "sha256": "44f273c9e486ea5b8d0191ac009db3df1d9ea11456b43d4392efb445cd813661"
+      "path": ".cache/crab-rust/previews/profile-verify-p14-evidence/restored.png",
+      "sha256": "e40ab8d361a00cdfe058a15c410d8ab291a94cb52cf4b8265289c0f6f6bc07d0"
     }
   ],
   "limits": [
     "The switcher is the context-column surface, not a wide sheet; a long list scrolls in a bounded region.",
-    "Delete closes the profile browsers and removes its cache immediately when Chromium has released the files; otherwise the startup purge completes it, so deletion is not guaranteed to reclaim the bytes before quit.",
-    "Per-profile history/bookmarks/downloads, profile import and Swift workspace migration remain open.",
+    "Delete closes the profile browsers and removes its cache immediately when Chromium has released the files; otherwise the startup purge completes it.",
+    "History records settled visits for the active tab only; a background tab records when it becomes active and settles again. There is no history surface yet; history feeds the omnibox only.",
+    "Bookmarks, downloads, per-profile settings and Swift workspace import remain open.",
     "This is a dev-profile preview with the disposable mock keychain; release signing and real-profile storage remain open.",
-    "The verifier requires an executable name no other running crabscape build uses, because macOS accessibility resolves by name; the packaged preview is renamed for that reason."
+    "The verifier requires an executable name no other running crabscape build uses, because macOS accessibility resolves by name."
   ]
 }

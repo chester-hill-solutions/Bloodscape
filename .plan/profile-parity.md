@@ -86,12 +86,41 @@ slice is deliberately better.
 
 | Item | Why | Where |
 | --- | --- | --- |
-| Per-profile history/bookmarks/downloads scoping | Those stores are not ported yet; the profile field exists in the document but nothing consumes it | R4 |
+| Per-profile bookmarks/downloads scoping | Those stores are not ported yet | R4 |
 | Per-site permission memory keyed by storage id | Permission UI/memory is not ported | R4 |
 | Agent per-session spaces (`Agent — <client>`) | R5 agent service work, independent of person profiles | R5 |
 | Importing a Swift `workspace.json` | Requires `legacy:pf_*` storage-id migration and backed-up-store qualification | R6 |
 
-## 5. Evidence
+## 5. History (per-profile attribution)
+
+`crab-state::History` is a bounded, newest-first visit log written to
+`history.json` next to the workspace. It keeps the shipped snapshot shape
+(`{entries:[{id,url,title,visitedAt,visitCount,profileID?}]}`, dates as seconds
+since 2001) and preserves unported fields. Rules:
+
+- Only settled `http(s)` pages with a host are recorded; repeats of
+  `(url, profile)` update their row and move it to the front, and a real title
+  upgrades a placeholder.
+- Attribution is the tab's own space profile. Agent and private profiles are
+  never recorded.
+- A scoped reader (`recent_in_profile` / `search_in_profile`) never returns
+  unattributed or foreign rows; the person's unscoped view keeps every row.
+- Ranking matches the shipped one: title prefix > title contains > address
+  prefix > address contains, with recency as the tie-break.
+- Deleting a profile removes its rows, so its visits cannot resurface in
+  another profile's suggestions.
+- The omnibox adds history rows for the current space's profile, after open
+  tabs, skipping URLs already open in the space. `Target::History` revalidates
+  profile + candidate membership before navigating.
+- A malformed `history.json` is moved aside as `.corrupt-<n>` and an empty log
+  starts; history is convenience state and must not block startup. Writes are
+  atomic (temp + fsync + rename) and independent of the workspace write.
+
+Limits: only the active tab's settle is observed, so a background tab records
+when it is next active and settles again; there is no history surface yet, and
+bookmarks/downloads are still unported.
+
+## 6. Evidence
 
 Automated: `crab-state` profile contract tests (typed record, round trip,
 storage/name rules, tolerant load, space-per-profile, rename coherence, delete
@@ -112,6 +141,9 @@ purge, with the workspace projection and clean exits).
   list scrolls in a bounded region rather than opening a sheet. The list, create,
   rename and private controls stay reachable; a wider surface needs the Rune
   overlay work.
+- The history store has one writer in the app and no cross-process lock; a
+  second instance on the same support directory would interleave writes (the
+  workspace store already refuses that case).
 - Profile directories are named from the engine profile id, not `storageID`.
   Both are durable in Rust, so a rename cannot move data; if ids are ever
   reminted, storage must move to `storageID`.
