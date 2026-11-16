@@ -6,6 +6,7 @@
 
 mod bookmarks;
 mod document;
+mod downloads;
 mod history;
 mod model;
 mod omnibox;
@@ -18,6 +19,10 @@ pub use bookmarks::{
 };
 pub use document::{
     SelectionError, TabMove, TabProjection, WorkspaceDocument, WORKSPACE_SCHEMA_VERSION,
+};
+pub use downloads::{
+    Download, DownloadError, DownloadState, DownloadStoreError, Downloads, DownloadsFileStore,
+    DEFAULT_DOWNLOAD_LIMIT,
 };
 pub use history::{
     History, HistoryEntry, HistoryError, HistoryFileStore, HistoryStoreError, DEFAULT_HISTORY_LIMIT,
