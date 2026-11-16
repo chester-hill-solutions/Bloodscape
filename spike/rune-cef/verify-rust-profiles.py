@@ -164,19 +164,39 @@ class App:
 
 
 class FixtureServer:
-    """A local page so a settled navigation can be observed without the network."""
+    """A local page with one downloadable file, so a settled navigation and a
+    terminal download can both be observed without the network."""
 
     def __init__(self):
         self.directory = Path(tempfile.mkdtemp(prefix="crab-profile-fixture-"))
         (self.directory / "index.html").write_text(
-            "<!doctype html><title>Profile history fixture</title><h1>Fixture</h1>\n"
+            "<!doctype html><title>Profile history fixture</title><h1>Fixture</h1>"
+            '<a href="/download">Download fixture</a>\n'
+        )
+        (self.directory / "server.py").write_text(
+            "import http.server, socketserver, sys\n"
+            "class Handler(http.server.SimpleHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/download':\n"
+            "            body = b'crab download fixture\\n'\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/octet-stream')\n"
+            "            self.send_header('Content-Disposition', 'attachment; filename=\"fixture.txt\"')\n"
+            "            self.send_header('Content-Length', str(len(body)))\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(body)\n"
+            "            return\n"
+            "        super().do_GET()\n"
+            "socketserver.TCPServer.allow_reuse_address = True\n"
+            "with socketserver.TCPServer(('127.0.0.1', int(sys.argv[1])), Handler) as httpd:\n"
+            "    httpd.serve_forever()\n"
         )
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}/"
         self.process = subprocess.Popen(
-            [sys.executable, "-m", "http.server", str(self.port), "--bind", "127.0.0.1"],
+            [sys.executable, str(self.directory / "server.py"), str(self.port)],
             cwd=self.directory,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -242,7 +262,7 @@ def ax_find(pid, name, action, value=None, attempts=8):
             ' try\n'
             '  set r to (role of e) as text\n'
             ' end try\n'
-            ' if r is "AXButton" or r is "AXRadioButton" or r is "AXTab" or r is "AXMenuItem" or r is "AXCheckBox" then\n'
+            ' if r is "AXButton" or r is "AXRadioButton" or r is "AXTab" or r is "AXMenuItem" or r is "AXCheckBox" or r is "AXLink" then\n'
             f'  {action}\n'
             '  return "ok"\n'
             ' end if\n'
@@ -401,6 +421,12 @@ def main():
     parser.add_argument("--fresh", action="store_true", help="delete the support directory first")
     parser.add_argument("--log", type=Path, help="override the CRAB_RUST_LOG path")
     parser.add_argument(
+        "--download-fixture",
+        action="store_true",
+        help="press the fixture's download link (opt in: CEF link naming through "
+        "System Events is not reliable yet, so this step is not part of the default run)",
+    )
+    parser.add_argument(
         "--history-fixture",
         action="store_true",
         help="start a local page and launch at it, to verify history attribution",
@@ -450,6 +476,28 @@ def main():
                 "history: the settled page was recorded and attributed to its space's profile"
             )
 
+        if app.start_url and args.download_fixture:
+            ax_press(app.pid, "Download fixture")
+            downloads_file = app.support / "downloads.json"
+            deadline = time.time() + 15
+            while time.time() < deadline and not downloads_file.exists():
+                time.sleep(0.25)
+            require(downloads_file.exists(), "the download was not recorded")
+            rows = json.loads(downloads_file.read_text()).get("downloads", [])
+            require(
+                any("fixture" in row.get("fileName", "") for row in rows),
+                f"download record has no fixture row: {rows}",
+            )
+            personal = next(p for p in app.profiles() if p[0] == "Personal")
+            require(
+                any(
+                    row.get("profileID", {}).get("rawValue") == personal[2]
+                    for row in rows
+                ),
+                "the download was not attributed to its tab's profile",
+            )
+            steps.append("download: the finished transfer was recorded under its profile")
+
         if app.start_url:
             # The toolbar star is the visible bookmark affordance and must agree
             # with the store: save, then verify the Library lists it, then remove.
@@ -475,6 +523,9 @@ def main():
         )
         ax_press(app.pid, "Bookmarks")
         ax_wait(app.pid, "Open Profile history fixture")
+        if (app.support / "downloads.json").exists():
+            ax_press(app.pid, "Downloads")
+            ax_wait(app.pid, "Open fixture.txt")
         evidence.append(str(app.screenshot("library.png")))
         ax_press(app.pid, "Close library")
         require(
