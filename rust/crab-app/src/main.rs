@@ -7,6 +7,7 @@ mod config;
 mod dialogs;
 mod find_ui;
 mod harbour;
+mod icons;
 mod library;
 mod lifecycle;
 mod native_flows;
@@ -1085,13 +1086,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(text("Crab").font(type_::TITLE).color(p.text))
         .child(el().h(0.0).grow(1.0))
         .child(
-            ui::NavItem::new("Close")
-                .enabled(!state.close_flow.window_closing())
-                .width(32.0)
-                .build()
-                .px(0.0)
-                .key("rust-close")
-                .on_press_tx(request_close),
+            rune_kit::IconButton::new(&icons::CLOSE)
+                .variant(rune_kit::IconButtonVariant::GhostMuted)
+                .control_size(rune_kit::ControlSize::Regular)
+                .label("Close")
+                .disabled(state.close_flow.window_closing())
+                .on_press_tx(request_close)
+                .build(harbour::kit())
+                .key("rust-close"),
         )
         .child(el().h(6.0));
     let tabs = state
@@ -1117,38 +1119,66 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             if needs_response {
                 label.push_str(" · Needs response");
             }
-            el().key(format!("rust-tab-{}", item.as_str()))
+            let active = tab.is_active;
+            let letter = title
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "•".into());
+            row()
+                .key(format!("rust-tab-{}", item.as_str()))
                 .role("tab")
                 .label(label.clone())
                 .focusable(true)
-                .focus_selected(tab.is_active)
+                .focus_selected(active)
                 .disabled(auth_flows::review_open(state))
                 .w_full()
                 .h(34.0)
-                .border(1.0, p.line)
+                .gap(8.0)
+                .px(8.0)
                 .radius(5.0)
-                .fill(if tab.is_active { p.selected } else { p.control })
+                .fill(if active {
+                    p.blue
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(p.hover)
+                .press(p.pressed)
                 .on_press_tx(move |state: &mut State, tx| select_tab(state, item.clone(), tx))
                 .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(
-                            text(title)
-                                .w(0.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .single_line()
-                                .truncate()
-                                .color(if tab.is_active { p.focus } else { p.text }),
-                        )
-                        .child(if tab.is_pinned {
-                            text("Pinned").color(p.secondary)
+                    el().w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(if active {
+                            rune::Color::WHITE.alpha(0.2)
                         } else {
-                            text("")
-                        }),
+                            p.rail
+                        })
+                        .child(text(letter).color(if active {
+                            rune::Color::WHITE
+                        } else {
+                            p.secondary
+                        })),
                 )
+                .child(
+                    text(title)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .single_line()
+                        .truncate()
+                        .color(if active { rune::Color::WHITE } else { p.text }),
+                )
+                .child(if tab.is_pinned {
+                    text("Pinned").color(if active {
+                        rune::Color::WHITE.alpha(0.8)
+                    } else {
+                        p.secondary
+                    })
+                } else {
+                    el().h(0.0)
+                })
         });
     let context = col()
         .key("rust-context")
@@ -1187,7 +1217,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(if organization::is_open(state) {
             el().h(0.0)
         } else {
-            ui::NavItem::new("+  New tab")
+            ui::NavItem::new("New tab")
+                .icon(&icons::PLUS)
                 .enabled(!state.close_flow.window_closing() && !auth_flows::review_open(state))
                 .width(140.0)
                 .build()
@@ -1197,6 +1228,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             el().h(0.0)
         } else {
             ui::NavItem::new("Close tab")
+                .icon(&icons::CLOSE)
                 .enabled(state.close_flow.idle() && !auth_flows::review_open(state))
                 .width(140.0)
                 .build()
@@ -1207,6 +1239,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 el().h(0.0)
             } else {
                 ui::NavItem::new("Library")
+                    .icon(&icons::BOOK)
                     .enabled(!auth_flows::review_open(state))
                     .width(140.0)
                     .build()
@@ -1219,6 +1252,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             el().h(0.0)
         } else {
             ui::NavItem::new("Organize tab")
+                .icon(&icons::DOC)
                 .enabled(organization::can_open(state))
                 .width(140.0)
                 .build()
@@ -1251,51 +1285,81 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .min_w(0.0);
     let toolbar = ui::Toolbar::new()
         .child(
-            button("rust-back", "Back", 52.0, state.can_back && available).on_press(
-                |s: &mut State| {
+            rune_kit::IconButton::new(&icons::CHEVRON_LEFT)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Regular)
+                .label("Back")
+                .disabled(!(state.can_back && available))
+                .on_press(|s: &mut State| {
                     if let (Some(id), Some(runtime)) =
                         (s.active_browser(), s.engine.borrow_mut().as_mut())
                     {
                         let _ = runtime.back(id);
                     }
-                },
-            ),
+                })
+                .build(harbour::kit())
+                .key("rust-back"),
         )
         .child(
-            button(
-                "rust-forward",
-                "Forward",
-                70.0,
-                state.can_forward && available,
-            )
-            .on_press(|s: &mut State| {
-                if let (Some(id), Some(runtime)) =
-                    (s.active_browser(), s.engine.borrow_mut().as_mut())
-                {
-                    let _ = runtime.forward(id);
-                }
-            }),
+            rune_kit::IconButton::new(&icons::CHEVRON_RIGHT)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Regular)
+                .label("Forward")
+                .disabled(!(state.can_forward && available))
+                .on_press(|s: &mut State| {
+                    if let (Some(id), Some(runtime)) =
+                        (s.active_browser(), s.engine.borrow_mut().as_mut())
+                    {
+                        let _ = runtime.forward(id);
+                    }
+                })
+                .build(harbour::kit())
+                .key("rust-forward"),
         )
         .child(
-            button("rust-reload", "Reload", 62.0, available).on_press(|s: &mut State| {
-                if let (Some(id), Some(runtime)) =
-                    (s.active_browser(), s.engine.borrow_mut().as_mut())
-                {
-                    let _ = runtime.reload(id);
-                }
-            }),
+            rune_kit::IconButton::new(&icons::RELOAD)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Regular)
+                .label("Reload")
+                .disabled(!available)
+                .on_press(|s: &mut State| {
+                    if let (Some(id), Some(runtime)) =
+                        (s.active_browser(), s.engine.borrow_mut().as_mut())
+                    {
+                        let _ = runtime.reload(id);
+                    }
+                })
+                .build(harbour::kit())
+                .key("rust-reload"),
         )
         .child(address)
         .child({
             let page = state.document.current_url(&state.window);
             let bookmarked = page.is_some_and(|url| state.bookmarks.contains(url));
             let bookmarkable = page.is_some_and(Bookmarks::is_bookmarkable);
-            let label = if bookmarked { "★ Saved" } else { "☆ Save" };
-            button("rust-bookmark", label, 78.0, available && bookmarkable)
-                .role("button")
+            rune_kit::IconButton::new(&icons::STAR)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Regular)
+                .label(if bookmarked {
+                    "Remove bookmark"
+                } else {
+                    "Save bookmark"
+                })
+                .disabled(!(available && bookmarkable))
                 .on_press_tx(|state: &mut State, _tx| toggle_bookmark(state))
+                .build(harbour::kit())
+                .key("rust-bookmark")
         })
-        .child(button("rust-snip", "⌁  Snip", 78.0, false))
+        .child(
+            ui::Button::new("Snip")
+                .icon(&icons::CLAW)
+                .variant(ui::ButtonVariant::Ghost)
+                .size(ui::ButtonSize::Xs)
+                .enabled(false)
+                .width(70.0)
+                .build()
+                .key("rust-snip"),
+        )
         .build()
         .key("rust-toolbar")
         .min_w(0.0);
@@ -1331,7 +1395,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(omnibox::view(state))
         .child(find_ui::view(state))
         .child(library::view(state))
-        .child(
+        .child(if status == "Ready" {
+            el().h(0.0)
+        } else {
             row()
                 .key("rust-status")
                 .h(26.0)
@@ -1353,8 +1419,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                         } else {
                             p.secondary
                         }),
-                ),
-        )
+                )
+        })
         .child(
             el().key("rust-native-page")
                 .w_full()
@@ -1385,42 +1451,105 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .build(harbour::kit())
         .key("rust-draft")
         .h(104.0);
+    let connected = state.agent_clients > 0;
+    let chat_label = if connected {
+        "Connected"
+    } else if state.agent.is_some() {
+        "Ready"
+    } else {
+        "No agent"
+    };
     let chat = col()
         .key("rust-chat")
         .w(296.0)
         .min_w(296.0)
         .h_full()
-        .padding(12.0)
-        .gap(10.0)
+        .gap(0.0)
         .fill(p.page)
         .child(
             row()
                 .w_full()
-                .gap(6.0)
+                .h(42.0)
+                .px(12.0)
+                .gap(7.0)
                 .center_y()
                 .child(text("Codex").font(type_::TITLE).color(p.text))
-                .child(text("·").color(p.secondary))
-                .child(text(agent::status(state)).role("status").color(p.secondary)),
+                .child(el().w(6.0).h(6.0).radius(3.0).fill(if connected {
+                    harbour::kit().c.success.fg
+                } else {
+                    p.line
+                }))
+                .child(
+                    text(chat_label)
+                        .role("status")
+                        .label(agent::status(state))
+                        .color(p.secondary)
+                        .single_line()
+                        .truncate()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         )
         .child(el().h(1.0).w_full().fill(p.line))
-        .child(draft)
         .child(
-            ui::Button::new("Send")
-                .variant(ui::ButtonVariant::Default)
-                .size(ui::ButtonSize::Sm)
-                .enabled(false)
-                .width(80.0)
-                .build()
-                .key("rust-send"),
+            col()
+                .key("rust-thread")
+                .w_full()
+                .h(0.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(12.0)
+                .gap(10.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    ui::Empty::new(if connected {
+                        "No messages yet"
+                    } else {
+                        "No agent connected"
+                    })
+                    .description(if connected {
+                        "Messages with Codex appear here."
+                    } else {
+                        "Connect an agent to ask about this page."
+                    })
+                    .build(),
+                ),
         )
-        .child(auth_flows::panel(state))
-        .child(native_flows::panel(state))
+        .child(el().h(1.0).w_full().fill(p.line))
         .child(
-            if native_flows::review_open(state) || auth_flows::review_open(state) {
-                el().h(0.0)
-            } else {
-                dialogs::panel(state)
-            },
+            col()
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .child(draft)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().w(0.0).grow(1.0))
+                        .child(
+                            rune_kit::IconButton::new(&icons::SEND)
+                                .variant(rune_kit::IconButtonVariant::Submit)
+                                .control_size(rune_kit::ControlSize::Large)
+                                .label("Send")
+                                .disabled(true)
+                                .build(harbour::kit())
+                                .key("rust-send"),
+                        ),
+                )
+                .child(auth_flows::panel(state))
+                .child(native_flows::panel(state))
+                .child(
+                    if native_flows::review_open(state) || auth_flows::review_open(state) {
+                        el().h(0.0)
+                    } else {
+                        dialogs::panel(state)
+                    },
+                ),
         );
     row()
         .key("rust-harbour")

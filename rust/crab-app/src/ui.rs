@@ -51,6 +51,7 @@ pub struct Button {
     size: ButtonSize,
     enabled: bool,
     pending: bool,
+    icon: Option<&'static rune::Icon>,
     width: Option<f32>,
 }
 
@@ -62,8 +63,14 @@ impl Button {
             size: ButtonSize::Default,
             enabled: true,
             pending: false,
+            icon: None,
             width: None,
         }
+    }
+
+    pub fn icon(mut self, icon: &'static rune::Icon) -> Button {
+        self.icon = Some(icon);
+        self
     }
 
     pub fn variant(mut self, variant: ButtonVariant) -> Button {
@@ -102,6 +109,9 @@ impl Button {
             ButtonVariant::Destructive | ButtonVariant::DestructiveOutline => KitVariant::Danger,
         };
         let mut button = KitButton::new(self.label.clone()).variant(variant);
+        if let Some(icon) = self.icon {
+            button = button.icon(icon);
+        }
         // CHS's heights are 24 / 28 / 32 / 36 / 44. The kit's deprecated Legacy names are exactly
         // that scale (Small 24, Normal 28, Large 32); using them keeps the two kits identical here.
         #[allow(deprecated)]
@@ -408,6 +418,7 @@ pub struct NavItem {
     label: String,
     selected: bool,
     enabled: bool,
+    icon: Option<&'static rune::Icon>,
     width: Option<f32>,
 }
 
@@ -417,8 +428,14 @@ impl NavItem {
             label: label.into(),
             selected: false,
             enabled: true,
+            icon: None,
             width: None,
         }
+    }
+
+    pub fn icon(mut self, icon: &'static rune::Icon) -> NavItem {
+        self.icon = Some(icon);
+        self
     }
 
     #[allow(dead_code)]
@@ -439,26 +456,46 @@ impl NavItem {
 
     pub fn build(self) -> El {
         let k = harbour::kit();
-        let label = self.label.clone();
         let ink = if self.selected {
             k.c.text_accent
         } else {
             k.c.text_muted
         };
-        let mut e = KitButton::new(self.label)
-            .variant(KitVariant::GhostMuted)
-            .control_size(ControlSize::Large)
-            .disabled(!self.enabled)
-            .label_with(move |font, _| text(label).font(font).color(ink).w_full())
-            .build(k);
-        if self.selected {
-            e = e.fill(k.c.layer_03);
+        let mut e = row()
+            .role("button")
+            .label(self.label.clone())
+            .focusable(self.enabled)
+            .focus_ring(2.0, 2.0, k.c.border_focus)
+            .h(32.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .justify_start()
+            .radius(5.0)
+            .fill(if self.selected {
+                k.c.layer_03
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .disabled(!self.enabled);
+        if let Some(icon) = self.icon {
+            e = e.child(rune::icon(icon, 15.0).color(ink).a11y_hidden());
         }
-        e = e.h(32.0);
-        if let Some(width) = self.width {
-            e = e.w(width);
+        e = e.child(
+            text(self.label)
+                .color(ink)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .single_line()
+                .truncate(),
+        );
+        match self.width {
+            Some(width) => e.w(width),
+            None => e.w_full(),
         }
-        e
     }
 }
 
