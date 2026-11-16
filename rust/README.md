@@ -101,9 +101,9 @@ them; live Swift execution is not required for Rust checks.
 
 ## Recorded acceptance
 
-The current review preview is `dist/CrabScape-Profiles-P14.app` (display name
-"CrabScape Profiles", executable `crabscape-profiles`) with
-[dist receipt](../dist/CrabScape-Profiles-P14-validation.json). V29 remains the
+The current review preview is `dist/CrabScape-Library-P15.app` (display name
+"CrabScape Library", executable `crabscape-library`) with
+[dist receipt](../dist/CrabScape-Library-P15-validation.json). V29 remains the
 prior accepted Harbour preview for comparison.
 
 [Profile-slice acceptance](../spike/rune-cef/profile-slice-validation.json) records

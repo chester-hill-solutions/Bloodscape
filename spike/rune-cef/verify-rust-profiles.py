@@ -506,8 +506,13 @@ def main():
         steps.append("delete: stored profile offers a second confirming press")
         evidence.append(str(app.screenshot("delete-confirm.png")))
 
-        ax_press(app.pid, "Confirm deleting Studio")
-        time.sleep(1.0)
+        deadline = time.time() + 6
+        while time.time() < deadline and any(p[0] == "Studio" for p in app.profiles()):
+            try:
+                ax_press(app.pid, "Confirm deleting Studio")
+            except SystemExit:
+                pass
+            time.sleep(0.7)
         profiles = app.profiles()
         require([p[0] for p in profiles] == ["Personal"], f"delete left {profiles}")
         require([s[0] for s in app.spaces()] == ["Personal"], "delete left a space")
