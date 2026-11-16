@@ -16,6 +16,7 @@ const LIST_HEIGHT: f32 = 208.0;
 enum Tab {
     History,
     Bookmarks,
+    Downloads,
 }
 
 pub(super) struct LibraryState {
@@ -152,6 +153,21 @@ fn rows(state: &State, profile: &EngineProfileID) -> Vec<Row> {
                 url: bookmark.url.clone(),
             })
             .collect(),
+        Tab::Downloads => state
+            .downloads
+            .search_in_profile(profile, query, 50)
+            .into_iter()
+            .map(|download| Row {
+                id: download.id.clone(),
+                title: download.display_name(),
+                detail: match download.state {
+                    crab_state::DownloadState::Completed => "Completed".to_owned(),
+                    crab_state::DownloadState::Failed => "Failed".to_owned(),
+                    crab_state::DownloadState::Canceled => "Cancelled".to_owned(),
+                },
+                url: String::new(),
+            })
+            .collect(),
     }
 }
 
@@ -168,6 +184,9 @@ fn remove_row(state: &mut State, row: &Row) {
         }
         Tab::Bookmarks => {
             state.bookmarks.remove_url(&row.url);
+        }
+        Tab::Downloads => {
+            state.downloads.remove_id(&row.id);
         }
     }
 }
@@ -203,24 +222,28 @@ pub(super) fn view(state: &State) -> El {
         .map(|profile| rows(state, profile))
         .unwrap_or_default();
 
-    let tabs = [("History", Tab::History), ("Bookmarks", Tab::Bookmarks)]
-        .into_iter()
-        .map(|(label, tab)| {
-            let selected = state.library.tab == tab;
-            el().key(format!("rust-library-tab-{label}"))
-                .role("tab")
-                .label(label)
-                .focusable(true)
-                .h(28.0)
-                .w(96.0)
-                .radius(4.0)
-                .fill(if selected { p.selected } else { p.control })
-                .on_press_tx(move |state: &mut State, _tx| {
-                    state.library.tab = tab;
-                    state.library.confirm_clear = false;
-                })
-                .child(text(label).color(if selected { p.focus } else { p.text }))
-        });
+    let tabs = [
+        ("History", Tab::History),
+        ("Bookmarks", Tab::Bookmarks),
+        ("Downloads", Tab::Downloads),
+    ]
+    .into_iter()
+    .map(|(label, tab)| {
+        let selected = state.library.tab == tab;
+        el().key(format!("rust-library-tab-{label}"))
+            .role("tab")
+            .label(label)
+            .focusable(true)
+            .h(28.0)
+            .w(96.0)
+            .radius(4.0)
+            .fill(if selected { p.selected } else { p.control })
+            .on_press_tx(move |state: &mut State, _tx| {
+                state.library.tab = tab;
+                state.library.confirm_clear = false;
+            })
+            .child(text(label).color(if selected { p.focus } else { p.text }))
+    });
 
     let mut list = col()
         .key("rust-library-list")
@@ -269,7 +292,9 @@ pub(super) fn view(state: &State) -> El {
                         .min_w(0.0)
                         .h(ROW_HEIGHT - 8.0)
                         .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                            open_url(state, url.clone(), tx);
+                            if !url.is_empty() {
+                                open_url(state, url.clone(), tx);
+                            }
                         })
                         .child(
                             col()

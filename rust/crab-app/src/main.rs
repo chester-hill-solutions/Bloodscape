@@ -18,8 +18,8 @@ use lifecycle::CloseFlow;
 
 use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, ProfileId, Rect};
 use crab_state::{
-    Bookmarks, BookmarksFileStore, EngineProfileID, History, HistoryFileStore, PaneID,
-    SidebarItemID, SpaceID, WindowID, WorkspaceDocument,
+    Bookmarks, BookmarksFileStore, Downloads, DownloadsFileStore, EngineProfileID, History,
+    HistoryFileStore, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument,
 };
 use rune::tok::type_;
 use rune::{
@@ -77,6 +77,7 @@ struct State {
     history: History,
     recorded_visits: BTreeMap<SidebarItemID, String>,
     bookmarks: Bookmarks,
+    downloads: Downloads,
     window: WindowID,
     space: SpaceID,
     next_id: u64,
@@ -136,6 +137,7 @@ impl State {
             history: History::default(),
             recorded_visits: BTreeMap::new(),
             bookmarks: Bookmarks::default(),
+            downloads: Downloads::default(),
             window,
             space,
             next_id: 6,
@@ -1497,6 +1499,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bookmarks_store = BookmarksFileStore::acquire(support.join("bookmarks.json"))
         .map_err(|error| error.to_string())?;
     persistence::attach_bookmarks(&mut startup_state, bookmarks_store)?;
+    let downloads_store = DownloadsFileStore::acquire(support.join("downloads.json"))
+        .map_err(|error| error.to_string())?;
+    persistence::attach_downloads(&mut startup_state, downloads_store)?;
     if let Some(agent_mode) = config.agent_mode {
         agent::configure(&mut startup_state, &support, agent_mode)?;
     }

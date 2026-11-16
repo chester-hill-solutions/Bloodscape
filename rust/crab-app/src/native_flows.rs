@@ -66,6 +66,9 @@ pub(super) struct NativeFlows {
     visible_profile: Option<crab_cef::runtime::ProfileSpec>,
     download_error: Option<String>,
     download_order: Vec<DownloadKey>,
+    /// Product ids for downloads seen in this process, keyed by the engine's
+    /// per-process identity so a re-observed terminal row updates in place.
+    download_ids: BTreeMap<(i32, u32), String>,
     confirmation: Option<Confirmation>,
     focus_index: usize,
     deferred_focus: Option<DeferredFocus>,
@@ -83,6 +86,7 @@ impl Default for NativeFlows {
             visible_profile: None,
             download_error: None,
             download_order: Vec::new(),
+            download_ids: BTreeMap::new(),
             confirmation: None,
             focus_index: 0,
             deferred_focus: None,
@@ -163,7 +167,59 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             .iter()
             .zip(&all_downloads)
             .any(|(old, new)| !download_snapshot_eq(old, new));
+    let seen = all_downloads.clone();
     state.native_flows.all_downloads = all_downloads;
+    // Terminal downloads belong to the profile of the tab that started them.
+    for snapshot in seen {
+        if !snapshot.phase.is_terminal() {
+            continue;
+        }
+        let Some((item, _)) = state
+            .browsers
+            .iter()
+            .find(|(_, browser)| browser.0 == snapshot.key.browser_id)
+        else {
+            continue;
+        };
+        let Ok(profile) = profiles::spec_for_item(state, item) else {
+            continue;
+        };
+        let id = state
+            .native_flows
+            .download_ids
+            .entry((snapshot.key.browser_id, snapshot.key.download_id))
+            .or_insert_with(|| {
+                format!(
+                    "dl_{}-{}",
+                    snapshot.key.browser_id, snapshot.key.download_id
+                )
+            })
+            .clone();
+        if state.downloads.entries().iter().any(|row| row.id == id) {
+            continue;
+        }
+        let download_state = match snapshot.phase {
+            DownloadPhase::Complete => crab_state::DownloadState::Completed,
+            DownloadPhase::Canceled => crab_state::DownloadState::Canceled,
+            DownloadPhase::Interrupted { .. } => crab_state::DownloadState::Failed,
+            _ => continue,
+        };
+        state.downloads.record(crab_state::Download {
+            id,
+            file_name: snapshot.name.clone(),
+            source_url: None,
+            destination: snapshot
+                .destination
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            received_bytes: snapshot.received_bytes.max(0) as u64,
+            total_bytes: snapshot.total_bytes.unwrap_or_default().max(0) as u64,
+            state: download_state,
+            started_at: super::seconds_since_2001(),
+            profile_id: Some(crab_state::EngineProfileID::new(profile.id.as_str())),
+            extra: serde_json::Map::new(),
+        });
+    }
     if profile_changed {
         state.native_flows.downloads.clear();
         state.native_flows.download_order.clear();

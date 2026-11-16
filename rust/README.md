@@ -69,7 +69,8 @@ own CEF request context; private profiles are in-memory and projected out of the
 saved workspace. Settled pages are recorded in `history.json` with the tab's
 own profile, the omnibox suggests only the current profile's visits, and `⌘D`
 saves or removes the active page in `bookmarks.json`, and the Library panel
-lists, searches, opens and removes history and bookmarks per profile. `--profiles` is accepted as a no-op for existing packaging
+lists, searches, opens and removes history, bookmarks and finished downloads per
+profile. `--profiles` is accepted as a no-op for existing packaging
 scripts; `--private-profiles` still opens a private space at launch. Agent mode
 is opt-in and its immutable session grant binds the exact dedicated Agent
 profile; personal/private page content is outside that grant. App-owned topology

@@ -2,8 +2,9 @@
 //! startup, and a failed flush prevents normal quit from losing edits.
 use super::*;
 use crab_state::{
-    Bookmarks, BookmarksFileStore, DEFAULT_BOOKMARK_LIMIT, DEFAULT_HISTORY_LIMIT, History,
-    HistoryFileStore, WorkspaceFileStore,
+    Bookmarks, BookmarksFileStore, DEFAULT_BOOKMARK_LIMIT, DEFAULT_DOWNLOAD_LIMIT,
+    DEFAULT_HISTORY_LIMIT, Downloads, DownloadsFileStore, History, HistoryFileStore,
+    WorkspaceFileStore,
 };
 use std::time::Instant;
 
@@ -19,6 +20,12 @@ struct BookmarksWriter {
     observed: String,
 }
 
+struct DownloadsWriter {
+    store: DownloadsFileStore,
+    saved: String,
+    observed: String,
+}
+
 pub(super) struct Persistence {
     store: WorkspaceFileStore,
     saved: String,
@@ -27,6 +34,7 @@ pub(super) struct Persistence {
     /// it never blocks the workspace save or a normal quit.
     history: Option<HistoryWriter>,
     bookmarks: Option<BookmarksWriter>,
+    downloads: Option<DownloadsWriter>,
     deadline: Option<Instant>,
     pub error: Option<String>,
 }
@@ -37,6 +45,34 @@ fn history_json(history: &History) -> Result<String, String> {
 
 fn bookmarks_json(bookmarks: &Bookmarks) -> Result<String, String> {
     serde_json::to_string(&bookmarks.to_value()).map_err(|error| error.to_string())
+}
+
+fn downloads_json(downloads: &Downloads) -> Result<String, String> {
+    serde_json::to_string(&downloads.to_value()).map_err(|error| error.to_string())
+}
+
+/// Loads the download record and gives it the same one-writer home.
+pub(super) fn attach_downloads(
+    state: &mut State,
+    mut store: DownloadsFileStore,
+) -> Result<(), String> {
+    let downloads = store
+        .load(DEFAULT_DOWNLOAD_LIMIT)
+        .map_err(|error| error.to_string())?;
+    if let Some(warning) = store.warning() {
+        eprintln!("RUST_DOWNLOADS_WARNING {warning}");
+    }
+    let saved = downloads_json(&downloads)?;
+    state.downloads = downloads;
+    let Some(persistence) = state.persistence.as_mut() else {
+        return Err("downloads must attach after the workspace writer".into());
+    };
+    persistence.downloads = Some(DownloadsWriter {
+        store,
+        observed: saved.clone(),
+        saved,
+    });
+    Ok(())
 }
 
 /// Loads saved pages and gives them the same one-writer home as the workspace.
@@ -169,6 +205,7 @@ pub(super) fn attach(
         saved,
         history: None,
         bookmarks: None,
+        downloads: None,
         deadline: None,
         error: None,
     });
@@ -235,6 +272,21 @@ pub(super) fn flush(state: &mut State) -> bool {
             }
         }
     }
+    if let Ok(current) = downloads_json(&state.downloads) {
+        if let Some(writer) = persistence.downloads.as_mut() {
+            if current != writer.saved {
+                match writer.store.save(&state.downloads) {
+                    Ok(()) => {
+                        writer.saved = current;
+                        eprintln!("RUST_DOWNLOADS_SAVED");
+                    }
+                    Err(error) => {
+                        eprintln!("RUST_DOWNLOADS_SAVE_FAILED {error}");
+                    }
+                }
+            }
+        }
+    }
     persistence.deadline = None;
     ok
 }
@@ -253,6 +305,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     };
     let history_current = history_json(&state.history).ok();
     let bookmarks_current = bookmarks_json(&state.bookmarks).ok();
+    let downloads_current = downloads_json(&state.downloads).ok();
     let workspace_changed = current != persistence.observed;
     let history_changed = history_current.as_deref().is_some_and(|current| {
         persistence
@@ -263,6 +316,12 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let bookmarks_changed = bookmarks_current.as_deref().is_some_and(|current| {
         persistence
             .bookmarks
+            .as_ref()
+            .is_some_and(|writer| writer.observed != current)
+    });
+    let downloads_changed = downloads_current.as_deref().is_some_and(|current| {
+        persistence
+            .downloads
             .as_ref()
             .is_some_and(|writer| writer.observed != current)
     });
@@ -283,8 +342,15 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             writer.observed = current.to_owned();
         }
     }
-    let changed = workspace_changed || history_changed || bookmarks_changed;
-    if history_changed || bookmarks_changed {
+    if downloads_changed {
+        if let (Some(writer), Some(current)) =
+            (persistence.downloads.as_mut(), downloads_current.as_deref())
+        {
+            writer.observed = current.to_owned();
+        }
+    }
+    let changed = workspace_changed || history_changed || bookmarks_changed || downloads_changed;
+    if history_changed || bookmarks_changed || downloads_changed {
         // These change rarely and are small; write them now instead of waiting
         // on a wake an idle window may never get. Workspace edits keep the
         // debounce below.
