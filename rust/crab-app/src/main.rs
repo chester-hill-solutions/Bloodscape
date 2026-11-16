@@ -1070,23 +1070,22 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .focusable(true)
             .disabled(!enabled)
             .center()
-            .size(width, 34.0)
+            .size(width, 32.0)
             .border(1.0, p.line)
-            .radius(5.0)
+            .radius(4.0)
             .fill(p.control)
             .child(text(label).color(p.text))
     };
     let rail = col()
         .key("rust-rail")
-        .w(56.0)
-        .min_w(56.0)
+        .w(44.0)
+        .min_w(44.0)
         .h_full()
         .gap(8.0)
         .padding(6.0)
         .fill(p.rail)
         .child(el().h(50.0))
         .child(text("Crab").font(type_::TITLE).color(p.text))
-        .child(text("Browse").color(p.blue))
         .child(el().h(0.0).grow(1.0))
         .child(
             button(
@@ -1155,8 +1154,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         });
     let context = col()
         .key("rust-context")
-        .w(164.0)
-        .min_w(164.0)
+        .w(154.0)
+        .min_w(154.0)
         .h_full()
         .padding(8.0)
         .gap(6.0)
@@ -1235,14 +1234,6 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .on_press_tx(organization::open)
         })
         .child(
-            text(persistence::status(state))
-                .key("rust-save-status")
-                .role("status")
-                .w_full()
-                .wrap()
-                .color(p.secondary),
-        )
-        .child(
             if state
                 .persistence
                 .as_ref()
@@ -1275,7 +1266,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .key("rust-toolbar")
         .w_full()
         .min_w(0.0)
-        .h(48.0)
+        .h(42.0)
         .gap(6.0)
         .center_y()
         .fill(p.control)
@@ -1396,8 +1387,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .on_edit(|s: &mut State| &mut s.draft);
     let chat = col()
         .key("rust-chat")
-        .w(288.0)
-        .min_w(288.0)
+        .w(296.0)
+        .min_w(296.0)
         .h_full()
         .padding(12.0)
         .gap(10.0)
