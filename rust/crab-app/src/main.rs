@@ -1393,13 +1393,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .padding(12.0)
         .gap(10.0)
         .fill(p.page)
-        .child(text("Codex").font(type_::TITLE).color(p.text))
-        .child(text(agent::status(state)).role("status").color(p.secondary))
         .child(
-            text("Your draft is kept for this session.")
+            row()
                 .w_full()
-                .wrap()
-                .color(p.secondary),
+                .gap(6.0)
+                .center_y()
+                .child(text("Codex").font(type_::TITLE).color(p.text))
+                .child(text("·").color(p.secondary))
+                .child(text(agent::status(state)).role("status").color(p.secondary)),
         )
         .child(el().h(1.0).w_full().fill(p.line))
         .child(draft)
