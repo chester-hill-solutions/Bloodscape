@@ -31,6 +31,9 @@ pub(super) fn configure(
             support,
             crab_agent::journey::own_tab_grant(profile, Transport::Stdio),
         )?,
+        AgentMode::Interaction => {
+            ReadEndpoint::start_interaction(support, interaction_grant(profile, Transport::Stdio))?
+        }
     });
     eprintln!(
         "RUST_AGENT_PROVIDER_READY journey={} interaction={}",

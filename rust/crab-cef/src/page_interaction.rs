@@ -128,13 +128,12 @@ pub(crate) fn validate_action_request(request: &PageActionRequest) -> bool {
         return false;
     }
     match &request.action {
-        PageAction::Click { handle, click_count } => {
-            valid_handle(handle) && (1..=2).contains(click_count)
-        }
+        PageAction::Click {
+            handle,
+            click_count,
+        } => valid_handle(handle) && (1..=2).contains(click_count),
         PageAction::Fill { handle, text } => {
-            valid_handle(handle)
-                && text.len() <= MAX_ACTION_TEXT_BYTES
-                && !text.contains('\0')
+            valid_handle(handle) && text.len() <= MAX_ACTION_TEXT_BYTES && !text.contains('\0')
         }
     }
 }
@@ -142,7 +141,9 @@ pub(crate) fn validate_action_request(request: &PageActionRequest) -> bool {
 fn valid_handle(handle: &str) -> bool {
     handle.len() <= 128
         && handle.starts_with("eh_")
-        && handle.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && handle
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 pub(crate) fn handles_script(nonce: &str, max_handles: usize, scope: Option<&str>) -> String {
@@ -241,7 +242,11 @@ pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
 pub(crate) fn parse_handles_report(message: &str, nonce: &str) -> Option<ParsedHandles> {
     let prefix = format!("{HANDLES_SENTINEL}{nonce}:");
     let value = parse_json_report(message, &prefix)?;
-    if value.get("invalid_selector").and_then(serde_json::Value::as_bool) == Some(true) {
+    if value
+        .get("invalid_selector")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
         return Some(ParsedHandles {
             elements: Vec::new(),
             is_truncated: false,
@@ -268,11 +273,18 @@ pub(crate) fn parse_box_report(message: &str, nonce: &str) -> Option<ParsedBox> 
     let prefix = format!("{BOX_SENTINEL}{nonce}:");
     let value = parse_json_report(message, &prefix)?;
     let found = value.get("found")?.as_bool()?;
-    let element = if found { Some(parse_element(&value)?) } else { None };
+    let element = if found {
+        Some(parse_element(&value)?)
+    } else {
+        None
+    };
     Some(ParsedBox {
         found,
         element,
-        mutation_gen: value.get("mutation_gen").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        mutation_gen: value
+            .get("mutation_gen")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
     })
 }
 
@@ -281,11 +293,16 @@ pub(crate) fn parse_diff_report(message: &str, nonce: &str) -> Option<PageAction
     let value = parse_value(message, &prefix)?;
     let parse_rows = |key: &str| -> Option<Vec<PageActionDiffEntry>> {
         let rows = value.get(key)?.as_array()?;
-        rows.iter().take(20).map(|row| Some(PageActionDiffEntry {
-            handle: capped(row.get("handle")?.as_str()?, 128),
-            role: capped(row.get("role")?.as_str()?, 80),
-            name: capped(row.get("name")?.as_str()?, 120),
-        })).collect()
+        rows.iter()
+            .take(20)
+            .map(|row| {
+                Some(PageActionDiffEntry {
+                    handle: capped(row.get("handle")?.as_str()?, 128),
+                    role: capped(row.get("role")?.as_str()?, 80),
+                    name: capped(row.get("name")?.as_str()?, 120),
+                })
+            })
+            .collect()
     };
     let added = parse_rows("added")?;
     let removed = parse_rows("removed")?;
@@ -310,7 +327,9 @@ fn parse_json_report(message: &str, prefix: &str) -> Option<serde_json::Value> {
 
 fn parse_value(message: &str, prefix: &str) -> Option<serde_json::Value> {
     let body = message.strip_prefix(prefix)?;
-    if body.len() > MAX_REPORT_BYTES { return None; }
+    if body.len() > MAX_REPORT_BYTES {
+        return None;
+    }
     serde_json::from_str(body).ok()
 }
 
@@ -335,7 +354,9 @@ fn optional_string(value: &serde_json::Value, key: &str, max: usize) -> Option<O
 
 fn parse_element(value: &serde_json::Value) -> Option<ElementHandle> {
     let handle = value.get("handle")?.as_str()?;
-    if !valid_handle(handle) { return None; }
+    if !valid_handle(handle) {
+        return None;
+    }
     Some(ElementHandle {
         handle: handle.to_owned(),
         role: capped(value.get("role")?.as_str()?, 80),
@@ -395,11 +416,17 @@ mod tests {
             expected_document_version: 2,
             timeout: Duration::from_secs(2),
             include_diff: false,
-            action: PageAction::Fill { handle: "eh_abcd_1".into(), text: "café 🦀".into() },
+            action: PageAction::Fill {
+                handle: "eh_abcd_1".into(),
+                text: "café 🦀".into(),
+            },
         };
         assert!(validate_action_request(&action));
         let mut unsafe_action = action;
-        unsafe_action.action = PageAction::Fill { handle: "eh_1';alert(1)//".into(), text: "x".into() };
+        unsafe_action.action = PageAction::Fill {
+            handle: "eh_1';alert(1)//".into(),
+            text: "x".into(),
+        };
         assert!(!validate_action_request(&unsafe_action));
     }
 
@@ -409,8 +436,18 @@ mod tests {
         let script = handles_script("n1", 12, Some(scope));
         assert!(script.contains("__crab_element_handles__n1:"));
         assert!(!script.contains(scope));
-        let action = resolve_handle_script("n2", "eh_x_1\\\";alert(1)//");
-        assert!(!action.contains("alert(1)"));
+        let handle = "eh_x_1\";alert(1)//";
+        let action = resolve_handle_script("n2", handle);
+        let expected = format!("wanted={}", serde_json::to_string(handle).unwrap());
+        assert!(
+            action.contains(&expected),
+            "handle must enter the script as a JSON string"
+        );
+        assert!(
+            !action.contains(&format!("wanted={handle}")),
+            "handle must never be interpolated bare"
+        );
+
         assert!(action.contains("setTimeout"));
         assert!(action.contains("elementFromPoint"));
     }
@@ -421,6 +458,10 @@ mod tests {
         let message = format!("{HANDLES_SENTINEL}right:{body}");
         assert!(parse_handles_report(&message, "wrong").is_none());
         assert!(parse_handles_report(&format!("{HANDLES_SENTINEL}n:{body}"), "n").is_some());
-        assert!(parse_json_report(&format!("{HANDLES_SENTINEL}n:{}", "x".repeat(MAX_REPORT_BYTES + 1)), &format!("{HANDLES_SENTINEL}n:")).is_none());
+        assert!(parse_json_report(
+            &format!("{HANDLES_SENTINEL}n:{}", "x".repeat(MAX_REPORT_BYTES + 1)),
+            &format!("{HANDLES_SENTINEL}n:")
+        )
+        .is_none());
     }
 }

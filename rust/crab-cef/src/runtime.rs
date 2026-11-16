@@ -16,13 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cef150;
-use crate::page_text;
-pub use crate::page_text::{PageTextRequest, PageTextRequestId, PageTextResult, PageTextStatus};
 pub use crate::page_interaction::{
     ElementHandle, ElementHandlesRequest, ElementHandlesRequestId, ElementHandlesResult,
     PageAction, PageActionDiff, PageActionDiffEntry, PageActionRequest, PageActionRequestId,
     PageActionResult,
 };
+use crate::page_text;
+pub use crate::page_text::{PageTextRequest, PageTextRequestId, PageTextResult, PageTextStatus};
 #[path = "runtime_interaction.rs"]
 mod runtime_interaction;
 use objc2::rc::Retained;
@@ -580,6 +580,8 @@ pub enum CefError {
     PageActionBrowserClosed(PageActionRequestId),
     MalformedPageActionReport(PageActionRequestId),
     PageActionNotActionable(PageActionRequestId),
+    /// Another page action is already running in this browser.
+    PageActionBusy(BrowserId),
     UnknownPageTextRequest(PageTextRequestId),
     PageTextTimedOut(PageTextRequestId),
     PageDocumentChanged(PageTextRequestId),
@@ -682,22 +684,59 @@ impl std::fmt::Display for CefError {
                 key.download_id, key.browser_id
             ),
             Self::InvalidPageTextRequest => f.write_str("page text request is outside its bounds"),
-            Self::InvalidElementHandlesRequest => f.write_str("element handle request is outside its bounds"),
+            Self::InvalidElementHandlesRequest => {
+                f.write_str("element handle request is outside its bounds")
+            }
             Self::InvalidPageActionRequest => f.write_str("page action is outside its bounds"),
-            Self::InvalidElementSelector(id) => write!(f, "element handles request {} has an invalid selector", id.0),
-            Self::UnknownElementHandlesRequest(id) => write!(f, "unknown element handles request {}", id.0),
-            Self::ElementHandlesTimedOut(id) => write!(f, "element handles request {} timed out", id.0),
-            Self::ElementHandlesCancelled(id) => write!(f, "element handles request {} was cancelled", id.0),
-            Self::ElementHandlesDocumentChanged(id) => write!(f, "page document changed during element handles request {}", id.0),
-            Self::ElementHandlesBrowserClosed(id) => write!(f, "browser closed during element handles request {}", id.0),
-            Self::MalformedElementHandlesReport(id) => write!(f, "element handles report {} was malformed or exceeded its bound", id.0),
+            Self::InvalidElementSelector(id) => write!(
+                f,
+                "element handles request {} has an invalid selector",
+                id.0
+            ),
+            Self::UnknownElementHandlesRequest(id) => {
+                write!(f, "unknown element handles request {}", id.0)
+            }
+            Self::ElementHandlesTimedOut(id) => {
+                write!(f, "element handles request {} timed out", id.0)
+            }
+            Self::ElementHandlesCancelled(id) => {
+                write!(f, "element handles request {} was cancelled", id.0)
+            }
+            Self::ElementHandlesDocumentChanged(id) => write!(
+                f,
+                "page document changed during element handles request {}",
+                id.0
+            ),
+            Self::ElementHandlesBrowserClosed(id) => {
+                write!(f, "browser closed during element handles request {}", id.0)
+            }
+            Self::MalformedElementHandlesReport(id) => write!(
+                f,
+                "element handles report {} was malformed or exceeded its bound",
+                id.0
+            ),
             Self::UnknownPageAction(id) => write!(f, "unknown page action {}", id.0),
             Self::PageActionTimedOut(id) => write!(f, "page action {} timed out", id.0),
             Self::PageActionCancelled(id) => write!(f, "page action {} was cancelled", id.0),
-            Self::PageActionDocumentChanged(id) => write!(f, "page document changed during action {}", id.0),
+            Self::PageActionDocumentChanged(id) => {
+                write!(f, "page document changed during action {}", id.0)
+            }
             Self::PageActionBrowserClosed(id) => write!(f, "browser closed during action {}", id.0),
-            Self::MalformedPageActionReport(id) => write!(f, "page action report {} was malformed or exceeded its bound", id.0),
-            Self::PageActionNotActionable(id) => write!(f, "page action target {} is not actionable", id.0),
+            Self::MalformedPageActionReport(id) => write!(
+                f,
+                "page action report {} was malformed or exceeded its bound",
+                id.0
+            ),
+            Self::PageActionNotActionable(id) => {
+                write!(f, "page action target {} is not actionable", id.0)
+            }
+            Self::PageActionBusy(browser) => {
+                write!(
+                    f,
+                    "browser {} already has a page action in flight",
+                    browser.0
+                )
+            }
             Self::UnknownPageTextRequest(id) => write!(f, "unknown page text request {}", id.0),
             Self::PageTextTimedOut(id) => write!(f, "page text request {} timed out", id.0),
             Self::PageDocumentChanged(id) => {
@@ -3044,12 +3083,7 @@ unsafe extern "C" fn on_console_message(
     let Some(id) = browser_id(browser.as_ptr()) else {
         return 0;
     };
-    if runtime_interaction::on_console_message(
-        &owner.shared,
-        browser.as_ptr(),
-        id,
-        message_ptr,
-    ) {
+    if runtime_interaction::on_console_message(&owner.shared, browser.as_ptr(), id, message_ptr) {
         return 1;
     }
     if !page_text::has_report_sentinel_utf16(message_ptr) {
@@ -5304,13 +5338,38 @@ impl CefRuntime {
     }
 
     /// Cancel one pending element report. Any late renderer report is ignored.
-    pub fn cancel_element_handles(
-        &mut self,
-        id: ElementHandlesRequestId,
-    ) -> Result<(), CefError> {
+    pub fn cancel_element_handles(&mut self, id: ElementHandlesRequestId) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
         runtime_interaction::cancel_handles(&core.shared, id)
+    }
+
+    /// Start one bounded page action (trusted click or fill) in an owned tab.
+    pub fn begin_page_action(
+        &mut self,
+        request: PageActionRequest,
+    ) -> Result<PageActionRequestId, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::begin_action(core, request)
+    }
+
+    /// Return a completed page action, or `None` while CEF/renderer is working.
+    pub fn poll_page_action(
+        &mut self,
+        id: PageActionRequestId,
+    ) -> Result<Option<PageActionResult>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::expire(&core.shared, Instant::now());
+        runtime_interaction::poll_action(core, id)
+    }
+
+    /// Cancel one pending page action. A late renderer report is ignored.
+    pub fn cancel_page_action(&mut self, id: PageActionRequestId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::cancel_action(core, id)
     }
 
     pub fn start_find(
@@ -7118,6 +7177,7 @@ mod tests {
         CALLBACKS.continued.store(0, Ordering::SeqCst);
         CALLBACKS.last_success.store(false, Ordering::SeqCst);
         let shared = RuntimeShared {
+            interaction: Default::default(),
             snapshots: Mutex::new(std::collections::HashMap::new()),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),
@@ -7241,6 +7301,7 @@ mod tests {
     fn transferred_ref_does_not_consume_runtime_owned_root() {
         unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
         let shared = Arc::new(RuntimeShared {
+            interaction: Default::default(),
             snapshots: Mutex::new(std::collections::HashMap::new()),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),
@@ -7280,6 +7341,7 @@ mod tests {
     fn do_close_readiness_persists_until_before_close_and_deduplicates_views() {
         unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
         let shared = RuntimeShared {
+            interaction: Default::default(),
             snapshots: Mutex::new(std::collections::HashMap::new()),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),

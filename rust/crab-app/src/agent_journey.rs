@@ -9,15 +9,18 @@ use crab_agent::{
 use crab_cef::{
     page_text::{PageTextRequest, PageTextRequestId, PageTextStatus},
     runtime::{
-        CefError, ElementHandlesRequest, ElementHandlesRequestId, PageAction, PageActionRequest,
-        PageActionDiff, PageActionRequestId,
+        CefError, ElementHandlesRequest, ElementHandlesRequestId, PageAction, PageActionDiff,
+        PageActionRequest, PageActionRequestId,
     },
 };
 use crab_protocol::{
     grant::Capability,
-    tool::{PageChange, PageChangeCounts, PageChangeEntry, ToolCallOutcome, ToolProvenance, ToolResult, Verification},
+    tool::{
+        PageChange, PageChangeCounts, PageChangeEntry, ToolCallOutcome, ToolProvenance, ToolResult,
+        Verification,
+    },
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Instant};
 
 const TOOLS: &[&str] = &[
@@ -205,7 +208,9 @@ impl JourneyProvider<'_> {
     }
 
     fn cancel_native(&mut self, pending: &Pending) {
-        let Some(runtime) = self.state.engine.borrow_mut().as_mut() else {
+        let engine = self.state.engine.clone();
+        let mut slot = engine.borrow_mut();
+        let Some(runtime) = slot.as_mut() else {
             return;
         };
         match pending {
@@ -230,7 +235,10 @@ impl JourneyProvider<'_> {
     ) -> Result<(), ProviderError> {
         let (_, current_browser) = self.owned(call, item.as_str(), false)?;
         if current_browser != browser {
-            return Err(failed("state_unavailable", "The tab's browser changed during the operation."));
+            return Err(failed(
+                "state_unavailable",
+                "The tab's browser changed during the operation.",
+            ));
         }
         let slot = self.state.engine.borrow();
         let runtime = slot
@@ -238,11 +246,17 @@ impl JourneyProvider<'_> {
             .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?;
         let profile = runtime.browser_profile(browser).map_err(native_error)?;
         if profile.id.as_str() != call.grant.profile_id.raw_value {
-            return Err(failed("foreign_item", "The browser profile changed during the operation."));
+            return Err(failed(
+                "foreign_item",
+                "The browser profile changed during the operation.",
+            ));
         }
         let snapshot = runtime.browser_state(browser).map_err(native_error)?;
         if snapshot.closed {
-            return Err(failed("no_such_tab", "The tab closed during the operation."));
+            return Err(failed(
+                "no_such_tab",
+                "The tab closed during the operation.",
+            ));
         }
         Ok(())
     }
@@ -515,14 +529,7 @@ impl JourneyProvider<'_> {
                 handle,
                 click_count,
                 diff,
-            } => self.begin_page_action(
-                call,
-                tab_id,
-                handle,
-                None,
-                click_count,
-                diff,
-            ),
+            } => self.begin_page_action(call, tab_id, handle, None, click_count, diff),
             InteractionRequest::Fill {
                 tab_id,
                 handle,
@@ -552,7 +559,10 @@ impl JourneyProvider<'_> {
         let tool = if fill_text.is_some() { "fill" } else { "click" };
         let action = match fill_text {
             Some(text) => PageAction::Fill { handle, text },
-            None => PageAction::Click { handle, click_count },
+            None => PageAction::Click {
+                handle,
+                click_count,
+            },
         };
         let native = self
             .state
@@ -651,7 +661,10 @@ impl BrowserProvider for JourneyProvider<'_> {
             self.cancel_native(&pending);
             let is_action = matches!(&pending, Pending::PageAction { .. });
             return Some(Err(if is_action {
-                failed("outcome_unknown", "The page action may have completed before its tab or grant changed. Inspect the current page before retrying.")
+                failed(
+                    "outcome_unknown",
+                    "The page action may have completed before its tab or grant changed. Inspect the current page before retrying.",
+                )
             } else {
                 error
             }));
@@ -803,39 +816,48 @@ impl BrowserProvider for JourneyProvider<'_> {
                         if let Err(error) = self.pending_target(call, &item, browser) {
                             return Some(Err(error));
                         }
-                        let zoom_factor = current.zoom_factor;
+                        let Some(zoom_factor) = current.zoom_factor else {
+                            return Some(Err(failed(
+                                "state_unavailable",
+                                "The browser zoom transform is unavailable; coordinates were withheld.",
+                            )));
+                        };
                         if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
                             return Some(Err(failed(
                                 "state_unavailable",
                                 "The browser zoom transform is unavailable; coordinates were withheld.",
                             )));
                         }
-                        let elements = result.elements.into_iter().map(|element| {
-                            let rect = element.box_css;
-                            json!({
-                                "handle": element.handle,
-                                "role": element.role,
-                                "text": element.text,
-                                "box": {
-                                    "x": rect.x * zoom_factor,
-                                    "y": rect.y * zoom_factor,
-                                    "width": rect.width * zoom_factor,
-                                    "height": rect.height * zoom_factor,
-                                },
-                                "tag": element.tag,
-                                "id": element.id,
-                                "name": element.name,
-                                "href": element.href,
-                                "native_control": element.native_control,
-                                "visible": element.visible,
-                                "enabled": element.enabled,
-                                "editable": element.editable,
-                                "receives_events": element.receives_events,
-                                "is_stable": element.is_stable,
-                                "in_viewport": element.in_viewport,
-                                "is_clipped": element.is_clipped,
+                        let elements = result
+                            .elements
+                            .into_iter()
+                            .map(|element| {
+                                let rect = element.box_css;
+                                json!({
+                                    "handle": element.handle,
+                                    "role": element.role,
+                                    "text": element.text,
+                                    "box": {
+                                        "x": rect.x * zoom_factor,
+                                        "y": rect.y * zoom_factor,
+                                        "width": rect.width * zoom_factor,
+                                        "height": rect.height * zoom_factor,
+                                    },
+                                    "tag": element.tag,
+                                    "id": element.id,
+                                    "name": element.name,
+                                    "href": element.href,
+                                    "native_control": element.native_control,
+                                    "visible": element.visible,
+                                    "enabled": element.enabled,
+                                    "editable": element.editable,
+                                    "receives_events": element.receives_events,
+                                    "is_stable": element.is_stable,
+                                    "in_viewport": element.in_viewport,
+                                    "is_clipped": element.is_clipped,
+                                })
                             })
-                        }).collect::<Vec<_>>();
+                            .collect::<Vec<_>>();
                         let viewport = result.viewport_css;
                         Some(Ok(page_content_result(
                             "get_element_handles",
@@ -889,7 +911,8 @@ impl BrowserProvider for JourneyProvider<'_> {
                     }
                     Err(error) => Some(Err(native_error(error))),
                     Ok(Some(result)) => {
-                        if result.browser != browser || result.document_version != document_version {
+                        if result.browser != browser || result.document_version != document_version
+                        {
                             return Some(Err(failed(
                                 "outcome_unknown",
                                 "The page action completed against a different document. Inspect the tab before retrying.",
@@ -898,14 +921,27 @@ impl BrowserProvider for JourneyProvider<'_> {
                         if let Err(error) = self.pending_target(call, &item, browser) {
                             return Some(Err(failed(
                                 "outcome_unknown",
-                                format!("The page action may have completed, but tab authority changed: {}", error.message),
+                                format!(
+                                    "The page action may have completed, but tab authority changed: {}",
+                                    error.message
+                                ),
                             )));
                         }
                         let current = match self.snapshot(browser) {
                             Ok(snapshot) => snapshot,
-                            Err(_) => return Some(Err(failed("outcome_unknown", "The page action may have completed, but current browser state is unavailable."))),
+                            Err(_) => {
+                                return Some(Err(failed(
+                                    "outcome_unknown",
+                                    "The page action may have completed, but current browser state is unavailable.",
+                                )));
+                            }
                         };
-                        let zoom_factor = current.zoom_factor;
+                        let Some(zoom_factor) = current.zoom_factor else {
+                            return Some(Err(failed(
+                                "state_unavailable",
+                                "The browser zoom transform is unavailable; coordinates were withheld.",
+                            )));
+                        };
                         if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
                             return Some(Err(failed(
                                 "outcome_unknown",
@@ -914,14 +950,22 @@ impl BrowserProvider for JourneyProvider<'_> {
                         }
                         let change = result.diff.map(to_page_change);
                         let changed = change.as_ref().is_some_and(|value| {
-                            value.url_changed || value.title_changed || value.document_changed
-                                || value.counts.added > 0 || value.counts.removed > 0
+                            value.url_changed
+                                || value.title_changed
+                                || value.document_changed
+                                || value.counts.added > 0
+                                || value.counts.removed > 0
                         });
                         let outcome = ToolCallOutcome {
                             delivered: result.delivered,
                             changed,
                             verified: Verification::None,
-                            evidence: if result.delivered { "native_input_delivered" } else { "native_input_not_delivered" }.into(),
+                            evidence: if result.delivered {
+                                "native_input_delivered"
+                            } else {
+                                "native_input_not_delivered"
+                            }
+                            .into(),
                         };
                         Some(Ok(page_content_result(
                             &tool,
@@ -982,16 +1026,24 @@ fn to_page_change(diff: PageActionDiff) -> PageChange {
         url_changed: diff.url_changed,
         title_changed: diff.title_changed,
         document_changed: diff.document_changed,
-        added: diff.added.into_iter().map(|entry| PageChangeEntry {
-            handle: entry.handle,
-            role: entry.role,
-            name: entry.name,
-        }).collect(),
-        removed: diff.removed.into_iter().map(|entry| PageChangeEntry {
-            handle: entry.handle,
-            role: entry.role,
-            name: entry.name,
-        }).collect(),
+        added: diff
+            .added
+            .into_iter()
+            .map(|entry| PageChangeEntry {
+                handle: entry.handle,
+                role: entry.role,
+                name: entry.name,
+            })
+            .collect(),
+        removed: diff
+            .removed
+            .into_iter()
+            .map(|entry| PageChangeEntry {
+                handle: entry.handle,
+                role: entry.role,
+                name: entry.name,
+            })
+            .collect(),
         counts: PageChangeCounts {
             added: i64::try_from(diff.added_count).unwrap_or(i64::MAX),
             removed: i64::try_from(diff.removed_count).unwrap_or(i64::MAX),
@@ -1033,11 +1085,23 @@ mod mixed_profile_tests {
         let mut state = state();
         let agent_profile = profiles::agent_profile_id(&state).unwrap().to_owned();
         let private_profile = state.profile_ui.private_profile_id.clone().unwrap();
-        let a_profile = "pf_rust_profile_a".to_owned();
+        let person_profile = state
+            .document
+            .profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| !profile.is_incognito && !profile.is_agent_profile)
+            .unwrap()
+            .id
+            .as_str()
+            .to_owned();
         let provider = JourneyProvider { state: &mut state };
         assert!(provider.verify_profile(&call(agent_profile)).is_ok());
         assert_eq!(
-            provider.verify_profile(&call(a_profile)).unwrap_err().code,
+            provider
+                .verify_profile(&call(person_profile))
+                .unwrap_err()
+                .code,
             "no_agent_profile"
         );
         assert_eq!(
@@ -1061,12 +1125,9 @@ mod mixed_profile_tests {
     }
 
     #[test]
-    fn journey_item_scope_rejects_a_b_and_private_tabs() {
+    fn journey_item_scope_rejects_person_and_private_tabs() {
         let mut state = state();
-        let a_item = state
-            .document
-            .tabs(&state.window, &SpaceID::new("sp_rust_profile_a"))
-            .unwrap()[0]
+        let person_item = state.document.tabs(&state.window, &state.space).unwrap()[0]
             .id
             .clone();
         let private_item = state
@@ -1082,7 +1143,7 @@ mod mixed_profile_tests {
         let provider = JourneyProvider { state: &mut state };
         assert_eq!(
             provider
-                .owned(&grant, a_item.as_str(), false)
+                .owned(&grant, person_item.as_str(), false)
                 .unwrap_err()
                 .code,
             "foreign_item"
