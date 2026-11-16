@@ -1096,7 +1096,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .key("rust-close"),
         )
         .child(el().h(6.0));
-    let tabs = state
+    let space_title = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.active_space())
+        .map(|space| space.title.clone())
+        .unwrap_or_else(|| "Workspace".into());
+    let tab_rows = state
         .document
         .tabs(&state.window, &state.space)
         .unwrap_or_default()
@@ -1125,150 +1132,87 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .next()
                 .map(|c| c.to_uppercase().to_string())
                 .unwrap_or_else(|| "•".into());
-            row()
-                .key(format!("rust-tab-{}", item.as_str()))
-                .role("tab")
-                .label(label.clone())
-                .focusable(true)
-                .focus_selected(active)
-                .disabled(auth_flows::review_open(state))
-                .w_full()
-                .h(34.0)
-                .gap(8.0)
-                .px(8.0)
-                .radius(5.0)
+            let avatar = el()
+                .w(18.0)
+                .h(18.0)
+                .radius(4.0)
+                .center()
                 .fill(if active {
-                    p.blue
+                    rune::Color::WHITE.alpha(0.2)
                 } else {
-                    rune::Color::TRANSPARENT
+                    p.rail
                 })
-                .hover(p.hover)
-                .press(p.pressed)
-                .on_press_tx(move |state: &mut State, tx| select_tab(state, item.clone(), tx))
-                .child(
-                    el().w(18.0)
-                        .h(18.0)
-                        .radius(4.0)
-                        .center()
-                        .fill(if active {
-                            rune::Color::WHITE.alpha(0.2)
-                        } else {
-                            p.rail
-                        })
-                        .child(text(letter).color(if active {
-                            rune::Color::WHITE
-                        } else {
-                            p.secondary
-                        })),
-                )
-                .child(
-                    text(title)
-                        .w(0.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .single_line()
-                        .truncate()
-                        .color(if active { rune::Color::WHITE } else { p.text }),
-                )
-                .child(if tab.is_pinned {
-                    text("Pinned").color(if active {
-                        rune::Color::WHITE.alpha(0.8)
-                    } else {
-                        p.secondary
-                    })
+                .child(text(letter).color(if active {
+                    rune::Color::WHITE
                 } else {
-                    el().h(0.0)
+                    p.secondary
+                }));
+            let row = ui::SidebarRow::new(title)
+                .avatar(avatar)
+                .selected(active)
+                .on_select(move |state: &mut State, tx: &mut Tx| {
+                    select_tab(state, item.clone(), tx)
                 })
+                .build(harbour::kit())
+                .key(format!("rust-tab-{}", tab.id.as_str()))
+                .label(label);
+            if active { row.fill(p.blue) } else { row }
         });
-    let context = col()
+    let mut new_tab_row = ui::SidebarRow::new("New tab").icon(&icons::PLUS);
+    if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
+        new_tab_row = new_tab_row.on_select(new_tab);
+    }
+    let mut close_tab_row = ui::SidebarRow::new("Close tab").icon(&icons::CLOSE);
+    if state.close_flow.idle() && !auth_flows::review_open(state) {
+        close_tab_row = close_tab_row.on_select(close_tab);
+    }
+    let mut library_row = ui::SidebarRow::new("Library").icon(&icons::BOOK);
+    if !auth_flows::review_open(state) {
+        library_row = library_row.on_select(library::open);
+    }
+    let mut organize_row = ui::SidebarRow::new("Organize tab").icon(&icons::DOC);
+    if organization::can_open(state) {
+        organize_row = organize_row.on_select(organization::open);
+    }
+    let footer = col()
+        .w_full()
+        .gap(2.0)
+        .child(
+            new_tab_row
+                .build(harbour::kit())
+                .key("rust-new-tab")
+                .w_full(),
+        )
+        .child(
+            close_tab_row
+                .build(harbour::kit())
+                .key("rust-close-tab")
+                .w_full(),
+        )
+        .child(
+            library_row
+                .build(harbour::kit())
+                .key("rust-library-open")
+                .w_full(),
+        )
+        .child(
+            organize_row
+                .build(harbour::kit())
+                .key("rust-organize-tab")
+                .w_full(),
+        );
+    let context = ui::Sidebar::new()
+        .label("Tabs")
+        .inset(8.0)
+        .header(profiles::bar(state))
+        .section(ui::SidebarSection::new(space_title).rows(tab_rows))
+        .footer(footer)
+        .build(harbour::kit())
         .key("rust-context")
         .w(154.0)
         .min_w(154.0)
         .h_full()
-        .padding(8.0)
-        .gap(6.0)
-        .fill(p.sidebar)
-        .child(profiles::bar(state))
-        .child(
-            text(
-                state
-                    .document
-                    .workspace()
-                    .window(&state.window)
-                    .and_then(|window| window.active_space())
-                    .map(|space| space.title.as_str())
-                    .unwrap_or("Workspace"),
-            )
-            .color(p.text),
-        )
-        .child(
-            col()
-                .key("rust-tabs")
-                .role("tablist")
-                .w_full()
-                .h(0.0)
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .children(tabs),
-        )
-        .child(if organization::is_open(state) {
-            el().h(0.0)
-        } else {
-            ui::NavItem::new("New tab")
-                .icon(&icons::PLUS)
-                .enabled(!state.close_flow.window_closing() && !auth_flows::review_open(state))
-                .width(140.0)
-                .build()
-                .on_press_tx(new_tab)
-        })
-        .child(if organization::is_open(state) {
-            el().h(0.0)
-        } else {
-            ui::NavItem::new("Close tab")
-                .icon(&icons::CLOSE)
-                .enabled(state.close_flow.idle() && !auth_flows::review_open(state))
-                .width(140.0)
-                .build()
-                .on_press_tx(close_tab)
-        })
-        .child(
-            if organization::is_open(state) || state.close_flow.window_closing() {
-                el().h(0.0)
-            } else {
-                ui::NavItem::new("Library")
-                    .icon(&icons::BOOK)
-                    .enabled(!auth_flows::review_open(state))
-                    .width(140.0)
-                    .build()
-                    .key("rust-library-open")
-                    .on_press_tx(library::open)
-            },
-        )
-        .child(organization::view(state))
-        .child(if organization::is_open(state) {
-            el().h(0.0)
-        } else {
-            ui::NavItem::new("Organize tab")
-                .icon(&icons::DOC)
-                .enabled(organization::can_open(state))
-                .width(140.0)
-                .build()
-                .on_press_tx(organization::open)
-        })
-        .child(
-            if state
-                .persistence
-                .as_ref()
-                .is_some_and(|p| p.error.is_some())
-            {
-                button("rust-save-retry", "Retry save", 140.0, true).on_press_tx(persistence::retry)
-            } else {
-                el().h(0.0)
-            },
-        );
+        .fill(p.sidebar);
     let address = rune_kit::TextInput::new(&state.address)
         .label("Address")
         .large()

@@ -12,6 +12,9 @@ use rune_kit::{Button as KitButton, ButtonVariant as KitVariant, ControlSize, Se
 
 use crate::harbour;
 
+// The sidebar is CHS's `sidebar` component; re-exported so call sites use one vocabulary.
+pub use rune_kit::shell::{RowStatus, Sidebar, SidebarHeader, SidebarRow, SidebarSection};
+
 // ---------------------------------------------------------------------------------------------
 // Button
 // ---------------------------------------------------------------------------------------------
@@ -433,6 +436,7 @@ impl NavItem {
         }
     }
 
+    #[allow(dead_code)]
     pub fn icon(mut self, icon: &'static rune::Icon) -> NavItem {
         self.icon = Some(icon);
         self
