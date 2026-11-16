@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "cfd4340f700f4534bfd56af4923cde925a512682" }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "cfd4340f700f4534bfd56af4923cde925a512682" }
 raw-window-handle = "=0.6.2"
 serde_json = "=1.0.154"
 crab-protocol = { path = "../crab-protocol" }

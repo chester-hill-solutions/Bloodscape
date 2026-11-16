@@ -222,28 +222,24 @@ pub(super) fn view(state: &State) -> El {
         .map(|profile| rows(state, profile))
         .unwrap_or_default();
 
-    let tabs = [
-        ("History", Tab::History),
-        ("Bookmarks", Tab::Bookmarks),
-        ("Downloads", Tab::Downloads),
-    ]
-    .into_iter()
-    .map(|(label, tab)| {
-        let selected = state.library.tab == tab;
-        el().key(format!("rust-library-tab-{label}"))
-            .role("tab")
-            .label(label)
-            .focusable(true)
-            .h(28.0)
-            .w(96.0)
-            .radius(4.0)
-            .fill(if selected { p.selected } else { p.control })
-            .on_press_tx(move |state: &mut State, _tx| {
-                state.library.tab = tab;
+    let selected_tab = match state.library.tab {
+        Tab::History => 0,
+        Tab::Bookmarks => 1,
+        Tab::Downloads => 2,
+    };
+    let tabs =
+        rune_kit::SegmentedControl::new(&["History", "Bookmarks", "Downloads"], Some(selected_tab))
+            .label("Library section")
+            .fit()
+            .on_pick(|state: &mut State, index: usize, _tx: &mut Tx| {
+                state.library.tab = match index {
+                    0 => Tab::History,
+                    1 => Tab::Bookmarks,
+                    _ => Tab::Downloads,
+                };
                 state.library.confirm_clear = false;
             })
-            .child(text(label).color(if selected { p.focus } else { p.text }))
-    });
+            .build(harbour::kit());
 
     let mut list = col()
         .key("rust-library-list")
@@ -314,50 +310,50 @@ pub(super) fn view(state: &State) -> El {
                         ),
                 )
                 .child(
-                    el().key(format!("rust-library-remove-{}", entry.id))
-                        .role("button")
-                        .label(format!("Remove {}", entry.title))
-                        .focusable(true)
-                        .w(58.0)
-                        .h(28.0)
-                        .radius(4.0)
-                        .border(1.0, p.line)
-                        .on_press_tx(move |state: &mut State, _tx| remove_row(state, &remove))
-                        .child(text("Remove").w_full().center().color(p.secondary)),
+                    kit_push(
+                        "Remove",
+                        rune_kit::ButtonVariant::GhostMuted,
+                        rune_kit::ControlSize::Regular,
+                        true,
+                        Some(64.0),
+                    )
+                    .key(format!("rust-library-remove-{}", entry.id))
+                    .label(format!("Remove {}", entry.title))
+                    .on_press_tx(move |state: &mut State, _tx| remove_row(state, &remove)),
                 ),
         );
     }
 
     let clear = if state.library.tab == Tab::History {
         if state.library.confirm_clear {
-            el().key("rust-library-clear-confirm")
-                .role("button")
-                .label("Confirm clearing this profile's history")
-                .focusable(true)
-                .w(180.0)
-                .h(30.0)
-                .radius(5.0)
-                .border(1.0, p.error)
-                .on_press_tx(|state: &mut State, _tx| {
-                    if let Some(profile) = current_profile(state) {
-                        state.history.remove_profile(&profile);
-                    }
-                    state.library.confirm_clear = false;
-                })
-                .child(text("Clear history").w_full().center().color(p.error))
+            kit_push(
+                "Clear history",
+                rune_kit::ButtonVariant::Danger,
+                rune_kit::ControlSize::Regular,
+                true,
+                Some(180.0),
+            )
+            .key("rust-library-clear-confirm")
+            .label("Confirm clearing this profile's history")
+            .on_press_tx(|state: &mut State, _tx| {
+                if let Some(profile) = current_profile(state) {
+                    state.history.remove_profile(&profile);
+                }
+                state.library.confirm_clear = false;
+            })
         } else {
-            el().key("rust-library-clear")
-                .role("button")
-                .label("Clear this profile's history")
-                .focusable(true)
-                .w(180.0)
-                .h(30.0)
-                .radius(5.0)
-                .border(1.0, p.line)
-                .on_press_tx(|state: &mut State, _tx| {
-                    state.library.confirm_clear = true;
-                })
-                .child(text("Clear history").w_full().center().color(p.secondary))
+            kit_push(
+                "Clear history",
+                rune_kit::ButtonVariant::GhostMuted,
+                rune_kit::ControlSize::Regular,
+                true,
+                Some(180.0),
+            )
+            .key("rust-library-clear")
+            .label("Clear this profile's history")
+            .on_press_tx(|state: &mut State, _tx| {
+                state.library.confirm_clear = true;
+            })
         }
     } else {
         el().key("rust-library-clear-none").w(0.0)
@@ -375,7 +371,7 @@ pub(super) fn view(state: &State) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .children(tabs)
+                .child(tabs)
                 .child(el().w(0.0).grow(1.0))
                 .child(text(scope_note).color(p.secondary)),
         )
@@ -402,15 +398,16 @@ pub(super) fn view(state: &State) -> El {
                 .child(clear)
                 .child(el().w(0.0).grow(1.0))
                 .child(
-                    el().key("rust-library-close")
-                        .role("button")
-                        .label("Close library")
-                        .focusable(true)
-                        .w(80.0)
-                        .h(30.0)
-                        .radius(5.0)
-                        .on_press_tx(|state: &mut State, tx: &mut Tx| close(state, tx))
-                        .child(text("Close").w_full().center().color(p.secondary)),
+                    kit_push(
+                        "Close",
+                        rune_kit::ButtonVariant::GhostMuted,
+                        rune_kit::ControlSize::Regular,
+                        true,
+                        Some(80.0),
+                    )
+                    .key("rust-library-close")
+                    .label("Close library")
+                    .on_press_tx(|state: &mut State, tx: &mut Tx| close(state, tx)),
                 ),
         )
 }

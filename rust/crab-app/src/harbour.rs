@@ -71,6 +71,87 @@ pub fn enabled() -> bool {
     std::env::var("CRAB_RUNE_UI").is_ok_and(|value| value == "harbour")
 }
 
+/// Harbour on rune-kit's semantic tokens.
+///
+/// The kit is the component baseline: every control reads these tokens and nothing else, so a
+/// component added later inherits Harbour's surfaces, inks, radii and interaction states instead
+/// of re-deciding them. Built once; `Kit` is data, not runtime state.
+pub fn kit() -> &'static rune_kit::Kit {
+    use rune_kit::kit::{Radius, StateColors};
+    static KIT: std::sync::OnceLock<rune_kit::Kit> = std::sync::OnceLock::new();
+    KIT.get_or_init(|| {
+        let p = palette();
+        let mut k = rune_kit::Kit::neutral(true);
+        k.c.page = p.page;
+        k.c.bg_base = p.sidebar;
+        k.c.bg_deep = p.rail;
+        k.c.layer_01 = p.sidebar;
+        k.c.layer_02 = p.control;
+        k.c.layer_03 = p.selected;
+        k.c.layer_04 = p.hover;
+        k.c.bg_button_neutral = p.control;
+        k.c.bg_contrast = p.blue;
+        k.c.bg_icon_button_contrast = p.blue;
+        k.c.bg_accent = p.blue;
+        k.c.text_base = p.text;
+        k.c.text_muted = p.secondary;
+        k.c.text_faint = p.secondary.alpha(0.75);
+        k.c.text_inverse = p.page;
+        k.c.text_contrast = rune::Color::WHITE;
+        k.c.text_accent = p.focus;
+        k.c.icon_base = p.text;
+        k.c.icon_muted = p.secondary;
+        k.c.icon_faint = p.secondary.alpha(0.7);
+        k.c.icon_inverse = p.page;
+        k.c.icon_contrast = rune::Color::WHITE;
+        k.c.icon_accent = p.focus;
+        k.c.border_muted = p.line;
+        k.c.border_base = p.line;
+        k.c.border_strong = p.line;
+        k.c.border_focus = p.focus;
+        k.c.hover = p.hover;
+        k.c.pressed = p.pressed;
+        k.c.submit_fg = rune::Color::WHITE;
+        k.c.submit_highlight = rune::Color::WHITE.alpha(0.18);
+        k.c.submit_hover = rune::Color::WHITE.alpha(0.10);
+        k.c.surface_base = p.sidebar;
+        k.c.surface_weak = p.page;
+        k.c.surface_hover = p.hover;
+        k.c.surface_raised = p.control;
+        k.c.surface_raised_base = p.control;
+        k.c.surface_raised_hover = p.selected;
+        k.c.surface_float = p.page;
+        k.c.surface_disabled = p.control;
+        k.c.border_weak = p.line;
+        k.c.border_hover = p.line;
+        k.c.border_active = p.focus;
+        k.c.border_disabled = p.line;
+        k.c.text_strong = p.text;
+        k.c.text_weak = p.secondary;
+        k.c.text_invert_strong = p.page;
+        k.c.icon_weaker = p.secondary;
+        k.c.std_border = p.line;
+        k.c.std_icon = p.secondary;
+        k.c.std_icon_invert = p.page;
+        k.c.std_icon_strong = p.text;
+        k.c.std_text = p.text;
+        k.c.danger = StateColors {
+            bg: p.error.alpha(0.16),
+            fg: p.error,
+            border: p.error.alpha(0.45),
+            icon: p.error,
+        };
+        k.radius = Radius {
+            xs: 3.0,
+            sm: 4.0,
+            md: 5.0,
+            lg: 6.0,
+            xl: 8.0,
+        };
+        k
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1057,6 +1057,52 @@ fn setup(state: &mut State, waker: rune::Waker) {
     }
 }
 
+/// The one push-button primitive on the component baseline.
+///
+/// Every push button goes through the kit, so hover, press, focus, disabled ink and radii are the
+/// kit's, not re-invented per call site. Callers attach the handler to the returned element.
+pub(crate) fn kit_push(
+    label: impl Into<String>,
+    variant: rune_kit::ButtonVariant,
+    size: rune_kit::ControlSize,
+    enabled: bool,
+    width: Option<f32>,
+) -> El {
+    let mut e = rune_kit::Button::new(label)
+        .variant(variant)
+        .control_size(size)
+        .disabled(!enabled)
+        .build(harbour::kit());
+    if let Some(width) = width {
+        e = e.w(width);
+    }
+    e
+}
+
+/// A quiet toolbar action: the mockup's `.hq-text-button`.
+pub(crate) fn kit_toolbar(label: &'static str, enabled: bool, width: f32) -> El {
+    kit_push(
+        label,
+        rune_kit::ButtonVariant::GhostMuted,
+        rune_kit::ControlSize::Regular,
+        enabled,
+        Some(width),
+    )
+}
+
+/// A sidebar/navigation row: transparent, left-aligned label, hover fill.
+pub(crate) fn kit_nav(label: impl Into<String>, enabled: bool, width: f32) -> El {
+    let owned: String = label.into();
+    let text_label = owned.clone();
+    rune_kit::Button::new(owned)
+        .variant(rune_kit::ButtonVariant::GhostMuted)
+        .control_size(rune_kit::ControlSize::Large)
+        .disabled(!enabled)
+        .label_with(move |font, ink| text(text_label).font(font).color(ink).w_full())
+        .build(harbour::kit())
+        .w(width)
+}
+
 fn view(state: &State, _: &mut Cx<State>) -> El {
     let p = harbour::palette();
     let available = matches!(*state.attached.borrow(), AttachmentState::Ready)
@@ -1064,21 +1110,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         && !state.close_flow.window_closing()
         && !auth_flows::review_open(state);
     let button = |key: &'static str, label: &'static str, width: f32, enabled: bool| {
-        el().key(key)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .disabled(!enabled)
-            .center()
-            .size(width, 32.0)
-            .border(1.0, p.line)
-            .radius(4.0)
-            .fill(p.control)
-            .hover(p.hover)
-            .press(p.pressed)
-            .press_scale(0.97)
-            .focus_ring(1.0, 1.0, p.focus)
-            .child(text(label).color(p.text))
+        kit_toolbar(label, enabled, width).key(key)
     };
     let rail = col()
         .key("rust-rail")
@@ -1092,14 +1124,12 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(text("Crab").font(type_::TITLE).color(p.text))
         .child(el().h(0.0).grow(1.0))
         .child(
-            button(
-                "rust-close",
-                "Close",
-                44.0,
-                !state.close_flow.window_closing(),
-            )
-            .on_press_tx(request_close),
-        );
+            kit_nav("Close", !state.close_flow.window_closing(), 32.0)
+                .px(0.0)
+                .key("rust-close")
+                .on_press_tx(request_close),
+        )
+        .child(el().h(6.0));
     let tabs = state
         .document
         .tabs(&state.window, &state.space)
@@ -1193,22 +1223,20 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(if organization::is_open(state) {
             el().h(0.0)
         } else {
-            button(
-                "rust-new-tab",
+            kit_nav(
                 "+  New tab",
-                140.0,
                 !state.close_flow.window_closing() && !auth_flows::review_open(state),
+                140.0,
             )
             .on_press_tx(new_tab)
         })
         .child(if organization::is_open(state) {
             el().h(0.0)
         } else {
-            button(
-                "rust-close-tab",
+            kit_nav(
                 "Close tab",
-                140.0,
                 state.close_flow.idle() && !auth_flows::review_open(state),
+                140.0,
             )
             .on_press_tx(close_tab)
         })
@@ -1216,26 +1244,17 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             if organization::is_open(state) || state.close_flow.window_closing() {
                 el().h(0.0)
             } else {
-                button(
-                    "rust-library-open",
-                    "Library",
-                    140.0,
-                    !auth_flows::review_open(state),
-                )
-                .on_press_tx(library::open)
+                kit_nav("Library", !auth_flows::review_open(state), 140.0)
+                    .key("rust-library-open")
+                    .on_press_tx(library::open)
             },
         )
         .child(organization::view(state))
         .child(if organization::is_open(state) {
             el().h(0.0)
         } else {
-            button(
-                "rust-organize-tab",
-                "Organize tab",
-                140.0,
-                organization::can_open(state),
-            )
-            .on_press_tx(organization::open)
+            kit_nav("Organize tab", organization::can_open(state), 140.0)
+                .on_press_tx(organization::open)
         })
         .child(
             if state
@@ -1408,7 +1427,16 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         )
         .child(el().h(1.0).w_full().fill(p.line))
         .child(draft)
-        .child(button("rust-send", "Send", 80.0, false))
+        .child(
+            kit_push(
+                "Send",
+                rune_kit::ButtonVariant::Submit,
+                rune_kit::ControlSize::Large,
+                false,
+                Some(80.0),
+            )
+            .key("rust-send"),
+        )
         .child(auth_flows::panel(state))
         .child(native_flows::panel(state))
         .child(
