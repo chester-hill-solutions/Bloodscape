@@ -60,14 +60,19 @@ python3 scripts/package-rust-app.py \
 ```
 
 `--disposable` explicitly selects Chromium’s mock keychain and a separate
-`CrabScape Rust Disposable` default support directory. Profile flags enable
-persistent A/B spaces, an optional in-memory Private space, and an optional
-dedicated nonprivate Agent space. Agent mode is opt-in. Its immutable session
-grant binds the exact Agent profile; personal/private page content is outside
-that grant. App-owned topology metadata remains visible according to the
-existing agent contract. Ordinary agent tabs are omitted from saved workspaces
-unless explicitly retained; disconnect cancels pending work and leaves tabs live.
-Agent cookies are not described as private-session storage.
+`CrabScape Rust Disposable` default support directory. Profiles are the product
+topology: first run mints one durable "Personal" profile, and the always-visible
+`Profile · <name>` control opens a switcher that creates, renames and switches
+person profiles and opens one session-only private space. Each profile has its
+own CEF request context; private profiles are in-memory and projected out of the
+saved workspace. `--profiles` is accepted as a no-op for existing packaging
+scripts; `--private-profiles` still opens a private space at launch. Agent mode
+is opt-in and its immutable session grant binds the exact dedicated Agent
+profile; personal/private page content is outside that grant. App-owned topology
+metadata remains visible according to the existing agent contract. Ordinary
+agent tabs are omitted from saved workspaces unless explicitly retained;
+disconnect cancels pending work and leaves tabs live. Agent cookies are not
+described as private-session storage.
 
 The provider advertises all 69 descriptors and executes eleven tools:
 `capabilities`, six browser-state reads, `open_tab`, `navigate`,
@@ -91,6 +96,12 @@ Sanitized compatibility fixtures retain their source-derived provenance beside
 them; live Swift execution is not required for Rust checks.
 
 ## Recorded acceptance
+
+[Profile-slice acceptance](../spike/rune-cef/profile-slice-validation.json) records
+the person-profile surface: durable first-run identity, create, switch, rename,
+one session-only private space and the restart projection, with 225 Rust tests
+and the packaged native journey. `.plan/profile-parity.md` is the design and
+parity record.
 
 [V29 Harbour acceptance](../spike/rune-cef/rust-harbour-validation.json) records
 201 distinct Rust tests (146 core + 55 app), 13 SDK/packaging checks and the

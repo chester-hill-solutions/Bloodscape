@@ -591,11 +591,23 @@ mod mixed_profile_tests {
         let mut state = state();
         let agent_profile = profiles::agent_profile_id(&state).unwrap().to_owned();
         let private_profile = state.profile_ui.private_profile_id.clone().unwrap();
-        let a_profile = "pf_rust_profile_a".to_owned();
+        let person_profile = state
+            .document
+            .profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| !profile.is_incognito && !profile.is_agent_profile)
+            .unwrap()
+            .id
+            .as_str()
+            .to_owned();
         let provider = JourneyProvider { state: &mut state };
         assert!(provider.verify_profile(&call(agent_profile)).is_ok());
         assert_eq!(
-            provider.verify_profile(&call(a_profile)).unwrap_err().code,
+            provider
+                .verify_profile(&call(person_profile))
+                .unwrap_err()
+                .code,
             "no_agent_profile"
         );
         assert_eq!(
@@ -608,12 +620,9 @@ mod mixed_profile_tests {
     }
 
     #[test]
-    fn journey_item_scope_rejects_a_b_and_private_tabs() {
+    fn journey_item_scope_rejects_person_and_private_tabs() {
         let mut state = state();
-        let a_item = state
-            .document
-            .tabs(&state.window, &SpaceID::new("sp_rust_profile_a"))
-            .unwrap()[0]
+        let person_item = state.document.tabs(&state.window, &state.space).unwrap()[0]
             .id
             .clone();
         let private_item = state
@@ -629,7 +638,7 @@ mod mixed_profile_tests {
         let provider = JourneyProvider { state: &mut state };
         assert_eq!(
             provider
-                .owned(&grant, a_item.as_str(), false)
+                .owned(&grant, person_item.as_str(), false)
                 .unwrap_err()
                 .code,
             "foreign_item"

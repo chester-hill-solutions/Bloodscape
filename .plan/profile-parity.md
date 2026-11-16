@@ -1,0 +1,115 @@
+# Rust profile parity — identity, switcher and persistence
+
+Status: implemented on `main`; native acceptance pending its receipt.
+Owner: profile slice (person identity), Rust product.
+Supersedes: the disposable `--profiles` A/B preview harness.
+
+## Why
+
+The Swift product ships profiles: separate browsing identities with their own
+cookies, sign-ins and history, created and switched from a Profile menu. The
+Rust port called that "complete" in R2 while the product still ran a disposable
+two-profile harness (`Profile A` / `Profile B`, fixed storage ids) behind a
+launch flag. This slice replaces the harness with the shipped feature and
+removes the flag-only path.
+
+Bar: **as good as the Swift product, or better.** Section 6 lists where this
+slice is deliberately better.
+
+## 1. Swift behaviour this keeps (the parity bar)
+
+| Area | Shipped behaviour |
+| --- | --- |
+| Model | `id`, `storageID` (durable, stable across relaunch), `name`, `isIncognito`, `isAgentProfile`; flags are required, never defaulted |
+| Persistence | profiles live in the workspace document (`schemaVersion: 7`); private profiles/spaces are projected out before writing |
+| Switch | selects a space in the target profile; creates the space when the profile has none; never relabels the current space |
+| Create | trims the name, refuses empty (`A profile needs a name.`), refuses a case-insensitive duplicate (`A profile named X already exists.`), mints a durable storage identity, adds a space and selects it |
+| List | every profile except the dedicated agent profile, in document order; current one marked |
+| Private | one session-only private space per window, reused on repeat; nothing written to disk |
+| Agent | dedicated non-enterprise profile, excluded from the person's list, grant-bound, tabs ephemeral unless retained |
+| Engine | each profile gets its own request context; storage type follows `isIncognito` |
+| Copy | "Each profile has its own cookies, history and sign-ins. Switching profiles changes which space is active; it does not move the tabs you already have." |
+
+## 2. What the Rust product does now
+
+- `crab-state::Profile` is a typed view over the stored record (unknown fields
+  survive a round trip), with `read_and_validate`, `validated_name`,
+  `name_in_use` and `is_switchable` (`!is_agent_profile`).
+- `WorkspaceDocument::open_profile` adds a record and its first space with one
+  tab, atomically; `open_space_for_profile` adds a space to a profile that has
+  none; `rename_profile` keeps identity and storage and renames spaces that
+  carry the old profile name.
+- Profiles are the product topology, not a preview: first run mints one durable
+  "Personal" profile (profile id and storage id both random, lower-case) and one
+  space. `--profiles` is accepted and is now a no-op so packaging scripts keep
+  working; `--private-profiles` still opens a private space at launch.
+- Validation refuses only what would cost the person data or identity: an
+  unreadable record, two profiles sharing one storage identity, a second agent
+  profile, a saved private profile. A dangling space or a duplicate display name
+  loads (the tab/two names refuse individually) instead of refusing the file.
+- The switcher lives in the context column above the tab list, opened from the
+  always-visible `Profile · <name>` control, `⌘⇧P`, or a press.
+  - list with `Stored on this Mac` / `Private — storage is not kept`, `Current`,
+    `Switch`
+  - `New profile` name field + `Create`; Enter submits
+  - `Rename current profile` field + `Rename`
+  - `New private space` (`⌘⇧N`), `Close` (Escape)
+  - errors use the shipped copy; name/duplicate rules are the shipped ones
+- Switching closes the omnibox and organization editors, keeps per-space chat
+  drafts, clears pending dialogs for the old profile, and re-focuses the page.
+- Focus for the new-name field uses the same deferred handshake as Cmd-F:
+  skip the first poll, then assert Rune focus once the row exists.
+
+## 3. Better than the shipped version
+
+- **Rename exists** (the Swift model has `var name` but nothing mutates it).
+- **The switcher is always visible** (one press), not hidden behind a menu, and
+  is keyboard reachable (`⌘⇧P`, Escape, Enter).
+- **Storage is keyed so a rename cannot move cookies**; the Rust engine id is
+  durable, so no launch-time id remap or cross-store re-pointing is needed.
+- **Creation is atomic**: the record and its space land together, so the Swift
+  "engine profile without a space" orphan cannot happen here.
+- **Loading is tolerant**: cosmetic damage (dangling space, duplicate name) no
+  longer blocks the whole workspace; only identity/privacy damage does.
+- **Creation rules are enforced on load too** (unique storage identity, single
+  agent profile), which the Swift decoder does not check.
+
+## 4. Deliberately not in this slice
+
+| Item | Why | Where |
+| --- | --- | --- |
+| Delete profile | Needs data-removal semantics and confirmation; the Swift product does not have it either | R4/R3 follow-up |
+| Per-profile history/bookmarks/downloads scoping | Those stores are not ported yet; the profile field exists in the document but nothing consumes it | R4 |
+| Per-site permission memory keyed by storage id | Permission UI/memory is not ported | R4 |
+| Agent per-session spaces (`Agent — <client>`) | R5 agent service work, independent of person profiles | R5 |
+| Importing a Swift `workspace.json` | Requires `legacy:pf_*` storage-id migration and backed-up-store qualification | R6 |
+| Native Profile menu items | The switcher is always visible; menu wiring follows the Rune menu work | R3 |
+| Rewritten profile verifier | `spike/rune-cef/verify-rust-profiles.py` verifies the retired A/B preview; it is historical and does not apply to this surface | next slice |
+
+## 5. Evidence
+
+Automated: `crab-state` profile contract tests (typed record, round trip,
+storage/name rules, tolerant load, space-per-profile, rename coherence) and
+`crab-app` tests (first-run topology, create/duplicate/empty copy, switch with
+draft retention, space-on-switch, rename, private reuse, restart projection,
+duplicate-storage refusal, engine context kind, Escape routing).
+
+Native: see [profile-slice validation receipt](../spike/rune-cef/profile-slice-validation.json)
+once recorded (create → rename → private → switch → restart, plus the
+workspace projection and clean exit).
+
+## 6. Open risks
+
+- The switcher is constrained to the 164 pt context column, so a long profile
+  list scrolls in a bounded region rather than opening a sheet. The list, create,
+  rename and private controls stay reachable; a wider surface needs the Rune
+  overlay work.
+- Profile directories are named from the engine profile id, not `storageID`.
+  Both are durable in Rust, so a rename cannot move data; if ids are ever
+  reminted, storage must move to `storageID`.
+- A saved workspace from the Swift product is refused, not migrated (see
+  Section 4). Nothing writes to a real profile directory yet.
+- The native journey was driven through the accessibility API (press and value
+  actions) and window-id captures, so it did not depend on the window being
+  frontmost. Key events target the frontmost app and were not used; a reusable
+  verifier should stay on the AX path.

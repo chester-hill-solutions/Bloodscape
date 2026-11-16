@@ -7,6 +7,7 @@
 mod document;
 mod model;
 mod omnibox;
+mod profile;
 mod store;
 
 pub use document::{
@@ -18,4 +19,5 @@ pub use model::{
     Workspace,
 };
 pub use omnibox::{resolve_address, AddressKind, ResolvedAddress};
+pub use profile::{Profile, ProfileError, MAX_PROFILE_NAME_LEN};
 pub use store::{LoadOutcome, StoreError, WorkspaceFileStore};

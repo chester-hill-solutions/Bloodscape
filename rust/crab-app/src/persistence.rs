@@ -1,7 +1,7 @@
-//! The preview writes only its own disposable workspace. Store refusal happens
-//! before CEF startup, and a failed flush prevents normal quit from losing edits.
+//! One writer for the person's workspace. Store refusal happens before CEF
+//! startup, and a failed flush prevents normal quit from losing edits.
 use super::*;
-use crab_state::{WindowMode, WorkspaceFileStore};
+use crab_state::WorkspaceFileStore;
 use std::time::Instant;
 
 pub(super) struct Persistence {
@@ -10,31 +10,6 @@ pub(super) struct Persistence {
     observed: String,
     deadline: Option<Instant>,
     pub error: Option<String>,
-}
-
-pub(super) fn validate_preview(document: &WorkspaceDocument) -> Result<(), String> {
-    let workspace = document.workspace();
-    let supported = workspace.windows.len() == 1
-        && workspace.windows[0].mode == WindowMode::Normal
-        && workspace.windows[0].spaces.len() == 1
-        && workspace.profiles.len() == 1
-        && workspace.profiles[0]
-            .get("storageID")
-            .and_then(|v| v.as_str())
-            == Some("rust-browser-disposable")
-        && workspace.profiles[0]
-            .get("isIncognito")
-            .and_then(|v| v.as_bool())
-            == Some(false)
-        && workspace.profiles[0]
-            .get("isAgentProfile")
-            .and_then(|v| v.as_bool())
-            == Some(false);
-    if supported {
-        Ok(())
-    } else {
-        Err("This preview can restore only its own single-window disposable workspace; the file was preserved.".into())
-    }
 }
 
 fn highest_counter(value: &serde_json::Value) -> u64 {
@@ -65,33 +40,21 @@ pub(super) fn attach(
     restored: Option<WorkspaceDocument>,
 ) -> Result<(), String> {
     if let Some(document) = restored {
-        if profiles::enabled(state) {
-            profiles::validate_product_persisted_document(state, &document)?;
-        } else {
-            validate_preview(&document)?;
-        }
+        profiles::validate_product_persisted_document(&document)?;
         let window = &document.workspace().windows[0];
         state.window = window.id.clone();
-        state.space = if profiles::enabled(state) {
-            window
-                .active_space_id_for_selection()
-                .cloned()
-                .ok_or_else(|| {
-                    "Profile preview has no active space; the file was preserved.".to_owned()
-                })?
-        } else {
-            window.spaces[0].id.clone()
-        };
+        state.space = window
+            .active_space_id_for_selection()
+            .cloned()
+            .ok_or_else(|| {
+                "The saved workspace has no active space; the file was preserved.".to_owned()
+            })?;
         let highest = highest_counter(&document.to_value().map_err(|e| e.to_string())?);
         if highest >= 999_999_999_997 {
             return Err("Workspace ID sequence is exhausted".into());
         }
         state.next_id = (highest + 1).max(6);
-        state.document = if profiles::enabled(state) {
-            profiles::restore_product_document(state, document)?
-        } else {
-            document
-        };
+        state.document = profiles::restore_product_document(state, document)?;
         if state
             .document
             .tabs(&state.window, &state.space)
@@ -322,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_restore_uses_active_space_and_keeps_legacy_validator_strict() {
+    fn profile_restore_uses_the_saved_active_space() {
         let path = std::env::temp_dir().join(format!(
             "crab-rune-profile-restore-{}-{}",
             std::process::id(),
@@ -337,12 +300,14 @@ mod tests {
             Rc::new(RefCell::new(AttachmentState::Pending)),
             "https://example.test/".into(),
         );
+        let mut tx = Tx::default();
         profiles::configure(&mut configured).unwrap();
+        profiles::add_profile(&mut configured, "Work", &mut tx).unwrap();
+        let work_space = configured.space.as_str().to_owned();
         let mut value = configured.document.to_value().unwrap();
         value["document"]["windows"][0]["activeSpaceID"] =
-            serde_json::json!({"rawValue": "sp_rust_profile_b"});
+            serde_json::json!({"rawValue": work_space.clone()});
         let restored = WorkspaceDocument::from_value(value).unwrap();
-        assert!(validate_preview(&restored).is_err());
         let store = WorkspaceFileStore::acquire(&file).unwrap();
         store.save(&restored).unwrap();
 
@@ -353,7 +318,7 @@ mod tests {
         );
         profiles::configure(&mut startup).unwrap();
         attach(&mut startup, store, Some(restored)).unwrap();
-        assert_eq!(startup.space.as_str(), "sp_rust_profile_b");
+        assert_eq!(startup.space.as_str(), work_space);
         assert_eq!(
             startup.document.current_url(&startup.window),
             Some("https://example.test/")
@@ -378,7 +343,7 @@ mod tests {
             Rc::new(RefCell::new(AttachmentState::Pending)),
             "https://example.test/start".into(),
         );
-        profiles::configure_private(&mut original).unwrap();
+        profiles::configure_product(&mut original, true, false).unwrap();
         let private_space = original.profile_ui.private_space_id.clone().unwrap();
         let original_private_profile = original.profile_ui.private_profile_id.clone().unwrap();
         let original_private_tab = original
@@ -391,7 +356,7 @@ mod tests {
             .document
             .open_tab(
                 &original.window,
-                &SpaceID::new("sp_rust_profile_a"),
+                &SpaceID::new("sp_rust_personal"),
                 PaneID::new("00000000-0000-4000-8000-000000000011"),
                 SidebarItemID::new("00000000-0000-4000-8000-000000000012"),
                 Some("A extra tab".into()),
@@ -403,8 +368,17 @@ mod tests {
         let mut document_value = original.document.to_value().unwrap();
         document_value["document"]["windows"][0]["activeSpaceID"] =
             serde_json::json!({"rawValue": private_space.as_str()});
-        document_value["document"]["windows"][0]["spaces"][2]["unpinned"][0]["content"]["value"]
-            ["url"] = serde_json::json!("https://private-secret.example/private-path");
+        let spaces = document_value["document"]["windows"][0]["spaces"]
+            .as_array_mut()
+            .unwrap();
+        let private = spaces
+            .iter_mut()
+            .find(|space| {
+                space["profileID"]["rawValue"].as_str() == Some(original_private_profile.as_str())
+            })
+            .unwrap();
+        private["unpinned"][0]["content"]["value"]["url"] =
+            serde_json::json!("https://private-secret.example/private-path");
         original.document = WorkspaceDocument::from_value(document_value).unwrap();
 
         let store = WorkspaceFileStore::acquire(&file).unwrap();
@@ -415,19 +389,19 @@ mod tests {
         assert!(!disk.contains(original_private_profile.as_str()));
         assert!(!disk.contains(original_private_tab.as_str()));
         let restored = store.load().unwrap().unwrap();
-        profiles::validate_private_persisted_document(&restored).unwrap();
+        profiles::validate_product_persisted_document(&restored).unwrap();
         assert_eq!(
             restored.workspace().windows[0]
                 .active_space_id_for_selection()
                 .unwrap()
                 .as_str(),
-            "sp_rust_profile_a"
+            "sp_rust_personal"
         );
         assert_eq!(
             restored
                 .tabs(
                     &WindowID::new("ws_rust_profiles"),
-                    &SpaceID::new("sp_rust_profile_a")
+                    &SpaceID::new("sp_rust_personal")
                 )
                 .unwrap()
                 .len(),
@@ -439,9 +413,9 @@ mod tests {
             Rc::new(RefCell::new(AttachmentState::Pending)),
             "https://example.test/start".into(),
         );
-        profiles::configure_private(&mut startup).unwrap();
+        profiles::configure_product(&mut startup, true, false).unwrap();
         attach(&mut startup, store, Some(restored)).unwrap();
-        assert_eq!(startup.space.as_str(), "sp_rust_profile_a");
+        assert_eq!(startup.space.as_str(), "sp_rust_personal");
         assert!(startup.draft.text.is_empty());
         let fresh_private_space = startup.profile_ui.private_space_id.clone().unwrap();
         assert_ne!(fresh_private_space, private_space);
@@ -457,7 +431,7 @@ mod tests {
         assert_eq!(
             startup
                 .document
-                .tabs(&startup.window, &SpaceID::new("sp_rust_profile_a"))
+                .tabs(&startup.window, &SpaceID::new("sp_rust_personal"))
                 .unwrap()
                 .len(),
             2
@@ -526,8 +500,8 @@ mod tests {
         assert!(disk.contains(retained_agent_item.as_str()));
 
         let restored = store.load().unwrap().unwrap();
-        profiles::validate_product_persisted_document(&original, &restored).unwrap();
-        assert_eq!(restored.workspace().profiles.len(), 3);
+        profiles::validate_product_persisted_document(&restored).unwrap();
+        assert_eq!(restored.workspace().profiles.len(), 2);
         assert_eq!(
             restored
                 .tabs(&original.window, &agent_space)
@@ -542,7 +516,7 @@ mod tests {
                 .active_space_id_for_selection()
                 .unwrap()
                 .as_str(),
-            "sp_rust_profile_a"
+            "sp_rust_personal"
         );
 
         let mut startup = State::new(
@@ -552,7 +526,7 @@ mod tests {
         );
         profiles::configure_product(&mut startup, true, true).unwrap();
         attach(&mut startup, store, Some(restored)).unwrap();
-        assert_eq!(startup.space.as_str(), "sp_rust_profile_a");
+        assert_eq!(startup.space.as_str(), "sp_rust_personal");
         assert!(startup.draft.text.is_empty());
         assert_eq!(
             startup.profile_ui.agent_profile_id.as_deref(),

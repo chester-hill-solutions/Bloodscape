@@ -219,8 +219,8 @@ Options:\n\
   --support-dir PATH        Use a separate Rust support directory\n\
   --cef-framework PATH      Override the bundled CEF framework\n\
   --cef-helper PATH         Override the bundled CEF helper\n\
-  --profiles                Enable the two-profile preview\n\
-  --private-profiles        Add an in-memory private profile\n\
+  --profiles                Accepted as a no-op; profiles are always enabled\n\
+  --private-profiles        Open a session-only private space at launch\n\
   --agent-read              Enable the read-only agent endpoint\n\
   --agent-journey           Enable the owned-tab agent preview\n\
   --fake-media              Use disposable fake media devices\n\

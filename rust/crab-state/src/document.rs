@@ -3,6 +3,7 @@ use crate::model::{
     SidebarItemContent, SidebarItemID, Space, SpaceID, SpaceTheme, Window, WindowID, WindowMode,
     Workspace,
 };
+use crate::profile::{self, Profile, ProfileError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -26,6 +27,11 @@ pub enum SelectionError {
     ItemIsInFolder,
     FolderIsNotTab,
     TopAppIsUnsupported,
+    UnknownProfile,
+    DuplicateProfileIdentity,
+    DuplicateProfileStorage,
+    ProfileNameTaken,
+    InvalidProfile(ProfileError),
 }
 
 impl std::fmt::Display for SelectionError {
@@ -55,6 +61,13 @@ impl std::fmt::Display for SelectionError {
             Self::TopAppIsUnsupported => {
                 f.write_str("top-app items are not supported by this operation")
             }
+            Self::UnknownProfile => f.write_str("profile does not exist"),
+            Self::DuplicateProfileIdentity => f.write_str("profile identity is already in use"),
+            Self::DuplicateProfileStorage => {
+                f.write_str("profile storage identity is already in use")
+            }
+            Self::ProfileNameTaken => f.write_str("a profile with that name already exists"),
+            Self::InvalidProfile(error) => write!(f, "invalid profile: {error}"),
         }
     }
 }
@@ -742,6 +755,271 @@ impl WorkspaceDocument {
         pane.item_id = item_id.clone();
         space.active_pane_id = Some(active_pane_id);
         Ok(true)
+    }
+
+    /// Every stored profile record, validated as one set.
+    pub fn profiles(&self) -> Result<Vec<Profile>, ProfileError> {
+        profile::read_and_validate(&self.envelope.document)
+    }
+
+    /// Profiles the person may switch to, in document order. The dedicated
+    /// agent profile is excluded by [`Profile::is_switchable`].
+    pub fn switchable_profiles(&self) -> Result<Vec<Profile>, ProfileError> {
+        Ok(self
+            .profiles()?
+            .into_iter()
+            .filter(Profile::is_switchable)
+            .collect())
+    }
+
+    /// First space belonging to a profile inside the addressed window, which is
+    /// the space a switch selects. `None` means the profile has no space there.
+    pub fn first_space_for_profile(
+        &self,
+        window_id: &WindowID,
+        profile_id: &EngineProfileID,
+    ) -> Option<SpaceID> {
+        self.envelope
+            .document
+            .window(window_id)?
+            .spaces
+            .iter()
+            .find(|space| &space.profile_id == profile_id)
+            .map(|space| space.id.clone())
+    }
+
+    /// Adds a space and its first tab to an existing profile, which is how a
+    /// switch reaches a profile that has no space in this window yet.
+    pub fn open_space_for_profile(
+        &mut self,
+        window_id: &WindowID,
+        profile_id: &EngineProfileID,
+        space_id: SpaceID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        space_title: String,
+        tab_title: Option<String>,
+        url: Option<String>,
+        activate: bool,
+    ) -> Result<(), SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        if !self
+            .profiles()
+            .map_err(SelectionError::InvalidProfile)?
+            .iter()
+            .any(|profile| &profile.id == profile_id)
+        {
+            return Err(SelectionError::UnknownProfile);
+        }
+        self.push_space(
+            window_index,
+            profile_id.clone(),
+            space_id,
+            pane_id,
+            item_id,
+            space_title,
+            tab_title,
+            url,
+            activate,
+        )
+    }
+
+    /// Adds one profile record and its first space with one tab, optionally
+    /// selecting that space. Fails without touching the document if the
+    /// identity, storage identity or name is already in use.
+    pub fn open_profile(
+        &mut self,
+        window_id: &WindowID,
+        profile: Profile,
+        space_id: SpaceID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        space_title: String,
+        tab_title: Option<String>,
+        url: Option<String>,
+        activate: bool,
+    ) -> Result<(), SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let name =
+            Profile::validated_name(&profile.name).map_err(SelectionError::InvalidProfile)?;
+        let existing = self.profiles().map_err(SelectionError::InvalidProfile)?;
+        if existing.iter().any(|other| other.id == profile.id) {
+            return Err(SelectionError::DuplicateProfileIdentity);
+        }
+        if existing
+            .iter()
+            .any(|other| other.storage_id == profile.storage_id)
+        {
+            return Err(SelectionError::DuplicateProfileStorage);
+        }
+        if profile::name_in_use(&existing, &name, None) {
+            return Err(SelectionError::ProfileNameTaken);
+        }
+        if !profile::is_safe_storage_id(&profile.storage_id) {
+            return Err(SelectionError::InvalidProfile(
+                ProfileError::InvalidStorageId(profile.storage_id.clone()),
+            ));
+        }
+        if profile.id.as_str().is_empty() {
+            return Err(SelectionError::InvalidProfile(ProfileError::MissingId));
+        }
+        let mut record = profile.to_value();
+        if let Some(object) = record.as_object_mut() {
+            object.insert("name".into(), Value::String(name.clone()));
+        }
+        let profile_id = profile.id.clone();
+
+        self.push_space(
+            window_index,
+            profile_id,
+            space_id,
+            pane_id,
+            item_id,
+            space_title,
+            tab_title,
+            url,
+            activate,
+        )?;
+        self.envelope.document.profiles.push(record);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_space(
+        &mut self,
+        window_index: usize,
+        profile_id: EngineProfileID,
+        space_id: SpaceID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        space_title: String,
+        tab_title: Option<String>,
+        url: Option<String>,
+        activate: bool,
+    ) -> Result<(), SelectionError> {
+        if self.space_exists(&space_id)
+            || self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .flat_map(|window| &window.spaces)
+                .flat_map(|space| &space.content)
+                .any(|pane| pane.id == pane_id)
+            || self.envelope.document.item_location(&item_id).is_some()
+        {
+            return Err(SelectionError::DuplicateID);
+        }
+        let item = make_tab_item(item_id.clone(), tab_title, url);
+        let space = Space {
+            id: space_id.clone(),
+            title: space_title,
+            profile_id,
+            theme: SpaceTheme::default(),
+            top_apps: vec![],
+            pinned: vec![],
+            unpinned: vec![item],
+            folders: vec![],
+            content: vec![ContentPane {
+                id: pane_id,
+                item_id,
+                width_mode: PaneWidthMode::Contain,
+                custom_width: None,
+                share: None,
+                extra: Map::new(),
+            }],
+            active_pane_id: None,
+            arrangement: PaneArrangement::Row,
+            pane_layout: None,
+            extra: Map::new(),
+        };
+        let window = &mut self.envelope.document.windows[window_index];
+        window.spaces.push(space);
+        if activate {
+            window.active_space_id = Some(space_id);
+        }
+        Ok(())
+    }
+
+    /// Renames a profile without touching its identity or storage directory, so
+    /// a rename never moves cookies to a different profile.
+    pub fn rename_profile(
+        &mut self,
+        profile_id: &EngineProfileID,
+        name: &str,
+    ) -> Result<(), SelectionError> {
+        let name = Profile::validated_name(name).map_err(SelectionError::InvalidProfile)?;
+        let existing = self.profiles().map_err(SelectionError::InvalidProfile)?;
+        if !existing.iter().any(|profile| &profile.id == profile_id) {
+            return Err(SelectionError::UnknownProfile);
+        }
+        if profile::name_in_use(&existing, &name, Some(profile_id)) {
+            return Err(SelectionError::ProfileNameTaken);
+        }
+        let Some(old_name) = self
+            .envelope
+            .document
+            .profiles
+            .iter()
+            .find(|value| {
+                value
+                    .get("id")
+                    .and_then(|id| id.get("rawValue"))
+                    .and_then(Value::as_str)
+                    == Some(profile_id.as_str())
+            })
+            .and_then(|value| value.get("name").and_then(Value::as_str))
+            .map(str::to_owned)
+        else {
+            return Err(SelectionError::UnknownProfile);
+        };
+        let Some(record) = self.envelope.document.profiles.iter_mut().find(|value| {
+            value
+                .get("id")
+                .and_then(|id| id.get("rawValue"))
+                .and_then(Value::as_str)
+                == Some(profile_id.as_str())
+        }) else {
+            return Err(SelectionError::UnknownProfile);
+        };
+        if let Some(object) = record.as_object_mut() {
+            object.insert("name".into(), Value::String(name.clone()));
+        }
+        // A space created with its profile carries the profile's name. Keep the
+        // pair coherent on rename; a space the person titled themselves is left
+        // alone.
+        for window in &mut self.envelope.document.windows {
+            for space in &mut window.spaces {
+                if &space.profile_id == profile_id && space.title == old_name {
+                    space.title = name.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn space_exists(&self, space_id: &SpaceID) -> bool {
+        self.envelope
+            .document
+            .windows
+            .iter()
+            .any(|window| window.spaces.iter().any(|space| &space.id == space_id))
     }
 }
 

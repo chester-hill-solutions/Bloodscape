@@ -269,6 +269,7 @@ fn chrome_owns_focus(state: &State) -> bool {
         || state.dialog_prompt.focused
         || state.find.query.focused
         || organization::is_open(state)
+        || profiles::switcher_open(state)
         || native_flows::review_open(state)
         || auth_flows::review_open(state)
 }
@@ -627,6 +628,9 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if organization::key(state, event, tx) {
         return true;
     }
+    if profiles::key(state, event, tx) {
+        return true;
+    }
     if event.key == Key::Escape && dialogs::escape(state, tx) {
         return true;
     }
@@ -860,6 +864,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         let chrome_focused = state.address.focused
             || state.draft.focused
             || organization::is_open(state)
+            || profiles::switcher_open(state)
             || state.dialog_prompt.focused
             || state.find.query.focused
             || native_flows::review_open(state)
@@ -1293,15 +1298,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Rc::new(RefCell::new(None));
     let attached = Rc::new(RefCell::new(AttachmentState::Pending));
     let mut startup_state = State::new(engine.clone(), attached.clone(), config.start_url.clone());
-    let profiles_enabled =
-        config.profiles || config.private_profiles || config.agent_mode.is_some();
-    if profiles_enabled {
-        profiles::configure_product(
-            &mut startup_state,
-            config.private_profiles,
-            config.agent_mode.is_some(),
-        )?;
-    }
+    // Profiles are the product topology, not a launch preview. Private and
+    // agent identities stay explicit launch choices; `--profiles` is retained
+    // for existing packaging scripts and is now a no-op.
+    profiles::configure_product(
+        &mut startup_state,
+        config.private_profiles,
+        config.agent_mode.is_some(),
+    )?;
     let store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
     let restored = store.load()?;
     persistence::attach(&mut startup_state, store, restored)?;
@@ -1387,41 +1391,45 @@ mod tests {
     #[test]
     fn closed_tab_is_removed_from_its_actual_profile_space() {
         let mut state = initial_state();
+        let mut tx = Tx::default();
         profiles::configure(&mut state).unwrap();
-        let spaces = state
-            .document
-            .workspace()
-            .window(&state.window)
-            .unwrap()
-            .spaces
-            .clone();
-        let current = state.active_id().unwrap();
-        let peer = state.document.tabs(&state.window, &spaces[1].id).unwrap()[0]
-            .id
-            .clone();
-        state.browsers.insert(peer.clone(), BrowserId(9));
-        commit_closed_tab(&mut state, &peer);
+        let personal_space = state.space.clone();
+        let personal_tab = state.active_id().unwrap();
+        profiles::add_profile(&mut state, "Work", &mut tx).unwrap();
+        let work_space = state.space.clone();
+        let work_tab = state.active_id().unwrap();
+        assert_ne!(work_space, personal_space);
+        assert_ne!(work_tab, personal_tab);
+
+        state.browsers.insert(work_tab.clone(), BrowserId(9));
+        commit_closed_tab(&mut state, &work_tab);
         assert!(
             state
                 .document
-                .tabs(&state.window, &spaces[1].id)
+                .tabs(&state.window, &work_space)
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(state.active_id(), Some(current));
-        assert_eq!(state.space, spaces[0].id);
-        assert!(
-            window_has_tabs(&state),
+        assert_eq!(
+            state
+                .document
+                .tabs(&state.window, &personal_space)
+                .unwrap()
+                .len(),
+            1,
             "closing one profile's last tab must retain peers"
         );
-        assert!(!state.browsers.contains_key(&peer));
+        assert!(window_has_tabs(&state));
+        assert!(!state.browsers.contains_key(&work_tab));
     }
 
     #[test]
     fn window_quit_drains_tabs_from_every_profile_space() {
         let mut state = initial_state();
-        profiles::configure(&mut state).unwrap();
         let mut tx = Tx::default();
+        profiles::configure(&mut state).unwrap();
+        profiles::add_profile(&mut state, "Work", &mut tx).unwrap();
+        state.notice.clear();
         request_close_confirmed(&mut state, &mut tx);
         assert!(state.close_flow.drained());
         assert!(!window_has_tabs(&state));

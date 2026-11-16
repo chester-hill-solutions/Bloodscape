@@ -1,27 +1,54 @@
-//! Disposable two-profile preview UI and workspace validation.
+//! Profile identity: durable person profiles, one session-only private space
+//! and the dedicated agent profile.
 //!
-//! The workspace document remains the source of truth for profile and space
-//! selection. This module keeps only session-only draft presentation state.
+//! The workspace document remains the source of truth. Switching a profile
+//! selects a space in that profile; it never relabels the current space, which
+//! would move the person's existing tabs into another cookie jar. This module
+//! owns presentation state only: per-space drafts, the switcher's edit fields
+//! and the live private/agent identities.
 
 use super::*;
 use crab_cef::runtime::{ProfileId, ProfileSpec, ProfileStorage};
-use serde_json::{Value, json};
+use crab_state::{EngineProfileID, Profile, ProfileError, SelectionError, WorkspaceDocument};
+use serde_json::json;
 
 const WINDOW_ID: &str = "ws_rust_profiles";
-const PROFILE_A_ID: &str = "pf_rust_profile_a";
-const PROFILE_B_ID: &str = "pf_rust_profile_b";
-const SPACE_A_ID: &str = "sp_rust_profile_a";
-const SPACE_B_ID: &str = "sp_rust_profile_b";
-const PROFILE_A_STORAGE: &str = "rust-profile-a-disposable";
-const PROFILE_B_STORAGE: &str = "rust-profile-b-disposable";
-const PRIVATE_STORAGE: &str = "rust-private-session";
+const DEFAULT_PROFILE_NAME: &str = "Personal";
+const DEFAULT_SPACE_TITLE: &str = "Personal";
+const DEFAULT_SPACE_ID: &str = "sp_rust_personal";
+const DEFAULT_PANE_ID: &str = "00000000-0000-4000-8000-000000000006";
+const DEFAULT_ITEM_ID: &str = "00000000-0000-4000-8000-000000000005";
+const PRIVATE_PROFILE_NAME: &str = "Private";
+const PRIVATE_SPACE_TITLE: &str = "Private · Session only";
 const AGENT_PROFILE_ID: &str = "pf_rust_agent_profile";
 const AGENT_SPACE_ID: &str = "sp_rust_agent_profile";
-const AGENT_STORAGE: &str = "rust-agent-profile";
+const AGENT_PROFILE_NAME: &str = "Agent session";
+const AGENT_SPACE_TITLE: &str = "Agent session";
+const AGENT_STORAGE: &str = "crab-agent";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FocusField {
+    NewName,
+    Rename,
+}
+
+#[derive(Default)]
+struct Switcher {
+    open: bool,
+    name: TextEdit,
+    rename: TextEdit,
+    error: Option<String>,
+    /// The field is rendered one frame after the panel opens. Focus is skipped
+    /// on the first poll and asserted once Rune has committed the row, the same
+    /// handshake the Find row uses for Cmd-F arriving mid-poll.
+    deferred_focus: Option<FocusField>,
+    defer_focus_once: bool,
+}
 
 #[derive(Default)]
 pub(super) struct ProfileUi {
     pub(super) enabled: bool,
+    /// Per-space chat drafts survive a profile switch and stay in memory only.
     drafts: BTreeMap<SpaceID, String>,
     pending_response_profiles: std::collections::BTreeSet<String>,
     pub(super) private_preview: bool,
@@ -30,99 +57,45 @@ pub(super) struct ProfileUi {
     pub(super) agent_enabled: bool,
     pub(super) agent_profile_id: Option<String>,
     pub(super) agent_space_id: Option<SpaceID>,
+    switcher: Switcher,
 }
 
 pub(super) fn enabled(state: &State) -> bool {
     state.profile_ui.enabled
 }
 
-/// Replace the bootstrap document with the preview's two isolated, nonprivate
-/// profiles. Both spaces receive their own initial tab and URL.
-pub(super) fn configure(state: &mut State) -> Result<(), String> {
-    let profile_a = EngineProfileID::new(PROFILE_A_ID);
-    let space_a = SpaceID::new(SPACE_A_ID);
-    let document = WorkspaceDocument::bootstrap_single_tab(
-        profile_a,
-        "Profile A",
-        PROFILE_A_STORAGE,
-        WindowID::new(WINDOW_ID),
-        space_a,
-        PaneID::new("00000000-0000-4000-8000-000000000006"),
-        SidebarItemID::new("00000000-0000-4000-8000-000000000005"),
-        "Profile A tab",
-        Some(state.initial_url.clone()),
-    );
-    let mut value = document.to_value().map_err(|error| error.to_string())?;
-    let workspace = value
-        .get_mut("document")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "Profile preview workspace is malformed".to_owned())?;
-    let profiles = workspace
-        .get_mut("profiles")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "Profile preview list is malformed".to_owned())?;
-    profiles[0]["name"] = json!("Profile A");
-    profiles.push(profile_record(PROFILE_B_ID, PROFILE_B_STORAGE, "Profile B"));
-
-    let window = workspace
-        .get_mut("windows")
-        .and_then(Value::as_array_mut)
-        .and_then(|windows| windows.first_mut())
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "Profile preview window is malformed".to_owned())?;
-    let spaces = window
-        .get_mut("spaces")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?;
-    let mut profile_b_space = spaces
-        .first()
-        .cloned()
-        .ok_or_else(|| "Profile preview has no initial space".to_owned())?;
-    profile_b_space["id"] = json!({"rawValue": SPACE_B_ID});
-    profile_b_space["title"] = json!("Profile B");
-    profile_b_space["profileID"] = json!({"rawValue": PROFILE_B_ID});
-    profile_b_space["activePaneID"] = json!({"rawValue": "00000000-0000-4000-8000-000000000008"});
-    if let Some(pane) = profile_b_space
-        .get_mut("content")
-        .and_then(Value::as_array_mut)
-        .and_then(|panes| panes.first_mut())
-    {
-        pane["id"] = json!({"rawValue": "00000000-0000-4000-8000-000000000008"});
-        pane["itemID"] = json!({"rawValue": "00000000-0000-4000-8000-000000000007"});
-    } else {
-        return Err("Profile B pane is malformed".into());
-    }
-    let tab = profile_b_space
-        .get_mut("unpinned")
-        .and_then(Value::as_array_mut)
-        .and_then(|tabs| tabs.first_mut())
-        .ok_or_else(|| "Profile B tab is malformed".to_owned())?;
-    tab["id"] = json!({"rawValue": "00000000-0000-4000-8000-000000000007"});
-    tab["customTitle"] = json!("Profile B tab");
-    spaces.push(profile_b_space);
-    window["activeSpaceID"] = json!({"rawValue": SPACE_A_ID});
-
-    state.document = WorkspaceDocument::from_value(value).map_err(|error| error.to_string())?;
-    state.window = WindowID::new(WINDOW_ID);
-    state.space = SpaceID::new(SPACE_A_ID);
-    state.next_id = 9;
-    state.address.replace_text(&state.initial_url);
-    state.draft.replace_text("");
-    state.profile_ui.enabled = true;
-    state.profile_ui.drafts.clear();
-    state.profile_ui.pending_response_profiles.clear();
-    state.profile_ui.private_preview = false;
-    state.profile_ui.private_profile_id = None;
-    state.profile_ui.private_space_id = None;
-    state.profile_ui.agent_enabled = false;
-    state.profile_ui.agent_profile_id = None;
-    state.profile_ui.agent_space_id = None;
-    validate_document(&state.document)
+/// Whether the profile switcher is presented. Chrome focus and Escape routing
+/// consult this so a page never keeps input while the panel is open.
+pub(super) fn switcher_open(state: &State) -> bool {
+    state.profile_ui.switcher.open
 }
 
-/// Configure the product profile topology without replacing normal profiles.
-/// Agent tabs use a dedicated nonprivate profile and are projected out by the
-/// store unless explicitly retained. Private identity is always session-only.
+/// First run: one durable person profile with one space and tab. A restored
+/// document replaces this by the ordinary store path; nothing here is preview
+/// scaffolding, so the identity and storage key are minted once and kept.
+pub(super) fn configure(state: &mut State) -> Result<(), String> {
+    let token = fresh_token()?;
+    let document = WorkspaceDocument::bootstrap_single_tab(
+        EngineProfileID::new(format!("pf_{token}")),
+        DEFAULT_PROFILE_NAME,
+        format!("st-{token}"),
+        WindowID::new(WINDOW_ID),
+        SpaceID::new(DEFAULT_SPACE_ID),
+        PaneID::new(DEFAULT_PANE_ID),
+        SidebarItemID::new(DEFAULT_ITEM_ID),
+        DEFAULT_SPACE_TITLE,
+        Some(state.initial_url.clone()),
+    );
+    state.document = document;
+    state.window = WindowID::new(WINDOW_ID);
+    state.space = SpaceID::new(DEFAULT_SPACE_ID);
+    state.profile_ui.enabled = true;
+    state.profile_ui.switcher = Switcher::default();
+    validate_product_document(state, &state.document)
+}
+
+/// Product topology: person profiles plus, when asked for, one session-only
+/// private space and the dedicated agent profile.
 pub(super) fn configure_product(
     state: &mut State,
     include_private: bool,
@@ -141,266 +114,12 @@ pub(super) fn configure_product(
     validate_product_document(state, &state.document)
 }
 
-/// Enable the dedicated private-profile preview on top of the unchanged V23
-/// two-profile topology. Private tabs are held only in memory and are projected
-/// out by the existing WorkspaceFileStore.
-pub(super) fn configure_private(state: &mut State) -> Result<(), String> {
-    configure(state)?;
-    state.profile_ui.private_preview = true;
-    state.document =
-        append_fresh_private_entries(state, state.document.clone(), state.initial_url.clone())?;
-    validate_private_document(&state.document)
-}
-
-pub(super) fn agent_enabled(state: &State) -> bool {
-    state.profile_ui.agent_enabled
-}
-
 pub(super) fn agent_profile_id(state: &State) -> Option<&str> {
     state.profile_ui.agent_profile_id.as_deref()
 }
 
 pub(super) fn agent_space_id(state: &State) -> Option<&SpaceID> {
     state.profile_ui.agent_space_id.as_ref()
-}
-
-pub(super) fn validate_product_document(
-    state: &State,
-    document: &WorkspaceDocument,
-) -> Result<(), String> {
-    validate_topology(
-        document,
-        state.profile_ui.private_preview,
-        state.profile_ui.agent_enabled,
-        true,
-    )
-}
-
-pub(super) fn validate_product_persisted_document(
-    state: &State,
-    document: &WorkspaceDocument,
-) -> Result<(), String> {
-    validate_topology(document, false, state.profile_ui.agent_enabled, false)
-}
-
-fn validate_topology(
-    document: &WorkspaceDocument,
-    include_private: bool,
-    include_agent: bool,
-    live: bool,
-) -> Result<(), String> {
-    let workspace = document.workspace();
-    let expected_profiles = 2 + include_private as usize + include_agent as usize;
-    let expected_spaces = expected_profiles;
-    if workspace.windows.len() != 1
-        || workspace.windows[0].id.as_str() != WINDOW_ID
-        || workspace.windows[0].mode != crab_state::WindowMode::Normal
-        || workspace.profiles.len() != expected_profiles
-        || workspace.windows[0].spaces.len() != expected_spaces
-    {
-        return Err(
-            "This Rust profile workspace has an unsupported topology; the file was preserved."
-                .into(),
-        );
-    }
-    let base = persistent_projection_for_validation(document)?;
-    validate_document(&base)?;
-
-    if include_private {
-        let private = workspace
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile.get("isIncognito").and_then(Value::as_bool) == Some(true)
-                    && profile.get("isAgentProfile").and_then(Value::as_bool) == Some(false)
-            })
-            .ok_or_else(|| "Private profile metadata is missing".to_owned())?;
-        let id = private
-            .get("id")
-            .and_then(|value| value.get("rawValue"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| "Private profile identity is missing".to_owned())?;
-        if !id.starts_with("pf_rust_private_")
-            || profile_storage_id(private) != Some(PRIVATE_STORAGE)
-        {
-            return Err("Private profile metadata is malformed".into());
-        }
-        let space = workspace.windows[0]
-            .spaces
-            .iter()
-            .find(|space| space.profile_id.as_str() == id)
-            .ok_or_else(|| "Private profile space is missing".to_owned())?;
-        if !space.id.as_str().starts_with("sp_rust_private_")
-            || space.title != "Private · Session only"
-            || (live && space.content.len() != 1)
-        {
-            return Err("Private profile space is malformed".into());
-        }
-    }
-
-    if include_agent {
-        let agent = workspace
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile
-                    .get("id")
-                    .and_then(|value| value.get("rawValue"))
-                    .and_then(Value::as_str)
-                    == Some(AGENT_PROFILE_ID)
-            })
-            .ok_or_else(|| "Agent profile metadata is missing".to_owned())?;
-        if profile_storage_id(agent) != Some(AGENT_STORAGE)
-            || agent.get("isIncognito").and_then(Value::as_bool) != Some(false)
-            || agent.get("isAgentProfile").and_then(Value::as_bool) != Some(true)
-        {
-            return Err("Agent profile metadata is malformed".into());
-        }
-        let space = workspace.windows[0]
-            .space(&SpaceID::new(AGENT_SPACE_ID))
-            .ok_or_else(|| "Agent profile space is missing".to_owned())?;
-        if space.profile_id.as_str() != AGENT_PROFILE_ID
-            || space.title != "Agent session"
-            || (live && space.content.is_empty())
-        {
-            return Err("Agent profile space is malformed".into());
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn restore_product_document(
-    state: &mut State,
-    mut document: WorkspaceDocument,
-) -> Result<WorkspaceDocument, String> {
-    validate_product_persisted_document(state, &document)?;
-    if state.profile_ui.agent_enabled {
-        document = append_agent_entries(state, document, true)?;
-    }
-    if state.profile_ui.private_preview {
-        document = append_fresh_private_entries(state, document, "about:blank".into())?;
-    }
-    validate_product_document(state, &document)?;
-    Ok(document)
-}
-
-pub(super) fn private_preview_enabled(state: &State) -> bool {
-    state.profile_ui.private_preview
-}
-
-pub(super) fn validate_private_document(document: &WorkspaceDocument) -> Result<(), String> {
-    let workspace = document.workspace();
-    if workspace.windows.len() != 1
-        || workspace.windows[0].id.as_str() != WINDOW_ID
-        || workspace.windows[0].mode != crab_state::WindowMode::Normal
-        || workspace.profiles.len() != 3
-    {
-        return Err("This private preview can restore only its own A/B plus private workspace; the file was preserved.".into());
-    }
-    validate_document(&persistent_projection_for_validation(document)?)?;
-    let private_profile = workspace.profiles.get(2).expect("profile count checked");
-    let private_id = private_profile
-        .get("id")
-        .and_then(|value| value.get("rawValue"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Private profile identity is missing".to_owned())?;
-    if !private_id.starts_with("pf_rust_private_")
-        || profile_storage_id(private_profile) != Some(PRIVATE_STORAGE)
-        || private_profile.get("isIncognito").and_then(Value::as_bool) != Some(true)
-        || private_profile
-            .get("isAgentProfile")
-            .and_then(Value::as_bool)
-            != Some(false)
-    {
-        return Err("Private profile metadata is malformed".into());
-    }
-    let window = &workspace.windows[0];
-    if window.spaces.len() != 3 {
-        return Err("Private preview must have exactly one session-only space".into());
-    }
-    let private_space = window
-        .spaces
-        .iter()
-        .find(|space| space.profile_id.as_str() == private_id)
-        .ok_or_else(|| "Private profile space is missing".to_owned())?;
-    if !private_space.id.as_str().starts_with("sp_rust_private_")
-        || private_space.title != "Private · Session only"
-        || private_space.content.len() != 1
-        || private_space
-            .item(&private_space.content[0].item_id)
-            .is_none()
-    {
-        return Err("Private profile space is malformed".into());
-    }
-    Ok(())
-}
-
-pub(super) fn validate_private_persisted_document(
-    document: &WorkspaceDocument,
-) -> Result<(), String> {
-    // WorkspaceFileStore removes incognito profiles, spaces, and active-space
-    // selection before writing. A loaded private-preview workspace is therefore
-    // the unchanged persistent A/B projection.
-    validate_document(document)
-}
-
-fn persistent_projection_for_validation(
-    document: &WorkspaceDocument,
-) -> Result<WorkspaceDocument, String> {
-    let mut value = document.to_value().map_err(|error| error.to_string())?;
-    let workspace = value
-        .get_mut("document")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "Profile preview workspace is malformed".to_owned())?;
-    workspace
-        .get_mut("profiles")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "Profile preview list is malformed".to_owned())?
-        .retain(|profile| {
-            matches!(
-                profile
-                    .get("id")
-                    .and_then(|id| id.get("rawValue"))
-                    .and_then(Value::as_str),
-                Some(PROFILE_A_ID | PROFILE_B_ID)
-            )
-        });
-    let window = workspace
-        .get_mut("windows")
-        .and_then(Value::as_array_mut)
-        .and_then(|windows| windows.first_mut())
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "Profile preview window is malformed".to_owned())?;
-    window
-        .get_mut("spaces")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?
-        .retain(|space| {
-            matches!(
-                space
-                    .get("profileID")
-                    .and_then(|id| id.get("rawValue"))
-                    .and_then(Value::as_str),
-                Some(PROFILE_A_ID | PROFILE_B_ID)
-            )
-        });
-    window["activeSpaceID"] = json!({"rawValue": SPACE_A_ID});
-    WorkspaceDocument::from_value(value).map_err(|error| error.to_string())
-}
-
-/// Recreate the private context after the store has loaded its A/B-only
-/// projection. The caller sets `state.next_id` from that projection first.
-pub(super) fn restore_private_document(
-    state: &mut State,
-    document: WorkspaceDocument,
-) -> Result<WorkspaceDocument, String> {
-    if !private_preview_enabled(state) {
-        return Err("Private profile preview is not enabled".into());
-    }
-    validate_private_persisted_document(&document)?;
-    let document = append_fresh_private_entries(state, document, "about:blank".into())?;
-    validate_private_document(&document)?;
-    Ok(document)
 }
 
 pub(super) fn is_private_active(state: &State) -> bool {
@@ -419,66 +138,196 @@ pub(super) fn is_agent_active(state: &State) -> bool {
         .is_some_and(|space| &state.space == space)
 }
 
+/// A live document must keep one profile per space, at least one person
+/// profile, and the agent profile when agent mode is on. Private identity is
+/// session-only, so it may be absent after a restart.
+pub(super) fn validate_product_document(
+    state: &State,
+    document: &WorkspaceDocument,
+) -> Result<(), String> {
+    let workspace = document.workspace();
+    if workspace.windows.len() != 1 || workspace.windows[0].mode != crab_state::WindowMode::Normal {
+        return Err(
+            "This Rust profile workspace has an unsupported topology; the file was preserved."
+                .into(),
+        );
+    }
+    let profiles = document.profiles().map_err(|error| error.to_string())?;
+    if !profiles.iter().any(Profile::is_switchable) {
+        return Err("This workspace has no person profile; the file was preserved.".into());
+    }
+    if let Some(agent) = profiles.iter().find(|profile| profile.is_agent_profile) {
+        if agent.id.as_str() != AGENT_PROFILE_ID {
+            return Err("The dedicated agent profile has the wrong identity".into());
+        }
+        if state.profile_ui.agent_enabled
+            && workspace
+                .windows
+                .iter()
+                .all(|window| window.space(&SpaceID::new(AGENT_SPACE_ID)).is_none())
+        {
+            return Err("The agent profile space is missing".into());
+        }
+    } else if state.profile_ui.agent_enabled {
+        return Err("The dedicated agent profile is missing".into());
+    }
+    Ok(())
+}
+
+/// The restored document is the person's store, so it may not contain private
+/// or agent records: the store projects those out. Anything else is structural
+/// damage and is refused rather than repaired silently.
+pub(super) fn validate_product_persisted_document(
+    document: &WorkspaceDocument,
+) -> Result<(), String> {
+    let workspace = document.workspace();
+    if workspace.windows.len() != 1 || workspace.windows[0].mode != crab_state::WindowMode::Normal {
+        return Err(
+            "This Rust profile workspace has an unsupported topology; the file was preserved."
+                .into(),
+        );
+    }
+    let profiles = document.profiles().map_err(|error| error.to_string())?;
+    if !profiles.iter().any(Profile::is_switchable) {
+        return Err("This workspace has no person profile; the file was preserved.".into());
+    }
+    if profiles.iter().any(|profile| profile.is_incognito) {
+        return Err(
+            "The saved workspace contains session-only profiles; the file was preserved.".into(),
+        );
+    }
+    if let Some(agent) = profiles.iter().find(|profile| profile.is_agent_profile) {
+        if agent.id.as_str() != AGENT_PROFILE_ID || agent.storage_id != AGENT_STORAGE {
+            return Err(
+                "The saved workspace has a foreign agent profile; the file was preserved.".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Restored person profiles plus the session-only identities this launch runs
+/// with. The caller has already set `state.space` from the saved selection.
+pub(super) fn restore_product_document(
+    state: &mut State,
+    mut document: WorkspaceDocument,
+) -> Result<WorkspaceDocument, String> {
+    validate_product_persisted_document(&document)?;
+    if state.profile_ui.agent_enabled {
+        document = append_agent_entries(state, document, true)?;
+    }
+    if state.profile_ui.private_preview {
+        if let Some(space) = first_private_space(&document) {
+            adopt_private_space(state, &document, space)?;
+        } else {
+            document = append_fresh_private_entries(state, document, "about:blank".into())?;
+        }
+    }
+    validate_product_document(state, &document)?;
+    Ok(document)
+}
+
+fn first_private_space(document: &WorkspaceDocument) -> Option<SpaceID> {
+    let workspace = document.workspace();
+    let private_profile = workspace
+        .profiles
+        .iter()
+        .filter_map(|value| Profile::from_value(value).ok())
+        .find(|profile| profile.is_incognito && !profile.is_agent_profile)?;
+    workspace
+        .windows
+        .iter()
+        .flat_map(|window| &window.spaces)
+        .find(|space| space.profile_id == private_profile.id)
+        .map(|space| space.id.clone())
+}
+
+fn adopt_private_space(
+    state: &mut State,
+    document: &WorkspaceDocument,
+    space: SpaceID,
+) -> Result<(), String> {
+    let profile_id = document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&space))
+        .map(|space| space.profile_id.as_str().to_owned())
+        .ok_or_else(|| "The private space is missing from the window".to_owned())?;
+    state.profile_ui.private_profile_id = Some(profile_id);
+    state.profile_ui.private_space_id = Some(space);
+    Ok(())
+}
+
 fn append_fresh_private_entries(
     state: &mut State,
     document: WorkspaceDocument,
     initial_url: String,
 ) -> Result<WorkspaceDocument, String> {
-    let nonce = fresh_nonce()?;
-    let profile_id = format!("pf_rust_private_{nonce}");
-    let space_id = SpaceID::new(format!("sp_rust_private_{nonce}"));
-    let tab_id = format!("si_rust_private_{nonce}_tab");
-    let pane_id = format!("pn_rust_private_{nonce}_pane");
-    let private_template = WorkspaceDocument::bootstrap_single_tab(
-        EngineProfileID::new(profile_id.clone()),
-        "Private",
-        PRIVATE_STORAGE,
-        WindowID::new(WINDOW_ID),
-        space_id.clone(),
-        PaneID::new(pane_id.clone()),
-        SidebarItemID::new(tab_id.clone()),
-        "Private tab",
-        Some(initial_url),
-    );
-    let mut template = private_template
-        .to_value()
-        .map_err(|error| error.to_string())?;
-    let template_workspace = template
-        .get_mut("document")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "Private profile template is malformed".to_owned())?;
-    template_workspace["profiles"][0]["name"] = json!("Private");
-    template_workspace["profiles"][0]["isIncognito"] = json!(true);
-    template_workspace["profiles"][0]["isAgentProfile"] = json!(false);
-    template_workspace["windows"][0]["spaces"][0]["title"] = json!("Private · Session only");
-    let private_profile = template_workspace["profiles"][0].clone();
-    let private_space = template_workspace["windows"][0]["spaces"][0].clone();
-
-    let mut value = document.to_value().map_err(|error| error.to_string())?;
-    let workspace = value
-        .get_mut("document")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "Profile preview workspace is malformed".to_owned())?;
-    workspace
-        .get_mut("profiles")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "Profile preview list is malformed".to_owned())?
-        .push(private_profile);
-    let window = workspace
-        .get_mut("windows")
-        .and_then(Value::as_array_mut)
-        .and_then(|windows| windows.first_mut())
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| "Profile preview window is malformed".to_owned())?;
-    let spaces = window
-        .get_mut("spaces")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?;
-    spaces.push(private_space);
-
-    state.profile_ui.private_profile_id = Some(profile_id);
-    state.profile_ui.private_space_id = Some(space_id);
-    WorkspaceDocument::from_value(value).map_err(|error| error.to_string())
+    // Reuse the existing session profile (there is at most one) or make one.
+    let profiles = document.profiles().map_err(|error| error.to_string())?;
+    let existing = profiles
+        .into_iter()
+        .find(|profile| profile.is_incognito && !profile.is_agent_profile);
+    let (profile, known) = match existing {
+        Some(profile) => (profile, true),
+        None => {
+            let token = fresh_token()?;
+            (
+                Profile::from_value(&json!({
+                    "id": {"rawValue": format!("pf_{token}")},
+                    "storageID": format!("st-{token}"),
+                    "name": PRIVATE_PROFILE_NAME,
+                    "isIncognito": true,
+                    "isAgentProfile": false
+                }))
+                .map_err(|error| error.to_string())?,
+                false,
+            )
+        }
+    };
+    let window_id = WindowID::new(WINDOW_ID);
+    if let Some(space) = document.first_space_for_profile(&window_id, &profile.id) {
+        state.profile_ui.private_profile_id = Some(profile.id.as_str().to_owned());
+        state.profile_ui.private_space_id = Some(space);
+        return Ok(document);
+    }
+    let token = fresh_token()?;
+    let space = SpaceID::new(format!("sp_{token}"));
+    let pane = PaneID::new(format!("pn_{token}"));
+    let item = SidebarItemID::new(format!("si_{token}"));
+    let mut document = document;
+    if known {
+        document
+            .open_space_for_profile(
+                &window_id,
+                &profile.id,
+                space.clone(),
+                pane,
+                item,
+                PRIVATE_SPACE_TITLE.into(),
+                Some("Private tab".into()),
+                Some(initial_url),
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+    } else {
+        document
+            .open_profile(
+                &window_id,
+                profile.clone(),
+                space.clone(),
+                pane,
+                item,
+                PRIVATE_SPACE_TITLE.into(),
+                Some("Private tab".into()),
+                Some(initial_url),
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    state.profile_ui.private_profile_id = Some(profile.id.as_str().to_owned());
+    state.profile_ui.private_space_id = Some(space);
+    Ok(document)
 }
 
 fn append_agent_entries(
@@ -486,230 +335,112 @@ fn append_agent_entries(
     mut document: WorkspaceDocument,
     fresh_tab: bool,
 ) -> Result<WorkspaceDocument, String> {
-    let profile_exists = document
-        .workspace()
-        .profiles
+    let window_id = WindowID::new(WINDOW_ID);
+    let profiles = document.profiles().map_err(|error| error.to_string())?;
+    let agent_profile = profiles
         .iter()
-        .any(|profile| profile_id(profile) == Some(AGENT_PROFILE_ID));
-    let space_exists = document
-        .workspace()
-        .windows
-        .iter()
-        .any(|window| window.space(&SpaceID::new(AGENT_SPACE_ID)).is_some());
+        .find(|profile| profile.id.as_str() == AGENT_PROFILE_ID)
+        .cloned();
+    let agent_space_present = document
+        .first_space_for_profile(&window_id, &EngineProfileID::new(AGENT_PROFILE_ID))
+        .is_some();
 
-    if !profile_exists || !space_exists {
-        let nonce = fresh_nonce()?;
-        let tab_id = format!("si_rust_agent_{nonce}_tab");
-        let pane_id = format!("pn_rust_agent_{nonce}_pane");
-        let template = WorkspaceDocument::bootstrap_single_tab(
-            EngineProfileID::new(AGENT_PROFILE_ID),
-            "Agent session",
-            AGENT_STORAGE,
-            WindowID::new(WINDOW_ID),
-            SpaceID::new(AGENT_SPACE_ID),
-            PaneID::new(pane_id),
-            SidebarItemID::new(tab_id),
-            "Agent tab",
-            Some("about:blank".into()),
-        );
-        let mut template_value = template.to_value().map_err(|error| error.to_string())?;
-        let template_workspace = template_value
-            .get_mut("document")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| "Agent profile template is malformed".to_owned())?;
-        template_workspace["windows"][0]["spaces"][0]["title"] = json!("Agent session");
-        let mut value = document.to_value().map_err(|error| error.to_string())?;
-        let workspace = value
-            .get_mut("document")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| "Profile preview workspace is malformed".to_owned())?;
-        if !profile_exists {
-            let mut profile = template_workspace["profiles"][0].clone();
-            profile["name"] = json!("Agent session");
-            profile["isIncognito"] = json!(false);
-            profile["isAgentProfile"] = json!(true);
-            workspace
-                .get_mut("profiles")
-                .and_then(Value::as_array_mut)
-                .ok_or_else(|| "Profile preview list is malformed".to_owned())?
-                .push(profile);
-        }
-        if !space_exists {
-            let space = template_workspace["windows"][0]["spaces"][0].clone();
-            let window = workspace
-                .get_mut("windows")
-                .and_then(Value::as_array_mut)
-                .and_then(|windows| {
-                    windows.iter_mut().find(|window| {
-                        window
-                            .get("id")
-                            .and_then(|id| id.get("rawValue"))
-                            .and_then(Value::as_str)
-                            == Some(WINDOW_ID)
-                    })
-                })
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| "Profile preview window is malformed".to_owned())?;
-            window
-                .get_mut("spaces")
-                .and_then(Value::as_array_mut)
-                .ok_or_else(|| "Profile preview spaces are malformed".to_owned())?
-                .push(space);
-        }
-        document = WorkspaceDocument::from_value(value).map_err(|error| error.to_string())?;
-    }
-
-    let profile = document
-        .workspace()
-        .profiles
-        .iter()
-        .find(|profile| profile_id(profile) == Some(AGENT_PROFILE_ID))
-        .ok_or_else(|| "Agent profile metadata is missing".to_owned())?;
-    if profile_storage_id(profile) != Some(AGENT_STORAGE)
-        || profile.get("isIncognito").and_then(Value::as_bool) != Some(false)
-        || profile.get("isAgentProfile").and_then(Value::as_bool) != Some(true)
-    {
-        return Err("Agent profile metadata is malformed".into());
-    }
-    if fresh_tab && space_exists {
-        let nonce = fresh_nonce()?;
+    if agent_profile.is_none() {
+        let profile = Profile::from_value(&json!({
+            "id": {"rawValue": AGENT_PROFILE_ID},
+            "storageID": AGENT_STORAGE,
+            "name": AGENT_PROFILE_NAME,
+            "isIncognito": false,
+            "isAgentProfile": true
+        }))
+        .map_err(|error| error.to_string())?;
+        let token = fresh_token()?;
         document
-            .open_tab(
-                &WindowID::new(WINDOW_ID),
-                &SpaceID::new(AGENT_SPACE_ID),
-                PaneID::new(format!("pn_rust_agent_{nonce}_pane")),
-                SidebarItemID::new(format!("si_rust_agent_{nonce}_tab")),
+            .open_profile(
+                &window_id,
+                profile,
+                SpaceID::new(AGENT_SPACE_ID),
+                PaneID::new(format!("pn_agent_{token}")),
+                SidebarItemID::new(format!("si_agent_{token}")),
+                AGENT_SPACE_TITLE.into(),
                 Some("Agent tab".into()),
                 Some("about:blank".into()),
-                true,
+                false,
             )
             .map_err(|error| error.to_string())?;
+    } else if !agent_space_present {
+        let token = fresh_token()?;
+        document
+            .open_space_for_profile(
+                &window_id,
+                &EngineProfileID::new(AGENT_PROFILE_ID),
+                SpaceID::new(AGENT_SPACE_ID),
+                PaneID::new(format!("pn_agent_{token}")),
+                SidebarItemID::new(format!("si_agent_{token}")),
+                AGENT_SPACE_TITLE.into(),
+                Some("Agent tab".into()),
+                Some("about:blank".into()),
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+    } else if fresh_tab {
+        let token = fresh_token()?;
+        document
+            .open_tab(
+                &window_id,
+                &SpaceID::new(AGENT_SPACE_ID),
+                PaneID::new(format!("pn_agent_{token}")),
+                SidebarItemID::new(format!("si_agent_{token}")),
+                Some("Agent tab".into()),
+                Some("about:blank".into()),
+                false,
+            )
+            .map_err(|error| error.to_string())?;
+    }
+
+    let agent = document
+        .profiles()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|profile| profile.id.as_str() == AGENT_PROFILE_ID)
+        .ok_or_else(|| "Agent profile metadata is missing".to_owned())?;
+    if !agent.is_agent_profile || agent.storage_id != AGENT_STORAGE {
+        return Err("Agent profile metadata is malformed".into());
     }
     state.profile_ui.agent_profile_id = Some(AGENT_PROFILE_ID.into());
     state.profile_ui.agent_space_id = Some(SpaceID::new(AGENT_SPACE_ID));
     Ok(document)
 }
 
-fn fresh_nonce() -> Result<String, String> {
-    let token = std::time::SystemTime::now()
+fn fresh_token() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect());
+    }
+    // Correctness does not depend on secrecy, only on not repeating an identity.
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
         .as_nanos();
-    Ok(format!("{token:x}-{}", std::process::id()))
-}
-
-fn profile_id(profile: &Value) -> Option<&str> {
-    profile
-        .get("id")
-        .and_then(|value| value.get("rawValue"))
-        .and_then(Value::as_str)
-}
-
-fn profile_record(id: &str, storage_id: &str, name: &str) -> Value {
-    json!({
-        "id": {"rawValue": id},
-        "storageID": storage_id,
-        "name": name,
-        "isIncognito": false,
-        "isAgentProfile": false
-    })
-}
-
-fn profile_storage_id(profile: &Value) -> Option<&str> {
-    profile.get("storageID").and_then(Value::as_str)
-}
-
-/// Validate only this preview's dedicated profile topology. It intentionally
-/// leaves normal tab counts and titles editable/persistable.
-pub(super) fn validate_document(document: &WorkspaceDocument) -> Result<(), String> {
-    let workspace = document.workspace();
-    let ids = [PROFILE_A_ID, PROFILE_B_ID];
-    let stores = [PROFILE_A_STORAGE, PROFILE_B_STORAGE];
-    if workspace.windows.len() != 1
-        || workspace.windows[0].id.as_str() != WINDOW_ID
-        || workspace.windows[0].mode != crab_state::WindowMode::Normal
-        || workspace.profiles.len() != 2
-    {
-        return Err("This profile preview can restore only its own two-profile workspace; the file was preserved.".into());
-    }
-    for (index, (id, storage)) in ids.into_iter().zip(stores).enumerate() {
-        let profile = &workspace.profiles[index];
-        if profile
-            .get("id")
-            .and_then(|v| v.get("rawValue"))
-            .and_then(Value::as_str)
-            != Some(id)
-            || profile_storage_id(profile) != Some(storage)
-            || profile.get("isIncognito").and_then(Value::as_bool) != Some(false)
-            || profile.get("isAgentProfile").and_then(Value::as_bool) != Some(false)
-        {
-            return Err("This profile preview can restore only its own two-profile workspace; the file was preserved.".into());
-        }
-    }
-    let window = &workspace.windows[0];
-    if window.spaces.len() != 2
-        || !window.spaces.iter().any(|space| {
-            space.id.as_str() == SPACE_A_ID && space.profile_id.as_str() == PROFILE_A_ID
-        })
-        || !window.spaces.iter().any(|space| {
-            space.id.as_str() == SPACE_B_ID && space.profile_id.as_str() == PROFILE_B_ID
-        })
-    {
-        return Err("This profile preview can restore only its own two-profile workspace; the file was preserved.".into());
-    }
-    Ok(())
-}
-
-pub(super) fn spec_for_space(state: &State, id: &SpaceID) -> Result<ProfileSpec, String> {
-    let space = state
-        .document
-        .workspace()
-        .window(&state.window)
-        .and_then(|window| window.space(id))
-        .ok_or_else(|| "Space does not belong to the profile preview".to_owned())?;
-    spec_for_profile(state, space.profile_id.as_str())
-}
-
-pub(super) fn spec_for_item(state: &State, item: &SidebarItemID) -> Result<ProfileSpec, String> {
-    let workspace = state.document.workspace();
-    let (window_id, space_id) = workspace
-        .item_location(item)
-        .ok_or_else(|| "Tab does not belong to the profile preview".to_owned())?;
-    if window_id != &state.window {
-        return Err("Tab does not belong to the profile preview window".into());
-    }
-    spec_for_space(state, space_id)
+    Ok(format!("{nanos:x}-{}", std::process::id()))
 }
 
 fn spec_for_profile(state: &State, id: &str) -> Result<ProfileSpec, String> {
     let profile = state
         .document
-        .workspace()
-        .profiles
-        .iter()
-        .find(|profile| {
-            profile
-                .get("id")
-                .and_then(|value| value.get("rawValue"))
-                .and_then(Value::as_str)
-                == Some(id)
-        })
+        .profiles()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|profile| profile.id.as_str() == id)
         .ok_or_else(|| "Profile metadata is missing".to_owned())?;
-    if profile_storage_id(profile).is_none() {
-        return Err("Profile storage metadata is missing".into());
-    }
-    let is_incognito = profile
-        .get("isIncognito")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "Profile privacy metadata is missing or malformed".to_owned())?;
-    profile
-        .get("isAgentProfile")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| "Profile agent metadata is missing or malformed".to_owned())?;
     let id = ProfileId::new(id).map_err(|error| error.to_string())?;
     Ok(ProfileSpec {
         id,
-        storage: if is_incognito {
+        storage: if profile.is_incognito {
             ProfileStorage::InMemory
         } else {
             ProfileStorage::Persistent
@@ -717,18 +448,35 @@ fn spec_for_profile(state: &State, id: &str) -> Result<ProfileSpec, String> {
     })
 }
 
-fn select_profile_space(state: &mut State, space_id: SpaceID, tx: &mut Tx) {
-    if !enabled(state)
-        || state.review.is_some()
-        || state.close_flow.window_closing()
-        || state.find.open
-        || native_flows::review_open(state)
-        || auth_flows::review_open(state)
-        || state.space == space_id
-    {
-        return;
-    }
-    let _ = select_profile_space_internal(state, space_id, tx, false);
+pub(super) fn spec_for_space(state: &State, space_id: &SpaceID) -> Result<ProfileSpec, String> {
+    let workspace = state.document.workspace();
+    let profile_id = workspace
+        .windows
+        .iter()
+        .flat_map(|window| &window.spaces)
+        .find(|space| &space.id == space_id)
+        .map(|space| space.profile_id.as_str().to_owned())
+        .ok_or_else(|| "Space metadata is missing".to_owned())?;
+    spec_for_profile(state, &profile_id)
+}
+
+pub(super) fn spec_for_item(state: &State, item: &SidebarItemID) -> Result<ProfileSpec, String> {
+    let workspace = state.document.workspace();
+    let Some((_, space)) = workspace.item_location(item) else {
+        return Err("Tab metadata is missing".to_owned());
+    };
+    spec_for_space(state, space)
+}
+
+fn current_profile(state: &State) -> Option<Profile> {
+    let workspace = state.document.workspace();
+    let space = workspace.window(&state.window)?.space(&state.space)?;
+    state
+        .document
+        .profiles()
+        .ok()?
+        .into_iter()
+        .find(|profile| profile.id == space.profile_id)
 }
 
 /// Deliberate page-request Review can select the exact request's space while a
@@ -776,10 +524,10 @@ fn select_profile_space_internal(
     organization::close_for_context_change(state);
     omnibox::dismiss(state, tx);
     let Some(window) = state.document.workspace().window(&state.window) else {
-        return Err("Profile preview window is missing".into());
+        return Err("Profile window is missing".into());
     };
     if !window.spaces.iter().any(|space| space.id == space_id) {
-        return Err("Space does not belong to the profile preview window".into());
+        return Err("Space does not belong to this window".into());
     }
 
     state
@@ -820,82 +568,532 @@ fn select_profile_space_internal(
     Ok(())
 }
 
+fn switcher_blocked(state: &State) -> bool {
+    state.close_flow.window_closing()
+        || state.review.is_some()
+        || state.find.open
+        || native_flows::review_open(state)
+        || auth_flows::review_open(state)
+}
+
+/// Opens the switcher, clears its drafts and arms the new-profile field so
+/// "New Profile" is one keystroke away rather than two clicks.
+pub(super) fn open_switcher(state: &mut State, _tx: &mut Tx) {
+    if switcher_blocked(state) {
+        return;
+    }
+    organization::close_for_context_change(state);
+    let current_name = current_profile(state)
+        .map(|profile| profile.name)
+        .unwrap_or_default();
+    let switcher = &mut state.profile_ui.switcher;
+    switcher.open = true;
+    switcher.error = None;
+    switcher.name.replace_text("");
+    switcher.rename.replace_text(&current_name);
+    switcher.name.focused = true;
+    switcher.deferred_focus = Some(FocusField::NewName);
+    switcher.defer_focus_once = true;
+    state.address.focused = false;
+    state.draft.focused = false;
+    state.chrome_focused = true;
+    if let (Some(browser), Some(runtime)) =
+        (state.active_browser(), state.engine.borrow_mut().as_mut())
+    {
+        let _ = runtime.focus(browser, false);
+    }
+}
+
+pub(super) fn close_switcher(state: &mut State, tx: &mut Tx) {
+    let switcher = &mut state.profile_ui.switcher;
+    if !switcher.open {
+        return;
+    }
+    switcher.open = false;
+    switcher.name.focused = false;
+    switcher.rename.focused = false;
+    switcher.deferred_focus = None;
+    switcher.defer_focus_once = false;
+    switcher.error = None;
+    state.chrome_focused = false;
+    if let Some(browser) = state.active_browser() {
+        if let Some(runtime) = state.engine.borrow_mut().as_mut() {
+            let _ = runtime.focus(browser, true);
+        }
+    }
+    tx.blur();
+}
+
+const SWITCHER_NAME_KEY: &str = "rust-profile-name";
+const SWITCHER_RENAME_KEY: &str = "rust-profile-rename";
+
+/// Creates a profile with its own durable storage identity and space, then
+/// selects that space. Validation mirrors the shipped Swift copy.
+fn create_profile(state: &mut State, tx: &mut Tx) -> bool {
+    let name = state.profile_ui.switcher.name.text.clone();
+    match add_profile(state, &name, tx) {
+        Ok(()) => {
+            state.profile_ui.switcher.name.replace_text("");
+            close_switcher(state, tx);
+            true
+        }
+        Err(error) => {
+            state.profile_ui.switcher.error = Some(error);
+            false
+        }
+    }
+}
+
+/// Adds one person profile with its own durable storage identity and a space
+/// in this window, then selects that space. The shared entry point for the
+/// switcher and for tests that need a second profile.
+pub(super) fn add_profile(state: &mut State, name: &str, _tx: &mut Tx) -> Result<(), String> {
+    let name = name.trim().to_owned();
+    if name.is_empty() {
+        return Err("A profile needs a name.".into());
+    }
+    let token = fresh_token().map_err(|_| "Could not create a profile.".to_owned())?;
+    let profile = Profile::from_value(&json!({
+        "id": {"rawValue": format!("pf_{token}")},
+        "storageID": format!("st-{token}"),
+        "name": name,
+        "isIncognito": false,
+        "isAgentProfile": false
+    }))
+    .map_err(|error| profile_error_copy(&error))?;
+    let (pane, item) =
+        next_tab_ids(state).ok_or_else(|| "Workspace ID sequence is exhausted".to_owned())?;
+    let space = SpaceID::new(format!("sp_{token}"));
+    state
+        .document
+        .open_profile(
+            &state.window,
+            profile,
+            space.clone(),
+            pane,
+            item,
+            name.clone(),
+            Some("New tab".into()),
+            Some(state.initial_url.clone()),
+            true,
+        )
+        .map_err(|error| selection_error_copy(&error, &name))?;
+    state.space = space;
+    state.notice = format!("Created profile {name}");
+    state.sync_browsers();
+    Ok(())
+}
+
+/// Switches to a profile by selecting one of its spaces, creating the space
+/// when the profile has none in this window. Never relabels the current space.
+fn switch_to_profile(state: &mut State, profile_id: &EngineProfileID, tx: &mut Tx) {
+    if switcher_blocked(state) {
+        return;
+    }
+    let Ok(profiles) = state.document.switchable_profiles() else {
+        state.profile_ui.switcher.error = Some("This workspace's profiles cannot be read.".into());
+        return;
+    };
+    let Some(profile) = profiles
+        .into_iter()
+        .find(|profile| &profile.id == profile_id)
+    else {
+        return;
+    };
+    if let Some(space) = state
+        .document
+        .first_space_for_profile(&state.window, &profile.id)
+    {
+        let _ = select_profile_space_internal(state, space, tx, false);
+    } else {
+        if let Some(space) = open_space_for(state, &profile) {
+            let _ = select_profile_space_internal(state, space, tx, false);
+        }
+    }
+    close_switcher(state, tx);
+    state.notice = format!("Switched to {}", profile.name);
+}
+
+fn open_space_for(state: &mut State, profile: &Profile) -> Option<SpaceID> {
+    let token = fresh_token().ok()?;
+    let (pane, item) = next_tab_ids(state)?;
+    let space = SpaceID::new(format!("sp_{token}"));
+    match state.document.open_space_for_profile(
+        &state.window,
+        &profile.id,
+        space.clone(),
+        pane,
+        item,
+        profile.name.clone(),
+        Some("New tab".into()),
+        Some(state.initial_url.clone()),
+        true,
+    ) {
+        Ok(()) => Some(space),
+        Err(error) => {
+            state.profile_ui.switcher.error = Some(selection_error_copy(&error, &profile.name));
+            None
+        }
+    }
+}
+
+fn rename_current_profile(state: &mut State) -> bool {
+    let Some(profile) = current_profile(state) else {
+        state.profile_ui.switcher.error = Some("The current profile is missing.".into());
+        return false;
+    };
+    let name = state.profile_ui.switcher.rename.text.trim().to_owned();
+    match state.document.rename_profile(&profile.id, &name) {
+        Ok(()) => {
+            state.profile_ui.switcher.error = None;
+            state.notice = format!("Renamed profile to {name}");
+            true
+        }
+        Err(error) => {
+            state.profile_ui.switcher.error = Some(selection_error_copy(&error, &name));
+            false
+        }
+    }
+}
+
+/// Opens one session-only private space per window, reusing the existing one
+/// exactly as the shipped behaviour does.
+fn open_private_space(state: &mut State, tx: &mut Tx) {
+    if switcher_blocked(state) {
+        return;
+    }
+    if let Some(space) = state.profile_ui.private_space_id.clone() {
+        let _ = select_profile_space_internal(state, space, tx, false);
+        state.notice = "Private space — history and tabs are not saved".into();
+        close_switcher(state, tx);
+        return;
+    }
+    let initial_url = state.initial_url.clone();
+    let document = state.document.clone();
+    match append_fresh_private_entries(state, document, initial_url) {
+        Ok(document) => {
+            state.document = document;
+            if let Some(space) = state.profile_ui.private_space_id.clone() {
+                let _ = select_profile_space_internal(state, space, tx, false);
+                state.notice = "Private space — history and tabs are not saved".into();
+            }
+            close_switcher(state, tx);
+        }
+        Err(error) => {
+            state.profile_ui.switcher.error = Some(error);
+        }
+    }
+}
+
+fn next_tab_ids(state: &mut State) -> Option<(PaneID, SidebarItemID)> {
+    if state.next_id > 999_999_999_997 {
+        return None;
+    }
+    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    state.next_id += 1;
+    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    state.next_id += 1;
+    Some((pane, item))
+}
+
+fn profile_error_copy(error: &ProfileError) -> String {
+    match error {
+        ProfileError::InvalidName(reason) => format!("A profile name is invalid: {reason}."),
+        other => format!("Could not create a profile: {other}."),
+    }
+}
+
+fn selection_error_copy(error: &SelectionError, name: &str) -> String {
+    match error {
+        SelectionError::ProfileNameTaken => {
+            format!("A profile named {name} already exists.")
+        }
+        SelectionError::InvalidProfile(profile_error) => profile_error_copy(profile_error),
+        other => format!("Could not update profiles: {other}."),
+    }
+}
+
+/// Switcher keys travel through the same global handler as every other chrome
+/// surface. Escape closes; the chords match the shipped menu where one exists.
+pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if !enabled(state) || state.close_flow.window_closing() {
+        return false;
+    }
+    let composing = state.profile_ui.switcher.name.is_composing()
+        || state.profile_ui.switcher.rename.is_composing();
+    if composing {
+        return false;
+    }
+    if state.profile_ui.switcher.open && event.key == Key::Escape {
+        close_switcher(state, tx);
+        return true;
+    }
+    if event.is_command('p') && event.mods.shift {
+        open_switcher(state, tx);
+        return true;
+    }
+    if event.is_command('n') && event.mods.shift {
+        open_private_space(state, tx);
+        return true;
+    }
+    false
+}
+
 pub(super) fn bar(state: &State) -> El {
     if !enabled(state) {
         return el().h(0.0);
     }
     let p = harbour::palette();
-    let mut entries = vec![
-        (SpaceID::new(SPACE_A_ID), "Profile A".to_owned(), false),
-        (SpaceID::new(SPACE_B_ID), "Profile B".to_owned(), false),
-    ];
-    if private_preview_enabled(state) {
-        if let Some(space) = state.profile_ui.private_space_id.clone() {
-            entries.push((space, "Private · Session only".to_owned(), true));
-        }
-    }
-    if agent_enabled(state) {
-        if let Some(space) = state.profile_ui.agent_space_id.clone() {
-            entries.push((space, "Agent session".to_owned(), false));
-        }
-    }
-    let buttons = entries.into_iter().map(|(space_id, base_label, private)| {
-        let id = space_id.as_str().to_owned();
-        let selected = state.space == space_id;
-        let pending = spec_for_space(state, &space_id)
-            .ok()
-            .is_some_and(|profile| {
-                state
-                    .profile_ui
-                    .pending_response_profiles
-                    .contains(profile.id.as_str())
-            });
-        let label = if pending {
-            format!("{base_label} · Needs response")
-        } else {
-            base_label
-        };
-        let key = format!("rust-profile-{id}");
-        el().key(key)
-            .role("tab")
-            .label(label.clone())
-            .focusable(true)
-            .focus_selected(selected)
-            .disabled(
-                state.review.is_some()
-                    || state.close_flow.window_closing()
-                    || state.find.open
-                    || native_flows::review_open(state)
-                    || auth_flows::review_open(state),
-            )
-            .h(if private { 44.0 } else { 34.0 })
-            .min_h(if private { 44.0 } else { 34.0 })
-            .w_full()
-            .radius(5.0)
-            .fill(if selected { p.selected } else { p.control })
-            .child(
-                text(label)
-                    .w_full()
-                    .wrap()
-                    .color(if selected { p.focus } else { p.text }),
-            )
-            .on_press_tx(move |state: &mut State, tx| {
-                select_profile_space(state, space_id.clone(), tx)
-            })
-    });
-    col()
+    let current = current_profile(state);
+    let private_active = is_private_active(state);
+    let agent_active = is_agent_active(state);
+    let name = current
+        .as_ref()
+        .map(|profile| profile.name.clone())
+        .unwrap_or_else(|| "Profile".into());
+    let label = if private_active {
+        "Profile · Private".to_owned()
+    } else if agent_active {
+        "Profile · Agent".to_owned()
+    } else {
+        format!("Profile · {name}")
+    };
+    let blocked = switcher_blocked(state);
+    let mut column = col()
         .key("rust-profile-bar")
-        .role("tablist")
+        .role("region")
         .w_full()
         .gap(5.0)
-        .children(buttons)
+        .child(
+            el().key("rust-profile-open")
+                .role("button")
+                .label(format!("Profiles, currently {name}"))
+                .focusable(true)
+                .disabled(blocked)
+                .h(34.0)
+                .min_h(34.0)
+                .w_full()
+                .radius(5.0)
+                .fill(p.control)
+                .border(1.0, p.line)
+                .on_press_tx(|state: &mut State, tx| open_switcher(state, tx))
+                .child(text(label).w_full().wrap().color(p.text)),
+        );
+    if state.profile_ui.switcher.open {
+        column = column.child(switcher_panel(state));
+    }
+    column
+}
+
+fn switcher_panel(state: &State) -> El {
+    let p = harbour::palette();
+    let switcher = &state.profile_ui.switcher;
+    let profiles = state.document.switchable_profiles().unwrap_or_default();
+    let current = current_profile(state);
+    let current_id = current.as_ref().map(|profile| profile.id.clone());
+    let blocked = switcher_blocked(state);
+
+    let rows = profiles.iter().map(|profile| {
+        let is_current = Some(&profile.id) == current_id.as_ref();
+        let detail = if profile.is_incognito {
+            "Private — storage is not kept"
+        } else {
+            "Stored on this Mac"
+        };
+        let mut row = col()
+            .key(format!("rust-profile-row-{}", profile.id.as_str()))
+            .w_full()
+            .gap(2.0)
+            .padding(6.0)
+            .radius(5.0)
+            .fill(if is_current { p.selected } else { p.control })
+            .child(
+                text(profile.name.clone())
+                    .w_full()
+                    .wrap()
+                    .color(if is_current { p.focus } else { p.text }),
+            )
+            .child(text(detail).w_full().wrap().color(p.secondary));
+        if is_current {
+            row = row.child(text("Current").color(p.secondary));
+        } else {
+            let id = profile.id.clone();
+            row = row.child(
+                el().key(format!("rust-profile-switch-{}", profile.id.as_str()))
+                    .role("button")
+                    .label(format!("Switch to {}", profile.name))
+                    .focusable(true)
+                    .disabled(blocked)
+                    .w_full()
+                    .h(30.0)
+                    .radius(5.0)
+                    .border(1.0, p.line)
+                    .fill(p.control)
+                    .on_press_tx(move |state: &mut State, tx| switch_to_profile(state, &id, tx))
+                    .child(text("Switch").w_full().color(p.text)),
+            );
+        }
+        row
+    });
+
+    let create_enabled = !blocked && !switcher.name.text.trim().is_empty();
+    // The list scrolls inside a bounded height so many profiles never push the
+    // tab list or the create/rename controls out of the context column. A row
+    // with a Switch action is name + detail + button + padding.
+    let row_height = 96.0;
+    let list_height = (profiles.len() as f32 * row_height).clamp(row_height, 288.0);
+    let mut panel = col()
+        .key("rust-profile-switcher")
+        .role("region")
+        .w_full()
+        .gap(5.0)
+        .padding(6.0)
+        .radius(6.0)
+        .fill(p.page)
+        .border(1.0, p.line)
+        .child(
+            text("Each profile has its own cookies, history and sign-ins. Switching changes which space is active; it does not move the tabs you already have.")
+                .w_full()
+                .wrap()
+                .color(p.secondary),
+        )
+        .child(
+            col()
+                .key("rust-profile-list")
+                .w_full()
+                .h(list_height)
+                .gap(4.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(rows),
+        )
+        .child(text("New profile").color(p.secondary))
+        .child(
+            text_input(&switcher.name, type_::BODY)
+                .key(SWITCHER_NAME_KEY)
+                .label("New profile name")
+                .single_line()
+                .w_full()
+                .h(34.0)
+                .padding(6.0)
+                .border(1.0, p.line)
+                .radius(5.0)
+                .fill(p.control)
+                .placeholder("Name", p.secondary)
+                .on_edit(|state: &mut State| &mut state.profile_ui.switcher.name)
+                .on_submit(|state: &mut State, tx: &mut Tx| {
+                    create_profile(state, tx);
+                })
+                .on_input_key(key),
+        )
+        .child(
+            el().key("rust-profile-create")
+                .role("button")
+                .label("Create profile")
+                .focusable(true)
+                .disabled(!create_enabled)
+                .w_full()
+                .h(32.0)
+                .radius(5.0)
+                .border(1.0, p.line)
+                .fill(p.control)
+                .on_press_tx(|state: &mut State, tx| {
+                    create_profile(state, tx);
+                })
+                .child(text("Create").w_full().color(p.text)),
+        )
+        .child(text("Rename current profile").color(p.secondary))
+        .child(
+            text_input(&switcher.rename, type_::BODY)
+                .key(SWITCHER_RENAME_KEY)
+                .label("Current profile name")
+                .single_line()
+                .w_full()
+                .h(34.0)
+                .padding(6.0)
+                .border(1.0, p.line)
+                .radius(5.0)
+                .fill(p.control)
+                .placeholder("Name", p.secondary)
+                .on_edit(|state: &mut State| &mut state.profile_ui.switcher.rename)
+                .on_submit(|state: &mut State, _tx: &mut Tx| {
+                    rename_current_profile(state);
+                })
+                .on_input_key(key),
+        )
+        .child(
+            el().key("rust-profile-rename")
+                .role("button")
+                .label("Rename profile")
+                .focusable(true)
+                .disabled(blocked)
+                .w_full()
+                .h(32.0)
+                .radius(5.0)
+                .border(1.0, p.line)
+                .fill(p.control)
+                .on_press_tx(|state: &mut State, _tx| {
+                    rename_current_profile(state);
+                })
+                .child(text("Rename").w_full().color(p.text)),
+        )
+        .child(
+            el().key("rust-profile-private")
+                .role("button")
+                .label("New private space")
+                .focusable(true)
+                .disabled(blocked)
+                .w_full()
+                .h(32.0)
+                .radius(5.0)
+                .border(1.0, p.line)
+                .fill(p.control)
+                .on_press_tx(|state: &mut State, tx| open_private_space(state, tx))
+                .child(
+                    text("New private space")
+                        .w_full()
+                        .wrap()
+                        .color(p.text),
+                ),
+        );
+    if let Some(error) = &switcher.error {
+        panel = panel.child(text(error.clone()).w_full().wrap().color(p.error));
+    }
+    panel.child(
+        el().key("rust-profile-close")
+            .role("button")
+            .label("Close profiles")
+            .focusable(true)
+            .w_full()
+            .h(30.0)
+            .radius(5.0)
+            .on_press_tx(|state: &mut State, tx| close_switcher(state, tx))
+            .child(text("Close").w_full().color(p.secondary)),
+    )
 }
 
 /// Profiles keep only session drafts. Workspace selection itself is persisted
 /// by the existing WorkspaceFileStore owned in `persistence.rs`.
-pub(super) fn poll(state: &mut State, _tx: &mut Tx) -> bool {
+pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     if !enabled(state) {
         return false;
+    }
+    let mut focused = false;
+    if let Some(field) = state.profile_ui.switcher.deferred_focus {
+        if state.profile_ui.switcher.defer_focus_once {
+            state.profile_ui.switcher.defer_focus_once = false;
+            tx.wake_after(Duration::from_millis(1));
+            focused = true;
+        } else {
+            let key = match field {
+                FocusField::NewName => SWITCHER_NAME_KEY,
+                FocusField::Rename => SWITCHER_RENAME_KEY,
+            };
+            tx.focus(key, true);
+            state.profile_ui.switcher.deferred_focus = None;
+            focused = true;
+        }
     }
     let mut requests = state
         .pending_dialogs
@@ -949,14 +1147,14 @@ pub(super) fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     }
     let changed = state.profile_ui.pending_response_profiles != visible_profiles;
     state.profile_ui.pending_response_profiles = visible_profiles;
-    changed
+    changed || focused
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn state() -> State {
+    fn fresh_state() -> State {
         State::new(
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(AttachmentState::Pending)),
@@ -964,159 +1162,351 @@ mod tests {
         )
     }
 
-    #[test]
-    fn configure_creates_two_separate_nonprivate_profile_spaces() {
-        let mut state = state();
-        configure(&mut state).unwrap();
-        validate_document(&state.document).unwrap();
-        let workspace = state.document.workspace();
-        assert_eq!(workspace.profiles.len(), 2);
-        assert_eq!(workspace.windows[0].spaces.len(), 2);
-        assert_eq!(
-            workspace.windows[0].spaces[0].profile_id.as_str(),
-            PROFILE_A_ID
-        );
-        assert_eq!(
-            workspace.windows[0].spaces[1].profile_id.as_str(),
-            PROFILE_B_ID
-        );
-        assert_eq!(
-            state
-                .document
-                .tabs(&state.window, &SpaceID::new(SPACE_A_ID))
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            state
-                .document
-                .tabs(&state.window, &SpaceID::new(SPACE_B_ID))
-                .unwrap()
-                .len(),
-            1
-        );
+    fn profile_names(state: &State) -> Vec<String> {
+        state
+            .document
+            .switchable_profiles()
+            .unwrap()
+            .into_iter()
+            .map(|profile| profile.name)
+            .collect()
+    }
+
+    fn switch_to(state: &mut State, name: &str) {
+        let profile = state
+            .document
+            .switchable_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| profile.name == name)
+            .unwrap();
+        switch_to_profile(state, &profile.id, &mut Tx::default());
     }
 
     #[test]
-    fn product_topology_keeps_a_b_private_and_dedicated_agent_separate() {
-        let mut state = state();
-        configure_product(&mut state, true, true).unwrap();
+    fn first_run_has_one_durable_person_profile() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
         validate_product_document(&state, &state.document).unwrap();
         let workspace = state.document.workspace();
-        assert_eq!(workspace.profiles.len(), 4);
-        assert_eq!(workspace.windows[0].spaces.len(), 4);
-        assert_eq!(state.space.as_str(), SPACE_A_ID);
+        assert_eq!(workspace.profiles.len(), 1);
+        assert_eq!(workspace.windows[0].spaces.len(), 1);
+        assert_eq!(profile_names(&state), vec![DEFAULT_PROFILE_NAME.to_owned()]);
+        let profile = state.document.profiles().unwrap().remove(0);
+        assert!(profile.storage_id.starts_with("st-"));
+        assert_eq!(
+            spec_for_space(&state, &state.space).unwrap().id.as_str(),
+            profile.id.as_str()
+        );
+    }
 
-        let agent_profile = agent_profile_id(&state).unwrap();
-        assert_eq!(agent_profile, AGENT_PROFILE_ID);
-        assert_eq!(agent_space_id(&state).unwrap().as_str(), AGENT_SPACE_ID);
+    #[test]
+    fn product_topology_keeps_person_private_and_agent_profiles_separate() {
+        let mut state = fresh_state();
+        configure_product(&mut state, true, true).unwrap();
+        validate_product_document(&state, &state.document).unwrap();
+        let profiles = state.document.profiles().unwrap();
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(
+            profiles
+                .iter()
+                .filter(|profile| profile.is_incognito)
+                .count(),
+            1
+        );
+        assert_eq!(
+            profiles
+                .iter()
+                .filter(|profile| profile.is_agent_profile)
+                .count(),
+            1
+        );
         let agent_spec = spec_for_space(&state, agent_space_id(&state).unwrap()).unwrap();
-        assert_eq!(agent_spec.id.as_str(), AGENT_PROFILE_ID);
         assert_eq!(agent_spec.storage, ProfileStorage::Persistent);
-        let agent_record = workspace
-            .profiles
-            .iter()
-            .find(|profile| profile_id(profile) == Some(AGENT_PROFILE_ID))
-            .unwrap();
-        assert_eq!(agent_record["isAgentProfile"], true);
-        assert_eq!(agent_record["isIncognito"], false);
-
         let private_space = state.profile_ui.private_space_id.as_ref().unwrap();
-        let private_spec = spec_for_space(&state, private_space).unwrap();
-        assert_eq!(private_spec.storage, ProfileStorage::InMemory);
-        let private_record = workspace
-            .profiles
-            .iter()
-            .find(|profile| profile.get("isIncognito").and_then(Value::as_bool) == Some(true))
-            .unwrap();
-        assert_eq!(private_record["isAgentProfile"], false);
+        assert_eq!(
+            spec_for_space(&state, private_space).unwrap().storage,
+            ProfileStorage::InMemory
+        );
+        // The agent profile is never offered as a person profile.
+        assert!(
+            state
+                .document
+                .switchable_profiles()
+                .unwrap()
+                .iter()
+                .all(|profile| !profile.is_agent_profile)
+        );
     }
 
     #[test]
-    fn selecting_profiles_keeps_drafts_separate_and_restores_them() {
-        let mut state = state();
+    fn creating_a_profile_adds_a_space_and_selects_it() {
+        let mut state = fresh_state();
         configure(&mut state).unwrap();
-        state.draft.replace_text("A private draft");
-        select_profile_space(&mut state, SpaceID::new(SPACE_B_ID), &mut Tx::default());
-        assert_eq!(state.draft.text, "");
-        state.draft.replace_text("B private draft");
-        select_profile_space(&mut state, SpaceID::new(SPACE_A_ID), &mut Tx::default());
-        assert_eq!(state.draft.text, "A private draft");
-        select_profile_space(&mut state, SpaceID::new(SPACE_B_ID), &mut Tx::default());
-        assert_eq!(state.draft.text, "B private draft");
+        open_switcher(&mut state, &mut Tx::default());
+        state.profile_ui.switcher.name.replace_text("  Work  ");
+        assert!(create_profile(&mut state, &mut Tx::default()));
+        assert_eq!(
+            profile_names(&state),
+            vec![DEFAULT_PROFILE_NAME.to_owned(), "Work".to_owned()]
+        );
+        let current = current_profile(&state).unwrap();
+        assert_eq!(current.name, "Work");
+        assert!(current.storage_id.starts_with("st-"));
+        let profile_space = state
+            .document
+            .first_space_for_profile(&state.window, &current.id)
+            .unwrap();
+        assert_eq!(state.space, profile_space);
+        assert_eq!(
+            state
+                .document
+                .tabs(&state.window, &profile_space)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!state.profile_ui.switcher.open);
     }
 
     #[test]
-    fn profile_validation_rejects_private_or_foreign_storage_and_accepts_active_b() {
-        let mut state = state();
+    fn a_duplicate_name_is_refused_with_the_shipped_copy() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        open_switcher(&mut state, &mut Tx::default());
+        state.profile_ui.switcher.name.replace_text("personal");
+        assert!(!create_profile(&mut state, &mut Tx::default()));
+        assert_eq!(
+            state.profile_ui.switcher.error.as_deref(),
+            Some("A profile named personal already exists.")
+        );
+        assert_eq!(profile_names(&state).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_name_is_refused_with_the_shipped_copy() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        open_switcher(&mut state, &mut Tx::default());
+        state.profile_ui.switcher.name.replace_text("   ");
+        assert!(!create_profile(&mut state, &mut Tx::default()));
+        assert_eq!(
+            state.profile_ui.switcher.error.as_deref(),
+            Some("A profile needs a name.")
+        );
+    }
+
+    #[test]
+    fn switching_keeps_drafts_and_never_relabels_the_source_space() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        open_switcher(&mut state, &mut Tx::default());
+        state.profile_ui.switcher.name.replace_text("Work");
+        assert!(create_profile(&mut state, &mut Tx::default()));
+        state.draft.replace_text("work draft");
+        let work_space = state.space.clone();
+        switch_to(&mut state, DEFAULT_PROFILE_NAME);
+        assert_eq!(state.draft.text, "");
+        assert_ne!(state.space, work_space);
+        switch_to(&mut state, "Work");
+        assert_eq!(state.draft.text, "work draft");
+        let workspace = state.document.workspace();
+        let personal = workspace
+            .windows
+            .iter()
+            .flat_map(|window| &window.spaces)
+            .find(|space| space.title == DEFAULT_SPACE_TITLE)
+            .unwrap();
+        assert_eq!(personal.profile_id.as_str(), {
+            workspace
+                .profiles
+                .iter()
+                .filter_map(|value| Profile::from_value(value).ok())
+                .find(|profile| profile.name == DEFAULT_PROFILE_NAME)
+                .unwrap()
+                .id
+                .as_str()
+                .to_owned()
+        });
+    }
+
+    #[test]
+    fn switching_creates_a_space_when_the_profile_has_none() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        // Drop the only space by removing it from the window directly, which is
+        // the state a person reaches by closing a profile's last space.
+        let mut value = state.document.to_value().unwrap();
+        value["document"]["windows"][0]["spaces"] = json!([]);
+        value["document"]["windows"][0]["activeSpaceID"] = serde_json::Value::Null;
+        state.document = WorkspaceDocument::from_value(value).unwrap();
+
+        switch_to(&mut state, DEFAULT_PROFILE_NAME);
+        let profile = state.document.profiles().unwrap().remove(0);
+        let space = state
+            .document
+            .first_space_for_profile(&state.window, &profile.id)
+            .unwrap();
+        assert_eq!(state.space, space);
+        assert_eq!(state.document.tabs(&state.window, &space).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn renaming_changes_the_profile_and_matching_space_title_only() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        open_switcher(&mut state, &mut Tx::default());
+        state.profile_ui.switcher.rename.replace_text(" Home ");
+        assert!(rename_current_profile(&mut state));
+        let profile = state.document.profiles().unwrap().remove(0);
+        assert_eq!(profile.name, "Home");
+        assert!(profile.storage_id.starts_with("st-"));
+        let space = state
+            .document
+            .workspace()
+            .window(&state.window)
+            .unwrap()
+            .space(&state.space)
+            .unwrap();
+        assert_eq!(space.title, "Home");
+    }
+
+    #[test]
+    fn a_private_space_is_reused_and_is_session_only() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        open_private_space(&mut state, &mut Tx::default());
+        let first = state.profile_ui.private_space_id.clone().unwrap();
+        assert_eq!(state.space, first);
+        assert!(is_private_active(&state));
+        open_private_space(&mut state, &mut Tx::default());
+        assert_eq!(state.profile_ui.private_space_id.as_ref().unwrap(), &first);
+        let profiles = state.document.profiles().unwrap();
+        assert_eq!(
+            profiles
+                .iter()
+                .filter(|profile| profile.is_incognito && !profile.is_agent_profile)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_restored_private_space_is_fresh_memory_only_identity() {
+        let mut state = fresh_state();
+        configure_product(&mut state, true, false).unwrap();
+        let original_private = state.profile_ui.private_profile_id.clone().unwrap();
+        let original_space = state.profile_ui.private_space_id.clone().unwrap();
+
+        // What the store writes is the person-only projection.
+        let stored = WorkspaceDocument::from_value({
+            let mut value = state.document.to_value().unwrap();
+            value["document"]["profiles"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|profile| profile["isIncognito"] != json!(true));
+            value["document"]["windows"][0]["spaces"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|space| space["title"] != json!(PRIVATE_SPACE_TITLE));
+            value["document"]["windows"][0]["activeSpaceID"] =
+                json!({"rawValue": DEFAULT_SPACE_ID});
+            value
+        })
+        .unwrap();
+        validate_product_persisted_document(&stored).unwrap();
+
+        let mut startup = fresh_state();
+        configure_product(&mut startup, true, false).unwrap();
+        let restored = restore_product_document(&mut startup, stored).unwrap();
+        startup.document = restored;
+        let fresh = startup.profile_ui.private_space_id.clone().unwrap();
+        assert_ne!(fresh, original_space);
+        assert_ne!(
+            startup.profile_ui.private_profile_id.clone().unwrap(),
+            original_private
+        );
+        assert_eq!(
+            startup.document.tabs(&startup.window, &fresh).unwrap()[0]
+                .url
+                .as_deref(),
+            Some("about:blank")
+        );
+    }
+
+    #[test]
+    fn a_saved_workspace_with_duplicate_storage_is_refused() {
+        let mut state = fresh_state();
         configure(&mut state).unwrap();
         let mut value = state.document.to_value().unwrap();
-        value["document"]["windows"][0]["activeSpaceID"] = json!({"rawValue": SPACE_B_ID});
-        let restored = WorkspaceDocument::from_value(value).unwrap();
-        validate_document(&restored).unwrap();
-        assert_eq!(
-            restored.workspace().windows[0]
-                .active_space_id_for_selection()
-                .unwrap()
-                .as_str(),
-            SPACE_B_ID
-        );
-
-        let mut private = restored.to_value().unwrap();
-        private["document"]["profiles"][1]["isIncognito"] = json!(true);
-        assert!(validate_document(&WorkspaceDocument::from_value(private).unwrap()).is_err());
-
-        let mut foreign = restored.to_value().unwrap();
-        foreign["document"]["profiles"][0]["storageID"] = json!("real-user-profile");
-        assert!(validate_document(&WorkspaceDocument::from_value(foreign).unwrap()).is_err());
+        let mut profile = value["document"]["profiles"][0].clone();
+        profile["id"] = json!({"rawValue": "pf_second"});
+        profile["name"] = json!("Second");
+        value["document"]["profiles"]
+            .as_array_mut()
+            .unwrap()
+            .push(profile);
+        let document = WorkspaceDocument::from_value(value).unwrap();
+        assert!(validate_product_persisted_document(&document).is_err());
     }
 
     #[test]
-    fn browser_profile_spec_follows_the_selected_space_and_item() {
-        let mut state = state();
+    fn profile_binding_follows_the_selected_space_and_item() {
+        let mut state = fresh_state();
         configure(&mut state).unwrap();
-        let a = spec_for_space(&state, &SpaceID::new(SPACE_A_ID)).unwrap();
-        let b = spec_for_space(&state, &SpaceID::new(SPACE_B_ID)).unwrap();
-        assert_ne!(a.id, b.id);
-        let b_item = state
-            .document
-            .tabs(&state.window, &SpaceID::new(SPACE_B_ID))
-            .unwrap()[0]
+        open_switcher(&mut state, &mut Tx::default());
+        state.profile_ui.switcher.name.replace_text("Work");
+        assert!(create_profile(&mut state, &mut Tx::default()));
+        let work = state.space.clone();
+        let work_spec = spec_for_space(&state, &work).unwrap();
+        assert_eq!(work_spec.storage, ProfileStorage::Persistent);
+        let item = state.document.tabs(&state.window, &work).unwrap()[0]
             .id
             .clone();
-        assert_eq!(spec_for_item(&state, &b_item).unwrap(), b);
+        assert_eq!(spec_for_item(&state, &item).unwrap(), work_spec);
+
+        switch_to(&mut state, DEFAULT_PROFILE_NAME);
+        assert_ne!(spec_for_space(&state, &state.space).unwrap(), work_spec);
     }
 
     #[test]
-    fn generic_profile_projection_requires_privacy_metadata_and_respects_incognito() {
-        let mut state = state();
+    fn privacy_flags_drive_the_engine_context_kind() {
+        let mut state = fresh_state();
         let item = state.active_id().unwrap();
-        let persistent = spec_for_item(&state, &item).unwrap();
-        assert_eq!(persistent.storage, ProfileStorage::Persistent);
-
-        let mut agent_value = state.document.to_value().unwrap();
-        agent_value["document"]["profiles"][0]["isAgentProfile"] = json!(true);
-        state.document = WorkspaceDocument::from_value(agent_value).unwrap();
         assert_eq!(
             spec_for_item(&state, &item).unwrap().storage,
             ProfileStorage::Persistent
         );
 
-        let mut private_value = state.document.to_value().unwrap();
-        private_value["document"]["profiles"][0]["isIncognito"] = json!(true);
-        state.document = WorkspaceDocument::from_value(private_value).unwrap();
+        let mut value = state.document.to_value().unwrap();
+        value["document"]["profiles"][0]["isIncognito"] = json!(true);
+        state.document = WorkspaceDocument::from_value(value).unwrap();
         assert_eq!(
             spec_for_item(&state, &item).unwrap().storage,
             ProfileStorage::InMemory
         );
 
-        let mut malformed_value = state.document.to_value().unwrap();
-        malformed_value["document"]["profiles"][0]
+        let mut malformed = state.document.to_value().unwrap();
+        malformed["document"]["profiles"][0]
             .as_object_mut()
             .unwrap()
             .remove("isIncognito");
-        state.document = WorkspaceDocument::from_value(malformed_value).unwrap();
+        state.document = WorkspaceDocument::from_value(malformed).unwrap();
         assert!(spec_for_item(&state, &item).is_err());
+    }
+
+    #[test]
+    fn escape_closes_the_switcher_before_the_page_sees_it() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        let mut tx = Tx::default();
+        open_switcher(&mut state, &mut tx);
+        assert!(state.profile_ui.switcher.open);
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        };
+        assert!(key(&mut state, &escape, &mut tx));
+        assert!(!state.profile_ui.switcher.open);
     }
 }

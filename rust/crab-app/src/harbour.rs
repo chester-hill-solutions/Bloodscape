@@ -42,6 +42,7 @@ pub struct Palette {
     pub secondary: Color,
     pub blue: Color,
     pub focus: Color,
+    pub error: Color,
 }
 
 pub fn palette() -> Palette {
@@ -56,6 +57,7 @@ pub fn palette() -> Palette {
         secondary: rune::color::hex("#afb5bf").expect("valid Harbour color"),
         blue: rune::color::hex("#2b7cda").expect("valid Harbour color"),
         focus: rune::color::hex("#78b4ff").expect("valid Harbour color"),
+        error: rune::color::hex("#ff8f86").expect("valid Harbour color"),
     }
 }
 
