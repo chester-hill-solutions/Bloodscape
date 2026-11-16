@@ -1065,15 +1065,6 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         && state.active_browser().is_some()
         && !state.close_flow.window_closing()
         && !auth_flows::review_open(state);
-    let button = |key: &'static str, label: &'static str, width: f32, enabled: bool| {
-        ui::Button::new(label)
-            .variant(ui::ButtonVariant::Ghost)
-            .size(ui::ButtonSize::Xs)
-            .enabled(enabled)
-            .width(width)
-            .build()
-            .key(key)
-    };
     let rail = col()
         .key("rust-rail")
         .w(44.0)
@@ -1201,7 +1192,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .key("rust-organize-tab")
                 .w_full(),
         );
-    let context = ui::Sidebar::new()
+    let tabs_sidebar = ui::Sidebar::new()
         .label("Tabs")
         .inset(8.0)
         .header(profiles::bar(state))
@@ -1213,6 +1204,11 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .min_w(154.0)
         .h_full()
         .fill(p.sidebar);
+    let context = if library::is_open(state) {
+        library::sidebar(state)
+    } else {
+        tabs_sidebar
+    };
     let address = rune_kit::TextInput::new(&state.address)
         .label("Address")
         .large()
@@ -1338,7 +1334,6 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(toolbar)
         .child(omnibox::view(state))
         .child(find_ui::view(state))
-        .child(library::view(state))
         .child(if status == "Ready" {
             el().h(0.0)
         } else {

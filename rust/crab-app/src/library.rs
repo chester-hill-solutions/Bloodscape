@@ -191,10 +191,12 @@ fn remove_row(state: &mut State, row: &Row) {
     }
 }
 
-pub(super) fn view(state: &State) -> El {
-    if !state.library.open {
-        return el().key("rust-library").h(0.0);
-    }
+/// The Library as a sidebar section: switches, search, entries and the clear action.
+///
+/// This replaces the old panel that sat above the page. The page stays put; the person keeps the
+/// same column and the list scrolls in it.
+pub(super) fn sidebar(state: &State) -> El {
+    let k = harbour::kit();
     let p = harbour::palette();
     let profile = current_profile(state);
     let scope_note = profile
@@ -217,188 +219,160 @@ pub(super) fn view(state: &State) -> El {
             }
         })
         .unwrap_or_else(|| "No profile".to_owned());
-    let rows = profile
+    let entries = profile
         .as_ref()
         .map(|profile| rows(state, profile))
         .unwrap_or_default();
 
-    let selected_tab = match state.library.tab {
-        Tab::History => 0,
-        Tab::Bookmarks => 1,
-        Tab::Downloads => 2,
-    };
-    let tabs = ui::tabs(&["History", "Bookmarks", "Downloads"], selected_tab, None)
-        .label("Library section")
-        .fit()
-        .on_pick(|state: &mut State, index: usize, _tx: &mut Tx| {
-            state.library.tab = match index {
-                0 => Tab::History,
-                1 => Tab::Bookmarks,
-                _ => Tab::Downloads,
-            };
-            state.library.confirm_clear = false;
-        })
-        .build(harbour::kit());
-
-    let mut list = col()
-        .key("rust-library-list")
-        .w_full()
-        .h(LIST_HEIGHT)
-        .gap(2.0)
-        .scroll(rune::ScrollSpec {
-            stick_bottom: false,
-        });
-    if rows.is_empty() {
-        list = list.child(
-            ui::Empty::new(if state.library.query.text.trim().is_empty() {
-                "Nothing saved here yet."
-            } else {
-                "No matches in this profile."
-            })
-            .description(if state.library.query.text.trim().is_empty() {
-                "Pages you visit appear here as you browse."
-            } else {
-                "Try a shorter search, or another section."
-            })
-            .build(),
-        );
-    }
-    for entry in &rows {
-        let url = entry.url.clone();
-        let remove = Row {
-            id: entry.id.clone(),
-            title: entry.title.clone(),
-            detail: entry.detail.clone(),
-            url: entry.url.clone(),
-        };
-        list = list.child(
-            row()
-                .key(format!("rust-library-row-{}", entry.id))
-                .w_full()
-                .h(ROW_HEIGHT)
-                .min_h(ROW_HEIGHT)
-                .gap(6.0)
-                .padding(4.0)
-                .radius(4.0)
-                .fill(p.control)
-                .child(
-                    el().role("button")
-                        .label(format!("Open {}", entry.title))
-                        .focusable(true)
-                        .w(0.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h(ROW_HEIGHT - 8.0)
-                        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-                            if !url.is_empty() {
-                                open_url(state, url.clone(), tx);
-                            }
-                        })
-                        .child(
-                            col()
-                                .gap(1.0)
-                                .child(
-                                    text(entry.title.clone())
-                                        .single_line()
-                                        .truncate()
-                                        .color(p.text),
-                                )
-                                .child(
-                                    text(entry.detail.clone())
-                                        .single_line()
-                                        .truncate()
-                                        .color(p.secondary),
-                                ),
-                        ),
-                )
-                .child(
-                    ui::Button::new("Remove")
-                        .variant(ui::ButtonVariant::Ghost)
-                        .size(ui::ButtonSize::Xs)
-                        .width(64.0)
-                        .build()
-                        .key(format!("rust-library-remove-{}", entry.id))
-                        .label(format!("Remove {}", entry.title))
-                        .on_press_tx(move |state: &mut State, _tx| remove_row(state, &remove)),
-                ),
-        );
-    }
-
-    let clear = if state.library.tab == Tab::History {
-        if state.library.confirm_clear {
-            ui::Button::new("Clear history")
-                .variant(ui::ButtonVariant::Destructive)
-                .size(ui::ButtonSize::Sm)
-                .width(180.0)
-                .build()
-                .key("rust-library-clear-confirm")
-                .label("Confirm clearing this profile's history")
-                .on_press_tx(|state: &mut State, _tx| {
-                    if let Some(profile) = current_profile(state) {
-                        state.history.remove_profile(&profile);
-                    }
-                    state.library.confirm_clear = false;
-                })
-        } else {
-            ui::Button::new("Clear history")
-                .variant(ui::ButtonVariant::Ghost)
-                .size(ui::ButtonSize::Sm)
-                .width(180.0)
-                .build()
-                .key("rust-library-clear")
-                .label("Clear this profile's history")
-                .on_press_tx(|state: &mut State, _tx| {
-                    state.library.confirm_clear = true;
-                })
-        }
-    } else {
-        el().key("rust-library-clear-none").w(0.0)
-    };
-
-    col()
-        .key("rust-library")
-        .role("region")
+    let header = col()
         .w_full()
         .gap(6.0)
-        .padding(8.0)
-        .fill(p.page)
         .child(
             row()
                 .w_full()
                 .gap(6.0)
                 .center_y()
-                .child(tabs)
+                .child(text("Library").font(k.ty.ui_medium).color(p.text))
                 .child(el().w(0.0).grow(1.0))
-                .child(ui::StatusBadge::new(scope_note).build()),
+                .child(
+                    rune_kit::IconButton::new(&icons::CLOSE)
+                        .variant(rune_kit::IconButtonVariant::GhostMuted)
+                        .control_size(rune_kit::ControlSize::Regular)
+                        .label("Close library")
+                        .on_press_tx(|state: &mut State, tx: &mut Tx| close(state, tx))
+                        .build(k)
+                        .key("rust-library-close"),
+                ),
         )
+        .child(text(scope_note).color(p.secondary).w_full().wrap())
         .child(
             rune_kit::TextInput::new(&state.library.query)
                 .label("Search library")
+                .placeholder("Search")
                 .width(None)
-                .placeholder("Search history and bookmarks")
                 .on_edit(|state: &mut State| &mut state.library.query)
                 .on_key(key)
-                .build(harbour::kit())
+                .build(k)
                 .key(QUERY_KEY),
-        )
-        .child(list)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(clear)
-                .child(el().w(0.0).grow(1.0))
-                .child(
-                    ui::Button::new("Close")
-                        .variant(ui::ButtonVariant::Ghost)
-                        .size(ui::ButtonSize::Sm)
-                        .width(80.0)
-                        .build()
-                        .key("rust-library-close")
-                        .label("Close library")
-                        .on_press_tx(|state: &mut State, tx: &mut Tx| close(state, tx)),
-                ),
-        )
+        );
+
+    let switch = |label: &'static str, icon: &'static rune::Icon, tab: Tab, selected: bool| {
+        ui::SidebarRow::new(label)
+            .icon(icon)
+            .selected(selected)
+            .on_select(move |state: &mut State, _tx: &mut Tx| {
+                state.library.tab = tab;
+                state.library.confirm_clear = false;
+            })
+            .build(k)
+            .key(format!("rust-library-tab-{label}"))
+    };
+    let switches = col()
+        .w_full()
+        .gap(2.0)
+        .child(switch(
+            "History",
+            &icons::CLOCK,
+            Tab::History,
+            state.library.tab == Tab::History,
+        ))
+        .child(switch(
+            "Bookmarks",
+            &icons::BOOK,
+            Tab::Bookmarks,
+            state.library.tab == Tab::Bookmarks,
+        ))
+        .child(switch(
+            "Downloads",
+            &icons::DOWNLOAD,
+            Tab::Downloads,
+            state.library.tab == Tab::Downloads,
+        ));
+
+    let section_title = match state.library.tab {
+        Tab::History => "History",
+        Tab::Bookmarks => "Bookmarks",
+        Tab::Downloads => "Downloads",
+    };
+    let mut entries_section = ui::SidebarSection::new(section_title).count(entries.len());
+    if entries.is_empty() {
+        entries_section = entries_section.row(
+            text(if state.library.query.text.trim().is_empty() {
+                "Nothing saved here yet."
+            } else {
+                "No matches in this profile."
+            })
+            .color(p.secondary)
+            .w_full()
+            .wrap(),
+        );
+    } else {
+        for entry in entries {
+            let id = entry.id.clone();
+            let url = entry.url.clone();
+            let remove = Row {
+                id: entry.id.clone(),
+                title: entry.title.clone(),
+                detail: entry.detail.clone(),
+                url: entry.url.clone(),
+            };
+            let row = ui::SidebarRow::new(entry.title)
+                .subtitle(entry.detail)
+                .on_select(move |state: &mut State, tx: &mut Tx| {
+                    if !url.is_empty() {
+                        open_url(state, url.clone(), tx);
+                    }
+                })
+                .on_close(move |state: &mut State, _tx: &mut Tx| remove_row(state, &remove))
+                .build(k)
+                .key(format!("rust-library-row-{}", id));
+            entries_section = entries_section.row(row);
+        }
+    }
+
+    let clear = if state.library.tab == Tab::History {
+        let confirm = state.library.confirm_clear;
+        ui::Button::new(if confirm {
+            "Confirm clear"
+        } else {
+            "Clear history"
+        })
+        .variant(if confirm {
+            ui::ButtonVariant::Destructive
+        } else {
+            ui::ButtonVariant::Ghost
+        })
+        .size(ui::ButtonSize::Sm)
+        .width(138.0)
+        .build()
+        .key("rust-library-clear")
+        .on_press_tx(|state: &mut State, _tx: &mut Tx| {
+            if state.library.confirm_clear {
+                if let Some(profile) = current_profile(state) {
+                    state.history.remove_profile(&profile);
+                }
+                state.library.confirm_clear = false;
+            } else {
+                state.library.confirm_clear = true;
+            }
+        })
+    } else {
+        el().h(0.0)
+    };
+
+    ui::Sidebar::new()
+        .label("Library")
+        .inset(8.0)
+        .header(header)
+        .child(switches)
+        .section(entries_section)
+        .footer(clear)
+        .build(k)
+        .key("rust-context")
+        .w(154.0)
+        .min_w(154.0)
+        .h_full()
+        .fill(p.sidebar)
 }
 
 #[cfg(test)]
