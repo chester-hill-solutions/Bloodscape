@@ -17,6 +17,8 @@ pub mod page_text;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod profiles;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
+pub mod page_interaction;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod runtime;
 
 pub const STABLE_API_VERSION: i32 = 14_800;

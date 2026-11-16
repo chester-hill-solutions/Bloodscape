@@ -1,0 +1,334 @@
+use crab_agent::{
+    interaction::{interaction_grant, DiffMode, InteractionRequest},
+    journey::own_tab_grant,
+};
+use crab_protocol::grant::{Capability, EngineProfileId, Transport};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+fn profile() -> EngineProfileId {
+    EngineProfileId {
+        raw_value: "pf_interaction_fixture".into(),
+    }
+}
+
+fn parse(tool: &str, args: Value) -> Result<InteractionRequest, crab_agent::journey::JourneyError> {
+    InteractionRequest::parse(tool, args.as_object().expect("arguments object"))
+}
+
+#[test]
+fn interaction_grant_adds_only_explicit_page_action_authority() {
+    let ordinary = own_tab_grant(profile(), Transport::Stdio);
+    assert_eq!(
+        ordinary.capabilities,
+        BTreeSet::from([
+            Capability::ReadSidebar,
+            Capability::ReadPage,
+            Capability::ActTabsOwn
+        ]),
+    );
+    assert!(!ordinary.capabilities.contains(&Capability::ActPage));
+
+    let interaction = interaction_grant(profile(), Transport::Stdio);
+    assert_eq!(
+        interaction.capabilities,
+        BTreeSet::from([
+            Capability::ReadSidebar,
+            Capability::ReadPage,
+            Capability::ActTabsOwn,
+            Capability::ActPage,
+        ]),
+    );
+    assert!(!interaction.capabilities.contains(&Capability::AskUser));
+    assert!(!interaction
+        .capabilities
+        .contains(&Capability::ExecuteScript));
+}
+
+#[test]
+fn element_read_defaults_and_validates_own_tab_ids_and_bounds() {
+    assert_eq!(
+        parse("get_element_handles", json!({"tab_id":"si_tab"})).unwrap(),
+        InteractionRequest::ElementHandles {
+            tab_id: "si_tab".into(),
+            max_handles: 200,
+            selector: None,
+            frame_id: None,
+        },
+    );
+    assert_eq!(
+        parse(
+            "get_element_handles",
+            json!({"tab_id":"tb_live","max_handles":"1000","selector":" #items > button "})
+        )
+        .unwrap(),
+        InteractionRequest::ElementHandles {
+            tab_id: "tb_live".into(),
+            max_handles: 1000,
+            selector: Some("#items > button".into()),
+            frame_id: None,
+        },
+    );
+    assert_eq!(
+        parse("get_element_handles", json!({"tab_id":"tab_bad"}))
+            .unwrap_err()
+            .code(),
+        "not_an_id"
+    );
+    assert_eq!(
+        parse("get_element_handles", json!({"tab_id":4}))
+            .unwrap_err()
+            .code(),
+        "unknown_value"
+    );
+    assert_eq!(
+        parse(
+            "get_element_handles",
+            json!({"tab_id":"si_tab","max_handles":0})
+        )
+        .unwrap_err()
+        .code(),
+        "out_of_range"
+    );
+    assert_eq!(
+        parse(
+            "get_element_handles",
+            json!({"tab_id":"si_tab","max_handles":1001})
+        )
+        .unwrap_err()
+        .code(),
+        "out_of_range"
+    );
+}
+
+#[test]
+fn element_selector_is_bounded_and_frame_use_is_explicitly_unavailable() {
+    assert!(parse(
+        "get_element_handles",
+        json!({"tab_id":"si_tab","selector":"x".repeat(8192)})
+    )
+    .is_ok());
+    assert_eq!(
+        parse(
+            "get_element_handles",
+            json!({"tab_id":"si_tab","selector":"x".repeat(8193)})
+        )
+        .unwrap_err()
+        .code(),
+        "out_of_range",
+    );
+    assert_eq!(
+        parse(
+            "get_element_handles",
+            json!({"tab_id":"si_tab","frame_id":"fr_child"})
+        )
+        .unwrap_err()
+        .code(),
+        "unavailable",
+    );
+    assert_eq!(
+        parse(
+            "get_element_handles",
+            json!({"tab_id":"si_tab","frame_id":[]})
+        )
+        .unwrap_err()
+        .code(),
+        "unknown_value",
+    );
+}
+
+#[test]
+fn click_defaults_and_scalar_normalization_are_closed_and_bounded() {
+    assert_eq!(
+        parse("click", json!({"tab_id":"si_tab","handle":"eh_1"})).unwrap(),
+        InteractionRequest::Click {
+            tab_id: "si_tab".into(),
+            handle: "eh_1".into(),
+            click_count: 1,
+            diff: DiffMode::Summary,
+        },
+    );
+    assert_eq!(
+        parse(
+            "click",
+            json!({"tab_id":"tb_live","handle":"eh_7","click_count":"2","diff":"full"})
+        )
+        .unwrap(),
+        InteractionRequest::Click {
+            tab_id: "tb_live".into(),
+            handle: "eh_7".into(),
+            click_count: 2,
+            diff: DiffMode::Full,
+        },
+    );
+    assert_eq!(
+        parse("click", json!({"tab_id":"si_tab","handle":"si_not_handle"}))
+            .unwrap_err()
+            .code(),
+        "not_an_id"
+    );
+    assert_eq!(
+        parse(
+            "click",
+            json!({"tab_id":"si_tab","handle":"eh_1","click_count":3})
+        )
+        .unwrap_err()
+        .code(),
+        "out_of_range"
+    );
+    assert_eq!(
+        parse(
+            "click",
+            json!({"tab_id":"si_tab","handle":"eh_1","diff":"verbose"})
+        )
+        .unwrap_err()
+        .code(),
+        "unknown_value"
+    );
+    assert_eq!(
+        parse(
+            "click",
+            json!({"tab_id":"si_tab","handle":"eh_1","diff":{}})
+        )
+        .unwrap_err()
+        .code(),
+        "unknown_value"
+    );
+}
+
+#[test]
+fn fill_preserves_whitespace_allows_clear_and_never_echoes_large_text_in_error() {
+    let value = parse(
+        "fill",
+        json!({"tab_id":"si_tab","handle":"eh_1","text":"  café\n ","diff":"none"}),
+    )
+    .unwrap();
+    assert_eq!(
+        value,
+        InteractionRequest::Fill {
+            tab_id: "si_tab".into(),
+            handle: "eh_1".into(),
+            text: "  café\n ".into(),
+            diff: DiffMode::None,
+        }
+    );
+    assert_eq!(
+        parse("fill", json!({"tab_id":"si_tab","handle":"eh_1","text":""})).unwrap(),
+        InteractionRequest::Fill {
+            tab_id: "si_tab".into(),
+            handle: "eh_1".into(),
+            text: String::new(),
+            diff: DiffMode::Summary,
+        }
+    );
+    assert!(parse(
+        "fill",
+        json!({"tab_id":"si_tab","handle":"eh_1","text":"é".repeat(16_384)})
+    )
+    .is_ok());
+    let oversized = format!("private-value-{}", "x".repeat(32_768));
+    let error = parse(
+        "fill",
+        json!({"tab_id":"si_tab","handle":"eh_1","text":oversized}),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "out_of_range");
+    assert!(!error.to_string().contains("private-value"));
+    assert_eq!(
+        parse("fill", json!({"tab_id":"si_tab","handle":"eh_1"}))
+            .unwrap_err()
+            .code(),
+        "missing"
+    );
+    assert_eq!(
+        parse(
+            "fill",
+            json!({"tab_id":"si_tab","handle":"eh_1","text":false})
+        )
+        .unwrap_err()
+        .code(),
+        "unknown_value"
+    );
+}
+
+#[test]
+fn fill_audit_payload_contains_only_the_argument_digest() {
+    use crab_agent::audit::{AuditEntry, AuditOutcome};
+    use std::collections::BTreeMap;
+
+    let secret_text = "user-entered-credential-do-not-log";
+    let entry = AuditEntry::from_call(
+        "2026-11-15T12:00:00.000Z",
+        Transport::Stdio,
+        "fill",
+        &BTreeMap::from([
+            ("tab_id".into(), "si_owned".into()),
+            ("handle".into(), "eh_12".into()),
+            ("text".into(), secret_text.into()),
+        ]),
+        &BTreeSet::from(["si_owned".into()]),
+        AuditOutcome::Allowed,
+        Some("call_fixture".into()),
+    )
+    .unwrap();
+    let encoded = serde_json::to_string(&entry).unwrap();
+    assert!(!encoded.contains(secret_text));
+    assert_eq!(entry.value_digest, None);
+    assert_eq!(entry.target_ids, vec!["si_owned"]);
+}
+
+#[test]
+fn interaction_parser_does_not_expand_into_other_page_tools() {
+    assert_eq!(
+        parse("screenshot", json!({"tab_id":"si_tab"}))
+            .unwrap_err()
+            .code(),
+        "unavailable"
+    );
+    assert_eq!(
+        parse("execute_javascript", json!({"script":"alert(1)"}))
+            .unwrap_err()
+            .code(),
+        "unavailable"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn endpoint_requires_exact_interaction_grant_and_uses_separate_discovery() {
+    use crab_agent::endpoint::ReadEndpoint;
+    use std::{
+        fs,
+        path::PathBuf,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let root: PathBuf = std::env::temp_dir().join(format!(
+        "crab-interaction-endpoint-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let interaction = interaction_grant(profile(), Transport::Stdio);
+    assert!(ReadEndpoint::start_journey(&root, interaction.clone()).is_err());
+    let mut overbroad = interaction.clone();
+    overbroad.capabilities.insert(Capability::AskUser);
+    assert!(ReadEndpoint::start_interaction(&root, overbroad).is_err());
+    let endpoint = ReadEndpoint::start_interaction(&root, interaction)
+        .expect("exact grant starts interaction endpoint");
+    let discovery: Value =
+        serde_json::from_slice(&fs::read(root.join("rust-agent-interaction.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        discovery["scope"],
+        "disposable-agent-profile-interaction-preview"
+    );
+    assert_eq!(discovery["read_only"], false);
+    assert!(!root.join("rust-agent-journey.json").exists());
+    drop(endpoint);
+    assert!(!root.join("rust-agent-interaction.json").exists());
+    fs::remove_dir_all(root).unwrap();
+}

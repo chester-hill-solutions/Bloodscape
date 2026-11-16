@@ -35,6 +35,7 @@ use std::{
 };
 
 const MAX_LINE: usize = 64 * 1024;
+const MAX_INTERACTION_LINE: usize = 256 * 1024;
 const MAX_REPLY: usize = 4 * 1024 * 1024 - 16 * 1024;
 const MAX_CLIENTS: usize = 4;
 type Reply = Result<Value, McpError>;
@@ -71,7 +72,14 @@ pub struct ReadEndpoint {
     next_call: u64,
     nonce: String,
     pending: Vec<PendingCall>,
-    journey: bool,
+    mode: EndpointMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EndpointMode {
+    Read,
+    Journey,
+    Interaction,
 }
 
 struct PendingCall {
@@ -132,7 +140,7 @@ impl ReadEndpoint {
                 "read endpoint requires immutable read-only grant",
             ));
         }
-        Self::start_inner(support, grant, false)
+        Self::start_inner(support, grant, EndpointMode::Read)
     }
 
     pub fn start_journey(support: &Path, grant: SessionGrant) -> io::Result<Self> {
@@ -142,10 +150,22 @@ impl ReadEndpoint {
                 "journey endpoint requires the exact own-tab preview grant",
             ));
         }
-        Self::start_inner(support, grant, true)
+        Self::start_inner(support, grant, EndpointMode::Journey)
     }
 
-    fn start_inner(support: &Path, grant: SessionGrant, journey: bool) -> io::Result<Self> {
+    /// Start the explicitly authorized own-tab page-interaction preview.
+    pub fn start_interaction(support: &Path, grant: SessionGrant) -> io::Result<Self> {
+        let expected =
+            crate::interaction::interaction_grant(grant.profile_id.clone(), grant.transport);
+        if grant != expected {
+            return Err(io::Error::other(
+                "interaction endpoint requires the exact own-tab interaction grant",
+            ));
+        }
+        Self::start_inner(support, grant, EndpointMode::Interaction)
+    }
+
+    fn start_inner(support: &Path, grant: SessionGrant, mode: EndpointMode) -> io::Result<Self> {
         let endpoint_nonce = nonce()?;
         // macOS sockaddr_un has a short path limit; keep the credential in a private short directory.
         let short_root = if cfg!(target_os = "macos") {
@@ -170,10 +190,10 @@ impl ReadEndpoint {
         };
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        let discovery = support.join(if journey {
-            "rust-agent-journey.json"
-        } else {
-            "rust-agent-read.json"
+        let discovery = support.join(match mode {
+            EndpointMode::Read => "rust-agent-read.json",
+            EndpointMode::Journey => "rust-agent-journey.json",
+            EndpointMode::Interaction => "rust-agent-interaction.json",
         });
         // Never truncate somebody else's discovery file, including a symlink.
         let mut file = OpenOptions::new()
@@ -185,7 +205,7 @@ impl ReadEndpoint {
         writeln!(
             file,
             "{}",
-            json!({"protocol_version":1,"scope":if journey {"disposable-agent-profile-journey-preview"} else {"disposable-agent-profile-read-preview"},"pid":std::process::id(),"socket":path,"profile_id":grant.profile_id.raw_value,"read_only":!journey})
+            json!({"protocol_version":1,"scope":match mode { EndpointMode::Read => "disposable-agent-profile-read-preview", EndpointMode::Journey => "disposable-agent-profile-journey-preview", EndpointMode::Interaction => "disposable-agent-profile-interaction-preview" },"pid":std::process::id(),"socket":path,"profile_id":grant.profile_id.raw_value,"read_only":mode == EndpointMode::Read})
         )?;
         file.sync_all()?;
         let audit = AuditLog::open(support.join("rust-agent-audit.jsonl"), 200)
@@ -225,7 +245,7 @@ impl ReadEndpoint {
                             let sockets = sockets.clone();
                             thread::spawn(move || {
                                 let socket_id = id.clone();
-                                serve(stream, read, id, commands, stop, clients, journey);
+                                serve(stream, read, id, commands, stop, clients, mode);
                                 sockets.lock().unwrap().remove(&socket_id);
                             });
                         }
@@ -252,7 +272,7 @@ impl ReadEndpoint {
             next_call: 0,
             nonce: endpoint_nonce,
             pending: Vec::new(),
-            journey,
+            mode,
         })
     }
 
@@ -623,7 +643,7 @@ impl ReadEndpoint {
             .collect::<Vec<_>>();
         capabilities.sort();
         let data = json!({"server":"crab-browser","read_only":crate::policy::is_read_only(&call.grant),"capabilities":capabilities,"tool_count":tools.len(),"tools":tools,"unmediated_devtools":{"enabled":false,"attached_clients":0,"detection":"available","audited":true}});
-        ToolResult{tool:call.tool.clone(),provenance:ToolProvenance::AppState,data:data.to_string(),note:Some(if self.journey {"Disposable own-tab preview: only the listed tools are implemented, and navigation/page reads require this connection's own tabs."} else {"Disposable Rust read preview. Only the tools listed here have an implemented backend; the complete catalogue retains compatibility names."}.into()),call_id:None,outcome:None,change:None,injection_signal:None}
+        ToolResult{tool:call.tool.clone(),provenance:ToolProvenance::AppState,data:data.to_string(),note:Some(match self.mode { EndpointMode::Read => "Disposable Rust read preview. Only the tools listed here have an implemented backend; the complete catalogue retains compatibility names.", EndpointMode::Journey => "Disposable own-tab preview: only the listed tools are implemented, and navigation/page reads require this connection's own tabs.", EndpointMode::Interaction => "Disposable own-tab interaction preview: only the listed tools are implemented; page interactions require this connection's own tabs and the explicit act:page grant." }.into()),call_id:None,outcome:None,change:None,injection_signal:None}
     }
 
     fn finish(
@@ -727,7 +747,7 @@ fn serve(
     commands: SyncSender<Command>,
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
-    journey: bool,
+    mode: EndpointMode,
 ) {
     let alive = Arc::new(AtomicBool::new(true));
     let (lines, requests) = mpsc::sync_channel(8);
@@ -755,7 +775,7 @@ fn serve(
                             }
                         } else {
                             pending.push(*byte);
-                            if pending.len() > MAX_LINE {
+                            if !line_within_limit(mode, pending.len()) {
                                 break 'reading;
                             }
                         }
@@ -826,7 +846,7 @@ fn serve(
                             params.get("protocolVersion").and_then(Value::as_str),
                         );
                         Ok(
-                            json!({"protocolVersion":revision,"capabilities":{"tools":{}},"serverInfo":{"name":"crab-browser","version":if journey {"rust-journey-preview"}else{"rust-read-preview"}},"instructions":if journey {"Disposable own-tab journey preview. Call capabilities for implemented tools; actions and page-text reads require this connection’s own tabs. No page interaction or arbitrary JavaScript is available."}else{"Disposable agent-profile Rust read preview. Acting and page-text backends are unavailable; call capabilities for implemented tools."}}),
+                            json!({"protocolVersion":revision,"capabilities":{"tools":{}},"serverInfo":{"name":"crab-browser","version":match mode { EndpointMode::Read => "rust-read-preview", EndpointMode::Journey => "rust-journey-preview", EndpointMode::Interaction => "rust-interaction-preview" }},"instructions":match mode { EndpointMode::Read => "Disposable agent-profile Rust read preview. Acting and page-text backends are unavailable; call capabilities for implemented tools.", EndpointMode::Journey => "Disposable own-tab journey preview. Call capabilities for implemented tools; navigation and page-text reads require this connection’s own tabs. Page interaction and arbitrary JavaScript are unavailable.", EndpointMode::Interaction => "Disposable own-tab page-interaction preview. Call capabilities for implemented tools; element reads and page actions require this connection’s own tabs. Arbitrary JavaScript is unavailable." }}),
                         )
                     }
                     Ok(Err(e)) => Err(e),
@@ -930,8 +950,20 @@ pub fn iso_now() -> String {
 }
 
 fn is_tab_action(tool: &str) -> bool {
-    matches!(tool, "open_tab" | "navigate")
+    matches!(tool, "open_tab" | "navigate" | "click" | "fill")
 }
+
+fn max_line(mode: EndpointMode) -> usize {
+    match mode {
+        EndpointMode::Interaction => MAX_INTERACTION_LINE,
+        EndpointMode::Read | EndpointMode::Journey => MAX_LINE,
+    }
+}
+
+fn line_within_limit(mode: EndpointMode, length: usize) -> bool {
+    length <= max_line(mode)
+}
+
 fn call_budget(params: &Value) -> Duration {
     match params.get("name").and_then(Value::as_str) {
         Some("wait_for_navigation") => {
@@ -946,6 +978,80 @@ fn call_budget(params: &Value) -> Duration {
             Duration::from_millis(ms + 1000)
         }
         Some("get_page_text") => Duration::from_secs(7),
+        // Native click/fill may spend up to five seconds in CEF plus time
+        // returning a bounded DOM diff. Keep the endpoint deadline distinct
+        // from the older three-second default.
+        Some("click" | "fill") => Duration::from_secs(7),
         _ => Duration::from_secs(3),
+    }
+}
+
+#[cfg(test)]
+mod call_budget_tests {
+    use super::call_budget;
+    use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn page_actions_get_seven_seconds_without_changing_other_budgets() {
+        assert_eq!(
+            call_budget(&json!({"name":"click"})),
+            Duration::from_secs(7)
+        );
+        assert_eq!(call_budget(&json!({"name":"fill"})), Duration::from_secs(7));
+        assert_eq!(
+            call_budget(&json!({"name":"get_page_text"})),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            call_budget(&json!({"name":"tools/list"})),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            call_budget(&json!({"name":"wait_for_navigation","arguments":{"timeout_ms":1250}})),
+            Duration::from_millis(2250)
+        );
+    }
+}
+
+#[cfg(test)]
+mod line_limit_tests {
+    use super::{line_within_limit, max_line, EndpointMode, MAX_INTERACTION_LINE, MAX_LINE};
+    use crate::interaction::InteractionRequest;
+    use crab_protocol::McpRequest;
+    use serde_json::{Map, Value};
+
+    #[test]
+    fn escaped_utf8_interaction_text_fits_and_oversize_lines_are_rejected() {
+        // Python clients commonly use ensure_ascii=True: each UTF-8 2-byte
+        // character becomes a six-byte JSON escape, producing a ~98 KiB line.
+        let escaped_text = "\\u00e9".repeat(16_384);
+        let wire = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"fill","arguments":{{"tab_id":"si_test","handle":"eh_test","text":"{escaped_text}"}}}}}}"#
+        );
+        let wire_bytes = wire.as_bytes();
+        assert!(wire_bytes.len() > MAX_LINE);
+        assert!(line_within_limit(
+            EndpointMode::Interaction,
+            wire_bytes.len()
+        ));
+
+        // Exercise the same decode/argument-validation path used after a line
+        // has passed the mode-specific socket bound.
+        let request = McpRequest::decode(&wire).unwrap();
+        assert_eq!(request.method, "tools/call");
+        let params = request.params.unwrap();
+        let args: Map<String, Value> = params["arguments"].as_object().unwrap().clone();
+        assert!(InteractionRequest::parse("fill", &args).is_ok());
+
+        assert!(max_line(EndpointMode::Read) == MAX_LINE);
+        assert!(max_line(EndpointMode::Journey) == MAX_LINE);
+        assert!(max_line(EndpointMode::Interaction) == MAX_INTERACTION_LINE);
+        assert!(max_line(EndpointMode::Interaction) < 512 * 1024);
+        assert!(!line_within_limit(
+            EndpointMode::Interaction,
+            MAX_INTERACTION_LINE + 1
+        ));
+        assert!(!line_within_limit(EndpointMode::Read, MAX_LINE + 1));
     }
 }

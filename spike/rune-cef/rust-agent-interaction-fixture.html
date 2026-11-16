@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Rust agent interaction fixture</title>
+<style>
+  body { font: 16px system-ui; margin: 24px; color: #17212f; background: #f4f6f9; }
+  label { display: block; margin-block: 10px; }
+  input, button { font: inherit; padding: 8px; }
+  .cover { position: relative; width: 240px; height: 44px; margin-block: 8px; }
+  .cover button, .cover span { position: absolute; inset: 0; }
+  .cover span { z-index: 1; background: #aab4c4; }
+  #offscreen { position: absolute; top: 3000px; }
+</style>
+<h1>Rust agent interaction</h1>
+<p id="marker">INTERACTION_PAGE_MARKER</p>
+<label>Agent field <input id="agent-field" name="agent-value" value="original"></label>
+<button id="agent-click" type="button">Agent click</button>
+<button id="replace-field" type="button">Replace field</button>
+<p id="input-status">Input waiting</p>
+<p id="click-status">Click waiting</p>
+<div id="added-controls"></div>
+<div id="plain-row">Plain selector row <button type="button">Nested row button</button></div>
+<label>Disabled field <input id="disabled-field" disabled value="untouched"></label>
+<label>Read only field <input id="readonly-field" readonly value="untouched"></label>
+<label>Native picker <input id="native-picker" type="file"></label>
+<label>Password field <input id="password-field" type="password" value="PASSWORD_VALUE_MUST_NOT_APPEAR"></label>
+<div class="cover"><button id="covered" type="button">Covered button</button><span aria-hidden="true">Overlay</span></div>
+<button id="offscreen" type="button">Offscreen button</button>
+<p hidden>HIDDEN_TEXT_MUST_NOT_APPEAR</p>
+<script>
+  // Disposable loopback fixture. These controls never submit data off this page.
+  let clicks = 0;
+  function observeInput(field) {
+    field.addEventListener('input', event => {
+      document.getElementById('input-status').textContent = 'Input: ' + field.value + '; trusted: ' + event.isTrusted;
+    });
+  }
+  observeInput(document.getElementById('agent-field'));
+  document.getElementById('agent-click').addEventListener('click', event => {
+    clicks += 1;
+    document.getElementById('click-status').textContent = 'Clicked: ' + clicks + '; trusted: ' + event.isTrusted;
+    const added = document.createElement('button');
+    added.type = 'button';
+    added.textContent = 'Added control ' + clicks;
+    document.getElementById('added-controls').append(added);
+  });
+  document.getElementById('replace-field').addEventListener('click', () => {
+    const oldField = document.getElementById('agent-field');
+    const replacement = oldField.cloneNode(false);
+    replacement.value = 'replacement';
+    oldField.replaceWith(replacement);
+    observeInput(replacement);
+  });
+  if (new URL(location.href).searchParams.has('delay-reports')) {
+    const original = console.log.bind(console);
+    console.log = (...args) => setTimeout(() => original(...args), 6500);
+  }
+</script>
+</html>
