@@ -226,9 +226,28 @@ def ax(pid, action):
     return _osascript(script)
 
 
-def ax_find(pid, name, action, value=None):
-    """Find an element by accessibility name anywhere in the window."""
-    extra = f'set value of e to "{value}"' if value is not None else action
+def ax_find(pid, name, action, value=None, attempts=8):
+    """Find an element by accessibility name anywhere in the window.
+
+    A name can belong to both a control and its child text, and
+    `entire contents` is occasionally incomplete while AppKit commits a frame,
+    so the search only acts on an actionable role and retries a miss.
+    """
+    if value is not None:
+        predicate = f'if (name of e) as text is targetName then\n set value of e to "{value}"\n return "ok"\n end if'
+    else:
+        predicate = (
+            'if (name of e) as text is targetName then\n'
+            ' set r to ""\n'
+            ' try\n'
+            '  set r to (role of e) as text\n'
+            ' end try\n'
+            ' if r is "AXButton" or r is "AXRadioButton" or r is "AXTab" or r is "AXMenuItem" or r is "AXCheckBox" then\n'
+            f'  {action}\n'
+            '  return "ok"\n'
+            ' end if\n'
+            ' end if'
+        )
     script = f'''
     on run argv
         set targetName to item 1 of argv
@@ -237,10 +256,7 @@ def ax_find(pid, name, action, value=None):
                 set els to entire contents of window 1
                 repeat with e in els
                     try
-                        if (name of e) as text is targetName then
-                            {extra}
-                            return "ok"
-                        end if
+                        {predicate}
                     end try
                 end repeat
                 return "missing"
@@ -251,12 +267,18 @@ def ax_find(pid, name, action, value=None):
     with tempfile.NamedTemporaryFile("w", suffix=".applescript", delete=False) as handle:
         handle.write(script)
         path = handle.name
+    out = "missing"
     try:
-        out = run("osascript", path, name).stdout.strip()
+        for attempt in range(attempts):
+            out = run("osascript", path, name).stdout.strip()
+            if out == "ok":
+                time.sleep(0.6)
+                return
+            if attempt + 1 < attempts:
+                time.sleep(0.4)
     finally:
         os.unlink(path)
-    require(out == "ok", f"accessibility element {name!r} not found ({out})")
-    time.sleep(0.6)
+    require(False, f"accessibility element {name!r} not found ({out})")
 
 
 def ax_press(pid, name):
@@ -428,9 +450,23 @@ def main():
                 "history: the settled page was recorded and attributed to its space's profile"
             )
 
-        # The Library reads the same profile-scoped stores through the panel the
-        # person uses: history rows, the empty bookmarks tab, and Escape-equivalent
-        # close via the visible control. No key focus is involved.
+        if app.start_url:
+            # The toolbar star is the visible bookmark affordance and must agree
+            # with the store: save, then verify the Library lists it, then remove.
+            ax_press(app.pid, "☆ Save")
+            bookmarks_file = app.support / "bookmarks.json"
+            deadline = time.time() + 8
+            while time.time() < deadline and not bookmarks_file.exists():
+                time.sleep(0.25)
+            require(bookmarks_file.exists(), "the star did not save a bookmark")
+            saved = json.loads(bookmarks_file.read_text()).get("bookmarks", [])
+            require(
+                any(b.get("url") == app.start_url for b in saved),
+                f"bookmark store has no row for {app.start_url}",
+            )
+            steps.append("bookmark: the toolbar star saved the page under its profile")
+
+        # The Library reads the same stores through the panel the person uses.
         open_library(app)
         names = ax_names(app.pid).splitlines()
         require(
@@ -438,14 +474,23 @@ def main():
             "the Library did not list the recorded visit",
         )
         ax_press(app.pid, "Bookmarks")
-        ax_wait(app.pid, "Nothing saved here yet.")
+        ax_wait(app.pid, "Open Profile history fixture")
         evidence.append(str(app.screenshot("library.png")))
         ax_press(app.pid, "Close library")
         require(
             "Search library" not in ax_names(app.pid),
             "the Library did not close",
         )
-        steps.append("library: history row listed, bookmarks tab empty, panel closes")
+        if app.start_url:
+            ax_press(app.pid, "★ Saved")
+            saved = json.loads((app.support / "bookmarks.json").read_text()).get(
+                "bookmarks", []
+            )
+            require(
+                not any(b.get("url") == app.start_url for b in saved),
+                "the star did not remove the bookmark",
+            )
+        steps.append("library: history listed, bookmarks tab lists the saved page, panel closes")
 
         ax_menu(app.pid, "Change Profile…")
         ax_wait(app.pid, "New private space")

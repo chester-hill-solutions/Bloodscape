@@ -252,10 +252,17 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
         return false;
     };
     let history_current = history_json(&state.history).ok();
+    let bookmarks_current = bookmarks_json(&state.bookmarks).ok();
     let workspace_changed = current != persistence.observed;
     let history_changed = history_current.as_deref().is_some_and(|current| {
         persistence
             .history
+            .as_ref()
+            .is_some_and(|writer| writer.observed != current)
+    });
+    let bookmarks_changed = bookmarks_current.as_deref().is_some_and(|current| {
+        persistence
+            .bookmarks
             .as_ref()
             .is_some_and(|writer| writer.observed != current)
     });
@@ -269,7 +276,21 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             writer.observed = current.to_owned();
         }
     }
-    let changed = workspace_changed || history_changed;
+    if bookmarks_changed {
+        if let (Some(writer), Some(current)) =
+            (persistence.bookmarks.as_mut(), bookmarks_current.as_deref())
+        {
+            writer.observed = current.to_owned();
+        }
+    }
+    let changed = workspace_changed || history_changed || bookmarks_changed;
+    if history_changed || bookmarks_changed {
+        // These change rarely and are small; write them now instead of waiting
+        // on a wake an idle window may never get. Workspace edits keep the
+        // debounce below.
+        flush(state);
+        return true;
+    }
     if changed {
         persistence.deadline = Some(Instant::now() + Duration::from_millis(350));
     }
@@ -511,6 +532,44 @@ mod tests {
         assert!(flush(&mut state));
         let written = std::fs::read_to_string(&bookmarks_file).unwrap();
         assert!(written.contains("https://saved.example/"));
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn poll_writes_a_bookmark_change_without_waiting_for_another_event() {
+        let path = std::env::temp_dir().join(format!(
+            "crab-rune-bookmark-poll-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workspace_file = path.join("workspace-v7.json");
+        let bookmarks_file = path.join("bookmarks.json");
+        let mut state = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/".into(),
+        );
+        profiles::configure(&mut state).unwrap();
+        let store = WorkspaceFileStore::acquire(&workspace_file).unwrap();
+        attach(&mut state, store, None).unwrap();
+        let bookmarks_store = crab_state::BookmarksFileStore::acquire(&bookmarks_file).unwrap();
+        attach_bookmarks(&mut state, bookmarks_store).unwrap();
+
+        state
+            .bookmarks
+            .add("https://saved.example/", "Saved", None, 1.0);
+        // One poll must be enough: an idle window may get no later wake.
+        poll(&mut state, &mut Tx::default());
+        assert!(bookmarks_file.exists());
+        assert!(
+            std::fs::read_to_string(&bookmarks_file)
+                .unwrap()
+                .contains("https://saved.example/")
+        );
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

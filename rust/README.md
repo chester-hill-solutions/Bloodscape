@@ -101,15 +101,16 @@ them; live Swift execution is not required for Rust checks.
 
 ## Recorded acceptance
 
-The current review preview is `dist/CrabScape-Library-P15.app` (display name
+The current review preview is `dist/CrabScape-Library-P19.app` (display name
 "CrabScape Library", executable `crabscape-library`) with
-[dist receipt](../dist/CrabScape-Library-P15-validation.json). V29 remains the
+[dist receipt](../dist/CrabScape-Library-P19-validation.json). V29 remains the
 prior accepted Harbour preview for comparison.
 
 [Profile-slice acceptance](../spike/rune-cef/profile-slice-validation.json) records
 the person-profile surface: durable first-run identity, create, switch, rename,
 one session-only private space, the restart projection and a confirmed delete
-with the startup cache purge, the native Profile menu, per-profile history and bookmarks and the Library panel, with 264 Rust tests
+with the startup cache purge, the native Profile menu, per-profile history and bookmarks, the Library panel
+and the toolbar star, with 265 Rust tests
 and the packaged native journeys (`spike/rune-cef/verify-rust-profiles.py`). `.plan/profile-parity.md` is the design and
 parity record.
 

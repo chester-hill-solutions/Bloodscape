@@ -1313,6 +1313,15 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             }),
         )
         .child(address)
+        .child({
+            let page = state.document.current_url(&state.window);
+            let bookmarked = page.is_some_and(|url| state.bookmarks.contains(url));
+            let bookmarkable = page.is_some_and(Bookmarks::is_bookmarkable);
+            let label = if bookmarked { "★ Saved" } else { "☆ Save" };
+            button("rust-bookmark", label, 78.0, available && bookmarkable)
+                .role("button")
+                .on_press_tx(|state: &mut State, _tx| toggle_bookmark(state))
+        })
         .child(button("rust-snip", "⌁  Snip", 78.0, false));
     let status = if state.close_flow.window_closing() {
         if state.pending_dialogs.is_empty() {

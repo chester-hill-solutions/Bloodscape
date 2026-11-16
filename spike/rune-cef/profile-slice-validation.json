@@ -1,32 +1,32 @@
 {
   "schema_version": 1,
-  "recorded_at": "2026-11-16T16:57:13Z",
+  "recorded_at": "2026-11-16T17:16:18Z",
   "result": "pass",
-  "scope": "Packaged Rust profiles and Library: first run, history attribution, Library panel, Profile menu, create, rename, private, switch, delete and restart",
+  "scope": "Packaged Rust profiles and Library: history attribution, bookmark star, Library panel, Profile menu, create, rename, private, switch, delete and restart",
   "canonical_plan": "MASTER-PLAN.md",
   "design": ".plan/profile-parity.md",
   "verifier": {
     "script": "spike/rune-cef/verify-rust-profiles.py",
-    "script_sha256": "c09b1316e250259e41ecdda765961604970e01636536efa112e4b609e1eaa462",
+    "script_sha256": "618028ec768e4c74dcf0ba3261899fa9a7b02a3360f9b48f03b5ef9b71c343ab",
     "command": "python3 spike/rune-cef/verify-rust-profiles.py --app <bundle> --support <dir> --output <receipt> --fresh",
     "automation": "macOS accessibility press/value actions and window-id captures; no key events, no focus dependency",
-    "receipt": ".cache/crab-rust/previews/library-verify-p15.json"
+    "receipt": ".cache/crab-rust/previews/library-verify-p19.json"
   },
   "build": {
-    "app": ".cache/crab-rust/previews/CrabScape-Library-P15.app",
-    "browser_sha256": "cf42f61078450b2d6053319b7f149a969d9a1db095f6e7dda9038488255838d6",
-    "helper_sha256": "9e4f2247349b28635de6965f35734f2b5185710c4517f7588db337146bbe6f14",
-    "build_receipt": ".cache/crab-rust/previews/CrabScape-Library-P15-build.json",
-    "build_receipt_sha256": "f03b7ed92cac4f58071efcf8bc2e007a037e817ec90e02f3796e92803413243f",
-    "source_receipt": ".cache/crab-rust/profile-library-build.json",
-    "source_receipt_sha256": "c595e9cd622003d9a01b97ad053d36021c98481a76aa8fe8171cfae4e0069635",
+    "app": ".cache/crab-rust/previews/CrabScape-Library-P19.app",
+    "browser_sha256": "0c4ee7460b628439823f463a5dbb3d312eaa922c6bb375b535d4297fcd6fb289",
+    "helper_sha256": "9cd2d5b0492e8ea50c417525562c8c519e2fa8fb55dc02c4cf38b520a27b478e",
+    "build_receipt": ".cache/crab-rust/previews/CrabScape-Library-P19-build.json",
+    "build_receipt_sha256": "848d1cb9e1c84fc1af4b6f80f3857d969e1d5e3c33b44d86975a822469fc3150",
+    "source_receipt": ".cache/crab-rust/profile-star-build.json",
+    "source_receipt_sha256": "76edc3256e774e1bf981069da2b8f2eeac4906293ae7c543d2667942b6a2a1b9",
     "source_inputs": 91,
-    "browser_compile_sha256": "38ef20349a5368fd113ac762062b55def2ce3f7e9893c330d6bd851d69b9b6f5",
-    "bundle_identifier": "com.chesterhillsolutions.crabscape.library-p15",
-    "note": "dev preview; the promoted dist bundle is one slice behind this build"
+    "browser_compile_sha256": "5df30077773d12a0c8b5731f49da16bde35e3c44941896f8aa80030a1f8dd1a2",
+    "bundle_identifier": "com.chesterhillsolutions.crabscape.library-p19",
+    "note": "dev preview; repackaged for dist after verification"
   },
   "automated": {
-    "workspace_tests": 264,
+    "workspace_tests": 265,
     "app_tests": 66,
     "profile_contract_tests": 13,
     "commands": [
@@ -37,7 +37,8 @@
   "native_journey": [
     "first run: one durable Personal profile and one space",
     "history: the settled page was recorded and attributed to its space's profile",
-    "library: history row listed, bookmarks tab empty, panel closes",
+    "bookmark: the toolbar star saved the page under its profile",
+    "library: history listed, bookmarks tab lists the saved page, panel closes",
     "menu: Profile \u2192 Change Profile opens the switcher without key focus",
     "create: record, storage identity and space landed together",
     "rename: name and space title changed, storage identity unchanged",
@@ -50,39 +51,38 @@
   ],
   "evidence": [
     {
-      "path": ".cache/crab-rust/previews/library-verify-p15-evidence/first-run.png",
-      "sha256": "ba175d30968b3ef53645053f52bf6f231b12d0eb4850e6557bf40649f742379a"
+      "path": ".cache/crab-rust/previews/library-verify-p19-evidence/first-run.png",
+      "sha256": "c5b9d07a4ff86c3e8e9b907789258936aee3861853c5c37a68643e11223b147c"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p15-evidence/library.png",
-      "sha256": "08f3d0aedb18a9836a8ed57dffd027f8ff85c724e1e0f1eb2282a6e5fcb51ed6"
+      "path": ".cache/crab-rust/previews/library-verify-p19-evidence/library.png",
+      "sha256": "1798122db8729efda844e86025aeed72018e6c514527f776ca4e1a8361dd3837"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p15-evidence/created.png",
-      "sha256": "7ee27c64a1b18dedd1f26fa51e7658e42534de2d1e26c1ce2c0641f867a524a8"
+      "path": ".cache/crab-rust/previews/library-verify-p19-evidence/created.png",
+      "sha256": "30da82907f2e1d394b26367b8db878d8d35ecd73a279a22bf1229401ef71716e"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p15-evidence/private.png",
-      "sha256": "e861dfc8d6d1ccd6bb491ac40c7809d0fe41a1e42864371b1232ac19308285e9"
+      "path": ".cache/crab-rust/previews/library-verify-p19-evidence/private.png",
+      "sha256": "d9c8558d9515c6fd99909353f83f54780bed21647b8f742e619a16706c2b304c"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p15-evidence/delete-confirm.png",
-      "sha256": "6ab23483f7c3d2acaa6332a889d8448653426fa8d50135e9a19c714d0b7044cb"
+      "path": ".cache/crab-rust/previews/library-verify-p19-evidence/delete-confirm.png",
+      "sha256": "48f46ee2bc3c27dd7c30159d2ef11b62c9da41f59c1371fcb562464042b08369"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p15-evidence/after-delete.png",
-      "sha256": "57de9df37db73b2b3d3369bc92b79d6be3cad74e3ccca444430d66ddac3c1018"
+      "path": ".cache/crab-rust/previews/library-verify-p19-evidence/after-delete.png",
+      "sha256": "1cbb5bd706f948e658de384f2f62db4e7a44824291e1899c8c9209953335b7d7"
     },
     {
-      "path": ".cache/crab-rust/previews/library-verify-p15-evidence/restored.png",
-      "sha256": "ba175d30968b3ef53645053f52bf6f231b12d0eb4850e6557bf40649f742379a"
+      "path": ".cache/crab-rust/previews/library-verify-p19-evidence/restored.png",
+      "sha256": "c5b9d07a4ff86c3e8e9b907789258936aee3861853c5c37a68643e11223b147c"
     }
   ],
   "limits": [
-    "Library lists/opens/removes rows and clears history behind a confirming press; bookmarks are saved with \u2318D and listed, but there is no star affordance yet.",
-    "Downloads are unported.",
-    "The promoted dist bundle (CrabScape-Profiles-P14) predates the Library; repackage when the surface is next promoted.",
-    "Delete closes the profile browsers and removes its cache immediately when Chromium has released the files; otherwise the startup purge completes it.",
+    "Library lists/opens/removes rows, clears history behind a confirming press, and the toolbar star saves/removes the active page.",
+    "Downloads and Swift workspace import are unported.",
+    "Filesystem-backed stores flush immediately on a change; the workspace keeps its short debounce.",
     "The verifier requires a unique executable name because macOS accessibility resolves by name."
   ]
 }
