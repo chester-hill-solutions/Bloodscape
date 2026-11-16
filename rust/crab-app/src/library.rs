@@ -367,7 +367,6 @@ pub(super) fn view(state: &State) -> El {
         .key("rust-library")
         .role("region")
         .w_full()
-        .h(LIST_HEIGHT + 96.0)
         .gap(6.0)
         .padding(8.0)
         .fill(p.page)

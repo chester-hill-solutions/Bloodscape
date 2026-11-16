@@ -19,8 +19,13 @@ REPO="$PWD"
 SNAP="${CRAB_HILLCLIMB_SNAPSHOT:-/private/tmp/hillclimb-baseline}"
 
 # `Sources` is the whole product; `Package.swift` is listed because a build change is a product
-# change and the scope gate must see it.
-TREES=(Sources Package.swift)
+# change and the scope gate must see it. Another surface can bind its own trees:
+#   CRAB_HILLCLIMB_TREES="rust/crab-app/src" hillclimb/snapshot.sh init
+if [ -n "${CRAB_HILLCLIMB_TREES:-}" ]; then
+    read -r -a TREES <<< "$CRAB_HILLCLIMB_TREES"
+else
+    TREES=(Sources Package.swift)
+fi
 
 case "${1:-}" in
     init)

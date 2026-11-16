@@ -30,6 +30,9 @@ matches=0
 for pattern in "${PATTERNS[@]}"; do
     while IFS= read -r line; do
         [ -n "$line" ] || continue
+        if [ -n "${CRAB_CONSOLE_EXCLUDE:-}" ] && printf '%s\n' "$line" | grep -Eq -- "$CRAB_CONSOLE_EXCLUDE"; then
+            continue
+        fi
         printf '%s\n' "$line"
         matches=$((matches + 1))
     done < <(grep -F -- "$pattern" "$LOG" 2>/dev/null | head -20)

@@ -35,8 +35,8 @@ else
     fi
 fi
 
-echo "== repo gates (./scripts/check.sh) =="
-if ./scripts/check.sh >"$RUN/gate-check.log" 2>&1; then
+echo "== repo gates (${CRAB_HILLCLIMB_GATE:-./scripts/check.sh}) =="
+if sh -c "${CRAB_HILLCLIMB_GATE:-./scripts/check.sh}" >"$RUN/gate-check.log" 2>&1; then
     echo "   pass"
     CHECK="pass"
 else
