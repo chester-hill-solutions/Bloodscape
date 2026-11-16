@@ -17,8 +17,8 @@ use lifecycle::CloseFlow;
 
 use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, ProfileId, Rect};
 use crab_state::{
-    EngineProfileID, History, HistoryFileStore, PaneID, SidebarItemID, SpaceID, WindowID,
-    WorkspaceDocument,
+    Bookmarks, BookmarksFileStore, EngineProfileID, History, HistoryFileStore, PaneID,
+    SidebarItemID, SpaceID, WindowID, WorkspaceDocument,
 };
 use rune::tok::type_;
 use rune::{
@@ -74,6 +74,7 @@ struct State {
     /// entry per settled address, so repeated polls do not flood it.
     history: History,
     recorded_visits: BTreeMap<SidebarItemID, String>,
+    bookmarks: Bookmarks,
     window: WindowID,
     space: SpaceID,
     next_id: u64,
@@ -131,6 +132,7 @@ impl State {
             observed_titles: BTreeMap::new(),
             history: History::default(),
             recorded_visits: BTreeMap::new(),
+            bookmarks: Bookmarks::default(),
             window,
             space,
             next_id: 6,
@@ -321,6 +323,50 @@ fn record_settled_visit(state: &mut State, url: &str) {
         .record(url, &title, Some(&profile_id), seconds_since_2001())
     {
         state.recorded_visits.insert(item, url.to_owned());
+    }
+}
+
+/// Saves the active page, or removes it when it is already saved. The profile
+/// is the tab's own space, so a bookmark never appears under another identity.
+fn toggle_bookmark(state: &mut State) {
+    let Some(item) = state.active_id() else {
+        state.notice = "This page cannot be bookmarked.".into();
+        return;
+    };
+    let Some(url) = state.document.current_url(&state.window).map(str::to_owned) else {
+        state.notice = "This page cannot be bookmarked.".into();
+        return;
+    };
+    if !Bookmarks::is_bookmarkable(&url) {
+        state.notice = "This page cannot be bookmarked.".into();
+        return;
+    }
+    if state.bookmarks.contains(&url) {
+        state.bookmarks.remove_url(&url);
+        state.notice = "Bookmark removed".into();
+        return;
+    }
+    let workspace = state.document.workspace();
+    let profile_id = workspace
+        .item_location(&item)
+        .and_then(|(_, space)| workspace.window(&state.window)?.space(space))
+        .map(|space| space.profile_id.clone());
+    let Some(profile_id) = profile_id else {
+        state.notice = "This page cannot be bookmarked.".into();
+        return;
+    };
+    let title = state
+        .observed_titles
+        .get(&item)
+        .cloned()
+        .unwrap_or_default();
+    if state
+        .bookmarks
+        .add(&url, &title, Some(&profile_id), seconds_since_2001())
+    {
+        state.notice = "Bookmark saved".into();
+    } else {
+        state.notice = "This page cannot be bookmarked.".into();
     }
 }
 
@@ -730,6 +776,10 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.is_command('w') {
         close_tab(state, tx);
+        return true;
+    }
+    if event.is_command('d') {
+        toggle_bookmark(state);
         return true;
     }
     if event.key == Key::Escape && state.address.focused {
@@ -1547,6 +1597,30 @@ mod tests {
             "off-space close must not produce a space mismatch"
         );
         assert_eq!(state.document.workspace().profiles.len(), 2);
+    }
+
+    #[test]
+    fn bookmark_toggle_saves_and_removes_for_the_active_profile() {
+        let mut state = initial_state();
+        state.initial_url = "https://example.test/".into();
+        profiles::configure(&mut state).unwrap();
+        state
+            .observed_titles
+            .insert(state.active_id().unwrap(), "Example".into());
+        toggle_bookmark(&mut state);
+        assert_eq!(state.bookmarks.len(), 1);
+        let saved = state.bookmarks.entries()[0].clone();
+        assert_eq!(saved.url, "https://example.test/");
+        assert_eq!(saved.title, "Example");
+        let profile_id = state.document.workspace().profiles[0]["id"]["rawValue"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(saved.profile_id.unwrap().as_str(), profile_id);
+
+        toggle_bookmark(&mut state);
+        assert!(state.bookmarks.is_empty());
+        assert_eq!(state.notice, "Bookmark removed");
     }
 
     #[test]

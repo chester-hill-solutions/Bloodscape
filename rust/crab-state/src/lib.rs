@@ -4,6 +4,7 @@
 //! unported fields, and implements in-memory browsing transitions and address
 //! resolution. It does not read/write files or claim v1-v6 migration support.
 
+mod bookmarks;
 mod document;
 mod history;
 mod model;
@@ -11,6 +12,10 @@ mod omnibox;
 mod profile;
 mod store;
 
+pub use bookmarks::{
+    Bookmark, BookmarkError, BookmarkStoreError, Bookmarks, BookmarksFileStore,
+    DEFAULT_BOOKMARK_LIMIT,
+};
 pub use document::{
     SelectionError, TabMove, TabProjection, WorkspaceDocument, WORKSPACE_SCHEMA_VERSION,
 };

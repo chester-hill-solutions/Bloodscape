@@ -1,11 +1,20 @@
 //! One writer for the person's workspace. Store refusal happens before CEF
 //! startup, and a failed flush prevents normal quit from losing edits.
 use super::*;
-use crab_state::{DEFAULT_HISTORY_LIMIT, History, HistoryFileStore, WorkspaceFileStore};
+use crab_state::{
+    Bookmarks, BookmarksFileStore, DEFAULT_BOOKMARK_LIMIT, DEFAULT_HISTORY_LIMIT, History,
+    HistoryFileStore, WorkspaceFileStore,
+};
 use std::time::Instant;
 
 struct HistoryWriter {
     store: HistoryFileStore,
+    saved: String,
+    observed: String,
+}
+
+struct BookmarksWriter {
+    store: BookmarksFileStore,
     saved: String,
     observed: String,
 }
@@ -17,12 +26,41 @@ pub(super) struct Persistence {
     /// History is convenience state: a failed write is logged and retried, and
     /// it never blocks the workspace save or a normal quit.
     history: Option<HistoryWriter>,
+    bookmarks: Option<BookmarksWriter>,
     deadline: Option<Instant>,
     pub error: Option<String>,
 }
 
 fn history_json(history: &History) -> Result<String, String> {
     serde_json::to_string(&history.to_value()).map_err(|error| error.to_string())
+}
+
+fn bookmarks_json(bookmarks: &Bookmarks) -> Result<String, String> {
+    serde_json::to_string(&bookmarks.to_value()).map_err(|error| error.to_string())
+}
+
+/// Loads saved pages and gives them the same one-writer home as the workspace.
+pub(super) fn attach_bookmarks(
+    state: &mut State,
+    mut store: BookmarksFileStore,
+) -> Result<(), String> {
+    let bookmarks = store
+        .load(DEFAULT_BOOKMARK_LIMIT)
+        .map_err(|error| error.to_string())?;
+    if let Some(warning) = store.warning() {
+        eprintln!("RUST_BOOKMARKS_WARNING {warning}");
+    }
+    let saved = bookmarks_json(&bookmarks)?;
+    state.bookmarks = bookmarks;
+    let Some(persistence) = state.persistence.as_mut() else {
+        return Err("bookmarks must attach after the workspace writer".into());
+    };
+    persistence.bookmarks = Some(BookmarksWriter {
+        store,
+        observed: saved.clone(),
+        saved,
+    });
+    Ok(())
 }
 
 /// Loads the visit log and gives it the same one-writer home as the workspace.
@@ -130,6 +168,7 @@ pub(super) fn attach(
         observed: saved.clone(),
         saved,
         history: None,
+        bookmarks: None,
         deadline: None,
         error: None,
     });
@@ -176,6 +215,21 @@ pub(super) fn flush(state: &mut State) -> bool {
                         // History is convenience state; keep the workspace write
                         // result and retry on the next flush.
                         eprintln!("RUST_HISTORY_SAVE_FAILED {error}");
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(current) = bookmarks_json(&state.bookmarks) {
+        if let Some(writer) = persistence.bookmarks.as_mut() {
+            if current != writer.saved {
+                match writer.store.save(&state.bookmarks) {
+                    Ok(()) => {
+                        writer.saved = current;
+                        eprintln!("RUST_BOOKMARKS_SAVED");
+                    }
+                    Err(error) => {
+                        eprintln!("RUST_BOOKMARKS_SAVE_FAILED {error}");
                     }
                 }
             }
@@ -424,6 +478,39 @@ mod tests {
         assert!(flush(&mut state));
         let written = std::fs::read_to_string(&history_file).unwrap();
         assert!(written.contains("https://visited.example/"));
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_bookmark_only_change_is_flushed_without_touching_the_workspace() {
+        let path = std::env::temp_dir().join(format!(
+            "crab-rune-bookmark-flush-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workspace_file = path.join("workspace-v7.json");
+        let bookmarks_file = path.join("bookmarks.json");
+        let mut state = State::new(
+            Rc::new(RefCell::new(None)),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+            "https://example.test/".into(),
+        );
+        profiles::configure(&mut state).unwrap();
+        let store = WorkspaceFileStore::acquire(&workspace_file).unwrap();
+        attach(&mut state, store, None).unwrap();
+        let bookmarks_store = crab_state::BookmarksFileStore::acquire(&bookmarks_file).unwrap();
+        attach_bookmarks(&mut state, bookmarks_store).unwrap();
+
+        state
+            .bookmarks
+            .add("https://saved.example/", "Saved", None, 1.0);
+        assert!(flush(&mut state));
+        let written = std::fs::read_to_string(&bookmarks_file).unwrap();
+        assert!(written.contains("https://saved.example/"));
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }

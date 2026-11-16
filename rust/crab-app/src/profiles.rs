@@ -881,6 +881,7 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
     // Deleting a profile must not leave its visits in the person's log or in
     // another profile's suggestions.
     state.history.remove_profile(&profile.id);
+    state.bookmarks.remove_profile(&profile.id);
     if state.profile_ui.private_profile_id.as_deref() == Some(profile.id.as_str()) {
         state.profile_ui.private_profile_id = None;
         state.profile_ui.private_space_id = None;

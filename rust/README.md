@@ -67,7 +67,8 @@ person profiles, renames the current one, deletes a stored profile behind a
 confirming press and opens one session-only private space. Each profile has its
 own CEF request context; private profiles are in-memory and projected out of the
 saved workspace. Settled pages are recorded in `history.json` with the tab's
-own profile, and the omnibox suggests only the current profile's visits. `--profiles` is accepted as a no-op for existing packaging
+own profile, the omnibox suggests only the current profile's visits, and `⌘D`
+saves or removes the active page in `bookmarks.json`. `--profiles` is accepted as a no-op for existing packaging
 scripts; `--private-profiles` still opens a private space at launch. Agent mode
 is opt-in and its immutable session grant binds the exact dedicated Agent
 profile; personal/private page content is outside that grant. App-owned topology
@@ -99,10 +100,15 @@ them; live Swift execution is not required for Rust checks.
 
 ## Recorded acceptance
 
+The current review preview is `dist/CrabScape-Profiles-P14.app` (display name
+"CrabScape Profiles", executable `crabscape-profiles`) with
+[dist receipt](../dist/CrabScape-Profiles-P14-validation.json). V29 remains the
+prior accepted Harbour preview for comparison.
+
 [Profile-slice acceptance](../spike/rune-cef/profile-slice-validation.json) records
 the person-profile surface: durable first-run identity, create, switch, rename,
 one session-only private space, the restart projection and a confirmed delete
-with the startup cache purge, the native Profile menu and per-profile history, with 249 Rust tests
+with the startup cache purge, the native Profile menu, per-profile history and bookmarks, with 261 Rust tests
 and the packaged native journeys (`spike/rune-cef/verify-rust-profiles.py`). `.plan/profile-parity.md` is the design and
 parity record.
 
