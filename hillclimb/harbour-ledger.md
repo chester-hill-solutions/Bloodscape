@@ -171,3 +171,100 @@ cuts the last list row. No control, label or data was removed.
 sliced row with only a thin scrollbar as a cue; empty and loading are separated by one grey word; the
 address reads as a label rather than a field; no focus ring is visible in any still. These are the
 iteration-2 candidates, in headroom order.
+
+## Run status — closed after 1 scored iteration
+
+Stopped deliberately, not converged. Harness binding consumed the budget: three capture designs were
+built before the evidence was admissible (state driving, stray-input guard, content-area crop), and two
+paired draws were discarded because a capture defect, not a UI change, drove their scores. The ruler is
+now verified, and the next run starts from the ranked headroom below rather than from guesswork.
+
+**Result: +3.50 over the paired baseline (49.17 → 52.67), no viewport regressed.**
+
+## Final report
+
+### 1. Score trajectory
+
+| Iter | Change | 960×640 | 1280×768 | 1600×968 | Run | Verdict |
+|---|---|---|---|---|---|---|
+| 0 | baseline (paired draw) | 48.50 | 50.00 | 49.00 | 49.17 | reference |
+| 1 | Library panel sizes to content | 53.00 | 51.00 | 54.00 | 52.67 | **KEPT +3.50** |
+
+The absolute baseline first scored 49.33 in its own draw; the paired baseline re-scored at 49.17 in the
+iteration draw. Per the skill, only the within-pair delta is comparable.
+
+### 2. Net delta per criterion (paired, one draw)
+
+| Criterion | Baseline | Final | Δ | Weight |
+|---|---|---|---|---|
+| Task clarity | 5.00 | 5.33 | +0.33 | 20 |
+| Visual hierarchy | 5.33 | 5.33 | 0.00 | 15 |
+| Density and rhythm | 4.33 | 5.00 | +0.67 | 15 |
+| State coverage | 5.00 | 5.33 | +0.33 | 15 |
+| Accessibility | 5.00 | 5.00 | 0.00 | 15 |
+| Consistency | 5.67 | 5.67 | 0.00 | 10 |
+| Polish | 4.00 | 5.33 | +1.33 | 10 |
+
+Every critic attributed the gain to the same mechanism: the Library footer stopped colliding with the
+last row and the status line. The clarity and state gains are collateral (the panel now reads as a
+finished surface); accessibility and consistency were untouched by design.
+
+### 3. Kept changes
+
+- `rust/crab-app/src/library.rs` — one line removed: the fixed `.h(LIST_HEIGHT + 96.0)`.
+  Critic sentence: *"it lets the panel grow so the Clear history footer and the Ready status line stop
+  overlapping — the one genuine layout bug on the surface."*
+- Harness (not product): content-area capture, guarded panel fields, workspace-driven navigation,
+  parameterized snapshot/gate trees, exact benign-CCEF console exclusions.
+
+### 4. Reverted changes worth revisiting
+
+- The tactile button attempt from the earlier session (nested column inside the shared button) broke
+  label centring. Rune's real `.hover/.press/.press_scale` replaced it and is kept; the *gradient and
+  raised-edge* half of the mockup's button treatment is still unimplemented.
+- The first two iteration-1 capture designs were reverted, not scored. The narrower version of the
+  same lesson: never leave a text field focused in a capture, and never let native activation state
+  into the pixels.
+
+### 5. Remaining headroom (final score, weighted)
+
+| Criterion | Final | Headroom | What blocks a 10 |
+|---|---|---|---|
+| Task clarity | 5.33 | **93.4** | "Personal" is stated in the profile chip, the space heading and the tab; the page status is one grey word; at 960 the address clips to `http://127.0.0.`; "No agent connected" sits beside an enabled-looking Send. |
+| Accessibility | 5.00 | 75.0 | No visible focus ring anywhere (the focused Library search shows only a caret); the rail "Close" is clipped by its 44 pt column; disabled Back/Forward look identical to enabled; "Remove"/"Close" read as bare ~24 pt text targets. |
+| Density and rhythm | 5.00 | 75.0 | The 154 pt column mixes 28/34/42 pt controls; Library rows are 46 pt against the 29–34 spec; the chat composer leaves a large void. |
+| State coverage | 5.33 | 70.0 | Empty and loading differ only by the status word; empty has no in-chrome starting point; agent-ready differs from idle only in the header suffix. |
+| Visual hierarchy | 5.33 | 70.0 | Four equal-weight sidebar buttons; the chat column is a mostly empty slab with one Send; the address is styled like the buttons around it. |
+| Polish | 5.33 | 46.7 | Clipped rail "Close"; clipped "Rename current profile"; History list ends on a sliced row with only a thin scrollbar; top-aligned labels touch control borders. |
+| Consistency | 5.67 | 43.3 | The profile switcher invents its own paragraph/field language; selection is white-on-fill in the sidebar and blue-on-fill in Library. |
+
+Information-architecture headroom, not styling: the status/agent/identity facts are split across
+surfaces (clarity), and the profile switcher is still a stacked form inside the 154 pt column
+(consistency/polish). Those two should be next run's structural targets; restyling them again would be
+the fourth restyle the skill warns against.
+
+### 6. Final diff and gates
+
+`git diff 9e47b41a..HEAD -- rust/crab-app/src` is the one-line removal above; the rest of the commit is
+the harness. `hillclimb/runs/harbour-iter1c/gate.json`:
+
+```json
+{"check":"pass","console":"pass","failures":[],"label":"harbour-iter1c","mode":"iteration","ok":true}
+```
+
+Scope was one file in `rust/crab-app/src`; both trees were re-gated under the same final gate.
+
+### 7. Known limits
+
+- **Dark mode only.** `harbour.rs` exposes one fixed palette; no appearance toggle is reachable, so
+  light mode is not captured. HAR-1 acceptance still requires it.
+- **Focus and keyboard operation are not provable from stills.** The Library search is focused and
+  shows a caret but no ring; that is an observed gap, not a full keyboard audit.
+- **Critic anchoring.** Baseline scored 49.33 in one draw and 49.17 in another on identical bytes;
+  absolute numbers are not comparable across draws.
+- **Page pixels are out of scope.** A 0.17 % repaint inside the fixture form appeared between the
+  paired idle captures; it is CEF content, not chrome, and was not judged.
+- **Gate workaround.** The suite's temp-dir helpers collide under parallel tests, so gates run with
+  `--test-threads=1`. The helper bug is recorded but untouched.
+- **The harness is now the artifact.** `hillclimb/harbour-capture.sh` is the command for the next run;
+  regenerate `baseline`/`iter-N` labels rather than reusing these.
