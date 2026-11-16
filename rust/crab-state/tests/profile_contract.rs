@@ -403,3 +403,81 @@ fn a_duplicate_display_name_loads_and_is_refused_for_new_profiles() {
     let document = WorkspaceDocument::from_value(value).unwrap();
     assert_eq!(document.profiles().unwrap().len(), 2);
 }
+
+#[test]
+fn deleting_a_profile_removes_its_spaces_and_archived_tabs() {
+    let mut document = document();
+    document
+        .open_profile(
+            &window(),
+            profile("pf_work", "work-storage", "Work"),
+            SpaceID::new("sp_work"),
+            PaneID::new("pn_work"),
+            SidebarItemID::new("si_work"),
+            "Work".into(),
+            Some("Work tab".into()),
+            Some("https://work.example/".into()),
+            true,
+        )
+        .unwrap();
+    // Archive one of the profile's tabs: a removed profile must not leave a
+    // restorable copy behind.
+    document
+        .close_tab(
+            &window(),
+            &SpaceID::new("sp_work"),
+            &SidebarItemID::new("si_work"),
+            true,
+            0.0,
+        )
+        .unwrap();
+    assert_eq!(document.workspace().archive.len(), 1);
+
+    let removed = document
+        .delete_profile(&EngineProfileID::new("pf_work"))
+        .unwrap();
+    assert_eq!(removed, vec![SpaceID::new("sp_work")]);
+    let workspace = document.workspace();
+    assert_eq!(workspace.profiles.len(), 1);
+    assert!(workspace.windows[0]
+        .space(&SpaceID::new("sp_work"))
+        .is_none());
+    assert!(workspace.archive.is_empty());
+    assert_eq!(
+        workspace.windows[0]
+            .active_space_id_for_selection()
+            .map(|id| id.as_str()),
+        Some("sp_personal")
+    );
+}
+
+#[test]
+fn the_last_person_profile_and_the_agent_profile_cannot_be_deleted() {
+    let mut document = document();
+    assert_eq!(
+        document.delete_profile(&EngineProfileID::new("pf_personal")),
+        Err(SelectionError::LastProfileIsNotRemovable)
+    );
+
+    let agent = serde_json::json!({
+        "id": {"rawValue": "pf_agent"},
+        "storageID": "agent-storage",
+        "name": "Agent session",
+        "isIncognito": false,
+        "isAgentProfile": true
+    });
+    let mut value = document.to_value().unwrap();
+    value["document"]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(agent);
+    document = WorkspaceDocument::from_value(value).unwrap();
+    assert_eq!(
+        document.delete_profile(&EngineProfileID::new("pf_agent")),
+        Err(SelectionError::AgentProfileIsNotRemovable)
+    );
+    assert_eq!(
+        document.delete_profile(&EngineProfileID::new("pf_missing")),
+        Err(SelectionError::UnknownProfile)
+    );
+}

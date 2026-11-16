@@ -63,7 +63,8 @@ python3 scripts/package-rust-app.py \
 `CrabScape Rust Disposable` default support directory. Profiles are the product
 topology: first run mints one durable "Personal" profile, and the always-visible
 `Profile · <name>` control opens a switcher that creates, renames and switches
-person profiles and opens one session-only private space. Each profile has its
+person profiles, renames the current one, deletes a stored profile behind a
+confirming press and opens one session-only private space. Each profile has its
 own CEF request context; private profiles are in-memory and projected out of the
 saved workspace. `--profiles` is accepted as a no-op for existing packaging
 scripts; `--private-profiles` still opens a private space at launch. Agent mode
@@ -99,8 +100,9 @@ them; live Swift execution is not required for Rust checks.
 
 [Profile-slice acceptance](../spike/rune-cef/profile-slice-validation.json) records
 the person-profile surface: durable first-run identity, create, switch, rename,
-one session-only private space and the restart projection, with 225 Rust tests
-and the packaged native journey. `.plan/profile-parity.md` is the design and
+one session-only private space, the restart projection and a confirmed delete
+with the startup cache purge, with 234 Rust tests and the packaged native
+journeys. `.plan/profile-parity.md` is the design and
 parity record.
 
 [V29 Harbour acceptance](../spike/rune-cef/rust-harbour-validation.json) records

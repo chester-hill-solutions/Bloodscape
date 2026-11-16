@@ -31,6 +31,8 @@ pub enum SelectionError {
     DuplicateProfileIdentity,
     DuplicateProfileStorage,
     ProfileNameTaken,
+    AgentProfileIsNotRemovable,
+    LastProfileIsNotRemovable,
     InvalidProfile(ProfileError),
 }
 
@@ -67,6 +69,12 @@ impl std::fmt::Display for SelectionError {
                 f.write_str("profile storage identity is already in use")
             }
             Self::ProfileNameTaken => f.write_str("a profile with that name already exists"),
+            Self::AgentProfileIsNotRemovable => {
+                f.write_str("the dedicated agent profile cannot be removed here")
+            }
+            Self::LastProfileIsNotRemovable => {
+                f.write_str("the last person profile cannot be removed")
+            }
             Self::InvalidProfile(error) => write!(f, "invalid profile: {error}"),
         }
     }
@@ -331,6 +339,9 @@ impl WorkspaceDocument {
             };
         };
         let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        // Attribution travels with the archived row so removing the profile can
+        // purge its archived tabs instead of leaving a restorable copy behind.
+        let archived_profile = space.profile_id.as_str().to_owned();
         let Some(item) = space.item(item_id) else {
             return match self.envelope.document.item_location(item_id) {
                 Some((other_window, _)) if other_window != window_id => {
@@ -364,6 +375,7 @@ impl WorkspaceDocument {
             if archive {
                 self.envelope.document.archive.push(serde_json::json!({
                     "id": {"rawValue": item_id.as_str()},
+                    "profileID": {"rawValue": archived_profile},
                     "item": closed,
                     "archivedAt": archived_at_since_2001
                 }));
@@ -955,6 +967,94 @@ impl WorkspaceDocument {
             window.active_space_id = Some(space_id);
         }
         Ok(())
+    }
+
+    /// Removes one person profile, every space that belongs to it and archived
+    /// copies of its tabs. The agent profile and the last person profile are
+    /// refused. Returns the removed space IDs so the caller can move selection
+    /// and clear per-space drafts.
+    pub fn delete_profile(
+        &mut self,
+        profile_id: &EngineProfileID,
+    ) -> Result<Vec<SpaceID>, SelectionError> {
+        let profiles = self.profiles().map_err(SelectionError::InvalidProfile)?;
+        let Some(target) = profiles.iter().find(|profile| &profile.id == profile_id) else {
+            return Err(SelectionError::UnknownProfile);
+        };
+        if target.is_agent_profile {
+            return Err(SelectionError::AgentProfileIsNotRemovable);
+        }
+        if !profiles
+            .iter()
+            .any(|profile| profile.is_switchable() && &profile.id != profile_id)
+        {
+            return Err(SelectionError::LastProfileIsNotRemovable);
+        }
+
+        let mut removed_spaces = Vec::new();
+        let mut removed_items = std::collections::BTreeSet::new();
+        for window in &self.envelope.document.windows {
+            for space in &window.spaces {
+                if &space.profile_id != profile_id {
+                    continue;
+                }
+                removed_spaces.push(space.id.clone());
+                for item in space
+                    .top_apps
+                    .iter()
+                    .chain(&space.pinned)
+                    .chain(&space.unpinned)
+                {
+                    removed_items.insert(item.id.as_str().to_owned());
+                }
+                for folder in &space.folders {
+                    if let Some(ids) = folder.get("itemIDs").and_then(Value::as_array) {
+                        for id in ids {
+                            if let Some(id) = id.get("rawValue").and_then(Value::as_str) {
+                                removed_items.insert(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.envelope.document.profiles.retain(|value| {
+            value
+                .get("id")
+                .and_then(|id| id.get("rawValue"))
+                .and_then(Value::as_str)
+                != Some(profile_id.as_str())
+        });
+        for window in &mut self.envelope.document.windows {
+            window
+                .spaces
+                .retain(|space| !removed_spaces.contains(&space.id));
+            if window
+                .active_space_id
+                .as_ref()
+                .is_some_and(|id| removed_spaces.contains(id))
+            {
+                window.active_space_id = None;
+            }
+        }
+        self.envelope.document.archive.retain(|entry| {
+            let archived_profile = entry
+                .get("profileID")
+                .and_then(|id| id.get("rawValue"))
+                .and_then(Value::as_str);
+            let archived_item = entry
+                .get("id")
+                .and_then(|id| id.get("rawValue"))
+                .and_then(Value::as_str);
+            archived_profile != Some(profile_id.as_str())
+                && archived_item.is_none_or(|id| !removed_items.contains(id))
+        });
+        self.envelope
+            .document
+            .retained_agent_tab_ids
+            .retain(|id| !removed_items.contains(id.as_str()));
+        Ok(removed_spaces)
     }
 
     /// Renames a profile without touching its identity or storage directory, so

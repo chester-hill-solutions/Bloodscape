@@ -30,6 +30,87 @@ pub(crate) fn persistent_cache_path(cache_root: &Path, profile_id: &str) -> io::
     Ok(profile)
 }
 
+/// The cache directory for one profile. No validation or creation: callers that
+/// touch the filesystem go through [`remove_profile_cache`] or
+/// [`persistent_cache_path`].
+pub(crate) fn profile_cache_dir(cache_root: &Path, profile_id: &str) -> PathBuf {
+    cache_root.join(format!("profile-{}", encoded_profile_component(profile_id)))
+}
+
+/// Removes one profile's cache directory. Returns `false` when there is nothing
+/// to remove. A symlinked root or profile directory is refused so this can never
+/// delete outside the isolated cache.
+pub(crate) fn remove_profile_cache(cache_root: &Path, profile_id: &str) -> io::Result<bool> {
+    let root_meta = fs::symlink_metadata(cache_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CEF cache root is not a real directory",
+        ));
+    }
+    let dir = profile_cache_dir(cache_root, profile_id);
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(false);
+    }
+    let canonical_root = fs::canonicalize(cache_root)?;
+    let canonical_dir = fs::canonicalize(&dir)?;
+    if canonical_dir.parent() != Some(canonical_root.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "profile cache escaped its private profile root",
+        ));
+    }
+    fs::remove_dir_all(&canonical_dir)?;
+    Ok(true)
+}
+
+/// Removes cache directories no live profile addresses. Run after a successful
+/// workspace load, which is the only time the live set is authoritative: a
+/// deleted profile's files may still be open while its browser closes, so the
+/// next launch is the reliable point to reclaim them.
+pub(crate) fn purge_profile_caches(cache_root: &Path, live: &[String]) -> io::Result<Vec<String>> {
+    let root_meta = fs::symlink_metadata(cache_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CEF cache root is not a real directory",
+        ));
+    }
+    let keep: std::collections::BTreeSet<String> = live
+        .iter()
+        .filter_map(|id| {
+            profile_cache_dir(cache_root, id)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    let canonical_root = fs::canonicalize(cache_root)?;
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(&canonical_root)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("profile-") || keep.contains(&name) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let canonical_dir = fs::canonicalize(entry.path())?;
+        if canonical_dir.parent() != Some(canonical_root.as_path()) {
+            continue;
+        }
+        fs::remove_dir_all(&canonical_dir)?;
+        removed.push(name);
+    }
+    Ok(removed)
+}
+
 fn encoded_profile_component(profile_id: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(profile_id.len() * 2);
@@ -84,6 +165,58 @@ mod tests {
             std::env::temp_dir().join(format!("crab-cef-profiles-{}-{unique}", std::process::id()));
         fs::create_dir(&path).expect("create temporary profile root");
         path
+    }
+
+    #[test]
+    fn removing_a_profile_cache_leaves_peers_and_reports_absence() {
+        let root = temp_root();
+        let doomed = persistent_cache_path(&root, "doomed").unwrap();
+        let peer = persistent_cache_path(&root, "peer").unwrap();
+        fs::write(doomed.join("Cookies"), b"secret").unwrap();
+
+        assert!(remove_profile_cache(&root, "doomed").unwrap());
+        assert!(!doomed.exists());
+        assert!(peer.exists());
+        assert!(!remove_profile_cache(&root, "doomed").unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_profile_cache_refuses_a_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+        let root = temp_root();
+        let outside = temp_root();
+        fs::write(outside.join("keep"), b"data").unwrap();
+        let dir = profile_cache_dir(&root, "linked");
+        symlink(&outside, &dir).unwrap();
+        assert!(!remove_profile_cache(&root, "linked").unwrap());
+        assert!(outside.join("keep").exists());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn purging_removes_only_unaddressed_profile_directories() {
+        let root = temp_root();
+        let keep = persistent_cache_path(&root, "keep").unwrap();
+        let orphan = persistent_cache_path(&root, "orphan").unwrap();
+        fs::write(orphan.join("Cookies"), b"secret").unwrap();
+        fs::create_dir(root.join("not-a-profile")).unwrap();
+
+        let removed = purge_profile_caches(&root, &["keep".to_owned()]).unwrap();
+        assert_eq!(
+            removed,
+            vec![profile_cache_dir(&root, "orphan")
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()]
+        );
+        assert!(keep.exists());
+        assert!(!orphan.exists());
+        assert!(root.join("not-a-profile").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

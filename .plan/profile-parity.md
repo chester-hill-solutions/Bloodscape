@@ -69,6 +69,12 @@ slice is deliberately better.
   durable, so no launch-time id remap or cross-store re-pointing is needed.
 - **Creation is atomic**: the record and its space land together, so the Swift
   "engine profile without a space" orphan cannot happen here.
+- **Delete exists** with a two-step confirm: its tabs are closed, its spaces,
+  archived copies and drafts leave the document, and its cache directory is
+  removed immediately when Chromium has released the files. A startup purge
+  removes any profile directory the workspace no longer names, which is the
+  reliable point after a delete, a crash or a replaced workspace. The last
+  profile and the agent profile are refused.
 - **Loading is tolerant**: cosmetic damage (dangling space, duplicate name) no
   longer blocks the whole workspace; only identity/privacy damage does.
 - **Creation rules are enforced on load too** (unique storage identity, single
@@ -78,7 +84,6 @@ slice is deliberately better.
 
 | Item | Why | Where |
 | --- | --- | --- |
-| Delete profile | Needs data-removal semantics and confirmation; the Swift product does not have it either | R4/R3 follow-up |
 | Per-profile history/bookmarks/downloads scoping | Those stores are not ported yet; the profile field exists in the document but nothing consumes it | R4 |
 | Per-site permission memory keyed by storage id | Permission UI/memory is not ported | R4 |
 | Agent per-session spaces (`Agent — <client>`) | R5 agent service work, independent of person profiles | R5 |
@@ -89,14 +94,17 @@ slice is deliberately better.
 ## 5. Evidence
 
 Automated: `crab-state` profile contract tests (typed record, round trip,
-storage/name rules, tolerant load, space-per-profile, rename coherence) and
-`crab-app` tests (first-run topology, create/duplicate/empty copy, switch with
-draft retention, space-on-switch, rename, private reuse, restart projection,
-duplicate-storage refusal, engine context kind, Escape routing).
+storage/name rules, tolerant load, space-per-profile, rename coherence, delete
+with archive purge and last-profile refusal) and `crab-app` tests (first-run
+topology, create/duplicate/empty copy, switch with draft retention,
+space-on-switch, rename, private reuse, restart projection, duplicate-storage
+refusal, engine context kind, Escape routing, delete selection and refusals).
+`crab-cef` tests cover cache-directory removal, symlink refusal and orphan
+purging.
 
-Native: see [profile-slice validation receipt](../spike/rune-cef/profile-slice-validation.json)
-once recorded (create → rename → private → switch → restart, plus the
-workspace projection and clean exit).
+Native: [profile-slice validation receipt](../spike/rune-cef/profile-slice-validation.json)
+(create → rename → private → switch → restart, then delete → confirm → startup
+purge, with the workspace projection and clean exits).
 
 ## 6. Open risks
 

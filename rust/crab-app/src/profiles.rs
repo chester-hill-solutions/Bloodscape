@@ -38,6 +38,8 @@ struct Switcher {
     name: TextEdit,
     rename: TextEdit,
     error: Option<String>,
+    /// A delete needs a second, deliberate press naming the profile.
+    confirm_delete: Option<String>,
     /// The field is rendered one frame after the panel opens. Focus is skipped
     /// on the first poll and asserted once Rune has committed the row, the same
     /// handshake the Find row uses for Cmd-F arriving mid-poll.
@@ -589,6 +591,7 @@ pub(super) fn open_switcher(state: &mut State, _tx: &mut Tx) {
     let switcher = &mut state.profile_ui.switcher;
     switcher.open = true;
     switcher.error = None;
+    switcher.confirm_delete = None;
     switcher.name.replace_text("");
     switcher.rename.replace_text(&current_name);
     switcher.name.focused = true;
@@ -610,6 +613,7 @@ pub(super) fn close_switcher(state: &mut State, tx: &mut Tx) {
         return;
     }
     switcher.open = false;
+    switcher.confirm_delete = None;
     switcher.name.focused = false;
     switcher.rename.focused = false;
     switcher.deferred_focus = None;
@@ -808,9 +812,108 @@ fn selection_error_copy(error: &SelectionError, name: &str) -> String {
         SelectionError::ProfileNameTaken => {
             format!("A profile named {name} already exists.")
         }
+        SelectionError::LastProfileIsNotRemovable => "The last profile cannot be deleted.".into(),
+        SelectionError::AgentProfileIsNotRemovable => {
+            "The agent profile cannot be deleted here.".into()
+        }
         SelectionError::InvalidProfile(profile_error) => profile_error_copy(profile_error),
         other => format!("Could not update profiles: {other}."),
     }
+}
+
+/// Deletes the current person profile: its browsers are closed, its spaces,
+/// tabs and archived copies leave the document, and its cache directory is
+/// removed when Chromium has released the files (startup purges the rest).
+fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
+    let Some(profile) = current_profile(state) else {
+        state.profile_ui.switcher.error = Some("The current profile is missing.".into());
+        return false;
+    };
+    if profile.is_agent_profile || profile.is_incognito {
+        state.profile_ui.switcher.error = Some("Only a stored profile can be deleted.".into());
+        return false;
+    }
+    let workspace = state.document.workspace();
+    let mut removed_items = std::collections::BTreeSet::new();
+    for space in workspace
+        .windows
+        .iter()
+        .flat_map(|window| &window.spaces)
+        .filter(|space| space.profile_id == profile.id)
+    {
+        for item in space
+            .top_apps
+            .iter()
+            .chain(&space.pinned)
+            .chain(&space.unpinned)
+        {
+            removed_items.insert(item.id.clone());
+        }
+    }
+    let mut browsers = Vec::new();
+    for item in &removed_items {
+        if let Some(browser) = state.browsers.remove(item) {
+            state.observed_titles.remove(item);
+            browsers.push(browser);
+        }
+    }
+    if !browsers.is_empty() {
+        state
+            .pending_dialogs
+            .retain(|request| !browsers.contains(&request.browser_id));
+        if let Some(runtime) = state.engine.borrow_mut().as_mut() {
+            for browser in browsers {
+                let _ = runtime.close(browser);
+            }
+        }
+    }
+    let old_space = state.space.clone();
+    let removed_spaces = match state.document.delete_profile(&profile.id) {
+        Ok(spaces) => spaces,
+        Err(error) => {
+            state.profile_ui.switcher.error = Some(selection_error_copy(&error, &profile.name));
+            return false;
+        }
+    };
+    for space in &removed_spaces {
+        state.profile_ui.drafts.remove(space);
+    }
+    if state.profile_ui.private_profile_id.as_deref() == Some(profile.id.as_str()) {
+        state.profile_ui.private_profile_id = None;
+        state.profile_ui.private_space_id = None;
+    }
+    if removed_spaces.contains(&old_space) {
+        let next = state
+            .document
+            .switchable_profiles()
+            .ok()
+            .and_then(|profiles| {
+                profiles
+                    .into_iter()
+                    .find(|candidate| !candidate.is_incognito)
+            });
+        if let Some(next) = next {
+            let space = state
+                .document
+                .first_space_for_profile(&state.window, &next.id)
+                .or_else(|| open_space_for(state, &next));
+            if let Some(space) = space {
+                let _ = select_profile_space_internal(state, space, tx, false);
+            }
+        }
+        // Selection re-records the departing space's draft key; it is gone.
+        state.profile_ui.drafts.remove(&old_space);
+    }
+    if let Ok(id) = ProfileId::new(profile.id.as_str()) {
+        if let Some(runtime) = state.engine.borrow_mut().as_mut() {
+            let _ = runtime.remove_profile_cache(&id);
+        }
+    }
+    state.profile_ui.switcher.confirm_delete = None;
+    close_switcher(state, tx);
+    state.notice = format!("Deleted profile {}", profile.name);
+    state.sync_browsers();
+    true
 }
 
 /// Switcher keys travel through the same global handler as every other chrome
@@ -936,6 +1039,77 @@ fn switcher_panel(state: &State) -> El {
         row
     });
 
+    let stored_profiles = profiles
+        .iter()
+        .filter(|profile| !profile.is_incognito)
+        .count();
+    let deletable = current
+        .as_ref()
+        .is_some_and(|profile| !profile.is_agent_profile && !profile.is_incognito)
+        && stored_profiles > 1;
+    let mut delete_block = col().key("rust-profile-delete-block").w_full().gap(4.0);
+    if let Some(profile) = current.as_ref().filter(|_| deletable) {
+        if switcher.confirm_delete.as_deref() == Some(profile.id.as_str()) {
+            delete_block = delete_block
+                .child(
+                    text(format!(
+                        "Delete {}? Its tabs, archived copies and saved data are removed.",
+                        profile.name
+                    ))
+                    .w_full()
+                    .wrap()
+                    .color(p.error),
+                )
+                .child(
+                    el().key("rust-profile-delete-confirm")
+                        .role("button")
+                        .label(format!("Confirm deleting {}", profile.name))
+                        .focusable(true)
+                        .w_full()
+                        .h(32.0)
+                        .radius(5.0)
+                        .border(1.0, p.error)
+                        .fill(p.control)
+                        .on_press_tx(|state: &mut State, tx| {
+                            delete_current_profile(state, tx);
+                        })
+                        .child(text("Delete profile").w_full().color(p.error)),
+                )
+                .child(
+                    el().key("rust-profile-delete-cancel")
+                        .role("button")
+                        .label("Keep this profile")
+                        .focusable(true)
+                        .w_full()
+                        .h(30.0)
+                        .radius(5.0)
+                        .on_press_tx(|state: &mut State, _tx| {
+                            state.profile_ui.switcher.confirm_delete = None;
+                        })
+                        .child(text("Cancel").w_full().color(p.secondary)),
+                );
+        } else {
+            let id = profile.id.as_str().to_owned();
+            let name = profile.name.clone();
+            delete_block = delete_block.child(
+                el().key("rust-profile-delete")
+                    .role("button")
+                    .label(format!("Delete profile {name}"))
+                    .focusable(true)
+                    .disabled(blocked)
+                    .w_full()
+                    .h(30.0)
+                    .radius(5.0)
+                    .border(1.0, p.line)
+                    .fill(p.control)
+                    .on_press_tx(move |state: &mut State, _tx| {
+                        state.profile_ui.switcher.confirm_delete = Some(id.clone());
+                    })
+                    .child(text("Delete this profile").w_full().color(p.secondary)),
+            );
+        }
+    }
+
     let create_enabled = !blocked && !switcher.name.text.trim().is_empty();
     // The list scrolls inside a bounded height so many profiles never push the
     // tab list or the create/rename controls out of the context column. A row
@@ -1038,6 +1212,7 @@ fn switcher_panel(state: &State) -> El {
                 })
                 .child(text("Rename").w_full().color(p.text)),
         )
+        .child(delete_block)
         .child(
             el().key("rust-profile-private")
                 .role("button")
@@ -1151,10 +1326,10 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests_support {
     use super::*;
 
-    fn fresh_state() -> State {
+    pub(super) fn fresh_state() -> State {
         State::new(
             Rc::new(RefCell::new(None)),
             Rc::new(RefCell::new(AttachmentState::Pending)),
@@ -1162,7 +1337,7 @@ mod tests {
         )
     }
 
-    fn profile_names(state: &State) -> Vec<String> {
+    pub(super) fn profile_names(state: &State) -> Vec<String> {
         state
             .document
             .switchable_profiles()
@@ -1508,5 +1683,60 @@ mod tests {
         };
         assert!(key(&mut state, &escape, &mut tx));
         assert!(!state.profile_ui.switcher.open);
+    }
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::tests_support::*;
+    use super::*;
+
+    #[test]
+    fn deleting_the_second_profile_moves_selection_to_the_first() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        let mut tx = Tx::default();
+        add_profile(&mut state, "Work", &mut tx).unwrap();
+        let work_space = state.space.clone();
+        state.draft.replace_text("work draft");
+        state.profile_ui.switcher.confirm_delete =
+            Some(current_profile(&state).unwrap().id.as_str().to_owned());
+
+        assert!(delete_current_profile(&mut state, &mut tx));
+        let workspace = state.document.workspace();
+        assert_eq!(workspace.profiles.len(), 1);
+        assert_eq!(workspace.profiles[0]["name"], "Personal");
+        assert!(workspace.windows[0].space(&work_space).is_none());
+        assert_eq!(state.space.as_str(), DEFAULT_SPACE_ID);
+        assert!(!state.profile_ui.drafts.contains_key(&work_space));
+        assert!(state.profile_ui.switcher.confirm_delete.is_none());
+        assert!(state.notice.contains("Deleted profile Work"));
+    }
+
+    #[test]
+    fn the_last_profile_is_refused_with_the_shipped_copy() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        state.profile_ui.switcher.confirm_delete =
+            Some(current_profile(&state).unwrap().id.as_str().to_owned());
+        assert!(!delete_current_profile(&mut state, &mut Tx::default()));
+        assert_eq!(
+            state.profile_ui.switcher.error.as_deref(),
+            Some("The last profile cannot be deleted.")
+        );
+        assert_eq!(state.document.workspace().profiles.len(), 1);
+    }
+
+    #[test]
+    fn a_private_profile_is_not_deleted_through_the_switcher() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        open_private_space(&mut state, &mut Tx::default());
+        assert!(!delete_current_profile(&mut state, &mut Tx::default()));
+        assert_eq!(
+            state.profile_ui.switcher.error.as_deref(),
+            Some("Only a stored profile can be deleted.")
+        );
+        assert!(is_private_active(&state));
     }
 }

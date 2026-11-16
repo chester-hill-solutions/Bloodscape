@@ -5806,6 +5806,34 @@ impl CefRuntime {
     /// JavaScript before-unload handling. Stay clears the close-request latch
     /// before continuing CEF; asynchronous resets are exposed through
     /// `take_cancelled_close_requests`. Shutdown polling never repeats a prompt.
+    /// Removes one profile's on-disk cache. Best effort: while the profile's
+    /// browsers are still closing, files can remain open; startup purges any
+    /// directory no live profile addresses.
+    pub fn remove_profile_cache(&mut self, profile: &ProfileId) -> Result<bool, CefError> {
+        let Some(core) = self.core.as_ref() else {
+            return Err(CefError::ContextNotReady);
+        };
+        crate::profiles::remove_profile_cache(&core.profile_cache_root, profile.as_str())
+            .map_err(|error| CefError::ProfileStorage(error.to_string()))
+    }
+
+    /// Deletes cache directories that no live profile addresses. Run after the
+    /// workspace has loaded, when the live set is authoritative.
+    pub fn purge_unused_profile_caches(
+        &mut self,
+        live: &[ProfileId],
+    ) -> Result<Vec<String>, CefError> {
+        let Some(core) = self.core.as_ref() else {
+            return Err(CefError::ContextNotReady);
+        };
+        let ids = live
+            .iter()
+            .map(|profile| profile.as_str().to_owned())
+            .collect::<Vec<_>>();
+        crate::profiles::purge_profile_caches(&core.profile_cache_root, &ids)
+            .map_err(|error| CefError::ProfileStorage(error.to_string()))
+    }
+
     pub fn close(&mut self, id: BrowserId) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;

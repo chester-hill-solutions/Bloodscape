@@ -15,7 +15,7 @@ mod persistence;
 mod profiles;
 use lifecycle::CloseFlow;
 
-use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, Rect};
+use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, ProfileId, Rect};
 use crab_state::{EngineProfileID, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument};
 use rune::tok::type_;
 use rune::{
@@ -890,6 +890,27 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn purge_unused_profile_caches(state: &State) {
+    let Ok(profiles) = state.document.profiles() else {
+        return;
+    };
+    let live = profiles
+        .iter()
+        .filter_map(|profile| ProfileId::new(profile.id.as_str()).ok())
+        .collect::<Vec<_>>();
+    let mut slot = state.engine.borrow_mut();
+    let Some(runtime) = slot.as_mut() else {
+        return;
+    };
+    match runtime.purge_unused_profile_caches(&live) {
+        Ok(removed) if !removed.is_empty() => {
+            eprintln!("RUST_PROFILE_CACHE_PURGED count={}", removed.len());
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("RUST_PROFILE_CACHE_PURGE_FAILED {error}"),
+    }
+}
+
 fn setup(state: &mut State, waker: rune::Waker) {
     if let Some(runtime) = state.engine.borrow_mut().as_mut() {
         runtime.set_waker(waker);
@@ -1325,6 +1346,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         startup.elapsed().as_millis()
     );
     *engine.borrow_mut() = Some(runtime);
+    // The workspace has loaded, so any profile directory it does not name is
+    // unreachable data from a deleted or replaced profile. This is the reliable
+    // point to reclaim it: the previous run's Chromium has closed its files.
+    purge_unused_profile_caches(&startup_state);
     let mut spec = AppSpec::new("CrabScape", (1280.0, 860.0), initial_state, view);
     spec.min_size = Some((960.0, 640.0));
     spec.poll = Some(poll);
