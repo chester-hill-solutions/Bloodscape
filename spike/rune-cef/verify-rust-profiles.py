@@ -352,6 +352,19 @@ def profile_bar(pid):
     return f'UI element 1 of UI element 1 of UI element 2 of UI element 1 of UI element 1 of window 1'
 
 
+def open_library(app):
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        if "Search library" in ax_names(app.pid):
+            return
+        try:
+            ax_press(app.pid, "Library")
+        except SystemExit:
+            pass
+        time.sleep(0.5)
+    raise SystemExit("verify-rust-profiles: the Library never opened")
+
+
 def open_switcher(app):
     ax(app.pid, f'perform action "AXPress" of {profile_bar(app.pid)}')
     time.sleep(0.5)
@@ -414,6 +427,25 @@ def main():
             steps.append(
                 "history: the settled page was recorded and attributed to its space's profile"
             )
+
+        # The Library reads the same profile-scoped stores through the panel the
+        # person uses: history rows, the empty bookmarks tab, and Escape-equivalent
+        # close via the visible control. No key focus is involved.
+        open_library(app)
+        names = ax_names(app.pid).splitlines()
+        require(
+            any(name.startswith("Open ") for name in names),
+            "the Library did not list the recorded visit",
+        )
+        ax_press(app.pid, "Bookmarks")
+        ax_wait(app.pid, "Nothing saved here yet.")
+        evidence.append(str(app.screenshot("library.png")))
+        ax_press(app.pid, "Close library")
+        require(
+            "Search library" not in ax_names(app.pid),
+            "the Library did not close",
+        )
+        steps.append("library: history row listed, bookmarks tab empty, panel closes")
 
         ax_menu(app.pid, "Change Profile…")
         ax_wait(app.pid, "New private space")

@@ -214,6 +214,13 @@ impl History {
         self.entries.clear();
     }
 
+    /// Removes one row by identity, for a Library row action.
+    pub fn remove_id(&mut self, id: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.id != id);
+        before != self.entries.len()
+    }
+
     /// Drops one profile's rows; deleting a profile must not leave its visits
     /// readable through another surface.
     pub fn remove_profile(&mut self, profile: &EngineProfileID) -> usize {

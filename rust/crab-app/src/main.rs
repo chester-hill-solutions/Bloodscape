@@ -7,6 +7,7 @@ mod config;
 mod dialogs;
 mod find_ui;
 mod harbour;
+mod library;
 mod lifecycle;
 mod native_flows;
 mod omnibox;
@@ -67,6 +68,7 @@ struct State {
     native_flows: native_flows::NativeFlows,
     auth_flows: auth_flows::AuthFlows,
     profile_ui: profiles::ProfileUi,
+    library: library::LibraryState,
     organization: organization::OrganizationState,
     omnibox: omnibox::OmniboxState,
     observed_titles: BTreeMap<SidebarItemID, String>,
@@ -127,6 +129,7 @@ impl State {
             native_flows: native_flows::NativeFlows::default(),
             auth_flows: auth_flows::AuthFlows::default(),
             profile_ui: profiles::ProfileUi::default(),
+            library: library::LibraryState::default(),
             organization: organization::OrganizationState::default(),
             omnibox: omnibox::OmniboxState::default(),
             observed_titles: BTreeMap::new(),
@@ -384,6 +387,7 @@ fn chrome_owns_focus(state: &State) -> bool {
         || state.dialog_prompt.focused
         || state.find.query.focused
         || organization::is_open(state)
+        || library::is_open(state)
         || profiles::switcher_open(state)
         || native_flows::review_open(state)
         || auth_flows::review_open(state)
@@ -744,6 +748,9 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if organization::key(state, event, tx) {
         return true;
     }
+    if library::key(state, event, tx) {
+        return true;
+    }
     if profiles::key(state, event, tx) {
         return true;
     }
@@ -780,6 +787,10 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.is_command('d') {
         toggle_bookmark(state);
+        return true;
+    }
+    if event.is_command('y') {
+        library::open(state, tx);
         return true;
     }
     if event.key == Key::Escape && state.address.focused {
@@ -909,6 +920,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     changed |= state.sync_browsers();
     changed |= profiles::poll(state, tx);
+    changed |= library::poll(state, tx);
     changed |= persistence::poll(state, tx);
     changed |= find_ui::poll(state, tx);
     changed |= auth_flows::refresh(state, tx);
@@ -1195,6 +1207,19 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             )
             .on_press_tx(close_tab)
         })
+        .child(
+            if organization::is_open(state) || state.close_flow.window_closing() {
+                el().h(0.0)
+            } else {
+                button(
+                    "rust-library-open",
+                    "Library",
+                    140.0,
+                    !auth_flows::review_open(state),
+                )
+                .on_press_tx(library::open)
+            },
+        )
         .child(organization::view(state))
         .child(if organization::is_open(state) {
             el().h(0.0)
@@ -1320,6 +1345,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(toolbar)
         .child(omnibox::view(state))
         .child(find_ui::view(state))
+        .child(library::view(state))
         .child(
             text(status)
                 .key("rust-status")
@@ -1459,6 +1485,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history_store = HistoryFileStore::acquire(support.join("history.json"))
         .map_err(|error| error.to_string())?;
     persistence::attach_history(&mut startup_state, history_store)?;
+    let bookmarks_store = BookmarksFileStore::acquire(support.join("bookmarks.json"))
+        .map_err(|error| error.to_string())?;
+    persistence::attach_bookmarks(&mut startup_state, bookmarks_store)?;
     if let Some(agent_mode) = config.agent_mode {
         agent::configure(&mut startup_state, &support, agent_mode)?;
     }

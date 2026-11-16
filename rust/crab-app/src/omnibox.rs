@@ -2,7 +2,7 @@
 //! Navigation policy remains in the existing address resolver and host.
 
 use super::*;
-use crab_state::{AddressKind, EngineProfileID, History, ItemKind, resolve_address};
+use crab_state::{AddressKind, History, ItemKind, resolve_address};
 
 const MAX_CANDIDATES: usize = 6;
 const SUGGESTION_ROW_HEIGHT: f32 = 40.0;
