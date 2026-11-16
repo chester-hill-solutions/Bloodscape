@@ -105,6 +105,8 @@ struct State {
     can_forward: bool,
     chrome_focused: bool,
     notice: String,
+    /// The last main-frame load failure, so a notice can be cleared when a reload succeeds.
+    page_error: Option<String>,
 }
 
 impl State {
@@ -171,6 +173,7 @@ impl State {
             can_forward: false,
             chrome_focused: false,
             notice: String::new(),
+            page_error: None,
         }
     }
 
@@ -685,7 +688,15 @@ fn submitted_url(input: &str) -> Result<String, AddressValidationError> {
     }
 }
 
+/// A new load starts: clear the previous page's failure and its notice. If this load fails too,
+/// the snapshot sets them again.
+fn reset_page_error(state: &mut State) {
+    state.page_error = None;
+    state.notice.clear();
+}
+
 fn navigate(state: &mut State, tx: &mut Tx) {
+    reset_page_error(state);
     if auth_flows::review_open(state) {
         return;
     }
@@ -983,8 +994,15 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             state.loading = snapshot.loading;
             state.can_back = snapshot.can_go_back;
             state.can_forward = snapshot.can_go_forward;
-            if let Some(error) = snapshot.error {
-                state.notice = error;
+            if state.page_error != snapshot.error {
+                state.page_error = snapshot.error.clone();
+                changed = true;
+            }
+            if let Some(error) = &snapshot.error {
+                if state.notice != *error {
+                    state.notice = error.clone();
+                    changed = true;
+                }
             }
             if !snapshot.loading {
                 record_settled_visit(state, &snapshot.url);
@@ -1270,6 +1288,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .label("Back")
                 .disabled(!(state.can_back && available))
                 .on_press(|s: &mut State| {
+                    reset_page_error(s);
                     if let (Some(id), Some(runtime)) =
                         (s.active_browser(), s.engine.borrow_mut().as_mut())
                     {
@@ -1286,6 +1305,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .label("Forward")
                 .disabled(!(state.can_forward && available))
                 .on_press(|s: &mut State| {
+                    reset_page_error(s);
                     if let (Some(id), Some(runtime)) =
                         (s.active_browser(), s.engine.borrow_mut().as_mut())
                     {
@@ -1302,6 +1322,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .label("Reload")
                 .disabled(!available)
                 .on_press(|s: &mut State| {
+                    reset_page_error(s);
                     if let (Some(id), Some(runtime)) =
                         (s.active_browser(), s.engine.borrow_mut().as_mut())
                     {
@@ -1363,6 +1384,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     } else {
         "Ready".to_owned()
     };
+    let status_error = state.page_error.is_some()
+        || matches!(*state.attached.borrow(), AttachmentState::Failed(_))
+        || status.starts_with("ERR_");
     let page = col()
         .key("rust-page")
         .w(0.0)
@@ -1389,15 +1413,13 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 } else {
                     el().w(0.0)
                 })
-                .child(
-                    text(status)
-                        .role("status")
-                        .color(if state.loading && available {
-                            p.text
-                        } else {
-                            p.secondary
-                        }),
-                )
+                .child(text(status).role("status").color(if status_error {
+                    p.error
+                } else if state.loading && available {
+                    p.text
+                } else {
+                    p.secondary
+                }))
         })
         .child(
             el().key("rust-native-page")
