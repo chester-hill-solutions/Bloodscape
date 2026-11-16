@@ -1368,11 +1368,28 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(find_ui::view(state))
         .child(library::view(state))
         .child(
-            text(status)
+            row()
                 .key("rust-status")
-                .role("status")
                 .h(26.0)
-                .color(p.secondary),
+                .gap(6.0)
+                .center_y()
+                .child(if state.loading && available {
+                    rune_kit::Spinner::new()
+                        .size(14.0)
+                        .color(p.text)
+                        .build(harbour::kit())
+                } else {
+                    el().w(0.0)
+                })
+                .child(
+                    text(status)
+                        .role("status")
+                        .color(if state.loading && available {
+                            p.text
+                        } else {
+                            p.secondary
+                        }),
+                ),
         )
         .child(
             el().key("rust-native-page")
