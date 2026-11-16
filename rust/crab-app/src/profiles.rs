@@ -966,24 +966,59 @@ pub(super) fn bar(state: &State) -> El {
         format!("Profile · {name}")
     };
     let blocked = switcher_blocked(state);
-    let mut column = col()
-        .key("rust-profile-bar")
-        .role("region")
+    let trigger = ui::NavItem::new(label)
+        .enabled(!blocked)
+        .width(138.0)
+        .build()
+        .key("rust-profile-open")
+        .label(format!("Profiles, currently {name}"))
+        .on_press_tx(|state: &mut State, tx| {
+            if state.profile_ui.switcher.open {
+                close_switcher(state, tx);
+            } else {
+                open_switcher(state, tx);
+            }
+        });
+    trigger
+}
+
+/// The switcher as a context surface. The CEF page is a native subview above Rune, so a popover
+/// cannot paint over it; the column widens instead and the page stays visible beside it.
+pub(super) fn sidebar(state: &State) -> El {
+    let k = harbour::kit();
+    let p = harbour::palette();
+    let header = row()
         .w_full()
-        .gap(5.0)
+        .h(42.0)
+        .gap(6.0)
+        .center_y()
+        .child(text("Profiles").font(k.ty.ui_medium).color(p.text))
+        .child(el().w(0.0).grow(1.0))
         .child(
-            ui::NavItem::new(label)
-                .enabled(!blocked)
-                .width(138.0)
-                .build()
-                .key("rust-profile-open")
-                .label(format!("Profiles, currently {name}"))
-                .on_press_tx(|state: &mut State, tx| open_switcher(state, tx)),
+            rune_kit::IconButton::new(&icons::CLOSE)
+                .variant(rune_kit::IconButtonVariant::GhostMuted)
+                .control_size(rune_kit::ControlSize::Regular)
+                .label("Close profiles")
+                .on_press_tx(|state: &mut State, tx: &mut Tx| close_switcher(state, tx))
+                .build(k)
+                .key("rust-profile-close"),
         );
-    if state.profile_ui.switcher.open {
-        column = column.child(switcher_panel(state));
-    }
-    column
+    col()
+        .key("rust-context")
+        .w(300.0)
+        .min_w(300.0)
+        .h_full()
+        .padding(10.0)
+        .gap(8.0)
+        .fill(p.sidebar)
+        .child(header)
+        .child(
+            text("Each profile has its own cookies, history and sign-ins. Switching changes which space is active; it does not move the tabs you already have.")
+                .w_full()
+                .wrap()
+                .color(p.secondary),
+        )
+        .child(switcher_panel(state))
 }
 
 fn switcher_panel(state: &State) -> El {
@@ -1108,17 +1143,7 @@ fn switcher_panel(state: &State) -> El {
         .key("rust-profile-switcher")
         .role("region")
         .w_full()
-        .gap(5.0)
-        .padding(6.0)
-        .radius(6.0)
-        .fill(p.page)
-        .border(1.0, p.line)
-        .child(
-            text("Each profile has its own cookies, history and sign-ins. Switching changes which space is active; it does not move the tabs you already have.")
-                .w_full()
-                .wrap()
-                .color(p.secondary),
-        )
+        .gap(6.0)
         .child(
             col()
                 .key("rust-profile-list")
@@ -1150,12 +1175,12 @@ fn switcher_panel(state: &State) -> El {
                 .size(ui::ButtonSize::Xs)
                 .enabled(create_enabled)
                 .build()
-            .w_full()
-            .key("rust-profile-create")
-            .label("Create profile")
-            .on_press_tx(|state: &mut State, tx| {
-                create_profile(state, tx);
-            }),
+                .w_full()
+                .key("rust-profile-create")
+                .label("Create profile")
+                .on_press_tx(|state: &mut State, tx| {
+                    create_profile(state, tx);
+                }),
         )
         .child(text("Rename current profile").color(p.secondary))
         .child(
@@ -1177,12 +1202,12 @@ fn switcher_panel(state: &State) -> El {
                 .size(ui::ButtonSize::Xs)
                 .enabled(!blocked)
                 .build()
-            .w_full()
-            .key("rust-profile-rename")
-            .label("Rename profile")
-            .on_press_tx(|state: &mut State, _tx| {
-                rename_current_profile(state);
-            }),
+                .w_full()
+                .key("rust-profile-rename")
+                .label("Rename profile")
+                .on_press_tx(|state: &mut State, _tx| {
+                    rename_current_profile(state);
+                }),
         )
         .child(delete_block)
         .child(
@@ -1191,10 +1216,10 @@ fn switcher_panel(state: &State) -> El {
                 .size(ui::ButtonSize::Xs)
                 .enabled(!blocked)
                 .build()
-            .w_full()
-            .key("rust-profile-private")
-            .label("New private space")
-            .on_press_tx(|state: &mut State, tx| open_private_space(state, tx)),
+                .w_full()
+                .key("rust-profile-private")
+                .label("New private space")
+                .on_press_tx(|state: &mut State, tx| open_private_space(state, tx)),
         );
     if let Some(error) = &switcher.error {
         panel = panel.child(text(error.clone()).w_full().wrap().color(p.error));

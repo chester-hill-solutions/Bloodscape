@@ -1259,13 +1259,19 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .min_w(154.0)
         .h_full()
         .fill(p.sidebar);
-    let context = if settings::is_open(state) {
+    let switcher_open = profiles::switcher_open(state);
+    let context_width = if switcher_open { 300.0 } else { 154.0 };
+    let context = if switcher_open {
+        profiles::sidebar(state)
+    } else if settings::is_open(state) {
         settings::sidebar(state)
     } else if library::is_open(state) {
         library::sidebar(state)
     } else {
         tabs_sidebar
-    };
+    }
+    .w(context_width)
+    .min_w(context_width);
     let address = rune_kit::TextInput::new(&state.address)
         .label("Address")
         .large()
