@@ -1065,26 +1065,55 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         && state.active_browser().is_some()
         && !state.close_flow.window_closing()
         && !auth_flows::review_open(state);
+    let rail_selection = library::rail_selection(state);
+    let rail_item = |icon: &'static rune::Icon, label: &'static str, selected: bool| {
+        ui::RailItem::new(icon, label).selected(selected).build()
+    };
     let rail = col()
         .key("rust-rail")
         .w(44.0)
         .min_w(44.0)
         .h_full()
-        .gap(8.0)
+        .gap(4.0)
         .padding(6.0)
         .fill(p.rail)
-        .child(el().h(50.0))
-        .child(text("Crab").font(type_::TITLE).color(p.text))
+        .child(el().h(38.0))
+        .child(
+            el().h(24.0)
+                .w_full()
+                .center()
+                .child(rune::icon(&icons::CLAW, 18.0).color(p.text)),
+        )
+        .child(el().h(8.0))
+        .child(
+            rail_item(&icons::DOC, "Page", rail_selection[0])
+                .key("rust-rail-page")
+                .on_press_tx(|state: &mut State, tx: &mut Tx| {
+                    if library::is_open(state) {
+                        library::close(state, tx);
+                    }
+                }),
+        )
+        .child(
+            rail_item(&icons::CLOCK, "History", rail_selection[1])
+                .key("rust-rail-history")
+                .on_press_tx(library::open_history),
+        )
+        .child(
+            rail_item(&icons::BOOK, "Bookmarks", rail_selection[2])
+                .key("rust-rail-bookmarks")
+                .on_press_tx(library::open_bookmarks),
+        )
+        .child(
+            rail_item(&icons::DOWNLOAD, "Downloads", rail_selection[3])
+                .key("rust-rail-downloads")
+                .on_press_tx(library::open_downloads),
+        )
         .child(el().h(0.0).grow(1.0))
         .child(
-            rune_kit::IconButton::new(&icons::CLOSE)
-                .variant(rune_kit::IconButtonVariant::GhostMuted)
-                .control_size(rune_kit::ControlSize::Regular)
-                .label("Close")
-                .disabled(state.close_flow.window_closing())
-                .on_press_tx(request_close)
-                .build(harbour::kit())
-                .key("rust-close"),
+            rail_item(&icons::CLOSE, "Close", false)
+                .key("rust-close")
+                .on_press_tx(request_close),
         )
         .child(el().h(6.0));
     let space_title = state
@@ -1157,10 +1186,6 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     if state.close_flow.idle() && !auth_flows::review_open(state) {
         close_tab_row = close_tab_row.on_select(close_tab);
     }
-    let mut library_row = ui::SidebarRow::new("Library").icon(&icons::BOOK);
-    if !auth_flows::review_open(state) {
-        library_row = library_row.on_select(library::open);
-    }
     let mut organize_row = ui::SidebarRow::new("Organize tab").icon(&icons::DOC);
     if organization::can_open(state) {
         organize_row = organize_row.on_select(organization::open);
@@ -1178,12 +1203,6 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             close_tab_row
                 .build(harbour::kit())
                 .key("rust-close-tab")
-                .w_full(),
-        )
-        .child(
-            library_row
-                .build(harbour::kit())
-                .key("rust-library-open")
                 .w_full(),
         )
         .child(

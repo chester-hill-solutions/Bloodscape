@@ -7,7 +7,7 @@
 //!
 //! Components build an `El`; call sites attach handlers to it, exactly as with `rune-kit`.
 
-use rune::{El, TextEdit, col, row, text};
+use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::{Button as KitButton, ButtonVariant as KitVariant, ControlSize, SegmentedControl};
 
 use crate::harbour;
@@ -152,6 +152,63 @@ impl Button {
             e = e.h(44.0);
         }
         e
+    }
+}
+
+/// A rail destination: a square icon tile with a selected accent fill.
+///
+/// The approved mockup's outer rail is this component at 32 pt, blue when its surface is the one
+/// showing. It is CHS's icon button with the rail's selected treatment.
+pub struct RailItem {
+    icon: &'static rune::Icon,
+    label: String,
+    selected: bool,
+    enabled: bool,
+}
+
+impl RailItem {
+    pub fn new(icon: &'static rune::Icon, label: impl Into<String>) -> RailItem {
+        RailItem {
+            icon,
+            label: label.into(),
+            selected: false,
+            enabled: true,
+        }
+    }
+
+    pub fn selected(mut self, selected: bool) -> RailItem {
+        self.selected = selected;
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> RailItem {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn build(self) -> El {
+        let k = harbour::kit();
+        let ink = if self.selected {
+            rune::Color::WHITE
+        } else {
+            k.c.icon_muted
+        };
+        el().role("button")
+            .label(self.label)
+            .focusable(self.enabled)
+            .focus_ring(2.0, 2.0, k.c.border_focus)
+            .size(32.0, 32.0)
+            .radius(6.0)
+            .center()
+            .fill(if self.selected {
+                k.c.bg_accent
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(k.c.hover)
+            .press(k.c.pressed)
+            .disabled(!self.enabled)
+            .child(rune::icon(self.icon, 16.0).color(ink).a11y_hidden())
     }
 }
 

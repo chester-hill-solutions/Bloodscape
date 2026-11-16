@@ -69,6 +69,36 @@ pub(super) fn open(state: &mut State, _tx: &mut Tx) {
     }
 }
 
+/// Which rail destination the Library is showing, as `[page, history, bookmarks, downloads]`.
+pub(super) fn rail_selection(state: &State) -> [bool; 4] {
+    if !state.library.open {
+        return [true, false, false, false];
+    }
+    match state.library.tab {
+        Tab::History => [false, true, false, false],
+        Tab::Bookmarks => [false, false, true, false],
+        Tab::Downloads => [false, false, false, true],
+    }
+}
+
+fn show_tab(state: &mut State, tab: Tab, tx: &mut Tx) {
+    state.library.tab = tab;
+    state.library.confirm_clear = false;
+    open(state, tx);
+}
+
+pub(super) fn open_history(state: &mut State, tx: &mut Tx) {
+    show_tab(state, Tab::History, tx);
+}
+
+pub(super) fn open_bookmarks(state: &mut State, tx: &mut Tx) {
+    show_tab(state, Tab::Bookmarks, tx);
+}
+
+pub(super) fn open_downloads(state: &mut State, tx: &mut Tx) {
+    show_tab(state, Tab::Downloads, tx);
+}
+
 pub(super) fn close(state: &mut State, tx: &mut Tx) {
     if !state.library.open {
         return;
@@ -256,39 +286,6 @@ pub(super) fn sidebar(state: &State) -> El {
                 .key(QUERY_KEY),
         );
 
-    let switch = |label: &'static str, icon: &'static rune::Icon, tab: Tab, selected: bool| {
-        ui::SidebarRow::new(label)
-            .icon(icon)
-            .selected(selected)
-            .on_select(move |state: &mut State, _tx: &mut Tx| {
-                state.library.tab = tab;
-                state.library.confirm_clear = false;
-            })
-            .build(k)
-            .key(format!("rust-library-tab-{label}"))
-    };
-    let switches = col()
-        .w_full()
-        .gap(2.0)
-        .child(switch(
-            "History",
-            &icons::CLOCK,
-            Tab::History,
-            state.library.tab == Tab::History,
-        ))
-        .child(switch(
-            "Bookmarks",
-            &icons::BOOK,
-            Tab::Bookmarks,
-            state.library.tab == Tab::Bookmarks,
-        ))
-        .child(switch(
-            "Downloads",
-            &icons::DOWNLOAD,
-            Tab::Downloads,
-            state.library.tab == Tab::Downloads,
-        ));
-
     let section_title = match state.library.tab {
         Tab::History => "History",
         Tab::Bookmarks => "Bookmarks",
@@ -364,7 +361,6 @@ pub(super) fn sidebar(state: &State) -> El {
         .label("Library")
         .inset(8.0)
         .header(header)
-        .child(switches)
         .section(entries_section)
         .footer(clear)
         .build(k)
