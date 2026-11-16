@@ -376,19 +376,14 @@ pub(super) fn view(state: &State) -> El {
                 .child(text(scope_note).color(p.secondary)),
         )
         .child(
-            text_input(&state.library.query, type_::BODY)
-                .key(QUERY_KEY)
+            rune_kit::TextInput::new(&state.library.query)
                 .label("Search library")
-                .single_line()
-                .w_full()
-                .h(32.0)
-                .padding(6.0)
-                .border(1.0, p.line)
-                .radius(5.0)
-                .fill(p.control)
-                .placeholder("Search history and bookmarks", p.secondary)
+                .width(None)
+                .placeholder("Search history and bookmarks")
                 .on_edit(|state: &mut State| &mut state.library.query)
-                .on_input_key(key),
+                .on_key(key)
+                .build(harbour::kit())
+                .key(QUERY_KEY),
         )
         .child(list)
         .child(

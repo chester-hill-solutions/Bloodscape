@@ -1139,22 +1139,17 @@ fn switcher_panel(state: &State) -> El {
         )
         .child(text("New profile").color(p.secondary))
         .child(
-            text_input(&switcher.name, type_::BODY)
-                .key(SWITCHER_NAME_KEY)
+            rune_kit::TextInput::new(&switcher.name)
                 .label("New profile name")
-                .single_line()
-                .w_full()
-                .h(34.0)
-                .padding(6.0)
-                .border(1.0, p.line)
-                .radius(5.0)
-                .fill(p.control)
-                .placeholder("Name", p.secondary)
+                .width(None)
+                .placeholder("Name")
                 .on_edit(|state: &mut State| &mut state.profile_ui.switcher.name)
                 .on_submit(|state: &mut State, tx: &mut Tx| {
                     create_profile(state, tx);
                 })
-                .on_input_key(key),
+                .on_key(key)
+                .build(harbour::kit())
+                .key(SWITCHER_NAME_KEY),
         )
         .child(
             kit_push(
@@ -1173,22 +1168,17 @@ fn switcher_panel(state: &State) -> El {
         )
         .child(text("Rename current profile").color(p.secondary))
         .child(
-            text_input(&switcher.rename, type_::BODY)
-                .key(SWITCHER_RENAME_KEY)
+            rune_kit::TextInput::new(&switcher.rename)
                 .label("Current profile name")
-                .single_line()
-                .w_full()
-                .h(34.0)
-                .padding(6.0)
-                .border(1.0, p.line)
-                .radius(5.0)
-                .fill(p.control)
-                .placeholder("Name", p.secondary)
+                .width(None)
+                .placeholder("Name")
                 .on_edit(|state: &mut State| &mut state.profile_ui.switcher.rename)
                 .on_submit(|state: &mut State, _tx: &mut Tx| {
                     rename_current_profile(state);
                 })
-                .on_input_key(key),
+                .on_key(key)
+                .build(harbour::kit())
+                .key(SWITCHER_RENAME_KEY),
         )
         .child(
             kit_push(
