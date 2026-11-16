@@ -102,7 +102,7 @@ them; live Swift execution is not required for Rust checks.
 the person-profile surface: durable first-run identity, create, switch, rename,
 one session-only private space, the restart projection and a confirmed delete
 with the startup cache purge, with 234 Rust tests and the packaged native
-journeys. `.plan/profile-parity.md` is the design and
+journeys (`spike/rune-cef/verify-rust-profiles.py`). `.plan/profile-parity.md` is the design and
 parity record.
 
 [V29 Harbour acceptance](../spike/rune-cef/rust-harbour-validation.json) records

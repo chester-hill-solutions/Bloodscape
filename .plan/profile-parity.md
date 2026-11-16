@@ -89,7 +89,6 @@ slice is deliberately better.
 | Agent per-session spaces (`Agent — <client>`) | R5 agent service work, independent of person profiles | R5 |
 | Importing a Swift `workspace.json` | Requires `legacy:pf_*` storage-id migration and backed-up-store qualification | R6 |
 | Native Profile menu items | The switcher is always visible; menu wiring follows the Rune menu work | R3 |
-| Rewritten profile verifier | `spike/rune-cef/verify-rust-profiles.py` verifies the retired A/B preview; it is historical and does not apply to this surface | next slice |
 
 ## 5. Evidence
 
@@ -117,7 +116,10 @@ purge, with the workspace projection and clean exits).
   reminted, storage must move to `storageID`.
 - A saved workspace from the Swift product is refused, not migrated (see
   Section 4). Nothing writes to a real profile directory yet.
-- The native journey was driven through the accessibility API (press and value
-  actions) and window-id captures, so it did not depend on the window being
-  frontmost. Key events target the frontmost app and were not used; a reusable
-  verifier should stay on the AX path.
+- The native journey is reproducible:
+  `spike/rune-cef/verify-rust-profiles.py` drives the app through the
+  accessibility API (press and value actions) and window-id captures, so it
+  does not depend on the window being frontmost. Key events target the
+  frontmost app and are never used. The verifier requires an executable name no
+  other running crabscape build uses, because macOS accessibility resolves by
+  name.

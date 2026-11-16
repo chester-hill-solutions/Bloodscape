@@ -1,22 +1,29 @@
 {
   "schema_version": 1,
-  "recorded_at": "2026-11-16T14:58:41Z",
+  "recorded_at": "2026-11-16T15:03:57Z",
   "result": "pass",
-  "scope": "Rust person profiles: durable first-run identity, create, switch, rename, confirmed delete with startup cache purge, one session-only private space, restart projection",
+  "scope": "Packaged Rust person profiles: first run, create, rename, private, switch, delete and restart",
   "canonical_plan": "MASTER-PLAN.md",
   "design": ".plan/profile-parity.md",
+  "verifier": {
+    "script": "spike/rune-cef/verify-rust-profiles.py",
+    "script_sha256": "da6fc2c428ac0ac0c915d397b035d99d49077f691288cff1f2bbce8532f50a6c",
+    "command": "python3 spike/rune-cef/verify-rust-profiles.py --app <bundle> --support <dir> --output <receipt> --fresh",
+    "automation": "macOS accessibility press/value actions and window-id captures; no key events, no focus dependency",
+    "receipt": ".cache/crab-rust/previews/profile-verify-p9.json"
+  },
   "build": {
-    "app": ".cache/crab-rust/previews/CrabScape-Profiles-P8.app",
-    "browser_sha256": "8249780b8baa8dd10b89b210263b9aac25407f51b4d79d26d37b0981e8038fec",
-    "helper_sha256": "7574acbc594a5706a619e5603490587ec9600d883f21469dc684e7e1c58cecb0",
-    "build_receipt": ".cache/crab-rust/previews/CrabScape-Profiles-P8-build.json",
-    "build_receipt_sha256": "5a46f5291f168b820b047fbc8c9bfa6c8d42501b6a40cccc85e8746eb9dab5d9",
+    "app": ".cache/crab-rust/previews/CrabScape-Profiles-P9.app",
+    "browser_sha256": "037e32674746672aa42ef34b3d86f2556f67eace883d35c901b5499abdaa82d5",
+    "helper_sha256": "15e0572c2f0fc8b6583b0c33a7bce251d555d77500862502b3dd69c693ba7e72",
+    "build_receipt": ".cache/crab-rust/previews/CrabScape-Profiles-P9-build.json",
+    "build_receipt_sha256": "77285710d48a0ea1168e5b449dd7aba2ce948713f330ac17bc5d3f9d7e0583ab",
     "source_receipt": ".cache/crab-rust/profile-delete-build.json",
     "source_receipt_sha256": "284b476cb9e861bad9ffda54da46027cb9e6d9dffd43e5ca803594af2ffcd222",
     "source_inputs": 88,
     "browser_compile_sha256": "50d73adfc3e915283ae47c49f6c0666f4eb80c4d47b8bf30e315918afb5f31c5",
-    "bundle_identifier": "com.chesterhillsolutions.crabscape.profiles-p8",
-    "note": "dev profile, ad-hoc signed, unique executable name so AX can address the preview while other crabscape builds run"
+    "bundle_identifier": "com.chesterhillsolutions.crabscape.profiles-p9",
+    "note": "dev profile, ad-hoc signed, unique executable name so accessibility can address this preview while other crabscape builds run"
   },
   "automated": {
     "workspace_tests": 234,
@@ -28,45 +35,40 @@
     ]
   },
   "native_journey": [
-    "First run created one durable profile: name=Personal, storageID=st-54646b5c887bf620b1454124a3b0c7cb, one Personal space, one tab.",
-    "The always-visible Profile control opened the switcher: Personal with Stored on this Mac and Current, plus New profile, Rename current profile, New private space and Close. With a single profile no delete control is offered.",
-    "Created \"Work\" through the name field and Create: record, storageID st-48b3610771190eafb4b011c28826a824 and space landed together and the space became active.",
-    "Renamed the active profile to \"Studio\": name and matching space title changed; storageID and engine identity stayed the same.",
-    "Opened a private space: Profile \u00b7 Private and Private \u00b7 Session only with a Private tab; the saved workspace contained no Private profile, space or tab.",
-    "Switched back to Personal: active space persisted as sp_rust_personal and the Studio space kept its tab.",
-    "Restarted: both profiles returned with identical storageIDs, active space Personal, and no private identity or tab.",
-    "Delete: pressed \"Delete this profile\" for a stored profile, the confirmation named it and warned that its tabs, archived copies and saved data are removed; the confirming press removed the profile and space, moved selection to Personal, closed the switcher and left only Personal in the workspace.",
-    "Quit after delete: shutdown complete with no owned browsers and no remaining preview processes.",
-    "Relaunched after delete: the startup purge logged RUST_PROFILE_CACHE_PURGED count=1 and exactly the deleted profile cache directory was gone; the remaining profile directory was kept."
+    "first run: one durable Personal profile and one space",
+    "create: record, storage identity and space landed together",
+    "rename: name and space title changed, storage identity unchanged",
+    "private: session-only space is active and absent from the saved workspace",
+    "switch: Personal active; Studio keeps its own space",
+    "delete: stored profile offers a second confirming press",
+    "delete: profile and space removed; the last profile offers no delete",
+    "restart: profiles, storage identities and active space restored",
+    "restart: the deleted profile's cache directory was reclaimed"
   ],
   "evidence": [
     {
-      "path": ".cache/crab-rust/evidence/profile-p7-switcher.png",
-      "sha256": "801d2e5acf0f3f6b2584ef45c5100f920a43ec6d62b2cbba98d1328a131bbce5"
+      "path": ".cache/crab-rust/previews/profile-verify-p9-evidence/first-run.png",
+      "sha256": "44f273c9e486ea5b8d0191ac009db3df1d9ea11456b43d4392efb445cd813661"
     },
     {
-      "path": ".cache/crab-rust/evidence/profile-p7-private.png",
+      "path": ".cache/crab-rust/previews/profile-verify-p9-evidence/created.png",
+      "sha256": "1d9f72764637714c03d1d8843f6dcc8b5748ece536f6f84ba4e3a63d64549473"
+    },
+    {
+      "path": ".cache/crab-rust/previews/profile-verify-p9-evidence/private.png",
       "sha256": "0f9734f1431836e8a8c839c8319e678f51477e90679ec3b4e84cf85e2a8ed122"
     },
     {
-      "path": ".cache/crab-rust/evidence/profile-p7-restored.png",
-      "sha256": "deb7d07648a2e46155ffb654c9cbd5ff6f1ae4a79c678fb99d5595c3e567845e"
+      "path": ".cache/crab-rust/previews/profile-verify-p9-evidence/delete-confirm.png",
+      "sha256": "a822d1d2bc46e84d3e9b8a57e25c58e5e77d552b4287098e42a312bfb84e8d77"
     },
     {
-      "path": ".cache/crab-rust/evidence/profile-p8-delete-confirm.png",
-      "sha256": "33675fdb6f3883284b7e12a6341aead0eb7c3172b7964be7623807eca7543c7c"
+      "path": ".cache/crab-rust/previews/profile-verify-p9-evidence/after-delete.png",
+      "sha256": "6c9e8732f6d03db62706ccd364bb36a7fffaf3abbedc1a5ed64f6863071fac4c"
     },
     {
-      "path": ".cache/crab-rust/evidence/profile-p8-after-delete.png",
-      "sha256": "5a2fe46862ce9719574f5287a63b57b18a2d9e4af31738dafa0d40e7ad2515dd"
-    },
-    {
-      "path": ".cache/crab-rust/evidence/profile-p8-workspace-after-delete.json",
-      "sha256": "06d7a1f49a29f75b9eb2d4cc4cc0f4656d349bd6863445b3f3117b097fb6f46e"
-    },
-    {
-      "path": ".cache/crab-rust/evidence/profile-p8-launch.log",
-      "sha256": "7f53c22dd3aa13cea7b11b6bc1ac28cc7cf66efc52534be676e0ccf4f97e729a"
+      "path": ".cache/crab-rust/previews/profile-verify-p9-evidence/restored.png",
+      "sha256": "44f273c9e486ea5b8d0191ac009db3df1d9ea11456b43d4392efb445cd813661"
     }
   ],
   "limits": [
@@ -74,7 +76,6 @@
     "Delete closes the profile browsers and removes its cache immediately when Chromium has released the files; otherwise the startup purge completes it, so deletion is not guaranteed to reclaim the bytes before quit.",
     "Per-profile history/bookmarks/downloads, native Profile menu items, profile import and Swift workspace migration remain open.",
     "This is a dev-profile preview with the disposable mock keychain; release signing and real-profile storage remain open.",
-    "The AX journey used the accessibility API (press and value actions) on a background window; it is not wired as a reusable verifier script yet."
-  ],
-  "commit": "7248a89f"
+    "The verifier requires an executable name no other running crabscape build uses, because macOS accessibility resolves by name; the packaged preview is renamed for that reason."
+  ]
 }

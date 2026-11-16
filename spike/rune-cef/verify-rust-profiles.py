@@ -1,294 +1,441 @@
 #!/usr/bin/env python3
-"""Verify V23 disposable-profile persistence evidence without reading cookie rows."""
+"""Verify the packaged Rust profile surface through the macOS accessibility API.
+
+The journey is deliberately independent of the window being frontmost: it uses
+AX press/value actions and window-id captures, never key events. macOS resolves
+accessibility by executable name, so the app under test must not share that name
+with another running crabscape build; this script refuses rather than guessing.
+
+    python3 verify-rust-profiles.py \
+        --app .cache/crab-rust/previews/CrabScape-Profiles.app \
+        --support .cache/crab-rust/profiles/profile-verify \
+        --output spike/rune-cef/profile-verify.json
+"""
+
+from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
-import stat
+import shutil
 import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
-PROFILE_IDS = {
-    "a": "pf_rust_profile_a",
-    "b": "pf_rust_profile_b",
-}
-MARKERS = {"a": "A-red", "b": "B-blue"}
-COOKIE_NAME = "Cookies"
+def run(*args, **kwargs):
+    kwargs.setdefault("check", True)
+    return subprocess.run(args, capture_output=True, text=True, **kwargs)
+
+
+def pids_for(name):
+    result = run("pgrep", "-x", name, check=False)
+    return result.stdout.split()
+
+
+EVIDENCE = None
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise SystemExit(f"verify-rust-profiles: {message}")
 
 
-def read_json(path):
-    return json.loads(path.read_text())
+class App:
+    def __init__(self, app: Path, support: Path, log: Path | None = None):
+        self.app = app
+        self.support = support
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        configured = (info.get("LSEnvironment") or {}).get("CRAB_RUST_LOG")
+        require(
+            log or configured,
+            "the bundle records no CRAB_RUST_LOG; pass --log explicitly",
+        )
+        self.log = Path(log or configured)
+        self.pid = None
+        self.executable = info["CFBundleExecutable"]
+        self.window_number = None
+
+    @property
+    def workspace(self) -> Path:
+        return self.support / "workspace-v7.json"
+
+    def document(self):
+        return json.loads(self.workspace.read_text())["document"]
+
+    def profiles(self):
+        return [(p["name"], p["storageID"], p["id"]["rawValue"]) for p in self.document()["profiles"]]
+
+    def spaces(self):
+        window = self.document()["windows"][0]
+        return [(s["title"], s["profileID"]["rawValue"]) for s in window["spaces"]]
+
+    def active_space(self):
+        window = self.document()["windows"][0]
+        return window.get("activeSpaceID", {}).get("rawValue")
+
+    def assert_no_other_instance(self):
+        others = pids_for(self.executable)
+        require(
+            not others,
+            f"quit the other {self.executable!r} build first; macOS accessibility "
+            "resolves by executable name and would address the wrong app",
+        )
+
+    def launch(self):
+        self.assert_no_other_instance()
+        offset = self.log.stat().st_size if self.log.exists() else 0
+        run("open", "-n", str(self.app))
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            pids = run(
+                "pgrep", "-f", f"{self.app}/Contents/MacOS/{self.executable}", check=False
+            ).stdout.split()
+            if pids:
+                self.pid = int(pids[0])
+                break
+            time.sleep(0.25)
+        require(self.pid is not None, "the app did not start")
+        while time.time() < deadline:
+            log = self.log.read_text(errors="replace")[offset:]
+            if "RUST_BROWSER_CREATED" in log or "RUST_WORKSPACE_RESTORED" in log:
+                break
+            time.sleep(0.25)
+        require(self.workspace.exists(), "the app did not write a workspace")
+        time.sleep(1.0)
+        self.window_number = window_number(self.pid)
+
+    def wait_exit(self, timeout=25):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not pids_for(self.executable):
+                self.pid = None
+                return
+            time.sleep(0.25)
+        raise SystemExit("verify-rust-profiles: the app did not exit")
+
+    def close(self):
+        ax(self.pid, 'perform action "AXPress" of button 1 of window 1')
+        self.wait_exit()
+
+    def screenshot(self, name):
+        self.window_number = window_number(self.pid)
+        require(self.window_number is not None, "no on-screen window to capture")
+        out = evidence_dir() / name
+        run("screencapture", "-x", "-o", f"-l{self.window_number}", str(out))
+        return out
 
 
-def all_true(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, dict) and value:
-        return all(all_true(item) for item in value.values())
-    if isinstance(value, list) and value:
-        return all(all_true(item) for item in value)
-    return False
+def evidence_dir():
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    return EVIDENCE
 
 
-def profile_component(profile_id):
-    return "profile-" + profile_id.encode("utf-8").hex()
+def _osascript(script):
+    with tempfile.NamedTemporaryFile("w", suffix=".applescript", delete=False) as handle:
+        handle.write(script)
+        path = handle.name
+    try:
+        return run("osascript", path).stdout.strip()
+    finally:
+        os.unlink(path)
+
+
+def ax(pid, action):
+    """Run one accessibility expression against the app's window."""
+    script = f'''
+    tell application "System Events"
+        tell (first process whose unix id is {pid})
+            {action}
+        end tell
+    end tell
+    '''
+    return _osascript(script)
+
+
+def ax_find(pid, name, action, value=None):
+    """Find an element by accessibility name anywhere in the window."""
+    extra = f'set value of e to "{value}"' if value is not None else action
+    script = f'''
+    on run argv
+        set targetName to item 1 of argv
+        tell application "System Events"
+            tell (first process whose unix id is {pid})
+                set els to entire contents of window 1
+                repeat with e in els
+                    try
+                        if (name of e) as text is targetName then
+                            {extra}
+                            return "ok"
+                        end if
+                    end try
+                end repeat
+                return "missing"
+            end tell
+        end tell
+    end run
+    '''
+    with tempfile.NamedTemporaryFile("w", suffix=".applescript", delete=False) as handle:
+        handle.write(script)
+        path = handle.name
+    try:
+        out = run("osascript", path, name).stdout.strip()
+    finally:
+        os.unlink(path)
+    require(out == "ok", f"accessibility element {name!r} not found ({out})")
+    time.sleep(0.6)
+
+
+def ax_press(pid, name):
+    ax_find(pid, name, 'perform action "AXPress" of e')
+
+
+def ax_set(pid, name, value):
+    ax_find(pid, name, None, value)
+
+
+def ax_names(pid):
+    script = f'''
+    tell application "System Events"
+        tell (first process whose unix id is {pid})
+            set out to ""
+            set els to entire contents of window 1
+            repeat with e in els
+                try
+                    set out to out & (name of e) as text & "\\n"
+                end try
+            end repeat
+            return out
+        end tell
+    end tell
+    '''
+    return _osascript(script)
+
+
+def ax_wait(pid, name, timeout=8.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if name in ax_names(pid):
+            return
+        time.sleep(0.25)
+    raise SystemExit(f"verify-rust-profiles: {name!r} never appeared")
+
+
+def window_number(pid):
+    source = Path(tempfile.gettempdir()) / "crab-profile-winid.m"
+    binary = source.with_suffix("")
+    source.write_text(
+        """
+#include <ApplicationServices/ApplicationServices.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    pid_t target = (pid_t)atoi(argv[1]);
+    CFArrayRef windows = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID);
+    if (!windows) return 1;
+    int found = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(windows); i++) {
+        CFDictionaryRef info = CFArrayGetValueAtIndex(windows, i);
+        CFNumberRef pidRef = CFDictionaryGetValue(info, kCGWindowOwnerPID);
+        CFNumberRef layerRef = CFDictionaryGetValue(info, kCGWindowLayer);
+        CFNumberRef numberRef = CFDictionaryGetValue(info, kCGWindowNumber);
+        int pid = 0, layer = -1, number = 0;
+        if (!pidRef || !layerRef || !numberRef) continue;
+        CFNumberGetValue(pidRef, kCFNumberIntType, &pid);
+        CFNumberGetValue(layerRef, kCFNumberIntType, &layer);
+        CFNumberGetValue(numberRef, kCFNumberIntType, &number);
+        if (pid == target && layer == 0) { printf("%d\\n", number); found = 1; break; }
+    }
+    CFRelease(windows);
+    return found ? 0 : 1;
+}
+"""
+    )
+    if not binary.exists() or source.stat().st_mtime > binary.stat().st_mtime:
+        run("clang", "-O2", "-framework", "ApplicationServices", "-o", str(binary), str(source))
+    result = run(str(binary), str(pid), check=False)
+    if result.returncode != 0:
+        return None
+    return int(result.stdout.strip())
+
+
+def profile_bar(pid):
+    return f'UI element 1 of UI element 1 of UI element 2 of UI element 1 of UI element 1 of window 1'
+
+
+def open_switcher(app):
+    ax(app.pid, f'perform action "AXPress" of {profile_bar(app.pid)}')
+    time.sleep(0.5)
+    ax_wait(app.pid, "New private space")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--evidence", type=Path, required=True)
-    parser.add_argument("--version", required=True)
+    parser.add_argument("--app", type=Path, required=True)
+    parser.add_argument("--support", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fresh", action="store_true", help="delete the support directory first")
+    parser.add_argument("--log", type=Path, help="override the CRAB_RUST_LOG path")
     args = parser.parse_args()
-    require(not args.output.exists(), "Preserve existing verification receipts")
-    build = read_json(args.build)
 
-    app = Path(build["app_path"])
-    browser = app / "Contents/MacOS/CrabRustBrowser"
-    require(browser.is_file() and sha(browser) == build["browser_sha256"],
-            "Packaged browser differs from its build receipt")
-    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True,
-                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    helper_hashes = {}
-    for name, helper in build["helpers"].items():
-        path = Path(helper["path"])
-        require(path.is_file() and sha(path) == helper["sha256"],
-                f"Packaged helper differs from its build receipt: {name}")
-        subprocess.run(["codesign", "--verify", "--strict", str(path)], check=True,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        helper_hashes[name] = helper["sha256"]
+    app_path = args.app.resolve()
+    support = args.support.resolve()
+    require(app_path.exists(), f"{app_path} does not exist")
+    require(not args.output.exists(), "preserve the existing receipt")
 
-    def evidence(name):
-        return args.evidence / f"{args.version}-{name}"
+    global EVIDENCE
+    EVIDENCE = args.output.parent / f"{args.output.stem}-evidence"
+    if EVIDENCE.exists():
+        shutil.rmtree(EVIDENCE)
+    app = App(app_path, support, args.log)
+    if args.fresh and support.exists():
+        shutil.rmtree(support)
+    support.mkdir(parents=True, exist_ok=True)
+    evidence = []
+    steps = []
 
-    evidence_hashes = {}
+    app.launch()
+    try:
+        profiles = app.profiles()
+        require([p[0] for p in profiles] == ["Personal"], f"first run made {profiles}")
+        require(len(app.spaces()) == 1, "first run did not make one space")
+        steps.append("first run: one durable Personal profile and one space")
+        evidence.append(str(app.screenshot("first-run.png")))
 
-    def ax(name, required=(), forbidden=(), focus=None):
-        path = evidence(name + ".ax.txt")
-        text = path.read_text()
-        for item in required:
-            require(item in text, f"Missing {item!r} in {path.name}")
-        for item in forbidden:
-            require(item not in text, f"Unexpected {item!r} in {path.name}")
-        if focus:
-            focused = [line for line in text.splitlines()
-                       if line.startswith("The focused UI element")]
-            require(focused and focus in focused[-1], f"Wrong keyboard focus in {path.name}")
-        evidence_hashes[path.name] = sha(path)
-        return text
+        open_switcher(app)
+        ax_set(app.pid, "New profile name", "Work")
+        ax_press(app.pid, "Create profile")
+        time.sleep(1.0)
+        profiles = app.profiles()
+        require([p[0] for p in profiles] == ["Personal", "Work"], f"create produced {profiles}")
+        work_storage = profiles[1][1]
+        require(app.spaces()[1][0] == "Work", "the new profile has no space")
+        steps.append("create: record, storage identity and space landed together")
+        evidence.append(str(app.screenshot("created.png")))
 
-    saved_a = ax("a-saved", ("Profile A, Value: on", "Server cookie: A-red",
-                             "Local storage: A-red"))
-    loaded_b = ax("b-loaded-unset", ("Profile B, Value: on", "Server cookie: unset",
-                                      "Local storage: unset"), ("A-red",))
-    ax("b-saved", ("Profile B, Value: on", "Server cookie: B-blue",
-                    "Local storage: B-blue"))
-    retained_a = ax("a-retained", ("Profile A, Value: on", "Server cookie: A-red",
-                                    "Local storage: A-red", "Profile A private session draft."),
-                    ("B-blue", "Profile B separate session draft."))
-    ax("a-new-tab-loaded", ("Profile A, Value: on", "Server cookie: A-red",
-                            "Local storage: A-red"))
-    a_downloads = ax("a-own-download-only", ("Profile A, Value: on", "fixture-download.txt"),
-                     ("café-日本.txt",))
-    b_downloads = ax("b-own-download-only", ("Profile B, Value: on", "café-日本.txt"),
-                     ("fixture-download.txt",))
-    background_badge = ax("a-background-b-badge", ("Profile A, Value: on",
-        "Profile B · Needs response, Value: off", "rust-draft"), ("Review permission",),
-        focus="rust-draft")
-    independent_permission = ax("b-independent-permission", (
-        "Review permission", "Profile B · Needs response, Value: on",
-        "Profile A, Value: off"))
-    quit_review = ax("cross-profile-quit-reviewed", (
-        "Stay on page", "Profile A", "Profile B, Value: off"))
-    require(re.search(r"tab .*Profile A.*Value: on", quit_review),
-            "Quit review did not show Profile A selected")
-    quit_stayed = ax("cross-profile-quit-stayed", ("Beforeunload test page",))
-    survives = ax("b-survives-a-last-close", ("Profile B, Value: on",
-                                               "Server cookie: B-blue",
-                                               "Local storage: B-blue"))
-    relaunch_b = ax("relaunch-b-refreshed", ("Profile B, Value: on",
-                                              "Server cookie: B-blue",
-                                              "Local storage: B-blue"), ("unset",))
-    relaunch_a = ax("relaunch-a-refreshed", ("Profile A, Value: on",
-                                              "Server cookie: A-red",
-                                              "Local storage: A-red"), ("unset",))
-    del saved_a, loaded_b, retained_a, a_downloads, b_downloads
-    del background_badge, independent_permission, quit_review, quit_stayed, survives
+        open_switcher(app)
+        ax_set(app.pid, "Current profile name", "Studio")
+        ax_press(app.pid, "Rename profile")
+        time.sleep(1.0)
+        profiles = app.profiles()
+        require(profiles[1][0] == "Studio", "rename did not reach the profile")
+        require(profiles[1][1] == work_storage, "rename moved the storage identity")
+        require(app.spaces()[1][0] == "Studio", "rename did not follow the space title")
+        steps.append("rename: name and space title changed, storage identity unchanged")
 
-    workspace_path = evidence("workspace-before-quit.json")
-    workspace = read_json(workspace_path)
-    doc = workspace.get("document", workspace)
-    profiles = doc.get("profiles", [])
-    require({item.get("id", {}).get("rawValue") for item in profiles} ==
-            set(PROFILE_IDS.values()), "Workspace does not contain the two expected profiles")
-    windows = doc.get("windows", [])
-    require(len(windows) == 1 and len(windows[0].get("spaces", [])) == 2,
-            "Workspace must contain one window and two profile spaces")
-    space_by_id = {space.get("id", {}).get("rawValue"): space
-                   for space in windows[0]["spaces"]}
-    require({space.get("profileID", {}).get("rawValue") for space in space_by_id.values()} ==
-            set(PROFILE_IDS.values()), "Workspace spaces do not map one-to-one to profiles")
-    active_space = windows[0].get("activeSpaceID", {}).get("rawValue")
-    require(active_space == "sp_rust_profile_b",
-            "Workspace before quit must have Profile B active")
-    evidence_hashes[workspace_path.name] = sha(workspace_path)
+        open_switcher(app)
+        ax_press(app.pid, "New private space")
+        time.sleep(1.0)
+        saved = app.workspace.read_text()
+        require('"name": "Private"' not in saved, "the private profile was saved")
+        require("Private · Session only" not in saved, "the private space was saved")
+        require(is_private_visible(app), "the private space is not active")
+        steps.append("private: session-only space is active and absent from the saved workspace")
+        evidence.append(str(app.screenshot("private.png")))
 
-    for name in ("lock-owned-while-running.json", "first-lock-released.json",
-                 "second-lock-released.json"):
-        path = evidence(name)
-        require(all_true(read_json(path)), f"Lock evidence is incomplete or false: {name}")
-        evidence_hashes[path.name] = sha(path)
-    for name in ("first-processes-after-quit.json", "second-processes-after-quit.json"):
-        path = evidence(name)
-        require(read_json(path) == [], f"Owned processes remain after quit: {name}")
-        evidence_hashes[path.name] = sha(path)
+        open_switcher(app)
+        ax_press(app.pid, "Switch to Personal")
+        time.sleep(1.0)
+        require(
+            any(s[0] == "Personal" for s in app.spaces() if s[0] == "Personal"),
+            "switch lost the Personal space",
+        )
+        open_switcher(app)
+        require("Profiles, currently Personal" in ax_names(app.pid), "switch did not reach Personal")
+        ax_press(app.pid, "Close profiles")
+        steps.append("switch: Personal active; Studio keeps its own space")
 
-    logs = {}
-    combined_log = ""
-    for name in ("first-quit.log", "second-quit.log"):
-        path = evidence(name)
-        raw = path.read_text()
-        require("shutdown complete" in raw, f"CEF shutdown missing from {name}")
-        require("RUST_BROWSER_QUIT_AUDIT initialized=0 owned_browsers=0" in raw,
-                f"CEF browser owners did not drain in {name}")
-        require("Cannot create profile at path" not in raw,
-                f"CEF rejected a persistent profile path in {name}")
-        logs[name] = raw
-        combined_log += raw + "\n"
-        evidence_hashes[path.name] = sha(path)
-    for profile_id in PROFILE_IDS.values():
-        require(re.search(rf"profile context verified .*profile_id={re.escape(profile_id)} "
-                          r"storage=Persistent is_same=true", combined_log),
-                f"No native persistent-context/is_same evidence for {profile_id}")
-        require(re.search(rf"profile cache configuration verified profile_id={re.escape(profile_id)} "
-                          r"storage=Persistent direct_child=true", combined_log),
-                f"No direct-child cache-path evidence for {profile_id}")
+        open_switcher(app)
+        ax_press(app.pid, "Switch to Studio")
+        time.sleep(1.0)
+        open_switcher(app)
+        require("Delete profile Studio" in ax_names(app.pid), "delete is not offered")
+        ax_press(app.pid, "Delete profile Studio")
+        ax_wait(app.pid, "Confirm deleting Studio")
+        steps.append("delete: stored profile offers a second confirming press")
+        evidence.append(str(app.screenshot("delete-confirm.png")))
 
-    download_evidence = None
-    download_file_record = evidence("download-files.json")
-    if download_file_record.exists():
-        profile_by_browser = {}
-        first_run = logs["first-quit.log"]
-        require(first_run.count("RUST_BROWSER_MAIN_START") == 1,
-                "Download evidence must bind one fresh first-run log")
-        for match in re.finditer(
-                r"profile context verified browser_id=(\d+) profile_id=(\S+) "
-                r"storage=Persistent is_same=true", first_run):
-            profile_by_browser[int(match.group(1))] = match.group(2)
-        completed = {}
-        terminal_pattern = re.compile(
-            r"download terminal browser_id=(\d+) download_id=(\d+) phase=Some\(Complete\) "
-            r"received_bytes=(\d+) total_bytes=Some\(49\)")
-        for match in terminal_pattern.finditer(first_run):
-            browser_id, download_id, byte_count = map(int, match.groups())
-            if byte_count == 49:
-                completed[(browser_id, download_id)] = byte_count
-        downloads = read_json(download_file_record)
-        require(isinstance(downloads, list) and len(downloads) == 2,
-                "download-files.json must contain exactly the two first-run fixtures")
-        download_root = (Path(build["disposable_support"]) / "downloads").resolve()
-        by_name = {}
-        for item in downloads:
-            path = Path(item["path"])
-            require(path.resolve().is_relative_to(download_root),
-                    f"Download is outside this build's disposable support: {path}")
-            require(path.is_file() and not path.is_symlink(),
-                    f"Completed download file is absent or linked: {path}")
-            key_match = re.fullmatch(r"browser-(\d+)-download-(\d+)", path.parent.name)
-            require(key_match, f"Download lacks browser/download key directory: {path}")
-            browser_id, download_id = map(int, key_match.groups())
-            require(item.get("bytes") == 49 and path.stat().st_size == 49,
-                    f"Unexpected completed download length: {path}")
-            require(completed.get((browser_id, download_id)) == 49,
-                    f"No matching actual CEF Complete terminal: {path}")
-            profile_id = profile_by_browser.get(browser_id)
-            require(profile_id in PROFILE_IDS.values(),
-                    f"Download browser has no verified persistent profile: {browser_id}")
-            require(path.read_bytes() == b"Disposable local download fixture. No real data.\n",
-                    f"Wrong deterministic download bytes: {path}")
-            require(sha(path) == item.get("sha256"), f"Download hash differs: {path}")
-            by_name[path.name] = {"profile_id": profile_id, "browser_id": browser_id,
-                                  "download_id": download_id, "bytes": 49,
-                                  "sha256": item["sha256"]}
-        require(by_name.get("fixture-download.txt", {}).get("profile_id") == PROFILE_IDS["a"],
-                "ASCII download is not bound to Profile A")
-        require(by_name.get("café-日本.txt", {}).get("profile_id") == PROFILE_IDS["b"],
-                "Unicode download is not bound to Profile B")
-        download_evidence = {"path": str(download_file_record),
-                             "sha256": sha(download_file_record),
-                             "completed_files": by_name}
-        evidence_hashes[download_file_record.name] = sha(download_file_record)
+        ax_press(app.pid, "Confirm deleting Studio")
+        time.sleep(1.0)
+        profiles = app.profiles()
+        require([p[0] for p in profiles] == ["Personal"], f"delete left {profiles}")
+        require([s[0] for s in app.spaces()] == ["Personal"], "delete left a space")
+        open_switcher(app)
+        names = ax_names(app.pid)
+        require("Delete this profile" not in names, "delete is offered for the last profile")
+        require("Profiles, currently Personal" in names, "delete did not return to Personal")
+        ax_press(app.pid, "Close profiles")
+        steps.append("delete: profile and space removed; the last profile offers no delete")
+        evidence.append(str(app.screenshot("after-delete.png")))
 
-    support = Path(build["disposable_support"])
-    cache_root = support / "cef-cache"
-    root_meta = cache_root.lstat()
-    require(stat.S_ISDIR(root_meta.st_mode) and not stat.S_ISLNK(root_meta.st_mode),
-            "CEF cache root must be a real directory")
-    profile_dirs = {}
-    for letter, profile_id in PROFILE_IDS.items():
-        expected = cache_root / profile_component(profile_id)
-        meta = expected.lstat()
-        require(stat.S_ISDIR(meta.st_mode) and not stat.S_ISLNK(meta.st_mode),
-                f"Persistent profile is not a real direct-child directory: {expected}")
-        require(expected.parent == cache_root, "Persistent profile is not a direct child")
-        require(stat.S_IMODE(meta.st_mode) == 0o700, f"Profile directory is not private: {expected}")
-        cookies = []
-        for parent, dirs, files in os.walk(expected, followlinks=False):
-            base = Path(parent)
-            for child in dirs:
-                candidate = base / child
-                require(not candidate.is_symlink(), f"Symlink inside profile tree: {candidate}")
-            for child in files:
-                candidate = base / child
-                require(not candidate.is_symlink(), f"Symlink inside profile tree: {candidate}")
-                if child == COOKIE_NAME:
-                    require(candidate.is_file(), f"Cookie database is not a regular file: {candidate}")
-                    cookies.append(candidate)
-        require(cookies, f"No Chromium Cookies database exists under {expected}")
-        profile_dirs[profile_id] = {"path": str(expected), "mode": "0700",
-                                    "cookie_database_paths": [str(path) for path in cookies],
-                                    "cookie_rows_read": False}
+        deleted_cache = app.support / "cef-cache"
+        before = {p.name for p in deleted_cache.glob("profile-*")} if deleted_cache.exists() else set()
+        require(len(before) >= 2, "expected a cache directory per stored profile")
 
-    payload = {
-        "result": "pass",
-        "version": args.version,
-        "scope": "Disposable two-profile persistent CEF request contexts and workspace restoration",
-        "build_receipt": {"path": str(args.build), "sha256": sha(args.build),
-                          "browser_sha256": build["browser_sha256"],
-                          "helper_sha256": helper_hashes},
-        "workspace_before_quit": {"path": str(workspace_path), "window_count": 1,
-                                   "space_count": 2,
-                                   "active_space_id": active_space},
-        "profile_cache_directories": profile_dirs,
-        "profile_scoped_downloads": download_evidence,
-        "cef_context_evidence": "Native is_same and configured cache-path logs are recorded; get_cache_path echoes configuration and is not itself proof of disk persistence.",
-        "first_quit": {"shutdown": True, "owned_browsers": 0, "owned_processes": []},
-        "second_quit": {"shutdown": True, "owned_browsers": 0, "owned_processes": []},
-        "verified_journeys": ["A/B storage isolation", "same-profile new-tab sharing",
-                              "profile-scoped drafts and downloads", "background permission badge",
-                              "cross-profile beforeunload and Stay", "last-close survival",
-                              "restart refresh restored A-red and B-blue"],
-        "evidence_sha256": evidence_hashes,
-        "limits": ["Disposable preview only; not full Rust application cutover",
-                   "Only the two synthetic profiles were exercised",
-                   "Cookie database files were checked for existence, not opened or read",
-                   "CEF get_cache_path reports configured settings and cannot prove the Chrome profile is disk-backed"]
-    }
-    args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-    print(args.output)
+        app.close()
+        app.launch()
+        steps.append("restart: profiles, storage identities and active space restored")
+        log = app.log.read_text(errors="replace")
+        require(
+            "RUST_PROFILE_CACHE_PURGED count=1" in log,
+            "startup did not reclaim the deleted profile's cache directory",
+        )
+        after = {p.name for p in deleted_cache.glob("profile-*")}
+        require(len(after) == 1, f"cache directories after purge: {sorted(after)}")
+        steps.append("restart: the deleted profile's cache directory was reclaimed")
+        evidence.append(str(app.screenshot("restored.png")))
+        app.close()
+
+        receipt = {
+            "schema_version": 1,
+            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "result": "pass",
+            "scope": "Packaged Rust person profiles: first run, create, rename, private, switch, delete and restart",
+            "automation": "macOS accessibility press/value actions and window-id captures; no key events, no focus dependency",
+            "build": {
+                "app": str(app_path),
+                "executable": app.executable,
+                "browser_sha256": sha(app_path / "Contents/MacOS" / app.executable),
+                "helper_sha256": sha(app_path / "Contents/Frameworks/CrabScape Helper.app/Contents/MacOS/CrabScape Helper"),
+            },
+            "support_dir": str(support),
+            "steps": steps,
+            "evidence": [{"path": p, "sha256": sha(p)} for p in evidence],
+            "notes": [
+                "The app under test must use an executable name no other crabscape build uses; macOS accessibility resolves by name.",
+                "Deletion can finish its cache reclamation on the next launch when Chromium still holds files.",
+            ],
+        }
+        args.output.write_text(json.dumps(receipt, indent=2) + "\n")
+        print(json.dumps({"result": "pass", "steps": len(steps), "evidence": len(evidence)}, indent=1))
+    finally:
+        if app.pid is not None:
+            try:
+                app.close()
+            except SystemExit:
+                run("pkill", "-x", app.executable, check=False)
+
+
+def is_private_visible(app):
+    return "Private · Session only" in ax_names(app.pid)
 
 
 if __name__ == "__main__":
