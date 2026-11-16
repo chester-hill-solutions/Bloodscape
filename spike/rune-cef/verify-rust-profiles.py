@@ -112,7 +112,7 @@ class App:
             time.sleep(0.25)
         require(self.pid is not None, "the app did not start")
         while time.time() < deadline:
-            log = self.log.read_text(errors="replace")[offset:]
+            log = self.log.read_text(errors="replace")[offset:] if self.log.exists() else ""
             if "RUST_BROWSER_CREATED" in log or "RUST_WORKSPACE_RESTORED" in log:
                 break
             time.sleep(0.25)
@@ -207,6 +207,19 @@ def ax_press(pid, name):
 
 def ax_set(pid, name, value):
     ax_find(pid, name, None, value)
+
+
+def ax_menu(pid, item, menu="Profile"):
+    """Press a native menu item by title; menu actions need no key focus."""
+    script = f'''
+    tell application "System Events"
+        tell (first process whose unix id is {pid})
+            perform action "AXPress" of menu item "{item}" of menu "{menu}" of menu bar item "{menu}" of menu bar 1
+        end tell
+    end tell
+    '''
+    _osascript(script)
+    time.sleep(0.6)
 
 
 def ax_names(pid):
@@ -319,6 +332,11 @@ def main():
         require(len(app.spaces()) == 1, "first run did not make one space")
         steps.append("first run: one durable Personal profile and one space")
         evidence.append(str(app.screenshot("first-run.png")))
+
+        ax_menu(app.pid, "Change Profile…")
+        ax_wait(app.pid, "New private space")
+        ax_press(app.pid, "Close profiles")
+        steps.append("menu: Profile → Change Profile opens the switcher without key focus")
 
         open_switcher(app)
         ax_set(app.pid, "New profile name", "Work")

@@ -22,8 +22,11 @@ use objc2::runtime::{
     AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, NSObjectProtocol, ProtocolBuilder, Sel,
 };
 use objc2::MainThreadMarker;
-use objc2::{sel, ClassType};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
+use objc2::{sel, ClassType, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSWindow,
+};
+use objc2_foundation::{NSObject, NSString};
 
 const APPLICATION_CLASS_NAME: &CStr = c"CrabCefRustApplication";
 const CR_APP_PROTOCOL_NAME: &CStr = c"CrAppProtocol";
@@ -59,6 +62,8 @@ pub enum ApplicationCommand {
     NewTab,
     CloseTab,
     Reload,
+    ChangeProfile,
+    NewProfile,
     Quit,
 }
 
@@ -289,6 +294,98 @@ impl std::error::Error for ApplicationInstallError {}
 /// Call this on the main thread before Rune/winit constructs its event loop or
 /// any other code obtains the shared `NSApplication`. Existing incompatible
 /// application instances are rejected rather than replaced.
+const MENU_TARGET_CLASS_NAME: &std::ffi::CStr = c"CrabCefMenuTarget";
+static PROFILE_MENU_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    // AppKit menu targets are unowned; the application keeps this one alive for
+    // its lifetime, never crossing a thread.
+    static MENU_TARGET: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+extern "C" fn menu_change_profile(_: &AnyObject, _: Sel, _: Option<&AnyObject>) {
+    queue_menu_command(ApplicationCommand::ChangeProfile);
+}
+
+extern "C" fn menu_new_profile(_: &AnyObject, _: Sel, _: Option<&AnyObject>) {
+    queue_menu_command(ApplicationCommand::NewProfile);
+}
+
+fn menu_target_class() -> &'static AnyClass {
+    if let Some(class) = AnyClass::get(MENU_TARGET_CLASS_NAME) {
+        return class;
+    }
+    let mut builder = ClassBuilder::new(MENU_TARGET_CLASS_NAME, NSObject::class())
+        .expect("CrabCefMenuTarget class name is unique");
+    // SAFETY: Both methods use Objective-C's exact action ABI: id(id, SEL, id).
+    unsafe {
+        builder.add_method(
+            sel!(changeProfile:),
+            menu_change_profile as extern "C" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(newProfile:),
+            menu_new_profile as extern "C" fn(_, _, _),
+        );
+    }
+    builder.register()
+}
+
+/// Adds a "Profile" menu to the application menu bar. Rune installs its
+/// standard menus before the window callback, so this appends rather than
+/// replacing them. Returns false off the main thread, before a menu exists, or
+/// when installation failed; the switcher remains reachable from the sidebar
+/// and ⌘⇧P either way.
+pub fn install_profile_menu() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let application = NSApplication::sharedApplication(mtm);
+    let Some(root) = application.mainMenu() else {
+        eprintln!("crab-cef: no application menu to extend");
+        return false;
+    };
+    if PROFILE_MENU_INSTALLED.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    let target: Retained<AnyObject> = unsafe { msg_send![menu_target_class(), new] };
+    MENU_TARGET.with(|slot| *slot.borrow_mut() = Some(target.clone()));
+
+    let change = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("Change Profile…"),
+            Some(sel!(changeProfile:)),
+            &NSString::from_str("p"),
+        )
+    };
+    // SAFETY: The target outlives the menu item (kept in MENU_TARGET) and both
+    // live on the main thread.
+    unsafe { change.setTarget(Some(&*target)) };
+    change
+        .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    let new = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("New Profile…"),
+            Some(sel!(newProfile:)),
+            &NSString::from_str(""),
+        )
+    };
+    // SAFETY: Same target lifetime and thread as the item above.
+    unsafe { new.setTarget(Some(&*target)) };
+
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Profile"));
+    menu.addItem(&change);
+    menu.addItem(&new);
+    let holder = NSMenuItem::new(mtm);
+    holder.setTitle(&NSString::from_str("Profile"));
+    holder.setSubmenu(Some(&menu));
+    root.addItem(&holder);
+    eprintln!("crab-cef: profile menu installed");
+    true
+}
+
 pub fn install_cef_application() -> Result<ApplicationContract, ApplicationInstallError> {
     let mtm = MainThreadMarker::new().ok_or(ApplicationInstallError::NotMainThread)?;
     let cef_protocol = register_cef_protocols()?;
@@ -355,6 +452,15 @@ fn queue_native_close_command() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     queue_close_command(&mut commands);
     drop(commands);
+    wake_mainloop();
+}
+
+fn queue_menu_command(command: ApplicationCommand) {
+    APPLICATION_COMMANDS
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(command);
     wake_mainloop();
 }
 
@@ -750,6 +856,20 @@ mod tests {
     ) -> Bool {
         FORWARDED_CLOSES.fetch_add(1, Ordering::SeqCst);
         Bool::YES
+    }
+
+    #[test]
+    fn profile_menu_actions_queue_the_app_command() {
+        queue_menu_command(ApplicationCommand::ChangeProfile);
+        assert_eq!(
+            take_application_command(),
+            Some(ApplicationCommand::ChangeProfile)
+        );
+        queue_menu_command(ApplicationCommand::NewProfile);
+        assert_eq!(
+            take_application_command(),
+            Some(ApplicationCommand::NewProfile)
+        );
     }
 
     #[test]

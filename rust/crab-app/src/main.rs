@@ -709,6 +709,9 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             ApplicationCommand::NewTab => new_tab(state, tx),
             ApplicationCommand::CloseTab => close_tab(state, tx),
             ApplicationCommand::Quit => request_close(state, tx),
+            ApplicationCommand::ChangeProfile | ApplicationCommand::NewProfile => {
+                profiles::open_switcher(state, tx);
+            }
             ApplicationCommand::Reload => {
                 if let (Some(id), Some(runtime)) =
                     (state.active_browser(), state.engine.borrow_mut().as_mut())
@@ -1366,10 +1369,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on_window(move |window| {
             *shell.borrow_mut() = Some(window.clone());
             match crab_cef::macos_application::install_cef_application() {
-                Ok(contract) => eprintln!(
-                    "RUST_BROWSER_RUNE_APPLICATION class={} cef_protocol={}",
-                    contract.class_name, contract.conforms_to_cef_app_protocol
-                ),
+                Ok(contract) => {
+                    eprintln!(
+                        "RUST_BROWSER_RUNE_APPLICATION class={} cef_protocol={}",
+                        contract.class_name, contract.conforms_to_cef_app_protocol
+                    );
+                    if !crab_cef::macos_application::install_profile_menu() {
+                        eprintln!("RUST_PROFILE_MENU_UNAVAILABLE");
+                    }
+                }
                 Err(error) => {
                     *attached.borrow_mut() = AttachmentState::Failed(error.to_string());
                     return;

@@ -64,7 +64,9 @@ slice is deliberately better.
 
 - **Rename exists** (the Swift model has `var name` but nothing mutates it).
 - **The switcher is always visible** (one press), not hidden behind a menu, and
-  is keyboard reachable (`⌘⇧P`, Escape, Enter).
+  is keyboard reachable (`⌘⇧P`, Escape, Enter). It is also reachable from a
+  native **Profile** menu (`Change Profile…` ⌘⇧P, `New Profile…`), appended to
+  Rune's standard menus rather than replacing them.
 - **Storage is keyed so a rename cannot move cookies**; the Rust engine id is
   durable, so no launch-time id remap or cross-store re-pointing is needed.
 - **Creation is atomic**: the record and its space land together, so the Swift
@@ -88,7 +90,6 @@ slice is deliberately better.
 | Per-site permission memory keyed by storage id | Permission UI/memory is not ported | R4 |
 | Agent per-session spaces (`Agent — <client>`) | R5 agent service work, independent of person profiles | R5 |
 | Importing a Swift `workspace.json` | Requires `legacy:pf_*` storage-id migration and backed-up-store qualification | R6 |
-| Native Profile menu items | The switcher is always visible; menu wiring follows the Rune menu work | R3 |
 
 ## 5. Evidence
 
