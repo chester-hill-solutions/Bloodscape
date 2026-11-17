@@ -32,8 +32,10 @@ crab-headless --journey --support-dir ./agent-data
 ```
 
 It navigates a self-contained `data:` page, reads text, lists handles, clicks
-the button, re-reads (the title must become `Pressed`), captures a PNG and closes
-the tab, then prints a JSON receipt and exits non-zero if any step failed. The
+the button, re-reads (the title must become `Pressed`), goes to a second page and
+steps back and forward over it (the body text must match each time), captures a
+PNG and closes the tab, then prints a JSON receipt and exits non-zero if any
+step failed. The
 script lives in `crab-browser-core::journey`; `crabscape --core-journey` runs it
 against the windowed CEF engine.
 

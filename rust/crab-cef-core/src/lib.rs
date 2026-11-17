@@ -26,6 +26,13 @@ use serde_json::{json, Value};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy)]
+enum HistoryStep {
+    Back,
+    Forward,
+    Reload,
+}
+
 /// One CEF engine as `BrowserCore` sees it.
 pub struct CefBrowser<'a> {
     runtime: &'a mut CefRuntime,
@@ -60,6 +67,12 @@ impl<'a> CefBrowser<'a> {
         adapter.tabs.insert("cef_tab_1".into(), browser);
         adapter.active = Some("cef_tab_1".into());
         adapter
+    }
+
+    /// Register a tab the shell already created, so its id can be used on the
+    /// core surface without creating a second browser.
+    pub fn attach(&mut self, tab: impl Into<String>, browser: BrowserId) {
+        self.tabs.insert(tab.into(), browser);
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -364,6 +377,19 @@ impl<'a> CefBrowser<'a> {
         }
         Ok(json!({"tab_id": tab, "closed": true}))
     }
+
+    /// Run one engine navigation and wait for the document that follows it.
+    fn navigate_history(&mut self, tab: &str, step: HistoryStep) -> CoreResult<()> {
+        let browser = self.browser(tab)?;
+        match step {
+            HistoryStep::Back => self.runtime.back(browser).map_err(map_error)?,
+            HistoryStep::Forward => self.runtime.forward(browser).map_err(map_error)?,
+            HistoryStep::Reload => self.runtime.reload(browser).map_err(map_error)?,
+        }
+        self.wait_loaded(browser)?;
+        self.versions.remove(tab);
+        Ok(())
+    }
 }
 
 impl BrowserCore for CefBrowser<'_> {
@@ -430,6 +456,18 @@ impl BrowserCore for CefBrowser<'_> {
 
     fn active_tab(&self) -> Option<String> {
         self.active.clone()
+    }
+
+    fn back(&mut self, tab: &str) -> CoreResult<()> {
+        self.navigate_history(tab, HistoryStep::Back)
+    }
+
+    fn forward(&mut self, tab: &str) -> CoreResult<()> {
+        self.navigate_history(tab, HistoryStep::Forward)
+    }
+
+    fn reload(&mut self, tab: &str) -> CoreResult<()> {
+        self.navigate_history(tab, HistoryStep::Reload)
     }
 
     fn close_tab(&mut self, tab: &str) -> CoreResult<()> {

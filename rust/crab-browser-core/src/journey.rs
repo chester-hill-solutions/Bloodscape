@@ -19,9 +19,19 @@ const MAX_PIXEL_SIZE: u64 = 900;
 /// The journey's own page: no network, one button, and text that changes when
 /// the button is pressed, so a click can be proven instead of assumed.
 pub fn fixture_url() -> String {
-    let html = "<!doctype html><html><head><title>Journey</title></head><body>\
-        <h1>Journey page</h1><button id=\"go\" onclick=\"document.title='Pressed'\">Press me</button>\
-        <p id=\"note\">ready</p></body></html>";
+    data_url(
+        "<!doctype html><html><head><title>Journey</title></head><body>\
+         <h1>Journey page</h1><button id=\"go\" onclick=\"document.title='Pressed'\">Press me</button>\
+         <p id=\"note\">ready</p></body></html>",
+    )
+}
+
+/// A second page so `back`/`forward` have somewhere to go.
+pub fn second_url() -> String {
+    data_url("<!doctype html><html><head><title>Second</title></head><body><h1>Second page</h1></body></html>")
+}
+
+fn data_url(html: &str) -> String {
     let mut url = String::from("data:text/html;charset=utf-8,");
     for byte in html.bytes() {
         match byte {
@@ -213,6 +223,56 @@ pub fn run(core: &mut dyn BrowserCore, url: &str, adopt: bool) -> Value {
         }
     }
 
+    // History: go to a second page, step back to the journey page, step forward
+    // again. This is the only proof the shell's back/forward verbs work on an
+    // engine, so it is part of the shared script.
+    match core.execute(&request(
+        "navigate",
+        json!({"tab_id": tab, "url": second_url()}),
+    )) {
+        Ok(_) => receipt.record("navigate", json!({"page": "second"})),
+        Err(error) => {
+            receipt.fail("navigate", &error);
+            return finish(receipt, url, adopt);
+        }
+    }
+    for (verb, expected) in [("back", "Journey page"), ("forward", "Second page")] {
+        let moved = if verb == "back" {
+            core.back(&tab)
+        } else {
+            core.forward(&tab)
+        };
+        match moved {
+            Ok(()) => receipt.record(verb, json!({"expected": expected})),
+            Err(error) => {
+                receipt.fail(verb, &error);
+                return finish(receipt, url, adopt);
+            }
+        }
+        match read(core, &tab) {
+            Ok(text) => {
+                receipt.record(
+                    "get_page_text",
+                    json!({"bytes": text.len(), "matched": text.contains(expected)}),
+                );
+                if !text.contains(expected) {
+                    receipt.fail(
+                        verb,
+                        &CoreError::new(
+                            "stale_document",
+                            format!("After {verb} the page did not show {expected}."),
+                        ),
+                    );
+                    return finish(receipt, url, adopt);
+                }
+            }
+            Err(error) => {
+                receipt.fail("get_page_text", &error);
+                return finish(receipt, url, adopt);
+            }
+        }
+    }
+
     match core.execute(&request(
         "screenshot",
         json!({"tab_id": tab, "max_pixel_size": MAX_PIXEL_SIZE}),
@@ -251,6 +311,18 @@ pub fn run(core: &mut dyn BrowserCore, url: &str, adopt: bool) -> Value {
         }
     }
     finish(receipt, url, adopt)
+}
+
+fn read(core: &mut dyn BrowserCore, tab: &str) -> CoreResult<String> {
+    let result = core.execute(&request(
+        "get_page_text",
+        json!({"tab_id": tab, "limit": MAX_TEXT_BYTES}),
+    ))?;
+    Ok(result
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
 }
 
 fn open(core: &mut dyn BrowserCore, url: &str, adopt: bool) -> CoreResult<String> {
@@ -292,6 +364,7 @@ mod tests {
         tabs: Vec<TabInfo>,
         clicked: bool,
         fail_text: bool,
+        page: usize,
     }
 
     impl Default for FakeCore {
@@ -300,6 +373,7 @@ mod tests {
                 tabs: Vec::new(),
                 clicked: false,
                 fail_text: false,
+                page: 0,
             }
         }
     }
@@ -317,10 +391,20 @@ mod tests {
                     });
                     Ok(json!({"tab_id": "tab_1"}))
                 }
-                "navigate" => Ok(json!({"tab_id": "tab_1", "url": "data:,"})),
+                "navigate" => {
+                    if request.arguments.get("url").and_then(Value::as_str)
+                        == Some(second_url().as_str())
+                    {
+                        self.page = 1;
+                    }
+                    Ok(json!({"tab_id": "tab_1", "url": "data:,"}))
+                }
                 "get_page_text" => {
                     if self.fail_text {
                         return Err(CoreError::new("no_such_tab", "gone"));
+                    }
+                    if self.page == 1 {
+                        return Ok(json!({"text": "Second page", "title": "Second"}));
                     }
                     Ok(json!({
                         "text": "Journey page",
@@ -361,6 +445,20 @@ mod tests {
             self.tabs.clear();
             Ok(())
         }
+
+        fn back(&mut self, _tab: &str) -> CoreResult<()> {
+            self.page = 0;
+            Ok(())
+        }
+
+        fn forward(&mut self, _tab: &str) -> CoreResult<()> {
+            self.page = 1;
+            Ok(())
+        }
+
+        fn reload(&mut self, _tab: &str) -> CoreResult<()> {
+            Ok(())
+        }
     }
 
     fn tools(receipt: &Value) -> Vec<String> {
@@ -395,6 +493,11 @@ mod tests {
                 "get_element_handles",
                 "click",
                 "get_page_text",
+                "navigate",
+                "back",
+                "get_page_text",
+                "forward",
+                "get_page_text",
                 "screenshot",
                 "close_tab",
             ]
@@ -403,11 +506,11 @@ mod tests {
             .as_array()
             .expect("steps")
             .iter()
-            .filter(|step| step["tool"] == "get_page_text")
+            .filter(|step| step["tool"] == "get_page_text" && step["detail"].get("title").is_some())
             .map(|step| &step["detail"]["title"])
             .collect();
         assert_eq!(texts, [&json!("Journey"), &json!("Pressed")]);
-        assert_eq!(receipt["steps"][7]["detail"]["gone"], true);
+        assert_eq!(receipt["steps"][12]["detail"]["gone"], true);
     }
 
     #[test]

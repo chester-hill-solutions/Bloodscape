@@ -22,6 +22,7 @@ mod spaces;
 mod ui;
 use lifecycle::CloseFlow;
 
+use crab_browser_core::BrowserCore;
 use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, ProfileId, Rect};
 use crab_state::{
     Bookmarks, BookmarksFileStore, Downloads, DownloadsFileStore, EngineProfileID, History,
@@ -576,15 +577,52 @@ fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
     }
 }
 
+/// Borrow the windowed engine as `BrowserCore`, with the shell's tabs attached.
+///
+/// The shell still owns creation (it is profile-aware) and window chrome
+/// (resize, focus, find, dialogs); the browsing verbs it shares with the
+/// headless engine go through this seam instead of the runtime directly.
+fn with_browser_core<R>(
+    state: &State,
+    run: impl FnOnce(&mut crab_cef_core::CefBrowser<'_>) -> R,
+) -> Option<R> {
+    let mut slot = state.engine.borrow_mut();
+    let runtime = slot.as_mut()?;
+    let mut core = crab_cef_core::CefBrowser::new(runtime, state.viewport);
+    for (item, browser) in &state.browsers {
+        core.attach(item.as_str().to_owned(), *browser);
+    }
+    Some(run(&mut core))
+}
+
+/// The tab id the shell uses for `browser`.
+fn item_for_browser(state: &State, browser: BrowserId) -> Option<String> {
+    state
+        .browsers
+        .iter()
+        .find_map(|(item, id)| (*id == browser).then(|| item.as_str().to_owned()))
+}
+
+fn core_request(tool: &str, arguments: serde_json::Value) -> crab_browser_core::Request {
+    crab_browser_core::Request {
+        tool: tool.to_owned(),
+        arguments: match arguments {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        },
+    }
+}
+
 fn advance_close(state: &mut State) {
     while let Some(item) = state.close_flow.next() {
-        let Some(id) = state.browsers.get(&item).copied() else {
+        if !state.browsers.contains_key(&item) {
             commit_closed_tab(state, &item);
             continue;
-        };
-        if let Some(runtime) = state.engine.borrow_mut().as_mut() {
-            if let Err(error) = runtime.close(id) {
-                state.notice = error.to_string();
+        }
+        let tab = item.as_str().to_owned();
+        if let Some(result) = with_browser_core(state, |core| core.close_tab(&tab)) {
+            if let Err(error) = result {
+                state.notice = error.message;
                 state.close_flow.cancel(&item);
             }
         }
@@ -686,13 +724,14 @@ fn close_tab_confirmed(state: &mut State, item: &SidebarItemID, tx: &mut Tx) {
     if !state.close_flow.request_tab(item.clone()) {
         return;
     }
-    let Some(id) = state.browsers.get(item).copied() else {
+    if !state.browsers.contains_key(item) {
         commit_closed_tab(state, item);
         return;
-    };
-    if let Some(runtime) = state.engine.borrow_mut().as_mut() {
-        if let Err(error) = runtime.close(id) {
-            state.notice = error.to_string();
+    }
+    let tab = item.as_str().to_owned();
+    if let Some(result) = with_browser_core(state, |core| core.close_tab(&tab)) {
+        if let Err(error) = result {
+            state.notice = error.message;
             state.close_flow.cancel(item);
         }
     }
@@ -741,16 +780,27 @@ fn navigate(state: &mut State, tx: &mut Tx) {
     }
     omnibox::dismiss(state, tx);
     if let Some(id) = state.active_browser() {
-        if let Some(runtime) = state.engine.borrow_mut().as_mut() {
-            match runtime.load_url(id, &url) {
-                Ok(()) => {
+        let tab = item_for_browser(state, id);
+        let outcome = tab.as_deref().and_then(|tab| {
+            with_browser_core(state, |core| {
+                core.execute(&core_request(
+                    "navigate",
+                    serde_json::json!({"tab_id": tab, "url": url}),
+                ))
+            })
+        });
+        if let Some(result) = outcome {
+            match result {
+                Ok(_) => {
                     state.notice.clear();
                     state.address.focused = false;
                     state.chrome_focused = false;
                     tx.blur();
-                    let _ = runtime.focus(id, true);
+                    if let Some(runtime) = state.engine.borrow_mut().as_mut() {
+                        let _ = runtime.focus(id, true);
+                    }
                 }
-                Err(error) => state.notice = error.to_string(),
+                Err(error) => state.notice = error.message,
             }
         }
     }
@@ -1400,10 +1450,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .disabled(!(state.can_back && available))
                 .on_press(|s: &mut State| {
                     reset_page_error(s);
-                    if let (Some(id), Some(runtime)) =
-                        (s.active_browser(), s.engine.borrow_mut().as_mut())
-                    {
-                        let _ = runtime.back(id);
+                    if let Some(id) = s.active_browser() {
+                        if let Some(tab) = item_for_browser(s, id) {
+                            if let Some(result) = with_browser_core(s, |core| core.back(&tab)) {
+                                if let Err(error) = result {
+                                    s.notice = error.message;
+                                }
+                            }
+                        }
                     }
                 })
                 .build(harbour::kit())
@@ -1417,10 +1471,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .disabled(!(state.can_forward && available))
                 .on_press(|s: &mut State| {
                     reset_page_error(s);
-                    if let (Some(id), Some(runtime)) =
-                        (s.active_browser(), s.engine.borrow_mut().as_mut())
-                    {
-                        let _ = runtime.forward(id);
+                    if let Some(id) = s.active_browser() {
+                        if let Some(tab) = item_for_browser(s, id) {
+                            if let Some(result) = with_browser_core(s, |core| core.forward(&tab)) {
+                                if let Err(error) = result {
+                                    s.notice = error.message;
+                                }
+                            }
+                        }
                     }
                 })
                 .build(harbour::kit())
@@ -1434,10 +1492,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .disabled(!available)
                 .on_press(|s: &mut State| {
                     reset_page_error(s);
-                    if let (Some(id), Some(runtime)) =
-                        (s.active_browser(), s.engine.borrow_mut().as_mut())
-                    {
-                        let _ = runtime.reload(id);
+                    if let Some(id) = s.active_browser() {
+                        if let Some(tab) = item_for_browser(s, id) {
+                            if let Some(result) = with_browser_core(s, |core| core.reload(&tab)) {
+                                if let Err(error) = result {
+                                    s.notice = error.message;
+                                }
+                            }
+                        }
                     }
                 })
                 .build(harbour::kit())

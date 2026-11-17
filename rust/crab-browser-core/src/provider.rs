@@ -82,6 +82,12 @@ pub trait BrowserCore {
     fn tabs(&self) -> Vec<TabInfo>;
     fn active_tab(&self) -> Option<String>;
     fn close_tab(&mut self, tab: &str) -> CoreResult<()>;
+    /// Step one entry back in the tab's session history.
+    fn back(&mut self, tab: &str) -> CoreResult<()>;
+    /// Step one entry forward in the tab's session history.
+    fn forward(&mut self, tab: &str) -> CoreResult<()>;
+    /// Reload the tab's current document.
+    fn reload(&mut self, tab: &str) -> CoreResult<()>;
 }
 
 impl HeadlessBrowser {
@@ -277,6 +283,47 @@ impl HeadlessBrowser {
             .and_then(|value| value.get("value"))
             .cloned()
             .unwrap_or(Value::Null))
+    }
+
+    /// Walk the tab's session history by `delta` entries, then wait for the
+    /// restored document to settle.
+    ///
+    /// Chromium refuses `Page.getNavigationHistory` on these detached tab
+    /// targets ("Not attached to an active page"), so the engine uses the same
+    /// history API a page uses and then waits for the document to commit.
+    fn history_step(&mut self, tab: &str, delta: i64) -> CoreResult<()> {
+        let item = self.resolve(tab)?;
+        let script = if delta < 0 {
+            "history.back(); 0"
+        } else {
+            "history.forward(); 0"
+        };
+        self.evaluate(&item, script)
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
+        std::thread::sleep(Duration::from_millis(80));
+        self.wait_ready(&item)?;
+        self.refresh_tab(&item);
+        Ok(())
+    }
+
+    /// Wait until the tab reports a complete document, bounded by a deadline.
+    fn wait_ready(&mut self, item: &SidebarItemID) -> CoreResult<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready = self
+                .evaluate(item, "document.readyState")
+                .unwrap_or(Value::Null);
+            if ready.as_str() == Some("complete") {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(CoreError::new(
+                    "timeout",
+                    "The page did not finish loading in time.",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn refresh_tab(&mut self, item: &SidebarItemID) {
@@ -2049,6 +2096,29 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 impl BrowserCore for HeadlessBrowser {
     fn execute(&mut self, request: &Request) -> CoreResult<Value> {
         HeadlessBrowser::execute(self, request)
+    }
+
+    fn back(&mut self, tab: &str) -> CoreResult<()> {
+        self.history_step(tab, -1)
+    }
+
+    fn forward(&mut self, tab: &str) -> CoreResult<()> {
+        self.history_step(tab, 1)
+    }
+
+    fn reload(&mut self, tab: &str) -> CoreResult<()> {
+        let item = self.resolve(tab)?;
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
+        self.cdp
+            .call("Page.reload", json!({}), Some(&session))
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
+        self.wait_ready(&item)?;
+        self.refresh_tab(&item);
+        Ok(())
     }
 
     fn tabs(&self) -> Vec<TabInfo> {
