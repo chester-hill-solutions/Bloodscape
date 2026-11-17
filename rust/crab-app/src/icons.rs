@@ -80,7 +80,7 @@ pub static PANEL: Icon = Icon {
 pub static CLAW: Icon = Icon {
     name: "claw",
     view: 16.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3.8c1.7 0 3.1 1.3 3.1 3.4S5.7 10.6 4 10.6"/><path d="M12 3.8c-1.7 0-3.1 1.3-3.1 3.4s1.4 3.4 3.1 3.4"/><circle cx="8" cy="7.2" r="1.1" fill="currentColor" stroke="none"/></g>"#,
+    body: r#"<g fill="currentColor"><path d="M8 6.8 6.2 1.4C4.6 1.8 3.6 3 3.4 4.8 3 7.8 4 10.6 6 12 7.6 13.2 9.8 13 11.2 11.8 13 10.2 13.6 7.2 13.2 4.8 13 3 11.8 2 10.4 1.4L8.8 6.6Z"/><path d="M6 12.2 4 15.4" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></g>"#,
 };
 
 pub static MESSAGE: Icon = Icon {
@@ -98,5 +98,5 @@ pub static SETTINGS: Icon = Icon {
 pub static CRAB: Icon = Icon {
     name: "crab",
     view: 16.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="8" cy="9.3" rx="3.4" ry="2.5"/><path d="M6.1 6.9c-.4-.5-.5-1-.3-1.5M9.9 6.9c.4-.5.5-1 .3-1.5"/><path d="M4.9 8.1C3.6 7.7 2.9 6.7 3.2 5.4c1.2-.2 2.3.6 2.8 1.8"/><path d="M11.1 8.1c1.3-.4 2-1.4 1.7-2.7-1.2-.2-2.3.6-2.8 1.8"/><path d="M6.1 11.6 4.8 13M9.9 11.6 11.2 13M5.3 9.9 3.8 10.4M10.7 9.9l1.5.5"/><circle cx="6.7" cy="7.4" r="0.55" fill="currentColor" stroke="none"/><circle cx="9.3" cy="7.4" r="0.55" fill="currentColor" stroke="none"/></g>"#,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="8" cy="9.7" rx="3.5" ry="2.4"/><path d="M4.8 8.4C3.3 8.2 2.4 6.9 2.8 5.4c1.3-.2 2.5.7 3 2"/><path d="M11.2 8.4c1.5-.2 2.4-1.5 2-3-1.3-.2-2.5.7-3 2"/><path d="M6.7 12.1 5.7 14M9.3 12.1l1 1.9M5 10.2 3.7 11.1M11 10.2l1.3.9"/><circle cx="6.8" cy="7.8" r="0.6" fill="currentColor" stroke="none"/><circle cx="9.2" cy="7.8" r="0.6" fill="currentColor" stroke="none"/></g>"#,
 };

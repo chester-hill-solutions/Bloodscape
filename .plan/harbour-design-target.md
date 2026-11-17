@@ -66,6 +66,24 @@ Component kit. It is a full-window gallery, not a product destination:
 - sidebar rows, toolbar, page sections, empty states;
 - agent chat header, activity, approval sheet and composer.
 
+### 2026-11-17 correction: less fog, more candy
+
+After the first full gallery the direction moved once more:
+
+- **Dial the glass back.** Blur 14 (was 28), white tint 0.055→0.012, edge
+  gradient 0.24→0.03, shadow 16/28 at 0.18. The cards read as thin tinted
+  panels, not fog. Keep translucency on chrome only.
+- **A bit more candy.** Backdrop blobs get more saturation and less blur (70–80)
+  so colour survives the card material; coral/peach/mint/blueberry/violet stay
+  as small accent moments, and the featured Candy control is the only full
+  gradient button.
+- **The grab is the mark.** The CrabScape crab sits in a gumdrop tile for
+  featured placement, line art at 16–28 px, the app icon's coral (#e15b45) as
+  its colour. It is never an action.
+- **The Snip claw is a pincer, not scissors.** Draw it as a filled pincer with a
+  V notch and a short arm, so it cannot read as a lightbulb, pin or peace sign
+  at 12–16 px. It labels the Snip action only.
+
 ### Capturing the lab
 
 The page view is a real CEF child view, so any full-window Rune surface must park

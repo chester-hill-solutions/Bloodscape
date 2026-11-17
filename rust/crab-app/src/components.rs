@@ -79,15 +79,15 @@ fn section(title: &str, description: &str, children: Vec<El>) -> El {
         .children(children);
     el().w_full()
         .padding(20.0)
-        .radius(20.0)
-        .backdrop_blur(28.0)
-        .gradient(color("#ffffff").alpha(0.13), color("#ffffff").alpha(0.03))
+        .radius(18.0)
+        .backdrop_blur(14.0)
+        .gradient(color("#ffffff").alpha(0.055), color("#ffffff").alpha(0.012))
         .border_gradient(
             1.0,
-            color("#ffffff").alpha(0.40),
-            color("#ffffff").alpha(0.04),
+            color("#ffffff").alpha(0.24),
+            color("#ffffff").alpha(0.03),
         )
-        .shadow(26.0, 44.0, color("#05060a").alpha(0.24))
+        .shadow(16.0, 28.0, color("#05060a").alpha(0.18))
         .child(body)
 }
 
@@ -104,6 +104,94 @@ fn swatch(name: &str, hex: &str) -> El {
                 .shadow(5.0, 10.0, color("#000000").alpha(0.25)),
         )
         .child(text(name.to_owned()).font(type_::LABEL).color(p.secondary))
+}
+
+fn mark_tile(icon: &'static rune::Icon, size: f32, glyph: f32, tint: rune::Color) -> El {
+    el().w(size)
+        .h(size)
+        .radius(size * 0.30)
+        .center()
+        .gradient(tint, tint.alpha(0.72))
+        .border(1.0, color("#ffffff").alpha(0.24))
+        .shadow(size * 0.10, size * 0.24, tint.alpha(0.30))
+        .child(rune::icon(icon, glyph).color(rune::Color::WHITE))
+}
+
+fn marks() -> El {
+    let p = harbour::palette();
+    let lockup = row()
+        .w_full()
+        .gap(14.0)
+        .center_y()
+        .child(mark_tile(&icons::CRAB, 56.0, 36.0, p.brand))
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .gap(2.0)
+                .child(
+                    text("CrabScape".to_owned())
+                        .font(TextStyle::new(24.0, 700.0))
+                        .color(p.text),
+                )
+                .child(
+                    text(
+                        "The grab sits below the window controls; it is a mark, never an action."
+                            .to_owned(),
+                    )
+                    .color(p.secondary)
+                    .wrap(),
+                ),
+        );
+    let mark_sizes = row().gap(16.0).center_y().child(label("Grab")).children(
+        [16.0, 20.0, 28.0].into_iter().map(|size| {
+            col()
+                .gap(4.0)
+                .center()
+                .child(rune::icon(&icons::CRAB, size).color(p.brand))
+                .child(label(&format!("{size:.0}")))
+        }),
+    );
+    let claw_sizes = row()
+        .gap(16.0)
+        .center_y()
+        .child(label("Snip claw"))
+        .children([12.0, 14.0, 16.0].into_iter().map(|size| {
+            col()
+                .gap(4.0)
+                .center()
+                .child(rune::icon(&icons::CLAW, size).color(p.text))
+                .child(label(&format!("{size:.0}")))
+        }));
+    let sizes = row()
+        .w_full()
+        .gap(24.0)
+        .center_y()
+        .child(mark_sizes)
+        .child(el().w(0.0).grow(1.0))
+        .child(claw_sizes);
+    let tiles = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(mark_tile(&icons::CRAB, 40.0, 26.0, p.brand))
+        .child(mark_tile(&icons::CLAW, 40.0, 26.0, p.brand))
+        .child(mark_tile(&icons::CRAB, 30.0, 20.0, color("#5b8def")))
+        .child(mark_tile(&icons::CLAW, 30.0, 20.0, color("#5b8def")))
+        .child(el().w(0.0).grow(1.0))
+        .child(
+            ui::Button::new("Snip")
+                .icon(&icons::CLAW)
+                .variant(ui::ButtonVariant::Ghost)
+                .size(ui::ButtonSize::Sm)
+                .build()
+                .key("kit-mark-snip"),
+        );
+    section(
+        "Mark",
+        "The grab is the CrabScape mark. The claw is the Snip tool: a pincer, not scissors. Both stay line art at UI sizes and only gain a gumdrop tile in featured placements.",
+        vec![lockup, sizes, tiles],
+    )
 }
 
 fn foundations() -> El {
@@ -232,7 +320,6 @@ fn buttons() -> El {
             .variant(ui::ButtonVariant::Destructive)
             .build()
             .key("kit-btn-danger"),
-        ui::Button::new("Candy").build().key("kit-btn-candy"),
     ]);
     let sizes = row().w_full().gap(8.0).center_y().children([
         ui::Button::new("Xs")
@@ -272,20 +359,43 @@ fn buttons() -> El {
             .fill(color("#ff6f61").alpha(0.16))
             .border(1.0, color("#ff6f61").alpha(0.45)),
     ]);
-    let states = row().w_full().gap(8.0).children([
-        ui::Button::new("Disabled")
-            .enabled(false)
-            .build()
-            .key("kit-btn-disabled"),
-        ui::Button::new("Pending")
-            .pending(true)
-            .build()
-            .key("kit-btn-pending"),
-    ]);
+    let candy = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            ui::Button::new("Candy")
+                .build()
+                .key("kit-btn-candy")
+                .gradient(color("#e15b45"), color("#f08a5d"))
+                .border(1.0, color("#ffffff").alpha(0.28))
+                .shadow(3.0, 9.0, color("#e15b45").alpha(0.30)),
+        )
+        .child(
+            ui::Button::new("Snip")
+                .icon(&icons::CLAW)
+                .variant(ui::ButtonVariant::Ghost)
+                .size(ui::ButtonSize::Sm)
+                .build()
+                .key("kit-btn-snip"),
+        )
+        .child(el().w(0.0).grow(1.0))
+        .child(
+            ui::Button::new("Disabled")
+                .enabled(false)
+                .build()
+                .key("kit-btn-disabled"),
+        )
+        .child(
+            ui::Button::new("Pending")
+                .pending(true)
+                .build()
+                .key("kit-btn-pending"),
+        );
     section(
         "Buttons",
         "One outline, a soft tint, and a short rubbery settle. Hover lifts; focus is stronger than hover.",
-        vec![variants, sizes, glassy, states],
+        vec![variants, sizes, glassy, candy],
     )
 }
 
@@ -573,6 +683,7 @@ pub(super) fn page(state: &State) -> El {
         .backdrop_blur(20.0)
         .fill(p.rail.alpha(0.36))
         .border(1.0, color("#ffffff").alpha(0.10))
+        .child(mark_tile(&icons::CRAB, 34.0, 22.0, p.brand))
         .child(
             col()
                 .gap(1.0)
@@ -607,48 +718,49 @@ pub(super) fn page(state: &State) -> El {
             el().absolute(40.0, 30.0)
                 .size(560.0, 560.0)
                 .radius(280.0)
-                .fill(color("#ff6f61").alpha(0.44))
-                .blur(90.0),
+                .fill(color("#ff6f61").alpha(0.52))
+                .blur(70.0),
         )
         .child(
             el().absolute(300.0, 700.0)
                 .size(420.0, 420.0)
                 .radius(210.0)
-                .fill(color("#f2a65a").alpha(0.38))
-                .blur(96.0),
+                .fill(color("#f2a65a").alpha(0.46))
+                .blur(74.0),
         )
         .child(
             el().absolute(430.0, 20.0)
                 .size(480.0, 480.0)
                 .radius(240.0)
-                .fill(color("#5fd0a5").alpha(0.46))
-                .blur(96.0),
+                .fill(color("#5fd0a5").alpha(0.52))
+                .blur(74.0),
         )
         .child(
             el().absolute(700.0, 330.0)
                 .size(580.0, 580.0)
                 .radius(290.0)
-                .fill(color("#6b8cff").alpha(0.50))
-                .blur(100.0),
+                .fill(color("#6b8cff").alpha(0.56))
+                .blur(80.0),
         )
         .child(
             el().absolute(880.0, 60.0)
                 .size(380.0, 380.0)
                 .radius(190.0)
-                .fill(color("#a06bff").alpha(0.38))
-                .blur(90.0),
+                .fill(color("#a06bff").alpha(0.44))
+                .blur(70.0),
         )
         .child(
             el().absolute(120.0, 940.0)
                 .size(620.0, 620.0)
                 .radius(310.0)
-                .fill(color("#3f8f8c").alpha(0.34))
-                .blur(100.0),
+                .fill(color("#3f8f8c").alpha(0.42))
+                .blur(80.0),
         );
     let left = col()
         .w(0.0)
         .grow(1.0)
         .gap(18.0)
+        .child(marks())
         .child(foundations())
         .child(inputs(state))
         .child(structure());
