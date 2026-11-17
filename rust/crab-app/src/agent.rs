@@ -130,6 +130,14 @@ pub(super) fn poll(state: &mut State) -> bool {
     }
     state.agent_clients = endpoint.connection_count();
     state.agent_activity = endpoint.activity();
+    let requested = endpoint.take_approval_requests();
+    if !requested.is_empty() {
+        state.approvals.extend(requested);
+    }
+    let active = endpoint.pending_approval_ids();
+    state
+        .approvals
+        .retain(|request| active.contains(&request.id));
     state.agent = Some(endpoint);
     state.agent_clients != before || state.document != before_document
 }
@@ -138,6 +146,20 @@ pub(super) fn poll(state: &mut State) -> bool {
 /// Resume can publish the same endpoint again.
 pub(super) fn pause(state: &mut State) {
     stop(state);
+}
+
+pub(super) fn resolve(
+    state: &mut State,
+    id: u64,
+    decision: crab_agent::endpoint::ApprovalDecision,
+) -> bool {
+    let Some(mut endpoint) = state.agent.take() else {
+        return false;
+    };
+    let mut provider = super::agent_journey::JourneyProvider { state };
+    let resolved = endpoint.resolve_approval(id, decision, &mut provider);
+    state.agent = Some(endpoint);
+    resolved
 }
 
 pub(super) fn resume(state: &mut State) {
@@ -158,6 +180,7 @@ pub(super) fn stop(state: &mut State) {
     }
     state.agent_clients = 0;
     state.agent_activity.clear();
+    state.approvals.clear();
 }
 
 pub(super) fn status(state: &State) -> String {

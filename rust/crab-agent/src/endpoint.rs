@@ -3,8 +3,8 @@ use crate::{
     audit::{AuditEntry, AuditLog, AuditOutcome},
     policy::{PolicyDecision, PolicyEngine},
     provider::{
-        BrowserProvider, ProviderCall, ProviderError, ProviderResult, ProviderStart,
-        SnapshotProvider,
+        ApprovalSubject, BrowserProvider, ProviderCall, ProviderError, ProviderResult,
+        ProviderStart, SnapshotProvider,
     },
     reads::ReadContext,
     sessions::SessionRegistry,
@@ -16,7 +16,7 @@ use crab_protocol::{
 };
 use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::fd::AsRawFd,
@@ -74,6 +74,10 @@ pub struct ReadEndpoint {
     pending: Vec<PendingCall>,
     mode: EndpointMode,
     activity: VecDeque<AgentActivity>,
+    approvals: Vec<ParkedCall>,
+    new_approvals: Vec<ApprovalRequest>,
+    next_approval: u64,
+    session_allowed: BTreeSet<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +99,38 @@ pub struct AgentActivity {
 }
 
 const MAX_ACTIVITY: usize = 20;
+const MAX_APPROVALS: usize = 8;
+const APPROVAL_WINDOW: Duration = Duration::from_secs(120);
+
+/// A request the browser shows the person before letting an agent act.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalRequest {
+    pub id: u64,
+    pub tool: String,
+    pub capability: String,
+    pub origin: Option<String>,
+    pub title: Option<String>,
+    pub reason: String,
+    pub created_at: String,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+struct ParkedCall {
+    id: u64,
+    call: ProviderCall,
+    reply: SyncSender<Reply>,
+    alive: Arc<AtomicBool>,
+    budget: Duration,
+    expires: Instant,
+    origin: Option<String>,
+}
 
 struct PendingCall {
     call: ProviderCall,
@@ -288,12 +324,66 @@ impl ReadEndpoint {
             pending: Vec::new(),
             mode,
             activity: VecDeque::new(),
+            approvals: Vec::new(),
+            new_approvals: Vec::new(),
+            next_approval: 0,
+            session_allowed: BTreeSet::new(),
         })
     }
 
     /// The newest activity first, bounded to the panel's capacity.
     pub fn activity(&self) -> Vec<AgentActivity> {
         self.activity.iter().rev().cloned().collect()
+    }
+
+    /// Requests created since the last drain, oldest first.
+    pub fn take_approval_requests(&mut self) -> Vec<ApprovalRequest> {
+        std::mem::take(&mut self.new_approvals)
+    }
+
+    pub fn approval_count(&self) -> usize {
+        self.approvals.len()
+    }
+
+    pub fn pending_approval_ids(&self) -> BTreeSet<u64> {
+        self.approvals.iter().map(|parked| parked.id).collect()
+    }
+
+    /// Answer one parked call. Returns false when the request already expired
+    /// or was answered; a late decision never reruns an unknown call.
+    pub fn resolve_approval(
+        &mut self,
+        id: u64,
+        decision: ApprovalDecision,
+        provider: &mut dyn BrowserProvider,
+    ) -> bool {
+        let Some(index) = self.approvals.iter().position(|parked| parked.id == id) else {
+            return false;
+        };
+        let parked = self.approvals.remove(index);
+        if decision == ApprovalDecision::Deny {
+            let answer = self.finish(
+                &parked.call,
+                Err(ProviderError::new(
+                    "denied",
+                    "The person denied this action in the browser.",
+                )),
+                provider,
+            );
+            if self.connection_live(&parked.call.session_id, &parked.alive) {
+                let _ = parked.reply.send(answer);
+            }
+            return true;
+        }
+        if decision == ApprovalDecision::AllowSession {
+            if let Some(origin) = &parked.origin {
+                self.session_allowed
+                    .insert((parked.call.session_id.clone(), origin.clone()));
+            }
+        }
+        let deadline = Instant::now() + parked.budget;
+        self.dispatch(parked.call, parked.alive, deadline, parked.reply, provider);
+        true
     }
 
     pub fn connection_count(&self) -> usize {
@@ -353,6 +443,20 @@ impl ReadEndpoint {
     }
 
     pub fn stop_provider(&mut self, provider: &mut dyn BrowserProvider) {
+        for parked in std::mem::take(&mut self.approvals) {
+            let answer = self.finish(
+                &parked.call,
+                Err(ProviderError::new(
+                    "session_ended",
+                    "The browser provider is shutting down.",
+                )),
+                provider,
+            );
+            if self.connection_live(&parked.call.session_id, &parked.alive) {
+                let _ = parked.reply.send(answer);
+            }
+        }
+        self.new_approvals.clear();
         for pending in std::mem::take(&mut self.pending) {
             provider.cancel(pending.ticket);
             let answer = self.finish(
@@ -385,6 +489,7 @@ impl ReadEndpoint {
 
     /// Bounded main-thread dispatch. No call blocks the CEF pump while awaiting a renderer.
     pub fn poll_provider(&mut self, provider: &mut dyn BrowserProvider) {
+        self.expire_approvals(provider);
         let ended = self
             .connections
             .iter()
@@ -506,7 +611,9 @@ impl ReadEndpoint {
                             .map(str::to_string),
                         opens_multiple_tabs: false,
                     };
-                    let refused = match PolicyEngine::evaluate(&request, &call.grant) {
+                    let decision = PolicyEngine::evaluate(&request, &call.grant);
+                    let mut subject = provider.approval_subject(&call);
+                    let refused = match decision {
                         PolicyDecision::Allow => None,
                         PolicyDecision::Deny { missing, reason } => {
                             let name = capability_name(missing);
@@ -522,16 +629,8 @@ impl ReadEndpoint {
                             Some(value)
                         }
                         PolicyDecision::RequireConfirmation { reason } => {
-                            let text=format!("Confirmation required: {reason} This session holds the capability, but `AGENT-SURFACE.md` §12 puts this behind L3, so it needs the person's approval — and this call was not approved.");
-                            let mut value = failure("confirmation_required", &text, None);
-                            self.audit_answer(
-                                &call,
-                                &mut value,
-                                AuditOutcome::Denied,
-                                provider,
-                                false,
-                            );
-                            Some(value)
+                            subject = Some(subject.unwrap_or_else(|| ApprovalSubject::new(reason)));
+                            None
                         }
                     };
                     if let Some(answer) = refused {
@@ -539,71 +638,176 @@ impl ReadEndpoint {
                         let _ = reply.send(Ok(answer));
                         continue;
                     }
-                    if !self.connection_live(&id, &alive) || Instant::now() >= deadline {
-                        let answer = self.finish(
-                            &call,
-                            Err(ProviderError::new(
-                                "timed_out",
-                                "The call expired before provider dispatch.",
-                            )),
-                            provider,
-                        );
-                        if self.connection_live(&id, &alive) {
-                            let _ = reply.send(answer);
-                        } else {
-                            provider.disconnected(&id);
-                        }
-                        continue;
-                    }
-                    let started = if call.tool == "capabilities" {
-                        ProviderStart::Complete(Ok(self.capabilities(&call, provider)))
-                    } else if provider.implemented_tools().contains(&call.tool.as_str()) {
-                        provider.begin(&call)
-                    } else {
-                        ProviderStart::Complete(Err(ProviderError::new(
-                            "state_unavailable",
-                            "This tool is not implemented by the Rust preview.",
-                        )))
-                    };
-                    match started {
-                        ProviderStart::Complete(value) => {
-                            let value = if is_tab_action(&call.tool)
-                                && (!self.connection_live(&id, &alive)
-                                    || Instant::now() >= deadline)
-                            {
-                                let mut error=ProviderError::new("outcome_unknown","The action may have completed after its connection or deadline ended. Inspect current tabs before retrying.");
-                                if let Ok(tool) = &value {
-                                    error.target = serde_json::from_str::<Value>(&tool.data)
-                                        .ok()
-                                        .and_then(|data| {
-                                            data.get("tab_id")
-                                                .and_then(Value::as_str)
-                                                .map(str::to_string)
-                                        });
-                                }
-                                Err(error)
-                            } else {
-                                value
-                            };
-                            let answer = self.finish(&call, value, provider);
-                            if self.connection_live(&id, &alive) {
+                    if let Some(subject) = subject {
+                        let remembered = subject.origin.as_ref().is_some_and(|origin| {
+                            self.session_allowed
+                                .contains(&(call.session_id.clone(), origin.clone()))
+                        });
+                        if !remembered {
+                            if self.approvals.len() >= MAX_APPROVALS {
+                                let answer = self.finish(
+                                    &call,
+                                    Err(ProviderError::new(
+                                        "busy",
+                                        "Too many approval requests are already waiting.",
+                                    )),
+                                    provider,
+                                );
                                 let _ = reply.send(answer);
-                            } else {
-                                provider.disconnected(&id);
-                                self.sessions.disconnect(&id);
-                                self.connections.remove(&id);
+                                continue;
                             }
+                            self.park(call, alive, reply, subject, &capability_name(capability));
+                            continue;
                         }
-                        ProviderStart::Pending(ticket) => self.pending.push(PendingCall {
-                            call,
-                            alive,
-                            deadline,
-                            reply,
-                            ticket,
-                        }),
                     }
+                    self.dispatch(call, alive, deadline, reply, provider);
                 }
             }
+        }
+    }
+
+    fn expire_approvals(&mut self, provider: &mut dyn BrowserProvider) {
+        if self.approvals.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let waiting = std::mem::take(&mut self.approvals);
+        let (expired, keep): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|parked| {
+            parked.expires <= now || !self.connection_live(&parked.call.session_id, &parked.alive)
+        });
+        self.approvals = keep;
+        for parked in expired {
+            let live = self.connection_live(&parked.call.session_id, &parked.alive);
+            let error = if live {
+                ProviderError::new(
+                    "confirmation_required",
+                    "The approval window closed before the person answered.",
+                )
+            } else {
+                ProviderError::new(
+                    "session_ended",
+                    "The session ended before the person answered.",
+                )
+            };
+            let answer = self.finish(&parked.call, Err(error), provider);
+            if live {
+                let _ = parked.reply.send(answer);
+            } else {
+                provider.disconnected(&parked.call.session_id);
+                self.sessions.disconnect(&parked.call.session_id);
+                self.connections.remove(&parked.call.session_id);
+            }
+        }
+    }
+
+    fn park(
+        &mut self,
+        call: ProviderCall,
+        alive: Arc<AtomicBool>,
+        reply: SyncSender<Reply>,
+        subject: ApprovalSubject,
+        capability: &str,
+    ) {
+        self.next_approval += 1;
+        let id = self.next_approval;
+        let now = Instant::now();
+        let request = ApprovalRequest {
+            id,
+            tool: call.tool.clone(),
+            capability: capability.into(),
+            origin: subject.origin.clone(),
+            title: subject.title.clone(),
+            reason: subject.reason.clone(),
+            created_at: iso_now(),
+            expires_in_seconds: APPROVAL_WINDOW.as_secs(),
+        };
+        self.new_approvals.push(request.clone());
+        let budget = call_budget(&json!({
+            "name": call.tool,
+            "arguments": Value::Object(call.arguments.clone()),
+        }));
+        self.approvals.push(ParkedCall {
+            id,
+            call,
+            reply,
+            alive,
+            budget,
+            expires: now + APPROVAL_WINDOW,
+            origin: subject.origin,
+        });
+    }
+
+    fn dispatch(
+        &mut self,
+        call: ProviderCall,
+        alive: Arc<AtomicBool>,
+        deadline: Instant,
+        reply: SyncSender<Reply>,
+        provider: &mut dyn BrowserProvider,
+    ) {
+        let id = call.session_id.clone();
+        if !self.connection_live(&id, &alive) || Instant::now() >= deadline {
+            let answer = self.finish(
+                &call,
+                Err(ProviderError::new(
+                    "timed_out",
+                    "The call expired before provider dispatch.",
+                )),
+                provider,
+            );
+            if self.connection_live(&id, &alive) {
+                let _ = reply.send(answer);
+            } else {
+                provider.disconnected(&id);
+            }
+            return;
+        }
+        let started = if call.tool == "capabilities" {
+            ProviderStart::Complete(Ok(self.capabilities(&call, provider)))
+        } else if provider.implemented_tools().contains(&call.tool.as_str()) {
+            provider.begin(&call)
+        } else {
+            ProviderStart::Complete(Err(ProviderError::new(
+                "state_unavailable",
+                "This tool is not implemented by the Rust preview.",
+            )))
+        };
+        match started {
+            ProviderStart::Complete(value) => {
+                let value = if is_tab_action(&call.tool)
+                    && (!self.connection_live(&id, &alive) || Instant::now() >= deadline)
+                {
+                    let mut error=ProviderError::new("outcome_unknown","The action may have completed after its connection or deadline ended. Inspect current tabs before retrying.");
+                    if let Ok(tool) = &value {
+                        error.target =
+                            serde_json::from_str::<Value>(&tool.data)
+                                .ok()
+                                .and_then(|data| {
+                                    data.get("tab_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                });
+                    }
+                    Err(error)
+                } else {
+                    value
+                };
+                let answer = self.finish(&call, value, provider);
+                if self.connection_live(&id, &alive) {
+                    let _ = reply.send(answer);
+                } else {
+                    provider.disconnected(&id);
+                    self.sessions.disconnect(&id);
+                    self.connections.remove(&id);
+                }
+            }
+            ProviderStart::Pending(ticket) => self.pending.push(PendingCall {
+                call,
+                alive,
+                deadline,
+                reply,
+                ticket,
+            }),
         }
     }
 

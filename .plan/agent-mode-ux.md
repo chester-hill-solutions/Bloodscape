@@ -1,6 +1,7 @@
 # Agent mode — the browser-side control surface
 
-**Date:** 2026-11-18. **Status:** design; slices 1 (activity) and 2 (pause/resume) implemented.
+**Date:** 2026-11-18. **Status:** design; slices 1–4 implemented (activity, pause/resume,
+approval queue, sensitive-site gate). End session and chat remain.
 **Related:** `.plan/agent-first-browser-gaps.md` (gap 2), `.plan/harbour-design-target.md`,
 `.plan/harbour-feel.md`, `AGENT-SURFACE.md` §6/§12.
 
@@ -54,24 +55,28 @@ silently does nothing.
 - Older entries age out of the endpoint's bounded ring; the file audit stays complete.
 - Rows are plain text plus a badge, and carry AX labels (`12:04`, `allowed`, `click`).
 
-### 3. Approval queue (next, P0)
+### 3. Approval queue (built, P0)
 
-The endpoint already classifies some requests as `RequireConfirmation` and refuses them. The next
-step is to **ask instead of refusing**:
+The endpoint parks a call instead of answering it and hands the app an `ApprovalRequest`:
 
-- `PolicyRequest` gains a stable `approval_id` and the endpoint parks the call instead of answering.
-- The app shows a sheet over the page, not a modal alert:
-  - what: tool + human verb ("Click a button", "Fill a field", "Open a file URL"),
-  - where: origin and tab title (never the field value),
-  - why: the policy line that triggered it,
+- `PolicyDecision::RequireConfirmation` (L3) and any provider-declared sensitive subject both park
+  the call. `ApprovalRequest` carries the tool, capability, origin, page title, the one-line reason
+  and a 120 s expiry.
+- The app drains new requests on the agent poll and shows one at a time **in the page area** while
+  the native CEF view is hidden (the same visibility seam the sign-in review uses):
+  - what: human verb ("Click on the page", "Type into a field", "Open a page"),
+  - where: origin and page title (never a field value or argument),
+  - why: the policy sentence,
   - choices: **Allow once**, **Allow for this session**, **Deny**.
-- Timeout is the call budget (7 s for actions). Timeout = deny, with `confirmation_required` and
-  `outcome_unknown` never conflated.
-- The decision is audited as its own entry (`approval`, allowed/denied, same digest).
-- Keyboard: Return = the focused choice, Escape = Deny. Focus returns to the composer/page after.
-
-Keep the L3 set narrow: file navigation, JavaScript execution, secrets, uploads, and any first
-action on a new origin. Do **not** ask per click on a site the person already allowed this session.
+- **Allow for session** is keyed by session id + origin; it never persists across sessions or to
+  another origin. **Allow once** always re-asks. L3 requests with no origin are never remembered.
+- A decision dispatches with a fresh call budget; a parked call is not counted against the client's
+  original 7 s action budget.
+- Expiry answers `confirmation_required` ("the approval window closed"); disconnect answers
+  `session_ended`; a deliberate **Deny** answers `denied`. None of these claim the action ran.
+- Both the request and the outcome land in the audit file and the activity feed.
+- Keyboard: Return = Allow once, Escape = Deny. The background page cannot act while the sheet is
+  open.
 
 ### 4. Sensitive-site gate (P0, policy + UI)
 
@@ -125,8 +130,8 @@ agent ──MCP──▶ endpoint thread ──policy──▶ [allow] provider 
 
 1. **Activity feed** — done; endpoint ring + panel rows + bound test.
 2. **Pause / Resume** — done; endpoint lifecycle restart with a contract test.
-3. **Approval queue** — policy park/answer + sheet + audit.
-4. **Sensitive-site gate** — policy table on top of the queue.
+3. **Approval queue** — done; endpoint park/answer, page-area sheet, audit and bounded tests.
+4. **Sensitive-site gate** — done; policy list + provider origin resolution + Keyboard/Return/Escape.
 5. **End session** — revoke and clear.
 6. Composer/chat only after a model backend exists; until then keep the draft disabled rather than
    ship a field that cannot send.

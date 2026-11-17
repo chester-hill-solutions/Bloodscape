@@ -3,7 +3,10 @@ use super::*;
 use crab_agent::{
     interaction::{DiffMode, InteractionRequest, SelectionChoice, SelectionTarget},
     journey::{self, JourneyRequest, NavigationObservation, TabOwnership, ValidatedPageText},
-    provider::{BrowserProvider, ProviderCall, ProviderError, ProviderResult, ProviderStart},
+    provider::{
+        ApprovalSubject, BrowserProvider, ProviderCall, ProviderError, ProviderResult,
+        ProviderStart,
+    },
     reads::{self, ReadContext},
 };
 use crab_cef::{
@@ -764,6 +767,33 @@ impl BrowserProvider for JourneyProvider<'_> {
         } else {
             TOOLS
         }
+    }
+    fn approval_subject(&self, call: &ProviderCall) -> Option<ApprovalSubject> {
+        let (origin, title) = if call.tool == "navigate" {
+            let url = call.arguments.get("url")?.as_str()?;
+            (crab_agent::policy::origin_of(url)?, None)
+        } else if matches!(
+            call.tool.as_str(),
+            "click" | "fill" | "press_key" | "select_option" | "scroll"
+        ) {
+            let tab_id = call.arguments.get("tab_id")?.as_str()?;
+            let (_, browser) = self.owned(call, tab_id, true).ok()?;
+            let snapshot = self.snapshot(browser).ok()?;
+            (
+                crab_agent::policy::origin_of(&snapshot.url)?,
+                Some(snapshot.title),
+            )
+        } else {
+            return None;
+        };
+        let category = crab_agent::policy::sensitive_category(&origin)?;
+        Some(ApprovalSubject {
+            origin: Some(origin),
+            title,
+            reason: format!(
+                "This is a {category} site. Every agent action here needs the person's approval."
+            ),
+        })
     }
     fn known_ids(&self) -> BTreeSet<String> {
         let mut known = BTreeSet::new();

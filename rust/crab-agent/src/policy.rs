@@ -223,6 +223,55 @@ impl PolicyEngine {
     }
 }
 
+/// A deliberately small, versioned list of origins where an agent action is
+/// never routine: banking, government identity and webmail. Matched by exact
+/// host or registrable suffix, never by substring.
+const SENSITIVE_HOSTS: &[(&str, &str)] = &[
+    ("bankofamerica.com", "banking"),
+    ("bmo.com", "banking"),
+    ("chase.com", "banking"),
+    ("citi.com", "banking"),
+    ("desjardins.com", "banking"),
+    ("rbc.com", "banking"),
+    ("scotiabank.com", "banking"),
+    ("tangerine.ca", "banking"),
+    ("td.com", "banking"),
+    ("wellsfargo.com", "banking"),
+    ("canada.ca", "government identity"),
+    ("gc.ca", "government identity"),
+    ("gov.uk", "government identity"),
+    ("id.me", "government identity"),
+    ("irs.gov", "government identity"),
+    ("login.gov", "government identity"),
+    ("ssa.gov", "government identity"),
+    ("mail.google.com", "webmail"),
+    ("mail.proton.me", "webmail"),
+    ("mail.yahoo.com", "webmail"),
+    ("outlook.live.com", "webmail"),
+    ("outlook.office.com", "webmail"),
+    ("protonmail.com", "webmail"),
+];
+
+/// The origin a person would recognise, without path, query or credentials.
+pub fn origin_of(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    let scheme = url.scheme();
+    Some(match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// `Some(category)` when the URL belongs to a sensitive site.
+pub fn sensitive_category(raw: &str) -> Option<&'static str> {
+    let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    SENSITIVE_HOSTS.iter().find_map(|(entry, category)| {
+        (host == *entry || host.ends_with(&format!(".{entry}"))).then_some(*category)
+    })
+}
+
 fn cap_wire(c: Capability) -> &'static str {
     match c {
         Capability::ReadSidebar => "read:sidebar",
@@ -310,3 +359,48 @@ const TOOL_CAPABILITIES: &[(&str, Capability)] = &[
     ("report_activity", Capability::AskUser),
     ("run", Capability::ReadSidebar),
 ];
+
+#[cfg(test)]
+mod sensitive_tests {
+    use super::{origin_of, sensitive_category};
+
+    #[test]
+    fn sensitive_sites_match_exact_hosts_and_subdomains_only() {
+        assert_eq!(
+            sensitive_category("https://bank.example/"),
+            None,
+            "unknown hosts are not gated"
+        );
+        assert_eq!(
+            sensitive_category("https://www.chase.com/login"),
+            Some("banking")
+        );
+        assert_eq!(
+            sensitive_category("https://mail.google.com/mail/u/0"),
+            Some("webmail")
+        );
+        assert_eq!(
+            sensitive_category("https://notchase.com/"),
+            None,
+            "suffix matching must not accept a lookalike"
+        );
+        assert_eq!(
+            sensitive_category("https://chase.com.evil.example/"),
+            None,
+            "the sensitive entry must be the suffix boundary"
+        );
+    }
+
+    #[test]
+    fn origin_drops_path_query_and_keeps_an_explicit_port() {
+        assert_eq!(
+            origin_of("https://www.chase.com/login?x=1#frag").as_deref(),
+            Some("https://www.chase.com")
+        );
+        assert_eq!(
+            origin_of("http://127.0.0.1:8741/fixture").as_deref(),
+            Some("http://127.0.0.1:8741")
+        );
+        assert_eq!(origin_of("not a url"), None);
+    }
+}

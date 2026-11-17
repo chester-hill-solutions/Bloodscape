@@ -36,6 +36,26 @@ pub enum ProviderStart {
     Pending(u64),
 }
 
+/// What the browser knows about an action the person must approve before it runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalSubject {
+    /// `scheme://host[:port]`; `None` for a request that is not tied to one origin.
+    pub origin: Option<String>,
+    pub title: Option<String>,
+    /// One sentence naming why this call is gated.
+    pub reason: String,
+}
+
+impl ApprovalSubject {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            origin: None,
+            title: None,
+            reason: reason.into(),
+        }
+    }
+}
+
 /// Implementations validate current profile/ownership before effects and again after async reads.
 /// Pending IDs are provider-local; cancellation must make late results unusable.
 pub trait BrowserProvider {
@@ -45,6 +65,12 @@ pub trait BrowserProvider {
     fn poll(&mut self, call: &ProviderCall, ticket: u64) -> Option<ProviderResult>;
     fn cancel(&mut self, ticket: u64);
     fn disconnected(&mut self, session_id: &str);
+    /// A subject when this exact call must be approved in the browser first.
+    /// The default is "no approval"; only providers that can resolve the
+    /// target's origin override it.
+    fn approval_subject(&self, _call: &ProviderCall) -> Option<ApprovalSubject> {
+        None
+    }
 }
 
 pub(crate) struct SnapshotProvider<'a, 'b> {

@@ -2,6 +2,7 @@
 //! this module keeps only presentation edits and native browser resources.
 mod agent;
 mod agent_journey;
+mod approvals;
 mod auth_flows;
 mod config;
 mod dialogs;
@@ -70,6 +71,7 @@ struct State {
     agent_activity: Vec<crab_agent::endpoint::AgentActivity>,
     agent_support: Option<PathBuf>,
     agent_mode: Option<config::AgentMode>,
+    approvals: Vec<crab_agent::endpoint::ApprovalRequest>,
     journey: agent::JourneyState,
     find: find_ui::FindState,
     native_flows: native_flows::NativeFlows,
@@ -138,6 +140,7 @@ impl State {
             agent_activity: Vec::new(),
             agent_support: None,
             agent_mode: None,
+            approvals: Vec::new(),
             journey: agent::JourneyState::default(),
             find: find_ui::FindState::default(),
             native_flows: native_flows::NativeFlows::default(),
@@ -274,9 +277,10 @@ impl State {
                     }
                 }
             };
-            if let Err(error) =
-                runtime.set_visible(id, tab.is_active && !auth_flows::review_open(self))
-            {
+            if let Err(error) = runtime.set_visible(
+                id,
+                tab.is_active && !auth_flows::review_open(self) && !approvals::pending(self),
+            ) {
                 let message = error.to_string();
                 changed |= self.notice != message;
                 self.notice = message;
@@ -788,6 +792,16 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if state.close_flow.window_closing() {
         return false;
+    }
+    if approvals::pending(state) {
+        if event.key == Key::Escape {
+            approvals::deny(state);
+            return true;
+        }
+        if event.key == Key::Enter {
+            approvals::allow_once(state);
+            return true;
+        }
     }
     if event.is_command('f') {
         if !native_flows::review_open(state) && !auth_flows::review_open(state) {
@@ -1385,6 +1399,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         }
     } else if auth_flows::review_open(state) {
         "Review sign-in".to_owned()
+    } else if approvals::pending(state) {
+        "Agent approval required".to_owned()
     } else if let AttachmentState::Failed(error) = &*state.attached.borrow() {
         format!("Browser unavailable · {error}")
     } else if !state.notice.is_empty() {
@@ -1399,6 +1415,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         "Ready".to_owned()
     };
     let status_error = state.page_error.is_some()
+        || approvals::pending(state)
         || matches!(*state.attached.borrow(), AttachmentState::Failed(_))
         || status.starts_with("ERR_");
     let page = col()
@@ -1435,7 +1452,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     p.secondary
                 }))
         })
-        .child(
+        .child(if approvals::pending(state) {
+            approvals::view(state)
+        } else {
             el().key("rust-native-page")
                 .w_full()
                 .h(0.0)
@@ -1452,8 +1471,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                             let _ = runtime.resize(*id, s.viewport);
                         }
                     }
-                }),
-        );
+                })
+        });
     let draft = rune_kit::TextArea::new(&state.draft)
         .label("Message draft")
         .width(None)
