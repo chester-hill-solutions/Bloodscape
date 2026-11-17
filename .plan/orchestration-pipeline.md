@@ -1,5 +1,7 @@
 # Orchestration plan — agent surface, run as a gated pipeline
 
+> **Authority update (2026-11-18):** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. This is a historical proposal; its slices and IDs are contract/evidence references, not a queue.
+
 Status: **proposal, 2026-11-02.** Supersedes the *scheduling* half of
 [`engineering-breakdown.md`](engineering-breakdown.md); that note's slice catalogue (IDs, demos,
 done-when) stays authoritative and is reused verbatim. Source plan:

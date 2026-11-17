@@ -1,5 +1,7 @@
 # Engineering breakdown — agent-surface plan
 
+> **Authority update (2026-11-18):** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. This is a historical proposal; its slices and IDs are contract/evidence references, not a queue.
+
 Status: **proposal for team review, 2026-11-02.** Source: [`browseros-learnings.md`](browseros-learnings.md)
 (WS-J … WS-Y). This note does not replace that plan; it turns it into independently-grabbable slices
 with owners, dependencies, demos and a sprint shape.

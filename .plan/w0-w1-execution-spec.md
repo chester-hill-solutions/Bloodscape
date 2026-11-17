@@ -1,5 +1,7 @@
 # W0 + W1 execution spec — file-level, dispatch-ready
 
+> **Authority update (2026-11-18):** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. This is a historical proposal; its slices and IDs are contract/evidence references, not a queue.
+
 Status: **planning output, 2026-11-02.** Companion to
 [`orchestration-pipeline.md`](orchestration-pipeline.md); decisions DEC-21…27 there are applied here.
 Scope is exactly the rows the six recon lanes covered: **W0** (FND-1, FND-2, G1, I1a) and **W1**

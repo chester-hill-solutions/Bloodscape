@@ -1,7 +1,8 @@
 # Agent mode — the browser-side control surface
 
-**Date:** 2026-11-18. **Status:** design; slices 1–5 implemented (activity, pause/resume,
-approval queue, sensitive-site gate, end session). Chat remains.
+**Date:** 2026-11-18. **Status:** implemented; slices 1–5 (activity, pause/resume,
+approval queue, sensitive-site gate, end session). Chat remains. This is a supporting design;
+[MASTER-PLAN.md](../MASTER-PLAN.md) owns priorities and the next dispatch.
 **Related:** `.plan/agent-first-browser-gaps.md` (gap 2), `.plan/harbour-design-target.md`,
 `.plan/harbour-feel.md`, `AGENT-SURFACE.md` §6/§12.
 
@@ -123,17 +124,25 @@ agent ──MCP──▶ endpoint thread ──policy──▶ [allow] provider 
 
 - Unit: policy gate table (sensitive origins, L3 set), approval state machine, activity bound.
 - Endpoint: parked call + decision → one result, audit has both entries, timeout denies.
-- Native: extend `verify-rust-agent-interaction.py` with a denied L3 call and a paused-session call;
-  assert the agent sees `confirmation_required`/`session_ended` and no input was delivered.
+- Native: the packaged verifier covers the interaction verbs and the screenshot refusal. Approval
+  parking/deny/disconnect is covered by `crab-agent/tests/approval_contract.rs` against the real
+  endpoint and a stub provider; a native approval journey still needs UI automation.
 - UI: AX labels for the feed rows and the approval sheet; pixel capture once screen-recording
   permission is available to the harness. Window focus must not be required.
 
-## Order
+## Slices
 
 1. **Activity feed** — done; endpoint ring + panel rows + bound test.
 2. **Pause / Resume** — done; endpoint lifecycle restart with a contract test.
 3. **Approval queue** — done; endpoint park/answer, page-area sheet, audit and bounded tests.
-4. **Sensitive-site gate** — done; policy list + provider origin resolution + Keyboard/Return/Escape.
+4. **Sensitive-site gate** — done; policy list + provider origin resolution + Return/Escape.
 5. **End session** — done; stop, clear and drop the stored grant.
-6. Composer/chat only after a model backend exists; until then keep the draft disabled rather than
-   ship a field that cannot send.
+6. Composer/chat — not started; it needs a model backend. The draft stays disabled rather than
+   shipping a field that cannot send.
+
+## Remaining verification limits
+
+- The approval sheet is contract-tested and compile-checked, not pixel- or AX-verified here; the
+  environment denies screen capture and assistive access.
+- The native verifier covers the interaction verbs and the `not_displayed` screenshot refusal. It
+  does not drive an approval decision end-to-end; that path is covered by `approval_contract.rs`.

@@ -1,6 +1,7 @@
 # Agent-first browsers — what leaders ship, and the gaps in CrabScape
 
-**Date:** 2026-11-16. **Method:** the research was driven *through CrabScape itself*, not an
+**Date:** 2026-11-16. **Role:** supporting product research; [MASTER-PLAN.md](../MASTER-PLAN.md)
+owns scheduling and current status. **Method:** the research was driven *through CrabScape itself*, not an
 external fetcher. A disposable build ran with `--agent-journey`; this session connected to its MCP
 socket (`rust-agent-journey.json`), held the grant `read:sidebar`, `read:page`, `act:tabs(own)`,
 and used `open_tab`, `wait_for_navigation` and `get_page_text` to load eleven public pages and read
@@ -13,8 +14,9 @@ branch is merged into the Harbour UI branch. `get_dom_outline` now runs through 
 journey (75 requests / 11 checks). The action surface is complete for the catalogue's
 `scroll`, `select_option`, `press_key` and `scroll_into_view`, so the journey exposes 20 executable
 tools under the explicit interaction grant (101 requests / 16 checks). `screenshot` captures a
-displayed tab through the DevTools surface and refuses a tab with no displayed surface. The next product gap is the agent-mode surface, not more transport
-work.
+displayed tab through the DevTools surface and refuses a tab with no displayed surface. The agent
+control surface (activity, pause/resume/end, sensitive-site approvals) is also landed. The next
+product gap is in-app chat/memory and the remaining browser journeys, not more transport work.
 
 This memo deliberately covers only the **product-level agent-first browser** ground. Evidence verbs,
 value provenance, protocol currency, WebMCP/`llms.txt`, the tool-catalogue token budget and the eval
@@ -106,14 +108,14 @@ DevTools**. Atlas, Edge and Dia lean on settings and trust; Browser Use and Brow
 separate cloud/container browsers. CrabScape's model is stricter than both and should not be traded
 away for parity.
 
-## What to do next, in order
+## What remains (MASTER-PLAN owns the order)
 
-1. **Land R5.1.** Click/fill, element handles, `get_dom_outline`, scroll, select, keys,
-   `scroll_into_view` and a displayed-tab screenshot are landed. Keep the grant model: the journey
-   holds `act:tabs(own)`, not the person's tabs.
-2. **Agent-mode surface.** A conversation/task thread with an explicit "may I act?" step, pause/stop,
-   and a sensitive-site gate. The catalogue already names `ask_user` and `request_permission`; the
-   journey provider must implement them and the chat column must render the exchange.
+1. **R3 — browser journeys and chat.** Space/folder organization, panes/windows and adaptive
+   Harbour layouts; real chat and Snip only when their backends exist. The control surface is
+   landed, so this is the remaining visible product work.
+2. **R5 — agent depth.** Frame-scoped reads, the remaining declared wait/console verbs, and the
+   daemon/CLI/transport slice. Keep the grant model: the journey holds `act:tabs(own)`, not the
+   person's tabs, and the 20 executable tools stay compatible.
 3. **Memory and context, scoped.** Read tools for recent history/bookmarks/downloads in the current
    profile, plus an explicit, inspectable memory store. This is Atlas's clearest product advantage
    and we already persist most of the raw data.
@@ -122,5 +124,5 @@ away for parity.
 5. **Reach.** A Linux X11 host is the tractable first port; Windows follows with sandbox/helper
    packaging.
 
-The one-line version: **the leaders are shipping an agent that can see, remember, ask and act; we
-have shipped the boundary that makes acting safe, but not the acting.**
+The one-line version: **the leaders ship an agent that can see, remember, ask and act; we now ship
+bounded acting and per-action approval, but not memory, chat or reach.**

@@ -3,7 +3,9 @@
 > **Authority update, 2026-11-14:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. Approved design specification. Scheduling and implementation status are maintained in the canonical plan; the saved mockup is not browser acceptance.
 
 **Approved:** 2026-11-11, by the user: “This is our goal, put it in the plans.”\
-**Status:** approved design direction; browser implementation pending.\
+**Status:** approved design direction; the Harbour shell is implemented on
+`feat/harbour-har1` (rail, context sidebar, chat/agent panel, settings, profiles),
+with space/folder organization and adaptive layouts still open.\
 **Implementation priority, 2026-11-14:** the user directed Rust, Rune and redesign implementation to proceed now. The [basic-browser checklist](basic-browser-validation.md) remains cutover/release acceptance, not a start prerequisite. Follow the canonical plan for the first Rune/Harbour page and technical dependencies; no gate pass is claimed.
 
 ## Reference and authority

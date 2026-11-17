@@ -1,7 +1,9 @@
 # Rust profile parity — identity, switcher and persistence
 
-Status: implemented on `main`; native acceptance pending its receipt.
-Owner: profile slice (person identity), Rust product.
+Status: implemented and accepted on `feat/harbour-har1`; packaged evidence is
+[profile-slice-validation.json](../spike/rune-cef/profile-slice-validation.json).
+Owner: profile slice (person identity), Rust product. Supporting design;
+[MASTER-PLAN.md](../MASTER-PLAN.md) owns scheduling.
 Supersedes: the disposable `--profiles` A/B preview harness.
 
 ## Why
