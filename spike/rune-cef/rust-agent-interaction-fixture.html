@@ -14,6 +14,18 @@
 <h1>Rust agent interaction</h1>
 <p id="marker">INTERACTION_PAGE_MARKER</p>
 <label>Agent field <input id="agent-field" name="agent-value" value="original"></label>
+<label>Key target <input id="key-target" value=""></label>
+<label>Agent select <select id="agent-select">
+  <option value="one">First</option>
+  <option value="two">Second</option>
+  <option value="dup">Duplicate</option>
+  <option value="dup">Duplicate again</option>
+  <option value="off" disabled>Disabled option</option>
+  <option value="grouped">Grouped</option>
+</select></label>
+<label>Disabled select <select id="disabled-select" disabled><option value="x">X</option></select></label>
+<p id="select-status">Select waiting</p>
+<p id="key-status">Key waiting</p>
 <button id="agent-click" type="button">Agent click</button>
 <button id="replace-field" type="button">Replace field</button>
 <p id="input-status">Input waiting</p>
@@ -25,6 +37,7 @@
 <label>Native picker <input id="native-picker" type="file"></label>
 <label>Password field <input id="password-field" type="password" value="PASSWORD_VALUE_MUST_NOT_APPEAR"></label>
 <div class="cover"><button id="covered" type="button">Covered button</button><span aria-hidden="true">Overlay</span></div>
+<div style="height: 1600px" aria-hidden="true"></div>
 <button id="offscreen" type="button">Offscreen button</button>
 <p hidden>HIDDEN_TEXT_MUST_NOT_APPEAR</p>
 <script>
@@ -43,6 +56,15 @@
     added.type = 'button';
     added.textContent = 'Added control ' + clicks;
     document.getElementById('added-controls').append(added);
+  });
+  const select = document.getElementById('agent-select');
+  select.addEventListener('change', event => {
+    document.getElementById('select-status').textContent =
+      'Select: ' + select.value + '; label: ' + select.options[select.selectedIndex].label + '; trusted: ' + event.isTrusted;
+  });
+  document.getElementById('key-target').addEventListener('keydown', event => {
+    document.getElementById('key-status').textContent =
+      'Key: ' + event.key + '; shift: ' + event.shiftKey + '; trusted: ' + event.isTrusted;
   });
   document.getElementById('replace-field').addEventListener('click', () => {
     const oldField = document.getElementById('agent-field');

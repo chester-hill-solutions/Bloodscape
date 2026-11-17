@@ -11,6 +11,8 @@ use crate::runtime::{BrowserId, Rect};
 pub const MAX_ELEMENT_HANDLES: usize = 1_000;
 pub const MAX_SELECTOR_BYTES: usize = 8_192;
 pub const MAX_ACTION_TEXT_BYTES: usize = 32_768;
+pub const MAX_SELECTION_BYTES: usize = 4_096;
+pub const MAX_SCROLL_DELTA: f64 = 5_000.0;
 pub const DEFAULT_DOM_OUTLINE_NODES: usize = 400;
 pub const MAX_DOM_OUTLINE_NODES: usize = 2_000;
 pub const MAX_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -18,6 +20,9 @@ pub(super) const HANDLES_SENTINEL: &str = "__crab_element_handles__";
 pub(super) const BOX_SENTINEL: &str = "__crab_element_box__";
 pub(super) const DIFF_SENTINEL: &str = "__crab_page_diff__";
 pub(super) const DOM_OUTLINE_SENTINEL: &str = "__crab_distilled_dom__";
+pub(super) const SELECT_OPTION_SENTINEL: &str = "__crab_select_option__";
+pub(super) const SCROLL_SENTINEL: &str = "__crab_page_scroll__";
+pub(super) const FOCUS_SENTINEL: &str = "__crab_focus__";
 const MAX_REPORT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
@@ -101,10 +106,88 @@ pub struct DomOutlineResult {
     pub is_truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ScrollRequestId(pub u64);
+
+#[derive(Clone, Debug)]
+pub struct ScrollRequest {
+    pub browser: BrowserId,
+    pub expected_document_version: u64,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollPosition {
+    pub x: f64,
+    pub y: f64,
+    pub scroll_width: f64,
+    pub scroll_height: f64,
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollResult {
+    pub browser: BrowserId,
+    pub document_version: u64,
+    pub url: String,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub scroll: ScrollPosition,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScrollConsoleReport {
+    Point { x: f64, y: f64 },
+    Position(ScrollPosition),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SelectOptionTarget {
+    Handle(String),
+    Selector(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SelectOptionChoice {
+    Label(String),
+    Value(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectOptionReport {
+    pub status: String,
+    pub value: Option<String>,
+    pub label: Option<String>,
+    pub index: Option<usize>,
+    pub count: Option<usize>,
+    pub events: Vec<String>,
+    pub verified: bool,
+    pub reason: Option<String>,
+    pub is_truncated: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PageAction {
-    Click { handle: String, click_count: u8 },
-    Fill { handle: String, text: String },
+    Click {
+        handle: String,
+        click_count: u8,
+    },
+    Fill {
+        handle: String,
+        text: String,
+    },
+    PressKey {
+        handle: String,
+        key: String,
+        modifiers: u32,
+    },
+    SelectOption {
+        target: SelectOptionTarget,
+        choice: SelectOptionChoice,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +232,9 @@ pub struct PageActionResult {
     pub point_css: (f64, f64),
     pub click_count: u8,
     pub character_count: usize,
+    pub key: Option<String>,
+    pub modifiers: u32,
+    pub selection: Option<SelectOptionReport>,
     /// CEF accepted and completed the fixed input operation; this does not claim the page changed.
     pub delivered: bool,
     pub diff: Option<PageActionDiff>,
@@ -183,7 +269,59 @@ pub(crate) fn validate_action_request(request: &PageActionRequest) -> bool {
         PageAction::Fill { handle, text } => {
             valid_handle(handle) && text.len() <= MAX_ACTION_TEXT_BYTES && !text.contains('\0')
         }
+        PageAction::PressKey {
+            handle,
+            key,
+            modifiers,
+        } => valid_handle(handle) && *modifiers <= 0b1111 && valid_press_key(key),
+        PageAction::SelectOption { target, choice } => {
+            let target_valid = match target {
+                SelectOptionTarget::Handle(handle) => valid_handle(handle),
+                SelectOptionTarget::Selector(selector) => {
+                    !selector.trim().is_empty()
+                        && selector.len() <= MAX_SELECTOR_BYTES
+                        && !selector.chars().any(char::is_control)
+                }
+            };
+            let choice_valid = match choice {
+                SelectOptionChoice::Label(value) | SelectOptionChoice::Value(value) => {
+                    value.len() <= MAX_SELECTION_BYTES
+                }
+            };
+            target_valid && choice_valid
+        }
     }
+}
+
+pub(crate) fn validate_scroll_request(request: &ScrollRequest) -> bool {
+    request.timeout > Duration::ZERO
+        && request.timeout <= MAX_ACTION_TIMEOUT
+        && request.delta_x.is_finite()
+        && request.delta_y.is_finite()
+        && request.delta_x.abs() <= MAX_SCROLL_DELTA
+        && request.delta_y.abs() <= MAX_SCROLL_DELTA
+}
+
+fn valid_press_key(key: &str) -> bool {
+    matches!(
+        key,
+        "Enter"
+            | "Tab"
+            | "Escape"
+            | "Backspace"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+    ) || (key.chars().count() == 1
+        && key
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii() && (' '..='~').contains(&ch)))
 }
 
 fn valid_handle(handle: &str) -> bool {
@@ -287,6 +425,26 @@ pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
     )
 }
 
+pub(crate) fn focus_handle_script(nonce: &str, handle: &str) -> String {
+    let handle = serde_json::to_string(handle).expect("handle serialization is infallible");
+    format!(
+        r#"(function(){{try{{var doc=document,w=window,reg=w.__crabRustHandles,wanted={handle};
+          function report(slot){{console.log('{FOCUS_SENTINEL}{nonce}:'+JSON.stringify(slot));}}
+          if(!reg||reg.doc!==doc){{report({{found:false}});return;}}
+          var el=reg.byHandle.get(wanted);if(!el||!el.isConnected||el.ownerDocument!==doc){{report({{found:false}});return;}}
+          try{{el.focus({{preventScroll:true}});}}catch(e){{}}
+          report({{found:true,focused:doc.activeElement===el}});
+        }}catch(e){{}}}})();"#,
+        handle = handle,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn parse_focus_report(message: &str, nonce: &str) -> Option<bool> {
+    let prefix = format!("{FOCUS_SENTINEL}{nonce}:");
+    parse_json_report(message, &prefix).and_then(|value| value.get("focused")?.as_bool())
+}
+
 pub(crate) fn dom_outline_script(nonce: &str, max_nodes: usize) -> String {
     format!(
         r#"(function(){{
@@ -387,6 +545,113 @@ pub(crate) fn action_snapshot_script(nonce: &str) -> String {
             out.push({{handle:handle(el),role:String(role).slice(0,80),name:name}});
           }}
           console.log('{DIFF_SENTINEL}{nonce}:'+JSON.stringify({{url:String(location.href),title:String(doc.title||''),elements:out,is_truncated:truncated}}));
+        }}catch(e){{}}}})();"#,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn select_option_script(
+    nonce: &str,
+    target: &SelectOptionTarget,
+    choice: &SelectOptionChoice,
+) -> String {
+    let locate = match target {
+        SelectOptionTarget::Selector(selector) => {
+            let selector = serde_json::to_string(selector).expect("selector JSON serializes");
+            format!(
+                "var matches=doc.querySelectorAll({selector}); if(matches.length!==1){{report({{status:matches.length?'ambiguous_element':'no_such_element',count:matches.length}});return;}} var el=matches[0];"
+            )
+        }
+        SelectOptionTarget::Handle(handle) => {
+            let handle = serde_json::to_string(handle).expect("handle JSON serializes");
+            format!(
+                "var reg=w.__crabRustHandles, el=reg&&reg.doc===doc?reg.byHandle.get({handle}):null; if(!el||!el.isConnected||el.ownerDocument!==doc){{report({{status:'no_such_element'}});return;}}"
+            )
+        }
+    };
+    let (wanted, by_label) = match choice {
+        SelectOptionChoice::Label(label) => (
+            serde_json::to_string(label).expect("label JSON serializes"),
+            "true",
+        ),
+        SelectOptionChoice::Value(value) => (
+            serde_json::to_string(value).expect("value JSON serializes"),
+            "false",
+        ),
+    };
+    format!(
+        r#"(function(){{
+          function report(slot) {{
+            slot.events=slot.events||[]; slot.verified=!!slot.verified;
+            slot.is_truncated=!!slot.is_truncated;
+            ['value','label'].forEach(function(key) {{
+              if(slot[key]===undefined||slot[key]===null)return;
+              var chars=Array.from(String(slot[key]));
+              if(chars.length>1024){{slot.is_truncated=true;slot[key]=chars.slice(0,1024).join('');}}
+            }});
+            console.log('{SELECT_OPTION_SENTINEL}{nonce}:'+JSON.stringify(slot));
+          }}
+          try {{
+            var doc=document,w=window;
+            {locate}
+            if(String(el.tagName).toLowerCase()!=='select'){{report({{status:'refused',reason:'not a native select'}});return;}}
+            if(el.disabled||(el.matches&&el.matches(':disabled'))){{report({{status:'refused',reason:'select is disabled'}});return;}}
+            var normalize=function(s){{return String(s).replace(/\s+/g,' ').trim();}};
+            var wanted={wanted},byLabel={by_label};
+            if(byLabel)wanted=normalize(wanted);
+            var matches=[];
+            for(var i=0;i<el.options.length;i++){{
+              var option=el.options[i];
+              if((byLabel?normalize(option.label):String(option.value))===wanted)matches.push({{option:option,index:i}});
+            }}
+            if(matches.length!==1){{report({{status:matches.length?'ambiguous_option':'no_such_option',count:matches.length}});return;}}
+            var target=matches[0],option=target.option,group=option.parentElement;
+            if(option.disabled||(group&&String(group.tagName).toLowerCase()==='optgroup'&&group.disabled)){{
+              report({{status:'refused',reason:'option or option group is disabled'}});return;
+            }}
+            var slot={{status:'selected',value:String(option.value),label:normalize(option.label),index:target.index,events:[]}};
+            for(var j=0;j<el.options.length;j++)el.options[j].selected=j===target.index;
+            el.dispatchEvent(new Event('input',{{bubbles:true,composed:true}}));slot.events.push('input');
+            el.dispatchEvent(new Event('change',{{bubbles:true,composed:true}}));slot.events.push('change');
+            var selected=Array.prototype.filter.call(el.options,function(o){{return o.selected;}});
+            slot.verified=el.isConnected!==false&&selected.length===1&&selected[0]===option;
+            if(!slot.verified)slot.reason='the page changed the selection after input/change';
+            report(slot);
+          }}catch(e){{report({{status:'refused',reason:'invalid selector or select operation failed'}});}}
+        }})();"#,
+        nonce = nonce,
+        locate = locate,
+        wanted = wanted,
+        by_label = by_label,
+    )
+}
+
+pub(crate) fn scroll_point_script(nonce: &str) -> String {
+    format!(
+        r#"(function(){{try{{
+          var doc=document,root=doc.documentElement,width=root?root.clientWidth:0,height=root?root.clientHeight:0;
+          if(!(width>0))width=innerWidth||0;if(!(height>0))height=innerHeight||0;
+          var x=width/2,y=height/2,active=doc.activeElement;
+          if(active&&active!==doc.body&&active!==root){{
+            var r=active.getBoundingClientRect();
+            if(r.width>0&&r.height>0){{x=Math.min(Math.max(r.left+r.width/2,0),Math.max(0,width-1));y=Math.min(Math.max(r.top+r.height/2,0),Math.max(0,height-1));}}
+          }}
+          console.log('{SCROLL_SENTINEL}{nonce}:'+JSON.stringify({{kind:'point',x:x,y:y}}));
+        }}catch(e){{}}}})();"#,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn scroll_position_script(nonce: &str) -> String {
+    format!(
+        r#"(function(){{try{{
+          var doc=document,root=doc.documentElement,width=root?root.clientWidth:0,height=root?root.clientHeight:0;
+          if(!(width>0))width=innerWidth||0;if(!(height>0))height=innerHeight||0;
+          console.log('{SCROLL_SENTINEL}{nonce}:'+JSON.stringify({{
+            kind:'position',x:Number(window.scrollX||window.pageXOffset||0),y:Number(window.scrollY||window.pageYOffset||0),
+            scroll_width:root?Number(root.scrollWidth||0):0,scroll_height:root?Number(root.scrollHeight||0):0,
+            viewport_width:width,viewport_height:height
+          }}));
         }}catch(e){{}}}})();"#,
         nonce = nonce,
     )
@@ -514,6 +779,60 @@ pub(crate) fn parse_dom_outline_report(
         node_count,
         is_truncated: value.get("is_truncated")?.as_bool()?,
     })
+}
+
+pub(crate) fn parse_select_option_report(message: &str, nonce: &str) -> Option<SelectOptionReport> {
+    let prefix = format!("{SELECT_OPTION_SENTINEL}{nonce}:");
+    let value = parse_json_report(message, &prefix)?;
+    let events = value
+        .get("events")?
+        .as_array()?
+        .iter()
+        .map(serde_json::Value::as_str)
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    Some(SelectOptionReport {
+        status: value.get("status")?.as_str()?.to_owned(),
+        value: dom_outline_optional_string(&value, "value")?,
+        label: dom_outline_optional_string(&value, "label")?,
+        index: value
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize),
+        count: value
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize),
+        events,
+        verified: value.get("verified")?.as_bool()?,
+        reason: dom_outline_optional_string(&value, "reason")?,
+        is_truncated: value
+            .get("is_truncated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+pub(crate) fn parse_scroll_report(message: &str, nonce: &str) -> Option<ScrollConsoleReport> {
+    let prefix = format!("{SCROLL_SENTINEL}{nonce}:");
+    let value = parse_json_report(message, &prefix)?;
+    match value.get("kind")?.as_str()? {
+        "point" => Some(ScrollConsoleReport::Point {
+            x: value.get("x")?.as_f64()?,
+            y: value.get("y")?.as_f64()?,
+        }),
+        "position" => Some(ScrollConsoleReport::Position(ScrollPosition {
+            x: value.get("x")?.as_f64()?,
+            y: value.get("y")?.as_f64()?,
+            scroll_width: value.get("scroll_width")?.as_f64()?,
+            scroll_height: value.get("scroll_height")?.as_f64()?,
+            viewport_width: value.get("viewport_width")?.as_f64()?,
+            viewport_height: value.get("viewport_height")?.as_f64()?,
+        })),
+        _ => None,
+    }
 }
 
 fn dom_outline_optional_string(value: &serde_json::Value, key: &str) -> Option<Option<String>> {

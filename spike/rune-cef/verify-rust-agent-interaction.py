@@ -56,12 +56,12 @@ def main():
         clients.append(second)
         _, caps = first.success('capabilities')
         assert caps['capabilities'] == ['act:page', 'act:tabs(own)', 'read:page', 'read:sidebar'], caps
-        assert caps['tool_count'] == 15, caps
+        assert caps['tool_count'] == 18, caps
         tools = first.call('tools/list', {})['tools']
         expected = (Path(__file__).resolve().parents[2] / 'rust/crab-protocol/tests/fixtures/tool-name-contract.txt').read_text().splitlines()
         assert sorted(t['name'] for t in tools) == sorted(expected)
         assert 'get_dom_outline' in {tool['name'] for tool in tools}
-        checks.append('explicit interaction grant; 15 executable tools; unchanged 69 descriptors')
+        checks.append('explicit interaction grant; 18 executable tools; unchanged 69 descriptors')
         _, initial = first.success('get_active_context')
         mixed, peer = JOURNEY.verify_mixed_profiles(first, initial)
         for verb, extra in (('get_element_handles', {}), ('click', {'handle': 'eh_missing'}),
@@ -177,6 +177,67 @@ def main():
         text_contains('Clicked: 2; trusted: true')
         assert envelope.get('change') is not None
         checks.append('trusted click, actual DOM feedback and bounded default/full change evidence')
+
+        select = handle('#agent-select')
+        envelope, payload = first.success(
+            'select_option', {'tab_id': tab, 'handle': select, 'label': 'Second'}
+        )
+        assert envelope['outcome']['delivered'] is True, envelope
+        assert payload['selection']['value'] == 'two', payload
+        assert payload['selection']['label'] == 'Second', payload
+        assert payload['selection']['verified'] is True, payload
+        text_contains('Select: two; label: Second; trusted: false')
+        envelope, payload = first.success(
+            'select_option',
+            {'tab_id': tab, 'selector': '#agent-select', 'value': 'one', 'diff': 'none'},
+        )
+        assert payload['selection']['value'] == 'one', payload
+        assert envelope.get('change') is None, envelope
+        text_contains('Select: one; label: First; trusted: false')
+        answer = first.tool(
+            'select_option', {'tab_id': tab, 'selector': '#agent-select', 'value': 'dup'}
+        )
+        assert answer.get('isError') is True and answer['structuredContent']['code'] == 'not_actionable', answer
+        disabled_select = handle('#disabled-select')
+        answer = first.tool(
+            'select_option', {'tab_id': tab, 'handle': disabled_select, 'label': 'X'}
+        )
+        assert answer.get('isError') is True and answer['structuredContent']['code'] == 'not_actionable', answer
+        checks.append('programmatic select by handle and selector, trusted change events, duplicate/disabled refusals')
+
+        key_target = handle('#key-target')
+        envelope, payload = first.success(
+            'press_key',
+            {'tab_id': tab, 'handle': key_target, 'key': 'a', 'modifiers': 'shift', 'diff': 'none'},
+        )
+        assert payload['key'] == 'a' and payload['modifiers'] == 8, payload
+        assert envelope['outcome']['delivered'] is True, envelope
+        text_contains('Key: A; shift: true; trusted: true')
+        key_target = handle('#key-target')
+        first.success(
+            'press_key', {'tab_id': tab, 'handle': key_target, 'key': 'Space', 'diff': 'none'}
+        )
+        text_contains('Key: ; shift: false; trusted: true')
+        covered = handle('#covered')
+        answer = first.tool('press_key', {'tab_id': tab, 'handle': covered, 'key': 'Enter'})
+        assert answer.get('isError') is True and answer['structuredContent']['code'] in {
+            'not_actionable', 'not_editable'
+        }, answer
+        checks.append('focus-based trusted key delivery with modifiers and covered-target refusal')
+
+        _, zero_scroll = first.success('scroll', {'tab_id': tab, 'delta_y': 0})
+        assert zero_scroll['scroll']['y'] == 0, zero_scroll
+        envelope, moved = first.success('scroll', {'tab_id': tab, 'delta_y': 600})
+        assert moved['delta']['y'] == 600, moved
+        assert moved['scroll']['y'] > 0, moved
+        assert envelope['outcome']['delivered'] is True, envelope
+        _, back = first.success('scroll', {'tab_id': tab, 'delta_y': -600})
+        assert back['scroll']['y'] < moved['scroll']['y'], back
+        _, clamped = first.success('scroll', {'tab_id': tab, 'delta_y': 5001})
+        assert clamped['delta']['y'] == 5000, clamped
+        _, restored = first.success('scroll', {'tab_id': tab, 'delta_y': -5000})
+        assert restored['scroll']['y'] == 0, restored
+        checks.append('bounded wheel scroll reports post-scroll offsets and clamps deltas to the contract bound')
 
         # Every refusal must precede effects; a reported delivery is never treated as site success.
         for selector, verb, allowed in (

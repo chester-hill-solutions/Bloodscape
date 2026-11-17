@@ -36,3 +36,7 @@ hillclimb/scores/
 # Python bytecode from spike/tools.
 __pycache__/
 *.pyc
+
+# Local agent workspace surfaces (see the workspace skill)
+/.board/
+/.repl/

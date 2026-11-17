@@ -1,17 +1,19 @@
 //! Connection-owned background tab effects and nonblocking renderer/navigation work.
 use super::*;
 use crab_agent::{
-    interaction::{DiffMode, InteractionRequest},
+    interaction::{DiffMode, InteractionRequest, SelectionChoice, SelectionTarget},
     journey::{self, JourneyRequest, NavigationObservation, TabOwnership, ValidatedPageText},
     provider::{BrowserProvider, ProviderCall, ProviderError, ProviderResult, ProviderStart},
     reads::{self, ReadContext},
 };
 use crab_cef::{
-    page_interaction::{DomOutlineRequest, DomOutlineRequestId},
+    page_interaction::{
+        DomOutlineRequest, DomOutlineRequestId, SelectOptionChoice, SelectOptionTarget,
+    },
     page_text::{PageTextRequest, PageTextRequestId, PageTextStatus},
     runtime::{
         CefError, ElementHandlesRequest, ElementHandlesRequestId, PageAction, PageActionDiff,
-        PageActionRefusal, PageActionRequest, PageActionRequestId,
+        PageActionRefusal, PageActionRequest, PageActionRequestId, ScrollRequest, ScrollRequestId,
     },
 };
 use crab_protocol::{
@@ -52,6 +54,9 @@ const INTERACTION_TOOLS: &[&str] = &[
     "get_element_handles",
     "click",
     "fill",
+    "scroll",
+    "select_option",
+    "press_key",
 ];
 
 #[derive(Default)]
@@ -101,6 +106,12 @@ enum Pending {
         document_version: u64,
         tool: String,
     },
+    Scroll {
+        item: SidebarItemID,
+        browser: BrowserId,
+        native: ScrollRequestId,
+        document_version: u64,
+    },
 }
 pub(super) struct JourneyProvider<'a> {
     pub state: &'a mut State,
@@ -116,6 +127,10 @@ fn native_error(e: CefError) -> ProviderError {
         CefError::PageTextTimedOut(_) => "timed_out",
         CefError::PageDocumentChanged(_) => "document_changed",
         CefError::PageActionDocumentChanged(_) => "document_changed",
+        CefError::PageScrollDocumentChanged(_) => "document_changed",
+        CefError::PageScrollTimedOut(_) => "timed_out",
+        CefError::InvalidPageScrollRequest => "out_of_range",
+        CefError::UnknownPageScroll(_) => "no_such_tab",
         CefError::InvalidElementSelector(_) => "invalid_selector",
         CefError::PageBrowserClosed(_) => "no_such_tab",
         CefError::PageActionNoSuchHandle(_) => "no_such_handle",
@@ -245,6 +260,9 @@ impl JourneyProvider<'_> {
             }
             Pending::PageAction { native, .. } => {
                 let _ = runtime.cancel_page_action(*native);
+            }
+            Pending::Scroll { native, .. } => {
+                let _ = runtime.cancel_page_scroll(*native);
             }
             Pending::Navigation { .. } => {}
         }
@@ -592,23 +610,119 @@ impl JourneyProvider<'_> {
                 handle,
                 click_count,
                 diff,
-            } => self.begin_page_action(call, tab_id, handle, None, click_count, diff),
+            } => self.begin_page_action(
+                call,
+                tab_id,
+                "click",
+                PageAction::Click {
+                    handle,
+                    click_count,
+                },
+                diff,
+            ),
             InteractionRequest::Fill {
                 tab_id,
                 handle,
                 text,
                 diff,
-            } => self.begin_page_action(call, tab_id, handle, Some(text), 1, diff),
+            } => self.begin_page_action(
+                call,
+                tab_id,
+                "fill",
+                PageAction::Fill { handle, text },
+                diff,
+            ),
+            InteractionRequest::PressKey {
+                tab_id,
+                handle,
+                key,
+                modifiers,
+                diff,
+            } => self.begin_page_action(
+                call,
+                tab_id,
+                "press_key",
+                PageAction::PressKey {
+                    handle,
+                    key,
+                    modifiers,
+                },
+                diff,
+            ),
+            InteractionRequest::SelectOption {
+                tab_id,
+                target,
+                choice,
+                diff,
+            } => self.begin_page_action(
+                call,
+                tab_id,
+                "select_option",
+                PageAction::SelectOption {
+                    target: match target {
+                        SelectionTarget::Handle(handle) => SelectOptionTarget::Handle(handle),
+                        SelectionTarget::Selector(selector) => {
+                            SelectOptionTarget::Selector(selector)
+                        }
+                    },
+                    choice: match choice {
+                        SelectionChoice::Label(label) => SelectOptionChoice::Label(label),
+                        SelectionChoice::Value(value) => SelectOptionChoice::Value(value),
+                    },
+                },
+                diff,
+            ),
+            InteractionRequest::Scroll {
+                tab_id,
+                delta_x,
+                delta_y,
+            } => self.begin_scroll(call, tab_id, delta_x, delta_y),
         }
+    }
+
+    fn begin_scroll(
+        &mut self,
+        call: &ProviderCall,
+        tab_id: String,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<ProviderStart, ProviderError> {
+        let (item, browser) = self.owned(call, &tab_id, true)?;
+        if !call.grant.capabilities.contains(&Capability::ActPage) {
+            return Err(failed("denied", "Missing act:page."));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let snapshot = self.snapshot(browser)?;
+        let native = self
+            .state
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+            .begin_page_scroll(ScrollRequest {
+                browser,
+                expected_document_version: snapshot.document_version,
+                delta_x,
+                delta_y,
+                timeout: Duration::from_secs(5),
+            })
+            .map_err(native_error)?;
+        Ok(self.ticket(Pending::Scroll {
+            item,
+            browser,
+            native,
+            document_version: snapshot.document_version,
+        }))
     }
 
     fn begin_page_action(
         &mut self,
         call: &ProviderCall,
         tab_id: String,
-        handle: String,
-        fill_text: Option<String>,
-        click_count: u8,
+        tool: &'static str,
+        action: PageAction,
         diff: DiffMode,
     ) -> Result<ProviderStart, ProviderError> {
         let (item, browser) = self.owned(call, &tab_id, true)?;
@@ -619,14 +733,6 @@ impl JourneyProvider<'_> {
             return Err(error);
         }
         let snapshot = self.snapshot(browser)?;
-        let tool = if fill_text.is_some() { "fill" } else { "click" };
-        let action = match fill_text {
-            Some(text) => PageAction::Fill { handle, text },
-            None => PageAction::Click {
-                handle,
-                click_count,
-            },
-        };
         let native = self
             .state
             .engine
@@ -695,7 +801,10 @@ impl BrowserProvider for JourneyProvider<'_> {
                 .map_err(|e| failed(e.code(), e.to_string())),
             );
         }
-        if matches!(call.tool.as_str(), "get_element_handles" | "click" | "fill") {
+        if matches!(
+            call.tool.as_str(),
+            "get_element_handles" | "click" | "fill" | "scroll" | "select_option" | "press_key"
+        ) {
             return match InteractionRequest::parse(&call.tool, &call.arguments)
                 .map_err(contract_error)
                 .and_then(|request| self.begin_interaction(call, request))
@@ -719,7 +828,8 @@ impl BrowserProvider for JourneyProvider<'_> {
             | Pending::Text { item, browser, .. }
             | Pending::DomOutline { item, browser, .. }
             | Pending::ElementHandles { item, browser, .. }
-            | Pending::PageAction { item, browser, .. } => (item.clone(), *browser),
+            | Pending::PageAction { item, browser, .. }
+            | Pending::Scroll { item, browser, .. } => (item.clone(), *browser),
         };
         if let Err(error) = self.pending_target(call, &item, browser) {
             self.cancel_native(&pending);
@@ -1043,6 +1153,78 @@ impl BrowserProvider for JourneyProvider<'_> {
                     }
                 }
             }
+            Pending::Scroll {
+                native,
+                document_version,
+                ..
+            } => {
+                let result = self
+                    .state
+                    .engine
+                    .borrow_mut()
+                    .as_mut()
+                    .ok_or(CefError::NotInitialized)
+                    .and_then(|runtime| runtime.poll_page_scroll(native));
+                match result {
+                    Ok(None) => {
+                        self.state.journey.pending.insert(
+                            ticket,
+                            Pending::Scroll {
+                                item,
+                                browser,
+                                native,
+                                document_version,
+                            },
+                        );
+                        None
+                    }
+                    Err(error) => Some(Err(native_error(error))),
+                    Ok(Some(result)) => {
+                        if result.browser != browser || result.document_version != document_version
+                        {
+                            return Some(Err(failed(
+                                "outcome_unknown",
+                                "The scroll completed against a different document. Inspect the tab before retrying.",
+                            )));
+                        }
+                        if let Err(error) = self.pending_target(call, &item, browser) {
+                            return Some(Err(failed(
+                                "outcome_unknown",
+                                format!(
+                                    "The scroll may have completed, but tab authority changed: {}",
+                                    error.message
+                                ),
+                            )));
+                        }
+                        Some(Ok(page_content_result(
+                            "scroll",
+                            json!({
+                                "tab_id": item.as_str(),
+                                "url": result.url,
+                                "document_version": result.document_version,
+                                "delta": { "x": result.delta_x, "y": result.delta_y },
+                                "scroll": {
+                                    "x": result.scroll.x,
+                                    "y": result.scroll.y,
+                                    "scroll_width": result.scroll.scroll_width,
+                                    "scroll_height": result.scroll.scroll_height,
+                                    "viewport_width": result.scroll.viewport_width,
+                                    "viewport_height": result.scroll.viewport_height,
+                                },
+                                "delivered": true,
+                            }),
+                            "Reports the wheel event delivery and the top document's scroll offsets afterwards; it does not claim an inner scroller moved.",
+                            None,
+                            Some(ToolCallOutcome {
+                                delivered: true,
+                                changed: false,
+                                verified: Verification::None,
+                                evidence: "native_input_delivered".into(),
+                            }),
+                        )))
+                    }
+                }
+            }
             Pending::PageAction {
                 native,
                 document_version,
@@ -1143,6 +1325,18 @@ impl BrowserProvider for JourneyProvider<'_> {
                                 "click_count": result.click_count,
                                 "characters": result.character_count,
                                 "character_count": result.character_count,
+                                "key": result.key,
+                                "modifiers": result.modifiers,
+                                "selection": result.selection.as_ref().map(|selection| json!({
+                                    "value": selection.value,
+                                    "label": selection.label,
+                                    "index": selection.index,
+                                    "count": selection.count,
+                                    "events": selection.events,
+                                    "verified": selection.verified,
+                                    "reason": selection.reason,
+                                    "is_truncated": selection.is_truncated,
+                                })),
                                 "delivered": result.delivered,
                             }),
                             "Reports native input delivery only; it does not claim the website accepted or saved the change.",
@@ -1285,7 +1479,7 @@ mod mixed_profile_tests {
         assert_eq!(provider.implemented_tools(), INTERACTION_TOOLS);
         assert!(INTERACTION_TOOLS.starts_with(TOOLS));
         assert!(INTERACTION_TOOLS.contains(&"get_dom_outline"));
-        assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 3);
+        assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 6);
     }
 
     #[test]

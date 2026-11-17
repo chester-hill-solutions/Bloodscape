@@ -19,7 +19,7 @@ use crate::cef150;
 pub use crate::page_interaction::{
     ElementHandle, ElementHandlesRequest, ElementHandlesRequestId, ElementHandlesResult,
     PageAction, PageActionDiff, PageActionDiffEntry, PageActionRequest, PageActionRequestId,
-    PageActionResult,
+    PageActionResult, ScrollRequest, ScrollRequestId, ScrollResult,
 };
 use crate::page_text;
 pub use crate::page_text::{PageTextRequest, PageTextRequestId, PageTextResult, PageTextStatus};
@@ -604,6 +604,12 @@ pub enum CefError {
     PageActionBusy(BrowserId),
     /// The handle named by a page action does not exist in the current document.
     PageActionNoSuchHandle(PageActionRequestId),
+    InvalidPageScrollRequest,
+    UnknownPageScroll(ScrollRequestId),
+    PageScrollTimedOut(ScrollRequestId),
+    PageScrollCancelled(ScrollRequestId),
+    PageScrollDocumentChanged(ScrollRequestId),
+    MalformedPageScrollReport(ScrollRequestId),
     UnknownPageTextRequest(PageTextRequestId),
     PageTextTimedOut(PageTextRequestId),
     PageDocumentChanged(PageTextRequestId),
@@ -769,6 +775,22 @@ impl std::fmt::Display for CefError {
                     id.0
                 )
             }
+            Self::InvalidPageScrollRequest => {
+                f.write_str("page scroll request is outside its bounds")
+            }
+            Self::UnknownPageScroll(id) => write!(f, "unknown page scroll request {}", id.0),
+            Self::PageScrollTimedOut(id) => write!(f, "page scroll request {} timed out", id.0),
+            Self::PageScrollCancelled(id) => {
+                write!(f, "page scroll request {} was cancelled", id.0)
+            }
+            Self::PageScrollDocumentChanged(id) => {
+                write!(f, "page document changed during scroll request {}", id.0)
+            }
+            Self::MalformedPageScrollReport(id) => write!(
+                f,
+                "page scroll report {} was malformed or exceeded its bound",
+                id.0
+            ),
             Self::UnknownPageTextRequest(id) => write!(f, "unknown page text request {}", id.0),
             Self::PageTextTimedOut(id) => write!(f, "page text request {} timed out", id.0),
             Self::PageDocumentChanged(id) => {
@@ -5402,6 +5424,34 @@ impl CefRuntime {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
         runtime_interaction::cancel_action(core, id)
+    }
+
+    /// Start one bounded wheel scroll in an owned tab.
+    pub fn begin_page_scroll(
+        &mut self,
+        request: ScrollRequest,
+    ) -> Result<ScrollRequestId, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::begin_scroll(core, request)
+    }
+
+    /// Return a completed scroll, or `None` while CEF/renderer is working.
+    pub fn poll_page_scroll(
+        &mut self,
+        id: ScrollRequestId,
+    ) -> Result<Option<ScrollResult>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::expire(&core.shared, Instant::now());
+        runtime_interaction::poll_scroll(core, id)
+    }
+
+    /// Cancel one pending scroll. A late renderer report is ignored.
+    pub fn cancel_page_scroll(&mut self, id: ScrollRequestId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::cancel_scroll(core, id)
     }
 
     pub fn start_find(

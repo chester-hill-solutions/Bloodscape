@@ -11,6 +11,7 @@ const DEFAULT_ELEMENT_HANDLES: usize = 200;
 const MAX_ELEMENT_HANDLES: usize = 1_000;
 const MAX_SELECTOR_BYTES: usize = 8 * 1024;
 const MAX_FILL_BYTES: usize = 32_768;
+const MAX_SELECTION_BYTES: usize = 4_096;
 
 /// Explicitly broader than `own_tab_grant`; existing journey sessions remain unchanged.
 pub fn interaction_grant(profile_id: EngineProfileId, transport: Transport) -> SessionGrant {
@@ -19,8 +20,8 @@ pub fn interaction_grant(profile_id: EngineProfileId, transport: Transport) -> S
     grant
 }
 
-/// Element read and two actions, matching the existing catalog names and wire fields.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Element reads and bounded page actions, matching the existing catalog names and wire fields.
+#[derive(Clone, Debug, PartialEq)]
 pub enum InteractionRequest {
     ElementHandles {
         tab_id: String,
@@ -40,6 +41,36 @@ pub enum InteractionRequest {
         text: String,
         diff: DiffMode,
     },
+    Scroll {
+        tab_id: String,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    SelectOption {
+        tab_id: String,
+        target: SelectionTarget,
+        choice: SelectionChoice,
+        diff: DiffMode,
+    },
+    PressKey {
+        tab_id: String,
+        handle: String,
+        key: String,
+        modifiers: u32,
+        diff: DiffMode,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SelectionTarget {
+    Handle(String),
+    Selector(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SelectionChoice {
+    Label(String),
+    Value(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,12 +171,215 @@ impl InteractionRequest {
                     diff,
                 })
             }
+            "scroll" => {
+                let tab_id = required_string(args, "tab_id")?;
+                validate_id("tab_id", &tab_id, &["si_", "tb_"])?;
+                Ok(Self::Scroll {
+                    tab_id,
+                    delta_x: bounded_delta(args, "delta_x")?,
+                    delta_y: bounded_delta(args, "delta_y")?,
+                })
+            }
+            "select_option" => {
+                let tab_id = required_string(args, "tab_id")?;
+                validate_id("tab_id", &tab_id, &["si_", "tb_"])?;
+                let targets = ["handle", "selector"]
+                    .into_iter()
+                    .filter(|key| args.contains_key(*key))
+                    .collect::<Vec<_>>();
+                let choices = ["label", "value"]
+                    .into_iter()
+                    .filter(|key| args.contains_key(*key))
+                    .collect::<Vec<_>>();
+                if targets.len() != 1 || choices.len() != 1 {
+                    return Err(JourneyError::UnknownValue {
+                        field: "selection".into(),
+                        value: "supply one handle or selector and one label or value".into(),
+                    });
+                }
+                let target = match targets[0] {
+                    "handle" => {
+                        let handle = required_string(args, "handle")?;
+                        validate_id("handle", &handle, &["eh_"])?;
+                        SelectionTarget::Handle(handle)
+                    }
+                    "selector" => {
+                        let selector = required_string(args, "selector")?;
+                        if selector.len() > MAX_SELECTOR_BYTES {
+                            return Err(JourneyError::OutOfRange {
+                                field: "selector".into(),
+                                value: selector.len().to_string(),
+                                min: 0,
+                                max: MAX_SELECTOR_BYTES as u64,
+                            });
+                        }
+                        SelectionTarget::Selector(selector)
+                    }
+                    _ => unreachable!(),
+                };
+                let choice = match choices[0] {
+                    "label" => SelectionChoice::Label(selection_choice(args, "label")?),
+                    "value" => SelectionChoice::Value(selection_choice(args, "value")?),
+                    _ => unreachable!(),
+                };
+                if let Some(frame_id) = optional_string(args, "frame_id")? {
+                    return Err(JourneyError::Unavailable {
+                        field: "frame_id".into(),
+                        reason: format!(
+                            "frame {frame_id} is not supported; select_option addresses the top document only"
+                        ),
+                    });
+                }
+                Ok(Self::SelectOption {
+                    tab_id,
+                    target,
+                    choice,
+                    diff: parse_diff(args)?,
+                })
+            }
+            "press_key" => {
+                let tab_id = required_string(args, "tab_id")?;
+                validate_id("tab_id", &tab_id, &["si_", "tb_"])?;
+                let handle = required_string(args, "handle")?;
+                validate_id("handle", &handle, &["eh_"])?;
+                Ok(Self::PressKey {
+                    tab_id,
+                    handle,
+                    key: parse_key(args)?,
+                    modifiers: parse_modifiers(args)?,
+                    diff: parse_diff(args)?,
+                })
+            }
             _ => Err(JourneyError::Unavailable {
                 field: "tool".into(),
                 reason: format!("{tool} is outside the page-interaction slice"),
             }),
         }
     }
+}
+
+fn selection_choice(
+    args: &Map<String, Value>,
+    field: &'static str,
+) -> Result<String, JourneyError> {
+    let Some(Value::String(value)) = args.get(field) else {
+        return Err(match args.get(field) {
+            None => JourneyError::Missing(field),
+            _ => JourneyError::UnknownValue {
+                field: field.into(),
+                value: "expected string".into(),
+            },
+        });
+    };
+    if value.len() > MAX_SELECTION_BYTES {
+        return Err(JourneyError::OutOfRange {
+            field: field.into(),
+            value: value.len().to_string(),
+            min: 0,
+            max: MAX_SELECTION_BYTES as u64,
+        });
+    }
+    Ok(value.clone())
+}
+
+fn bounded_delta(args: &Map<String, Value>, field: &'static str) -> Result<f64, JourneyError> {
+    let Some(value) = args.get(field) else {
+        return Ok(0.0);
+    };
+    let Some(value) = value.as_f64().filter(|value| value.is_finite()) else {
+        return Err(JourneyError::UnknownValue {
+            field: field.into(),
+            value: "expected finite number".into(),
+        });
+    };
+    Ok(value.clamp(-5_000.0, 5_000.0))
+}
+
+fn parse_key(args: &Map<String, Value>) -> Result<String, JourneyError> {
+    let Some(Value::String(raw)) = args.get("key") else {
+        return Err(match args.get("key") {
+            None => JourneyError::Missing("key"),
+            _ => JourneyError::UnknownValue {
+                field: "key".into(),
+                value: "expected string".into(),
+            },
+        });
+    };
+    let key = if raw == " " {
+        " ".to_owned()
+    } else {
+        let key = raw.trim();
+        if key == "Space" {
+            " ".to_owned()
+        } else {
+            key.to_owned()
+        }
+    };
+    let named = matches!(
+        key.as_str(),
+        "Enter"
+            | "Tab"
+            | "Escape"
+            | "Backspace"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+    );
+    let printable = key.chars().count() == 1
+        && key
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii() && (' '..='~').contains(&character));
+    if named || printable {
+        Ok(key)
+    } else {
+        Err(JourneyError::UnknownValue {
+            field: "key".into(),
+            value: key,
+        })
+    }
+}
+
+fn parse_modifiers(args: &Map<String, Value>) -> Result<u32, JourneyError> {
+    let Some(raw) = optional_string(args, "modifiers")? else {
+        return Ok(0);
+    };
+    let mut modifiers = 0;
+    let mut saw_modifier = false;
+    for token in raw
+        .split(',')
+        .map(|token| token.trim().to_ascii_lowercase())
+    {
+        if token.is_empty() {
+            continue;
+        }
+        saw_modifier = true;
+        let bit = match token.as_str() {
+            "option" | "alt" => 1,
+            "control" | "ctrl" => 2,
+            "cmd" | "command" => 4,
+            "shift" => 8,
+            _ => {
+                return Err(JourneyError::UnknownValue {
+                    field: "modifiers".into(),
+                    value: token,
+                });
+            }
+        };
+        modifiers |= bit;
+    }
+    if !saw_modifier {
+        return Err(JourneyError::UnknownValue {
+            field: "modifiers".into(),
+            value: raw,
+        });
+    }
+    Ok(modifiers)
 }
 
 fn required_string(args: &Map<String, Value>, field: &'static str) -> Result<String, JourneyError> {

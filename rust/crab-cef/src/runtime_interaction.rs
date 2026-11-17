@@ -13,6 +13,7 @@ use crate::runtime::{BrowserId, CefError, PageActionRefusal, RuntimeCore, Runtim
 
 static NEXT_HANDLES_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DOM_OUTLINE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SCROLL_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DEVTOOLS_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -48,7 +49,33 @@ struct DomOutlinesState {
 }
 
 #[derive(Clone)]
+struct PendingScroll {
+    id: api::ScrollRequestId,
+    request: api::ScrollRequest,
+    nonce: String,
+    start_url: String,
+    deadline: Instant,
+    stage: ScrollStage,
+}
+
+#[derive(Clone)]
+enum ScrollStage {
+    ReadPoint,
+    Wheel { message_id: i32 },
+    ReadPosition,
+}
+
+#[derive(Default)]
+struct ScrollsState {
+    pending: HashMap<String, PendingScroll>,
+    ids: HashMap<api::ScrollRequestId, String>,
+    reports: HashMap<String, Result<api::ScrollConsoleReport, CefError>>,
+    results: HashMap<api::ScrollRequestId, Result<api::ScrollResult, CefError>>,
+}
+
+#[derive(Clone)]
 enum ActionStage {
+    StartSelectOption,
     EnableFocus {
         message_id: i32,
     },
@@ -59,6 +86,22 @@ enum ActionStage {
         nonce: String,
         element: api::ElementHandle,
         point_css: (f64, f64),
+        press: bool,
+    },
+    FocusTarget {
+        nonce: String,
+        element: api::ElementHandle,
+        point_css: (f64, f64),
+        before: Option<api::ParsedActionSnapshot>,
+    },
+    CaptureSelectBefore {
+        nonce: String,
+        result: api::PageActionResult,
+    },
+    WaitSelectOption {
+        nonce: String,
+        result: api::PageActionResult,
+        before: Option<api::ParsedActionSnapshot>,
     },
     Input {
         message_ids: Vec<i32>,
@@ -89,6 +132,8 @@ struct ActionsState {
     pending: HashMap<api::PageActionRequestId, PendingAction>,
     reports: HashMap<String, Result<api::ParsedBox, CefError>>,
     diff_reports: HashMap<String, Result<api::ParsedActionSnapshot, CefError>>,
+    selection_reports: HashMap<String, Result<api::SelectOptionReport, CefError>>,
+    focus_reports: HashMap<String, Result<bool, CefError>>,
     results: HashMap<api::PageActionRequestId, Result<api::PageActionResult, CefError>>,
 }
 
@@ -111,6 +156,7 @@ struct InteractionObserver {
 pub(super) struct InteractionShared {
     handles: Mutex<HandlesState>,
     dom_outlines: Mutex<DomOutlinesState>,
+    scrolls: Mutex<ScrollsState>,
     actions: Mutex<ActionsState>,
     devtools_results: Mutex<HashMap<(BrowserId, i32), bool>>,
     registrations: Mutex<HashMap<BrowserId, Registration>>,
@@ -125,6 +171,7 @@ impl Default for InteractionShared {
         Self {
             handles: Mutex::new(HandlesState::default()),
             dom_outlines: Mutex::new(DomOutlinesState::default()),
+            scrolls: Mutex::new(ScrollsState::default()),
             actions: Mutex::new(ActionsState::default()),
             devtools_results: Mutex::new(HashMap::new()),
             registrations: Mutex::new(HashMap::new()),
@@ -361,6 +408,327 @@ pub(super) fn begin_dom_outline(
     Ok(id)
 }
 
+pub(super) fn begin_scroll(
+    core: &mut RuntimeCore,
+    request: api::ScrollRequest,
+) -> Result<api::ScrollRequestId, CefError> {
+    if !api::validate_scroll_request(&request) {
+        return Err(CefError::InvalidPageScrollRequest);
+    }
+    let snapshot = core
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&request.browser)
+        .cloned()
+        .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let id = api::ScrollRequestId(NEXT_SCROLL_ID.fetch_add(1, Ordering::Relaxed));
+    validate_browser(
+        core,
+        request.browser,
+        request.expected_document_version,
+        &snapshot,
+    )
+    .map_err(|refusal| match refusal {
+        BrowserRefusal::Closed => CefError::UnknownBrowser(request.browser),
+        BrowserRefusal::Loading => CefError::PageBrowserLoading(request.browser),
+        BrowserRefusal::Closing => CefError::PageBrowserClosing(request.browser),
+        BrowserRefusal::DocumentChanged => CefError::PageScrollDocumentChanged(id),
+    })?;
+    let browser = core
+        .browsers
+        .get(&request.browser)
+        .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let frame = super::OwnedCef::new(unsafe {
+        browser
+            .cef_browser
+            .as_ref()
+            .get_main_frame
+            .ok_or(CefError::BrowserCreationFailed)?(browser.cef_browser.as_ptr())
+    })
+    .ok_or(CefError::BrowserCreationFailed)?;
+    let (start_url, _) = unsafe { super::frame_identity(&core.shared, frame.as_ptr()) }
+        .ok_or(CefError::BrowserCreationFailed)?;
+    let nonce = format!(
+        "s-{:x}-{:x}-{:x}",
+        std::process::id(),
+        request.browser.0,
+        id.0
+    );
+    let pending = PendingScroll {
+        id,
+        request: request.clone(),
+        nonce: nonce.clone(),
+        start_url,
+        deadline: Instant::now() + request.timeout,
+        stage: ScrollStage::ReadPoint,
+    };
+    {
+        let mut state = core
+            .shared
+            .interaction
+            .scrolls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.pending.insert(nonce.clone(), pending);
+        state.ids.insert(id, nonce.clone());
+    }
+    let script = api::scroll_point_script(&nonce);
+    execute_script(
+        frame.as_ptr(),
+        &script,
+        "crab-cef-internal://page-scroll-point",
+    )?;
+    core.shared.schedule_work(0);
+    Ok(id)
+}
+
+pub(super) fn poll_scroll(
+    core: &mut RuntimeCore,
+    id: api::ScrollRequestId,
+) -> Result<Option<api::ScrollResult>, CefError> {
+    let shared = core.shared.clone();
+    let shared = &*shared;
+    if let Some(result) = shared
+        .interaction
+        .scrolls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .results
+        .remove(&id)
+    {
+        return result.map(Some);
+    }
+    let pending = {
+        let state = shared
+            .interaction
+            .scrolls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state
+            .ids
+            .get(&id)
+            .and_then(|nonce| state.pending.get(nonce))
+            .cloned()
+    }
+    .ok_or(CefError::UnknownPageScroll(id))?;
+    if Instant::now() >= pending.deadline {
+        fail_scroll(shared, id, CefError::PageScrollTimedOut(id));
+        return Err(CefError::PageScrollTimedOut(id));
+    }
+    let snapshot = shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&pending.request.browser)
+        .cloned()
+        .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+    if snapshot.document_version != pending.request.expected_document_version
+        || snapshot.url != pending.start_url
+        || snapshot.closed
+    {
+        fail_scroll(shared, id, CefError::PageScrollDocumentChanged(id));
+        return Err(CefError::PageScrollDocumentChanged(id));
+    }
+    match pending.stage.clone() {
+        ScrollStage::ReadPoint => {
+            let report = shared
+                .interaction
+                .scrolls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reports
+                .remove(&pending.nonce);
+            let Some(report) = report else {
+                return Ok(None);
+            };
+            let api::ScrollConsoleReport::Point { x, y } = report? else {
+                fail_scroll(shared, id, CefError::MalformedPageScrollReport(id));
+                return Err(CefError::MalformedPageScrollReport(id));
+            };
+            let browser = core
+                .browsers
+                .get(&pending.request.browser)
+                .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+            let host = super::OwnedCef::new(unsafe {
+                browser
+                    .cef_browser
+                    .as_ref()
+                    .get_host
+                    .ok_or(CefError::BrowserCreationFailed)?(
+                    browser.cef_browser.as_ptr()
+                )
+            })
+            .ok_or(CefError::BrowserCreationFailed)?;
+            let message_id = next_devtools_id();
+            if !send_devtools(
+                shared,
+                pending.request.browser,
+                host.as_ptr(),
+                message_id,
+                FixedCommand::Wheel(x, y, pending.request.delta_x, pending.request.delta_y),
+            ) {
+                fail_scroll(
+                    shared,
+                    id,
+                    CefError::Native("CEF rejected the page scroll".into()),
+                );
+                return Err(CefError::Native("CEF rejected the page scroll".into()));
+            }
+            set_scroll_stage(shared, id, ScrollStage::Wheel { message_id });
+            shared.schedule_work(0);
+            Ok(None)
+        }
+        ScrollStage::Wheel { message_id } => {
+            let Some(success) = take_devtools_result(shared, pending.request.browser, message_id)
+            else {
+                return Ok(None);
+            };
+            if !success {
+                fail_scroll(
+                    shared,
+                    id,
+                    CefError::Native("CEF rejected the page scroll".into()),
+                );
+                return Err(CefError::Native("CEF rejected the page scroll".into()));
+            }
+            let browser = core
+                .browsers
+                .get(&pending.request.browser)
+                .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+            let frame = super::OwnedCef::new(unsafe {
+                browser
+                    .cef_browser
+                    .as_ref()
+                    .get_main_frame
+                    .ok_or(CefError::BrowserCreationFailed)?(
+                    browser.cef_browser.as_ptr()
+                )
+            })
+            .ok_or(CefError::BrowserCreationFailed)?;
+            let script = api::scroll_position_script(&pending.nonce);
+            execute_script(
+                frame.as_ptr(),
+                &script,
+                "crab-cef-internal://page-scroll-position",
+            )?;
+            set_scroll_stage(shared, id, ScrollStage::ReadPosition);
+            shared.schedule_work(0);
+            Ok(None)
+        }
+        ScrollStage::ReadPosition => {
+            let report = shared
+                .interaction
+                .scrolls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reports
+                .remove(&pending.nonce);
+            let Some(report) = report else {
+                return Ok(None);
+            };
+            let api::ScrollConsoleReport::Position(scroll) = report? else {
+                fail_scroll(shared, id, CefError::MalformedPageScrollReport(id));
+                return Err(CefError::MalformedPageScrollReport(id));
+            };
+            let result = api::ScrollResult {
+                browser: pending.request.browser,
+                document_version: pending.request.expected_document_version,
+                url: pending.start_url.clone(),
+                delta_x: pending.request.delta_x,
+                delta_y: pending.request.delta_y,
+                scroll,
+            };
+            complete_scroll(shared, id, Ok(result));
+            Ok(Some(
+                shared
+                    .interaction
+                    .scrolls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .results
+                    .remove(&id)
+                    .expect("completed scroll result")
+                    .unwrap(),
+            ))
+        }
+    }
+}
+
+pub(super) fn cancel_scroll(
+    core: &mut RuntimeCore,
+    id: api::ScrollRequestId,
+) -> Result<(), CefError> {
+    let pending = {
+        let mut state = core
+            .shared
+            .interaction
+            .scrolls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state
+            .ids
+            .remove(&id)
+            .and_then(|nonce| state.pending.remove(&nonce))
+    };
+    if pending.is_none() {
+        if core
+            .shared
+            .interaction
+            .scrolls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .results
+            .remove(&id)
+            .is_some()
+        {
+            return Ok(());
+        }
+        return Err(CefError::UnknownPageScroll(id));
+    }
+    let shared = core.shared.clone();
+    complete_scroll(&shared, id, Err(CefError::PageScrollCancelled(id)));
+    Ok(())
+}
+
+fn set_scroll_stage(shared: &RuntimeShared, id: api::ScrollRequestId, stage: ScrollStage) {
+    let mut state = shared
+        .interaction
+        .scrolls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(nonce) = state.ids.get(&id).cloned() {
+        if let Some(pending) = state.pending.get_mut(&nonce) {
+            pending.stage = stage;
+        }
+    }
+    drop(state);
+    shared.wake();
+}
+
+fn complete_scroll(
+    shared: &RuntimeShared,
+    id: api::ScrollRequestId,
+    result: Result<api::ScrollResult, CefError>,
+) {
+    let mut state = shared
+        .interaction
+        .scrolls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    state.results.insert(id, result);
+    if let Some(nonce) = state.ids.remove(&id) {
+        state.pending.remove(&nonce);
+    }
+    drop(state);
+    shared.wake();
+}
+
+fn fail_scroll(shared: &RuntimeShared, id: api::ScrollRequestId, error: CefError) {
+    complete_scroll(shared, id, Err(error));
+}
+
 pub(super) fn begin_action(
     core: &mut RuntimeCore,
     request: api::PageActionRequest,
@@ -442,7 +810,11 @@ pub(super) fn begin_action(
         start_url,
         start_frame_identifier,
         started_at,
-        stage: ActionStage::EnableFocus { message_id },
+        stage: if matches!(request.action, api::PageAction::SelectOption { .. }) {
+            ActionStage::StartSelectOption
+        } else {
+            ActionStage::EnableFocus { message_id }
+        },
     };
     core.shared
         .interaction
@@ -578,6 +950,7 @@ pub(super) fn poll_action(
                 return Err(CefError::PageActionNoSuchHandle(id));
             };
             let click = matches!(pending.request.action, api::PageAction::Click { .. });
+            let press = matches!(pending.request.action, api::PageAction::PressKey { .. });
             let refusal = if !element.visible {
                 Some(PageActionRefusal::NotDisplayed)
             } else if !element.in_viewport {
@@ -588,7 +961,7 @@ pub(super) fn poll_action(
                 || !element.is_stable
             {
                 Some(PageActionRefusal::NotActionable)
-            } else if !click && !element.editable {
+            } else if !click && !press && !element.editable {
                 Some(PageActionRefusal::NotEditable)
             } else {
                 None
@@ -630,8 +1003,14 @@ pub(super) fn poll_action(
                         nonce,
                         element,
                         point_css: point,
+                        press,
                     },
                 );
+                shared.schedule_work(0);
+                return Ok(None);
+            }
+            if press {
+                begin_focus(core, &pending, element, point, None)?;
                 shared.schedule_work(0);
                 return Ok(None);
             }
@@ -639,10 +1018,36 @@ pub(super) fn poll_action(
             shared.schedule_work(0);
             Ok(None)
         }
+        ActionStage::FocusTarget {
+            nonce,
+            element,
+            point_css,
+            before,
+        } => {
+            let report = shared
+                .interaction
+                .actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .focus_reports
+                .remove(&nonce);
+            let Some(report) = report else {
+                return Ok(None);
+            };
+            if !report? {
+                let error = CefError::PageActionRefused(id, PageActionRefusal::NotActionable);
+                fail_action(core, id, error.clone());
+                return Err(error);
+            }
+            dispatch_input(core, &pending, element, point_css, before)?;
+            shared.schedule_work(0);
+            Ok(None)
+        }
         ActionStage::CaptureBefore {
             nonce,
             element,
             point_css,
+            press,
         } => {
             let snapshot = shared
                 .interaction
@@ -655,7 +1060,11 @@ pub(super) fn poll_action(
                 return Ok(None);
             };
             let snapshot = snapshot?;
-            dispatch_input(core, &pending, element, point_css, Some(snapshot))?;
+            if press {
+                begin_focus(core, &pending, element, point_css, Some(snapshot))?;
+            } else {
+                dispatch_input(core, &pending, element, point_css, Some(snapshot))?;
+            }
             shared.schedule_work(0);
             Ok(None)
         }
@@ -771,7 +1180,198 @@ pub(super) fn poll_action(
                     .unwrap(),
             ))
         }
+        ActionStage::StartSelectOption => {
+            let result = input_placeholder(&pending, (0.0, 0.0));
+            if pending.request.include_diff {
+                let browser = core
+                    .browsers
+                    .get(&pending.request.browser)
+                    .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+                let frame = super::OwnedCef::new(unsafe {
+                    browser
+                        .cef_browser
+                        .as_ref()
+                        .get_main_frame
+                        .ok_or(CefError::BrowserCreationFailed)?(
+                        browser.cef_browser.as_ptr()
+                    )
+                })
+                .ok_or(CefError::BrowserCreationFailed)?;
+                let script = api::action_snapshot_script(&pending.nonce);
+                execute_script(
+                    frame.as_ptr(),
+                    &script,
+                    "crab-cef-internal://select-diff-before",
+                )?;
+                set_action_stage(
+                    shared,
+                    id,
+                    ActionStage::CaptureSelectBefore {
+                        nonce: pending.nonce.clone(),
+                        result,
+                    },
+                );
+                shared.schedule_work(0);
+                return Ok(None);
+            }
+            execute_select_option(core, &pending)?;
+            set_action_stage(
+                shared,
+                id,
+                ActionStage::WaitSelectOption {
+                    nonce: pending.nonce.clone(),
+                    result,
+                    before: None,
+                },
+            );
+            shared.schedule_work(0);
+            Ok(None)
+        }
+        ActionStage::CaptureSelectBefore { nonce, result } => {
+            let snapshot = shared
+                .interaction
+                .actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .diff_reports
+                .remove(&nonce);
+            let Some(snapshot) = snapshot else {
+                return Ok(None);
+            };
+            let snapshot = snapshot?;
+            execute_select_option(core, &pending)?;
+            set_action_stage(
+                shared,
+                id,
+                ActionStage::WaitSelectOption {
+                    nonce,
+                    result,
+                    before: Some(snapshot),
+                },
+            );
+            shared.schedule_work(0);
+            Ok(None)
+        }
+        ActionStage::WaitSelectOption {
+            nonce,
+            mut result,
+            before,
+        } => {
+            let report = shared
+                .interaction
+                .actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .selection_reports
+                .remove(&nonce);
+            let Some(report) = report else {
+                return Ok(None);
+            };
+            let report = report?;
+            match report.status.as_str() {
+                "selected" => {}
+                "no_such_element" | "no_such_option" => {
+                    fail_action(core, id, CefError::PageActionNoSuchHandle(id));
+                    return Err(CefError::PageActionNoSuchHandle(id));
+                }
+                "ambiguous_element" | "ambiguous_option" | "refused" => {
+                    let error = CefError::PageActionRefused(id, PageActionRefusal::NotActionable);
+                    fail_action(core, id, error.clone());
+                    return Err(error);
+                }
+                _ => {
+                    let error = CefError::Native("select_option did not report a selection".into());
+                    fail_action(core, id, error.clone());
+                    return Err(error);
+                }
+            }
+            result.selection = Some(report);
+            result.delivered = true;
+            if let Some(before) = before {
+                let browser = core
+                    .browsers
+                    .get(&pending.request.browser)
+                    .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+                let frame = super::OwnedCef::new(unsafe {
+                    browser
+                        .cef_browser
+                        .as_ref()
+                        .get_main_frame
+                        .ok_or(CefError::BrowserCreationFailed)?(
+                        browser.cef_browser.as_ptr()
+                    )
+                })
+                .ok_or(CefError::BrowserCreationFailed)?;
+                let script = api::action_snapshot_script(&pending.nonce);
+                execute_script(
+                    frame.as_ptr(),
+                    &script,
+                    "crab-cef-internal://select-diff-after",
+                )?;
+                set_action_stage(
+                    shared,
+                    id,
+                    ActionStage::CaptureAfter {
+                        nonce: pending.nonce,
+                        result,
+                        before,
+                    },
+                );
+                shared.schedule_work(0);
+                return Ok(None);
+            }
+            complete_action(shared, id, Ok(result));
+            Ok(Some(
+                shared
+                    .interaction
+                    .actions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .results
+                    .remove(&id)
+                    .expect("completed action result")
+                    .unwrap(),
+            ))
+        }
     }
+}
+
+fn input_placeholder(pending: &PendingAction, point: (f64, f64)) -> api::PageActionResult {
+    api::PageActionResult {
+        browser: pending.request.browser,
+        document_version: pending.request.expected_document_version,
+        url: pending.start_url.clone(),
+        handle: action_handle(&pending.request.action).to_owned(),
+        role: String::new(),
+        point_css: point,
+        click_count: 0,
+        character_count: 0,
+        key: None,
+        modifiers: 0,
+        selection: None,
+        delivered: false,
+        diff: None,
+    }
+}
+
+fn execute_select_option(core: &RuntimeCore, pending: &PendingAction) -> Result<(), CefError> {
+    let api::PageAction::SelectOption { target, choice } = &pending.request.action else {
+        return Err(CefError::InvalidPageActionRequest);
+    };
+    let browser = core
+        .browsers
+        .get(&pending.request.browser)
+        .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+    let frame = super::OwnedCef::new(unsafe {
+        browser
+            .cef_browser
+            .as_ref()
+            .get_main_frame
+            .ok_or(CefError::BrowserCreationFailed)?(browser.cef_browser.as_ptr())
+    })
+    .ok_or(CefError::BrowserCreationFailed)?;
+    let script = api::select_option_script(&pending.nonce, target, choice);
+    execute_script(frame.as_ptr(), &script, "crab-cef-internal://select-option")
 }
 
 pub(super) fn cancel_action(
@@ -829,6 +1429,44 @@ pub(super) fn cancel_action(
     Ok(())
 }
 
+fn begin_focus(
+    core: &mut RuntimeCore,
+    pending: &PendingAction,
+    element: api::ElementHandle,
+    point_css: (f64, f64),
+    before: Option<api::ParsedActionSnapshot>,
+) -> Result<(), CefError> {
+    let browser = core
+        .browsers
+        .get(&pending.request.browser)
+        .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+    let frame = super::OwnedCef::new(unsafe {
+        browser
+            .cef_browser
+            .as_ref()
+            .get_main_frame
+            .ok_or(CefError::BrowserCreationFailed)?(browser.cef_browser.as_ptr())
+    })
+    .ok_or(CefError::BrowserCreationFailed)?;
+    let script = api::focus_handle_script(&pending.nonce, action_handle(&pending.request.action));
+    execute_script(
+        frame.as_ptr(),
+        &script,
+        "crab-cef-internal://page-action-focus",
+    )?;
+    set_action_stage(
+        &core.shared,
+        pending.id,
+        ActionStage::FocusTarget {
+            nonce: pending.nonce.clone(),
+            element,
+            point_css,
+            before,
+        },
+    );
+    Ok(())
+}
+
 fn dispatch_input(
     core: &mut RuntimeCore,
     pending: &PendingAction,
@@ -876,6 +1514,45 @@ fn dispatch_input(
                 commands.push(FixedCommand::InsertText(text.clone()));
             }
         }
+        api::PageAction::PressKey { key, modifiers, .. } => {
+            // Focus was established by the focus script; send only the trusted key pair.
+            commands.clear();
+            // Shifted printable keys report their produced character, as a real keyboard does.
+            let mut shifted = key.clone();
+            if modifiers & 0b1000 != 0 && shifted.chars().count() == 1 {
+                shifted = shifted.to_uppercase();
+            }
+            let (key, code, vk, text) = fixed_key(&shifted);
+            // A command/control shortcut must not also insert its character text.
+            let text = if modifiers & 0b0110 != 0 {
+                None
+            } else {
+                text.map(|text| {
+                    if modifiers & 0b1000 != 0 {
+                        text.to_uppercase()
+                    } else {
+                        text
+                    }
+                })
+            };
+            commands.push(FixedCommand::KeyDown {
+                key: key.clone(),
+                code: code.clone(),
+                vk,
+                text,
+                modifiers: *modifiers,
+            });
+            commands.push(FixedCommand::KeyUp {
+                key,
+                code,
+                vk,
+                modifiers: *modifiers,
+            });
+        }
+        api::PageAction::SelectOption { .. } => {
+            // Programmatic selection never goes through pointer input.
+            unreachable!("select_option has its own script path")
+        }
     }
     let shared = core.shared.clone();
     let shared = &*shared;
@@ -908,9 +1585,11 @@ fn dispatch_input(
         return Err(CefError::Native("CEF rejected focus cleanup".into()));
     }
     message_ids.push(focus_id);
-    let (click_count, character_count) = match &pending.request.action {
-        api::PageAction::Click { click_count, .. } => (*click_count, 0),
-        api::PageAction::Fill { text, .. } => (1, text.chars().count()),
+    let (click_count, character_count, key, modifiers) = match &pending.request.action {
+        api::PageAction::Click { click_count, .. } => (*click_count, 0, None, 0),
+        api::PageAction::Fill { text, .. } => (1, text.chars().count(), None, 0),
+        api::PageAction::PressKey { key, modifiers, .. } => (0, 0, Some(key.clone()), *modifiers),
+        api::PageAction::SelectOption { .. } => (0, 0, None, 0),
     };
     let result = api::PageActionResult {
         browser: pending.request.browser,
@@ -921,6 +1600,9 @@ fn dispatch_input(
         point_css,
         click_count,
         character_count,
+        key,
+        modifiers,
+        selection: None,
         delivered: false,
         diff: None,
     };
@@ -1128,6 +1810,18 @@ pub(super) fn expire(shared: &RuntimeShared, now: Instant) {
             CefError::Native("DOM outline report timed out".into()),
         );
     }
+    let expired = shared
+        .interaction
+        .scrolls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .values()
+        .filter_map(|pending| (pending.deadline <= now).then_some(pending.id))
+        .collect::<Vec<_>>();
+    for id in expired {
+        fail_scroll(shared, id, CefError::PageScrollTimedOut(id));
+    }
 }
 
 pub(super) fn next_delay(shared: &RuntimeShared, now: Instant) -> Option<Duration> {
@@ -1149,7 +1843,16 @@ pub(super) fn next_delay(shared: &RuntimeShared, now: Instant) -> Option<Duratio
         .values()
         .map(|pending| pending.deadline.saturating_duration_since(now))
         .min();
-    handles.into_iter().chain(outlines).min()
+    let scrolls = shared
+        .interaction
+        .scrolls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .values()
+        .map(|pending| pending.deadline.saturating_duration_since(now))
+        .min();
+    handles.into_iter().chain(outlines).chain(scrolls).min()
 }
 
 pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, document_changed: bool) {
@@ -1197,7 +1900,29 @@ pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, documen
             })
             .collect::<Vec<_>>()
     };
-    if removed_handles.is_empty() && removed_outlines.is_empty() {
+    let removed_scrolls = {
+        let mut state = shared
+            .interaction
+            .scrolls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let keys = state
+            .pending
+            .iter()
+            .filter_map(|(nonce, pending)| {
+                (pending.request.browser == browser).then_some(nonce.clone())
+            })
+            .collect::<Vec<_>>();
+        keys.into_iter()
+            .filter_map(|nonce| {
+                state
+                    .pending
+                    .remove(&nonce)
+                    .map(|pending| (nonce, pending.id))
+            })
+            .collect::<Vec<_>>()
+    };
+    if removed_handles.is_empty() && removed_outlines.is_empty() && removed_scrolls.is_empty() {
         return;
     }
     let mut state = shared
@@ -1230,6 +1955,21 @@ pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, documen
         };
         state.results.insert(id, Err(error));
         drop(nonce);
+    }
+    drop(state);
+    let mut state = shared
+        .interaction
+        .scrolls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (_nonce, id) in removed_scrolls {
+        state.ids.remove(&id);
+        let error = if document_changed {
+            CefError::PageScrollDocumentChanged(id)
+        } else {
+            CefError::Native("browser closed during page scroll".into())
+        };
+        state.results.insert(id, Err(error));
     }
     drop(state);
     shared.wake();
@@ -1317,6 +2057,81 @@ pub(super) fn on_console_message(
             )),
         };
         finish_dom_outline(shared, browser, id, &nonce, result);
+        return true;
+    }
+    if has_sentinel(message_ptr, api::FOCUS_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::FOCUS_SENTINEL) else {
+            return true;
+        };
+        let text = super::utf16_from_cef(message_ptr);
+        let parsed = api::parse_focus_report(&text, &nonce);
+        let mut state = shared
+            .interaction
+            .actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = state
+            .pending
+            .values()
+            .find(|pending| pending.nonce == nonce && pending.request.browser == browser)
+            .map(|pending| pending.id)
+        {
+            state
+                .focus_reports
+                .insert(nonce, parsed.ok_or(CefError::MalformedPageActionReport(id)));
+        }
+        drop(state);
+        shared.wake();
+        return true;
+    }
+    if has_sentinel(message_ptr, api::SCROLL_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::SCROLL_SENTINEL) else {
+            return true;
+        };
+        let text = super::utf16_from_cef(message_ptr);
+        let parsed = api::parse_scroll_report(&text, &nonce);
+        let mut state = shared
+            .interaction
+            .scrolls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = state
+            .pending
+            .values()
+            .find(|pending| pending.nonce == nonce && pending.request.browser == browser)
+            .map(|pending| pending.id)
+        {
+            state
+                .reports
+                .insert(nonce, parsed.ok_or(CefError::MalformedPageScrollReport(id)));
+        }
+        drop(state);
+        shared.wake();
+        return true;
+    }
+    if has_sentinel(message_ptr, api::SELECT_OPTION_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::SELECT_OPTION_SENTINEL) else {
+            return true;
+        };
+        let text = super::utf16_from_cef(message_ptr);
+        let parsed = api::parse_select_option_report(&text, &nonce);
+        let mut state = shared
+            .interaction
+            .actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = state
+            .pending
+            .values()
+            .find(|pending| pending.nonce == nonce && pending.request.browser == browser)
+            .map(|pending| pending.id)
+        {
+            state
+                .selection_reports
+                .insert(nonce, parsed.ok_or(CefError::MalformedPageActionReport(id)));
+        }
+        drop(state);
+        shared.wake();
         return true;
     }
     if has_sentinel(message_ptr, api::DIFF_SENTINEL) {
@@ -1687,6 +2502,44 @@ fn report_nonce(value: *const cef150::cef_string_t, sentinel: &str) -> Option<St
 
 // MARK: - Runtime helper layer
 
+/// The key/code/virtual-key mapping for one named key or printable character.
+fn fixed_key(key: &str) -> (String, String, i32, Option<String>) {
+    let named = match key {
+        "Enter" => Some(("Enter", "Enter", 13)),
+        "Tab" => Some(("Tab", "Tab", 9)),
+        "Escape" => Some(("Escape", "Escape", 27)),
+        "Backspace" => Some(("Backspace", "Backspace", 8)),
+        "ArrowUp" => Some(("ArrowUp", "ArrowUp", 38)),
+        "ArrowDown" => Some(("ArrowDown", "ArrowDown", 40)),
+        "ArrowLeft" => Some(("ArrowLeft", "ArrowLeft", 37)),
+        "ArrowRight" => Some(("ArrowRight", "ArrowRight", 39)),
+        "Home" => Some(("Home", "Home", 36)),
+        "End" => Some(("End", "End", 35)),
+        "PageUp" => Some(("PageUp", "PageUp", 33)),
+        "PageDown" => Some(("PageDown", "PageDown", 34)),
+        " " => Some((" ", "Space", 32)),
+        _ => None,
+    };
+    if let Some((key, code, vk)) = named {
+        return (
+            key.to_owned(),
+            code.to_owned(),
+            vk,
+            (key == " ").then(|| " ".to_owned()),
+        );
+    }
+    let ch = key.chars().next().unwrap_or(' ');
+    let upper = ch.to_ascii_uppercase();
+    let code = if upper.is_ascii_uppercase() {
+        format!("Key{upper}")
+    } else if upper.is_ascii_digit() {
+        format!("Digit{upper}")
+    } else {
+        String::new()
+    };
+    (key.to_owned(), code, upper as i32, Some(key.to_owned()))
+}
+
 /// Fixed command set for page input. The JSON is built here so every message is
 /// a known shape; the engine never receives caller-authored protocol text.
 #[derive(Clone, Debug, PartialEq)]
@@ -1700,6 +2553,20 @@ enum FixedCommand {
     Backspace,
     BackspaceUp,
     InsertText(String),
+    Wheel(f64, f64, f64, f64),
+    KeyDown {
+        key: String,
+        code: String,
+        vk: i32,
+        text: Option<String>,
+        modifiers: u32,
+    },
+    KeyUp {
+        key: String,
+        code: String,
+        vk: i32,
+        modifiers: u32,
+    },
 }
 
 impl FixedCommand {
@@ -1762,6 +2629,43 @@ impl FixedCommand {
                 }),
             ),
             Self::InsertText(text) => ("Input.insertText", json!({ "text": text })),
+            Self::Wheel(x, y, delta_x, delta_y) => (
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel", "x": x, "y": y,
+                    "deltaX": delta_x, "deltaY": delta_y,
+                    "button": "none", "buttons": 0
+                }),
+            ),
+            Self::KeyDown {
+                key,
+                code,
+                vk,
+                text,
+                modifiers,
+            } => {
+                let mut params = json!({
+                    "type": "keyDown", "modifiers": modifiers, "key": key, "code": code,
+                    "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": 0
+                });
+                if let Some(text) = text {
+                    params["text"] = json!(text);
+                    params["unmodifiedText"] = json!(text);
+                }
+                ("Input.dispatchKeyEvent", params)
+            }
+            Self::KeyUp {
+                key,
+                code,
+                vk,
+                modifiers,
+            } => (
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp", "modifiers": modifiers, "key": key, "code": code,
+                    "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": 0
+                }),
+            ),
         };
         serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))
             .expect("fixed command serialises")
@@ -1853,7 +2757,13 @@ fn execute_script(
 
 fn action_handle(action: &api::PageAction) -> &str {
     match action {
-        api::PageAction::Click { handle, .. } | api::PageAction::Fill { handle, .. } => handle,
+        api::PageAction::Click { handle, .. }
+        | api::PageAction::Fill { handle, .. }
+        | api::PageAction::PressKey { handle, .. } => handle,
+        api::PageAction::SelectOption { target, .. } => match target {
+            api::SelectOptionTarget::Handle(handle) => handle,
+            api::SelectOptionTarget::Selector(_) => "",
+        },
     }
 }
 

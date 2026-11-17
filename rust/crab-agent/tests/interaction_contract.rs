@@ -1,5 +1,7 @@
 use crab_agent::{
-    interaction::{interaction_grant, DiffMode, InteractionRequest},
+    interaction::{
+        interaction_grant, DiffMode, InteractionRequest, SelectionChoice, SelectionTarget,
+    },
     journey::own_tab_grant,
 };
 use crab_protocol::grant::{Capability, EngineProfileId, Transport};
@@ -275,6 +277,125 @@ fn fill_audit_payload_contains_only_the_argument_digest() {
     assert!(!encoded.contains(secret_text));
     assert_eq!(entry.value_digest, None);
     assert_eq!(entry.target_ids, vec!["si_owned"]);
+}
+
+#[test]
+fn remaining_page_actions_parse_closed_bounded_requests() {
+    assert_eq!(
+        parse("scroll", json!({"tab_id":"si_tab"})).unwrap(),
+        InteractionRequest::Scroll {
+            tab_id: "si_tab".into(),
+            delta_x: 0.0,
+            delta_y: 0.0,
+        }
+    );
+    assert_eq!(
+        parse(
+            "scroll",
+            json!({"tab_id":"si_tab","delta_x":-9_000.0,"delta_y":125.5})
+        )
+        .unwrap(),
+        InteractionRequest::Scroll {
+            tab_id: "si_tab".into(),
+            delta_x: -5_000.0,
+            delta_y: 125.5,
+        }
+    );
+    assert_eq!(
+        parse("scroll", json!({"tab_id":"si_tab","delta_y":"20"}))
+            .unwrap_err()
+            .code(),
+        "unknown_value"
+    );
+
+    assert_eq!(
+        parse(
+            "select_option",
+            json!({"tab_id":"si_tab","handle":"eh_1","label":"Second","diff":"full"})
+        )
+        .unwrap(),
+        InteractionRequest::SelectOption {
+            tab_id: "si_tab".into(),
+            target: SelectionTarget::Handle("eh_1".into()),
+            choice: SelectionChoice::Label("Second".into()),
+            diff: DiffMode::Full,
+        }
+    );
+    assert_eq!(
+        parse(
+            "select_option",
+            json!({"tab_id":"si_tab","selector":"#choice","value":"2","frame_id":"fr_child"})
+        )
+        .unwrap_err()
+        .code(),
+        "unavailable"
+    );
+    for args in [
+        json!({"tab_id":"si_tab","label":"Second"}),
+        json!({"tab_id":"si_tab","handle":"eh_1","selector":"#choice","label":"Second"}),
+        json!({"tab_id":"si_tab","handle":"eh_1","label":"Second","value":"2"}),
+    ] {
+        assert_eq!(
+            parse("select_option", args).unwrap_err().code(),
+            "unknown_value"
+        );
+    }
+    assert_eq!(
+        parse(
+            "select_option",
+            json!({"tab_id":"si_tab","selector":"#choice","value":"v".repeat(4097)})
+        )
+        .unwrap_err()
+        .code(),
+        "out_of_range"
+    );
+
+    assert_eq!(
+        parse(
+            "press_key",
+            json!({"tab_id":"si_tab","handle":"eh_1","key":"Space","modifiers":"command,alt,shift"})
+        )
+        .unwrap(),
+        InteractionRequest::PressKey {
+            tab_id: "si_tab".into(),
+            handle: "eh_1".into(),
+            key: " ".into(),
+            modifiers: 13,
+            diff: DiffMode::Summary,
+        }
+    );
+    assert_eq!(
+        parse(
+            "press_key",
+            json!({"tab_id":"si_tab","handle":"eh_1","key":"x","modifiers":"cmd,ctrl"})
+        )
+        .unwrap(),
+        InteractionRequest::PressKey {
+            tab_id: "si_tab".into(),
+            handle: "eh_1".into(),
+            key: "x".into(),
+            modifiers: 6,
+            diff: DiffMode::Summary,
+        }
+    );
+    assert_eq!(
+        parse(
+            "press_key",
+            json!({"tab_id":"si_tab","handle":"eh_1","key":"F1"})
+        )
+        .unwrap_err()
+        .code(),
+        "unknown_value"
+    );
+    assert_eq!(
+        parse(
+            "press_key",
+            json!({"tab_id":"si_tab","handle":"eh_1","key":"x","modifiers":"meta"})
+        )
+        .unwrap_err()
+        .code(),
+        "unknown_value"
+    );
 }
 
 #[test]
