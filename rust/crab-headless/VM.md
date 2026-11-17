@@ -12,6 +12,15 @@ The image is published, so a VM installs without building anything:
 CRAB_HEADLESS_DATA=/srv/crab-data sh install.sh
 ```
 
+The GHCR package is private, so the host must be able to read it once:
+
+```sh
+echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+```
+
+Use a token with `read:packages`; the installer prints this hint when a pull is
+refused. Making the package public removes the step entirely.
+
 `install.sh` pulls `ghcr.io/chester-hill-solutions/crab-headless:latest`,
 creates the data directory as `0700`, replaces the container with the hardening
 below, waits for the health check and prints the probe result
