@@ -13,9 +13,13 @@ CRAB_HEADLESS_DATA=/srv/crab-data sh install.sh
 ```
 
 `install.sh` pulls `ghcr.io/chester-hill-solutions/crab-headless:latest`,
-creates the data directory as `0700` and owned by the image's `10001:10001`,
-replaces the container with the hardening below, waits for the health check and
-prints the probe result (`{"result":"ok","tools":28}`).
+creates the data directory as `0700`, replaces the container with the hardening
+below, waits for the health check and prints the probe result
+(`{"result":"ok","tools":28}`).
+
+The container runs as **you** by default (your uid/gid owns `/data`, so no root
+and no sudo are needed); as root it uses the image's `10001:10001` instead.
+Override with `CRAB_HEADLESS_UID` / `CRAB_HEADLESS_GID`.
 
 Knobs: `CRAB_HEADLESS_IMAGE`, `CRAB_HEADLESS_DATA`, `CRAB_HEADLESS_NAME`,
 `CRAB_HEADLESS_MEMORY`, `CRAB_HEADLESS_CPUS`, `CRAB_HEADLESS_ARGS`
@@ -29,7 +33,7 @@ docker compose -f rust/crab-headless/docker-compose.yml up -d
 ```
 
 Either path runs the same hardened container: `--read-only` image, `--tmpfs
-/tmp` (noexec), the image's own user, `--memory 4g`, `--cpus 2`,
+/tmp` (noexec), the invoking user, `--memory 4g`, `--cpus 2`,
 `--pids-limit 512`, `--init`, `--restart unless-stopped`, and `/data` as the
 only writable path. The endpoint is a Unix socket under `/data`, so nothing is
 published on the network.
@@ -114,8 +118,8 @@ pgrep -af 'chrome|chromium'   # must not show this container's processes
   image with the host's namespaces or a shared `/data`.
 - The endpoint grants page actions (navigate, fill, upload) as well as reads;
   there is no read-only headless mode. Run it where the agent is meant to act.
-- Keep the data directory `0700` and owned by `10001:10001`. A world-traversable
-  `/data` lets any local user talk to the browser agent.
+- Keep the data directory `0700` and owned by the uid the container runs as. A
+  world-traversable `/data` lets any local user talk to the browser agent.
 - The socket is `0600` in a `0700` run directory. Do not expose `/data` to
   untrusted users.
 - No TCP listener is published. A remote transport needs authentication and TLS

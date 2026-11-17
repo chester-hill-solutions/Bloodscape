@@ -14,6 +14,8 @@
 #   CRAB_HEADLESS_NAME    container name (default crab-headless)
 #   CRAB_HEADLESS_MEMORY  memory limit (default 4g)
 #   CRAB_HEADLESS_CPUS    cpu limit (default 2)
+#   CRAB_HEADLESS_UID     uid the container runs as (default: you, or 10001 as root)
+#   CRAB_HEADLESS_GID     gid the container runs as (default: your group, or 10001 as root)
 #   CRAB_HEADLESS_ARGS    extra arguments for crab-headless (e.g. "--allow-sensitive https://bank.example")
 set -eu
 
@@ -35,29 +37,21 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-# The service runs as uid 10001 inside the image, so the mount must belong to it.
-# Fail fast instead of hanging on a sudo password prompt.
-as_root() {
-    if [ "$(id -u)" -eq 0 ]; then
-        "$@"
-    elif sudo -n true 2>/dev/null; then
-        sudo -n "$@"
-    else
-        die "need root or passwordless sudo for: $*"
-    fi
-}
-
-printf 'image:   %s\n' "$IMAGE"
-printf 'data:    %s\n' "$DATA"
-
-# A local image (a source build, or an air-gapped host) needs no pull.
-if [ "${CRAB_HEADLESS_NO_PULL:-0}" != "1" ]; then
-    docker pull "$IMAGE"
+# Run as the invoking user so /data needs no root: mkdir makes it ours, and the
+# container writes as the same uid. As root, use the image's baked user instead.
+if [ "$(id -u)" -eq 0 ]; then
+    RUN_UID=${CRAB_HEADLESS_UID:-10001}
+    RUN_GID=${CRAB_HEADLESS_GID:-10001}
+else
+    RUN_UID=${CRAB_HEADLESS_UID:-$(id -u)}
+    RUN_GID=${CRAB_HEADLESS_GID:-$(id -g)}
 fi
 
-as_root mkdir -p "$DATA"
-as_root chown 10001:10001 "$DATA"
-as_root chmod 700 "$DATA"
+mkdir -p "$DATA"
+chmod 700 "$DATA"
+if [ "$(id -u)" -eq 0 ]; then
+    chown "$RUN_UID:$RUN_GID" "$DATA"
+fi
 
 # Replace the container, keeping /data. The old one may be mid-request, so stop
 # it first and only then remove it.
@@ -69,7 +63,7 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 # shellcheck disable=SC2086
 docker run -d --name "$NAME" \
     --restart unless-stopped --init \
-    --user 10001:10001 \
+    --user "$RUN_UID:$RUN_GID" \
     --memory "$MEMORY" --cpus "$CPUS" --pids-limit 512 \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m \
     -v "$DATA:/data" \
