@@ -7,9 +7,11 @@
 //! The second publishes the own-tab agent endpoint beside the support directory
 //! and keeps running until SIGINT/SIGTERM.
 
+mod provider;
+
 use crab_agent::{endpoint::ReadEndpoint, interaction::headless_grant};
-use crab_browser_core::HeadlessProvider;
 use crab_protocol::grant::{EngineProfileId, Transport};
+use provider::HeadlessProvider;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

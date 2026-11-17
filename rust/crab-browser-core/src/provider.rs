@@ -1,18 +1,9 @@
 //! Own-tab browser provider backed by headless Chromium over CDP.
 
 use crate::cdp::Cdp;
-use crab_agent::{
-    policy::sensitive_category,
-    provider::{BrowserProvider, ProviderCall, ProviderError, ProviderResult, ProviderStart},
-    reads::{self, LiveTab, ReadContext},
-};
-use crab_protocol::{
-    grant::SessionGrant,
-    tool::{ToolProvenance, ToolResult},
-};
 use crab_state::{EngineProfileID, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,50 +18,36 @@ const MAX_TABS: usize = 12;
 const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILL_BYTES: usize = 32_768;
 
-const TOOLS: &[&str] = &[
-    "list_windows",
-    "list_spaces",
-    "list_tabs",
-    "get_tab",
-    "get_active_context",
-    "list_profiles",
-    "open_tab",
-    "navigate",
-    "wait_for_navigation",
-    "get_page_text",
-    "screenshot",
-    "get_element_handles",
-    "click",
-    "fill",
-    "press_key",
-    "select_option",
-    "scroll",
-    "scroll_into_view",
-    "click_at",
-    "get_dom_outline",
-    "get_console",
-    "wait_for_selector",
-    "wait_for_content_quiet",
-    "close_tab",
-    "list_downloads",
-    "upload_file",
-    "list_frames",
-];
-
-#[derive(Clone)]
-enum WaitKind {
-    Navigation,
-    Selector(String),
-    ContentQuiet { quiet: Duration },
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub tool: String,
+    pub arguments: serde_json::Map<String, Value>,
 }
 
-#[derive(Clone)]
-struct WaitState {
-    item: SidebarItemID,
-    kind: WaitKind,
-    deadline: Instant,
-    last: u64,
-    stable_since: Instant,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoreError {
+    pub code: String,
+    pub message: String,
+}
+
+impl CoreError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+pub type CoreResult<T> = Result<T, CoreError>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabInfo {
+    pub id: String,
+    pub target: String,
+    pub title: String,
+    pub url: String,
+    pub loading: bool,
 }
 
 struct TabState {
@@ -81,7 +58,7 @@ struct TabState {
     loading: bool,
 }
 
-pub struct HeadlessProvider {
+pub struct HeadlessBrowser {
     cdp: Cdp,
     document: WorkspaceDocument,
     window: WindowID,
@@ -92,15 +69,22 @@ pub struct HeadlessProvider {
     next_id: u64,
     document_version: u64,
     console: BTreeMap<String, Vec<Value>>,
-    waits: BTreeMap<u64, WaitState>,
-    next_wait: u64,
     downloads: BTreeMap<String, Value>,
     download_dir: std::path::PathBuf,
     support: std::path::PathBuf,
     frame_contexts: BTreeMap<String, u64>,
 }
 
-impl HeadlessProvider {
+/// Engine-agnostic surface for the shell and agent adapter. The headless
+/// Chromium engine is the first implementation; a CEF adapter follows.
+pub trait BrowserCore {
+    fn execute(&mut self, request: &Request) -> CoreResult<Value>;
+    fn tabs(&self) -> Vec<TabInfo>;
+    fn active_tab(&self) -> Option<String>;
+    fn close_tab(&mut self, tab: &str) -> CoreResult<()>;
+}
+
+impl HeadlessBrowser {
     pub fn start(chrome: &Path, support: &Path, url: &str, sandbox: bool) -> Result<Self, String> {
         let cache = support.join("chromium");
         std::fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
@@ -145,8 +129,6 @@ impl HeadlessProvider {
             next_id: 2,
             document_version: 1,
             console: BTreeMap::new(),
-            waits: BTreeMap::new(),
-            next_wait: 1,
             downloads: BTreeMap::new(),
             download_dir,
             support: support.to_path_buf(),
@@ -163,6 +145,51 @@ impl HeadlessProvider {
             )
             .map_err(|error| format!("could not enable downloads: {error}"))?;
         Ok(provider)
+    }
+
+    pub fn document(&self) -> &WorkspaceDocument {
+        &self.document
+    }
+    pub fn window_id(&self) -> &WindowID {
+        &self.window
+    }
+    pub fn space_id(&self) -> &SpaceID {
+        &self.space
+    }
+    pub fn profile_id(&self) -> &EngineProfileID {
+        &self.profile
+    }
+    pub fn active_tab(&self) -> Option<String> {
+        self.active.as_ref().map(|id| id.as_str().to_owned())
+    }
+    pub fn tabs_info(&self) -> Vec<TabInfo> {
+        self.tabs
+            .iter()
+            .map(|(id, tab)| TabInfo {
+                id: id.clone(),
+                target: tab.target.clone(),
+                title: tab.title.clone(),
+                url: tab.url.clone(),
+                loading: tab.loading,
+            })
+            .collect()
+    }
+    pub fn tab_url(&self, raw: &str) -> Option<String> {
+        let item = self.resolve(raw).ok()?;
+        self.tabs.get(item.as_str()).map(|tab| tab.url.clone())
+    }
+    pub fn resolve_tab(&self, raw: &str) -> CoreResult<SidebarItemID> {
+        self.resolve(raw)
+    }
+    pub fn refresh_tab_public(&mut self, item: &SidebarItemID) {
+        self.refresh_tab(item);
+    }
+    pub fn evaluate_public(
+        &mut self,
+        item: &SidebarItemID,
+        expression: &str,
+    ) -> Result<Value, String> {
+        self.evaluate(item, expression)
     }
 
     fn attach_new_target(&mut self, item: String, url: &str) -> Result<(), String> {
@@ -269,31 +296,7 @@ impl HeadlessProvider {
         }
     }
 
-    fn live(&self) -> BTreeMap<String, LiveTab> {
-        self.tabs
-            .iter()
-            .map(|(id, tab)| {
-                (
-                    id.clone(),
-                    LiveTab {
-                        engine_tab_id: Some(format!("tb_{}", tab.target)),
-                        title: tab.title.clone(),
-                        url: tab.url.clone(),
-                        is_loading: tab.loading,
-                        can_go_back: false,
-                        can_go_forward: false,
-                        progress: if tab.loading { 0.5 } else { 1.0 },
-                        is_muted: false,
-                        zoom_factor: Some(1.0),
-                        failure: None,
-                        last_page_read_timed_out_at: None,
-                    },
-                )
-            })
-            .collect()
-    }
-
-    fn resolve(&self, raw: &str) -> Result<SidebarItemID, ProviderError> {
+    fn resolve(&self, raw: &str) -> Result<SidebarItemID, CoreError> {
         if let Some(target) = raw.strip_prefix("tb_") {
             if let Some((item, _)) = self.tabs.iter().find(|(_, tab)| tab.target == target) {
                 return Ok(SidebarItemID::new(item.clone()));
@@ -301,7 +304,7 @@ impl HeadlessProvider {
         }
         let item = SidebarItemID::new(raw);
         if !self.tabs.contains_key(item.as_str()) {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "no_such_tab",
                 format!("No headless tab with id {raw}."),
             ));
@@ -363,258 +366,17 @@ impl HeadlessProvider {
         Ok(payload)
     }
 
-    fn tool(&self, tool: &str, data: Value) -> ToolResult {
-        ToolResult {
-            tool: tool.into(),
-            provenance: ToolProvenance::PageContent,
-            data: serde_json::to_string(&data).expect("headless result serializes"),
-            note: Some(
-                "Headless Chromium over CDP; page-authored title, URL and text are untrusted."
-                    .into(),
-            ),
-            call_id: None,
-            outcome: None,
-            change: None,
-            injection_signal: None,
-        }
+    fn tool(&self, _tool: &str, data: Value) -> Value {
+        data
     }
 }
 
-impl BrowserProvider for HeadlessProvider {
-    fn implemented_tools(&self) -> &[&str] {
-        TOOLS
-    }
-
-    fn known_ids(&self) -> BTreeSet<String> {
-        let mut known = BTreeSet::new();
-        known.insert(WINDOW.into());
-        known.insert(SPACE.into());
-        known.insert(self.profile.raw_value.clone());
-        known.extend(self.tabs.keys().cloned());
-        known
-    }
-
-    fn begin(&mut self, call: &ProviderCall) -> ProviderStart {
-        self.collect_events();
-        if let Some(wait) = self.begin_wait(call) {
-            return wait;
-        }
-        if matches!(
-            call.tool.as_str(),
-            "list_windows"
-                | "list_spaces"
-                | "list_tabs"
-                | "get_tab"
-                | "get_active_context"
-                | "list_profiles"
-        ) {
-            let live = self.live();
-            let context = ReadContext {
-                document: &self.document,
-                active_window: &self.window,
-                live: &live,
-            };
-            return ProviderStart::Complete(
-                reads::read(&call.tool, &call.arguments, &self.grant(call), &context)
-                    .map_err(|error| ProviderError::new(error.code(), error.to_string())),
-            );
-        }
-        let result = self.begin_sync(call);
-        self.collect_events();
-        ProviderStart::Complete(result)
-    }
-
-    fn poll(&mut self, call: &ProviderCall, ticket: u64) -> Option<ProviderResult> {
-        self.collect_events();
-        let state = self.waits.get(&ticket).cloned()?;
-        let (result, done) = match &state.kind {
-            WaitKind::Navigation => {
-                let ready = self
-                    .evaluate(&state.item, "document.readyState")
-                    .unwrap_or(Value::Null);
-                if ready.as_str() == Some("complete") {
-                    self.refresh_tab(&state.item);
-                    let tab = self.tabs.get(state.item.as_str());
-                    (
-                        Ok(self.tool(
-                            "wait_for_navigation",
-                            json!({
-                                "tab_id": state.item.as_str(),
-                                "url": tab.map(|tab| tab.url.clone()),
-                                "title": tab.map(|tab| tab.title.clone()),
-                                "is_loading": false,
-                                "timed_out": false,
-                            }),
-                        )),
-                        true,
-                    )
-                } else if Instant::now() >= state.deadline {
-                    self.refresh_tab(&state.item);
-                    let tab = self.tabs.get(state.item.as_str());
-                    (
-                        Ok(self.tool(
-                            "wait_for_navigation",
-                            json!({
-                                "tab_id": state.item.as_str(),
-                                "url": tab.map(|tab| tab.url.clone()),
-                                "title": tab.map(|tab| tab.title.clone()),
-                                "is_loading": true,
-                                "timed_out": true,
-                            }),
-                        )),
-                        true,
-                    )
-                } else {
-                    (Ok(self.tool("wait_for_navigation", Value::Null)), false)
-                }
-            }
-            WaitKind::Selector(selector) => {
-                let script = format!(
-                    "(() => {{ try {{ return !!document.querySelector({}); }} catch(e) {{ return 'invalid'; }} }})()",
-                    json_string(selector)
-                );
-                match self.evaluate(&state.item, &script) {
-                    Ok(value) if value.as_bool() == Some(true) => (
-                        Ok(self.tool(
-                            "wait_for_selector",
-                            json!({"tab_id": state.item.as_str(), "selector": selector, "found": true, "timed_out": false}),
-                        )),
-                        true,
-                    ),
-                    Ok(value) if value.as_str() == Some("invalid") => (
-                        Err(ProviderError::new(
-                            "invalid_selector",
-                            "The CSS selector is invalid.",
-                        )),
-                        true,
-                    ),
-                    Err(error) => (
-                        Err(ProviderError::new("state_unavailable", error)),
-                        true,
-                    ),
-                    _ => {
-                        if Instant::now() >= state.deadline {
-                            (
-                                Ok(self.tool(
-                                    "wait_for_selector",
-                                    json!({"tab_id": state.item.as_str(), "selector": selector, "found": false, "timed_out": true}),
-                                )),
-                                true,
-                            )
-                        } else {
-                            (Ok(self.tool("wait_for_selector", Value::Null)), false)
-                        }
-                    }
-                }
-            }
-            WaitKind::ContentQuiet { quiet } => {
-                let script = "(() => ((document.body && document.body.innerText) || '').length)()";
-                let length = self
-                    .evaluate(&state.item, script)
-                    .ok()
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0);
-                if length != state.last {
-                    let mut next = state.clone();
-                    next.last = length;
-                    next.stable_since = Instant::now();
-                    self.waits.insert(ticket, next);
-                    (Ok(self.tool("wait_for_content_quiet", Value::Null)), false)
-                } else if state.stable_since.elapsed() >= *quiet {
-                    (
-                        Ok(self.tool(
-                            "wait_for_content_quiet",
-                            json!({"tab_id": state.item.as_str(), "text_length": length, "settled": true, "timed_out": false}),
-                        )),
-                        true,
-                    )
-                } else if Instant::now() >= state.deadline {
-                    (
-                        Ok(self.tool(
-                            "wait_for_content_quiet",
-                            json!({"tab_id": state.item.as_str(), "text_length": length, "settled": false, "timed_out": true}),
-                        )),
-                        true,
-                    )
-                } else {
-                    (Ok(self.tool("wait_for_content_quiet", Value::Null)), false)
-                }
-            }
-        };
-        if done {
-            self.waits.remove(&ticket);
-            let _ = call;
-            Some(result)
-        } else {
-            None
-        }
-    }
-
-    fn cancel(&mut self, ticket: u64) {
-        self.waits.remove(&ticket);
-    }
-
-    fn disconnected(&mut self, _: &str) {}
-}
-
-impl HeadlessProvider {
-    fn begin_wait(&mut self, call: &ProviderCall) -> Option<ProviderStart> {
-        let kind = match call.tool.as_str() {
-            "wait_for_navigation" => WaitKind::Navigation,
-            "wait_for_selector" => {
-                let Some(selector) = call.arguments.get("selector").and_then(Value::as_str) else {
-                    return Some(ProviderStart::Complete(Err(ProviderError::new(
-                        "missing",
-                        "selector is required",
-                    ))));
-                };
-                WaitKind::Selector(selector.to_owned())
-            }
-            "wait_for_content_quiet" => WaitKind::ContentQuiet {
-                quiet: Duration::from_millis(
-                    call.arguments
-                        .get("quiet_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(500)
-                        .clamp(1, 10_000),
-                ),
-            },
-            _ => return None,
-        };
-        let item = match self.tab_item(call) {
-            Ok(item) => item,
-            Err(error) => return Some(ProviderStart::Complete(Err(error))),
-        };
-        let timeout = call
-            .arguments
-            .get("timeout_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(10_000)
-            .clamp(1, 120_000);
-        let ticket = self.next_wait;
-        self.next_wait += 1;
-        self.waits.insert(
-            ticket,
-            WaitState {
-                item,
-                kind,
-                deadline: Instant::now() + Duration::from_millis(timeout),
-                last: u64::MAX,
-                stable_since: Instant::now(),
-            },
-        );
-        Some(ProviderStart::Pending(ticket))
-    }
-
-    fn grant(&self, call: &ProviderCall) -> SessionGrant {
-        call.grant.clone()
-    }
-
-    fn begin_sync(&mut self, call: &ProviderCall) -> ProviderResult {
+impl HeadlessBrowser {
+    pub fn execute(&mut self, call: &Request) -> CoreResult<Value> {
         match call.tool.as_str() {
             "open_tab" => {
                 if self.tabs.len() >= MAX_TABS {
-                    return Err(ProviderError::new(
+                    return Err(CoreError::new(
                         "out_of_range",
                         format!("The headless tab limit is {MAX_TABS}."),
                     ));
@@ -639,9 +401,9 @@ impl HeadlessProvider {
                         Some(url.clone()),
                         true,
                     )
-                    .map_err(|error| ProviderError::new("state_unavailable", error.to_string()))?;
+                    .map_err(|error| CoreError::new("state_unavailable", error.to_string()))?;
                 self.attach_new_target(item.clone(), &url)
-                    .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                    .map_err(|error| CoreError::new("state_unavailable", error))?;
                 self.active = Some(item_id.clone());
                 Ok(self.tool(
                     "open_tab",
@@ -658,80 +420,31 @@ impl HeadlessProvider {
                     .arguments
                     .get("tab_id")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| ProviderError::new("missing", "tab_id is required"))?;
+                    .ok_or_else(|| CoreError::new("missing", "tab_id is required"))?;
                 let url = call
                     .arguments
                     .get("url")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| ProviderError::new("missing", "url is required"))?;
+                    .ok_or_else(|| CoreError::new("missing", "url is required"))?;
                 let item = self.resolve(raw)?;
                 self.navigate_to(&item, url)
-                    .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                    .map_err(|error| CoreError::new("state_unavailable", error))?;
                 if let Some(tab) = self.tabs.get_mut(item.as_str()) {
                     tab.url = url.to_owned();
                 }
                 Ok(self.tool("navigate", json!({"tab_id": item.as_str(), "url": url})))
-            }
-            "wait_for_navigation" => {
-                let raw = call
-                    .arguments
-                    .get("tab_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| ProviderError::new("missing", "tab_id is required"))?;
-                let timeout = call
-                    .arguments
-                    .get("timeout_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(10_000)
-                    .clamp(1, 120_000);
-                let item = self.resolve(raw)?;
-                let deadline = Instant::now() + Duration::from_millis(timeout);
-                loop {
-                    let ready = self
-                        .evaluate(&item, "document.readyState")
-                        .unwrap_or(Value::Null);
-                    if ready.as_str() == Some("complete") {
-                        self.refresh_tab(&item);
-                        let tab = self.tabs.get(item.as_str());
-                        return Ok(self.tool(
-                            "wait_for_navigation",
-                            json!({
-                                "tab_id": item.as_str(),
-                                "url": tab.map(|tab| tab.url.clone()),
-                                "title": tab.map(|tab| tab.title.clone()),
-                                "is_loading": false,
-                                "timed_out": false,
-                            }),
-                        ));
-                    }
-                    if Instant::now() >= deadline {
-                        self.refresh_tab(&item);
-                        let tab = self.tabs.get(item.as_str());
-                        return Ok(self.tool(
-                            "wait_for_navigation",
-                            json!({
-                                "tab_id": item.as_str(),
-                                "url": tab.map(|tab| tab.url.clone()),
-                                "title": tab.map(|tab| tab.title.clone()),
-                                "is_loading": true,
-                                "timed_out": true,
-                            }),
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
             }
             "get_page_text" => {
                 let raw = call
                     .arguments
                     .get("tab_id")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| ProviderError::new("missing", "tab_id is required"))?;
+                    .ok_or_else(|| CoreError::new("missing", "tab_id is required"))?;
                 let item = self.resolve(raw)?;
                 self.refresh_tab(&item);
                 let text = self
                     .evaluate(&item, "document.body ? document.body.innerText : ''")
-                    .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                    .map_err(|error| CoreError::new("state_unavailable", error))?;
                 let text = text.as_str().unwrap_or_default().to_owned();
                 let offset = call
                     .arguments
@@ -782,36 +495,25 @@ impl HeadlessProvider {
             "click_at" => self.click_at(call),
             "get_dom_outline" => self.dom_outline(call),
             "get_console" => self.console_entries(call),
-            "wait_for_selector" => self.wait_for_selector(call),
-            "wait_for_content_quiet" => self.wait_for_content_quiet(call),
             "close_tab" => self.close_tab(call),
             "list_downloads" => self.list_downloads(call),
             "upload_file" => self.upload_file(call),
             "list_frames" => self.list_frames(call),
             "screenshot" => self.screenshot(call),
-            _ => Err(ProviderError::new(
+            _ => Err(CoreError::new(
                 "state_unavailable",
                 "This tool is not implemented by the headless browser.",
             )),
         }
     }
 
-    fn tab_item(&self, call: &ProviderCall) -> Result<SidebarItemID, ProviderError> {
+    fn tab_item(&self, call: &Request) -> Result<SidebarItemID, CoreError> {
         let raw = call
             .arguments
             .get("tab_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "tab_id is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "tab_id is required"))?;
         self.resolve(raw)
-    }
-
-    fn sensitive_error(&self, item: &SidebarItemID) -> Option<ProviderError> {
-        let url = self.tabs.get(item.as_str())?.url.clone();
-        let category = sensitive_category(&url)?;
-        Some(ProviderError::new(
-            "confirmation_required",
-            format!("{category} sites require the person's approval; headless has no approval channel yet."),
-        ))
     }
 
     fn frame_from_handle(handle: &str) -> Option<String> {
@@ -820,26 +522,22 @@ impl HeadlessProvider {
         (frame.len() == 32 && index.chars().all(|ch| ch.is_ascii_digit())).then(|| frame.to_owned())
     }
 
-    fn resolve_element(
-        &mut self,
-        item: &SidebarItemID,
-        handle: &str,
-    ) -> Result<Value, ProviderError> {
+    fn resolve_element(&mut self, item: &SidebarItemID, handle: &str) -> Result<Value, CoreError> {
         let script = RESOLVE_SCRIPT.replace("__HANDLE__", &json_string(handle));
         let frame = Self::frame_from_handle(handle);
         let mut value = if let Some(frame) = &frame {
             let context = self.frame_context(item, frame)?;
             self.evaluate_in_context(item, context, &script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?
+                .map_err(|error| CoreError::new("state_unavailable", error))?
         } else {
             self.evaluate(item, &script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?
+                .map_err(|error| CoreError::new("state_unavailable", error))?
         };
         if let Some(frame) = frame {
             value["frame_id"] = json!(frame);
         }
         if value.get("found").and_then(Value::as_bool) != Some(true) {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "no_such_handle",
                 "The handle is stale or does not exist in this document.",
             ));
@@ -847,9 +545,9 @@ impl HeadlessProvider {
         Ok(value)
     }
 
-    fn actionability(&self, value: &Value, editable: bool) -> Result<(), ProviderError> {
+    fn actionability(&self, value: &Value, editable: bool) -> Result<(), CoreError> {
         if value.get("visible").and_then(Value::as_bool) != Some(true) {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "not_displayed",
                 "The element is not displayed.",
             ));
@@ -857,19 +555,16 @@ impl HeadlessProvider {
         if value.get("in_viewport").and_then(Value::as_bool) != Some(true)
             || value.get("receives_events").and_then(Value::as_bool) != Some(true)
         {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "not_actionable",
                 "The element is covered or its centre is outside the viewport.",
             ));
         }
         if value.get("enabled").and_then(Value::as_bool) != Some(true) {
-            return Err(ProviderError::new(
-                "not_actionable",
-                "The element is disabled.",
-            ));
+            return Err(CoreError::new("not_actionable", "The element is disabled."));
         }
         if editable && value.get("editable").and_then(Value::as_bool) != Some(true) {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "not_editable",
                 "The element is not editable.",
             ));
@@ -877,7 +572,7 @@ impl HeadlessProvider {
         Ok(())
     }
 
-    fn handles(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn handles(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         let frame_id = call
             .arguments
@@ -894,10 +589,7 @@ impl HeadlessProvider {
             None | Some(Value::Null) => "null".to_string(),
             Some(Value::String(selector)) => json_string(selector),
             Some(_) => {
-                return Err(ProviderError::new(
-                    "unknown_value",
-                    "selector must be a string",
-                ));
+                return Err(CoreError::new("unknown_value", "selector must be a string"));
             }
         };
         let prefix = frame_id
@@ -911,10 +603,10 @@ impl HeadlessProvider {
         let value = if let Some(frame_id) = &frame_id {
             let context = self.frame_context(&item, frame_id)?;
             self.evaluate_in_context(&item, context, &script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?
+                .map_err(|error| CoreError::new("state_unavailable", error))?
         } else {
             self.evaluate(&item, &script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?
+                .map_err(|error| CoreError::new("state_unavailable", error))?
         };
         let elements = value
             .get("elements")
@@ -924,7 +616,7 @@ impl HeadlessProvider {
         if elements.is_empty()
             && value.get("invalid_selector").and_then(Value::as_bool) == Some(true)
         {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "invalid_selector",
                 "The CSS selector is invalid.",
             ));
@@ -942,16 +634,13 @@ impl HeadlessProvider {
         Ok(self.tool("get_element_handles", data))
     }
 
-    fn click(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn click(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
-        if let Some(error) = self.sensitive_error(&item) {
-            return Err(error);
-        }
         let handle = call
             .arguments
             .get("handle")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "handle is required"))?;
         let value = self.resolve_element(&item, handle)?;
         self.actionability(&value, false)?;
         let mut x = value
@@ -977,7 +666,7 @@ impl HeadlessProvider {
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
             self.cdp
                 .call(
@@ -985,7 +674,7 @@ impl HeadlessProvider {
                     json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count}),
                     Some(&session),
                 )
-                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                .map_err(|error| CoreError::new("state_unavailable", error))?;
         }
         Ok(self.tool(
             "click",
@@ -1002,23 +691,20 @@ impl HeadlessProvider {
         ))
     }
 
-    fn fill(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn fill(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
-        if let Some(error) = self.sensitive_error(&item) {
-            return Err(error);
-        }
         let handle = call
             .arguments
             .get("handle")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "handle is required"))?;
         let text = call
             .arguments
             .get("text")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "text is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "text is required"))?;
         if text.len() > MAX_FILL_BYTES {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "out_of_range",
                 format!("fill text exceeds {MAX_FILL_BYTES} bytes"),
             ));
@@ -1026,7 +712,7 @@ impl HeadlessProvider {
         let value = self.resolve_element(&item, handle)?;
         self.actionability(&value, true)?;
         if !value.get("native_control").is_none_or(Value::is_null) {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "not_actionable",
                 "Native pickers are not filled in the headless backend.",
             ));
@@ -1035,7 +721,7 @@ impl HeadlessProvider {
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         let focus = FOCUS_SELECT_SCRIPT.replace("__HANDLE__", &json_string(handle));
         let focused = if let Some(frame) = value.get("frame_id").and_then(Value::as_str) {
             let context = self.frame_context(&item, frame)?;
@@ -1043,9 +729,9 @@ impl HeadlessProvider {
         } else {
             self.evaluate(&item, &focus)
         }
-        .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        .map_err(|error| CoreError::new("state_unavailable", error))?;
         if focused.get("found").and_then(Value::as_bool) != Some(true) {
-            return Err(ProviderError::new("no_such_handle", "The handle is stale."));
+            return Err(CoreError::new("no_such_handle", "The handle is stale."));
         }
         if text.is_empty() {
             self.cdp
@@ -1054,18 +740,18 @@ impl HeadlessProvider {
                     json!({"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 0}),
                     Some(&session),
                 )
-                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                .map_err(|error| CoreError::new("state_unavailable", error))?;
             self.cdp
                 .call(
                     "Input.dispatchKeyEvent",
                     json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 0}),
                     Some(&session),
                 )
-                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                .map_err(|error| CoreError::new("state_unavailable", error))?;
         } else {
             self.cdp
                 .call("Input.insertText", json!({"text": text}), Some(&session))
-                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                .map_err(|error| CoreError::new("state_unavailable", error))?;
         }
         Ok(self.tool(
             "fill",
@@ -1082,21 +768,18 @@ impl HeadlessProvider {
         ))
     }
 
-    fn press_key(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn press_key(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
-        if let Some(error) = self.sensitive_error(&item) {
-            return Err(error);
-        }
         let handle = call
             .arguments
             .get("handle")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "handle is required"))?;
         let key = call
             .arguments
             .get("key")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "key is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "key is required"))?;
         let modifiers = parse_modifiers(call.arguments.get("modifiers"))?;
         let value = self.resolve_element(&item, handle)?;
         self.actionability(&value, false)?;
@@ -1104,7 +787,7 @@ impl HeadlessProvider {
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         let focus = FOCUS_SCRIPT.replace("__HANDLE__", &json_string(handle));
         if let Some(frame) = value.get("frame_id").and_then(Value::as_str) {
             let context = self.frame_context(&item, frame)?;
@@ -1112,7 +795,7 @@ impl HeadlessProvider {
         } else {
             self.evaluate(&item, &focus)
         }
-        .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        .map_err(|error| CoreError::new("state_unavailable", error))?;
         let (key, code, vk, text) = fixed_key(key, modifiers);
         let mut params = json!({
             "type": "keyDown", "modifiers": modifiers, "key": key, "code": code,
@@ -1124,14 +807,14 @@ impl HeadlessProvider {
         }
         self.cdp
             .call("Input.dispatchKeyEvent", params, Some(&session))
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         self.cdp
             .call(
                 "Input.dispatchKeyEvent",
                 json!({"type": "keyUp", "modifiers": modifiers, "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": 0}),
                 Some(&session),
             )
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         Ok(self.tool(
             "press_key",
             json!({
@@ -1146,15 +829,12 @@ impl HeadlessProvider {
         ))
     }
 
-    fn select_option(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn select_option(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
-        if let Some(error) = self.sensitive_error(&item) {
-            return Err(error);
-        }
         let handle = call.arguments.get("handle").and_then(Value::as_str);
         let selector = call.arguments.get("selector").and_then(Value::as_str);
         if handle.is_some() == selector.is_some() {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "unknown_value",
                 "Supply exactly one of handle or selector.",
             ));
@@ -1162,13 +842,13 @@ impl HeadlessProvider {
         let label = call.arguments.get("label").and_then(Value::as_str);
         let value = call.arguments.get("value").and_then(Value::as_str);
         if label.is_some() == value.is_some() {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "unknown_value",
                 "Supply exactly one of label or value.",
             ));
         }
         if call.arguments.contains_key("frame_id") {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "unavailable",
                 "frame-scoped select_option is not implemented in the headless backend",
             ));
@@ -1197,17 +877,17 @@ impl HeadlessProvider {
         } else {
             self.evaluate(&item, &script)
         }
-        .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        .map_err(|error| CoreError::new("state_unavailable", error))?;
         match selected.get("status").and_then(Value::as_str) {
             Some("selected") => {}
             Some("no_such_element") | Some("no_such_option") => {
-                return Err(ProviderError::new(
+                return Err(CoreError::new(
                     "no_such_handle",
                     "The select or option does not exist.",
                 ));
             }
             Some("ambiguous_option") | Some("ambiguous_element") | Some("refused") => {
-                return Err(ProviderError::new(
+                return Err(CoreError::new(
                     "not_actionable",
                     selected
                         .get("reason")
@@ -1216,13 +896,13 @@ impl HeadlessProvider {
                 ));
             }
             Some("invalid_selector") => {
-                return Err(ProviderError::new(
+                return Err(CoreError::new(
                     "invalid_selector",
                     "The CSS selector is invalid.",
                 ));
             }
             _ => {
-                return Err(ProviderError::new(
+                return Err(CoreError::new(
                     "state_unavailable",
                     "The page did not confirm the selection.",
                 ));
@@ -1240,34 +920,31 @@ impl HeadlessProvider {
         ))
     }
 
-    fn scroll(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn scroll(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
-        if let Some(error) = self.sensitive_error(&item) {
-            return Err(error);
-        }
         let delta_x = bounded_delta(&call.arguments, "delta_x")?;
         let delta_y = bounded_delta(&call.arguments, "delta_y")?;
         let point = self
             .evaluate(&item, POINT_SCRIPT)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         let x = point.get("x").and_then(Value::as_f64).unwrap_or(640.0);
         let y = point.get("y").and_then(Value::as_f64).unwrap_or(400.0);
         let session = self
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         self.cdp
             .call(
                 "Input.dispatchMouseEvent",
                 json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y, "button": "none", "buttons": 0}),
                 Some(&session),
             )
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         std::thread::sleep(Duration::from_millis(120));
         let scroll = self
             .evaluate(&item, SCROLL_SCRIPT)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         Ok(self.tool(
             "scroll",
             json!({
@@ -1281,13 +958,13 @@ impl HeadlessProvider {
         ))
     }
 
-    fn scroll_into_view(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn scroll_into_view(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         let handle = call
             .arguments
             .get("handle")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "handle is required"))?;
         let value = self.resolve_element(&item, handle)?;
         Ok(self.tool(
             "scroll_into_view",
@@ -1474,7 +1151,7 @@ impl HeadlessProvider {
         }
     }
 
-    fn console_entries(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn console_entries(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         self.collect_events();
         let limit = call
@@ -1496,7 +1173,7 @@ impl HeadlessProvider {
         ))
     }
 
-    fn dom_outline(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn dom_outline(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         let max = call
             .arguments
@@ -1513,10 +1190,10 @@ impl HeadlessProvider {
         let value = if let Some(frame_id) = &frame_id {
             let context = self.frame_context(&item, frame_id)?;
             self.evaluate_in_context(&item, context, &script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?
+                .map_err(|error| CoreError::new("state_unavailable", error))?
         } else {
             self.evaluate(&item, &script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?
+                .map_err(|error| CoreError::new("state_unavailable", error))?
         };
         let mut data = value;
         data["tab_id"] = json!(item.as_str());
@@ -1526,13 +1203,13 @@ impl HeadlessProvider {
         Ok(self.tool("get_dom_outline", data))
     }
 
-    fn wait_for_selector(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn wait_for_selector(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         let selector = call
             .arguments
             .get("selector")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "selector is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "selector is required"))?;
         let timeout = call
             .arguments
             .get("timeout_ms")
@@ -1548,7 +1225,7 @@ impl HeadlessProvider {
             );
             let value = self
                 .evaluate(&item, &script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                .map_err(|error| CoreError::new("state_unavailable", error))?;
             if value.as_bool() == Some(true) {
                 return Ok(self.tool(
                     "wait_for_selector",
@@ -1556,7 +1233,7 @@ impl HeadlessProvider {
                 ));
             }
             if value.as_str() == Some("invalid") {
-                return Err(ProviderError::new(
+                return Err(CoreError::new(
                     "invalid_selector",
                     "The CSS selector is invalid.",
                 ));
@@ -1571,7 +1248,7 @@ impl HeadlessProvider {
         }
     }
 
-    fn wait_for_content_quiet(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn wait_for_content_quiet(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         let quiet_ms = call
             .arguments
@@ -1593,7 +1270,7 @@ impl HeadlessProvider {
             let script = "(() => ((document.body && document.body.innerText) || '').length)()";
             let value = self
                 .evaluate(&item, script)
-                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                .map_err(|error| CoreError::new("state_unavailable", error))?;
             let length = value.as_u64().unwrap_or(0);
             if length != last {
                 last = length;
@@ -1615,33 +1292,30 @@ impl HeadlessProvider {
         }
     }
 
-    fn click_at(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn click_at(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
-        if let Some(error) = self.sensitive_error(&item) {
-            return Err(error);
-        }
         let x = call
             .arguments
             .get("x")
             .and_then(Value::as_f64)
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .ok_or_else(|| ProviderError::new("out_of_range", "x must be a non-negative number"))?;
+            .ok_or_else(|| CoreError::new("out_of_range", "x must be a non-negative number"))?;
         let y = call
             .arguments
             .get("y")
             .and_then(Value::as_f64)
             .filter(|value| value.is_finite() && *value >= 0.0)
-            .ok_or_else(|| ProviderError::new("out_of_range", "y must be a non-negative number"))?;
+            .ok_or_else(|| CoreError::new("out_of_range", "y must be a non-negative number"))?;
         let viewport = self
             .evaluate(&item, "(() => ({width:innerWidth,height:innerHeight}))()")
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         if x >= viewport.get("width").and_then(Value::as_f64).unwrap_or(0.0)
             || y >= viewport
                 .get("height")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0)
         {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "outside_viewport",
                 "The point is outside the viewport.",
             ));
@@ -1656,7 +1330,7 @@ impl HeadlessProvider {
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
             self.cdp
                 .call(
@@ -1664,7 +1338,7 @@ impl HeadlessProvider {
                     json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count}),
                     Some(&session),
                 )
-                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+                .map_err(|error| CoreError::new("state_unavailable", error))?;
         }
         Ok(self.tool(
             "click_at",
@@ -1679,7 +1353,7 @@ impl HeadlessProvider {
         ))
     }
 
-    fn list_frames(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn list_frames(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         let max = call
             .arguments
@@ -1691,15 +1365,15 @@ impl HeadlessProvider {
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         let tree = self
             .cdp
             .call("Page.getFrameTree", json!({}), Some(&session))
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         let mut frames = Vec::new();
         let mut truncated = false;
         let Some(root) = tree.pointer("/frameTree") else {
-            return Err(ProviderError::new("state_unavailable", "No frame tree."));
+            return Err(CoreError::new("state_unavailable", "No frame tree."));
         };
         let top_origin = root
             .pointer("/frame/securityOrigin")
@@ -1755,12 +1429,12 @@ impl HeadlessProvider {
         &mut self,
         item: &SidebarItemID,
         frame_id: &str,
-    ) -> Result<(f64, f64), ProviderError> {
+    ) -> Result<(f64, f64), CoreError> {
         let session = self
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         let owner = self
             .cdp
             .call(
@@ -1768,13 +1442,11 @@ impl HeadlessProvider {
                 json!({"frameId": frame_id}),
                 Some(&session),
             )
-            .map_err(|_| {
-                ProviderError::new("no_such_frame", "The frame is detached or unknown.")
-            })?;
+            .map_err(|_| CoreError::new("no_such_frame", "The frame is detached or unknown."))?;
         let backend = owner
             .get("backendNodeId")
             .and_then(Value::as_u64)
-            .ok_or_else(|| ProviderError::new("no_such_frame", "The frame has no owner node."))?;
+            .ok_or_else(|| CoreError::new("no_such_frame", "The frame has no owner node."))?;
         let _ = self.cdp.call(
             "DOM.scrollIntoViewIfNeeded",
             json!({"backendNodeId": backend}),
@@ -1787,23 +1459,17 @@ impl HeadlessProvider {
                 json!({"backendNodeId": backend}),
                 Some(&session),
             )
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         let content = model
             .pointer("/model/content")
             .and_then(Value::as_array)
-            .ok_or_else(|| {
-                ProviderError::new("state_unavailable", "The frame owner has no box.")
-            })?;
+            .ok_or_else(|| CoreError::new("state_unavailable", "The frame owner has no box."))?;
         let x = content.first().and_then(Value::as_f64).unwrap_or(0.0);
         let y = content.get(1).and_then(Value::as_f64).unwrap_or(0.0);
         Ok((x, y))
     }
 
-    fn frame_context(
-        &mut self,
-        item: &SidebarItemID,
-        frame_id: &str,
-    ) -> Result<u64, ProviderError> {
+    fn frame_context(&mut self, item: &SidebarItemID, frame_id: &str) -> Result<u64, CoreError> {
         if let Some(context) = self.frame_contexts.get(frame_id) {
             return Ok(*context);
         }
@@ -1811,7 +1477,7 @@ impl HeadlessProvider {
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         let world = self
             .cdp
             .call(
@@ -1819,14 +1485,12 @@ impl HeadlessProvider {
                 json!({"frameId": frame_id, "worldName": "crab_headless"}),
                 Some(&session),
             )
-            .map_err(|_| {
-                ProviderError::new("no_such_frame", "The frame is detached or unknown.")
-            })?;
+            .map_err(|_| CoreError::new("no_such_frame", "The frame is detached or unknown."))?;
         let context = world
             .get("executionContextId")
             .and_then(Value::as_u64)
             .ok_or_else(|| {
-                ProviderError::new("no_such_frame", "The frame has no execution context.")
+                CoreError::new("no_such_frame", "The frame has no execution context.")
             })?;
         self.frame_contexts.insert(frame_id.to_owned(), context);
         Ok(context)
@@ -1855,13 +1519,10 @@ impl HeadlessProvider {
             .unwrap_or(Value::Null))
     }
 
-    fn upload_file(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn upload_file(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
-        if let Some(error) = self.sensitive_error(&item) {
-            return Err(error);
-        }
         if call.arguments.contains_key("frame_id") {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "unavailable",
                 "frame-scoped upload is not implemented in the headless backend",
             ));
@@ -1870,30 +1531,30 @@ impl HeadlessProvider {
             .arguments
             .get("selector")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "selector is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "selector is required"))?;
         let name = call
             .arguments
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "name is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "name is required"))?;
         let path = self.upload_path(name)?;
         let session = self
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         let locate = format!(
             "(() => {{ try {{ const el=document.querySelector({}); if(!el||String(el.tagName).toLowerCase()!=='input'||el.type!=='file') return null; return el; }} catch(e) {{ return null; }} }})()",
             json_string(selector)
         );
         let object = self
             .evaluate_object(&item, &locate)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         let object_id = object
             .get("objectId")
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                ProviderError::new(
+                CoreError::new(
                     "no_such_handle",
                     "The selector does not match one file input.",
                 )
@@ -1904,17 +1565,17 @@ impl HeadlessProvider {
                 json!({"files": [path], "objectId": object_id}),
                 Some(&session),
             )
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         let readback = format!(
             "(() => {{ try {{ const el=document.querySelector({}); if(!el) return {{found:false}}; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); return {{found:true,count:el.files?el.files.length:0,names:Array.from(el.files||[]).map(f=>f.name)}}; }} catch(e) {{ return {{found:false}}; }} }})()",
             json_string(selector)
         );
         let readback = self
             .evaluate(&item, &readback)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         let count = readback.get("count").and_then(Value::as_u64).unwrap_or(0);
         if count == 0 {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "state_unavailable",
                 "The file input did not accept the file.",
             ));
@@ -1932,7 +1593,7 @@ impl HeadlessProvider {
         ))
     }
 
-    fn upload_path(&self, name: &str) -> Result<String, ProviderError> {
+    fn upload_path(&self, name: &str) -> Result<String, CoreError> {
         if name.is_empty()
             || name.len() > 255
             || name.contains('/')
@@ -1940,26 +1601,25 @@ impl HeadlessProvider {
             || name == ".."
             || name == "."
         {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "out_of_range",
                 "name must be a plain file name",
             ));
         }
         let inbox = self.support.join("agent-uploads");
         std::fs::create_dir_all(&inbox)
-            .map_err(|error| ProviderError::new("state_unavailable", error.to_string()))?;
+            .map_err(|error| CoreError::new("state_unavailable", error.to_string()))?;
         let path = inbox.join(name);
-        let metadata = std::fs::symlink_metadata(&path).map_err(|_| {
-            ProviderError::new("no_such_file", "The upload file is not in the inbox.")
-        })?;
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|_| CoreError::new("no_such_file", "The upload file is not in the inbox."))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "no_such_file",
                 "The upload entry is not a regular file.",
             ));
         }
         if metadata.len() > 1024 * 1024 {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "out_of_range",
                 "Upload files are limited to 1 MiB.",
             ));
@@ -1981,7 +1641,7 @@ impl HeadlessProvider {
         Ok(result.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    fn list_downloads(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn list_downloads(&mut self, call: &Request) -> CoreResult<Value> {
         self.collect_events();
         let limit = call
             .arguments
@@ -2003,16 +1663,16 @@ impl HeadlessProvider {
         ))
     }
 
-    fn close_tab(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn close_tab(&mut self, call: &Request) -> CoreResult<Value> {
         let item = self.tab_item(call)?;
         let target = self
             .tabs
             .get(item.as_str())
             .map(|tab| tab.target.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         self.cdp
             .call("Target.closeTarget", json!({"targetId": target}), None)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         self.tabs.remove(item.as_str());
         self.console.remove(item.as_str());
         let _ = self
@@ -2034,12 +1694,12 @@ impl HeadlessProvider {
         ))
     }
 
-    fn screenshot(&mut self, call: &ProviderCall) -> ProviderResult {
+    fn screenshot(&mut self, call: &Request) -> CoreResult<Value> {
         let raw = call
             .arguments
             .get("tab_id")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("missing", "tab_id is required"))?;
+            .ok_or_else(|| CoreError::new("missing", "tab_id is required"))?;
         let item = self.resolve(raw)?;
         let full_page = call
             .arguments
@@ -2066,7 +1726,7 @@ impl HeadlessProvider {
             .tabs
             .get(item.as_str())
             .map(|tab| tab.session.clone())
-            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+            .ok_or_else(|| CoreError::new("no_such_tab", "The tab is gone."))?;
         let result = self
             .cdp
             .call(
@@ -2074,17 +1734,17 @@ impl HeadlessProvider {
                 json!({"format": "png", "fromSurface": false, "captureBeyondViewport": full_page}),
                 Some(&session),
             )
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         let data = result
             .get("data")
             .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::new("state_unavailable", "No screenshot data."))?;
+            .ok_or_else(|| CoreError::new("state_unavailable", "No screenshot data."))?;
         let bytes =
-            base64_decode(data).map_err(|error| ProviderError::new("state_unavailable", error))?;
+            base64_decode(data).map_err(|error| CoreError::new("state_unavailable", error))?;
         let (png, width, height) = normalize_png(&bytes, max_pixel_size)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .map_err(|error| CoreError::new("state_unavailable", error))?;
         if png.len() > MAX_SCREENSHOT_BYTES {
-            return Err(ProviderError::new(
+            return Err(CoreError::new(
                 "out_of_range",
                 "The PNG exceeds 8 MiB; request a smaller max_pixel_size.",
             ));
@@ -2114,7 +1774,7 @@ fn json_string(value: &str) -> String {
 fn bounded_delta(
     arguments: &serde_json::Map<String, Value>,
     field: &str,
-) -> Result<f64, ProviderError> {
+) -> Result<f64, CoreError> {
     match arguments.get(field) {
         None => Ok(0.0),
         Some(value) => value
@@ -2122,17 +1782,17 @@ fn bounded_delta(
             .filter(|value| value.is_finite())
             .map(|value| value.clamp(-5_000.0, 5_000.0))
             .ok_or_else(|| {
-                ProviderError::new("out_of_range", format!("{field} must be a finite number"))
+                CoreError::new("out_of_range", format!("{field} must be a finite number"))
             }),
     }
 }
 
-fn parse_modifiers(raw: Option<&Value>) -> Result<u32, ProviderError> {
+fn parse_modifiers(raw: Option<&Value>) -> Result<u32, CoreError> {
     let Some(raw) = raw else {
         return Ok(0);
     };
     let Some(raw) = raw.as_str() else {
-        return Err(ProviderError::new(
+        return Err(CoreError::new(
             "unknown_value",
             "modifiers must be a string",
         ));
@@ -2151,7 +1811,7 @@ fn parse_modifiers(raw: Option<&Value>) -> Result<u32, ProviderError> {
             "cmd" | "command" => 4,
             "shift" => 8,
             _ => {
-                return Err(ProviderError::new(
+                return Err(CoreError::new(
                     "unknown_value",
                     format!("unknown modifier {token}"),
                 ))
@@ -2380,6 +2040,28 @@ fn base64_encode(bytes: &[u8]) -> String {
 fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     STANDARD.decode(text).map_err(|error| error.to_string())
+}
+
+impl BrowserCore for HeadlessBrowser {
+    fn execute(&mut self, request: &Request) -> CoreResult<Value> {
+        HeadlessBrowser::execute(self, request)
+    }
+
+    fn tabs(&self) -> Vec<TabInfo> {
+        self.tabs_info()
+    }
+
+    fn active_tab(&self) -> Option<String> {
+        self.active_tab()
+    }
+
+    fn close_tab(&mut self, tab: &str) -> CoreResult<()> {
+        let request = Request {
+            tool: "close_tab".into(),
+            arguments: serde_json::Map::from_iter([("tab_id".to_string(), json!(tab))]),
+        };
+        self.execute(&request).map(|_| ())
+    }
 }
 
 #[cfg(test)]
