@@ -66,6 +66,20 @@ Component kit. It is a full-window gallery, not a product destination:
 - sidebar rows, toolbar, page sections, empty states;
 - agent chat header, activity, approval sheet and composer.
 
+### 2026-11-17 adaptive context sidebar
+
+The reference widths (44 / 154 / flexible / 296) are now a budget rather than a
+fixed layout: rail and agent column stay, and the contextual sidebar yields
+before the page drops under 600 pt.
+
+- `State::window_width` comes from the shell's own root `on_layout`, so the rule
+  is about content width, not the OS frame.
+- Collapse is automatic under 1,094 pt (44 + 154 + 296 + 600) and manual from a
+  rail toggle; a surface that lives in the sidebar (settings, library, profile
+  switcher) always reveals it.
+- The agent panel stays docked for now; the 900–999 pt drawer and little-window
+  sheets are still open.
+
 ### 2026-11-17 shell material pass (S3)
 
 The accepted lab tokens are in the shell, kept quiet:

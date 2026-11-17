@@ -83,6 +83,11 @@ struct State {
     library: library::LibraryState,
     settings: settings::SettingsState,
     components: components::ComponentsState,
+    /// Content width in logical points, from the shell's own layout. Drives the
+    /// adaptive column budget.
+    window_width: f32,
+    /// The person collapsed the contextual sidebar on purpose.
+    context_collapsed: bool,
     /// `--core-journey`: run the shared journey once, print the receipt, close.
     core_journey: bool,
     journey_done: bool,
@@ -159,6 +164,8 @@ impl State {
             library: library::LibraryState::default(),
             settings: settings::SettingsState::default(),
             components: components::ComponentsState::default(),
+            window_width: 1_280.0,
+            context_collapsed: false,
             core_journey: false,
             journey_done: false,
             grab: None,
@@ -1216,6 +1223,24 @@ fn setup(state: &mut State, waker: rune::Waker) {
     state.grab = Some(rune::ImageCache::new(waker).load(components::GRAB_PNG));
 }
 
+/// Rail and agent column are fixed; the page keeps at least this much room.
+const RAIL_WIDTH: f32 = 44.0;
+const CHAT_WIDTH: f32 = 296.0;
+const PAGE_MIN_WIDTH: f32 = 600.0;
+
+/// Whether the contextual sidebar is drawn.
+///
+/// A surface that lives inside the sidebar (settings, library, the profile
+/// switcher) always reveals it. Otherwise the person's collapse wins, and below
+/// the page budget the sidebar collapses on its own rather than squeezing the
+/// page under [`PAGE_MIN_WIDTH`].
+fn context_visible(width: f32, context_width: f32, collapsed: bool, forced: bool) -> bool {
+    if forced {
+        return true;
+    }
+    !collapsed && width - RAIL_WIDTH - CHAT_WIDTH - context_width >= PAGE_MIN_WIDTH
+}
+
 fn view(state: &State, _: &mut Cx<State>) -> El {
     if state.components.open {
         components::park_native_page(state);
@@ -1234,6 +1259,14 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     let rail_item = |icon: &'static rune::Icon, label: &'static str, selected: bool| {
         ui::RailItem::new(icon, label).selected(selected).build()
     };
+    let switcher_open = profiles::switcher_open(state);
+    let context_width = if switcher_open { 300.0 } else { 154.0 };
+    let show_context = context_visible(
+        state.window_width,
+        context_width,
+        state.context_collapsed,
+        switcher_open || settings::is_open(state) || library::is_open(state),
+    );
     let rail = col()
         .key("rust-rail")
         .w(44.0)
@@ -1286,6 +1319,13 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 }),
         )
         .child(el().h(0.0).grow(1.0))
+        .child(
+            rail_item(&icons::PANEL, "Sidebar", show_context)
+                .key("rust-rail-sidebar")
+                .on_press_tx(|state: &mut State, _tx: &mut Tx| {
+                    state.context_collapsed = !state.context_collapsed;
+                }),
+        )
         .child(
             rail_item(&icons::SETTINGS, "Settings", settings::is_open(state))
                 .key("rust-rail-settings")
@@ -1414,8 +1454,6 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .min_w(154.0)
         .h_full()
         .fill(rune::Color::WHITE.alpha(0.045));
-    let switcher_open = profiles::switcher_open(state);
-    let context_width = if switcher_open { 300.0 } else { 154.0 };
     let context = if switcher_open {
         profiles::sidebar(state)
     } else if settings::is_open(state) {
@@ -1807,6 +1845,12 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .key("rust-harbour")
         .w_full()
         .h_full()
+        .on_layout(|state: &mut State, rect| {
+            let width = rect[2];
+            if width.is_finite() && width > 0.0 {
+                state.window_width = width;
+            }
+        })
         .child(wall)
         .child(
             row()
@@ -1815,7 +1859,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .gap(0.0)
                 .child(rail)
-                .child(context)
+                .child(if show_context { context } else { el().w(0.0) })
                 .child(page)
                 .child(chat),
         )
@@ -1978,6 +2022,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_context_sidebar_yields_before_the_page_does() {
+        // 44 + 154 + 296 = 494 of chrome; 1,280 leaves 786 for the page.
+        assert!(context_visible(1_280.0, 154.0, false, false));
+        // The budget is 494 + 600 = 1,094, so the sidebar goes just under it.
+        assert!(context_visible(1_100.0, 154.0, false, false));
+        assert!(!context_visible(1_090.0, 154.0, false, false));
+        // The profile switcher is wider, so it needs more room.
+        assert!(!context_visible(1_200.0, 300.0, false, false));
+        assert!(context_visible(1_400.0, 300.0, false, false));
+    }
+
+    #[test]
+    fn a_person_collapse_wins_but_a_sidebar_surface_reveals_it() {
+        assert!(!context_visible(1_600.0, 154.0, true, false));
+        assert!(context_visible(1_600.0, 154.0, true, true));
+        assert!(context_visible(900.0, 154.0, false, true));
+    }
 
     #[test]
     fn resolving_an_expired_approval_drops_it_and_explains_why() {
