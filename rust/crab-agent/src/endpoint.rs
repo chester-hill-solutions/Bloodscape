@@ -217,12 +217,14 @@ impl ReadEndpoint {
     }
 
     /// Start the shipped headless browser endpoint. It has the same own-tab
-    /// authority as the journey preview but a production discovery label.
+    /// authority and explicit page-action grant as the interaction preview but
+    /// a production discovery label.
     pub fn start_headless(support: &Path, grant: SessionGrant) -> io::Result<Self> {
-        let expected = crate::journey::own_tab_grant(grant.profile_id.clone(), grant.transport);
+        let expected =
+            crate::interaction::interaction_grant(grant.profile_id.clone(), grant.transport);
         if grant != expected {
             return Err(io::Error::other(
-                "headless endpoint requires the exact own-tab grant",
+                "headless endpoint requires the exact interaction grant",
             ));
         }
         Self::start_inner(support, grant, EndpointMode::Headless)
