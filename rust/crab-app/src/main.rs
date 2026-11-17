@@ -758,6 +758,34 @@ fn split_active_pane(state: &mut State, tx: &mut Tx) {
     }
 }
 
+/// Rotate the active pane's group onto the other axis.
+fn rotate_panes(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) || state.close_flow.window_closing() {
+        return;
+    }
+    let Some(pane) = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+        .and_then(|space| space.effective_active_pane_id())
+        .cloned()
+    else {
+        state.notice = "There is no pane to rotate".into();
+        return;
+    };
+    match state
+        .document
+        .toggle_pane_orientation(&state.window, &state.space, &pane)
+    {
+        Ok(()) => {
+            state.sync_browsers();
+            tx.wake_after(std::time::Duration::from_millis(1));
+        }
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
 fn close_tab(state: &mut State, tx: &mut Tx) {
     if auth_flows::review_open(state) {
         return;
@@ -1275,6 +1303,16 @@ fn setup(state: &mut State, waker: rune::Waker) {
     state.grab = Some(rune::ImageCache::new(waker).load(components::GRAB_PNG));
 }
 
+fn pane_count(state: &State) -> usize {
+    state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+        .map(|space| space.content.len())
+        .unwrap_or(0)
+}
+
 /// The active space's panes and the tabs they show, in tree order.
 fn pane_items(state: &State) -> Vec<(PaneID, SidebarItemID)> {
     let Some(space) = state
@@ -1592,6 +1630,10 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
         split_row = split_row.on_select(split_active_pane);
     }
+    let mut rotate_row = ui::SidebarRow::new("Rotate panes").icon(&icons::PANEL);
+    if pane_count(state) > 1 && !auth_flows::review_open(state) {
+        rotate_row = rotate_row.on_select(rotate_panes);
+    }
     let mut new_folder_row = ui::SidebarRow::new("New folder").icon(&icons::PLUS);
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
         new_folder_row = new_folder_row.on_select(spaces::new_folder);
@@ -1622,6 +1664,12 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             split_row
                 .build(harbour::kit())
                 .key("rust-split-pane")
+                .w_full(),
+        )
+        .child(
+            rotate_row
+                .build(harbour::kit())
+                .key("rust-rotate-panes")
                 .w_full(),
         )
         .child(

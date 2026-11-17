@@ -523,3 +523,58 @@ fn splitting_a_pane_places_a_new_tab_beside_it() {
     assert_eq!(shrunk.pane_ids().len(), before_count);
     assert!(!shrunk.pane_ids().iter().any(|id| id.as_str() == "pn_split"));
 }
+
+#[test]
+fn rotating_a_pane_group_flips_its_axis() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = document.workspace().windows[0].id.clone();
+    let space = document.workspace().windows[0].spaces[0].id.clone();
+    let pane = document.workspace().windows[0].spaces[0].content[0]
+        .id
+        .clone();
+    let before = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("layout");
+    assert_eq!(before.arrangement(), Some(crab_state::PaneArrangement::Row));
+
+    document
+        .toggle_pane_orientation(&window, &space, &pane)
+        .expect("toggled");
+
+    let after = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("layout");
+    assert_eq!(
+        after.arrangement(),
+        Some(crab_state::PaneArrangement::Column)
+    );
+    assert_eq!(
+        after.pane_ids().len(),
+        before.pane_ids().len(),
+        "rotating keeps every pane"
+    );
+}
+
+#[test]
+fn a_single_pane_has_nothing_to_rotate() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = document.workspace().windows[0].id.clone();
+    let space_id = document.workspace().windows[0].spaces[0].id.clone();
+    let item = document.workspace().windows[0].spaces[0].content[0]
+        .item_id
+        .clone();
+    // Collapse the space to one pane first.
+    document
+        .close_tab(&window, &space_id, &item, false, 0.0)
+        .expect("closed");
+    let remaining = document.workspace().windows[0].spaces[0]
+        .content
+        .first()
+        .map(|pane| pane.id.clone());
+    let Some(remaining) = remaining else {
+        return;
+    };
+    assert!(document
+        .toggle_pane_orientation(&window, &space_id, &remaining)
+        .is_err());
+}

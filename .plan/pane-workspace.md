@@ -146,6 +146,11 @@ first port slice is now in `crab-state`:
   border. Clicking the page itself still belongs to CEF, so focus comes from the
   header.
 
-Still open for Rust parity, in order: the edit reducers (move/split by drop,
-rotate a group, drag a divider, equalize), pane focus by clicking a pane,
-closing a pane rather than just its tab, and the packaged checks PW6 covers.
+- **Rotate** — `PaneLayout::toggled_group` turns the smallest split that
+  directly contains a pane onto the other axis, leaving other groups alone;
+  `WorkspaceDocument::toggle_pane_orientation` stores it and `Rotate panes` in the
+  sidebar footer applies it to the active pane.
+
+Still open for Rust parity, in order: drop placement (move a tab beside another),
+divider dragging, equalize, pane focus by clicking a page, and the packaged
+checks PW6 covers.

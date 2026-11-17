@@ -280,6 +280,57 @@ impl PaneLayout {
         }
     }
 
+    /// Turn the smallest split that directly contains `pane` on the other axis,
+    /// leaving the other groups alone.
+    pub fn toggled_group(&self, pane: &PaneID) -> Option<Self> {
+        self.toggle_containing(pane).filter(PaneLayout::is_valid)
+    }
+
+    fn toggle_containing(&self, pane: &PaneID) -> Option<Self> {
+        match self {
+            Self::Pane { .. } => None,
+            Self::Split {
+                id,
+                arrangement,
+                fraction,
+                first,
+                second,
+            } => {
+                if matches!(first.as_ref(), Self::Pane { pane: here } if here == pane)
+                    || matches!(second.as_ref(), Self::Pane { pane: here } if here == pane)
+                {
+                    return Some(Self::Split {
+                        id: id.clone(),
+                        arrangement: match arrangement {
+                            PaneArrangement::Row => PaneArrangement::Column,
+                            PaneArrangement::Column => PaneArrangement::Row,
+                        },
+                        fraction: *fraction,
+                        first: first.clone(),
+                        second: second.clone(),
+                    });
+                }
+                if let Some(changed) = first.toggle_containing(pane) {
+                    return Some(Self::Split {
+                        id: id.clone(),
+                        arrangement: *arrangement,
+                        fraction: *fraction,
+                        first: Box::new(changed),
+                        second: second.clone(),
+                    });
+                }
+                let changed = second.toggle_containing(pane)?;
+                Some(Self::Split {
+                    id: id.clone(),
+                    arrangement: *arrangement,
+                    fraction: *fraction,
+                    first: first.clone(),
+                    second: Box::new(changed),
+                })
+            }
+        }
+    }
+
     /// The tree without `pane`, or `None` when nothing would be left.
     pub fn removing(&self, pane: &PaneID) -> Option<Self> {
         let keep: BTreeSet<&PaneID> = self
@@ -615,6 +666,46 @@ mod tests {
         assert_eq!(
             layout.removing(&PaneID::new("b")),
             Some(PaneLayout::leaf(PaneID::new("a")))
+        );
+    }
+
+    #[test]
+    fn rotating_a_group_turns_only_that_split() {
+        let layout = PaneLayout::split(
+            "outer",
+            PaneArrangement::Row,
+            0.5,
+            PaneLayout::leaf(PaneID::new("a")),
+            PaneLayout::split(
+                "inner",
+                PaneArrangement::Column,
+                0.5,
+                PaneLayout::leaf(PaneID::new("b")),
+                PaneLayout::leaf(PaneID::new("c")),
+            ),
+        );
+        let rotated = layout.toggled_group(&PaneID::new("b")).expect("rotated");
+        let PaneLayout::Split {
+            arrangement: outer,
+            second,
+            ..
+        } = &rotated
+        else {
+            panic!("expected a split");
+        };
+        assert_eq!(*outer, PaneArrangement::Row, "the outer group is untouched");
+        let PaneLayout::Split {
+            arrangement: inner, ..
+        } = second.as_ref()
+        else {
+            panic!("expected the inner split");
+        };
+        assert_eq!(*inner, PaneArrangement::Row, "the inner split turned");
+        assert!(rotated.is_valid());
+        // A single pane has no group to rotate.
+        assert_eq!(
+            PaneLayout::leaf(PaneID::new("a")).toggled_group(&PaneID::new("a")),
+            None
         );
     }
 

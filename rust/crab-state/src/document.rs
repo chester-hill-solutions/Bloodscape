@@ -393,6 +393,38 @@ impl WorkspaceDocument {
         Ok(())
     }
 
+    /// Rotate the group that directly contains `pane` onto the other axis.
+    pub fn toggle_pane_orientation(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        pane: &PaneID,
+    ) -> Result<(), SelectionError> {
+        let layout = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.space(space_id))
+            .and_then(|space| space.effective_pane_layout())
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        let rotated = layout
+            .toggled_group(pane)
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        if let Some(space) = self
+            .envelope
+            .document
+            .windows
+            .iter_mut()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.spaces.iter_mut().find(|space| &space.id == space_id))
+        {
+            space.pane_layout = Some(rotated);
+        }
+        Ok(())
+    }
+
     /// Closes a tab's pane using `Workspace.closePane` model semantics. The UI
     /// applies any last-visible-pane rule; this reducer permits an empty space.
     /// Swift `Date`'s default JSON encoding is seconds since 2001-01-01 UTC.
