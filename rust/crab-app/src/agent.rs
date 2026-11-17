@@ -4,6 +4,7 @@ use super::config::AgentMode;
 use super::*;
 use crab_agent::{
     endpoint::ReadEndpoint,
+    interaction::interaction_grant,
     policy::read_only_grant,
     reads::{LiveTab, ReadContext},
 };
@@ -20,7 +21,8 @@ pub(super) fn configure(
     let profile = EngineProfileId {
         raw_value: profile.into(),
     };
-    state.journey.enabled = mode == AgentMode::Journey;
+    state.journey.enabled = mode != AgentMode::ReadOnly;
+    state.journey.interaction_enabled = mode == AgentMode::Interaction;
     state.agent = Some(match mode {
         AgentMode::ReadOnly => {
             ReadEndpoint::start(support, read_only_grant(profile, Transport::Stdio))?
@@ -29,10 +31,13 @@ pub(super) fn configure(
             support,
             crab_agent::journey::own_tab_grant(profile, Transport::Stdio),
         )?,
+        AgentMode::Interaction => {
+            ReadEndpoint::start_interaction(support, interaction_grant(profile, Transport::Stdio))?
+        }
     });
     eprintln!(
-        "RUST_AGENT_PROVIDER_READY journey={}",
-        state.journey.enabled
+        "RUST_AGENT_PROVIDER_READY journey={} interaction={}",
+        state.journey.enabled, state.journey.interaction_enabled
     );
     Ok(())
 }

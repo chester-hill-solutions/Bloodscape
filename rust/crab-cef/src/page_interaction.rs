@@ -1,0 +1,572 @@
+//! Fixed, bounded renderer reports for native page interaction.
+//!
+//! The page-authored data returned here is untrusted. Scripts are private builders; callers can
+//! select only a bounded CSS scope and never supply JavaScript or a DevTools method.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use crate::runtime::{BrowserId, Rect};
+
+pub const MAX_ELEMENT_HANDLES: usize = 1_000;
+pub const MAX_SELECTOR_BYTES: usize = 8_192;
+pub const MAX_ACTION_TEXT_BYTES: usize = 32_768;
+pub const MAX_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HANDLES_SENTINEL: &str = "__crab_element_handles__";
+pub(super) const BOX_SENTINEL: &str = "__crab_element_box__";
+pub(super) const DIFF_SENTINEL: &str = "__crab_page_diff__";
+const MAX_REPORT_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct ElementHandlesRequest {
+    pub browser: BrowserId,
+    pub expected_document_version: u64,
+    pub max_handles: usize,
+    pub scope_selector: Option<String>,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ElementHandlesRequestId(pub u64);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementHandle {
+    pub handle: String,
+    pub role: String,
+    pub text: String,
+    pub box_css: Rect,
+    pub tag: Option<String>,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub href: Option<String>,
+    pub native_control: Option<String>,
+    pub visible: bool,
+    pub enabled: bool,
+    pub editable: bool,
+    pub receives_events: bool,
+    pub is_stable: bool,
+    pub in_viewport: bool,
+    pub is_clipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementHandlesResult {
+    pub browser: BrowserId,
+    pub document_version: u64,
+    pub url: String,
+    pub mutation_gen: u64,
+    pub viewport_css: Rect,
+    pub elements: Vec<ElementHandle>,
+    pub is_truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PageAction {
+    Click { handle: String, click_count: u8 },
+    Fill { handle: String, text: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct PageActionRequest {
+    pub browser: BrowserId,
+    pub expected_document_version: u64,
+    pub timeout: Duration,
+    pub include_diff: bool,
+    pub action: PageAction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PageActionRequestId(pub u64);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageActionDiffEntry {
+    pub handle: String,
+    pub role: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageActionDiff {
+    pub url_changed: bool,
+    pub title_changed: bool,
+    pub document_changed: bool,
+    pub added: Vec<PageActionDiffEntry>,
+    pub removed: Vec<PageActionDiffEntry>,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub is_truncated: bool,
+    pub settled_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageActionResult {
+    pub browser: BrowserId,
+    pub document_version: u64,
+    pub url: String,
+    pub handle: String,
+    pub role: String,
+    pub point_css: (f64, f64),
+    pub click_count: u8,
+    pub character_count: usize,
+    /// CEF accepted and completed the fixed input operation; this does not claim the page changed.
+    pub delivered: bool,
+    pub diff: Option<PageActionDiff>,
+}
+
+pub(crate) fn validate_handles_request(request: &ElementHandlesRequest) -> bool {
+    (1..=MAX_ELEMENT_HANDLES).contains(&request.max_handles)
+        && request.timeout > Duration::ZERO
+        && request.timeout <= MAX_ACTION_TIMEOUT
+        && request.scope_selector.as_ref().is_none_or(|selector| {
+            !selector.trim().is_empty()
+                && selector.len() <= MAX_SELECTOR_BYTES
+                && !selector.chars().any(char::is_control)
+        })
+}
+
+pub(crate) fn validate_action_request(request: &PageActionRequest) -> bool {
+    if request.timeout <= Duration::ZERO || request.timeout > MAX_ACTION_TIMEOUT {
+        return false;
+    }
+    match &request.action {
+        PageAction::Click {
+            handle,
+            click_count,
+        } => valid_handle(handle) && (1..=2).contains(click_count),
+        PageAction::Fill { handle, text } => {
+            valid_handle(handle) && text.len() <= MAX_ACTION_TEXT_BYTES && !text.contains('\0')
+        }
+    }
+}
+
+fn valid_handle(handle: &str) -> bool {
+    handle.len() <= 128
+        && handle.starts_with("eh_")
+        && handle
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+pub(crate) fn handles_script(nonce: &str, max_handles: usize, scope: Option<&str>) -> String {
+    let selector = scope
+        .map(serde_json::to_string)
+        .transpose()
+        .expect("selector string serialization is infallible")
+        .unwrap_or_else(|| "null".to_owned());
+    format!(
+        r#"(function(){{
+          try {{
+            var doc=document, w=window;
+            var reg=w.__crabRustHandles;
+            if(!reg||reg.doc!==doc){{
+              var gen=(w.crypto&&w.crypto.randomUUID)?w.crypto.randomUUID().replace(/-/g,''):
+                Date.now().toString(36)+Math.random().toString(36).slice(2);
+              reg={{doc:doc,prefix:'eh_'+gen+'_',next:1,byElement:new WeakMap(),byHandle:new Map()}};
+              w.__crabRustHandles=reg;
+            }}
+            reg.byHandle.forEach(function(n,h){{if(!n.isConnected||n.ownerDocument!==doc)reg.byHandle.delete(h);}});
+            function handle(el){{var h=reg.byElement.get(el);if(h)return h;h=reg.prefix+reg.next++;
+              reg.byElement.set(el,h);reg.byHandle.set(h,el);return h;}}
+            function rect(el){{var r=el.getBoundingClientRect();return {{x:r.left,y:r.top,width:r.width,height:r.height}};}}
+            function visible(el,r){{if(!el.isConnected||!r||r.width<=0||r.height<=0)return false;
+              for(var n=el;n&&n.nodeType===1;n=n.parentElement){{var s=getComputedStyle(n);
+                if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||parseFloat(s.opacity||'1')<=0)return false;}}
+              return true;}}
+            function enabled(el){{return !el.disabled&&!(el.matches&&el.matches(':disabled'))&&
+              !(el.closest&&el.closest('[inert],[aria-disabled="true"]'));}}
+            function editable(el){{if(!enabled(el)||el.readOnly||el.closest&&el.closest('[aria-readonly="true"]'))return false;
+              if(el.isContentEditable)return true;var t=String(el.tagName||'').toLowerCase();
+              if(t==='textarea')return true;if(t!=='input')return false;
+              return ['text','search','email','password','tel','url','number'].indexOf(String(el.type||'text').toLowerCase())>=0;}}
+            var selector={selector};
+            if(selector===null)selector='a[href],button,input:not([type=hidden]),select,textarea,[contenteditable]:not([contenteditable=false]),[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="switch"],[role="option"],[role="menuitem"]';
+            var nodes;
+            try{{nodes=doc.querySelectorAll(selector);}}catch(e){{console.log('{HANDLES_SENTINEL}{nonce}:'+JSON.stringify({{invalid_selector:true}}));return;}}
+            var v={{x:0,y:0,width:Math.max(0,w.innerWidth||0),height:Math.max(0,w.innerHeight||0)}};
+            var out=[],truncated=false,bytes=128;
+            for(var i=0;i<nodes.length;i++){{var el=nodes[i];if(String(el.tagName||'').toLowerCase()==='input'&&String(el.type).toLowerCase()==='hidden')continue;
+              var r=rect(el);if(!visible(el,r))continue;if(out.length>={max_handles}){{truncated=true;break;}}
+              var cx=r.x+r.width/2,cy=r.y+r.height/2,hit=doc.elementFromPoint(cx,cy);
+              var tag=String(el.tagName||'').toLowerCase(),type=String(el.type||'').toLowerCase();
+              var raw=(tag==='input'||tag==='textarea'||tag==='select')&&type!=='password'?el.value:(el.getAttribute&&el.getAttribute('aria-label'))||el.innerText||el.textContent||'';
+              var txt=String(raw||'').replace(/\s+/g,' ').trim();if(txt.length>200)txt=txt.slice(0,200);
+              var role=(el.getAttribute&&el.getAttribute('role'))|| (tag==='a'?'link':tag==='button'?'button':tag==='textarea'||tag==='input'?'textbox':'generic');
+              var candidate={{handle:handle(el),role:String(role),text:txt,box:r,tag:tag||null,id:el.id?String(el.id).slice(0,256):null,name:el.getAttribute&&el.getAttribute('name')?String(el.getAttribute('name')).slice(0,256):null,
+                href:tag==='a'&&el.href?String(el.href).slice(0,2048):null,native_control:(tag==='select'||type==='file'||type==='date'||type==='time'||type==='color')?type:null,
+                visible:true,enabled:enabled(el),editable:editable(el),receives_events:!!hit&&(hit===el||el.contains(hit)),is_stable:true,
+                in_viewport:r.x>=0&&r.y>=0&&r.x+r.width<=v.width&&r.y+r.height<=v.height,
+                is_clipped:r.x<0||r.y<0||r.x+r.width>v.width||r.y+r.height>v.height}};
+              var size=JSON.stringify(candidate).length+1;if(bytes+size>262000){{truncated=true;break;}}bytes+=size;out.push(candidate);
+            }}
+            if(typeof w.__crabRustMutationGen!=='number'){{w.__crabRustMutationGen=0;try{{new MutationObserver(function(){{w.__crabRustMutationGen++;}}).observe(doc,{{childList:true,characterData:true,subtree:true}});}}catch(e){{}}}}
+            console.log('{HANDLES_SENTINEL}{nonce}:'+JSON.stringify({{elements:out,is_truncated:truncated,mutation_gen:w.__crabRustMutationGen,viewport:v}}));
+          }}catch(e){{}}
+        }})();"#,
+        selector = selector,
+        max_handles = max_handles,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
+    let handle = serde_json::to_string(handle).expect("handle serialization is infallible");
+    format!(
+        r#"(function(){{try{{var doc=document,w=window,reg=w.__crabRustHandles,wanted={handle};
+          if(!reg||reg.doc!==doc){{console.log('{BOX_SENTINEL}{nonce}:'+JSON.stringify({{found:false}}));return;}}
+          var el=reg.byHandle.get(wanted);if(!el||!el.isConnected||el.ownerDocument!==doc){{console.log('{BOX_SENTINEL}{nonce}:'+JSON.stringify({{found:false}}));return;}}
+          var before=el.getBoundingClientRect();var visible=function(){{for(var n=el;n&&n.nodeType===1;n=n.parentElement){{var s=getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||parseFloat(s.opacity||'1')<=0)return false;}}return true;}};
+          var enabled=!el.disabled&&!(el.matches&&el.matches(':disabled'))&&!(el.closest&&el.closest('[inert],[aria-disabled="true"]'));
+          var tag=String(el.tagName||'').toLowerCase(),type=String(el.type||'').toLowerCase();
+          var editable=enabled&&!el.readOnly&&((tag==='textarea')||(tag==='input'&&['text','search','email','password','tel','url','number'].indexOf(type||'text')>=0)||el.isContentEditable);
+          var x=before.left+before.width/2,y=before.top+before.height/2,hit=document.elementFromPoint(x,y);
+          var stable=(a,b)=>Math.abs(a.left-b.left)<0.5&&Math.abs(a.top-b.top)<0.5&&Math.abs(a.width-b.width)<0.5&&Math.abs(a.height-b.height)<0.5;
+          setTimeout(function(){{try{{if(!el.isConnected||el.ownerDocument!==doc){{console.log('{BOX_SENTINEL}{nonce}:'+JSON.stringify({{found:false}}));return;}}
+            var after=el.getBoundingClientRect(),inView=x>=0&&y>=0&&x<innerWidth&&y<innerHeight;
+            var role=(el.getAttribute&&el.getAttribute('role'))||(tag==='a'?'link':tag==='button'?'button':tag==='input'||tag==='textarea'?'textbox':'generic');
+            var native=(tag==='select'||type==='file'||type==='date'||type==='time'||type==='color')?type:null;
+          var value=(tag==='input'||tag==='textarea'||tag==='select')&&type!=='password'?el.value:(el.getAttribute&&el.getAttribute('aria-label'))||el.innerText||el.textContent||'';
+          var text=String(value||'').replace(/\s+/g,' ').trim().slice(0,200);
+          var result={{found:true,handle:wanted,role:String(role),text:text,tag:tag||null,id:el.id||null,
+            name:el.getAttribute&&el.getAttribute('name')||null,href:tag==='a'&&el.href?String(el.href).slice(0,2048):null,
+            box:{{x:after.left,y:after.top,width:after.width,height:after.height}},
+              visible:visible(),enabled:enabled,editable:editable,receives_events:!!hit&&(hit===el||el.contains(hit)),is_stable:stable(before,after),
+              in_viewport:inView,is_clipped:after.left<0||after.top<0||after.right>innerWidth||after.bottom>innerHeight,native_control:native,
+              mutation_gen:w.__crabRustMutationGen||0}};
+            console.log('{BOX_SENTINEL}{nonce}:'+JSON.stringify(result));
+          }}catch(e){{}}}},50);
+        }}catch(e){{}}}})();"#,
+        handle = handle,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn action_snapshot_script(nonce: &str) -> String {
+    format!(
+        r#"(function(){{try{{var doc=document,w=window,reg=w.__crabRustHandles;
+          if(!reg||reg.doc!==doc){{var gen=(w.crypto&&w.crypto.randomUUID)?w.crypto.randomUUID().replace(/-/g,''):
+            Date.now().toString(36)+Math.random().toString(36).slice(2);
+            reg={{doc:doc,prefix:'eh_'+gen+'_',next:1,byElement:new WeakMap(),byHandle:new Map()}};
+            w.__crabRustHandles=reg;}}
+          function handle(el){{var h=reg.byElement.get(el);if(h)return h;h=reg.prefix+reg.next++;
+            reg.byElement.set(el,h);reg.byHandle.set(h,el);return h;}}
+          function visible(el){{if(!el.isConnected)return false;var r=el.getBoundingClientRect();
+            if(r.width<=0||r.height<=0)return false;for(var n=el;n&&n.nodeType===1;n=n.parentElement){{
+              var s=getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||parseFloat(s.opacity||'1')<=0)return false;}}
+            return true;}}
+          var selector='a[href],button,input:not([type=hidden]),select,textarea,[contenteditable]:not([contenteditable=false]),[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="switch"],[role="option"],[role="menuitem"]';
+          var nodes=doc.querySelectorAll(selector),out=[],truncated=nodes.length>1000;
+          for(var i=0;i<nodes.length&&out.length<1000;i++){{var el=nodes[i];if(!visible(el))continue;
+            var tag=String(el.tagName||'').toLowerCase();if(tag==='input'&&String(el.type).toLowerCase()==='hidden')continue;
+            var role=(el.getAttribute&&el.getAttribute('role'))||(tag==='a'?'link':tag==='button'?'button':tag==='textarea'||tag==='input'?'textbox':'generic');
+            var name=(el.getAttribute&&el.getAttribute('aria-label'))||(el.getAttribute&&el.getAttribute('title'))||
+              ((tag==='input'||tag==='textarea'||tag==='select')?(el.getAttribute&&el.getAttribute('name'))||el.id:el.innerText||el.textContent||el.id)||'';
+            name=String(name).replace(/\s+/g,' ').trim().slice(0,120);
+            out.push({{handle:handle(el),role:String(role).slice(0,80),name:name}});
+          }}
+          console.log('{DIFF_SENTINEL}{nonce}:'+JSON.stringify({{url:String(location.href),title:String(doc.title||''),elements:out,is_truncated:truncated}}));
+        }}catch(e){{}}}})();"#,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn parse_handles_report(message: &str, nonce: &str) -> Option<ParsedHandles> {
+    let prefix = format!("{HANDLES_SENTINEL}{nonce}:");
+    let value = parse_json_report(message, &prefix)?;
+    if value
+        .get("invalid_selector")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Some(ParsedHandles {
+            elements: Vec::new(),
+            is_truncated: false,
+            invalid_selector: true,
+            mutation_gen: 0,
+            viewport_css: Rect::default(),
+        });
+    }
+    let rows = value.get("elements")?.as_array()?;
+    let mut elements = Vec::with_capacity(rows.len().min(MAX_ELEMENT_HANDLES));
+    for row in rows.iter().take(MAX_ELEMENT_HANDLES) {
+        elements.push(parse_element(row)?);
+    }
+    Some(ParsedHandles {
+        elements,
+        is_truncated: value.get("is_truncated")?.as_bool()? || rows.len() > MAX_ELEMENT_HANDLES,
+        invalid_selector: false,
+        mutation_gen: value.get("mutation_gen")?.as_u64()?,
+        viewport_css: parse_rect(value.get("viewport")?)?,
+    })
+}
+
+pub(crate) fn parse_box_report(message: &str, nonce: &str) -> Option<ParsedBox> {
+    let prefix = format!("{BOX_SENTINEL}{nonce}:");
+    let value = parse_json_report(message, &prefix)?;
+    let found = value.get("found")?.as_bool()?;
+    let element = if found {
+        Some(parse_element(&value)?)
+    } else {
+        None
+    };
+    Some(ParsedBox {
+        found,
+        element,
+        mutation_gen: value
+            .get("mutation_gen")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
+pub(crate) fn parse_action_snapshot_report(
+    message: &str,
+    nonce: &str,
+) -> Option<ParsedActionSnapshot> {
+    let prefix = format!("{DIFF_SENTINEL}{nonce}:");
+    let value = parse_value(message, &prefix)?;
+    let rows = value.get("elements")?.as_array()?;
+    let elements = rows
+        .iter()
+        .take(MAX_ELEMENT_HANDLES)
+        .map(|row| {
+            Some(PageActionDiffEntry {
+                handle: capped(row.get("handle")?.as_str()?, 128),
+                role: capped(row.get("role")?.as_str()?, 80),
+                name: capped(row.get("name")?.as_str()?, 120),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ParsedActionSnapshot {
+        url: capped(value.get("url")?.as_str()?, 2048),
+        title: capped(value.get("title")?.as_str()?, 512),
+        elements,
+        is_truncated: value.get("is_truncated")?.as_bool()? || rows.len() > MAX_ELEMENT_HANDLES,
+    })
+}
+
+pub(crate) fn compare_action_snapshots(
+    before: ParsedActionSnapshot,
+    after: ParsedActionSnapshot,
+    settled_ms: u64,
+) -> PageActionDiff {
+    let before_by_handle = before
+        .elements
+        .iter()
+        .map(|entry| (entry.handle.as_str(), entry))
+        .collect::<HashMap<_, _>>();
+    let after_by_handle = after
+        .elements
+        .iter()
+        .map(|entry| (entry.handle.as_str(), entry))
+        .collect::<HashMap<_, _>>();
+    let added = after
+        .elements
+        .iter()
+        .filter(|entry| !before_by_handle.contains_key(entry.handle.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let removed = before
+        .elements
+        .iter()
+        .filter(|entry| !after_by_handle.contains_key(entry.handle.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    PageActionDiff {
+        url_changed: before.url != after.url,
+        title_changed: before.title != after.title,
+        document_changed: false,
+        added_count: added.len(),
+        removed_count: removed.len(),
+        is_truncated: before.is_truncated
+            || after.is_truncated
+            || added.len() > 20
+            || removed.len() > 20,
+        added: added.into_iter().take(20).collect(),
+        removed: removed.into_iter().take(20).collect(),
+        settled_ms,
+    }
+}
+
+fn parse_json_report(message: &str, prefix: &str) -> Option<serde_json::Value> {
+    parse_value(message, prefix)
+}
+
+fn parse_value(message: &str, prefix: &str) -> Option<serde_json::Value> {
+    let body = message.strip_prefix(prefix)?;
+    if body.len() > MAX_REPORT_BYTES {
+        return None;
+    }
+    serde_json::from_str(body).ok()
+}
+
+fn parse_rect(value: &serde_json::Value) -> Option<Rect> {
+    let rect = Rect {
+        x: value.get("x")?.as_f64()?,
+        y: value.get("y")?.as_f64()?,
+        width: value.get("width")?.as_f64()?,
+        height: value.get("height")?.as_f64()?,
+    };
+    (rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite())
+        .then_some(rect)
+}
+
+fn optional_string(value: &serde_json::Value, key: &str, max: usize) -> Option<Option<String>> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(value)) => Some(Some(capped(value, max))),
+        _ => None,
+    }
+}
+
+fn parse_element(value: &serde_json::Value) -> Option<ElementHandle> {
+    let handle = value.get("handle")?.as_str()?;
+    if !valid_handle(handle) {
+        return None;
+    }
+    Some(ElementHandle {
+        handle: handle.to_owned(),
+        role: capped(value.get("role")?.as_str()?, 80),
+        text: capped(value.get("text")?.as_str()?, 200),
+        box_css: parse_rect(value.get("box")?)?,
+        tag: optional_string(value, "tag", 64)?,
+        id: optional_string(value, "id", 256)?,
+        name: optional_string(value, "name", 256)?,
+        href: optional_string(value, "href", 2048)?,
+        native_control: optional_string(value, "native_control", 64)?,
+        visible: value.get("visible")?.as_bool()?,
+        enabled: value.get("enabled")?.as_bool()?,
+        editable: value.get("editable")?.as_bool()?,
+        receives_events: value.get("receives_events")?.as_bool()?,
+        is_stable: value.get("is_stable")?.as_bool()?,
+        in_viewport: value.get("in_viewport")?.as_bool()?,
+        is_clipped: value.get("is_clipped")?.as_bool()?,
+    })
+}
+
+fn capped(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedHandles {
+    pub elements: Vec<ElementHandle>,
+    pub is_truncated: bool,
+    pub invalid_selector: bool,
+    pub mutation_gen: u64,
+    pub viewport_css: Rect,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedBox {
+    pub found: bool,
+    pub element: Option<ElementHandle>,
+    pub mutation_gen: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedActionSnapshot {
+    pub url: String,
+    pub title: String,
+    pub elements: Vec<PageActionDiffEntry>,
+    pub is_truncated: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_handles_requests_and_actions() {
+        let request = ElementHandlesRequest {
+            browser: BrowserId(1),
+            expected_document_version: 2,
+            max_handles: 20,
+            scope_selector: Some("input[name='q']".into()),
+            timeout: Duration::from_secs(2),
+        };
+        assert!(validate_handles_request(&request));
+        let action = PageActionRequest {
+            browser: BrowserId(1),
+            expected_document_version: 2,
+            timeout: Duration::from_secs(2),
+            include_diff: false,
+            action: PageAction::Fill {
+                handle: "eh_abcd_1".into(),
+                text: "café 🦀".into(),
+            },
+        };
+        assert!(validate_action_request(&action));
+        let mut unsafe_action = action;
+        unsafe_action.action = PageAction::Fill {
+            handle: "eh_1';alert(1)//".into(),
+            text: "x".into(),
+        };
+        assert!(!validate_action_request(&unsafe_action));
+    }
+
+    #[test]
+    fn scripts_are_fixed_and_escape_untrusted_scope_and_handle() {
+        let scope = "input[name=\"q\\\"]'];alert(1)//";
+        let script = handles_script("n1", 12, Some(scope));
+        assert!(script.contains("__crab_element_handles__n1:"));
+        assert!(!script.contains(scope));
+        let handle = "eh_x_1\";alert(1)//";
+        let action = resolve_handle_script("n2", handle);
+        let expected = format!("wanted={}", serde_json::to_string(handle).unwrap());
+        assert!(
+            action.contains(&expected),
+            "handle must enter the script as a JSON string"
+        );
+        assert!(
+            !action.contains(&format!("wanted={handle}")),
+            "handle must never be interpolated bare"
+        );
+
+        assert!(action.contains("setTimeout"));
+        assert!(action.contains("elementFromPoint"));
+    }
+
+    #[test]
+    fn report_is_correlated_and_bounded() {
+        let body = r#"{"elements":[],"is_truncated":false,"mutation_gen":3,"viewport":{"x":0,"y":0,"width":100,"height":200}}"#;
+        let message = format!("{HANDLES_SENTINEL}right:{body}");
+        assert!(parse_handles_report(&message, "wrong").is_none());
+        assert!(parse_handles_report(&format!("{HANDLES_SENTINEL}n:{body}"), "n").is_some());
+        assert!(parse_json_report(
+            &format!("{HANDLES_SENTINEL}n:{}", "x".repeat(MAX_REPORT_BYTES + 1)),
+            &format!("{HANDLES_SENTINEL}n:")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn action_snapshots_produce_bounded_structural_diffs() {
+        let before = parse_action_snapshot_report(
+            &format!(
+                "{DIFF_SENTINEL}n:{{\"url\":\"https://example.test/\",\"title\":\"Before\",\
+                 \"elements\":[{{\"handle\":\"eh_a_1\",\"role\":\"button\",\"name\":\"Existing\"}}],\
+                 \"is_truncated\":false}}"
+            ),
+            "n",
+        )
+        .unwrap();
+        let after = parse_action_snapshot_report(
+            &format!(
+                "{DIFF_SENTINEL}n:{{\"url\":\"https://example.test/\",\"title\":\"After\",\
+                 \"elements\":[{{\"handle\":\"eh_a_1\",\"role\":\"button\",\"name\":\"Existing\"}},\
+                 {{\"handle\":\"eh_a_2\",\"role\":\"button\",\"name\":\"Added control\"}}],\
+                 \"is_truncated\":false}}"
+            ),
+            "n",
+        )
+        .unwrap();
+        let diff = compare_action_snapshots(before, after, 12);
+
+        assert!(diff.title_changed);
+        assert_eq!(diff.added_count, 1);
+        assert_eq!(diff.added[0].name, "Added control");
+        assert_eq!(diff.removed_count, 0);
+        assert_eq!(diff.settled_ms, 12);
+        assert!(action_snapshot_script("n").contains(&format!("{DIFF_SENTINEL}n:")));
+    }
+}

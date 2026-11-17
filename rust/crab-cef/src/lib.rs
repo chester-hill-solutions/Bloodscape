@@ -13,6 +13,8 @@ pub mod macos_accessibility;
 #[cfg(target_os = "macos")]
 pub mod macos_application;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
+pub mod page_interaction;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod page_text;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod profiles;

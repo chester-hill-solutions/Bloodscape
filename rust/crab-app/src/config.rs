@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 pub enum AgentMode {
     ReadOnly,
     Journey,
+    Interaction,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,19 +74,25 @@ impl Command {
         let mut profiles = env::var("CRAB_RUST_PROFILE_PREVIEW").as_deref() == Ok("1");
         let mut private_profiles =
             env::var("CRAB_RUST_PRIVATE_PROFILE_PREVIEW").as_deref() == Ok("1");
-        let mut agent_mode = match (
-            env::var("CRAB_RUST_AGENT_READ").as_deref() == Ok("1"),
-            env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1"),
-        ) {
-            (true, false) => Some(AgentMode::ReadOnly),
-            (false, true) => Some(AgentMode::Journey),
-            (false, false) => None,
-            (true, true) => {
-                return Err(ConfigError(
-                    "read-only and journey agent modes cannot be enabled together".into(),
-                ));
+        let mut agent_mode = None;
+        for (enabled, mode) in [
+            (
+                env::var("CRAB_RUST_AGENT_READ").as_deref() == Ok("1"),
+                AgentMode::ReadOnly,
+            ),
+            (
+                env::var("CRAB_RUST_AGENT_JOURNEY").as_deref() == Ok("1"),
+                AgentMode::Journey,
+            ),
+            (
+                env::var("CRAB_RUST_AGENT_INTERACTION").as_deref() == Ok("1"),
+                AgentMode::Interaction,
+            ),
+        ] {
+            if enabled {
+                set_agent_mode(&mut agent_mode, mode)?;
             }
-        };
+        }
         let mut fake_media = env::var("CRAB_RUST_FAKE_MEDIA").as_deref() == Ok("1");
 
         let mut args = args.into_iter().peekable();
@@ -101,6 +108,8 @@ impl Command {
                 set_agent_mode(&mut agent_mode, AgentMode::ReadOnly)?;
             } else if argument == "--agent-journey" {
                 set_agent_mode(&mut agent_mode, AgentMode::Journey)?;
+            } else if argument == "--agent-interaction" {
+                set_agent_mode(&mut agent_mode, AgentMode::Interaction)?;
             } else if argument == "--fake-media" {
                 fake_media = true;
             } else if argument == "--support-dir" {
@@ -174,7 +183,7 @@ fn set_agent_mode(
 ) -> Result<(), ConfigError> {
     match current {
         Some(existing) if *existing != requested => Err(ConfigError(
-            "read-only and journey agent modes cannot be enabled together".into(),
+            "read-only, journey, and interaction agent modes are mutually exclusive".into(),
         )),
         _ => {
             *current = Some(requested);
@@ -223,6 +232,7 @@ Options:\n\
   --private-profiles        Open a session-only private space at launch\n\
   --agent-read              Enable the read-only agent endpoint\n\
   --agent-journey           Enable the owned-tab agent preview\n\
+  --agent-interaction       Enable bounded own-tab page interaction\n\
   --fake-media              Use disposable fake media devices\n\
   --disposable              Use Chromium's mock keychain for disposable data\n\
   -h, --help                Print help before loading CEF\n\

@@ -16,8 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cef150;
+pub use crate::page_interaction::{
+    ElementHandle, ElementHandlesRequest, ElementHandlesRequestId, ElementHandlesResult,
+    PageAction, PageActionDiff, PageActionDiffEntry, PageActionRequest, PageActionRequestId,
+    PageActionResult,
+};
 use crate::page_text;
 pub use crate::page_text::{PageTextRequest, PageTextRequestId, PageTextResult, PageTextStatus};
+#[path = "runtime_interaction.rs"]
+mod runtime_interaction;
 use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
 use objc2::ClassType;
@@ -517,6 +524,25 @@ pub struct CefRuntime {
 }
 
 /// Failures from CEF startup, native embedding, browser operations, or teardown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageActionRefusal {
+    NotDisplayed,
+    NotEditable,
+    OutsideViewport,
+    NotActionable,
+}
+
+impl std::fmt::Display for PageActionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotDisplayed => "not displayed",
+            Self::NotEditable => "not editable",
+            Self::OutsideViewport => "outside the viewport",
+            Self::NotActionable => "not actionable",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CefError {
     WrongThread,
@@ -557,6 +583,27 @@ pub enum CefError {
     UnknownDownload(crate::downloads::DownloadKey),
     DownloadCancellationUnavailable(crate::downloads::DownloadKey),
     InvalidPageTextRequest,
+    InvalidElementHandlesRequest,
+    InvalidPageActionRequest,
+    InvalidElementSelector(ElementHandlesRequestId),
+    UnknownElementHandlesRequest(ElementHandlesRequestId),
+    ElementHandlesTimedOut(ElementHandlesRequestId),
+    ElementHandlesCancelled(ElementHandlesRequestId),
+    ElementHandlesDocumentChanged(ElementHandlesRequestId),
+    ElementHandlesBrowserClosed(ElementHandlesRequestId),
+    MalformedElementHandlesReport(ElementHandlesRequestId),
+    UnknownPageAction(PageActionRequestId),
+    PageActionTimedOut(PageActionRequestId),
+    PageActionCancelled(PageActionRequestId),
+    PageActionDocumentChanged(PageActionRequestId),
+    PageActionBrowserClosed(PageActionRequestId),
+    MalformedPageActionReport(PageActionRequestId),
+    PageActionRefused(PageActionRequestId, PageActionRefusal),
+    PageActionNotActionable(PageActionRequestId),
+    /// Another page action is already running in this browser.
+    PageActionBusy(BrowserId),
+    /// The handle named by a page action does not exist in the current document.
+    PageActionNoSuchHandle(PageActionRequestId),
     UnknownPageTextRequest(PageTextRequestId),
     PageTextTimedOut(PageTextRequestId),
     PageDocumentChanged(PageTextRequestId),
@@ -659,6 +706,69 @@ impl std::fmt::Display for CefError {
                 key.download_id, key.browser_id
             ),
             Self::InvalidPageTextRequest => f.write_str("page text request is outside its bounds"),
+            Self::InvalidElementHandlesRequest => {
+                f.write_str("element handle request is outside its bounds")
+            }
+            Self::InvalidPageActionRequest => f.write_str("page action is outside its bounds"),
+            Self::InvalidElementSelector(id) => write!(
+                f,
+                "element handles request {} has an invalid selector",
+                id.0
+            ),
+            Self::UnknownElementHandlesRequest(id) => {
+                write!(f, "unknown element handles request {}", id.0)
+            }
+            Self::ElementHandlesTimedOut(id) => {
+                write!(f, "element handles request {} timed out", id.0)
+            }
+            Self::ElementHandlesCancelled(id) => {
+                write!(f, "element handles request {} was cancelled", id.0)
+            }
+            Self::ElementHandlesDocumentChanged(id) => write!(
+                f,
+                "page document changed during element handles request {}",
+                id.0
+            ),
+            Self::ElementHandlesBrowserClosed(id) => {
+                write!(f, "browser closed during element handles request {}", id.0)
+            }
+            Self::MalformedElementHandlesReport(id) => write!(
+                f,
+                "element handles report {} was malformed or exceeded its bound",
+                id.0
+            ),
+            Self::UnknownPageAction(id) => write!(f, "unknown page action {}", id.0),
+            Self::PageActionTimedOut(id) => write!(f, "page action {} timed out", id.0),
+            Self::PageActionCancelled(id) => write!(f, "page action {} was cancelled", id.0),
+            Self::PageActionDocumentChanged(id) => {
+                write!(f, "page document changed during action {}", id.0)
+            }
+            Self::PageActionBrowserClosed(id) => write!(f, "browser closed during action {}", id.0),
+            Self::MalformedPageActionReport(id) => write!(
+                f,
+                "page action report {} was malformed or exceeded its bound",
+                id.0
+            ),
+            Self::PageActionRefused(id, reason) => {
+                write!(f, "page action target {} was refused: {reason}", id.0)
+            }
+            Self::PageActionNotActionable(id) => {
+                write!(f, "page action target {} is not actionable", id.0)
+            }
+            Self::PageActionBusy(browser) => {
+                write!(
+                    f,
+                    "browser {} already has a page action in flight",
+                    browser.0
+                )
+            }
+            Self::PageActionNoSuchHandle(id) => {
+                write!(
+                    f,
+                    "page action {} names a handle that is not in the document",
+                    id.0
+                )
+            }
             Self::UnknownPageTextRequest(id) => write!(f, "unknown page text request {}", id.0),
             Self::PageTextTimedOut(id) => write!(f, "page text request {} timed out", id.0),
             Self::PageDocumentChanged(id) => {
@@ -757,6 +867,7 @@ struct RuntimeShared {
     page_text_results:
         Mutex<std::collections::HashMap<PageTextRequestId, Result<PageTextResult, CefError>>>,
     next_page_text_id: AtomicU64,
+    interaction: runtime_interaction::InteractionShared,
     finds: Mutex<std::collections::HashMap<BrowserId, ActiveFind>>,
     last_find_identifier: Mutex<std::collections::HashMap<BrowserId, i32>>,
     find_results: Mutex<std::collections::VecDeque<FindResult>>,
@@ -788,6 +899,7 @@ impl RuntimeShared {
             page_text_ids: Mutex::new(std::collections::HashMap::new()),
             page_text_results: Mutex::new(std::collections::HashMap::new()),
             next_page_text_id: AtomicU64::new(1),
+            interaction: runtime_interaction::InteractionShared::default(),
             finds: Mutex::new(std::collections::HashMap::new()),
             last_find_identifier: Mutex::new(std::collections::HashMap::new()),
             find_results: Mutex::new(std::collections::VecDeque::new()),
@@ -949,6 +1061,7 @@ impl RuntimeShared {
         };
         drop(callbacks);
         cancel_page_text_for_browser(self, id, CefError::PageBrowserClosed);
+        runtime_interaction::cancel_browser(self, id, false);
         clear_find_for_browser(self, id);
         self.last_find_identifier
             .lock()
@@ -2683,6 +2796,7 @@ fn begin_document_navigation(shared: &RuntimeShared, browser_id: BrowserId) {
     }
     shared.wake();
     cancel_page_text_for_browser(shared, browser_id, CefError::PageDocumentChanged);
+    runtime_interaction::cancel_browser(shared, browser_id, true);
     dismiss_permission_records(shared.permissions.cancel_browser(browser_id));
     clear_find_for_browser(shared, browser_id);
 }
@@ -2998,12 +3112,15 @@ unsafe extern "C" fn on_console_message(
     let Some(browser) = OwnedCef::new(browser_ptr) else {
         return 0;
     };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return 0;
+    };
+    if runtime_interaction::on_console_message(&owner.shared, browser.as_ptr(), id, message_ptr) {
+        return 1;
+    }
     if !page_text::has_report_sentinel_utf16(message_ptr) {
         return 0;
     }
-    let Some(id) = browser_id(browser.as_ptr()) else {
-        return 1;
-    };
     let Some(nonce) = page_text::report_nonce_utf16(message_ptr) else {
         return 1;
     };
@@ -5231,6 +5348,62 @@ impl CefRuntime {
         Err(CefError::UnknownPageTextRequest(id))
     }
 
+    /// Start a bounded native read of addressable elements in the current top document.
+    pub fn begin_element_handles(
+        &mut self,
+        request: ElementHandlesRequest,
+    ) -> Result<ElementHandlesRequestId, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::begin_handles(core, request)
+    }
+
+    /// Return a completed element report, or `None` while CEF/renderer is still working.
+    pub fn poll_element_handles(
+        &mut self,
+        id: ElementHandlesRequestId,
+    ) -> Result<Option<ElementHandlesResult>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::expire(&core.shared, Instant::now());
+        runtime_interaction::poll_handles(&core.shared, id)
+    }
+
+    /// Cancel one pending element report. Any late renderer report is ignored.
+    pub fn cancel_element_handles(&mut self, id: ElementHandlesRequestId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::cancel_handles(&core.shared, id)
+    }
+
+    /// Start one bounded page action (trusted click or fill) in an owned tab.
+    pub fn begin_page_action(
+        &mut self,
+        request: PageActionRequest,
+    ) -> Result<PageActionRequestId, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::begin_action(core, request)
+    }
+
+    /// Return a completed page action, or `None` while CEF/renderer is working.
+    pub fn poll_page_action(
+        &mut self,
+        id: PageActionRequestId,
+    ) -> Result<Option<PageActionResult>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::expire(&core.shared, Instant::now());
+        runtime_interaction::poll_action(core, id)
+    }
+
+    /// Cancel one pending page action. A late renderer report is ignored.
+    pub fn cancel_page_action(&mut self, id: PageActionRequestId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::cancel_action(core, id)
+    }
+
     pub fn start_find(
         &mut self,
         browser_id: BrowserId,
@@ -5891,6 +6064,7 @@ impl CefRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         unsafe { (core.api.do_message_loop_work)() };
         expire_page_text_requests(&core.shared, Instant::now());
+        runtime_interaction::expire(&core.shared, Instant::now());
         detach_ready_browser_views(core);
         release_closed_browsers(core);
         Ok(())
@@ -5914,9 +6088,11 @@ impl CefRuntime {
             .values()
             .map(|pending| pending.deadline.saturating_duration_since(Instant::now()))
             .min();
+        let interaction_deadline = runtime_interaction::next_delay(&core.shared, Instant::now());
         scheduled
             .into_iter()
             .chain(page_text_deadline)
+            .chain(interaction_deadline)
             .min()
             .unwrap_or(Duration::from_millis(250))
             .min(Duration::from_millis(250))
@@ -7033,6 +7209,7 @@ mod tests {
         CALLBACKS.continued.store(0, Ordering::SeqCst);
         CALLBACKS.last_success.store(false, Ordering::SeqCst);
         let shared = RuntimeShared {
+            interaction: Default::default(),
             snapshots: Mutex::new(std::collections::HashMap::new()),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),
@@ -7156,6 +7333,7 @@ mod tests {
     fn transferred_ref_does_not_consume_runtime_owned_root() {
         unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
         let shared = Arc::new(RuntimeShared {
+            interaction: Default::default(),
             snapshots: Mutex::new(std::collections::HashMap::new()),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),
@@ -7195,6 +7373,7 @@ mod tests {
     fn do_close_readiness_persists_until_before_close_and_deduplicates_views() {
         unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
         let shared = RuntimeShared {
+            interaction: Default::default(),
             snapshots: Mutex::new(std::collections::HashMap::new()),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),
