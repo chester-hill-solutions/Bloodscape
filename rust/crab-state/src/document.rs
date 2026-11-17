@@ -426,6 +426,35 @@ impl WorkspaceDocument {
         Ok(())
     }
 
+    /// Give every pane in the space an equal share, keeping the layout.
+    pub fn equalize_panes(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+    ) -> Result<(), SelectionError> {
+        let layout = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.space(space_id))
+            .and_then(|space| space.effective_pane_layout())
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        let even = layout.equalized().ok_or(SelectionError::NoPaneAvailable)?;
+        if let Some(space) = self
+            .envelope
+            .document
+            .windows
+            .iter_mut()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.spaces.iter_mut().find(|space| &space.id == space_id))
+        {
+            space.pane_layout = Some(even);
+        }
+        Ok(())
+    }
+
     /// Rotate the group that directly contains `pane` onto the other axis.
     pub fn toggle_pane_orientation(
         &mut self,

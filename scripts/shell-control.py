@@ -10,6 +10,7 @@ thread, in call order, and answered with the shell's state.
   shell-control.py --support /tmp/x split
   shell-control.py --support /tmp/x rotate_panes
   shell-control.py --support /tmp/x resize_split <split-id> 0.35
+  shell-control.py --support /tmp/x equalize_panes
   shell-control.py --support /tmp/x new_tab
   shell-control.py --support /tmp/x select_tab <item-id>
   shell-control.py --support /tmp/x close_tab [item-id]

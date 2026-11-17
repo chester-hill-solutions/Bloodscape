@@ -383,6 +383,46 @@ impl PaneLayout {
         }
     }
 
+    /// Give every pane an equal share of its group, keeping the topology.
+    ///
+    /// Each split's fraction becomes the leaf count on its leading side over the
+    /// whole group, so three panes in a row read 1/3 and 1/2 of the remainder.
+    pub fn equalized(&self) -> Option<Self> {
+        fn walk(node: &PaneLayout) -> (PaneLayout, usize, bool) {
+            match node {
+                PaneLayout::Pane { .. } => (node.clone(), 1, false),
+                PaneLayout::Split {
+                    id,
+                    arrangement,
+                    fraction,
+                    first,
+                    second,
+                } => {
+                    let (first, first_count, first_changed) = walk(first);
+                    let (second, second_count, second_changed) = walk(second);
+                    let count = first_count + second_count;
+                    let even = first_count as f64 / count as f64;
+                    (
+                        PaneLayout::Split {
+                            id: id.clone(),
+                            arrangement: *arrangement,
+                            fraction: even,
+                            first: Box::new(first),
+                            second: Box::new(second),
+                        },
+                        count,
+                        first_changed || second_changed || (fraction - even).abs() > 0.000_001,
+                    )
+                }
+            }
+        }
+        let (layout, _, changed) = walk(self);
+        if !changed {
+            return None;
+        }
+        layout.is_valid().then_some(layout)
+    }
+
     /// The tree without `pane`, or `None` when nothing would be left.
     pub fn removing(&self, pane: &PaneID) -> Option<Self> {
         let keep: BTreeSet<&PaneID> = self
@@ -818,6 +858,46 @@ mod tests {
                 true
             ),
             None
+        );
+    }
+
+    #[test]
+    fn equalizing_follows_leaf_counts_and_keeps_the_topology() {
+        let layout = PaneLayout::split(
+            "outer",
+            PaneArrangement::Row,
+            0.9,
+            PaneLayout::leaf(PaneID::new("a")),
+            PaneLayout::split(
+                "inner",
+                PaneArrangement::Column,
+                0.2,
+                PaneLayout::leaf(PaneID::new("b")),
+                PaneLayout::leaf(PaneID::new("c")),
+            ),
+        );
+        let even = layout.equalized().expect("equalized");
+        let PaneLayout::Split {
+            fraction: outer,
+            second,
+            ..
+        } = &even
+        else {
+            panic!("expected a split");
+        };
+        assert!((outer - 1.0 / 3.0).abs() < 1e-9, "one of three panes leads");
+        let PaneLayout::Split {
+            fraction: inner, ..
+        } = second.as_ref()
+        else {
+            panic!("expected the inner split");
+        };
+        assert!((inner - 0.5).abs() < 1e-9, "two of two in the group");
+        assert!(even.is_valid());
+        assert_eq!(
+            even.equalized(),
+            None,
+            "an already even layout is not an edit"
         );
     }
 

@@ -126,6 +126,7 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
         }
         "split" => split_active_pane(state, tx),
         "rotate_panes" => rotate_panes(state, tx),
+        "equalize_panes" => equalize_panes(state, tx),
         "resize_split" => {
             let (Some(split), Some(fraction)) = (
                 text("split"),

@@ -759,6 +759,20 @@ fn split_active_pane(state: &mut State, tx: &mut Tx) {
     }
 }
 
+/// Give every pane an equal share of the page area.
+fn equalize_panes(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) || state.close_flow.window_closing() {
+        return;
+    }
+    match state.document.equalize_panes(&state.window, &state.space) {
+        Ok(()) => {
+            state.sync_browsers();
+            tx.wake_after(Duration::from_millis(1));
+        }
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
 /// Rotate the active pane's group onto the other axis.
 fn rotate_panes(state: &mut State, tx: &mut Tx) {
     if auth_flows::review_open(state) || state.close_flow.window_closing() {
@@ -1705,6 +1719,10 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     if pane_count(state) > 1 && !auth_flows::review_open(state) {
         rotate_row = rotate_row.on_select(rotate_panes);
     }
+    let mut equalize_row = ui::SidebarRow::new("Equalize panes").icon(&icons::PANEL);
+    if pane_count(state) > 1 && !auth_flows::review_open(state) {
+        equalize_row = equalize_row.on_select(equalize_panes);
+    }
     let mut new_folder_row = ui::SidebarRow::new("New folder").icon(&icons::PLUS);
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
         new_folder_row = new_folder_row.on_select(spaces::new_folder);
@@ -1741,6 +1759,12 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             rotate_row
                 .build(harbour::kit())
                 .key("rust-rotate-panes")
+                .w_full(),
+        )
+        .child(
+            equalize_row
+                .build(harbour::kit())
+                .key("rust-equalize-panes")
                 .w_full(),
         )
         .child(

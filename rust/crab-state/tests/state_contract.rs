@@ -626,3 +626,63 @@ fn a_divider_drag_outside_the_bounds_is_refused() {
         .resize_pane_split(&window, &space, "no-such-split", 0.4)
         .is_err());
 }
+
+#[test]
+fn equalizing_panes_evens_the_split_fractions() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = document.workspace().windows[0].id.clone();
+    let space = document.workspace().windows[0].spaces[0].id.clone();
+    // Three panes: split once more so the tree has two splits.
+    let source = document.workspace().windows[0].spaces[0].content[0]
+        .id
+        .clone();
+    document
+        .split_pane(
+            &window,
+            &space,
+            &source,
+            PaneID::new("pn_even"),
+            SidebarItemID::new("si_even"),
+            None,
+            None,
+            crab_state::PaneArrangement::Row,
+            false,
+        )
+        .expect("split");
+    document
+        .resize_pane_split(
+            &window,
+            &space,
+            "split_00000000-0000-4000-8000-000000000007",
+            0.9,
+        )
+        .ok();
+
+    document.equalize_panes(&window, &space).expect("equalized");
+
+    let layout = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("layout");
+    let mut fractions = Vec::new();
+    fn collect(layout: &crab_state::PaneLayout, out: &mut Vec<f64>) {
+        if let crab_state::PaneLayout::Split {
+            fraction,
+            first,
+            second,
+            ..
+        } = layout
+        {
+            out.push(*fraction);
+            collect(first, out);
+            collect(second, out);
+        }
+    }
+    collect(&layout, &mut fractions);
+    assert!(!fractions.is_empty());
+    for fraction in &fractions {
+        let even = [0.5, 1.0 / 3.0, 2.0 / 3.0]
+            .iter()
+            .any(|even| (fraction - even).abs() < 1e-9);
+        assert!(even, "unexpected fraction {fraction}");
+    }
+}

@@ -158,5 +158,10 @@ first port slice is now in `crab-state`:
   applies the fraction live. Live feedback updates the workspace as the pointer
   moves; per-gesture undo (the Swift contract) is not ported yet.
 
+- **Equalize** — `PaneLayout::equalized` turns each split's fraction into the
+  leaf count on its leading side, and `WorkspaceDocument::equalize_panes` stores
+  it; `Equalize panes` and the `equalize_panes` control op apply it. Verified on
+  a three-pane shell: 0.5 / 0.85 became 0.333 / 0.5.
+
 Still open for Rust parity, in order: drop placement (move a tab beside another),
-equalize, pane focus by clicking a page, and the packaged checks PW6 covers.
+pane focus by clicking a page, and the packaged checks PW6 covers.
