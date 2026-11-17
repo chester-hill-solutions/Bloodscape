@@ -7,6 +7,19 @@
 use super::*;
 use rune::TextStyle;
 
+/// The CrabScape mark, baked in from `output/imagegen/Crab.iconset` so the grab is
+/// the logo's crab rather than a redrawn glyph.
+pub(super) const GRAB_PNG: &[u8] = include_bytes!("../assets/crab-mark.png");
+
+/// The grab at `size` points. Falls back to the line glyph on the first frames, before
+/// the image decode wakes the app.
+pub(super) fn grab(state: &State, size: f32) -> El {
+    match state.grab.as_ref().filter(|image| image.is_ready()) {
+        Some(image) => el().w(size).h(size).pixels(image.pixels()),
+        None => rune::icon(&icons::CRAB, size * 0.8).color(harbour::palette().brand),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ComponentsState {
     pub open: bool,
@@ -117,13 +130,13 @@ fn mark_tile(icon: &'static rune::Icon, size: f32, glyph: f32, tint: rune::Color
         .child(rune::icon(icon, glyph).color(rune::Color::WHITE))
 }
 
-fn marks() -> El {
+fn marks(state: &State) -> El {
     let p = harbour::palette();
     let lockup = row()
         .w_full()
         .gap(14.0)
         .center_y()
-        .child(mark_tile(&icons::CRAB, 56.0, 36.0, p.brand))
+        .child(grab(state, 56.0))
         .child(
             col()
                 .w(0.0)
@@ -136,7 +149,7 @@ fn marks() -> El {
                 )
                 .child(
                     text(
-                        "The grab sits below the window controls; it is a mark, never an action."
+                        "The grab is the logo's crab below the window controls; it is a mark, never an action."
                             .to_owned(),
                     )
                     .color(p.secondary)
@@ -148,7 +161,7 @@ fn marks() -> El {
             col()
                 .gap(4.0)
                 .center()
-                .child(rune::icon(&icons::CRAB, size).color(p.brand))
+                .child(grab(state, size))
                 .child(label(&format!("{size:.0}")))
         }),
     );
@@ -170,13 +183,13 @@ fn marks() -> El {
         .child(mark_sizes)
         .child(el().w(0.0).grow(1.0))
         .child(claw_sizes);
-    let tiles = row()
+    let material = row()
         .w_full()
         .gap(12.0)
         .center_y()
-        .child(mark_tile(&icons::CRAB, 40.0, 26.0, p.brand))
+        .child(grab(state, 40.0))
+        .child(grab(state, 28.0))
         .child(mark_tile(&icons::CLAW, 40.0, 26.0, p.brand))
-        .child(mark_tile(&icons::CRAB, 30.0, 20.0, color("#5b8def")))
         .child(mark_tile(&icons::CLAW, 30.0, 20.0, color("#5b8def")))
         .child(el().w(0.0).grow(1.0))
         .child(
@@ -189,8 +202,8 @@ fn marks() -> El {
         );
     section(
         "Mark",
-        "The grab is the CrabScape mark. The claw is the Snip tool: a pincer, not scissors. Both stay line art at UI sizes and only gain a gumdrop tile in featured placements.",
-        vec![lockup, sizes, tiles],
+        "The grab is the app icon's crab. The claw is the Snip tool: a pincer, not scissors. The grab only ever gains a tile when something needs a launcher-sized badge.",
+        vec![lockup, sizes, material],
     )
 }
 
@@ -683,7 +696,7 @@ pub(super) fn page(state: &State) -> El {
         .backdrop_blur(20.0)
         .fill(p.rail.alpha(0.36))
         .border(1.0, color("#ffffff").alpha(0.10))
-        .child(mark_tile(&icons::CRAB, 34.0, 22.0, p.brand))
+        .child(grab(state, 34.0))
         .child(
             col()
                 .gap(1.0)
@@ -760,7 +773,7 @@ pub(super) fn page(state: &State) -> El {
         .w(0.0)
         .grow(1.0)
         .gap(18.0)
-        .child(marks())
+        .child(marks(state))
         .child(foundations())
         .child(inputs(state))
         .child(structure());

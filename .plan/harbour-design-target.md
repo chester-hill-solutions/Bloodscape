@@ -77,9 +77,12 @@ After the first full gallery the direction moved once more:
   so colour survives the card material; coral/peach/mint/blueberry/violet stay
   as small accent moments, and the featured Candy control is the only full
   gradient button.
-- **The grab is the mark.** The CrabScape crab sits in a gumdrop tile for
-  featured placement, line art at 16–28 px, the app icon's coral (#e15b45) as
-  its colour. It is never an action.
+- **The grab is the logo's crab.** Not the line `icons::CRAB` glyph: the mark
+  is the app icon artwork, baked into the app as `rust/crab-app/assets/crab-mark.png`
+  (from `output/imagegen/Crab.iconset/icon_256x256.png`) and drawn with
+  `El::pixels` through a once-decoded `rune::ImageCache` image. It is used in the
+  rail, the lab header and the lab's Mark section at 16–56 px; the line glyph
+  survives only as the pre-decode fallback. The grab is never an action.
 - **The Snip claw is a pincer, not scissors.** Draw it as a filled pincer with a
   V notch and a short arm, so it cannot read as a lightbulb, pin or peace sign
   at 12–16 px. It labels the Snip action only.

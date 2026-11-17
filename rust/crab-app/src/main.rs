@@ -82,6 +82,8 @@ struct State {
     library: library::LibraryState,
     settings: settings::SettingsState,
     components: components::ComponentsState,
+    /// Decodes the bundled Crab mark; the `Image` keeps its cache entry alive.
+    grab: Option<rune::Image>,
     organization: organization::OrganizationState,
     spaces: spaces::SpacesUi,
     omnibox: omnibox::OmniboxState,
@@ -153,6 +155,7 @@ impl State {
             library: library::LibraryState::default(),
             settings: settings::SettingsState::default(),
             components: components::ComponentsState::default(),
+            grab: None,
             organization: organization::OrganizationState::default(),
             spaces: spaces::SpacesUi::default(),
             omnibox: omnibox::OmniboxState::default(),
@@ -1114,8 +1117,9 @@ fn purge_unused_profile_caches(state: &State) {
 
 fn setup(state: &mut State, waker: rune::Waker) {
     if let Some(runtime) = state.engine.borrow_mut().as_mut() {
-        runtime.set_waker(waker);
+        runtime.set_waker(waker.clone());
     }
+    state.grab = Some(rune::ImageCache::new(waker).load(components::GRAB_PNG));
 }
 
 fn view(state: &State, _: &mut Cx<State>) -> El {
@@ -1149,7 +1153,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             el().h(24.0)
                 .w_full()
                 .center()
-                .child(rune::icon(&icons::CRAB, 20.0).color(p.brand)),
+                .child(components::grab(state, 22.0)),
         )
         .child(el().h(8.0))
         .child(
