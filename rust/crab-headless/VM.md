@@ -17,6 +17,12 @@ creates the data directory as `0700`, replaces the container with the hardening
 below, waits for the health check and prints the probe result
 (`{"result":"ok","tools":28}`).
 
+Two details that the script handles and a hand-rolled `docker run` will not:
+Chromium's profile singleton lock is cleared before each start (a recreated
+container has a new hostname, so a stale lock reads as "in use by another
+computer"), and `HOME=/tmp` is set so an arbitrary uid still has a home for
+Chromium's support directories.
+
 The container runs as **you** by default (your uid/gid owns `/data`, so no root
 and no sudo are needed); as root it uses the image's `10001:10001` instead.
 Override with `CRAB_HEADLESS_UID` / `CRAB_HEADLESS_GID`.

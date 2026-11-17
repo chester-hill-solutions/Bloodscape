@@ -57,6 +57,17 @@ fi
 # it first and only then remove it.
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 
+# The discovery file and run directory belong to the container that just
+# stopped. A leftover discovery file would refuse the next start (the app only
+# replaces it when its socket is gone, which a fresh image does for itself).
+rm -f "$DATA/rust-agent-headless.json"
+rm -rf "$DATA"/run-* 2>/dev/null || true
+
+# Chromium leaves a singleton lock in the profile. A recreated container gets a
+# new hostname, so a leftover lock reads as "in use by another computer" and
+# Chromium refuses to start. Clear it before every run.
+find "$DATA" -maxdepth 2 -name 'Singleton*' -delete 2>/dev/null || true
+
 # Every flag here is deliberate: the image is read-only, /tmp is a small noexec
 # tmpfs, the user is the image's own, and memory/pid ceilings keep one browser
 # from taking the host down. /data is the only writable path.
@@ -66,6 +77,7 @@ docker run -d --name "$NAME" \
     --user "$RUN_UID:$RUN_GID" \
     --memory "$MEMORY" --cpus "$CPUS" --pids-limit 512 \
     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m \
+    -e HOME=/tmp \
     -v "$DATA:/data" \
     "$IMAGE" --agent --support-dir /data --chrome /usr/bin/chromium --url about:blank $ARGS \
     >/dev/null

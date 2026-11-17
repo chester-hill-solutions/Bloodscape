@@ -58,6 +58,24 @@ enum Command {
 }
 
 /// A bounded local provider, deliberately separate from production discovery/daemon transports.
+/// Whether a discovery file is a leftover whose socket no longer exists.
+///
+/// Only our own support directory is ever read here, and only a missing socket
+/// makes the file stale; anything else is treated as somebody else's and left
+/// alone.
+fn stale_discovery(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .get("socket")
+                .and_then(Value::as_str)
+                .map(|socket| !Path::new(socket).exists())
+        })
+        .unwrap_or(false)
+}
+
 pub struct ReadEndpoint {
     commands: Receiver<Command>,
     sessions: SessionRegistry,
@@ -274,11 +292,28 @@ impl ReadEndpoint {
             EndpointMode::Headless => "rust-agent-headless.json",
         });
         // Never truncate somebody else's discovery file, including a symlink.
-        let mut file = OpenOptions::new()
+        // Our own file from an interrupted run is the exception: when the socket
+        // it names is gone, the file is a leftover that would otherwise block
+        // every later start in the same support directory.
+        let mut file = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&discovery)?;
+            .open(&discovery)
+        {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && stale_discovery(&discovery) =>
+            {
+                fs::remove_file(&discovery)?;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&discovery)?
+            }
+            Err(error) => return Err(error),
+        };
         setup.discovery = Some(discovery.clone());
         writeln!(
             file,

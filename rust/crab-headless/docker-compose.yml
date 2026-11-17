@@ -13,6 +13,10 @@ services:
     init: true
     restart: unless-stopped
     read_only: true
+    environment:
+      # A uid without a passwd entry in the image still needs a home for
+      # Chromium's support directories.
+      HOME: /tmp
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m
     mem_limit: ${CRAB_HEADLESS_MEMORY:-4g}
