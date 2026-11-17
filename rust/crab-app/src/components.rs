@@ -39,29 +39,6 @@ pub(super) fn close(state: &mut State) {
     state.components.open = false;
 }
 
-/// Park the native CEF page while a full-window Rune surface covers it.
-///
-/// The page is a real child view, so leaving it in place paints a stale
-/// rectangle over the lab. The lab never lays out the page slot, so the view
-/// would otherwise keep the launch-time default rect. Parking is idempotent and
-/// cheap; the page slot's `on_layout` restores the real rect on the next frame
-/// after the lab closes.
-pub(super) fn park_native_page(state: &State) {
-    let mut slot = state.engine.borrow_mut();
-    let Some(runtime) = slot.as_mut() else {
-        return;
-    };
-    let parked = Rect {
-        x: -4_000.0,
-        y: -4_000.0,
-        width: 1.0,
-        height: 1.0,
-    };
-    for id in state.browsers.values() {
-        let _ = runtime.resize(*id, parked);
-    }
-}
-
 fn color(hex: &str) -> rune::Color {
     rune::color::hex(hex).expect("valid component color")
 }

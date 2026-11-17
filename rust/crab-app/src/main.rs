@@ -15,6 +15,7 @@ mod lifecycle;
 mod native_flows;
 mod omnibox;
 mod organization;
+mod page_surface;
 mod persistence;
 mod profiles;
 mod settings;
@@ -1243,7 +1244,7 @@ fn context_visible(width: f32, context_width: f32, collapsed: bool, forced: bool
 
 fn view(state: &State, _: &mut Cx<State>) -> El {
     if state.components.open {
-        components::park_native_page(state);
+        page_surface::park(state);
         return components::page(state);
     }
     let p = harbour::palette();
@@ -1638,23 +1639,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(if approvals::pending(state) {
             approvals::view(state)
         } else {
-            el().key("rust-native-page")
-                .w_full()
-                .h(0.0)
-                .grow(1.0)
-                .on_layout(|s: &mut State, r| {
-                    s.viewport = Rect {
-                        x: r[0] as f64,
-                        y: r[1] as f64,
-                        width: r[2] as f64,
-                        height: r[3] as f64,
-                    };
-                    if let Some(runtime) = s.engine.borrow_mut().as_mut() {
-                        for id in s.browsers.values() {
-                            let _ = runtime.resize(*id, s.viewport);
-                        }
-                    }
-                })
+            page_surface::native_slot()
         });
     let draft = rune_kit::TextArea::new(&state.draft)
         .label("Message draft")
