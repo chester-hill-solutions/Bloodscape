@@ -54,6 +54,7 @@ const TOOLS: &[&str] = &[
     "close_tab",
     "list_downloads",
     "upload_file",
+    "list_frames",
 ];
 
 #[derive(Clone)]
@@ -96,6 +97,7 @@ pub struct HeadlessProvider {
     downloads: BTreeMap<String, Value>,
     download_dir: std::path::PathBuf,
     support: std::path::PathBuf,
+    frame_contexts: BTreeMap<String, u64>,
 }
 
 impl HeadlessProvider {
@@ -148,6 +150,7 @@ impl HeadlessProvider {
             downloads: BTreeMap::new(),
             download_dir,
             support: support.to_path_buf(),
+            frame_contexts: BTreeMap::new(),
         };
         provider.attach_new_target(FIRST_ITEM.to_owned(), url)?;
         let download_path = provider.download_dir.to_string_lossy().to_string();
@@ -220,6 +223,7 @@ impl HeadlessProvider {
         self.cdp
             .call("Page.navigate", json!({"url": url}), Some(&session))?;
         self.document_version += 1;
+        self.frame_contexts.clear();
         if let Some(tab) = self.tabs.get_mut(item.as_str()) {
             tab.url = url.to_owned();
             tab.loading = true;
@@ -783,6 +787,7 @@ impl HeadlessProvider {
             "close_tab" => self.close_tab(call),
             "list_downloads" => self.list_downloads(call),
             "upload_file" => self.upload_file(call),
+            "list_frames" => self.list_frames(call),
             "screenshot" => self.screenshot(call),
             _ => Err(ProviderError::new(
                 "state_unavailable",
@@ -819,9 +824,18 @@ impl HeadlessProvider {
             .evaluate(item, &script)
             .map_err(|error| ProviderError::new("state_unavailable", error))?;
         if value.get("found").and_then(Value::as_bool) != Some(true) {
+            let frame_handle = handle.starts_with("eh_") && handle.matches('_').count() >= 2;
             return Err(ProviderError::new(
-                "no_such_handle",
-                "The handle is stale or does not exist in this document.",
+                if frame_handle {
+                    "unavailable"
+                } else {
+                    "no_such_handle"
+                },
+                if frame_handle {
+                    "Frame-scoped actions are not implemented yet; re-read the frame or act in the top document."
+                } else {
+                    "The handle is stale or does not exist in this document."
+                },
             ));
         }
         Ok(value)
@@ -859,12 +873,11 @@ impl HeadlessProvider {
 
     fn handles(&mut self, call: &ProviderCall) -> ProviderResult {
         let item = self.tab_item(call)?;
-        if call.arguments.contains_key("frame_id") {
-            return Err(ProviderError::new(
-                "unavailable",
-                "frame-scoped element reads are not implemented in the headless backend",
-            ));
-        }
+        let frame_id = call
+            .arguments
+            .get("frame_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let max = call
             .arguments
             .get("max_handles")
@@ -881,12 +894,22 @@ impl HeadlessProvider {
                 ));
             }
         };
+        let prefix = frame_id
+            .as_ref()
+            .map(|frame| format!("eh_{frame}_"))
+            .unwrap_or_else(|| "eh_".into());
         let script = HANDLES_SCRIPT
             .replace("__SELECTOR__", &selector)
-            .replace("__MAX__", &max.to_string());
-        let value = self
-            .evaluate(&item, &script)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            .replace("__MAX__", &max.to_string())
+            .replace("__PREFIX__", &json_string(&prefix));
+        let value = if let Some(frame_id) = &frame_id {
+            let context = self.frame_context(&item, frame_id)?;
+            self.evaluate_in_context(&item, context, &script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?
+        } else {
+            self.evaluate(&item, &script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?
+        };
         let elements = value
             .get("elements")
             .and_then(Value::as_array)
@@ -906,6 +929,10 @@ impl HeadlessProvider {
         data["url"] = json!(tab.map(|tab| tab.url.clone()));
         data["stale_authority"] = json!(false);
         data["document_changed"] = json!(false);
+        if let Some(frame_id) = frame_id {
+            data["frame_id"] = json!(frame_id);
+            data["coordinates"] = json!("frame");
+        }
         Ok(self.tool("get_element_handles", data))
     }
 
@@ -1453,12 +1480,25 @@ impl HeadlessProvider {
             .and_then(Value::as_u64)
             .unwrap_or(400)
             .clamp(1, 2_000);
+        let frame_id = call
+            .arguments
+            .get("frame_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let script = OUTLINE_SCRIPT.replace("__MAX__", &max.to_string());
-        let value = self
-            .evaluate(&item, &script)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let value = if let Some(frame_id) = &frame_id {
+            let context = self.frame_context(&item, frame_id)?;
+            self.evaluate_in_context(&item, context, &script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?
+        } else {
+            self.evaluate(&item, &script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?
+        };
         let mut data = value;
         data["tab_id"] = json!(item.as_str());
+        if let Some(frame_id) = frame_id {
+            data["frame_id"] = json!(frame_id);
+        }
         Ok(self.tool("get_dom_outline", data))
     }
 
@@ -1613,6 +1653,134 @@ impl HeadlessProvider {
                 "delivered": true,
             }),
         ))
+    }
+
+    fn list_frames(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        let max = call
+            .arguments
+            .get("max_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(32)
+            .clamp(1, 128) as usize;
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        let tree = self
+            .cdp
+            .call("Page.getFrameTree", json!({}), Some(&session))
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let mut frames = Vec::new();
+        let mut truncated = false;
+        let Some(root) = tree.pointer("/frameTree") else {
+            return Err(ProviderError::new("state_unavailable", "No frame tree."));
+        };
+        let top_origin = root
+            .pointer("/frame/securityOrigin")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        fn walk(
+            node: &Value,
+            parent: Option<&str>,
+            top_origin: &str,
+            frames: &mut Vec<Value>,
+            max: usize,
+            truncated: &mut bool,
+        ) {
+            if frames.len() >= max {
+                *truncated = true;
+                return;
+            }
+            let Some(frame) = node.get("frame") else {
+                return;
+            };
+            let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
+            let origin = frame
+                .get("securityOrigin")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            frames.push(json!({
+                "frame_id": id,
+                "parent_frame_id": parent,
+                "name": frame.get("name").and_then(Value::as_str),
+                "url": frame.get("url").and_then(Value::as_str),
+                "is_main": parent.is_none(),
+                "relation": if origin == top_origin { "same-origin" } else { "cross-origin" },
+            }));
+            if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+                for child in children {
+                    if frames.len() >= max {
+                        *truncated = true;
+                        break;
+                    }
+                    walk(child, Some(id), top_origin, frames, max, truncated);
+                }
+            }
+        }
+        walk(root, None, &top_origin, &mut frames, max, &mut truncated);
+        Ok(self.tool(
+            "list_frames",
+            json!({"tab_id": item.as_str(), "frames": frames, "truncated": truncated}),
+        ))
+    }
+
+    fn frame_context(
+        &mut self,
+        item: &SidebarItemID,
+        frame_id: &str,
+    ) -> Result<u64, ProviderError> {
+        if let Some(context) = self.frame_contexts.get(frame_id) {
+            return Ok(*context);
+        }
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        let world = self
+            .cdp
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId": frame_id, "worldName": "crab_headless"}),
+                Some(&session),
+            )
+            .map_err(|_| {
+                ProviderError::new("no_such_frame", "The frame is detached or unknown.")
+            })?;
+        let context = world
+            .get("executionContextId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                ProviderError::new("no_such_frame", "The frame has no execution context.")
+            })?;
+        self.frame_contexts.insert(frame_id.to_owned(), context);
+        Ok(context)
+    }
+
+    fn evaluate_in_context(
+        &mut self,
+        item: &SidebarItemID,
+        context: u64,
+        expression: &str,
+    ) -> Result<Value, String> {
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| "tab is gone".to_string())?;
+        let result = self.cdp.call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": true, "awaitPromise": true, "contextId": context}),
+            Some(&session),
+        )?;
+        Ok(result
+            .get("result")
+            .and_then(|value| value.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     fn upload_file(&mut self, call: &ProviderCall) -> ProviderResult {
@@ -2026,7 +2194,7 @@ const HANDLES_SCRIPT: &str = r#"(async () => {
     const visible = style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0 && rect.width > 0 && rect.height > 0;
     if (!visible) continue;
     let handle = el.__crabHandle;
-    if (!handle) { handle = 'eh_' + (++reg.seq); el.__crabHandle = handle; reg.byHandle.set(handle, el); }
+    if (!handle) { handle = __PREFIX__ + (++reg.seq); el.__crabHandle = handle; reg.byHandle.set(handle, el); }
     else if (!reg.byHandle.has(handle)) { reg.byHandle.set(handle, el); }
     const tag = String(el.tagName || '').toLowerCase();
     const type = String(el.type || '').toLowerCase();

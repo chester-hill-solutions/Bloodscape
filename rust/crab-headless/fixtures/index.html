@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CrabScape browser eval</title>
+  <style>
+    body { font: 18px sans-serif; margin: 24px; }
+    #spacer { height: 2300px; background: linear-gradient(#fff, #e8f0ff); }
+    #far { margin-bottom: 40px; }
+  </style>
+</head>
+<body>
+  <h1>CrabScape browser eval</h1>
+  <p>Fixture for exercising the headless browser through its MCP surface.</p>
+  <nav><a href="#section">Jump to the tall section</a> · <a href="/second.html">Open the second page</a></nav>
+  <label for="name">Name</label>
+  <input id="name" value="initial">
+  <button id="run" type="button">Run action</button>
+  <label for="choice">Choice</label>
+  <select id="choice">
+    <option value="a">Option A</option>
+    <option value="b">Option B</option>
+  </select>
+  <p id="output">waiting</p>
+  <div id="delayed-slot"></div>
+  <section id="section">
+    <h2>Tall section</h2>
+    <div id="spacer" aria-hidden="true"></div>
+    <button id="far" type="button">Far button</button>
+  </section>
+  <script>
+    console.log("crab-headless-eval-console");
+    const input = document.querySelector("#name");
+    const output = document.querySelector("#output");
+    input.addEventListener("input", () => { output.textContent = "value: " + input.value; });
+    let clicks = 0;
+    document.querySelector("#run").addEventListener("click", () => {
+      clicks += 1;
+      output.textContent = "button clicks: " + clicks;
+    });
+    document.querySelector("#choice").addEventListener("change", event => {
+      output.textContent = "selected: " + event.target.value;
+    });
+    setTimeout(() => {
+      const delayed = document.createElement("p");
+      delayed.id = "delayed";
+      delayed.textContent = "Delayed fixture content";
+      document.querySelector("#delayed-slot").append(delayed);
+    }, 350);
+    setTimeout(() => alert("eval alert"), 650);
+  </script>
+</body>
+</html>

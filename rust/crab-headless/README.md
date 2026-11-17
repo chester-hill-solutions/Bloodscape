@@ -52,7 +52,27 @@ users. A future TCP transport must add authentication before it is published.
   to answer them.
 - `screenshot` supports viewport and full-page capture and a long-edge
   downscale; CSS sizes are reported for click coordinates.
-- No frame-scoped reads, panes, profiles UI or downloads yet. Waits are non-blocking,
-  so a long wait on one client does not stall another.
+- No frame-scoped actions, panes, or profiles UI yet. Frame-scoped reads, downloads
+  and bounded uploads are implemented. Waits are non-blocking, so a long wait on one
+  client does not stall another.
 - Linux/Chromium is a separate headless backend from the desktop CEF product;
   the wire contract, policy and audit are shared, feature parity is not claimed.
+
+## Eval
+
+Run the repeatable end-to-end task eval against the built binary and a local
+Chrome/Chromium executable:
+
+```sh
+python3 rust/crab-headless/eval.py \
+  --binary rust/target/debug/crab-headless \
+  --chrome '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+```
+
+The eval starts and stops `crab-headless --agent`, serves the static fixtures
+from `fixtures/` on loopback, and exercises the real MCP Unix socket. It checks
+the advertised grants and tools, page navigation and reads, DOM/console/dialog
+observations, input and pointer actions, scrolling, dynamic-content waits,
+cross-client progress during a long wait, a bounded inline PNG screenshot,
+typed refusals for stale/non-editable/invalid inputs, and closing a tab. Use
+`--keep` to retain the temporary support directory and service log after a run.

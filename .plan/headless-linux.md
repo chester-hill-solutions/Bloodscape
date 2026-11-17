@@ -41,13 +41,14 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 - Chromium launch with `--headless=new`, a fixed 1280×800 DPR-1 viewport and a white
   background override; real PNG capture verified locally (1280×800 source, downscaled).
-- `capabilities` reports 27 capabilities-filtered tools (26 implemented plus
+- `capabilities` reports 28 capabilities-filtered tools (27 implemented plus
   `capabilities`).
 - `get_active_context`, `get_page_text`, `open_tab`, `navigate`, `wait_for_navigation`,
   `screenshot`, `get_element_handles`, `click`, `click_at`, `fill`, `press_key`,
   `select_option`, `scroll`, `scroll_into_view`, `get_dom_outline`, `get_console`,
-  `wait_for_selector`, `wait_for_content_quiet`, `close_tab`, `list_downloads` and
-  `upload_file` are verified through the real MCP socket. The smoke fills Unicode text, appends a key, clicks a button and a
+  `wait_for_selector`, `wait_for_content_quiet`, `close_tab`, `list_downloads`,
+  `upload_file`, `list_frames` and frame-scoped `get_element_handles`/`get_dom_outline`
+  are verified through the real MCP socket. The smoke fills Unicode text, appends a key, clicks a button and a
   point, selects an option, scrolls into view, reads the DOM outline/console, waits for
   delayed content, closes a tab and screenshots.
 - JavaScript dialogs are dismissed automatically and surfaced in `get_console`; tab,
@@ -65,11 +66,11 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 | ID | Scope | Owner | State |
 |---|---|---|---|
-| H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | open |
+| H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | reads done; `frame_smoke.py` passes; actions open |
 | H2 | Downloads/uploads (`list_downloads`, bounded agent inbox) | parent | done; `transfer_smoke.py` passes |
 | H3 | Authenticated remote transport (TCP or local proxy with token/TLS) | parent | open; no unauthenticated endpoint |
 | H4 | VM/container qualification | operator/CI | image authored; Docker host pending |
-| H5 | Task eval suite beyond the smoke | delegated then parent | eval files pending |
+| H5 | Task eval suite beyond the smoke | delegated then parent | `eval.py` passes; 28 tools |
 | S1 | Extract `crab-browser-core` and move the shell onto it | parent | design in [shell-on-core](shell-on-core.md) |
 
 This table is a supporting breakdown; MASTER-PLAN owns order and priority.
@@ -78,9 +79,9 @@ This table is a supporting breakdown; MASTER-PLAN owns order and priority.
 
 1. **Container qualification:** build and run the image on a Linux VM; verify non-root
    Chromium, fonts, `/data` socket access, SIGTERM shutdown and a restart.
-2. **Verb completion:** frame-scoped reads. Actions, transfers, top-document
-   perception and non-blocking waits are landed; keep them aligned with the desktop
-   refusal codes.
+2. **Verb completion:** frame-scoped actions (coordinate mapping through the frame
+   owner) and the remaining desktop-only verbs. Frame reads, actions in the top
+   document, transfers and non-blocking waits are landed.
 3. **Transport:** an authenticated TCP/loopback listener for clients that cannot mount
    the Unix socket. No unauthenticated remote endpoint.
 4. **Resource bounds:** per-tab memory/page caps, screenshot byte caps, idle tab
