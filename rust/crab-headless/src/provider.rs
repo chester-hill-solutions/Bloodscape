@@ -486,9 +486,15 @@ impl HeadlessProvider {
                     .get("limit")
                     .and_then(Value::as_u64)
                     .unwrap_or(32_768) as usize;
-                let offset = offset.min(text.len());
-                let end = (offset + limit).min(text.len());
-                let slice = &text[offset..end];
+                let mut start = offset.min(text.len());
+                while start > 0 && !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = (start + limit).min(text.len());
+                while end > start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let slice = &text[start..end];
                 let more = end < text.len();
                 let tab = self.tabs.get(item.as_str());
                 Ok(self.tool(
@@ -498,7 +504,7 @@ impl HeadlessProvider {
                         "url": tab.map(|tab| tab.url.clone()),
                         "title": tab.map(|tab| tab.title.clone()),
                         "text": slice,
-                        "offset": offset,
+                        "offset": start,
                         "next_offset": end,
                         "status": if more { "more" } else { "end" },
                         "total_bytes": text.len(),
