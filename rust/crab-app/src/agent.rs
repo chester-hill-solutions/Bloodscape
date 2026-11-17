@@ -127,6 +127,7 @@ pub(super) fn poll(state: &mut State) -> bool {
         });
     }
     state.agent_clients = endpoint.connection_count();
+    state.agent_activity = endpoint.activity();
     state.agent = Some(endpoint);
     state.agent_clients != before || state.document != before_document
 }
@@ -136,6 +137,7 @@ pub(super) fn stop(state: &mut State) {
         endpoint.stop_provider(&mut super::agent_journey::JourneyProvider { state });
     }
     state.agent_clients = 0;
+    state.agent_activity.clear();
 }
 
 pub(super) fn status(state: &State) -> String {

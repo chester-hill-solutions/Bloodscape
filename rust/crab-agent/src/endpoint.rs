@@ -16,7 +16,7 @@ use crab_protocol::{
 };
 use serde_json::{json, Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::fd::AsRawFd,
@@ -73,6 +73,7 @@ pub struct ReadEndpoint {
     nonce: String,
     pending: Vec<PendingCall>,
     mode: EndpointMode,
+    activity: VecDeque<AgentActivity>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,6 +82,19 @@ enum EndpointMode {
     Journey,
     Interaction,
 }
+
+/// One bounded, content-free record of what a connected agent asked for.
+/// Tool names, outcomes and tab ids only; argument values never leave the audit digest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentActivity {
+    pub at: String,
+    pub tool: String,
+    /// `allowed`, `denied` or `failed`.
+    pub outcome: &'static str,
+    pub target: Option<String>,
+}
+
+const MAX_ACTIVITY: usize = 20;
 
 struct PendingCall {
     call: ProviderCall,
@@ -273,7 +287,13 @@ impl ReadEndpoint {
             nonce: endpoint_nonce,
             pending: Vec::new(),
             mode,
+            activity: VecDeque::new(),
         })
+    }
+
+    /// The newest activity first, bounded to the panel's capacity.
+    pub fn activity(&self) -> Vec<AgentActivity> {
+        self.activity.iter().rev().cloned().collect()
     }
 
     pub fn connection_count(&self) -> usize {
@@ -515,6 +535,7 @@ impl ReadEndpoint {
                         }
                     };
                     if let Some(answer) = refused {
+                        self.record_activity(&call, "denied", None);
                         let _ = reply.send(Ok(answer));
                         continue;
                     }
@@ -646,6 +667,23 @@ impl ReadEndpoint {
         ToolResult{tool:call.tool.clone(),provenance:ToolProvenance::AppState,data:data.to_string(),note:Some(match self.mode { EndpointMode::Read => "Disposable Rust read preview. Only the tools listed here have an implemented backend; the complete catalogue retains compatibility names.", EndpointMode::Journey => "Disposable own-tab preview: only the listed tools are implemented, and navigation/page reads require this connection's own tabs.", EndpointMode::Interaction => "Disposable own-tab interaction preview: only the listed tools are implemented; page interactions require this connection's own tabs and the explicit act:page grant." }.into()),call_id:None,outcome:None,change:None,injection_signal:None}
     }
 
+    fn record_activity(
+        &mut self,
+        call: &ProviderCall,
+        outcome: &'static str,
+        target: Option<String>,
+    ) {
+        push_activity(
+            &mut self.activity,
+            AgentActivity {
+                at: iso_now(),
+                tool: call.tool.clone(),
+                outcome,
+                target,
+            },
+        );
+    }
+
     fn finish(
         &mut self,
         call: &ProviderCall,
@@ -679,6 +717,31 @@ impl ReadEndpoint {
             }
         };
         self.audit_answer(call, &mut answer, outcome, provider, acted);
+        self.record_activity(
+            call,
+            match outcome {
+                AuditOutcome::Allowed => "allowed",
+                AuditOutcome::Denied => "denied",
+                AuditOutcome::Failed => "failed",
+            },
+            answer
+                .get("structuredContent")
+                .and_then(|value| value.get("target"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    answer
+                        .get("structuredContent")
+                        .and_then(|value| value.get("data"))
+                        .and_then(Value::as_str)
+                        .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                        .and_then(|data| {
+                            data.get("tab_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                }),
+        );
         Ok(answer)
     }
 
@@ -983,6 +1046,43 @@ fn call_budget(params: &Value) -> Duration {
         // from the older three-second default.
         Some("click" | "fill") => Duration::from_secs(7),
         _ => Duration::from_secs(3),
+    }
+}
+
+fn push_activity(activity: &mut VecDeque<AgentActivity>, entry: AgentActivity) {
+    activity.push_back(entry);
+    while activity.len() > MAX_ACTIVITY {
+        activity.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::{push_activity, AgentActivity, MAX_ACTIVITY};
+    use std::collections::VecDeque;
+
+    fn entry(tool: &str, outcome: &'static str) -> AgentActivity {
+        AgentActivity {
+            at: "2026-11-18T00:00:00Z".into(),
+            tool: tool.into(),
+            outcome,
+            target: None,
+        }
+    }
+
+    #[test]
+    fn activity_is_bounded_and_newest_last() {
+        let mut activity = VecDeque::new();
+        for index in 0..(MAX_ACTIVITY + 5) {
+            push_activity(&mut activity, entry(&format!("tool_{index}"), "allowed"));
+        }
+        assert_eq!(activity.len(), MAX_ACTIVITY);
+        assert_eq!(activity.front().unwrap().tool, "tool_5");
+        assert_eq!(
+            activity.back().unwrap().tool,
+            format!("tool_{}", MAX_ACTIVITY + 4)
+        );
+        assert!(activity.iter().all(|row| row.outcome == "allowed"));
     }
 }
 

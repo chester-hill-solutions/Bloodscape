@@ -66,6 +66,7 @@ struct State {
     persistence: Option<persistence::Persistence>,
     agent: Option<crab_agent::endpoint::ReadEndpoint>,
     agent_clients: usize,
+    agent_activity: Vec<crab_agent::endpoint::AgentActivity>,
     journey: agent::JourneyState,
     find: find_ui::FindState,
     native_flows: native_flows::NativeFlows,
@@ -131,6 +132,7 @@ impl State {
             persistence: None,
             agent: None,
             agent_clients: 0,
+            agent_activity: Vec::new(),
             journey: agent::JourneyState::default(),
             find: find_ui::FindState::default(),
             native_flows: native_flows::NativeFlows::default(),
@@ -1511,19 +1513,49 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(
+                .child(if state.agent_activity.is_empty() {
                     ui::Empty::new(if connected {
-                        "No messages yet"
+                        "No activity yet"
                     } else {
                         "No agent connected"
                     })
                     .description(if connected {
-                        "Messages with Codex appear here."
+                        "Tool calls from the connected agent appear here."
                     } else {
                         "Connect an agent to ask about this page."
                     })
-                    .build(),
-                ),
+                    .build()
+                } else {
+                    col().w_full().gap(6.0).children(
+                        state.agent_activity.iter().take(20).enumerate().map(
+                            |(index, activity)| {
+                                let clock = activity.at.get(11..16).unwrap_or("--:--").to_owned();
+                                let (tone, label) = match activity.outcome {
+                                    "allowed" => (ui::StatusTone::Ok, "allowed"),
+                                    "denied" => (ui::StatusTone::Warn, "denied"),
+                                    _ => (ui::StatusTone::Danger, "failed"),
+                                };
+                                row()
+                                    .key(format!("rust-activity-{index}"))
+                                    .w_full()
+                                    .h(24.0)
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(text(clock).color(p.secondary).w(34.0))
+                                    .child(ui::StatusBadge::new(label).tone(tone).build())
+                                    .child(
+                                        text(activity.tool.clone())
+                                            .color(p.text)
+                                            .w(0.0)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .single_line()
+                                            .truncate(),
+                                    )
+                            },
+                        ),
+                    )
+                }),
         )
         .child(el().h(1.0).w_full().fill(p.line))
         .child(
