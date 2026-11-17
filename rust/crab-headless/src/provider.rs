@@ -23,6 +23,9 @@ const PANE: &str = "pn_headless";
 const FIRST_ITEM: &str = "si_headless_1";
 const VIEWPORT_WIDTH: f64 = 1280.0;
 const VIEWPORT_HEIGHT: f64 = 800.0;
+const MAX_TABS: usize = 12;
+const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILL_BYTES: usize = 32_768;
 
 const TOOLS: &[&str] = &[
     "list_windows",
@@ -391,6 +394,12 @@ impl HeadlessProvider {
     fn begin_sync(&mut self, call: &ProviderCall) -> ProviderResult {
         match call.tool.as_str() {
             "open_tab" => {
+                if self.tabs.len() >= MAX_TABS {
+                    return Err(ProviderError::new(
+                        "out_of_range",
+                        format!("The headless tab limit is {MAX_TABS}."),
+                    ));
+                }
                 let url = call
                     .arguments
                     .get("url")
@@ -753,6 +762,12 @@ impl HeadlessProvider {
             .get("text")
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::new("missing", "text is required"))?;
+        if text.len() > MAX_FILL_BYTES {
+            return Err(ProviderError::new(
+                "out_of_range",
+                format!("fill text exceeds {MAX_FILL_BYTES} bytes"),
+            ));
+        }
         let value = self.resolve_element(&item, handle)?;
         self.actionability(&value, true)?;
         if !value.get("native_control").is_none_or(Value::is_null) {
@@ -1023,6 +1038,7 @@ impl HeadlessProvider {
     }
 
     fn collect_events(&mut self) {
+        let _ = self.cdp.poll_events();
         for event in self.cdp.take_events() {
             let Some(method) = event.get("method").and_then(Value::as_str) else {
                 continue;
@@ -1069,6 +1085,21 @@ impl HeadlessProvider {
                         })
                         .unwrap_or_default();
                     json!({"source": "console", "level": level, "text": text})
+                }
+                "Crab.dialogDismissed" => {
+                    let kind = event
+                        .pointer("/params/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("dialog");
+                    let message = event
+                        .pointer("/params/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    json!({
+                        "source": "dialog",
+                        "level": "warning",
+                        "text": format!("Dismissed {kind} dialog: {message}"),
+                    })
                 }
                 "Log.entryAdded" => {
                     let entry = event
@@ -1365,6 +1396,12 @@ impl HeadlessProvider {
             base64_decode(data).map_err(|error| ProviderError::new("state_unavailable", error))?;
         let (png, width, height) = normalize_png(&bytes, max_pixel_size)
             .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        if png.len() > MAX_SCREENSHOT_BYTES {
+            return Err(ProviderError::new(
+                "out_of_range",
+                "The PNG exceeds 8 MiB; request a smaller max_pixel_size.",
+            ));
+        }
         Ok(self.tool(
             "screenshot",
             json!({

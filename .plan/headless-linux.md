@@ -50,7 +50,9 @@ VM can mount the same directory. The socket is never published on TCP in this sl
   real MCP socket. The smoke fills Unicode text, appends a key, clicks a button and a
   point, selects an option, scrolls into view, reads the DOM outline/console, waits for
   delayed content, closes a tab and screenshots.
-- `crab-headless --once` smoke prints page text and writes a PNG.
+- JavaScript dialogs are dismissed automatically and surfaced in `get_console`; tab,
+  fill and PNG byte caps are enforced.
+- `crab-headless --once` prints page text and writes a PNG.
 - `Dockerfile` (Debian + Chromium, non-root, `/data` volume, healthcheck) and a Linux CI
   job that builds the container and checks a real PNG.
 - Local evidence: `python3 rust/crab-headless/smoke.py --binary … --chrome …` passes

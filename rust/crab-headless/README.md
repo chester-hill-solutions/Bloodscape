@@ -47,6 +47,9 @@ users. A future TCP transport must add authentication before it is published.
 ## Limits
 
 - Viewport is fixed at 1280×800 with DPR 1 via CDP emulation.
+- At most 12 tabs, 32 KiB per fill, 8 MiB per returned PNG. JavaScript dialogs are
+  dismissed automatically and surfaced in `get_console`, because headless has no person
+  to answer them.
 - `screenshot` supports viewport and full-page capture and a long-edge
   downscale; CSS sizes are reported for click coordinates.
 - No frame-scoped reads, panes, profiles UI or downloads yet. Waits block the single

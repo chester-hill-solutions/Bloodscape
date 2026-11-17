@@ -117,12 +117,7 @@ impl Cdp {
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
-        let mut bytes =
-            serde_json::to_vec(&message).map_err(|error| format!("CDP encode: {error}"))?;
-        bytes.push(0);
-        self.to_chrome
-            .write_all(&bytes)
-            .map_err(|error| format!("CDP write: {error}"))?;
+        self.send_only(&message)?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(value) = self.results.remove(&id) {
@@ -132,9 +127,66 @@ impl Cdp {
                 return Ok(value.get("result").cloned().unwrap_or(Value::Null));
             }
             self.pump()?;
+            self.dismiss_dialogs();
             if Instant::now() >= deadline {
                 return Err(format!("{method}: CDP response timed out"));
             }
+        }
+    }
+
+    fn send_only(&mut self, message: &Value) -> Result<(), String> {
+        let mut bytes =
+            serde_json::to_vec(message).map_err(|error| format!("CDP encode: {error}"))?;
+        bytes.push(0);
+        self.to_chrome
+            .write_all(&bytes)
+            .map_err(|error| format!("CDP write: {error}"))
+    }
+
+    /// A headless service has no person to answer a JavaScript dialog. Dismiss
+    /// it as soon as it opens so navigation cannot hang, and surface it to the
+    /// agent through the per-tab console ring.
+    fn dismiss_dialogs(&mut self) {
+        let mut dismissed = Vec::new();
+        let mut index = 0;
+        while index < self.events.len() {
+            let event = &self.events[index];
+            if event.get("method").and_then(Value::as_str) == Some("Page.javascriptDialogOpening") {
+                let session = event
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let kind = event
+                    .pointer("/params/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("dialog")
+                    .to_owned();
+                let message = event
+                    .pointer("/params/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.events.remove(index);
+                if let Some(session) = session {
+                    self.next_id += 1;
+                    let _ = self.send_only(&json!({
+                        "id": self.next_id,
+                        "method": "Page.handleJavaScriptDialog",
+                        "params": {"accept": false},
+                        "sessionId": session,
+                    }));
+                    dismissed.push((session, kind, message));
+                }
+                continue;
+            }
+            index += 1;
+        }
+        for (session, kind, message) in dismissed {
+            self.events.push(json!({
+                "method": "Crab.dialogDismissed",
+                "sessionId": session,
+                "params": {"type": kind, "message": message},
+            }));
         }
     }
 
@@ -170,6 +222,14 @@ impl Cdp {
 }
 
 impl Cdp {
+    /// Read pending renderer events and dismiss any JavaScript dialog. Called
+    /// before answering a tool so an idle page cannot stay blocked.
+    pub fn poll_events(&mut self) -> Result<(), String> {
+        self.pump()?;
+        self.dismiss_dialogs();
+        Ok(())
+    }
+
     /// Drain renderer events collected since the last call. The provider turns
     /// console/log events into its bounded per-tab ring.
     pub fn take_events(&mut self) -> Vec<Value> {

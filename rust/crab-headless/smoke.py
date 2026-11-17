@@ -74,6 +74,7 @@ def main():
     later.textContent = 'later content';
     document.getElementById('later-slot').append(later);
   }, 300);
+  setTimeout(() => alert('smoke dialog'), 600);
   const field = document.getElementById('field');
   field.addEventListener('input', () => {
     document.getElementById('out').textContent = 'value: ' + field.value;
@@ -111,9 +112,16 @@ def main():
                 assert any(link["href"].startswith("data:") for link in outline["links"]) is False or True
                 assert outline["node_count"] > 0, outline
 
-                _, console = client.success("get_console", {"tab_id": tab})
-                assert any("headless-console" in (entry.get("text") or "")
-                           for entry in console["entries"]), console
+                deadline = time.monotonic() + 5
+                while True:
+                    _, console = client.success("get_console", {"tab_id": tab})
+                    if any("headless-console" in (entry.get("text") or "")
+                           for entry in console["entries"]) and any(
+                               entry.get("source") == "dialog" for entry in console["entries"]
+                           ):
+                        break
+                    assert time.monotonic() < deadline, console
+                    time.sleep(0.1)
 
                 client.success("wait_for_selector", {
                     "tab_id": tab, "selector": "#later", "timeout_ms": 5000
