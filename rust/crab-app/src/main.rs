@@ -1107,7 +1107,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             el().h(24.0)
                 .w_full()
                 .center()
-                .child(rune::icon(&icons::CLAW, 18.0).color(p.text)),
+                .child(rune::icon(&icons::CRAB, 20.0).color(p.brand)),
         )
         .child(el().h(8.0))
         .child(
@@ -1228,6 +1228,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     }
     let footer = col()
         .w_full()
+        .items_start()
         .gap(2.0)
         .child(
             new_tab_row

@@ -45,6 +45,8 @@ pub struct Palette {
     /// Pressed step: one more than hover, so a press visibly settles.
     pub pressed: Color,
     pub blue: Color,
+    /// The CrabScape mark only (the rail's brand glyph); not an action or state colour.
+    pub brand: Color,
     pub focus: Color,
     pub error: Color,
 }
@@ -62,6 +64,7 @@ pub fn palette() -> Palette {
         hover: rune::color::hex("#2b2e36").expect("valid Harbour color"),
         pressed: rune::color::hex("#33353c").expect("valid Harbour color"),
         blue: rune::color::hex("#2b7cda").expect("valid Harbour color"),
+        brand: rune::color::hex("#e15b45").expect("valid Harbour color"),
         focus: rune::color::hex("#78b4ff").expect("valid Harbour color"),
         error: rune::color::hex("#ff8f86").expect("valid Harbour color"),
     }

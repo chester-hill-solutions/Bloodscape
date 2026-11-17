@@ -94,3 +94,9 @@ pub static SETTINGS: Icon = Icon {
     view: 16.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.7 2.5h2.6l.4 1.6 1.5.9 1.5-.7 1.3 2.3-1.2 1v1.8l1.2 1-1.3 2.3-1.5-.7-1.5.9-.4 1.6H6.7l-.4-1.6-1.5-.9-1.5.7-1.3-2.3 1.2-1V6.6l-1.2-1 1.3-2.3 1.5.7 1.5-.9z"/><circle cx="8" cy="8" r="2"/></g>"#,
 };
+
+pub static CRAB: Icon = Icon {
+    name: "crab",
+    view: 16.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="8" cy="9.3" rx="3.4" ry="2.5"/><path d="M6.1 6.9c-.4-.5-.5-1-.3-1.5M9.9 6.9c.4-.5.5-1 .3-1.5"/><path d="M4.9 8.1C3.6 7.7 2.9 6.7 3.2 5.4c1.2-.2 2.3.6 2.8 1.8"/><path d="M11.1 8.1c1.3-.4 2-1.4 1.7-2.7-1.2-.2-2.3.6-2.8 1.8"/><path d="M6.1 11.6 4.8 13M9.9 11.6 11.2 13M5.3 9.9 3.8 10.4M10.7 9.9l1.5.5"/><circle cx="6.7" cy="7.4" r="0.55" fill="currentColor" stroke="none"/><circle cx="9.3" cy="7.4" r="0.55" fill="currentColor" stroke="none"/></g>"#,
+};
