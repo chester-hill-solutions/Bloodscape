@@ -33,6 +33,12 @@ impl Cdp {
         let (child_read, parent_write) = pipe()?;
         let (parent_read, child_write) = pipe()?;
         let mut command = Command::new(chrome);
+        // A container may run us as a uid with no passwd entry, so Chromium has
+        // no home to put its support directories in and exits before CDP
+        // answers. Point HOME somewhere writable instead of failing opaquely.
+        if std::env::var_os("HOME").is_none() {
+            command.env("HOME", std::env::temp_dir());
+        }
         command
             .arg("--headless=new")
             .arg("--remote-debugging-pipe")

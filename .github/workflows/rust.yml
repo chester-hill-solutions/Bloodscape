@@ -57,7 +57,7 @@ jobs:
       - name: Smoke a real page and PNG
         run: |
           mkdir -p "$RUNNER_TEMP/headless-data"
-          docker run --rm --user "$(id -u):$(id -g)" \
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$RUNNER_TEMP/headless-data:/data" crab-headless:ci \
             --once --url 'data:text/html,<h1>headless-ci</h1>' --png /data/shot.png
           python3 -c "import os,pathlib; b=(pathlib.Path(os.environ['RUNNER_TEMP'])/'headless-data/shot.png').read_bytes(); assert b[:8]==b'\x89PNG\r\n\x1a\n', b[:8]; print('headless PNG', len(b), 'bytes')"
