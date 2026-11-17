@@ -138,7 +138,6 @@ pub(super) fn poll(state: &mut State) -> bool {
 /// Resume can publish the same endpoint again.
 pub(super) fn pause(state: &mut State) {
     stop(state);
-    state.notice = "Agent paused".into();
 }
 
 pub(super) fn resume(state: &mut State) {
@@ -148,9 +147,8 @@ pub(super) fn resume(state: &mut State) {
     let (Some(support), Some(mode)) = (state.agent_support.clone(), state.agent_mode) else {
         return;
     };
-    match configure(state, &support, mode) {
-        Ok(()) => state.notice = "Agent resumed".into(),
-        Err(error) => state.notice = format!("Could not resume the agent: {error}"),
+    if let Err(error) = configure(state, &support, mode) {
+        state.notice = format!("Could not resume the agent: {error}");
     }
 }
 
