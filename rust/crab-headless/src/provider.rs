@@ -1893,7 +1893,39 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::normalize_png;
+    use serde_json::json;
     use std::io::Cursor;
+
+    #[test]
+    fn keys_and_modifiers_follow_the_desktop_contract() {
+        let (key, code, vk, text) = super::fixed_key("Enter", 0);
+        assert_eq!(
+            (key.as_str(), code.as_str(), vk, text),
+            ("Enter", "Enter", 13, None)
+        );
+        let (key, _, _, text) = super::fixed_key("a", 8);
+        assert_eq!((key.as_str(), text.as_deref()), ("A", Some("A")));
+        let (_, _, _, text) = super::fixed_key("a", 4);
+        assert_eq!(
+            text, None,
+            "command shortcuts must not type their character"
+        );
+        assert_eq!(
+            super::parse_modifiers(Some(&json!("cmd,shift"))).unwrap(),
+            12
+        );
+        assert!(super::parse_modifiers(Some(&json!("meta"))).is_err());
+    }
+
+    #[test]
+    fn scroll_deltas_clamp_and_refuse_non_numbers() {
+        let mut args = serde_json::Map::new();
+        assert_eq!(super::bounded_delta(&args, "delta_y").unwrap(), 0.0);
+        args.insert("delta_y".into(), json!(-9000));
+        assert_eq!(super::bounded_delta(&args, "delta_y").unwrap(), -5000.0);
+        args.insert("delta_y".into(), json!("20"));
+        assert!(super::bounded_delta(&args, "delta_y").is_err());
+    }
 
     #[test]
     fn downscale_keeps_the_long_edge_bound_and_png() {

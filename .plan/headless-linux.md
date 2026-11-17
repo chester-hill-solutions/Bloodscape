@@ -58,6 +58,19 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 - Local evidence: `python3 rust/crab-headless/smoke.py --binary … --chrome …` passes
   with 19 tools, the full action sequence and a 240×150 PNG.
 
+## Execution workstreams
+
+| ID | Scope | Owner | State |
+|---|---|---|---|
+| H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | open |
+| H2 | Downloads/uploads (`list_downloads`, bounded agent inbox) | parent | open |
+| H3 | Authenticated remote transport (TCP or local proxy with token/TLS) | parent | open; no unauthenticated endpoint |
+| H4 | VM/container qualification | operator/CI | image authored; Docker host pending |
+| H5 | Task eval suite beyond the smoke | delegated then parent | eval files pending |
+| S1 | Extract `crab-browser-core` and move the shell onto it | parent | design in [shell-on-core](shell-on-core.md) |
+
+This table is a supporting breakdown; MASTER-PLAN owns order and priority.
+
 ## Next
 
 1. **Container qualification:** build and run the image on a Linux VM; verify non-root
