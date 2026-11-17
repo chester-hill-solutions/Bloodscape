@@ -1,35 +1,10 @@
-//! Fixed logical-point geometry for the first approved Harbour page.
+//! Harbour's palette and kit.
 //!
-//! The CEF host applies these owner-scoped insets to its actual viewport. Keep
-//! them in sync with the native Rune rail, contextual sidebar and chat panel.
+//! The fixed viewport insets of the earlier host-owned layout are gone: the Rune
+//! shell lays its own columns out and reports the page rectangle from the slot's
+//! `on_layout`, so a second set of constants here could only drift.
 
 use rune::Color;
-
-pub const RAIL_WIDTH: f64 = 56.0;
-pub const CONTEXT_WIDTH: f64 = 164.0;
-pub const CHAT_WIDTH: f64 = 288.0;
-pub const TOOLBAR_HEIGHT: f64 = 48.0;
-pub const PAGE_STATUS_HEIGHT: f64 = 26.0;
-pub const FIND_ROW_HEIGHT: f64 = 42.0;
-
-pub const VIEWPORT_LEFT: f64 = RAIL_WIDTH + CONTEXT_WIDTH;
-pub const VIEWPORT_TOP: f64 = TOOLBAR_HEIGHT + PAGE_STATUS_HEIGHT;
-pub const VIEWPORT_RIGHT: f64 = CHAT_WIDTH;
-pub const VIEWPORT_BOTTOM: f64 = 0.0;
-
-pub fn viewport_top(find_open: bool) -> f64 {
-    VIEWPORT_TOP + if find_open { FIND_ROW_HEIGHT } else { 0.0 }
-}
-
-pub fn shell_field_focused(
-    harbour_enabled: bool,
-    address_focused: bool,
-    find_open: bool,
-    find_focused: bool,
-    chat_focused: bool,
-) -> bool {
-    address_focused || (find_open && find_focused) || (harbour_enabled && chat_focused)
-}
 
 pub struct Palette {
     pub rail: Color,
@@ -75,10 +50,6 @@ pub fn palette() -> Palette {
         focus: rune::color::hex("#78b4ff").expect("valid Harbour color"),
         error: rune::color::hex("#ff8f86").expect("valid Harbour color"),
     }
-}
-
-pub fn enabled() -> bool {
-    std::env::var("CRAB_RUNE_UI").is_ok_and(|value| value == "harbour")
 }
 
 /// Harbour on rune-kit's semantic tokens.
@@ -168,25 +139,4 @@ pub fn kit() -> &'static rune_kit::Kit {
         };
         k
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn find_row_is_reserved_only_while_visible() {
-        assert_eq!(viewport_top(false), 74.0);
-        assert_eq!(viewport_top(true), 116.0);
-        assert_eq!(viewport_top(true) - viewport_top(false), FIND_ROW_HEIGHT);
-    }
-
-    #[test]
-    fn shell_focus_tracks_only_visible_fields() {
-        assert!(shell_field_focused(false, true, false, false, false));
-        assert!(!shell_field_focused(false, false, false, true, false));
-        assert!(shell_field_focused(false, false, true, true, false));
-        assert!(!shell_field_focused(false, false, false, false, true));
-        assert!(shell_field_focused(true, false, false, false, true));
-    }
 }

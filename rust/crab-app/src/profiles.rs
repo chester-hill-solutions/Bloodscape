@@ -29,7 +29,6 @@ const AGENT_STORAGE: &str = "crab-agent";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FocusField {
     NewName,
-    Rename,
 }
 
 #[derive(Default)]
@@ -1261,7 +1260,6 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
         } else {
             let key = match field {
                 FocusField::NewName => SWITCHER_NAME_KEY,
-                FocusField::Rename => SWITCHER_RENAME_KEY,
             };
             tx.focus(key, true);
             state.profile_ui.switcher.deferred_focus = None;

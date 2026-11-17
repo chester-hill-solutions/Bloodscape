@@ -167,7 +167,6 @@ struct PendingAction {
     request: api::PageActionRequest,
     nonce: String,
     start_url: String,
-    start_frame_identifier: String,
     started_at: Instant,
     deadline: Instant,
     stage: ActionStage,
@@ -1200,7 +1199,7 @@ pub(super) fn begin_action(
         .ok_or(CefError::BrowserCreationFailed)?;
     let frame = super::OwnedCef::new(unsafe { get_frame(browser.cef_browser.as_ptr()) })
         .ok_or(CefError::BrowserCreationFailed)?;
-    let (start_url, start_frame_identifier) =
+    let (start_url, _start_frame_identifier) =
         unsafe { super::frame_identity(&core.shared, frame.as_ptr()) }
             .ok_or(CefError::BrowserCreationFailed)?;
     {
@@ -1232,7 +1231,6 @@ pub(super) fn begin_action(
         request: request.clone(),
         nonce: nonce.clone(),
         start_url,
-        start_frame_identifier,
         started_at,
         stage: if matches!(request.action, api::PageAction::SelectOption { .. }) {
             ActionStage::StartSelectOption

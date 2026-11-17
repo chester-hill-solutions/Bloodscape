@@ -371,11 +371,8 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     true
 }
 
-pub(super) fn retry(state: &mut State, tx: &mut Tx) {
-    flush(state);
-    tx.wake_after(Duration::from_millis(1));
-}
-
+/// Test-only: the words the About row would show for the current store state.
+#[cfg(test)]
 pub(super) fn status(state: &State) -> String {
     if profiles::is_private_active(state) {
         return "Private · Session only".into();

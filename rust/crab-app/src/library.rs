@@ -9,8 +9,6 @@ use super::*;
 use crab_state::EngineProfileID;
 
 const QUERY_KEY: &str = "rust-library-query";
-const ROW_HEIGHT: f32 = 46.0;
-const LIST_HEIGHT: f32 = 208.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Tab {

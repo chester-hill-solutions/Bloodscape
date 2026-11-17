@@ -847,14 +847,7 @@ pub(crate) fn parse_box_report(message: &str, nonce: &str) -> Option<ParsedBox> 
     } else {
         None
     };
-    Some(ParsedBox {
-        found,
-        element,
-        mutation_gen: value
-            .get("mutation_gen")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-    })
+    Some(ParsedBox { element })
 }
 
 pub(crate) fn parse_action_snapshot_report(
@@ -1108,9 +1101,7 @@ pub(crate) struct ParsedHandles {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedBox {
-    pub found: bool,
     pub element: Option<ElementHandle>,
-    pub mutation_gen: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]

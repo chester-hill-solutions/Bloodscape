@@ -8,9 +8,6 @@
 
 use super::*;
 
-/// The element key the native page is laid out in.
-pub(super) const KEY: &str = "rust-native-page";
-
 /// The slot for one pane's native CEF view.
 ///
 /// Every pane reports its own rectangle, so a split shows two live pages

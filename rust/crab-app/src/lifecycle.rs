@@ -15,6 +15,7 @@ impl CloseFlow {
     pub fn window_closing(&self) -> bool {
         self.window
     }
+    #[cfg(test)]
     pub fn pending(&self) -> Option<&SidebarItemID> {
         self.awaiting.as_ref()
     }

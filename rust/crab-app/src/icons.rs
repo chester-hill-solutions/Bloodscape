@@ -83,12 +83,6 @@ pub static CLAW: Icon = Icon {
     body: r#"<g fill="currentColor"><path d="M8 6.8 6.2 1.4C4.6 1.8 3.6 3 3.4 4.8 3 7.8 4 10.6 6 12 7.6 13.2 9.8 13 11.2 11.8 13 10.2 13.6 7.2 13.2 4.8 13 3 11.8 2 10.4 1.4L8.8 6.6Z"/><path d="M6 12.2 4 15.4" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/></g>"#,
 };
 
-pub static MESSAGE: Icon = Icon {
-    name: "message",
-    view: 16.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3.5h10v7H7l-4 3z"/></g>"#,
-};
-
 pub static SETTINGS: Icon = Icon {
     name: "settings",
     view: 16.0,

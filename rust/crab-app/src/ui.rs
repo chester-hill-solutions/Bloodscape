@@ -181,11 +181,6 @@ impl RailItem {
         self
     }
 
-    pub fn enabled(mut self, enabled: bool) -> RailItem {
-        self.enabled = enabled;
-        self
-    }
-
     pub fn build(self) -> El {
         let k = harbour::kit();
         let ink = if self.selected {
