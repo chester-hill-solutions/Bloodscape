@@ -696,6 +696,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crab-browser-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "crab-agent",
+ "crab-protocol",
+ "crab-state",
+ "image",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "crab-cef"
 version = "0.1.0"
 dependencies = [
@@ -713,11 +726,10 @@ dependencies = [
 name = "crab-headless"
 version = "0.1.0"
 dependencies = [
- "base64",
  "crab-agent",
+ "crab-browser-core",
  "crab-protocol",
  "crab-state",
- "image",
  "libc",
  "serde_json",
 ]
