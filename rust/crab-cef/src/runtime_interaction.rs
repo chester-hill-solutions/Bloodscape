@@ -61,7 +61,14 @@ struct PendingScroll {
 #[derive(Clone)]
 enum ScrollStage {
     ReadPoint,
-    Wheel { message_id: i32 },
+    Wheel {
+        message_id: i32,
+    },
+    /// Chrome may apply the wheel on the compositor after the DevTools ack, so
+    /// the position is read after one bounded settle instead of immediately.
+    Settle {
+        until: Instant,
+    },
     ReadPosition,
 }
 
@@ -592,6 +599,32 @@ pub(super) fn poll_scroll(
                     CefError::Native("CEF rejected the page scroll".into()),
                 );
                 return Err(CefError::Native("CEF rejected the page scroll".into()));
+            }
+            let browser = core
+                .browsers
+                .get(&pending.request.browser)
+                .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+            let frame = super::OwnedCef::new(unsafe {
+                browser
+                    .cef_browser
+                    .as_ref()
+                    .get_main_frame
+                    .ok_or(CefError::BrowserCreationFailed)?(
+                    browser.cef_browser.as_ptr()
+                )
+            })
+            .ok_or(CefError::BrowserCreationFailed)?;
+            let until = Instant::now() + Duration::from_millis(120);
+            set_scroll_stage(shared, id, ScrollStage::Settle { until });
+            shared.schedule_work(121);
+            Ok(None)
+        }
+        ScrollStage::Settle { until } => {
+            let now = Instant::now();
+            if now < until {
+                let remaining = until.saturating_duration_since(now).as_millis() as i64;
+                shared.schedule_work(remaining + 1);
+                return Ok(None);
             }
             let browser = core
                 .browsers
