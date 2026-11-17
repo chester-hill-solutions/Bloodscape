@@ -20,6 +20,14 @@ pub fn interaction_grant(profile_id: EngineProfileId, transport: Transport) -> S
     grant
 }
 
+/// Headless browser grant: the interaction surface plus the bounded agent-upload
+/// inbox. The desktop interaction grant stays narrower.
+pub fn headless_grant(profile_id: EngineProfileId, transport: Transport) -> SessionGrant {
+    let mut grant = interaction_grant(profile_id, transport);
+    grant.capabilities.insert(Capability::UploadFile);
+    grant
+}
+
 /// Element reads and bounded page actions, matching the existing catalog names and wire fields.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InteractionRequest {

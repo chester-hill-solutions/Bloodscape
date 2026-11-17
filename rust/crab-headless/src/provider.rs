@@ -52,6 +52,8 @@ const TOOLS: &[&str] = &[
     "wait_for_selector",
     "wait_for_content_quiet",
     "close_tab",
+    "list_downloads",
+    "upload_file",
 ];
 
 #[derive(Clone)]
@@ -91,6 +93,9 @@ pub struct HeadlessProvider {
     console: BTreeMap<String, Vec<Value>>,
     waits: BTreeMap<u64, WaitState>,
     next_wait: u64,
+    downloads: BTreeMap<String, Value>,
+    download_dir: std::path::PathBuf,
+    support: std::path::PathBuf,
 }
 
 impl HeadlessProvider {
@@ -107,6 +112,8 @@ impl HeadlessProvider {
             extra.push("--disable-setuid-sandbox".into());
         }
         let cdp = Cdp::launch(chrome, &cache, &extra)?;
+        let download_dir = support.join("downloads");
+        std::fs::create_dir_all(&download_dir).map_err(|error| error.to_string())?;
 
         let profile = EngineProfileID::new("pf_headless");
         let document = WorkspaceDocument::bootstrap_single_tab(
@@ -138,8 +145,20 @@ impl HeadlessProvider {
             console: BTreeMap::new(),
             waits: BTreeMap::new(),
             next_wait: 1,
+            downloads: BTreeMap::new(),
+            download_dir,
+            support: support.to_path_buf(),
         };
         provider.attach_new_target(FIRST_ITEM.to_owned(), url)?;
+        let download_path = provider.download_dir.to_string_lossy().to_string();
+        provider
+            .cdp
+            .call(
+                "Browser.setDownloadBehavior",
+                json!({"behavior": "allow", "downloadPath": download_path, "eventsEnabled": true}),
+                None,
+            )
+            .map_err(|error| format!("could not enable downloads: {error}"))?;
         Ok(provider)
     }
 
@@ -165,6 +184,7 @@ impl HeadlessProvider {
         self.cdp.call("Page.enable", json!({}), Some(&session))?;
         let _ = self.cdp.call("Runtime.enable", json!({}), Some(&session));
         let _ = self.cdp.call("Log.enable", json!({}), Some(&session));
+        let _ = self.cdp.call("DOM.enable", json!({}), Some(&session));
         self.cdp.call(
             "Emulation.setDeviceMetricsOverride",
             json!({
@@ -761,6 +781,8 @@ impl HeadlessProvider {
             "wait_for_selector" => self.wait_for_selector(call),
             "wait_for_content_quiet" => self.wait_for_content_quiet(call),
             "close_tab" => self.close_tab(call),
+            "list_downloads" => self.list_downloads(call),
+            "upload_file" => self.upload_file(call),
             "screenshot" => self.screenshot(call),
             _ => Err(ProviderError::new(
                 "state_unavailable",
@@ -1232,12 +1254,94 @@ impl HeadlessProvider {
         ))
     }
 
+    fn download_path(&self, filename: &str) -> String {
+        let safe: String = filename
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' '))
+            .collect();
+        let safe = safe.trim();
+        let name = if safe.is_empty() { "download" } else { safe };
+        self.download_dir.join(name).to_string_lossy().to_string()
+    }
+
+    fn record_download(&mut self, guid: &str, entry: Value) {
+        self.downloads.insert(guid.to_owned(), entry);
+        while self.downloads.len() > 50 {
+            if let Some(oldest) = self.downloads.keys().next().cloned() {
+                self.downloads.remove(&oldest);
+            }
+        }
+    }
+
     fn collect_events(&mut self) {
         let _ = self.cdp.poll_events();
         for event in self.cdp.take_events() {
             let Some(method) = event.get("method").and_then(Value::as_str) else {
                 continue;
             };
+            if method == "Browser.downloadWillBegin" {
+                let guid = event
+                    .pointer("/params/guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let filename = event
+                    .pointer("/params/suggestedFilename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("download")
+                    .to_owned();
+                let url = event
+                    .pointer("/params/url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let path = self.download_path(&filename);
+                self.record_download(
+                    &guid,
+                    json!({
+                        "guid": guid,
+                        "filename": filename,
+                        "url": url,
+                        "state": "inProgress",
+                        "received_bytes": 0,
+                        "total_bytes": 0,
+                        "path": path,
+                    }),
+                );
+                continue;
+            }
+            if method == "Browser.downloadProgress" {
+                let guid = event
+                    .pointer("/params/guid")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let state = event
+                    .pointer("/params/state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("inProgress");
+                let received = event
+                    .pointer("/params/receivedBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let total = event
+                    .pointer("/params/totalBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let file_path = event
+                    .pointer("/params/filePath")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(entry) = self.downloads.get_mut(&guid) {
+                    entry["state"] = json!(state);
+                    entry["received_bytes"] = json!(received);
+                    entry["total_bytes"] = json!(total);
+                    if let Some(file_path) = file_path {
+                        entry["path"] = json!(file_path);
+                    }
+                }
+                continue;
+            }
             let Some(session) = event.get("sessionId").and_then(Value::as_str) else {
                 continue;
             };
@@ -1508,6 +1612,154 @@ impl HeadlessProvider {
                 "click_count": count,
                 "delivered": true,
             }),
+        ))
+    }
+
+    fn upload_file(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if let Some(error) = self.sensitive_error(&item) {
+            return Err(error);
+        }
+        if call.arguments.contains_key("frame_id") {
+            return Err(ProviderError::new(
+                "unavailable",
+                "frame-scoped upload is not implemented in the headless backend",
+            ));
+        }
+        let selector = call
+            .arguments
+            .get("selector")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "selector is required"))?;
+        let name = call
+            .arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "name is required"))?;
+        let path = self.upload_path(name)?;
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        let locate = format!(
+            "(() => {{ try {{ const el=document.querySelector({}); if(!el||String(el.tagName).toLowerCase()!=='input'||el.type!=='file') return null; return el; }} catch(e) {{ return null; }} }})()",
+            json_string(selector)
+        );
+        let object = self
+            .evaluate_object(&item, &locate)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let object_id = object
+            .get("objectId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ProviderError::new(
+                    "no_such_handle",
+                    "The selector does not match one file input.",
+                )
+            })?;
+        self.cdp
+            .call(
+                "DOM.setFileInputFiles",
+                json!({"files": [path], "objectId": object_id}),
+                Some(&session),
+            )
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let readback = format!(
+            "(() => {{ try {{ const el=document.querySelector({}); if(!el) return {{found:false}}; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); return {{found:true,count:el.files?el.files.length:0,names:Array.from(el.files||[]).map(f=>f.name)}}; }} catch(e) {{ return {{found:false}}; }} }})()",
+            json_string(selector)
+        );
+        let readback = self
+            .evaluate(&item, &readback)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let count = readback.get("count").and_then(Value::as_u64).unwrap_or(0);
+        if count == 0 {
+            return Err(ProviderError::new(
+                "state_unavailable",
+                "The file input did not accept the file.",
+            ));
+        }
+        Ok(self.tool(
+            "upload_file",
+            json!({
+                "tab_id": item.as_str(),
+                "selector": selector,
+                "name": name,
+                "files": readback.get("names").cloned().unwrap_or(Value::Null),
+                "delivered": true,
+                "verified": true,
+            }),
+        ))
+    }
+
+    fn upload_path(&self, name: &str) -> Result<String, ProviderError> {
+        if name.is_empty()
+            || name.len() > 255
+            || name.contains('/')
+            || name.contains('\\')
+            || name == ".."
+            || name == "."
+        {
+            return Err(ProviderError::new(
+                "out_of_range",
+                "name must be a plain file name",
+            ));
+        }
+        let inbox = self.support.join("agent-uploads");
+        std::fs::create_dir_all(&inbox)
+            .map_err(|error| ProviderError::new("state_unavailable", error.to_string()))?;
+        let path = inbox.join(name);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|_| {
+            ProviderError::new("no_such_file", "The upload file is not in the inbox.")
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(ProviderError::new(
+                "no_such_file",
+                "The upload entry is not a regular file.",
+            ));
+        }
+        if metadata.len() > 1024 * 1024 {
+            return Err(ProviderError::new(
+                "out_of_range",
+                "Upload files are limited to 1 MiB.",
+            ));
+        }
+        Ok(path.to_string_lossy().to_string())
+    }
+
+    fn evaluate_object(&mut self, item: &SidebarItemID, expression: &str) -> Result<Value, String> {
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| "tab is gone".to_string())?;
+        let result = self.cdp.call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": false, "awaitPromise": true}),
+            Some(&session),
+        )?;
+        Ok(result.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn list_downloads(&mut self, call: &ProviderCall) -> ProviderResult {
+        self.collect_events();
+        let limit = call
+            .arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+        let total = self.downloads.len();
+        let entries = self
+            .downloads
+            .values()
+            .rev()
+            .take(limit)
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(self.tool(
+            "list_downloads",
+            json!({"downloads": entries, "truncated": total > limit}),
         ))
     }
 

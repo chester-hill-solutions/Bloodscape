@@ -221,10 +221,10 @@ impl ReadEndpoint {
     /// a production discovery label.
     pub fn start_headless(support: &Path, grant: SessionGrant) -> io::Result<Self> {
         let expected =
-            crate::interaction::interaction_grant(grant.profile_id.clone(), grant.transport);
+            crate::interaction::headless_grant(grant.profile_id.clone(), grant.transport);
         if grant != expected {
             return Err(io::Error::other(
-                "headless endpoint requires the exact interaction grant",
+                "headless endpoint requires the exact headless grant",
             ));
         }
         Self::start_inner(support, grant, EndpointMode::Headless)
