@@ -156,8 +156,8 @@ pub struct Space {
     pub pinned: Vec<SidebarItem>,
     #[serde(default)]
     pub unpinned: Vec<SidebarItem>,
-    /// Folder and nested pane-layout schemas are preserved as JSON until their
-    /// reducers are ported; sidebar items and panes are typed in this slice.
+    /// Folder schemas are preserved as JSON until their reducers are ported;
+    /// sidebar items and panes are typed in this slice.
     #[serde(default)]
     pub folders: Vec<Value>,
     #[serde(default)]
@@ -167,8 +167,13 @@ pub struct Space {
     pub active_pane_id: Option<PaneID>,
     #[serde(default)]
     pub arrangement: PaneArrangement,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pane_layout: Option<Value>,
+    #[serde(
+        default,
+        rename = "paneLayout",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::pane::de_lenient"
+    )]
+    pub pane_layout: Option<crate::pane::PaneLayout>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -184,6 +189,16 @@ impl Space {
 
     pub fn contains_item(&self, id: &SidebarItemID) -> bool {
         self.item(id).is_some()
+    }
+
+    /// The placement tree for this space's panes, migrated from the flat
+    /// arrangement when the space predates the tree or the tree no longer fits.
+    pub fn effective_pane_layout(&self) -> Option<crate::pane::PaneLayout> {
+        self.pane_layout
+            .as_ref()
+            .filter(|layout| layout.is_valid())
+            .and_then(|layout| layout.reconciled(&self.content, self.arrangement))
+            .or_else(|| crate::pane::PaneLayout::flat(&self.content, self.arrangement))
     }
 
     pub fn effective_active_pane_id(&self) -> Option<&PaneID> {

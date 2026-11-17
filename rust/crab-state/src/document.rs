@@ -224,6 +224,33 @@ impl WorkspaceDocument {
                 if space.active_pane_id.is_none() {
                     space.active_pane_id = space.content.first().map(|pane| pane.id.clone());
                 }
+                // A stored tree is the person's arrangement, so the pane list
+                // follows it. A tree that no longer matches the panes is left
+                // alone: `effective_pane_layout` repairs it when read.
+                if let Some(layout) = space
+                    .pane_layout
+                    .as_ref()
+                    .filter(|layout| layout.is_valid())
+                {
+                    let ordered: Vec<PaneID> = layout.pane_ids().into_iter().cloned().collect();
+                    let current: Vec<PaneID> =
+                        space.content.iter().map(|pane| pane.id.clone()).collect();
+                    if ordered.len() == current.len() {
+                        let mut by_id: std::collections::BTreeMap<PaneID, ContentPane> = space
+                            .content
+                            .drain(..)
+                            .map(|pane| (pane.id.clone(), pane))
+                            .collect();
+                        if ordered.iter().all(|id| by_id.contains_key(id)) {
+                            space.content = ordered
+                                .into_iter()
+                                .filter_map(|id| by_id.remove(&id))
+                                .collect();
+                        } else {
+                            space.content = by_id.into_values().collect();
+                        }
+                    }
+                }
             }
         }
         Ok(Self { envelope })

@@ -1,0 +1,658 @@
+//! Nested pane layout: the split tree that places panes inside one space.
+//!
+//! `Space.content` stays the ordered list of panes and keeps their pages and
+//! browser identities; this tree is placement only. It is the same wire shape
+//! the older product writes (`kind`, `paneID`, `id`, `arrangement`, `fraction`,
+//! `first`, `second`), so a workspace saved there loads here and back.
+//!
+//! The reducers that rewrite the tree under a person's hands (drag to split,
+//! rotate a group, drag a divider) come with the pane UI; this module owns the
+//! model, its invariants, the flat→tree migration and the geometry a renderer
+//! needs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{ContentPane, PaneArrangement, PaneID};
+
+/// Deepest legal tree. A spine of splits grows with each added pane, so this is
+/// the backstop against a corrupt or hostile file, not a design limit.
+pub const MAXIMUM_DEPTH: usize = 64;
+/// Most nodes a legal tree may hold.
+pub const MAXIMUM_NODES: usize = 4_095;
+/// The smallest a pane may be along its split axis, in points.
+pub const MINIMUM_PANE_LENGTH: f64 = 160.0;
+/// The space a divider occupies between two panes, in points.
+pub const DIVIDER_THICKNESS: f64 = 6.0;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PaneLayout {
+    Pane {
+        #[serde(rename = "paneID")]
+        pane: PaneID,
+    },
+    Split {
+        id: String,
+        arrangement: PaneArrangement,
+        fraction: f64,
+        first: Box<PaneLayout>,
+        second: Box<PaneLayout>,
+    },
+}
+
+impl PaneLayout {
+    pub fn leaf(pane: PaneID) -> Self {
+        Self::Pane { pane }
+    }
+
+    pub fn split(
+        id: impl Into<String>,
+        arrangement: PaneArrangement,
+        fraction: f64,
+        first: PaneLayout,
+        second: PaneLayout,
+    ) -> Self {
+        Self::Split {
+            id: id.into(),
+            arrangement,
+            fraction,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    /// Every pane in reading order.
+    pub fn pane_ids(&self) -> Vec<&PaneID> {
+        let mut ids = Vec::new();
+        self.collect_panes(&mut ids);
+        ids
+    }
+
+    fn collect_panes<'a>(&'a self, ids: &mut Vec<&'a PaneID>) {
+        match self {
+            Self::Pane { pane } => ids.push(pane),
+            Self::Split { first, second, .. } => {
+                first.collect_panes(ids);
+                second.collect_panes(ids);
+            }
+        }
+    }
+
+    /// The axis of the outermost split, if this is a split at all.
+    pub fn arrangement(&self) -> Option<PaneArrangement> {
+        match self {
+            Self::Pane { .. } => None,
+            Self::Split { arrangement, .. } => Some(*arrangement),
+        }
+    }
+
+    /// Well-formed: bounded, unique ids, unique splits and usable fractions.
+    pub fn is_valid(&self) -> bool {
+        let mut panes = BTreeSet::new();
+        let mut splits = BTreeSet::new();
+        let mut count = 0usize;
+        self.validate(0, &mut count, &mut panes, &mut splits)
+    }
+
+    fn validate(
+        &self,
+        depth: usize,
+        count: &mut usize,
+        panes: &mut BTreeSet<PaneID>,
+        splits: &mut BTreeSet<String>,
+    ) -> bool {
+        *count += 1;
+        if depth > MAXIMUM_DEPTH || *count > MAXIMUM_NODES {
+            return false;
+        }
+        match self {
+            Self::Pane { pane } => {
+                let raw = pane.as_str();
+                !raw.is_empty() && raw.len() <= 256 && panes.insert(pane.clone())
+            }
+            Self::Split {
+                id,
+                fraction,
+                first,
+                second,
+                ..
+            } => {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && splits.insert(id.clone())
+                    && fraction.is_finite()
+                    && *fraction > 0.0
+                    && *fraction < 1.0
+                    && first.validate(depth + 1, count, panes, splits)
+                    && second.validate(depth + 1, count, panes, splits)
+            }
+        }
+    }
+
+    /// A deterministic, balanced projection of the flat pane list.
+    ///
+    /// This is the migration for a workspace written before the tree existed,
+    /// and the fallback whenever a stored tree no longer matches the panes.
+    /// Shares are weights, so a space nobody has dragged divides evenly.
+    pub fn flat(panes: &[ContentPane], arrangement: PaneArrangement) -> Option<Self> {
+        if panes.is_empty() {
+            return None;
+        }
+        let unique: BTreeSet<&PaneID> = panes.iter().map(|pane| &pane.id).collect();
+        if unique.len() != panes.len() {
+            return None;
+        }
+        fn build(panes: &[ContentPane], arrangement: PaneArrangement) -> PaneLayout {
+            if panes.len() == 1 {
+                return PaneLayout::leaf(panes[0].id.clone());
+            }
+            let middle = panes.len() / 2;
+            let weights: Vec<f64> = panes
+                .iter()
+                .map(|pane| {
+                    let weight = pane.share.unwrap_or(1.0);
+                    if weight.is_finite() {
+                        weight.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let total: f64 = weights.iter().sum();
+            let leading: f64 = weights[..middle].iter().sum();
+            let fraction = if total > 0.0 && total.is_finite() {
+                leading / total
+            } else {
+                middle as f64 / panes.len() as f64
+            };
+            PaneLayout::split(
+                format!("legacy_0_{}", panes.len()),
+                arrangement,
+                fraction.clamp(0.000_001, 0.999_999),
+                build(&panes[..middle], arrangement),
+                build(&panes[middle..], arrangement),
+            )
+        }
+        Some(build(panes, arrangement))
+    }
+
+    /// Drop panes that no longer exist and place the ones that are new.
+    ///
+    /// Returns `None` when the panes and the tree cannot agree; the caller then
+    /// rebuilds from [`Self::flat`].
+    pub fn reconciled(&self, panes: &[ContentPane], arrangement: PaneArrangement) -> Option<Self> {
+        let wanted: BTreeSet<&PaneID> = panes.iter().map(|pane| &pane.id).collect();
+        if wanted.len() != panes.len() {
+            return None;
+        }
+        let mut present = BTreeSet::new();
+        let mut result: Option<Self> = self.pruned(&wanted, &mut present);
+        for pane in panes {
+            if present.contains(&pane.id) {
+                continue;
+            }
+            result = match result {
+                None => Some(Self::leaf(pane.id.clone())),
+                Some(previous) => {
+                    let fraction = present.len() as f64 / (present.len() + 1) as f64;
+                    Some(Self::split(
+                        format!("split_{}", pane.id.as_str()),
+                        arrangement,
+                        fraction.clamp(0.000_001, 0.999_999),
+                        previous,
+                        Self::leaf(pane.id.clone()),
+                    ))
+                }
+            };
+            present.insert(pane.id.clone());
+        }
+        result.filter(PaneLayout::is_valid)
+    }
+
+    /// The tree without `pane`, or `None` when nothing would be left.
+    pub fn removing(&self, pane: &PaneID) -> Option<Self> {
+        let keep: BTreeSet<&PaneID> = self
+            .pane_ids()
+            .into_iter()
+            .filter(|id| *id != pane)
+            .collect();
+        let mut present = BTreeSet::new();
+        self.pruned(&keep, &mut present)
+    }
+
+    /// Prune to `keep`, collapsing a split whose sibling disappeared.
+    fn pruned<'a>(
+        &'a self,
+        keep: &BTreeSet<&'a PaneID>,
+        present: &mut BTreeSet<PaneID>,
+    ) -> Option<Self> {
+        match self {
+            Self::Pane { pane } => keep.contains(pane).then(|| {
+                present.insert(pane.clone());
+                self.clone()
+            }),
+            Self::Split {
+                id,
+                arrangement,
+                fraction,
+                first,
+                second,
+            } => {
+                let leading = first.pruned(keep, present);
+                let trailing = second.pruned(keep, present);
+                match (leading, trailing) {
+                    (Some(first), Some(second)) => Some(Self::Split {
+                        id: id.clone(),
+                        arrangement: *arrangement,
+                        fraction: *fraction,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    }),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+}
+
+/// Decode a stored tree leniently: a malformed or invalid layout becomes `None`
+/// so the space falls back to its flat arrangement instead of failing the file.
+pub fn de_lenient<'de, D>(deserializer: D) -> Result<Option<PaneLayout>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|value| serde_json::from_value::<PaneLayout>(value).ok())
+        .filter(PaneLayout::is_valid))
+}
+
+/// A rectangle in content points, origin at the content area's top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// One divider between two groups, for drawing and dragging.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneSplitGeometry {
+    pub id: String,
+    pub arrangement: PaneArrangement,
+    pub frame: PaneFrame,
+    pub span: f64,
+    pub leading_length: f64,
+    pub minimum_leading: f64,
+    pub minimum_trailing: f64,
+}
+
+/// The resolved rectangles of a layout at one content size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneGeometry {
+    pub width: f64,
+    pub height: f64,
+    pub frames: BTreeMap<PaneID, PaneFrame>,
+    pub splits: Vec<PaneSplitGeometry>,
+}
+
+impl PaneGeometry {
+    /// Resolve `layout` inside `available`, never smaller than the panes' minima.
+    pub fn new(layout: &PaneLayout, available: (f64, f64)) -> Self {
+        let minimum = Self::minimum_size(layout);
+        let width = if available.0.is_finite() {
+            available.0.max(minimum.0)
+        } else {
+            minimum.0
+        };
+        let height = if available.1.is_finite() {
+            available.1.max(minimum.1)
+        } else {
+            minimum.1
+        };
+        let mut geometry = Self {
+            width,
+            height,
+            frames: BTreeMap::new(),
+            splits: Vec::new(),
+        };
+        geometry.resolve(
+            layout,
+            PaneFrame {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            },
+        );
+        geometry
+    }
+
+    /// The smallest size that still gives every pane its minimum.
+    pub fn minimum_size(layout: &PaneLayout) -> (f64, f64) {
+        match layout {
+            PaneLayout::Pane { .. } => (MINIMUM_PANE_LENGTH, MINIMUM_PANE_LENGTH),
+            PaneLayout::Split {
+                arrangement,
+                first,
+                second,
+                ..
+            } => {
+                let (aw, ah) = Self::minimum_size(first);
+                let (bw, bh) = Self::minimum_size(second);
+                match arrangement {
+                    PaneArrangement::Row => (aw + bw + DIVIDER_THICKNESS, ah.max(bh)),
+                    PaneArrangement::Column => (aw.max(bw), ah + bh + DIVIDER_THICKNESS),
+                }
+            }
+        }
+    }
+
+    fn resolve(&mut self, layout: &PaneLayout, frame: PaneFrame) {
+        match layout {
+            PaneLayout::Pane { pane } => {
+                self.frames.insert(pane.clone(), frame);
+            }
+            PaneLayout::Split {
+                id,
+                arrangement,
+                fraction,
+                first,
+                second,
+            } => {
+                let row = *arrangement == PaneArrangement::Row;
+                let span = (if row { frame.width } else { frame.height }) - DIVIDER_THICKNESS;
+                let (first_w, first_h) = Self::minimum_size(first);
+                let (second_w, second_h) = Self::minimum_size(second);
+                let a = if row { first_w } else { first_h };
+                let b = if row { second_w } else { second_h };
+                let leading = (span * fraction).min(span - b).max(a);
+                let first_frame = PaneFrame {
+                    x: frame.x,
+                    y: frame.y,
+                    width: if row { leading } else { frame.width },
+                    height: if row { frame.height } else { leading },
+                };
+                let divider = PaneFrame {
+                    x: frame.x + if row { leading } else { 0.0 },
+                    y: frame.y + if row { 0.0 } else { leading },
+                    width: if row { DIVIDER_THICKNESS } else { frame.width },
+                    height: if row { frame.height } else { DIVIDER_THICKNESS },
+                };
+                let second_frame = PaneFrame {
+                    x: if row {
+                        divider.x + divider.width
+                    } else {
+                        frame.x
+                    },
+                    y: if row {
+                        frame.y
+                    } else {
+                        divider.y + divider.height
+                    },
+                    width: if row { span - leading } else { frame.width },
+                    height: if row { frame.height } else { span - leading },
+                };
+                self.splits.push(PaneSplitGeometry {
+                    id: id.clone(),
+                    arrangement: *arrangement,
+                    frame: divider,
+                    span,
+                    leading_length: leading,
+                    minimum_leading: a,
+                    minimum_trailing: b,
+                });
+                self.resolve(first, first_frame);
+                self.resolve(second, second_frame);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pane(id: &str) -> ContentPane {
+        ContentPane {
+            id: PaneID::new(id),
+            item_id: crate::model::SidebarItemID::new(format!("{id}_item")),
+            width_mode: Default::default(),
+            custom_width: None,
+            share: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn shared(id: &str, share: f64) -> ContentPane {
+        ContentPane {
+            share: Some(share),
+            ..pane(id)
+        }
+    }
+
+    #[test]
+    fn the_wire_shape_matches_the_stored_tree() {
+        let layout: PaneLayout = serde_json::from_value(json!({
+            "kind": "split",
+            "id": "split_a",
+            "arrangement": "row",
+            "fraction": 0.4,
+            "first": {"kind": "pane", "paneID": {"rawValue": "p1"}},
+            "second": {"kind": "split",
+                "id": "split_b",
+                "arrangement": "column",
+                "fraction": 0.5,
+                "first": {"kind": "pane", "paneID": {"rawValue": "p2"}},
+                "second": {"kind": "pane", "paneID": {"rawValue": "p3"}}},
+        }))
+        .expect("valid tree");
+        assert!(layout.is_valid());
+        let ids: Vec<&str> = layout.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["p1", "p2", "p3"]);
+        assert_eq!(layout.arrangement(), Some(PaneArrangement::Row));
+        let round_trip = serde_json::to_value(&layout).expect("encodes");
+        assert_eq!(round_trip["kind"], "split");
+        assert_eq!(round_trip["first"]["paneID"]["rawValue"], "p1");
+    }
+
+    #[test]
+    fn invalid_trees_are_refused() {
+        let duplicate = PaneLayout::split(
+            "s",
+            PaneArrangement::Row,
+            0.5,
+            PaneLayout::leaf(PaneID::new("same")),
+            PaneLayout::leaf(PaneID::new("same")),
+        );
+        assert!(!duplicate.is_valid());
+        for fraction in [0.0, 1.0, f64::NAN, f64::INFINITY, -0.5] {
+            let bad = PaneLayout::split(
+                "s",
+                PaneArrangement::Row,
+                fraction,
+                PaneLayout::leaf(PaneID::new("a")),
+                PaneLayout::leaf(PaneID::new("b")),
+            );
+            assert!(!bad.is_valid(), "fraction {fraction} must be refused");
+        }
+        let mut deep = PaneLayout::leaf(PaneID::new("p0"));
+        for index in 1..=(MAXIMUM_DEPTH + 1) {
+            deep = PaneLayout::split(
+                format!("s{index}"),
+                PaneArrangement::Row,
+                0.5,
+                PaneLayout::leaf(PaneID::new(format!("p{index}"))),
+                deep,
+            );
+        }
+        assert!(!deep.is_valid());
+    }
+
+    #[test]
+    fn a_flat_space_migrates_to_a_balanced_tree() {
+        let panes = [pane("a"), pane("b"), pane("c")];
+        let layout = PaneLayout::flat(&panes, PaneArrangement::Row).expect("flat layout");
+        assert!(layout.is_valid());
+        let ids: Vec<&str> = layout.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        // Three panes split once: the leading group is the first pane only.
+        let PaneLayout::Split { id, fraction, .. } = &layout else {
+            panic!("expected a split");
+        };
+        assert_eq!(id, "legacy_0_3");
+        assert!((fraction - 1.0 / 3.0).abs() < 1e-9, "got {fraction}");
+        assert_eq!(
+            PaneLayout::flat(&[], PaneArrangement::Row),
+            None,
+            "no panes means no tree"
+        );
+    }
+
+    #[test]
+    fn shares_weight_the_flat_split() {
+        let panes = [shared("a", 3.0), shared("b", 1.0)];
+        let layout = PaneLayout::flat(&panes, PaneArrangement::Row).expect("flat layout");
+        let PaneLayout::Split { fraction, .. } = layout else {
+            panic!("expected a split");
+        };
+        assert!((fraction - 0.75).abs() < 1e-9, "3:1 reads as 0.75");
+    }
+
+    #[test]
+    fn reconciliation_drops_gone_panes_and_places_new_ones() {
+        let layout = PaneLayout::flat(&[pane("a"), pane("b")], PaneArrangement::Row).expect("flat");
+        let kept = layout
+            .reconciled(&[pane("a"), pane("c")], PaneArrangement::Row)
+            .expect("reconciled");
+        let ids: Vec<&str> = kept.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert!(kept.is_valid());
+
+        let shrunk = layout
+            .reconciled(&[pane("b")], PaneArrangement::Row)
+            .expect("reconciled");
+        assert_eq!(shrunk, PaneLayout::leaf(PaneID::new("b")));
+
+        assert_eq!(
+            layout.removing(&PaneID::new("a")),
+            Some(PaneLayout::leaf(PaneID::new("b")))
+        );
+        assert_eq!(
+            layout.removing(&PaneID::new("b")),
+            Some(PaneLayout::leaf(PaneID::new("a")))
+        );
+    }
+
+    #[test]
+    fn geometry_splits_the_content_and_reserves_the_divider() {
+        let layout = PaneLayout::split(
+            "s",
+            PaneArrangement::Row,
+            0.5,
+            PaneLayout::leaf(PaneID::new("a")),
+            PaneLayout::leaf(PaneID::new("b")),
+        );
+        let geometry = PaneGeometry::new(&layout, (1_000.0, 600.0));
+        let a = geometry.frames[&PaneID::new("a")];
+        let b = geometry.frames[&PaneID::new("b")];
+        assert_eq!(a.width, 497.0);
+        assert_eq!(b.x, 503.0);
+        assert_eq!(b.width, 497.0);
+        assert_eq!(geometry.splits.len(), 1);
+        assert_eq!(geometry.splits[0].frame.width, DIVIDER_THICKNESS);
+    }
+
+    #[test]
+    fn geometry_never_shrinks_a_pane_below_its_minimum() {
+        let layout = PaneLayout::split(
+            "s",
+            PaneArrangement::Column,
+            0.9,
+            PaneLayout::leaf(PaneID::new("a")),
+            PaneLayout::leaf(PaneID::new("b")),
+        );
+        let geometry = PaneGeometry::new(&layout, (400.0, 200.0));
+        assert_eq!(
+            geometry.height,
+            MINIMUM_PANE_LENGTH * 2.0 + DIVIDER_THICKNESS
+        );
+        let a = geometry.frames[&PaneID::new("a")];
+        let b = geometry.frames[&PaneID::new("b")];
+        assert!(a.height >= MINIMUM_PANE_LENGTH);
+        assert!(b.height >= MINIMUM_PANE_LENGTH);
+        assert!(a.height + b.height + DIVIDER_THICKNESS <= geometry.height + 0.001);
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn space(value: serde_json::Value) -> crate::model::Space {
+        serde_json::from_value(value).expect("space decodes")
+    }
+
+    fn pane_value(id: &str) -> serde_json::Value {
+        json!({"id": {"rawValue": id}, "itemID": {"rawValue": format!("{id}_item")}})
+    }
+
+    fn space_value(
+        content: Vec<serde_json::Value>,
+        layout: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut value = json!({
+            "id": {"rawValue": "sp_1"},
+            "title": "Space",
+            "profileID": {"rawValue": "pf_1"},
+            "content": content,
+        });
+        if let Some(layout) = layout {
+            value["paneLayout"] = layout;
+        }
+        value
+    }
+
+    #[test]
+    fn a_space_without_a_tree_reads_as_its_flat_arrangement() {
+        let space = space(space_value(vec![pane_value("p1"), pane_value("p2")], None));
+        let layout = space.effective_pane_layout().expect("flat layout");
+        let ids: Vec<&str> = layout.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["p1", "p2"]);
+        assert_eq!(layout.arrangement(), Some(PaneArrangement::Row));
+    }
+
+    #[test]
+    fn a_tree_that_lost_a_pane_is_repaired_on_read() {
+        let stale = json!({
+            "kind": "split",
+            "id": "s1",
+            "arrangement": "row",
+            "fraction": 0.5,
+            "first": {"kind": "pane", "paneID": {"rawValue": "gone"}},
+            "second": {"kind": "pane", "paneID": {"rawValue": "p2"}},
+        });
+        let space = space(space_value(vec![pane_value("p2")], Some(stale)));
+        let layout = space.effective_pane_layout().expect("repaired layout");
+        assert_eq!(layout, PaneLayout::leaf(PaneID::new("p2")));
+    }
+
+    #[test]
+    fn a_malformed_tree_is_dropped_rather_than_failing_the_space() {
+        let space = space(space_value(
+            vec![pane_value("p1")],
+            Some(json!({"kind": "nonsense"})),
+        ));
+        assert!(space.pane_layout.is_none());
+        assert_eq!(
+            space.effective_pane_layout(),
+            Some(PaneLayout::leaf(PaneID::new("p1")))
+        );
+    }
+}

@@ -10,6 +10,7 @@ mod downloads;
 mod history;
 mod model;
 mod omnibox;
+mod pane;
 mod profile;
 mod store;
 
@@ -33,5 +34,9 @@ pub use model::{
     Workspace,
 };
 pub use omnibox::{resolve_address, AddressKind, ResolvedAddress};
+pub use pane::{
+    PaneFrame, PaneGeometry, PaneLayout, PaneSplitGeometry, DIVIDER_THICKNESS, MAXIMUM_DEPTH,
+    MAXIMUM_NODES, MINIMUM_PANE_LENGTH,
+};
 pub use profile::{Profile, ProfileError, MAX_PROFILE_NAME_LEN};
 pub use store::{LoadOutcome, StoreError, WorkspaceFileStore};

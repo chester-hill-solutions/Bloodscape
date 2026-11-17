@@ -669,14 +669,14 @@ struct LayoutProjection {
 }
 
 fn pane_layout_projection(space: &Space) -> LayoutProjection {
-    let Some(raw) = space.pane_layout.as_ref() else {
+    let Some(layout) = space.pane_layout.as_ref() else {
         return LayoutProjection::default();
     };
     let mut budget = LayoutBudget {
         nodes: 2047,
         identifier_bytes: 131_072,
     };
-    match project_layout(raw, &mut budget, 0) {
+    match project_layout(layout, &mut budget, 0) {
         Some(value) => LayoutProjection {
             value: Some(value),
             truncated: false,
@@ -692,43 +692,41 @@ struct LayoutBudget {
     nodes: usize,
     identifier_bytes: usize,
 }
-fn project_layout(raw: &Value, budget: &mut LayoutBudget, depth: usize) -> Option<Value> {
+fn project_layout(
+    layout: &crab_state::PaneLayout,
+    budget: &mut LayoutBudget,
+    depth: usize,
+) -> Option<Value> {
     if depth > 64 || budget.nodes == 0 {
         return None;
     }
     budget.nodes -= 1;
-    let kind = raw.get("kind")?.as_str()?;
-    let id_value = |key: &str| {
-        raw.get(key)
-            .and_then(raw_id)
-            .or_else(|| raw.get(key).and_then(Value::as_str))
-    };
-    match kind {
-        "pane" => {
-            let id = id_value("paneID").or_else(|| id_value("pane_id"))?;
+    match layout {
+        crab_state::PaneLayout::Pane { pane } => {
+            let id = pane.as_str();
+            (!id.is_empty() && claim_identifier(id, budget))
+                .then(|| json!({"kind":"pane","pane_id":id}))
+        }
+        crab_state::PaneLayout::Split {
+            id,
+            arrangement,
+            fraction,
+            first,
+            second,
+        } => {
             if !claim_identifier(id, budget) {
                 return None;
             }
-            Some(json!({"kind":"pane","pane_id":id}))
-        }
-        "split" => {
-            let id = raw.get("id")?.as_str()?;
-            let arrangement = raw.get("arrangement")?.as_str()?;
-            let fraction = raw.get("fraction")?.as_f64()?;
-            if !fraction.is_finite()
-                || fraction <= 0.0
-                || fraction >= 1.0
-                || !claim_identifier(id, budget)
-            {
-                return None;
-            }
+            let arrangement = match arrangement {
+                crab_state::PaneArrangement::Row => "row",
+                crab_state::PaneArrangement::Column => "column",
+            };
             Some(
                 json!({"kind":"split","id":id,"arrangement":arrangement,"fraction":fraction,
-                "first":project_layout(raw.get("first")?,budget,depth+1)?,
-                "second":project_layout(raw.get("second")?,budget,depth+1)?}),
+                "first":project_layout(first,budget,depth+1)?,
+                "second":project_layout(second,budget,depth+1)?}),
             )
         }
-        _ => None,
     }
 }
 fn claim_identifier(id: &str, budget: &mut LayoutBudget) -> bool {
@@ -741,25 +739,14 @@ fn claim_identifier(id: &str, budget: &mut LayoutBudget) -> bool {
 }
 
 fn space_arrangement(space: &Space) -> &'static str {
-    if let Some("column") = space
+    let arrangement = space
         .pane_layout
         .as_ref()
-        .and_then(|layout| layout.get("arrangement"))
-        .and_then(Value::as_str)
-    {
-        "column"
-    } else if let Some("row") = space
-        .pane_layout
-        .as_ref()
-        .and_then(|layout| layout.get("arrangement"))
-        .and_then(Value::as_str)
-    {
-        "row"
-    } else {
-        match space.arrangement {
-            PaneArrangement::Column => "column",
-            PaneArrangement::Row => "row",
-        }
+        .and_then(crab_state::PaneLayout::arrangement)
+        .unwrap_or(space.arrangement);
+    match arrangement {
+        PaneArrangement::Column => "column",
+        PaneArrangement::Row => "row",
     }
 }
 

@@ -111,3 +111,29 @@ the person's browsing profile and usual running app are untouched.
 
 A model test or programmatic move alone does not verify the native drag target above Chromium;
 report those separately. VoiceOver stays off at the user's request.
+
+## Rust port (2026-11-17)
+
+The Rust application had the pane *list* but kept `paneLayout` as raw JSON. The
+first port slice is now in `crab-state`:
+
+- **Model** — `crab_state::PaneLayout` (`kind`/`paneID`/`id`/`arrangement`/
+  `fraction`/`first`/`second`) decodes the same wire shape the Swift product
+  writes, so a workspace saved there loads here and back.
+- **Invariants** — bounded depth (64) and nodes (4 095), unique pane and split
+  ids, usable fractions, 256-byte ids. A malformed stored tree decodes to `None`
+  instead of failing the file.
+- **Migration** — `PaneLayout::flat` projects a space's ordered panes into a
+  balanced tree using each pane's `share` as a weight; a space without a tree
+  reads through it, and the tree is not written back on load.
+- **Repair** — `reconciled` drops panes that are gone and places new ones;
+  `removing` collapses a split whose pane closed.
+- **Geometry** — `PaneGeometry` resolves pane rectangles and divider frames at a
+  content size with the 160 pt minimum and 6 pt divider, matching the Swift
+  geometry, so a renderer gets frames without re-deriving the rules.
+- **Agent projection** — the `pane_layout` metadata `crab-agent` publishes is
+  now projected from the typed tree instead of re-parsing JSON.
+
+Still open for Rust parity, in order: the edit reducers (move/split by drop,
+rotate a group, drag a divider, equalize), then rendering pane rectangles in the
+shell with one native view per pane, then the packaged checks PW6 covers.
