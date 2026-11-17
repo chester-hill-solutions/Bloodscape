@@ -759,6 +759,26 @@ fn split_active_pane(state: &mut State, tx: &mut Tx) {
     }
 }
 
+/// Swap the active tab's pane with its left (-1) or right (+1) neighbour.
+fn move_tab_sideways(state: &mut State, tx: &mut Tx, delta: isize) {
+    if auth_flows::review_open(state) || state.close_flow.window_closing() {
+        return;
+    }
+    let Some(item) = state.active_id() else {
+        return;
+    };
+    match state
+        .document
+        .move_pane_by(&state.window, &state.space, &item, delta)
+    {
+        Ok(()) => {
+            state.sync_browsers();
+            tx.wake_after(Duration::from_millis(1));
+        }
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
 /// Give every pane an equal share of the page area.
 fn equalize_panes(state: &mut State, tx: &mut Tx) {
     if auth_flows::review_open(state) || state.close_flow.window_closing() {
@@ -1778,6 +1798,16 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     if pane_count(state) > 1 && !auth_flows::review_open(state) {
         rotate_row = rotate_row.on_select(rotate_panes);
     }
+    let mut move_left_row = ui::SidebarRow::new("Move tab left").icon(&icons::CHEVRON_LEFT);
+    if pane_count(state) > 1 && !auth_flows::review_open(state) {
+        move_left_row = move_left_row
+            .on_select(|state: &mut State, tx: &mut Tx| move_tab_sideways(state, tx, -1));
+    }
+    let mut move_right_row = ui::SidebarRow::new("Move tab right").icon(&icons::CHEVRON_RIGHT);
+    if pane_count(state) > 1 && !auth_flows::review_open(state) {
+        move_right_row = move_right_row
+            .on_select(|state: &mut State, tx: &mut Tx| move_tab_sideways(state, tx, 1));
+    }
     let mut equalize_row = ui::SidebarRow::new("Equalize panes").icon(&icons::PANEL);
     if pane_count(state) > 1 && !auth_flows::review_open(state) {
         equalize_row = equalize_row.on_select(equalize_panes);
@@ -1818,6 +1848,18 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             rotate_row
                 .build(harbour::kit())
                 .key("rust-rotate-panes")
+                .w_full(),
+        )
+        .child(
+            move_left_row
+                .build(harbour::kit())
+                .key("rust-move-tab-left")
+                .w_full(),
+        )
+        .child(
+            move_right_row
+                .build(harbour::kit())
+                .key("rust-move-tab-right")
                 .w_full(),
         )
         .child(

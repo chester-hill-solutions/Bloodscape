@@ -516,6 +516,17 @@ impl PaneLayout {
         }
     }
 
+    /// The pane one position before or after `pane` in reading order.
+    pub fn adjacent(&self, pane: &PaneID, delta: isize) -> Option<PaneID> {
+        let panes = self.pane_ids();
+        let index = panes.iter().position(|candidate| *candidate == pane)?;
+        let target = index as isize + delta;
+        if target < 0 || target as usize >= panes.len() {
+            return None;
+        }
+        panes.get(target as usize).map(|pane| (*pane).clone())
+    }
+
     /// Give every pane an equal share of its group, keeping the topology.
     ///
     /// Each split's fraction becomes the leaf count on its leading side over the
@@ -1083,6 +1094,25 @@ mod tests {
             None,
             "a move that changes nothing is not an edit"
         );
+    }
+
+    #[test]
+    fn a_pane_knows_its_neighbours() {
+        let layout = PaneLayout::flat(&[pane("a"), pane("b"), pane("c")], PaneArrangement::Row)
+            .expect("flat");
+        let order: Vec<&str> = layout.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(order, ["a", "b", "c"]);
+        assert_eq!(
+            layout.adjacent(&PaneID::new("b"), -1),
+            Some(PaneID::new("a"))
+        );
+        assert_eq!(
+            layout.adjacent(&PaneID::new("b"), 1),
+            Some(PaneID::new("c"))
+        );
+        assert_eq!(layout.adjacent(&PaneID::new("a"), -1), None);
+        assert_eq!(layout.adjacent(&PaneID::new("c"), 1), None);
+        assert_eq!(layout.adjacent(&PaneID::new("zz"), 1), None);
     }
 
     #[test]

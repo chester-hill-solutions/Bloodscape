@@ -471,6 +471,53 @@ impl WorkspaceDocument {
         Ok(())
     }
 
+    /// Swap a tab's pane with its neighbour `delta` positions away.
+    ///
+    /// This is the menu/keyboard form of a placement drag: the two panes exchange
+    /// positions and nothing else about the layout changes.
+    pub fn move_pane_by(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item: &SidebarItemID,
+        delta: isize,
+    ) -> Result<(), SelectionError> {
+        let space = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.space(space_id))
+            .ok_or(SelectionError::UnknownSpace)?;
+        let source = space
+            .content
+            .iter()
+            .find(|pane| &pane.item_id == item)
+            .map(|pane| pane.id.clone())
+            .ok_or(SelectionError::ItemIsNotOpen)?;
+        let layout = space
+            .effective_pane_layout()
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        let target = layout
+            .adjacent(&source, delta)
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        let moved = layout
+            .moving(&source, &target, crate::pane::PaneDropPosition::Center)
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        if let Some(space) = self
+            .envelope
+            .document
+            .windows
+            .iter_mut()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.spaces.iter_mut().find(|space| &space.id == space_id))
+        {
+            space.pane_layout = Some(moved);
+        }
+        Ok(())
+    }
+
     /// Give every pane in the space an equal share, keeping the layout.
     pub fn equalize_panes(
         &mut self,

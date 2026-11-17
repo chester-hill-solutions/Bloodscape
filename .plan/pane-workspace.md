@@ -180,6 +180,13 @@ first port slice is now in `crab-state`:
   same transition. Verified live: focusing pane 1's page moved the active tab
   from pane 2 to pane 1.
 
-Still open for Rust parity, in order: the drop gesture over native content (a
-drag source in the tab list, a drop target and preview over the page), and the
+- **Move tab left/right** — `PaneLayout::adjacent` finds the neighbouring pane
+  in reading order and `WorkspaceDocument::move_pane_by` swaps the two positions
+  (the centre form of a drop). `Move tab left` / `Move tab right` sit in the
+  sidebar footer, and `move_tab left|right [item]` is a control op. Verified on
+  a running shell: `[a, b, c]` with `c` active became `[a, c, b]`.
+
+Still open for Rust parity, in order: the pointer drag over native content (a
+drag source in the tab list, a drop target and preview over the page; the
+menu/keyboard path above is the required alternative and is in place), and the
 packaged checks PW6 covers.

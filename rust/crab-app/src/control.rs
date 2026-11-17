@@ -184,6 +184,33 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             }
             tx.wake_after(Duration::from_millis(1));
         }
+        "move_tab" => {
+            let Some(direction) = text("direction") else {
+                return json!({"ok": false, "error": "direction is required"});
+            };
+            let delta = match direction.as_str() {
+                "left" => -1,
+                "right" => 1,
+                _ => return json!({"ok": false, "error": "direction must be left or right"}),
+            };
+            let item = match text("item") {
+                Some(item) => SidebarItemID::new(item),
+                None => match state.active_id() {
+                    Some(item) => item,
+                    None => return json!({"ok": false, "error": "no active tab"}),
+                },
+            };
+            match state
+                .document
+                .move_pane_by(&state.window, &state.space, &item, delta)
+            {
+                Ok(()) => {
+                    state.sync_browsers();
+                    tx.wake_after(Duration::from_millis(1));
+                }
+                Err(error) => return json!({"ok": false, "error": error.to_string()}),
+            }
+        }
         "toggle_sidebar" => state.context_collapsed = !state.context_collapsed,
         "open_settings" => settings::open(state),
         "quit" => request_close(state, tx),
