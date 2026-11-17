@@ -53,6 +53,24 @@ This target supersedes earlier single-sidebar diagrams and the earlier broad scr
 
 The HTML is an interactive design mockup with fictional venue content and simulated agent delivery. It is not evidence of shipped browser behavior. Its Snip preview crops a cloned DOM surface; production Snip must capture actual rendered page pixels.
 
+## Component kit page
+
+The shell now carries an in-app component lab at `rust/crab-app/src/components.rs`.
+Open it with `--components`, `CRAB_RUST_COMPONENTS=1`, or Settings → About →
+Component kit. It is a full-window gallery, not a product destination:
+
+- foundations (palette, type scale, glass samples);
+- buttons (variants, sizes, disabled/pending);
+- inputs, search, text area;
+- selection, status badges, rail/nav rows;
+- sidebar rows, toolbar, page sections, empty states;
+- agent chat header, activity, approval sheet and composer.
+
+Use this page to judge the glassy/saccharine direction with real Rune components.
+It uses `backdrop_blur`, gradient tints, `border_gradient` and shadow; page
+content remains opaque. Changes accepted here move into `ui`/`harbour` tokens
+before the shell material pass.
+
 ## Selected layout
 
 ```text

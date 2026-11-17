@@ -26,6 +26,7 @@ pub struct LaunchConfig {
     pub private_profiles: bool,
     pub agent_mode: Option<AgentMode>,
     pub fake_media: bool,
+    pub components: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +95,7 @@ impl Command {
             }
         }
         let mut fake_media = env::var("CRAB_RUST_FAKE_MEDIA").as_deref() == Ok("1");
+        let mut components = env::var("CRAB_RUST_COMPONENTS").as_deref() == Ok("1");
 
         let mut args = args.into_iter().peekable();
         while let Some(argument) = args.next() {
@@ -112,6 +114,8 @@ impl Command {
                 set_agent_mode(&mut agent_mode, AgentMode::Interaction)?;
             } else if argument == "--fake-media" {
                 fake_media = true;
+            } else if argument == "--components" {
+                components = true;
             } else if argument == "--support-dir" {
                 support_dir = Some(PathBuf::from(next_value(&mut args, "--support-dir")?));
             } else if argument == "--url" || argument == "--start-url" {
@@ -165,6 +169,7 @@ impl Command {
             private_profiles,
             agent_mode,
             fake_media,
+            components,
         }))
     }
 }
@@ -234,6 +239,7 @@ Options:\n\
   --agent-journey           Enable the owned-tab agent preview\n\
   --agent-interaction       Enable bounded own-tab page interaction\n\
   --fake-media              Use disposable fake media devices\n\
+  --components              Open the component kit page\n\
   --disposable              Use Chromium's mock keychain for disposable data\n\
   -h, --help                Print help before loading CEF\n\
   -V, --version             Print version before loading CEF\n";

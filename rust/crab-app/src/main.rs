@@ -4,6 +4,7 @@ mod agent;
 mod agent_journey;
 mod approvals;
 mod auth_flows;
+mod components;
 mod config;
 mod dialogs;
 mod find_ui;
@@ -80,6 +81,7 @@ struct State {
     profile_ui: profiles::ProfileUi,
     library: library::LibraryState,
     settings: settings::SettingsState,
+    components: components::ComponentsState,
     organization: organization::OrganizationState,
     spaces: spaces::SpacesUi,
     omnibox: omnibox::OmniboxState,
@@ -150,6 +152,7 @@ impl State {
             profile_ui: profiles::ProfileUi::default(),
             library: library::LibraryState::default(),
             settings: settings::SettingsState::default(),
+            components: components::ComponentsState::default(),
             organization: organization::OrganizationState::default(),
             spaces: spaces::SpacesUi::default(),
             omnibox: omnibox::OmniboxState::default(),
@@ -764,6 +767,17 @@ fn focus_location(state: &mut State, tx: &mut Tx) {
 }
 
 fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.components.open {
+        if event.is_command('q') {
+            request_close(state, tx);
+            return true;
+        }
+        if event.key == Key::Escape {
+            components::close(state);
+            return true;
+        }
+        return false;
+    }
     if auth_flows::key(state, event, tx) {
         return true;
     }
@@ -1105,6 +1119,9 @@ fn setup(state: &mut State, waker: rune::Waker) {
 }
 
 fn view(state: &State, _: &mut Cx<State>) -> El {
+    if state.components.open {
+        return components::page(state);
+    }
     let p = harbour::palette();
     let available = matches!(*state.attached.borrow(), AttachmentState::Ready)
         && state.active_browser().is_some()
@@ -1750,6 +1767,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let downloads_store = DownloadsFileStore::acquire(support.join("downloads.json"))
         .map_err(|error| error.to_string())?;
     persistence::attach_downloads(&mut startup_state, downloads_store)?;
+    startup_state.components.open = config.components;
     if let Some(agent_mode) = config.agent_mode {
         agent::configure(&mut startup_state, &support, agent_mode)?;
     }

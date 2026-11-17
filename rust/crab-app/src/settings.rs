@@ -138,12 +138,20 @@ pub(super) fn sidebar(state: &State) -> El {
         .row(clear_row(1, "Clear bookmarks").key("rust-settings-clear-bookmarks"))
         .row(clear_row(2, "Clear downloads").key("rust-settings-clear-downloads"));
 
-    let about_section = ui::SidebarSection::new("About").row(
-        text(config::version_text())
-            .color(p.secondary)
-            .w_full()
-            .wrap(),
-    );
+    let about_section = ui::SidebarSection::new("About")
+        .row(
+            ui::SidebarRow::new("Component kit")
+                .icon(&icons::PANEL)
+                .on_select(|state: &mut State, _tx: &mut Tx| components::open(state))
+                .build(k)
+                .key("rust-settings-components"),
+        )
+        .row(
+            text(config::version_text())
+                .color(p.secondary)
+                .w_full()
+                .wrap(),
+        );
 
     ui::Sidebar::new()
         .label("Settings")
