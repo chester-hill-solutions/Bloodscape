@@ -172,5 +172,14 @@ first port slice is now in `crab-state`:
   yet (that needs a drag source in the tab list plus a drop target over native
   content).
 
-Still open for Rust parity, in order: the drop gesture over native content,
-pane focus by clicking a page, and the packaged checks PW6 covers.
+- **Focus follows the page** — AppKit's first responder is the signal: when a
+  pane's CEF view has it, the shell makes that pane's tab active (address and
+  border follow) without taking focus back. Rune draws its own text fields, so
+  "chrome owns focus" is not a reliable guard here; a page that is actually
+  first responder wins. The control socket exposes `focus_page <item>` for the
+  same transition. Verified live: focusing pane 1's page moved the active tab
+  from pane 2 to pane 1.
+
+Still open for Rust parity, in order: the drop gesture over native content (a
+drag source in the tab list, a drop target and preview over the page), and the
+packaged checks PW6 covers.

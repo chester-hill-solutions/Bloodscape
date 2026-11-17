@@ -1137,6 +1137,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     if !state.close_flow.window_closing() && state.close_flow.idle() && !window_has_tabs(state) {
         request_close(state, tx);
     }
+    changed |= sync_page_focus(state);
     changed |= state.sync_browsers();
     changed |= profiles::poll(state, tx);
     changed |= library::poll(state, tx);
@@ -1350,6 +1351,64 @@ fn pane_count(state: &State) -> usize {
         .and_then(|window| window.space(&state.space))
         .map(|space| space.content.len())
         .unwrap_or(0)
+}
+
+/// Follow a click into a pane's page.
+///
+/// CEF's view becomes AppKit's first responder when a person clicks the page,
+/// which is the only signal the shell gets for "this pane is the one I am
+/// using". Polling it keeps the active tab, the address and the pane border in
+/// step without stealing focus back from the page.
+fn sync_page_focus(state: &mut State) -> bool {
+    // Rune draws its own text fields, so "chrome owns focus" and "CEF's view is
+    // first responder" can both be true. A page that is actually first responder
+    // is the stronger signal: that is where the person just clicked.
+    if state.close_flow.window_closing() {
+        return false;
+    }
+    let panes = pane_items(state);
+    if panes.len() < 2 {
+        return false;
+    }
+    let active = state.active_id();
+    let mut focused = None;
+    {
+        let mut slot = state.engine.borrow_mut();
+        let Some(runtime) = slot.as_mut() else {
+            return false;
+        };
+        for (_, item) in &panes {
+            if Some(item) == active.as_ref() {
+                continue;
+            }
+            let Some(browser) = state.browsers.get(item).copied() else {
+                continue;
+            };
+            if runtime.native_page_focused(browser).ok().flatten() == Some(true) {
+                focused = Some(item.clone());
+                break;
+            }
+        }
+    }
+    let Some(item) = focused else {
+        return false;
+    };
+    if state
+        .document
+        .select_item(&state.window, &state.space, &item)
+        .is_err()
+    {
+        return false;
+    }
+    state.address.replace_text(
+        state
+            .document
+            .current_url(&state.window)
+            .unwrap_or("about:blank"),
+    );
+    state.address.focused = false;
+    state.draft.focused = false;
+    true
 }
 
 /// The active space's panes and the tabs they show, in tree order.

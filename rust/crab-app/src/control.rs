@@ -168,6 +168,22 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
                 Err(error) => return json!({"ok": false, "error": error.to_string()}),
             }
         }
+        "focus_page" => {
+            let Some(item) = text("item") else {
+                return json!({"ok": false, "error": "item is required"});
+            };
+            let Some(browser) = state.browsers.get(&SidebarItemID::new(item)).copied() else {
+                return json!({"ok": false, "error": "that tab has no browser yet"});
+            };
+            let mut slot = state.engine.borrow_mut();
+            let Some(runtime) = slot.as_mut() else {
+                return json!({"ok": false, "error": "the engine is not ready"});
+            };
+            if let Err(error) = runtime.focus(browser, true) {
+                return json!({"ok": false, "error": error.to_string()});
+            }
+            tx.wake_after(Duration::from_millis(1));
+        }
         "toggle_sidebar" => state.context_collapsed = !state.context_collapsed,
         "open_settings" => settings::open(state),
         "quit" => request_close(state, tx),

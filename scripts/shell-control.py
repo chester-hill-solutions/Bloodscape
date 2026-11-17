@@ -14,6 +14,7 @@ thread, in call order, and answered with the shell's state.
   shell-control.py --support /tmp/x move_tab_beside <item> <target> left|right|top|bottom|center
   shell-control.py --support /tmp/x new_tab
   shell-control.py --support /tmp/x select_tab <item-id>
+  shell-control.py --support /tmp/x focus_page <item-id>
   shell-control.py --support /tmp/x close_tab [item-id]
   shell-control.py --support /tmp/x toggle_sidebar
   shell-control.py --support /tmp/x quit
@@ -50,7 +51,7 @@ def main() -> int:
     match namespace.op:
         case "navigate":
             payload["url"] = namespace.args[0]
-        case "select_tab" | "close_tab":
+        case "select_tab" | "close_tab" | "focus_page":
             if namespace.args:
                 payload["item"] = namespace.args[0]
         case "resize_split":
