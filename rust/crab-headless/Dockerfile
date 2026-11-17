@@ -17,7 +17,8 @@ RUN cargo build --release -p crab-headless --locked
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        chromium ca-certificates fonts-liberation fonts-noto-color-emoji && \
+        chromium ca-certificates fonts-liberation fonts-dejavu-core \
+        fonts-noto-color-emoji fonts-noto-cjk && \
     rm -rf /var/lib/apt/lists/* /var/cache/apt
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin crab && \
     mkdir -p /data && chown crab:crab /data

@@ -9,17 +9,26 @@ as a non-root user and publishes the agent endpoint under `/data`.
 docker build -f rust/crab-headless/Dockerfile -t crab-headless .
 mkdir -p /srv/crab-data
 docker run -d --name crab-headless \
-  --restart unless-stopped \
+  --restart unless-stopped --init \
   --user 10001:10001 \
-  --memory 2g --cpus 2 --pids-limit 256 \
-  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+  --memory 4g --cpus 2 --pids-limit 512 \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m \
   -v /srv/crab-data:/data \
   crab-headless
 ```
 
 `/data` holds the discovery file (`rust-agent-headless.json`), the audit log, the
-Chromium profile/cache, and `run-<pid>/read.sock`. A client on the VM mounts the
-same directory and connects to that socket.
+Chromium profile/cache, and `run-<pid>/read.sock`.
+
+On a Linux VM use a host directory on a local filesystem (ext4/xfs) for the bind
+mount. On Docker Desktop for macOS, a bind mount is a virtiofs share and **cannot
+hold a Unix socket**; use a named volume there instead:
+
+```sh
+docker volume create crab-data
+docker run -d --name crab-headless -v crab-data:/data crab-headless
+# inspect from another container with -v crab-data:/data
+```
 
 ## Health and shutdown
 
@@ -56,6 +65,8 @@ pgrep -af 'chrome|chromium'   # must not show this container's processes
 - [ ] A client on the VM mounts `/data`, connects to the socket, reads
       `get_active_context`, navigates, fills a form and captures a PNG.
 - [ ] A second client can read while the first waits for an absent selector.
+- [ ] `docker exec <container> crab-headless --probe --support-dir /data` prints
+      `{"result":"ok","tools":28}`.
 - [ ] SIGTERM exits within 10 s; restart reuses `/data` and leaves no stale socket.
 - [ ] `--check` returns 0 while running and nonzero after shutdown.
 - [ ] The TCP bridge refuses a non-loopback bind and works through an SSH tunnel.

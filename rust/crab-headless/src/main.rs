@@ -40,6 +40,7 @@ fn run() -> Result<(), String> {
     let mut once = false;
     let mut agent = false;
     let mut check = false;
+    let mut probe = false;
     let mut png: Option<PathBuf> = None;
     let mut sandbox = false;
     let mut allowed_sensitive: Vec<String> = Vec::new();
@@ -59,6 +60,7 @@ fn run() -> Result<(), String> {
             "--once" => once = true,
             "--agent" => agent = true,
             "--check" => check = true,
+            "--probe" => probe = true,
             "--png" => {
                 png = Some(PathBuf::from(
                     arguments.next().ok_or("--png needs a value")?,
@@ -81,7 +83,7 @@ fn run() -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "crab-headless [--agent] [--once] [--check] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--tcp 127.0.0.1:PORT] [--allow-sensitive ORIGIN]..."
+                    "crab-headless [--agent] [--once] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--tcp 127.0.0.1:PORT] [--allow-sensitive ORIGIN]..."
                 );
                 return Ok(());
             }
@@ -90,6 +92,9 @@ fn run() -> Result<(), String> {
     }
     if check {
         return check_endpoint(&support);
+    }
+    if probe {
+        return probe_endpoint(&support);
     }
     if once == agent {
         return Err("choose exactly one of --once or --agent".into());
@@ -159,6 +164,85 @@ fn check_endpoint(support: &std::path::Path) -> Result<(), String> {
     std::os::unix::net::UnixStream::connect(socket)
         .map(|_| ())
         .map_err(|error| format!("socket is not accepting: {error}"))
+}
+
+fn probe_endpoint(support: &std::path::Path) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    let discovery: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(support.join("rust-agent-headless.json"))
+            .map_err(|error| format!("no headless discovery: {error}"))?,
+    )
+    .map_err(|error| format!("invalid headless discovery: {error}"))?;
+    let socket = discovery
+        .get("socket")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("discovery has no socket")?;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)
+        .map_err(|error| format!("socket is not accepting: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
+    let mut line = String::new();
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "crab-headless-probe"}}
+    });
+    stream
+        .write_all(
+            format!(
+                "{request}
+"
+            )
+            .as_bytes(),
+        )
+        .map_err(|error| error.to_string())?;
+    reader
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    let init: serde_json::Value =
+        serde_json::from_str(&line).map_err(|error| format!("initialize: {error}"))?;
+    if init.get("error").is_some() || init.get("result").is_none() {
+        return Err(format!("initialize failed: {init}"));
+    }
+    line.clear();
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "capabilities", "arguments": {}}
+    });
+    stream
+        .write_all(
+            format!(
+                "{request}
+"
+            )
+            .as_bytes(),
+        )
+        .map_err(|error| error.to_string())?;
+    reader
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    let response: serde_json::Value =
+        serde_json::from_str(&line).map_err(|error| format!("capabilities: {error}"))?;
+    let text = response
+        .pointer("/result/content/0/text")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("capabilities returned no envelope")?;
+    let envelope: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let data: serde_json::Value = serde_json::from_str(
+        envelope
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("capabilities envelope has no data")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let tools = data
+        .get("tool_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    println!("{}", serde_json::json!({"result": "ok", "tools": tools}));
+    Ok(())
 }
 
 fn default_chrome() -> Option<PathBuf> {
