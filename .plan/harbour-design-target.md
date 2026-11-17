@@ -66,6 +66,28 @@ Component kit. It is a full-window gallery, not a product destination:
 - sidebar rows, toolbar, page sections, empty states;
 - agent chat header, activity, approval sheet and composer.
 
+### Capturing the lab
+
+The page view is a real CEF child view, so any full-window Rune surface must park
+it or it paints over the lab at its launch-time rect (`State::viewport` defaults
+to 220,74 772×786). `components::park_native_page` moves every browser view
+off-screen while the lab is open; the page slot's `on_layout` restores it.
+
+Iteration loop:
+
+```sh
+python3 scripts/build-rust-app.py --profile dev --receipt .cache/crab-rust/kit-build.json
+python3 scripts/package-rust-app.py --build-receipt .cache/crab-rust/kit-build.json \
+  --output .cache/crab-rust/previews/CrabScape-Kit.app \
+  --bundle-id com.chesterhillsolutions.crabscape.kit
+```
+
+Launch with `--components --disposable` (`--disposable` uses Chromium's mock
+keychain, so a fresh unsigned build does not stop on the "Chromium Safe Storage"
+keychain prompt). Raise the window with `NSRunningApplication.activate` and
+capture with `screencapture -x -o -l<window id>`; `screencapture` alone misses
+nothing but includes every other window.
+
 Use this page to judge the glassy/saccharine direction with real Rune components.
 It uses `backdrop_blur`, gradient tints, `border_gradient` and shadow; page
 content remains opaque. Changes accepted here move into `ui`/`harbour` tokens

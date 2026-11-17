@@ -1120,6 +1120,7 @@ fn setup(state: &mut State, waker: rune::Waker) {
 
 fn view(state: &State, _: &mut Cx<State>) -> El {
     if state.components.open {
+        components::park_native_page(state);
         return components::page(state);
     }
     let p = harbour::palette();

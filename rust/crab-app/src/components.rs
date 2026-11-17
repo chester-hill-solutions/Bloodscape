@@ -26,6 +26,29 @@ pub(super) fn close(state: &mut State) {
     state.components.open = false;
 }
 
+/// Park the native CEF page while a full-window Rune surface covers it.
+///
+/// The page is a real child view, so leaving it in place paints a stale
+/// rectangle over the lab. The lab never lays out the page slot, so the view
+/// would otherwise keep the launch-time default rect. Parking is idempotent and
+/// cheap; the page slot's `on_layout` restores the real rect on the next frame
+/// after the lab closes.
+pub(super) fn park_native_page(state: &State) {
+    let mut slot = state.engine.borrow_mut();
+    let Some(runtime) = slot.as_mut() else {
+        return;
+    };
+    let parked = Rect {
+        x: -4_000.0,
+        y: -4_000.0,
+        width: 1.0,
+        height: 1.0,
+    };
+    for id in state.browsers.values() {
+        let _ = runtime.resize(*id, parked);
+    }
+}
+
 fn color(hex: &str) -> rune::Color {
     rune::color::hex(hex).expect("valid component color")
 }
@@ -54,21 +77,18 @@ fn section(title: &str, description: &str, children: Vec<El>) -> El {
                 .child(text(description.to_owned()).color(p.secondary).wrap()),
         )
         .children(children);
-    let card = el()
-        .w_full()
-        .max_w(1_100.0)
+    el().w_full()
         .padding(20.0)
-        .radius(16.0)
-        .backdrop_blur(22.0)
-        .gradient(color("#ffffff").alpha(0.11), color("#ffffff").alpha(0.035))
+        .radius(20.0)
+        .backdrop_blur(28.0)
+        .gradient(color("#ffffff").alpha(0.13), color("#ffffff").alpha(0.03))
         .border_gradient(
             1.0,
-            color("#ffffff").alpha(0.38),
-            color("#ffffff").alpha(0.05),
+            color("#ffffff").alpha(0.40),
+            color("#ffffff").alpha(0.04),
         )
-        .shadow(20.0, 38.0, color("#000000").alpha(0.36))
-        .child(body);
-    row().w_full().justify_center().child(card)
+        .shadow(26.0, 44.0, color("#05060a").alpha(0.24))
+        .child(body)
 }
 
 fn swatch(name: &str, hex: &str) -> El {
@@ -134,7 +154,8 @@ fn foundations() -> El {
         .gap(12.0)
         .child(
             col()
-                .w(210.0)
+                .w(0.0)
+                .grow(1.0)
                 .h(82.0)
                 .padding(12.0)
                 .gap(4.0)
@@ -151,7 +172,8 @@ fn foundations() -> El {
         )
         .child(
             col()
-                .w(210.0)
+                .w(0.0)
+                .grow(1.0)
                 .h(82.0)
                 .padding(12.0)
                 .gap(4.0)
@@ -168,7 +190,8 @@ fn foundations() -> El {
         )
         .child(
             col()
-                .w(210.0)
+                .w(0.0)
+                .grow(1.0)
                 .h(82.0)
                 .padding(12.0)
                 .gap(4.0)
@@ -230,6 +253,25 @@ fn buttons() -> El {
             .build()
             .key("kit-btn-touch"),
     ]);
+    let glassy = row().w_full().gap(8.0).children([
+        ui::Button::new("Glass primary")
+            .build()
+            .key("kit-btn-glass-primary")
+            .fill(color("#5b8def").alpha(0.72))
+            .border(1.0, color("#ffffff").alpha(0.30)),
+        ui::Button::new("Glass quiet")
+            .variant(ui::ButtonVariant::Secondary)
+            .build()
+            .key("kit-btn-glass-quiet")
+            .fill(color("#ffffff").alpha(0.08))
+            .border(1.0, color("#ffffff").alpha(0.18)),
+        ui::Button::new("Glass danger")
+            .variant(ui::ButtonVariant::Destructive)
+            .build()
+            .key("kit-btn-glass-danger")
+            .fill(color("#ff6f61").alpha(0.16))
+            .border(1.0, color("#ff6f61").alpha(0.45)),
+    ]);
     let states = row().w_full().gap(8.0).children([
         ui::Button::new("Disabled")
             .enabled(false)
@@ -243,7 +285,7 @@ fn buttons() -> El {
     section(
         "Buttons",
         "One outline, a soft tint, and a short rubbery settle. Hover lifts; focus is stronger than hover.",
-        vec![variants, sizes, states],
+        vec![variants, sizes, glassy, states],
     )
 }
 
@@ -556,32 +598,67 @@ pub(super) fn page(state: &State) -> El {
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .gradient(color("#2a1b4a"), color("#102a2a"));
+        .gradient(color("#3a2a63"), color("#0f3b40"));
     let blobs = el()
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .child(
-            el().absolute(90.0, 110.0)
-                .size(460.0, 460.0)
-                .radius(230.0)
-                .fill(color("#ff6f61").alpha(0.55))
-                .blur(80.0),
-        )
-        .child(
-            el().absolute(420.0, 40.0)
-                .size(420.0, 420.0)
-                .radius(210.0)
-                .fill(color("#5fd0a5").alpha(0.42))
+            el().absolute(40.0, 30.0)
+                .size(560.0, 560.0)
+                .radius(280.0)
+                .fill(color("#ff6f61").alpha(0.44))
                 .blur(90.0),
         )
         .child(
-            el().absolute(760.0, 180.0)
-                .size(520.0, 520.0)
-                .radius(260.0)
-                .fill(color("#5b8def").alpha(0.48))
+            el().absolute(300.0, 700.0)
+                .size(420.0, 420.0)
+                .radius(210.0)
+                .fill(color("#f2a65a").alpha(0.38))
+                .blur(96.0),
+        )
+        .child(
+            el().absolute(430.0, 20.0)
+                .size(480.0, 480.0)
+                .radius(240.0)
+                .fill(color("#5fd0a5").alpha(0.46))
+                .blur(96.0),
+        )
+        .child(
+            el().absolute(700.0, 330.0)
+                .size(580.0, 580.0)
+                .radius(290.0)
+                .fill(color("#6b8cff").alpha(0.50))
+                .blur(100.0),
+        )
+        .child(
+            el().absolute(880.0, 60.0)
+                .size(380.0, 380.0)
+                .radius(190.0)
+                .fill(color("#a06bff").alpha(0.38))
+                .blur(90.0),
+        )
+        .child(
+            el().absolute(120.0, 940.0)
+                .size(620.0, 620.0)
+                .radius(310.0)
+                .fill(color("#3f8f8c").alpha(0.34))
                 .blur(100.0),
         );
+    let left = col()
+        .w(0.0)
+        .grow(1.0)
+        .gap(18.0)
+        .child(foundations())
+        .child(inputs(state))
+        .child(structure());
+    let right = col()
+        .w(0.0)
+        .grow(1.0)
+        .gap(18.0)
+        .child(buttons())
+        .child(selection())
+        .child(agent(state));
     let content = col()
         .w_full()
         .h(0.0)
@@ -591,13 +668,14 @@ pub(super) fn page(state: &State) -> El {
             stick_bottom: false,
         })
         .padding(28.0)
-        .gap(18.0)
-        .child(foundations())
-        .child(buttons())
-        .child(inputs(state))
-        .child(selection())
-        .child(structure())
-        .child(agent(state));
+        .child(
+            row()
+                .w_full()
+                .gap(18.0)
+                .items_start()
+                .child(left)
+                .child(right),
+        );
     col()
         .key("rust-components")
         .w_full()
