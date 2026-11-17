@@ -87,6 +87,10 @@ struct State {
     /// Content width in logical points, from the shell's own layout. Drives the
     /// adaptive column budget.
     window_width: f32,
+    /// The rectangle each pane's page was last laid out in.
+    pane_rects: std::collections::BTreeMap<SidebarItemID, Rect>,
+    /// The size of the pane area, so pane geometry can be resolved in the view.
+    pane_area: (f32, f32),
     /// The person collapsed the contextual sidebar on purpose.
     context_collapsed: bool,
     /// `--core-journey`: run the shared journey once, print the receipt, close.
@@ -166,6 +170,8 @@ impl State {
             settings: settings::SettingsState::default(),
             components: components::ComponentsState::default(),
             window_width: 1_280.0,
+            pane_rects: std::collections::BTreeMap::new(),
+            pane_area: (0.0, 0.0),
             context_collapsed: false,
             core_journey: false,
             journey_done: false,
@@ -231,7 +237,8 @@ impl State {
             .document
             .tabs(&self.window, &self.space)
             .unwrap_or_default();
-        let active = self.active_browser();
+        let visible: std::collections::BTreeSet<SidebarItemID> =
+            pane_items(self).into_iter().map(|(_, item)| item).collect();
         let engine = self.engine.clone();
         let mut slot = engine.borrow_mut();
         let Some(runtime) = slot.as_mut() else {
@@ -241,14 +248,13 @@ impl State {
             return false;
         }
         let mut changed = false;
-        // Retain native resources for other spaces, but never leave them visible.
-        for browser in self
-            .browsers
-            .values()
-            .copied()
-            .filter(|id| Some(*id) != active)
-        {
-            if let Err(error) = runtime.set_visible(browser, false) {
+        // Retain native resources for other spaces and other panes, but never
+        // leave them visible: only the shown panes paint a page.
+        for (item, browser) in self.browsers.iter() {
+            if visible.contains(item) {
+                continue;
+            }
+            if let Err(error) = runtime.set_visible(*browser, false) {
                 self.notice = error.to_string();
             }
         }
@@ -302,7 +308,9 @@ impl State {
             };
             if let Err(error) = runtime.set_visible(
                 id,
-                tab.is_active && !auth_flows::review_open(self) && !approvals::pending(self),
+                visible.contains(&tab.id)
+                    && !auth_flows::review_open(self)
+                    && !approvals::pending(self),
             ) {
                 let message = error.to_string();
                 changed |= self.notice != message;
@@ -698,6 +706,49 @@ fn new_tab(state: &mut State, tx: &mut Tx) {
         None,
         Some("about:blank".into()),
         true,
+    ) {
+        Ok(()) => {
+            select_tab(state, item, tx);
+            focus_location(state, tx);
+        }
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
+/// Split the active pane and focus the new tab beside it.
+fn split_active_pane(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) || state.close_flow.window_closing() {
+        return;
+    }
+    let Some(source) = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+        .and_then(|space| space.effective_active_pane_id())
+        .cloned()
+    else {
+        state.notice = "There is no pane to split".into();
+        return;
+    };
+    if state.next_id > 999_999_999_997 {
+        state.notice = "Workspace ID sequence is exhausted".into();
+        return;
+    }
+    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    state.next_id += 1;
+    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    state.next_id += 1;
+    match state.document.split_pane(
+        &state.window,
+        &state.space,
+        &source,
+        pane,
+        item.clone(),
+        None,
+        Some("about:blank".into()),
+        crab_state::PaneArrangement::Row,
+        false,
     ) {
         Ok(()) => {
             select_tab(state, item, tx);
@@ -1224,6 +1275,23 @@ fn setup(state: &mut State, waker: rune::Waker) {
     state.grab = Some(rune::ImageCache::new(waker).load(components::GRAB_PNG));
 }
 
+/// The active space's panes and the tabs they show, in tree order.
+fn pane_items(state: &State) -> Vec<(PaneID, SidebarItemID)> {
+    let Some(space) = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+    else {
+        return Vec::new();
+    };
+    space
+        .content
+        .iter()
+        .map(|pane| (pane.id.clone(), pane.item_id.clone()))
+        .collect()
+}
+
 /// Rail and agent column are fixed; the page keeps at least this much room.
 const RAIL_WIDTH: f32 = 44.0;
 const CHAT_WIDTH: f32 = 296.0;
@@ -1240,6 +1308,68 @@ fn context_visible(width: f32, context_width: f32, collapsed: bool, forced: bool
         return true;
     }
     !collapsed && width - RAIL_WIDTH - CHAT_WIDTH - context_width >= PAGE_MIN_WIDTH
+}
+
+/// The page area: one slot for a single pane, or the split layout.
+fn pane_area(state: &State) -> El {
+    let panes = pane_items(state);
+    let active = state.active_id();
+    if panes.len() <= 1 {
+        return match panes.first().map(|(_, item)| item.clone()).or(active) {
+            Some(item) => page_surface::pane_slot(item, true),
+            None => el().w_full().h(0.0).grow(1.0),
+        };
+    }
+    let layout = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+        .and_then(|space| space.effective_pane_layout());
+    let Some(layout) = layout else {
+        return el().w_full().h(0.0).grow(1.0);
+    };
+    let geometry = crab_state::PaneGeometry::new(
+        &layout,
+        (state.pane_area.0 as f64, state.pane_area.1 as f64),
+    );
+    let mut canvas = el()
+        .w_full()
+        .h(0.0)
+        .grow(1.0)
+        .fill(harbour::palette().page)
+        .on_layout(|state: &mut State, rect| {
+            let size = (rect[2], rect[3]);
+            if size.0.is_finite() && size.1.is_finite() && size.0 > 0.0 && size.1 > 0.0 {
+                state.pane_area = size;
+            }
+        });
+    let line = harbour::palette().line;
+    for (pane, frame) in &geometry.frames {
+        let Some(item) = panes
+            .iter()
+            .find(|(id, _)| id == pane)
+            .map(|(_, item)| item.clone())
+        else {
+            continue;
+        };
+        let focused = active.as_ref() == Some(&item);
+        canvas = canvas.child(
+            el().absolute(frame.x as f32, frame.y as f32)
+                .size(frame.width as f32, frame.height as f32)
+                .fill(harbour::palette().page)
+                .border(
+                    1.0,
+                    if focused {
+                        harbour::palette().focus.alpha(0.5)
+                    } else {
+                        line
+                    },
+                )
+                .child(page_surface::pane_slot(item, focused)),
+        );
+    }
+    canvas
 }
 
 fn view(state: &State, _: &mut Cx<State>) -> El {
@@ -1409,6 +1539,10 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     if organization::can_open(state) {
         organize_row = organize_row.on_select(organization::open);
     }
+    let mut split_row = ui::SidebarRow::new("Split right").icon(&icons::PANEL);
+    if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
+        split_row = split_row.on_select(split_active_pane);
+    }
     let mut new_folder_row = ui::SidebarRow::new("New folder").icon(&icons::PLUS);
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
         new_folder_row = new_folder_row.on_select(spaces::new_folder);
@@ -1433,6 +1567,12 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             organize_row
                 .build(harbour::kit())
                 .key("rust-organize-tab")
+                .w_full(),
+        )
+        .child(
+            split_row
+                .build(harbour::kit())
+                .key("rust-split-pane")
                 .w_full(),
         )
         .child(
@@ -1639,7 +1779,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .child(if approvals::pending(state) {
             approvals::view(state)
         } else {
-            page_surface::native_slot()
+            pane_area(state)
         });
     let draft = rune_kit::TextArea::new(&state.draft)
         .label("Message draft")

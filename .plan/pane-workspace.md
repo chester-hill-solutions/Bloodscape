@@ -134,6 +134,12 @@ first port slice is now in `crab-state`:
 - **Agent projection** — the `pane_layout` metadata `crab-agent` publishes is
   now projected from the typed tree instead of re-parsing JSON.
 
+- **Rendering** — the shell lays the active space's panes out at their
+  `PaneGeometry` rectangles, gives each pane its own native CEF view and its own
+  `on_layout` resize, and only paints pages whose pane is in the space. A
+  `Split right` row in the sidebar footer splits the active pane through
+  `WorkspaceDocument::split_pane`, so a person can see two live pages now.
+
 Still open for Rust parity, in order: the edit reducers (move/split by drop,
-rotate a group, drag a divider, equalize), then rendering pane rectangles in the
-shell with one native view per pane, then the packaged checks PW6 covers.
+rotate a group, drag a divider, equalize), pane focus by clicking a pane,
+closing a pane rather than just its tab, and the packaged checks PW6 covers.

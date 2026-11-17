@@ -11,32 +11,39 @@ use super::*;
 /// The element key the native page is laid out in.
 pub(super) const KEY: &str = "rust-native-page";
 
-/// The slot for the native CEF view: it takes the remaining page height and
-/// reports its rectangle to the engine on every layout.
-pub(super) fn native_slot() -> El {
-    el().key(KEY)
-        .w_full()
-        .h(0.0)
-        .grow(1.0)
-        .on_layout(|state: &mut State, rect| {
-            state.viewport = Rect {
+/// The slot for one pane's native CEF view.
+///
+/// Every pane reports its own rectangle, so a split shows two live pages
+/// instead of one view stretched over both. The active pane also drives
+/// `viewport`, which is what navigation and new browsers are sized to.
+pub(super) fn pane_slot(item: SidebarItemID, active: bool) -> El {
+    el().w_full()
+        .h_full()
+        .on_layout(move |state: &mut State, rect| {
+            let frame = Rect {
                 x: rect[0] as f64,
                 y: rect[1] as f64,
                 width: rect[2] as f64,
                 height: rect[3] as f64,
             };
+            state.pane_rects.insert(item.clone(), frame);
+            if active {
+                state.viewport = frame;
+            }
             resize_all(state);
         })
 }
 
-/// Size every browser view to the slot's last rectangle.
+/// Size every browser view to its pane's last rectangle.
 fn resize_all(state: &State) {
     let mut slot = state.engine.borrow_mut();
     let Some(runtime) = slot.as_mut() else {
         return;
     };
-    for id in state.browsers.values() {
-        let _ = runtime.resize(*id, state.viewport);
+    for (item, id) in &state.browsers {
+        if let Some(frame) = state.pane_rects.get(item) {
+            let _ = runtime.resize(*id, *frame);
+        }
     }
 }
 
