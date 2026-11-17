@@ -584,7 +584,7 @@ impl Toolbar {
             .h(42.0)
             .gap(6.0)
             .center_y()
-            .fill(k.c.layer_01);
+            .fill(k.c.layer_01.alpha(0.72));
         for child in self.children {
             row = row.child(child);
         }

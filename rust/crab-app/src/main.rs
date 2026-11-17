@@ -1241,7 +1241,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .gap(4.0)
         .padding(6.0)
-        .fill(p.rail)
+        .fill(rune::Color::WHITE.alpha(0.05))
         .child(el().h(38.0))
         .child(
             el().h(24.0)
@@ -1413,7 +1413,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .w(154.0)
         .min_w(154.0)
         .h_full()
-        .fill(p.sidebar);
+        .fill(rune::Color::WHITE.alpha(0.06));
     let switcher_open = profiles::switcher_open(state);
     let context_width = if switcher_open { 300.0 } else { 154.0 };
     let context = if switcher_open {
@@ -1643,7 +1643,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .min_w(296.0)
         .h_full()
         .gap(0.0)
-        .fill(p.page)
+        .fill(rune::Color::WHITE.alpha(0.05))
         .child(
             row()
                 .w_full()
@@ -1798,16 +1798,53 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     },
                 ),
         );
-    row()
+    let wall = el()
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .gradient(p.wall_top, p.wall_bottom);
+    let glow = el()
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().absolute(0.0, 0.0)
+                .size(560.0, 560.0)
+                .radius(280.0)
+                .fill(p.brand.alpha(0.22))
+                .blur(120.0),
+        )
+        .child(
+            el().absolute(980.0, 380.0)
+                .size(620.0, 620.0)
+                .radius(310.0)
+                .fill(p.blue.alpha(0.20))
+                .blur(130.0),
+        )
+        .child(
+            el().absolute(420.0, 620.0)
+                .size(520.0, 520.0)
+                .radius(260.0)
+                .fill(rune::color::hex("#5fd0a5").expect("valid mint").alpha(0.14))
+                .blur(130.0),
+        );
+    col()
         .key("rust-harbour")
         .w_full()
         .h_full()
-        .gap(0.0)
-        .fill(p.page)
-        .child(rail)
-        .child(context)
-        .child(page)
-        .child(chat)
+        .child(wall)
+        .child(glow)
+        .child(
+            row()
+                .w_full()
+                .h(0.0)
+                .grow(1.0)
+                .gap(0.0)
+                .child(rail)
+                .child(context)
+                .child(page)
+                .child(chat),
+        )
 }
 
 fn redirect_log() {

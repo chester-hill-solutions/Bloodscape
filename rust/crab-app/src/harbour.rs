@@ -35,6 +35,10 @@ pub struct Palette {
     pub rail: Color,
     pub sidebar: Color,
     pub page: Color,
+    /// Two dark washes behind the chrome so thin translucent columns read as
+    /// glass. Page content stays opaque, so the wash never shows through a page.
+    pub wall_top: Color,
+    pub wall_bottom: Color,
     pub control: Color,
     pub selected: Color,
     pub line: Color,
@@ -54,6 +58,8 @@ pub struct Palette {
 pub fn palette() -> Palette {
     Palette {
         rail: rune::color::hex("#17191e").expect("valid Harbour color"),
+        wall_top: rune::color::hex("#2a2340").expect("valid Harbour color"),
+        wall_bottom: rune::color::hex("#14373a").expect("valid Harbour color"),
         sidebar: rune::color::hex("#1b1d22").expect("valid Harbour color"),
         page: rune::color::hex("#202228").expect("valid Harbour color"),
         control: rune::color::hex("#262930").expect("valid Harbour color"),
@@ -86,10 +92,10 @@ pub fn kit() -> &'static rune_kit::Kit {
         let p = palette();
         let mut k = rune_kit::Kit::neutral(true);
         k.c.page = p.page;
-        k.c.bg_base = p.sidebar;
+        k.c.bg_base = p.sidebar.alpha(0.62);
         k.c.bg_deep = p.rail;
         k.c.layer_01 = p.sidebar;
-        k.c.layer_02 = p.control;
+        k.c.layer_02 = p.control.alpha(0.58);
         k.c.layer_03 = p.selected;
         k.c.layer_04 = p.hover;
         k.c.bg_button_neutral = p.control;
@@ -108,7 +114,7 @@ pub fn kit() -> &'static rune_kit::Kit {
         k.c.icon_inverse = p.page;
         k.c.icon_contrast = rune::Color::WHITE;
         k.c.icon_accent = p.focus;
-        k.c.border_muted = p.line;
+        k.c.border_muted = rune::Color::WHITE.alpha(0.10);
         k.c.border_base = p.line;
         k.c.border_strong = p.line;
         k.c.border_focus = p.focus;
@@ -134,6 +140,14 @@ pub fn kit() -> &'static rune_kit::Kit {
         k.c.text_invert_strong = p.page;
         k.c.icon_weaker = p.secondary;
         k.c.std_border = p.line;
+        // Gumdrop chrome: controls 10, cards 14, sheets 18 (was 2/4/6/8/10).
+        k.radius = Radius {
+            xs: 3.0,
+            sm: 6.0,
+            md: 10.0,
+            lg: 14.0,
+            xl: 18.0,
+        };
         k.c.std_icon = p.secondary;
         k.c.std_icon_invert = p.page;
         k.c.std_icon_strong = p.text;
