@@ -62,9 +62,9 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 1. **Container qualification:** build and run the image on a Linux VM; verify non-root
    Chromium, fonts, `/data` socket access, SIGTERM shutdown and a restart.
-2. **Verb completion:** frame-scoped reads, downloads/uploads and a non-blocking wait
-   state machine for multi-client use. The action and top-document perception verbs are
-   landed; keep them aligned with the desktop refusal codes.
+2. **Verb completion:** frame-scoped reads and downloads/uploads. The action and
+   top-document perception verbs are landed, and waits are non-blocking for multi-client
+   use; keep them aligned with the desktop refusal codes.
 3. **Transport:** an authenticated TCP/loopback listener for clients that cannot mount
    the Unix socket. No unauthenticated remote endpoint.
 4. **Resource bounds:** per-tab memory/page caps, screenshot byte caps, idle tab

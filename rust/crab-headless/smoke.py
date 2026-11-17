@@ -12,6 +12,7 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -138,6 +139,28 @@ def main():
                     assert len(handles["elements"]) == 1, handles
                     return handles["elements"][0]["handle"]
 
+                # A long wait on one client must not stall another client.
+                slow_result = {}
+
+                def slow_wait():
+                    slow = Client(discovery, "headless slow wait")
+                    try:
+                        slow.success("wait_for_selector", {
+                            "tab_id": tab, "selector": "#never", "timeout_ms": 2000
+                        })
+                        slow_result["done"] = True
+                    finally:
+                        slow.close()
+
+                thread = threading.Thread(target=slow_wait)
+                thread.start()
+                time.sleep(0.2)
+                started = time.monotonic()
+                client.success("get_active_context")
+                assert time.monotonic() - started < 1.0, "a wait blocked another client"
+                thread.join()
+                assert slow_result.get("done") is True
+
                 field = handle("#field")
                 _, filled = client.success("fill", {
                     "tab_id": tab, "handle": field, "text": "café 日本", "diff": "none"
@@ -208,7 +231,8 @@ def main():
                               "interaction": ["fill", "press_key", "click", "click_at",
                                               "select_option", "scroll", "scroll_into_view"],
                               "perception": ["dom_outline", "console", "wait_for_selector",
-                                             "wait_for_content_quiet", "close_tab"]}))
+                                             "wait_for_content_quiet", "close_tab"],
+                              "concurrency": "nonblocking wait" }))
         finally:
             process.terminate()
             try:

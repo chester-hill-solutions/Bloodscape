@@ -54,6 +54,22 @@ const TOOLS: &[&str] = &[
     "close_tab",
 ];
 
+#[derive(Clone)]
+enum WaitKind {
+    Navigation,
+    Selector(String),
+    ContentQuiet { quiet: Duration },
+}
+
+#[derive(Clone)]
+struct WaitState {
+    item: SidebarItemID,
+    kind: WaitKind,
+    deadline: Instant,
+    last: u64,
+    stable_since: Instant,
+}
+
 struct TabState {
     session: String,
     target: String,
@@ -73,6 +89,8 @@ pub struct HeadlessProvider {
     next_id: u64,
     document_version: u64,
     console: BTreeMap<String, Vec<Value>>,
+    waits: BTreeMap<u64, WaitState>,
+    next_wait: u64,
 }
 
 impl HeadlessProvider {
@@ -118,6 +136,8 @@ impl HeadlessProvider {
             next_id: 2,
             document_version: 1,
             console: BTreeMap::new(),
+            waits: BTreeMap::new(),
+            next_wait: 1,
         };
         provider.attach_new_target(FIRST_ITEM.to_owned(), url)?;
         Ok(provider)
@@ -352,6 +372,9 @@ impl BrowserProvider for HeadlessProvider {
 
     fn begin(&mut self, call: &ProviderCall) -> ProviderStart {
         self.collect_events();
+        if let Some(wait) = self.begin_wait(call) {
+            return wait;
+        }
         if matches!(
             call.tool.as_str(),
             "list_windows"
@@ -377,16 +400,188 @@ impl BrowserProvider for HeadlessProvider {
         ProviderStart::Complete(result)
     }
 
-    fn poll(&mut self, _: &ProviderCall, _: u64) -> Option<ProviderResult> {
-        None
+    fn poll(&mut self, call: &ProviderCall, ticket: u64) -> Option<ProviderResult> {
+        self.collect_events();
+        let state = self.waits.get(&ticket).cloned()?;
+        let (result, done) = match &state.kind {
+            WaitKind::Navigation => {
+                let ready = self
+                    .evaluate(&state.item, "document.readyState")
+                    .unwrap_or(Value::Null);
+                if ready.as_str() == Some("complete") {
+                    self.refresh_tab(&state.item);
+                    let tab = self.tabs.get(state.item.as_str());
+                    (
+                        Ok(self.tool(
+                            "wait_for_navigation",
+                            json!({
+                                "tab_id": state.item.as_str(),
+                                "url": tab.map(|tab| tab.url.clone()),
+                                "title": tab.map(|tab| tab.title.clone()),
+                                "is_loading": false,
+                                "timed_out": false,
+                            }),
+                        )),
+                        true,
+                    )
+                } else if Instant::now() >= state.deadline {
+                    self.refresh_tab(&state.item);
+                    let tab = self.tabs.get(state.item.as_str());
+                    (
+                        Ok(self.tool(
+                            "wait_for_navigation",
+                            json!({
+                                "tab_id": state.item.as_str(),
+                                "url": tab.map(|tab| tab.url.clone()),
+                                "title": tab.map(|tab| tab.title.clone()),
+                                "is_loading": true,
+                                "timed_out": true,
+                            }),
+                        )),
+                        true,
+                    )
+                } else {
+                    (Ok(self.tool("wait_for_navigation", Value::Null)), false)
+                }
+            }
+            WaitKind::Selector(selector) => {
+                let script = format!(
+                    "(() => {{ try {{ return !!document.querySelector({}); }} catch(e) {{ return 'invalid'; }} }})()",
+                    json_string(selector)
+                );
+                match self.evaluate(&state.item, &script) {
+                    Ok(value) if value.as_bool() == Some(true) => (
+                        Ok(self.tool(
+                            "wait_for_selector",
+                            json!({"tab_id": state.item.as_str(), "selector": selector, "found": true, "timed_out": false}),
+                        )),
+                        true,
+                    ),
+                    Ok(value) if value.as_str() == Some("invalid") => (
+                        Err(ProviderError::new(
+                            "invalid_selector",
+                            "The CSS selector is invalid.",
+                        )),
+                        true,
+                    ),
+                    Err(error) => (
+                        Err(ProviderError::new("state_unavailable", error)),
+                        true,
+                    ),
+                    _ => {
+                        if Instant::now() >= state.deadline {
+                            (
+                                Ok(self.tool(
+                                    "wait_for_selector",
+                                    json!({"tab_id": state.item.as_str(), "selector": selector, "found": false, "timed_out": true}),
+                                )),
+                                true,
+                            )
+                        } else {
+                            (Ok(self.tool("wait_for_selector", Value::Null)), false)
+                        }
+                    }
+                }
+            }
+            WaitKind::ContentQuiet { quiet } => {
+                let script = "(() => ((document.body && document.body.innerText) || '').length)()";
+                let length = self
+                    .evaluate(&state.item, script)
+                    .ok()
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
+                if length != state.last {
+                    let mut next = state.clone();
+                    next.last = length;
+                    next.stable_since = Instant::now();
+                    self.waits.insert(ticket, next);
+                    (Ok(self.tool("wait_for_content_quiet", Value::Null)), false)
+                } else if state.stable_since.elapsed() >= *quiet {
+                    (
+                        Ok(self.tool(
+                            "wait_for_content_quiet",
+                            json!({"tab_id": state.item.as_str(), "text_length": length, "settled": true, "timed_out": false}),
+                        )),
+                        true,
+                    )
+                } else if Instant::now() >= state.deadline {
+                    (
+                        Ok(self.tool(
+                            "wait_for_content_quiet",
+                            json!({"tab_id": state.item.as_str(), "text_length": length, "settled": false, "timed_out": true}),
+                        )),
+                        true,
+                    )
+                } else {
+                    (Ok(self.tool("wait_for_content_quiet", Value::Null)), false)
+                }
+            }
+        };
+        if done {
+            self.waits.remove(&ticket);
+            let _ = call;
+            Some(result)
+        } else {
+            None
+        }
     }
 
-    fn cancel(&mut self, _: u64) {}
+    fn cancel(&mut self, ticket: u64) {
+        self.waits.remove(&ticket);
+    }
 
     fn disconnected(&mut self, _: &str) {}
 }
 
 impl HeadlessProvider {
+    fn begin_wait(&mut self, call: &ProviderCall) -> Option<ProviderStart> {
+        let kind = match call.tool.as_str() {
+            "wait_for_navigation" => WaitKind::Navigation,
+            "wait_for_selector" => {
+                let Some(selector) = call.arguments.get("selector").and_then(Value::as_str) else {
+                    return Some(ProviderStart::Complete(Err(ProviderError::new(
+                        "missing",
+                        "selector is required",
+                    ))));
+                };
+                WaitKind::Selector(selector.to_owned())
+            }
+            "wait_for_content_quiet" => WaitKind::ContentQuiet {
+                quiet: Duration::from_millis(
+                    call.arguments
+                        .get("quiet_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(500)
+                        .clamp(1, 10_000),
+                ),
+            },
+            _ => return None,
+        };
+        let item = match self.tab_item(call) {
+            Ok(item) => item,
+            Err(error) => return Some(ProviderStart::Complete(Err(error))),
+        };
+        let timeout = call
+            .arguments
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(1, 120_000);
+        let ticket = self.next_wait;
+        self.next_wait += 1;
+        self.waits.insert(
+            ticket,
+            WaitState {
+                item,
+                kind,
+                deadline: Instant::now() + Duration::from_millis(timeout),
+                last: u64::MAX,
+                stable_since: Instant::now(),
+            },
+        );
+        Some(ProviderStart::Pending(ticket))
+    }
+
     fn grant(&self, call: &ProviderCall) -> SessionGrant {
         call.grant.clone()
     }

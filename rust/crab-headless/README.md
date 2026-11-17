@@ -52,7 +52,7 @@ users. A future TCP transport must add authentication before it is published.
   to answer them.
 - `screenshot` supports viewport and full-page capture and a long-edge
   downscale; CSS sizes are reported for click coordinates.
-- No frame-scoped reads, panes, profiles UI or downloads yet. Waits block the single
-  service thread; multi-client concurrency needs a non-blocking wait state machine.
+- No frame-scoped reads, panes, profiles UI or downloads yet. Waits are non-blocking,
+  so a long wait on one client does not stall another.
 - Linux/Chromium is a separate headless backend from the desktop CEF product;
   the wire contract, policy and audit are shared, feature parity is not claimed.
