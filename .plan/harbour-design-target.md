@@ -4,9 +4,40 @@
 
 **Approved:** 2026-11-11, by the user: “This is our goal, put it in the plans.”\
 **Status:** approved design direction; the Harbour shell is implemented on
-`feat/harbour-har1` (rail, context sidebar, chat/agent panel, settings, profiles),
-with space/folder organization and adaptive layouts still open.\
+`main` (rail, context sidebar, chat/agent panel, settings, profiles), with
+space/folder organization and adaptive layouts still open. The 2026-11-18
+glassy/saccharine direction below governs the next material pass.\
 **Implementation priority, 2026-11-14:** the user directed Rust, Rune and redesign implementation to proceed now. The [basic-browser checklist](basic-browser-validation.md) remains cutover/release acceptance, not a start prerequisite. Follow the canonical plan for the first Rune/Harbour page and technical dependencies; no gate pass is claimed.
+
+## Direction update — 2026-11-18: glassy / saccharine
+
+The user's note: the current build reads a bit too "OpenCode" (flat, matte,
+developer-tool chrome), and wants **"a bit of that glassy/saccharine look back
+into it — gumdrops and thin rubbery translucency."**
+
+This supersedes the earlier anti-gloss and small-radius guidance **for chrome
+surfaces only**. It does not reintroduce the rejected heavy bevels, oversized
+controls or glass over page content.
+
+- **Thin glass, not frosting.** Rail, context sidebar, chat header/composer,
+  settings, profile surfaces, selected-tab fills and the approval sheet use a
+  low-opacity tinted fill over a softly blurred, colour-washed backdrop: blur
+  ~14–20 pt, tint alpha ~0.55–0.75, a 1 px inner top highlight and a thin outer
+  edge. Page content stays opaque.
+- **Gumdrop geometry.** Chrome corners move to 10–12 pt for controls/rows,
+  14–16 pt for cards and composer; small status chips may be pills. Not every
+  element becomes a pill, and hit targets do not grow beyond the compact
+  desktop sizing.
+- **Rubbery feel.** Press settles with a 0.97–0.98 scale and a short spring
+  release; hover lifts ~1 pt and warms the rim. No constant animation, no
+  glossy stripe, no keycap pedestal.
+- **Saccharine accents.** Coral, peach, mint and blueberry appear as small
+  gradient/tint moments on selection, primary actions and status chips. Blue
+  remains the primary action/selection identity. Colour is not spread across
+  body text or the page.
+- **Readability first.** Body and small labels keep 4.5:1 contrast on glass;
+  reduce-transparency and reduce-motion preferences flatten blur and motion.
+  Light mode gets the same material with lighter tints.
 
 ## Reference and authority
 
@@ -48,12 +79,12 @@ Reference column widths are approximately **44 / 154 / flexible / 296 px**. They
 
 | Element | Approved direction |
 |---|---|
-| Overall | Neutral, compact desktop chrome with blue selection and action accents; dark mode is the approved reference. Retain support for light mode and accessibility preferences. |
-| Surfaces | Charcoal/graphite in dark mode; neutral surfaces in light mode. Subtle material separation and edge highlights; content stays readable and website styling remains the website's. |
+| Overall | Compact desktop chrome with a glassy/saccharine material: soft tinted translucency, gumdrop corners and rubbery press, with blue selection/action accents. Dark mode is the reference; light mode and accessibility preferences are retained. |
+| Surfaces | Thin tinted glass over a colour-washed, softly blurred backdrop on chrome; page content stays opaque. Charcoal/graphite base in dark mode, lighter tints in light mode. Content readability and website styling are not compromised. |
 | Blue | Clearly visible on the active rail item, selected tab and primary send/action control. Blue remains part of the identity; the rejected treatment was excessive bevel/shine and bulk, not the existence of blue. |
-| Corners | Around 4–5 px for controls/selected rows, 6 px for the composer and 8 px for the outer mock window. Avoid large pill-shaped controls and oversized rounded panel frames. |
+| Corners | Gumdrop chrome: 10–12 px for controls/rows, 14–16 px for cards and composer; pills only for small status chips. Avoid oversized pill controls and thick bevelled frames. |
 | Spacing | Tight, consistent desktop spacing. Reference headers are about 42 px; compact navigation rows about 29–30 px; gaps mostly 4–12 px. Preserve readable type, keyboard access and adequate pointer/touch targets. |
-| Buttons | Tactile through a complete thin outline, restrained top highlight, subtle neutral gradient and roughly 1 px raised edge. Pressing visibly settles the button with an inset/edge change; no thick keycap pedestal, harsh glossy stripe or exaggerated bounce. |
+| Buttons | Glassy and rubbery: low-opacity tinted fill, thin inner highlight/outer edge, short spring on press (0.97–0.98 scale). No thick keycap pedestal, harsh glossy stripe or exaggerated bounce. |
 | Typography | Quiet system sans-serif, small stable author/status labels, clear content hierarchy. Do not create hierarchy by adding more badges, boxes or repeated headings. |
 | Branding | Small existing Crab mark in the rail, with room above for native window controls. Keep branding restrained. |
 | Status | Visible words such as Connected, Paused and Needs you, in one relevant home. Color may support the label. |

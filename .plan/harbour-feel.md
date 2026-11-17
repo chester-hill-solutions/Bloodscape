@@ -43,6 +43,32 @@ into rules so a change can be judged rather than argued about.
 - Materials: charcoal/graphite surfaces with a clear step between rail, sidebar,
   page chrome and chat. Separation by tone and a 1 px line, not by shadow stacks.
 
+## Glassy / saccharine (2026-11-18)
+
+The user wants some of the earlier glassy/saccharine character back; the current
+build reads too flat and "OpenCode". This supersedes the no-gloss/small-radius
+guidance for chrome, without returning to heavy Neo-Aqua bevels or oversized
+controls.
+
+- **Thin rubbery translucency.** Chrome surfaces are low-opacity tinted glass
+  over a colour-washed, blurred backdrop: blur 14–20, tint alpha 0.55–0.75, a
+  1 px inner top highlight and a thin outer edge. Page content and body text
+  stay opaque.
+- **Gumdrops.** Controls/rows 10–12 pt radius, cards/composer 14–16 pt; pills
+  only for small status chips. Keep the 42/154/296 column rhythm and compact
+  row heights.
+- **Rubbery press.** 0.97–0.98 scale with a short spring release; hover lifts
+  ~1 pt and warms the rim. No constant animation, no glossy stripe, no keycap
+  pedestal.
+- **Saccharine accents.** Coral/peach/mint/blueberry as small tint/gradient
+  moments on selection, primary action and status chips; blue remains the
+  primary identity. No rainbow wash across body text.
+- **Accessibility.** 4.5:1 text contrast on glass; reduce-transparency removes
+  blur and raises tint opacity; reduce-motion removes spring/lift. Light mode
+  gets the same material with lighter tints.
+- **Scope.** Rail, context sidebar, chat header/composer, settings, profiles,
+  selected tabs, approval sheet and cards. Not the rendered page.
+
 ## How a change is judged
 
 1. Screenshot the built page at 1280 × 860 in dark mode, the same view as the
