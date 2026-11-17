@@ -1808,6 +1808,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolving_an_expired_approval_drops_it_and_explains_why() {
+        let mut state = initial_state();
+        state.approvals.push(crab_agent::endpoint::ApprovalRequest {
+            id: 7,
+            tool: "click".into(),
+            capability: "act:page".into(),
+            origin: Some("https://bank.example".into()),
+            title: None,
+            reason: "Sensitive site.".into(),
+            created_at: "2026-11-18T00:00:00Z".into(),
+            expires_in_seconds: 120,
+        });
+        approvals::resolve(&mut state, crab_agent::endpoint::ApprovalDecision::Deny);
+        assert!(state.approvals.is_empty());
+        assert!(state.notice.contains("expired"), "{}", state.notice);
+    }
+
+    #[test]
     fn agent_pause_and_resume_republish_the_same_endpoint() {
         let mut state = initial_state();
         profiles::configure_product(&mut state, false, true).unwrap();
