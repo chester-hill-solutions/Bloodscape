@@ -151,6 +151,12 @@ first port slice is now in `crab-state`:
   `WorkspaceDocument::toggle_pane_orientation` stores it and `Rotate panes` in the
   sidebar footer applies it to the active pane.
 
+- **Divider drag** — `PaneSplitGeometry::fraction_from_start` clamps a drag to
+  both panes' minimums and refuses a move under half a point, and
+  `PaneLayout::resizing` / `WorkspaceDocument::resize_pane_split` write it. The
+  shell draws each split as a 6 pt draggable strip with the resize cursor and
+  applies the fraction live. Live feedback updates the workspace as the pointer
+  moves; per-gesture undo (the Swift contract) is not ported yet.
+
 Still open for Rust parity, in order: drop placement (move a tab beside another),
-divider dragging, equalize, pane focus by clicking a page, and the packaged
-checks PW6 covers.
+equalize, pane focus by clicking a page, and the packaged checks PW6 covers.

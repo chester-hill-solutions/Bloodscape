@@ -1303,6 +1303,30 @@ fn setup(state: &mut State, waker: rune::Waker) {
     state.grab = Some(rune::ImageCache::new(waker).load(components::GRAB_PNG));
 }
 
+/// The split with `split_id` for the active space, plus the fraction it holds now.
+fn pane_split(state: &State, split_id: &str) -> Option<(f64, crab_state::PaneSplitGeometry)> {
+    let layout = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+        .and_then(|space| space.effective_pane_layout())?;
+    let geometry = crab_state::PaneGeometry::new(
+        &layout,
+        (state.pane_area.0 as f64, state.pane_area.1 as f64),
+    );
+    let split = geometry
+        .splits
+        .into_iter()
+        .find(|split| split.id == split_id)?;
+    let fraction = if split.span > 0.0 {
+        split.leading_length / split.span
+    } else {
+        0.5
+    };
+    Some((fraction, split))
+}
+
 fn pane_count(state: &State) -> usize {
     state
         .document
@@ -1454,6 +1478,52 @@ fn pane_area(state: &State) -> El {
                 )
                 .child(pane_header(state, &item, focused))
                 .child(page_surface::pane_slot(item, focused)),
+        );
+    }
+    for split in &geometry.splits {
+        let id = split.id.clone();
+        let horizontal = split.arrangement == crab_state::PaneArrangement::Row;
+        canvas = canvas.child(
+            el().absolute(split.frame.x as f32, split.frame.y as f32)
+                .w(split.frame.width as f32)
+                .h(split.frame.height as f32)
+                .fill(harbour::palette().line)
+                .hit()
+                .cursor(if horizontal {
+                    rune::Cursor::ResizeColumn
+                } else {
+                    rune::Cursor::ResizeRow
+                })
+                .on_drag(
+                    move |state: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
+                        let Some((start, split)) = pane_split(state, &id) else {
+                            return;
+                        };
+                        match drag.phase {
+                            rune::Phase::Down => drag.data = start as f32,
+                            rune::Phase::Move => {
+                                let translation = if horizontal {
+                                    drag.dx as f64
+                                } else {
+                                    drag.dy as f64
+                                };
+                                let Some(fraction) =
+                                    split.fraction_from_start(drag.data as f64, translation)
+                                else {
+                                    return;
+                                };
+                                if state
+                                    .document
+                                    .resize_pane_split(&state.window, &state.space, &id, fraction)
+                                    .is_ok()
+                                {
+                                    tx.wake_after(Duration::from_millis(1));
+                                }
+                            }
+                            rune::Phase::Up => {}
+                        }
+                    },
+                ),
         );
     }
     canvas

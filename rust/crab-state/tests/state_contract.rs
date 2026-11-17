@@ -578,3 +578,51 @@ fn a_single_pane_has_nothing_to_rotate() {
         .toggle_pane_orientation(&window, &space_id, &remaining)
         .is_err());
 }
+
+#[test]
+fn a_divider_drag_writes_the_split_fraction() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = document.workspace().windows[0].id.clone();
+    let space = document.workspace().windows[0].spaces[0].id.clone();
+    let layout = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("layout");
+    let split = match &layout {
+        crab_state::PaneLayout::Split { id, .. } => id.clone(),
+        _ => panic!("the fixture space is a split"),
+    };
+
+    document
+        .resize_pane_split(&window, &space, &split, 0.7)
+        .expect("resized");
+
+    let after = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("layout");
+    let crab_state::PaneLayout::Split { fraction, .. } = after else {
+        panic!("still a split");
+    };
+    assert!((fraction - 0.7).abs() < 1e-9, "got {fraction}");
+}
+
+#[test]
+fn a_divider_drag_outside_the_bounds_is_refused() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = document.workspace().windows[0].id.clone();
+    let space = document.workspace().windows[0].spaces[0].id.clone();
+    let layout = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("layout");
+    let split = match &layout {
+        crab_state::PaneLayout::Split { id, .. } => id.clone(),
+        _ => panic!("the fixture space is a split"),
+    };
+    for fraction in [0.0, 1.0, -0.2, 1.4] {
+        assert!(document
+            .resize_pane_split(&window, &space, &split, fraction)
+            .is_err());
+    }
+    assert!(document
+        .resize_pane_split(&window, &space, "no-such-split", 0.4)
+        .is_err());
+}

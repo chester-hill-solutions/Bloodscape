@@ -331,6 +331,58 @@ impl PaneLayout {
         }
     }
 
+    /// Change one split's fraction, leaving every other split alone.
+    pub fn resizing(&self, split_id: &str, fraction: f64) -> Option<Self> {
+        if !fraction.is_finite() || fraction <= 0.0 || fraction >= 1.0 {
+            return None;
+        }
+        self.resize_containing(split_id, fraction)
+            .filter(PaneLayout::is_valid)
+    }
+
+    fn resize_containing(&self, split_id: &str, fraction: f64) -> Option<Self> {
+        match self {
+            Self::Pane { .. } => None,
+            Self::Split {
+                id,
+                arrangement,
+                fraction: previous,
+                first,
+                second,
+            } => {
+                if id == split_id {
+                    if (previous - fraction).abs() <= 0.000_001 {
+                        return None;
+                    }
+                    return Some(Self::Split {
+                        id: id.clone(),
+                        arrangement: *arrangement,
+                        fraction,
+                        first: first.clone(),
+                        second: second.clone(),
+                    });
+                }
+                if let Some(changed) = first.resize_containing(split_id, fraction) {
+                    return Some(Self::Split {
+                        id: id.clone(),
+                        arrangement: *arrangement,
+                        fraction: *previous,
+                        first: Box::new(changed),
+                        second: second.clone(),
+                    });
+                }
+                let changed = second.resize_containing(split_id, fraction)?;
+                Some(Self::Split {
+                    id: id.clone(),
+                    arrangement: *arrangement,
+                    fraction: *previous,
+                    first: first.clone(),
+                    second: Box::new(changed),
+                })
+            }
+        }
+    }
+
     /// The tree without `pane`, or `None` when nothing would be left.
     pub fn removing(&self, pane: &PaneID) -> Option<Self> {
         let keep: BTreeSet<&PaneID> = self
@@ -418,6 +470,30 @@ pub struct PaneGeometry {
     pub height: f64,
     pub frames: BTreeMap<PaneID, PaneFrame>,
     pub splits: Vec<PaneSplitGeometry>,
+}
+
+impl PaneSplitGeometry {
+    /// The fraction after dragging the divider by `translation` points along its axis.
+    ///
+    /// Clamped to both panes' minimums, and `None` when that clamp leaves the
+    /// divider within half a point of where it was: a drag that cannot move
+    /// anything must not rewrite the stored ratio.
+    pub fn fraction_after(&self, translation: f64) -> Option<f64> {
+        self.fraction_from_start(self.leading_length / self.span, translation)
+    }
+
+    /// The same clamp, but from the fraction the gesture started at, so a live
+    /// drag does not compound against the value it just wrote.
+    pub fn fraction_from_start(&self, start_fraction: f64, translation: f64) -> Option<f64> {
+        if !(self.span > 0.0) || !translation.is_finite() || !start_fraction.is_finite() {
+            return None;
+        }
+        let leading = (start_fraction * self.span + translation)
+            .max(self.minimum_leading)
+            .min(self.span - self.minimum_trailing);
+        let moved = (leading / self.span).clamp(0.000_001, 0.999_999);
+        ((moved - start_fraction).abs() * self.span > 0.5).then_some(moved)
+    }
 }
 
 impl PaneGeometry {
@@ -743,6 +819,38 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn dragging_a_divider_moves_the_fraction_and_respects_minimums() {
+        let layout = PaneLayout::split(
+            "s",
+            PaneArrangement::Row,
+            0.5,
+            PaneLayout::leaf(PaneID::new("a")),
+            PaneLayout::leaf(PaneID::new("b")),
+        );
+        let geometry = PaneGeometry::new(&layout, (1_000.0, 600.0));
+        let divider = &geometry.splits[0];
+        let moved = divider.fraction_after(100.0).expect("moved");
+        assert!(
+            (moved - (497.0 + 100.0) / 994.0).abs() < 1e-9,
+            "got {moved}"
+        );
+        // A sub-half-point drag changes nothing, so the stored ratio stays.
+        assert_eq!(divider.fraction_after(0.2), None);
+        // Dragging past the trailing minimum clamps instead of collapsing it.
+        let clamped = divider.fraction_after(10_000.0).expect("clamped");
+        assert!((clamped * 994.0 - (994.0 - MINIMUM_PANE_LENGTH)).abs() < 0.01);
+        let resized = layout.resizing("s", moved).expect("resized");
+        assert!(resized.is_valid());
+        assert_eq!(layout.resizing("missing", 0.4), None);
+        assert_eq!(
+            layout.resizing("s", 0.5),
+            None,
+            "an unchanged ratio is not an edit"
+        );
+        assert_eq!(layout.resizing("s", 1.0), None);
     }
 
     #[test]

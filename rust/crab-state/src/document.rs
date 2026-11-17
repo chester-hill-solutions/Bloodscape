@@ -393,6 +393,39 @@ impl WorkspaceDocument {
         Ok(())
     }
 
+    /// Set one split's fraction after a divider drag.
+    pub fn resize_pane_split(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        split_id: &str,
+        fraction: f64,
+    ) -> Result<(), SelectionError> {
+        let layout = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.space(space_id))
+            .and_then(|space| space.effective_pane_layout())
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        let resized = layout
+            .resizing(split_id, fraction)
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        if let Some(space) = self
+            .envelope
+            .document
+            .windows
+            .iter_mut()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.spaces.iter_mut().find(|space| &space.id == space_id))
+        {
+            space.pane_layout = Some(resized);
+        }
+        Ok(())
+    }
+
     /// Rotate the group that directly contains `pane` onto the other axis.
     pub fn toggle_pane_orientation(
         &mut self,
