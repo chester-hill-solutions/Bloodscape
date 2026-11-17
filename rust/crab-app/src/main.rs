@@ -1789,6 +1789,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agent_pause_and_resume_republish_the_same_endpoint() {
+        let mut state = initial_state();
+        profiles::configure_product(&mut state, false, true).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "crab-agentux-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        agent::configure(&mut state, &root, config::AgentMode::ReadOnly).unwrap();
+        assert!(root.join("rust-agent-read.json").exists());
+        agent::pause(&mut state);
+        assert!(state.agent.is_none());
+        assert!(!root.join("rust-agent-read.json").exists());
+        agent::resume(&mut state);
+        assert!(state.agent.is_some());
+        assert!(root.join("rust-agent-read.json").exists());
+        agent::stop(&mut state);
+        assert!(!root.join("rust-agent-read.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn closed_tab_is_removed_from_its_actual_profile_space() {
         let mut state = initial_state();
         let mut tx = Tx::default();
