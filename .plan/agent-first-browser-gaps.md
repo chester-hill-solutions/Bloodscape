@@ -8,10 +8,13 @@ their text. The agent's own tab did every request.
 
 Raw evidence: `.cache/crab-rust/research/manifest.json` and `<slug>.txt` (local, git-ignored).
 
-**Status 2026-11-17.** R5.1 interaction is repaired and accepted (72 requests / 10 checks), and the
+**Status 2026-11-18.** R5.1 interaction is repaired and accepted (72 requests / 10 checks), and the
 branch is merged into the Harbour UI branch. `get_dom_outline` now runs through the interaction
-journey (75 requests / 11 checks); `screenshot` still has no Rust capture seam. The next product gap
-is the agent-mode surface, not more transport work.
+journey (75 requests / 11 checks). The action surface is complete for the catalogue's
+`scroll`, `select_option` and `press_key` (96 requests / 14 checks), so the journey now exposes 18
+executable tools under the explicit interaction grant. `screenshot` and `scroll_into_view` still
+have no Rust execution seam. The next product gap is the agent-mode surface, not more transport
+work.
 
 This memo deliberately covers only the **product-level agent-first browser** ground. Evidence verbs,
 value provenance, protocol currency, WebMCP/`llms.txt`, the tool-catalogue token budget and the eval
@@ -74,8 +77,9 @@ Live, from the app's own capability report:
 The catalogue advertises 70+ tools, but the grant decides. A live call to `get_page_text` without
 `read:page` was refused with *"an approval granted after the fact is not an authorization"*, and
 `open_tab`/`navigate` without `act:tabs(own)` were refused the same way. The journey grant gains page
-read and own-tab navigation; it does **not** gain click, type, fill, scroll, screenshots, handles or
-memory.
+read and own-tab navigation in that 2026-11-16 run; the interaction preview now adds click, fill,
+press_key, select_option, scroll, element handles and a DOM outline. Screenshots and memory remain
+outside it.
 
 That is a strong boundary model. It is also a narrow product surface next to what the leaders ship.
 
@@ -85,7 +89,7 @@ Severity: **P0** blocks an agent-first product; **P1** blocks parity; **P2** is 
 
 | # | Gap | Leaders | CrabScape today | Sev |
 |---|---|---|---|---|
-| 1 | **Interaction + perception** — click/type/fill/scroll/select; accessibility snapshot, handles, screenshot | Atlas opens tabs and clicks; Browser Use drives CDP; Playwright uses accessibility snapshots; Stagehand Act/Observe | Journey only opens, navigates, waits and reads text. R5.1 interaction is parked on `feat/rust-agent-interaction`; screenshot/handles are catalogue-only | **P0** |
+| 1 | **Interaction + perception** — click/type/fill/scroll/select; accessibility snapshot, handles, screenshot | Atlas opens tabs and clicks; Browser Use drives CDP; Playwright uses accessibility snapshots; Stagehand Act/Observe | Interaction now covers click, fill, press_key, select_option, scroll, element handles and a top-document DOM outline. Screenshot, `scroll_into_view` and frame-scoped reads remain catalogue-only | **P0 (narrowed)** |
 | 2 | **Agent-mode UX** — a task/conversation thread, explicit approval before acting, pause/stop, sensitive-site gate, logged-out mode | Atlas asks before opening tabs and clicking, pauses on financial sites, offers logged-out mode; Edge sidepane; Dia/Comet assistant surfaces | Chat column is a draft + Send with an empty-state; `ask_user`/`request_permission` exist in the catalogue but not in the journey provider | **P0** |
 | 3 | **Memory / context** — remembered pages and cross-source context | Atlas browser memories; Edge memory; Dia across GSuite/Teams/Slack/Notion/tabs | History, bookmarks and downloads are stored per profile, but no journey tool exposes them and there is no memory | **P0/P1** |
 | 4 | **Tasks, background and parallel work** — queue, background runs, multiple agents, cloud browsers | Atlas agent mode; Browser Use Cloud; Browserbase sessions; Stagehand evals | One owned-tab connection; background tab yes, task queue/parallel agents/cloud no | **P1** |
