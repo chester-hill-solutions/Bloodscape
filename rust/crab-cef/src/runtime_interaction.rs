@@ -12,6 +12,7 @@ use crate::page_interaction as api;
 use crate::runtime::{BrowserId, CefError, PageActionRefusal, RuntimeCore, RuntimeShared};
 
 static NEXT_HANDLES_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DOM_OUTLINE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DEVTOOLS_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -28,6 +29,22 @@ struct HandlesState {
     pending: HashMap<String, PendingHandles>,
     ids: HashMap<api::ElementHandlesRequestId, String>,
     results: HashMap<api::ElementHandlesRequestId, Result<api::ElementHandlesResult, CefError>>,
+}
+
+struct PendingDomOutline {
+    id: api::DomOutlineRequestId,
+    request: api::DomOutlineRequest,
+    nonce: String,
+    start_url: String,
+    start_frame_identifier: String,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct DomOutlinesState {
+    pending: HashMap<String, PendingDomOutline>,
+    ids: HashMap<api::DomOutlineRequestId, String>,
+    results: HashMap<api::DomOutlineRequestId, Result<api::DomOutlineResult, CefError>>,
 }
 
 #[derive(Clone)]
@@ -93,6 +110,7 @@ struct InteractionObserver {
 
 pub(super) struct InteractionShared {
     handles: Mutex<HandlesState>,
+    dom_outlines: Mutex<DomOutlinesState>,
     actions: Mutex<ActionsState>,
     devtools_results: Mutex<HashMap<(BrowserId, i32), bool>>,
     registrations: Mutex<HashMap<BrowserId, Registration>>,
@@ -106,6 +124,7 @@ impl Default for InteractionShared {
     fn default() -> Self {
         Self {
             handles: Mutex::new(HandlesState::default()),
+            dom_outlines: Mutex::new(DomOutlinesState::default()),
             actions: Mutex::new(ActionsState::default()),
             devtools_results: Mutex::new(HashMap::new()),
             registrations: Mutex::new(HashMap::new()),
@@ -220,6 +239,115 @@ pub(super) fn begin_handles(
             id,
             &format!(
                 "{:x}-{:x}-{:x}",
+                std::process::id(),
+                request.browser.0,
+                id.0
+            ),
+            CefError::BrowserCreationFailed,
+        );
+        return Err(CefError::BrowserCreationFailed);
+    };
+    unsafe { execute(frame.as_ptr(), &mut script_raw, &mut source_raw, 1) };
+    core.shared.schedule_work(0);
+    Ok(id)
+}
+
+pub(super) fn begin_dom_outline(
+    core: &mut RuntimeCore,
+    request: api::DomOutlineRequest,
+) -> Result<api::DomOutlineRequestId, CefError> {
+    if !api::validate_dom_outline_request(&request) {
+        return Err(CefError::Native(
+            "DOM outline request is outside its bounds".into(),
+        ));
+    }
+    let browser = core
+        .browsers
+        .get(&request.browser)
+        .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let snapshot = core
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&request.browser)
+        .cloned()
+        .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let id = api::DomOutlineRequestId(NEXT_DOM_OUTLINE_ID.fetch_add(1, Ordering::Relaxed));
+    validate_browser(
+        core,
+        request.browser,
+        request.expected_document_version,
+        &snapshot,
+    )
+    .map_err(|refusal| match refusal {
+        BrowserRefusal::Closed => CefError::UnknownBrowser(request.browser),
+        BrowserRefusal::Loading => CefError::PageBrowserLoading(request.browser),
+        BrowserRefusal::Closing => CefError::PageBrowserClosing(request.browser),
+        BrowserRefusal::DocumentChanged => {
+            CefError::Native("page document changed before DOM outline read".into())
+        }
+    })?;
+    let get_frame = browser
+        .cef_browser
+        .as_ref()
+        .get_main_frame
+        .ok_or(CefError::BrowserCreationFailed)?;
+    let frame = super::OwnedCef::new(unsafe { get_frame(browser.cef_browser.as_ptr()) })
+        .ok_or(CefError::BrowserCreationFailed)?;
+    let frame_ref = frame.as_ref();
+    if frame_ref
+        .is_valid
+        .is_none_or(|f| unsafe { f(frame.as_ptr()) } == 0)
+        || frame_ref
+            .is_main
+            .is_none_or(|f| unsafe { f(frame.as_ptr()) } == 0)
+    {
+        return Err(CefError::BrowserCreationFailed);
+    }
+    let (start_url, start_frame_identifier) =
+        unsafe { super::frame_identity(&core.shared, frame.as_ptr()) }
+            .ok_or(CefError::BrowserCreationFailed)?;
+    let nonce = format!(
+        "o-{:x}-{:x}-{:x}",
+        std::process::id(),
+        request.browser.0,
+        id.0
+    );
+    let script = api::dom_outline_script(&nonce, request.max_nodes);
+    let mut script = super::Utf16::new(&script);
+    let mut source = super::Utf16::new("crab-cef-internal://dom-outline");
+    let mut script_raw = script.raw();
+    let mut source_raw = source.raw();
+    let pending = PendingDomOutline {
+        id,
+        deadline: Instant::now() + request.timeout,
+        request: request.clone(),
+        nonce: nonce.clone(),
+        start_url,
+        start_frame_identifier,
+    };
+    core.shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .insert(nonce.clone(), pending);
+    core.shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .ids
+        .insert(id, nonce);
+    let Some(execute) = frame_ref.execute_java_script else {
+        cancel_dom_outline_nonce(
+            &core.shared,
+            request.browser,
+            id,
+            &format!(
+                "o-{:x}-{:x}-{:x}",
                 std::process::id(),
                 request.browser.0,
                 id.0
@@ -878,6 +1006,79 @@ pub(super) fn cancel_handles(
     Err(CefError::UnknownElementHandlesRequest(id))
 }
 
+pub(super) fn poll_dom_outline(
+    shared: &RuntimeShared,
+    id: api::DomOutlineRequestId,
+) -> Result<Option<api::DomOutlineResult>, CefError> {
+    if let Some(result) = shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .results
+        .remove(&id)
+    {
+        return result.map(Some);
+    }
+    if shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .ids
+        .contains_key(&id)
+    {
+        return Ok(None);
+    }
+    Err(CefError::Native("unknown DOM outline request".into()))
+}
+
+pub(super) fn cancel_dom_outline(
+    shared: &RuntimeShared,
+    id: api::DomOutlineRequestId,
+) -> Result<(), CefError> {
+    let nonce = shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .ids
+        .remove(&id);
+    if let Some(nonce) = nonce {
+        shared
+            .interaction
+            .dom_outlines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .remove(&nonce);
+        shared
+            .interaction
+            .dom_outlines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .results
+            .insert(
+                id,
+                Err(CefError::Native("DOM outline request was cancelled".into())),
+            );
+        shared.wake();
+        return Ok(());
+    }
+    if shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .results
+        .remove(&id)
+        .is_some()
+    {
+        return Ok(());
+    }
+    Err(CefError::Native("unknown DOM outline request".into()))
+}
+
 pub(super) fn expire(shared: &RuntimeShared, now: Instant) {
     let expired = shared
         .interaction
@@ -903,10 +1104,34 @@ pub(super) fn expire(shared: &RuntimeShared, now: Instant) {
             CefError::ElementHandlesTimedOut(id),
         );
     }
+    let expired = shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .values()
+        .filter_map(|pending| {
+            (pending.deadline <= now).then_some((
+                pending.nonce.clone(),
+                pending.request.browser,
+                pending.id,
+            ))
+        })
+        .collect::<Vec<_>>();
+    for (nonce, browser, id) in expired {
+        cancel_dom_outline_nonce(
+            shared,
+            browser,
+            id,
+            &nonce,
+            CefError::Native("DOM outline report timed out".into()),
+        );
+    }
 }
 
 pub(super) fn next_delay(shared: &RuntimeShared, now: Instant) -> Option<Duration> {
-    shared
+    let handles = shared
         .interaction
         .handles
         .lock()
@@ -914,11 +1139,21 @@ pub(super) fn next_delay(shared: &RuntimeShared, now: Instant) -> Option<Duratio
         .pending
         .values()
         .map(|pending| pending.deadline.saturating_duration_since(now))
-        .min()
+        .min();
+    let outlines = shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .values()
+        .map(|pending| pending.deadline.saturating_duration_since(now))
+        .min();
+    handles.into_iter().chain(outlines).min()
 }
 
 pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, document_changed: bool) {
-    let removed = {
+    let removed_handles = {
         let mut state = shared
             .interaction
             .handles
@@ -940,7 +1175,29 @@ pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, documen
             })
             .collect::<Vec<_>>()
     };
-    if removed.is_empty() {
+    let removed_outlines = {
+        let mut state = shared
+            .interaction
+            .dom_outlines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let keys = state
+            .pending
+            .iter()
+            .filter_map(|(nonce, pending)| {
+                (pending.request.browser == browser).then_some(nonce.clone())
+            })
+            .collect::<Vec<_>>();
+        keys.into_iter()
+            .filter_map(|nonce| {
+                state
+                    .pending
+                    .remove(&nonce)
+                    .map(|pending| (nonce, pending.id))
+            })
+            .collect::<Vec<_>>()
+    };
+    if removed_handles.is_empty() && removed_outlines.is_empty() {
         return;
     }
     let mut state = shared
@@ -948,12 +1205,28 @@ pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, documen
         .handles
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    for (nonce, id) in removed {
+    for (nonce, id) in removed_handles {
         state.ids.remove(&id);
         let error = if document_changed {
             CefError::ElementHandlesDocumentChanged(id)
         } else {
             CefError::ElementHandlesBrowserClosed(id)
+        };
+        state.results.insert(id, Err(error));
+        drop(nonce);
+    }
+    drop(state);
+    let mut state = shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (nonce, id) in removed_outlines {
+        state.ids.remove(&id);
+        let error = if document_changed {
+            CefError::Native("page document changed during DOM outline read".into())
+        } else {
+            CefError::Native("browser closed during DOM outline read".into())
         };
         state.results.insert(id, Err(error));
         drop(nonce);
@@ -968,6 +1241,84 @@ pub(super) fn on_console_message(
     browser: BrowserId,
     message_ptr: *const cef150::cef_string_t,
 ) -> bool {
+    if has_sentinel(message_ptr, api::DOM_OUTLINE_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::DOM_OUTLINE_SENTINEL) else {
+            return true;
+        };
+        let pending = shared
+            .interaction
+            .dom_outlines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .get(&nonce)
+            .filter(|pending| pending.request.browser == browser)
+            .map(|pending| {
+                (
+                    pending.id,
+                    pending.start_url.clone(),
+                    pending.start_frame_identifier.clone(),
+                    pending.request.expected_document_version,
+                    pending.request.max_nodes,
+                )
+            });
+        let Some((id, start_url, start_frame, document_version, max_nodes)) = pending else {
+            return true;
+        };
+        let Some(message) = (unsafe { message_ptr.as_ref() }) else {
+            return true;
+        };
+        if message.length > ((max_nodes * 3_200) + 4_096) {
+            finish_dom_outline(
+                shared,
+                browser,
+                id,
+                &nonce,
+                Err(CefError::Native(
+                    "DOM outline report exceeded its complete-message bound".into(),
+                )),
+            );
+            return true;
+        }
+        let current = unsafe { super::browser_main_frame_identity(shared, browser_ptr) };
+        let snapshot_version = shared
+            .snapshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&browser)
+            .map(|snapshot| snapshot.document_version);
+        if current
+            .as_ref()
+            .is_none_or(|(url, frame)| url != &start_url || frame != &start_frame)
+            || snapshot_version != Some(document_version)
+        {
+            finish_dom_outline(
+                shared,
+                browser,
+                id,
+                &nonce,
+                Err(CefError::Native(
+                    "page document changed during DOM outline read".into(),
+                )),
+            );
+            return true;
+        }
+        let text = super::utf16_from_cef(message_ptr);
+        let result = match api::parse_dom_outline_report(
+            &text,
+            &nonce,
+            max_nodes,
+            browser,
+            document_version,
+        ) {
+            Some(report) if report.url.as_deref().is_none_or(|url| url == start_url) => Ok(report),
+            _ => Err(CefError::Native(
+                "DOM outline report was malformed or changed its URL".into(),
+            )),
+        };
+        finish_dom_outline(shared, browser, id, &nonce, result);
+        return true;
+    }
     if has_sentinel(message_ptr, api::DIFF_SENTINEL) {
         let Some(nonce) = report_nonce(message_ptr, api::DIFF_SENTINEL) else {
             return true;
@@ -1142,6 +1493,73 @@ fn finish_handles(
         .unwrap_or_else(|p| p.into_inner());
     state.ids.remove(&id);
     state.results.insert(id, result);
+    drop(state);
+    shared.wake();
+}
+
+fn finish_dom_outline(
+    shared: &RuntimeShared,
+    browser: BrowserId,
+    id: api::DomOutlineRequestId,
+    nonce: &str,
+    result: Result<api::DomOutlineResult, CefError>,
+) {
+    let pending = {
+        let mut state = shared
+            .interaction
+            .dom_outlines
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state
+            .pending
+            .get(nonce)
+            .is_none_or(|pending| pending.id != id || pending.request.browser != browser)
+        {
+            return;
+        }
+        state.pending.remove(nonce)
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+    let result = if Instant::now() >= pending.deadline {
+        Err(CefError::Native("DOM outline report timed out".into()))
+    } else {
+        result
+    };
+    let mut state = shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    state.ids.remove(&id);
+    state.results.insert(id, result);
+    drop(state);
+    shared.wake();
+}
+
+fn cancel_dom_outline_nonce(
+    shared: &RuntimeShared,
+    browser: BrowserId,
+    id: api::DomOutlineRequestId,
+    nonce: &str,
+    error: CefError,
+) {
+    let mut state = shared
+        .interaction
+        .dom_outlines
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if state
+        .pending
+        .get(nonce)
+        .is_none_or(|pending| pending.id != id || pending.request.browser != browser)
+    {
+        return;
+    }
+    state.pending.remove(nonce);
+    state.ids.remove(&id);
+    state.results.insert(id, Err(error));
     drop(state);
     shared.wake();
 }
@@ -1650,6 +2068,33 @@ fn ensure_observer(
         browser.0
     );
     Ok(())
+}
+
+impl super::CefRuntime {
+    pub fn begin_dom_outline(
+        &mut self,
+        request: api::DomOutlineRequest,
+    ) -> Result<api::DomOutlineRequestId, CefError> {
+        let _main_thread = super::main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        begin_dom_outline(core, request)
+    }
+
+    pub fn poll_dom_outline(
+        &mut self,
+        id: api::DomOutlineRequestId,
+    ) -> Result<Option<api::DomOutlineResult>, CefError> {
+        let _main_thread = super::main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        expire(&core.shared, Instant::now());
+        poll_dom_outline(&core.shared, id)
+    }
+
+    pub fn cancel_dom_outline(&mut self, id: api::DomOutlineRequestId) -> Result<(), CefError> {
+        let _main_thread = super::main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        cancel_dom_outline(&core.shared, id)
+    }
 }
 
 #[cfg(test)]

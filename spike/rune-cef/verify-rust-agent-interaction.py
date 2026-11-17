@@ -56,11 +56,12 @@ def main():
         clients.append(second)
         _, caps = first.success('capabilities')
         assert caps['capabilities'] == ['act:page', 'act:tabs(own)', 'read:page', 'read:sidebar'], caps
-        assert caps['tool_count'] == 14, caps
+        assert caps['tool_count'] == 15, caps
         tools = first.call('tools/list', {})['tools']
         expected = (Path(__file__).resolve().parents[2] / 'rust/crab-protocol/tests/fixtures/tool-name-contract.txt').read_text().splitlines()
         assert sorted(t['name'] for t in tools) == sorted(expected)
-        checks.append('explicit interaction grant; 14 executable tools; unchanged 69 descriptors')
+        assert 'get_dom_outline' in {tool['name'] for tool in tools}
+        checks.append('explicit interaction grant; 15 executable tools; unchanged 69 descriptors')
         _, initial = first.success('get_active_context')
         mixed, peer = JOURNEY.verify_mixed_profiles(first, initial)
         for verb, extra in (('get_element_handles', {}), ('click', {'handle': 'eh_missing'}),
@@ -101,6 +102,25 @@ def main():
                     return
                 assert time.monotonic() < deadline, payload
                 time.sleep(0.1)
+
+        _, outline = first.success('get_dom_outline', {'tab_id': tab})
+        assert outline['title'] == 'Rust agent interaction fixture', outline
+        assert outline['url'] == origin + '/fixture', outline
+        assert outline['headings'] == [] and outline['links'] == [], outline
+        outline_nodes = outline['outline']
+        by_id = {node.get('id'): node for node in outline_nodes}
+        assert by_id['agent-field']['tag'] == 'input', by_id.get('agent-field')
+        assert by_id['agent-click']['tag'] == 'button', by_id.get('agent-click')
+        assert outline['node_count'] == len(outline_nodes), outline
+        assert isinstance(outline['viewport']['x'], (int, float))
+        assert isinstance(outline['viewport']['y'], (int, float))
+        _, short_outline = first.success('get_dom_outline', {'tab_id': tab, 'max_nodes': 5})
+        assert short_outline['node_count'] <= 5 and short_outline['is_truncated'] is True, short_outline
+        assert len(short_outline['outline']) == short_outline['node_count'], short_outline
+        first.refused(
+            'get_dom_outline', {'tab_id': tab, 'frame_id': 'fr_unsupported'}, 'unavailable'
+        )
+        checks.append('bounded top-document DOM outline, CSS viewport, and typed frame refusal')
 
         payload = elements(maximum=1)
         assert len(payload['elements']) == 1 and payload['truncated'] is True

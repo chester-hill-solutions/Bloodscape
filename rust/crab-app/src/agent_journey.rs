@@ -7,6 +7,7 @@ use crab_agent::{
     reads::{self, ReadContext},
 };
 use crab_cef::{
+    page_interaction::{DomOutlineRequest, DomOutlineRequestId},
     page_text::{PageTextRequest, PageTextRequestId, PageTextStatus},
     runtime::{
         CefError, ElementHandlesRequest, ElementHandlesRequestId, PageAction, PageActionDiff,
@@ -34,6 +35,7 @@ const TOOLS: &[&str] = &[
     "navigate",
     "wait_for_navigation",
     "get_page_text",
+    "get_dom_outline",
 ];
 const INTERACTION_TOOLS: &[&str] = &[
     "list_windows",
@@ -46,6 +48,7 @@ const INTERACTION_TOOLS: &[&str] = &[
     "navigate",
     "wait_for_navigation",
     "get_page_text",
+    "get_dom_outline",
     "get_element_handles",
     "click",
     "fill",
@@ -76,6 +79,13 @@ enum Pending {
         item: SidebarItemID,
         browser: BrowserId,
         native: PageTextRequestId,
+    },
+    DomOutline {
+        item: SidebarItemID,
+        browser: BrowserId,
+        native: DomOutlineRequestId,
+        document_version: u64,
+        url: String,
     },
     ElementHandles {
         item: SidebarItemID,
@@ -226,6 +236,9 @@ impl JourneyProvider<'_> {
         match pending {
             Pending::Text { native, .. } => {
                 let _ = runtime.cancel_page_text(*native);
+            }
+            Pending::DomOutline { native, .. } => {
+                let _ = runtime.cancel_dom_outline(*native);
             }
             Pending::ElementHandles { native, .. } => {
                 let _ = runtime.cancel_element_handles(*native);
@@ -481,6 +494,46 @@ impl JourneyProvider<'_> {
                     native,
                 }))
             }
+            JourneyRequest::DomOutline {
+                tab_id,
+                max_nodes,
+                frame_id,
+            } => {
+                if frame_id.is_some() {
+                    return Err(failed(
+                        "unavailable",
+                        "This preview reads the top document only.",
+                    ));
+                }
+                let (item, browser) = self.owned(call, &tab_id, false)?;
+                if !call.grant.capabilities.contains(&Capability::ReadPage) {
+                    return Err(failed("denied", "Missing read:page."));
+                }
+                if let Some(error) = self.blocked_dialog(browser) {
+                    return Err(error);
+                }
+                let snapshot = self.snapshot(browser)?;
+                let native = self
+                    .state
+                    .engine
+                    .borrow_mut()
+                    .as_mut()
+                    .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+                    .begin_dom_outline(DomOutlineRequest {
+                        browser,
+                        expected_document_version: snapshot.document_version,
+                        max_nodes,
+                        timeout: Duration::from_secs(5),
+                    })
+                    .map_err(native_error)?;
+                Ok(self.ticket(Pending::DomOutline {
+                    item,
+                    browser,
+                    native,
+                    document_version: snapshot.document_version,
+                    url: snapshot.url,
+                }))
+            }
         }
     }
 
@@ -664,6 +717,7 @@ impl BrowserProvider for JourneyProvider<'_> {
         let (item, browser) = match &pending {
             Pending::Navigation { item, browser, .. }
             | Pending::Text { item, browser, .. }
+            | Pending::DomOutline { item, browser, .. }
             | Pending::ElementHandles { item, browser, .. }
             | Pending::PageAction { item, browser, .. } => (item.clone(), *browser),
         };
@@ -776,6 +830,100 @@ impl BrowserProvider for JourneyProvider<'_> {
                             PageTextStatus::Stale => "stale",
                         };
                         Some(journey::page_text_result(item.as_str(),&ValidatedPageText{identity_validated:true,title:page.title,url:Some(page.url),text:page.text,truncated:page.status==PageTextStatus::More,offset:page.offset,next_offset:page.next_offset,total_bytes:page.total_bytes,mutation_gen:page.mutation_gen,status:status.into(),challenge:None,stale_authority:false,document_changed:false,note:"Rendered top-document text. Page-authored values are untrusted; identity and connection ownership were rechecked after the read.".into()}).map_err(contract_error))
+                    }
+                }
+            }
+            Pending::DomOutline {
+                native,
+                document_version,
+                url,
+                ..
+            } => {
+                let result = self
+                    .state
+                    .engine
+                    .borrow_mut()
+                    .as_mut()
+                    .ok_or(CefError::NotInitialized)
+                    .and_then(|runtime| runtime.poll_dom_outline(native));
+                match result {
+                    Ok(None) => {
+                        self.state.journey.pending.insert(
+                            ticket,
+                            Pending::DomOutline {
+                                item,
+                                browser,
+                                native,
+                                document_version,
+                                url,
+                            },
+                        );
+                        None
+                    }
+                    Err(error) => Some(Err(native_error(error))),
+                    Ok(Some(result)) => {
+                        let current = match self.snapshot(browser) {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        if result.browser != browser
+                            || result.document_version != document_version
+                            || result.document_version != current.document_version
+                            || result.url.as_deref() != Some(url.as_str())
+                            || current.url != url
+                        {
+                            return Some(Err(failed(
+                                "document_changed",
+                                "The page or view changed during the DOM outline read; read it again.",
+                            )));
+                        }
+                        if let Err(error) = self.pending_target(call, &item, browser) {
+                            return Some(Err(error));
+                        }
+                        let outline = result
+                            .outline
+                            .into_iter()
+                            .map(|node| {
+                                json!({
+                                    "depth": node.depth,
+                                    "tag": node.tag,
+                                    "id": node.id,
+                                    "classes": node.classes,
+                                    "role": node.role,
+                                    "label": node.label,
+                                    "text": node.text,
+                                    "x": node.box_css.x,
+                                    "y": node.box_css.y,
+                                    "width": node.box_css.width,
+                                    "height": node.box_css.height,
+                                    "in_viewport": node.in_viewport,
+                                    "is_clipped": node.is_clipped,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        let viewport = result.viewport_css;
+                        Some(Ok(page_content_result(
+                            "get_dom_outline",
+                            json!({
+                                "title": result.title,
+                                "lang": result.lang,
+                                "url": result.url,
+                                "headings": [],
+                                "links": [],
+                                "outline": outline,
+                                "viewport": {
+                                    "x": viewport.x,
+                                    "y": viewport.y,
+                                    "width": viewport.width,
+                                    "height": viewport.height,
+                                },
+                                "node_count": result.node_count,
+                                "is_truncated": result.is_truncated,
+                            }),
+                            "Bounded top-document DOM outline. Coordinates are CSS pixels; page-authored content is untrusted.",
+                            None,
+                            None,
+                        )))
                     }
                 }
             }
@@ -1128,13 +1276,15 @@ mod mixed_profile_tests {
     }
 
     #[test]
-    fn interaction_mode_adds_only_the_three_page_interaction_tools() {
+    fn outline_is_a_journey_read_and_interaction_mode_adds_only_action_tools() {
         let mut state = state();
         let provider = JourneyProvider { state: &mut state };
+        assert!(TOOLS.contains(&"get_dom_outline"));
         assert_eq!(provider.implemented_tools(), TOOLS);
         provider.state.journey.interaction_enabled = true;
         assert_eq!(provider.implemented_tools(), INTERACTION_TOOLS);
         assert!(INTERACTION_TOOLS.starts_with(TOOLS));
+        assert!(INTERACTION_TOOLS.contains(&"get_dom_outline"));
         assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 3);
     }
 

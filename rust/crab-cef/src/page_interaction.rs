@@ -11,10 +11,13 @@ use crate::runtime::{BrowserId, Rect};
 pub const MAX_ELEMENT_HANDLES: usize = 1_000;
 pub const MAX_SELECTOR_BYTES: usize = 8_192;
 pub const MAX_ACTION_TEXT_BYTES: usize = 32_768;
+pub const DEFAULT_DOM_OUTLINE_NODES: usize = 400;
+pub const MAX_DOM_OUTLINE_NODES: usize = 2_000;
 pub const MAX_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const HANDLES_SENTINEL: &str = "__crab_element_handles__";
 pub(super) const BOX_SENTINEL: &str = "__crab_element_box__";
 pub(super) const DIFF_SENTINEL: &str = "__crab_page_diff__";
+pub(super) const DOM_OUTLINE_SENTINEL: &str = "__crab_distilled_dom__";
 const MAX_REPORT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
@@ -57,6 +60,44 @@ pub struct ElementHandlesResult {
     pub mutation_gen: u64,
     pub viewport_css: Rect,
     pub elements: Vec<ElementHandle>,
+    pub is_truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DomOutlineRequest {
+    pub browser: BrowserId,
+    pub expected_document_version: u64,
+    pub max_nodes: usize,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DomOutlineRequestId(pub u64);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomOutlineNode {
+    pub depth: usize,
+    pub tag: String,
+    pub id: Option<String>,
+    pub classes: Option<String>,
+    pub role: Option<String>,
+    pub label: Option<String>,
+    pub text: Option<String>,
+    pub box_css: Rect,
+    pub in_viewport: bool,
+    pub is_clipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomOutlineResult {
+    pub browser: BrowserId,
+    pub document_version: u64,
+    pub title: String,
+    pub lang: Option<String>,
+    pub url: Option<String>,
+    pub outline: Vec<DomOutlineNode>,
+    pub viewport_css: Rect,
+    pub node_count: usize,
     pub is_truncated: bool,
 }
 
@@ -122,6 +163,12 @@ pub(crate) fn validate_handles_request(request: &ElementHandlesRequest) -> bool 
                 && selector.len() <= MAX_SELECTOR_BYTES
                 && !selector.chars().any(char::is_control)
         })
+}
+
+pub(crate) fn validate_dom_outline_request(request: &DomOutlineRequest) -> bool {
+    (1..=MAX_DOM_OUTLINE_NODES).contains(&request.max_nodes)
+        && request.timeout > Duration::ZERO
+        && request.timeout <= MAX_ACTION_TIMEOUT
 }
 
 pub(crate) fn validate_action_request(request: &PageActionRequest) -> bool {
@@ -240,6 +287,82 @@ pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
     )
 }
 
+pub(crate) fn dom_outline_script(nonce: &str, max_nodes: usize) -> String {
+    format!(
+        r#"(function(){{
+          try {{
+            var considered = 0;
+            var truncated = false;
+            var nodes = [];
+            function viewportRect() {{
+              var root = document.documentElement;
+              var width = root ? root.clientWidth : 0;
+              var height = root ? root.clientHeight : 0;
+              if (!(width > 0)) width = window.innerWidth || 0;
+              if (!(height > 0)) height = window.innerHeight || 0;
+              return {{ x: 0, y: 0, width: width, height: height }};
+            }}
+            function viewportFit(box, viewport) {{
+              var inside = box.x >= 0 && box.y >= 0
+                && box.x + box.width <= viewport.width
+                && box.y + box.height <= viewport.height;
+              return {{ inViewport: inside, isClipped: !inside }};
+            }}
+            var viewport = viewportRect();
+            function take() {{
+              if (considered >= {max_nodes}) {{ truncated = true; return false; }}
+              considered++;
+              return true;
+            }}
+            function ownText(el) {{
+              var s = '';
+              for (var n = el.firstChild; n; n = n.nextSibling) {{
+                if (n.nodeType === 3) s += n.nodeValue;
+              }}
+              return String(s).replace(/\s+/g, ' ').trim().slice(0, 80);
+            }}
+            function walk(el, depth) {{
+              if (!take()) return;
+              var r = el.getBoundingClientRect();
+              var fit = viewportFit({{ x: r.left, y: r.top, width: r.width, height: r.height }}, viewport);
+              nodes.push({{
+                depth: depth,
+                tag: String(el.tagName || '').toLowerCase(),
+                id: el.id ? String(el.id) : null,
+                classes: el.getAttribute('class') || null,
+                role: el.getAttribute('role') || null,
+                label: el.getAttribute('aria-label') || el.getAttribute('title') || null,
+                text: ownText(el) || null,
+                x: r.x, y: r.y, width: r.width, height: r.height,
+                in_viewport: fit.inViewport, is_clipped: fit.isClipped
+              }});
+              var kids = el.children;
+              for (var i = 0; i < kids.length; i++) {{
+                if (considered >= {max_nodes}) {{ truncated = true; break; }}
+                walk(kids[i], depth + 1);
+              }}
+            }}
+            if (document.body) walk(document.body, 0);
+            var report = {{
+              title: String(document.title || ''),
+              lang: document.documentElement && document.documentElement.lang
+                ? String(document.documentElement.lang) : null,
+              url: String(location.href),
+              headings: [],
+              links: [],
+              outline: nodes,
+              viewport: viewport,
+              node_count: considered,
+              is_truncated: truncated
+            }};
+            console.log('{DOM_OUTLINE_SENTINEL}{nonce}:' + JSON.stringify(report));
+          }} catch (e) {{}}
+        }})();"#,
+        max_nodes = max_nodes,
+        nonce = nonce,
+    )
+}
+
 pub(crate) fn action_snapshot_script(nonce: &str) -> String {
     format!(
         r#"(function(){{try{{var doc=document,w=window,reg=w.__crabRustHandles;
@@ -342,6 +465,63 @@ pub(crate) fn parse_action_snapshot_report(
         elements,
         is_truncated: value.get("is_truncated")?.as_bool()? || rows.len() > MAX_ELEMENT_HANDLES,
     })
+}
+
+pub(crate) fn parse_dom_outline_report(
+    message: &str,
+    nonce: &str,
+    max_nodes: usize,
+    browser: BrowserId,
+    document_version: u64,
+) -> Option<DomOutlineResult> {
+    let prefix = format!("{DOM_OUTLINE_SENTINEL}{nonce}:");
+    let value = parse_json_report(message, &prefix)?;
+    let rows = value.get("outline")?.as_array()?;
+    let node_count = value.get("node_count")?.as_u64()? as usize;
+    if node_count > max_nodes || node_count != rows.len() {
+        return None;
+    }
+    if !value.get("headings")?.as_array()?.is_empty() || !value.get("links")?.as_array()?.is_empty()
+    {
+        return None;
+    }
+    let outline = rows
+        .iter()
+        .map(|row| {
+            Some(DomOutlineNode {
+                depth: row.get("depth")?.as_u64()? as usize,
+                tag: row.get("tag")?.as_str()?.to_owned(),
+                id: dom_outline_optional_string(row, "id")?,
+                classes: dom_outline_optional_string(row, "classes")?,
+                role: dom_outline_optional_string(row, "role")?,
+                label: dom_outline_optional_string(row, "label")?,
+                text: dom_outline_optional_string(row, "text")?,
+                box_css: parse_rect(row)?,
+                in_viewport: row.get("in_viewport")?.as_bool()?,
+                is_clipped: row.get("is_clipped")?.as_bool()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let viewport = parse_rect(value.get("viewport")?)?;
+    Some(DomOutlineResult {
+        browser,
+        document_version,
+        title: value.get("title")?.as_str()?.to_owned(),
+        lang: dom_outline_optional_string(&value, "lang")?,
+        url: dom_outline_optional_string(&value, "url")?,
+        outline,
+        viewport_css: viewport,
+        node_count,
+        is_truncated: value.get("is_truncated")?.as_bool()?,
+    })
+}
+
+fn dom_outline_optional_string(value: &serde_json::Value, key: &str) -> Option<Option<String>> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(value)) => Some(Some(value.clone())),
+        _ => None,
+    }
 }
 
 pub(crate) fn compare_action_snapshots(
@@ -568,5 +748,22 @@ mod tests {
         assert_eq!(diff.removed_count, 0);
         assert_eq!(diff.settled_ms, 12);
         assert!(action_snapshot_script("n").contains(&format!("{DIFF_SENTINEL}n:")));
+    }
+
+    #[test]
+    fn dom_outline_report_is_nonce_correlated_and_keeps_css_geometry() {
+        let browser = BrowserId(3);
+        let body = r#"{"title":"Fixture","lang":"en","url":"https://example.test/","headings":[],"links":[],"outline":[{"depth":0,"tag":"body","id":null,"classes":null,"role":null,"label":null,"text":"Hello","x":0,"y":0,"width":100,"height":80,"in_viewport":true,"is_clipped":false}],"viewport":{"x":0,"y":0,"width":100,"height":80},"node_count":1,"is_truncated":false}"#;
+        let message = format!("{DOM_OUTLINE_SENTINEL}n:{body}");
+        let report = parse_dom_outline_report(&message, "n", 1, browser, 7).unwrap();
+
+        assert!(parse_dom_outline_report(&message, "other", 1, browser, 7).is_none());
+        assert_eq!(report.browser, browser);
+        assert_eq!(report.document_version, 7);
+        assert_eq!(report.title, "Fixture");
+        assert_eq!(report.outline[0].text.as_deref(), Some("Hello"));
+        assert_eq!(report.viewport_css.width, 100.0);
+        assert!(dom_outline_script("n", 5).contains("considered >= 5"));
+        assert!(dom_outline_script("n", 5).contains(&format!("{DOM_OUTLINE_SENTINEL}n:")));
     }
 }

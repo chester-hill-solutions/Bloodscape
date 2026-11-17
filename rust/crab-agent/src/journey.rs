@@ -12,6 +12,8 @@ use url::Url;
 const PAGE_TEXT_DEFAULT: usize = 8_192;
 const PAGE_TEXT_MAX: usize = 32_768;
 const PAGE_OFFSET_MAX: usize = 1_000_000;
+const DOM_OUTLINE_DEFAULT_NODES: u64 = 400;
+const DOM_OUTLINE_MAX_NODES: u64 = 2_000;
 const NAVIGATION_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 const NAVIGATION_TIMEOUT_MAX_MS: u64 = 120_000;
 const URL_MAX_BYTES: usize = 8_192;
@@ -52,6 +54,11 @@ pub enum JourneyRequest {
         offset: usize,
         mutation_gen: Option<u64>,
         include_option_lists: bool,
+    },
+    DomOutline {
+        tab_id: String,
+        max_nodes: usize,
+        frame_id: Option<String>,
     },
 }
 
@@ -152,11 +159,80 @@ impl JourneyRequest {
                     include_option_lists,
                 })
             }
+            "get_dom_outline" => {
+                let tab_id = required_id(args, "tab_id", &["si_", "tb_"])?;
+                let max_nodes =
+                    optional_uint(args, "max_nodes")?.unwrap_or(DOM_OUTLINE_DEFAULT_NODES);
+                if !(1..=DOM_OUTLINE_MAX_NODES).contains(&max_nodes) {
+                    return Err(JourneyError::OutOfRange {
+                        field: "max_nodes".into(),
+                        value: max_nodes.to_string(),
+                        min: 1,
+                        max: DOM_OUTLINE_MAX_NODES,
+                    });
+                }
+                let frame_id = optional_text(args, "frame_id")?;
+                if frame_id.is_some() {
+                    return Err(JourneyError::Unavailable {
+                        field: "frame_id".into(),
+                        reason: "frame-scoped DOM outlines are not implemented in this slice"
+                            .into(),
+                    });
+                }
+                Ok(Self::DomOutline {
+                    tab_id,
+                    max_nodes: max_nodes as usize,
+                    frame_id,
+                })
+            }
             _ => Err(JourneyError::Unavailable {
                 field: "tool".into(),
                 reason: format!("{tool} is outside the own-tab journey slice"),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JourneyError, JourneyRequest};
+    use serde_json::json;
+
+    #[test]
+    fn dom_outline_parser_defaults_bounds_and_refuses_non_top_frames() {
+        let args = json!({"tab_id":"si_outline"});
+        assert_eq!(
+            JourneyRequest::parse("get_dom_outline", args.as_object().unwrap()).unwrap(),
+            JourneyRequest::DomOutline {
+                tab_id: "si_outline".into(),
+                max_nodes: 400,
+                frame_id: None,
+            }
+        );
+
+        let args = json!({"tab_id":"si_outline", "max_nodes":2000});
+        assert_eq!(
+            JourneyRequest::parse("get_dom_outline", args.as_object().unwrap()).unwrap(),
+            JourneyRequest::DomOutline {
+                tab_id: "si_outline".into(),
+                max_nodes: 2000,
+                frame_id: None,
+            }
+        );
+
+        for max_nodes in [0, 2001] {
+            let args = json!({"tab_id":"si_outline", "max_nodes":max_nodes});
+            assert!(matches!(
+                JourneyRequest::parse("get_dom_outline", args.as_object().unwrap()),
+                Err(JourneyError::OutOfRange { field, .. }) if field == "max_nodes"
+            ));
+        }
+
+        let args = json!({"tab_id":"si_outline", "frame_id":"fr_child"});
+        assert!(matches!(
+            JourneyRequest::parse("get_dom_outline", args.as_object().unwrap()),
+            Err(JourneyError::Unavailable { field, .. }) if field == "frame_id"
+        ));
     }
 }
 

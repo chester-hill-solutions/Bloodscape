@@ -9,9 +9,9 @@ their text. The agent's own tab did every request.
 Raw evidence: `.cache/crab-rust/research/manifest.json` and `<slug>.txt` (local, git-ignored).
 
 **Status 2026-11-17.** R5.1 interaction is repaired and accepted (72 requests / 10 checks), and the
-branch is merged into the Harbour UI branch. `get_dom_outline` is being ported from the Swift build;
-`screenshot` still has no Rust capture seam. The next product gap is the agent-mode surface, not more
-transport work.
+branch is merged into the Harbour UI branch. `get_dom_outline` now runs through the interaction
+journey (75 requests / 11 checks); `screenshot` still has no Rust capture seam. The next product gap
+is the agent-mode surface, not more transport work.
 
 This memo deliberately covers only the **product-level agent-first browser** ground. Evidence verbs,
 value provenance, protocol currency, WebMCP/`llms.txt`, the tool-catalogue token budget and the eval
@@ -104,9 +104,8 @@ away for parity.
 
 ## What to do next, in order
 
-1. **Land R5.1.** Click/fill and element handles are landed; `get_dom_outline` is in progress. Scroll,
-   select and screenshot remain. Keep the grant model: the journey holds `act:tabs(own)`, not the
-   person's tabs.
+1. **Land R5.1.** Click/fill, element handles and `get_dom_outline` are landed. Scroll, select and
+   screenshot remain. Keep the grant model: the journey holds `act:tabs(own)`, not the person's tabs.
 2. **Agent-mode surface.** A conversation/task thread with an explicit "may I act?" step, pause/stop,
    and a sensitive-site gate. The catalogue already names `ask_user` and `request_permission`; the
    journey provider must implement them and the chat column must render the exchange.
