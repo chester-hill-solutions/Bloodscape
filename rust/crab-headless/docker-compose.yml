@@ -1,0 +1,35 @@
+# Headless CrabScape as a compose service.
+#
+#   docker compose -f rust/crab-headless/docker-compose.yml up -d
+#
+# Same hardening as install.sh: read-only image, noexec /tmp, the image's own
+# user, memory/pid ceilings, and /data as the only writable path.
+
+services:
+  crab-headless:
+    image: ${CRAB_HEADLESS_IMAGE:-ghcr.io/chester-hill-solutions/crab-headless:latest}
+    container_name: ${CRAB_HEADLESS_NAME:-crab-headless}
+    user: "10001:10001"
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    mem_limit: ${CRAB_HEADLESS_MEMORY:-4g}
+    cpus: ${CRAB_HEADLESS_CPUS:-2}
+    pids_limit: 512
+    volumes:
+      - ${CRAB_HEADLESS_DATA:-/srv/crab-data}:/data
+    command:
+      - --agent
+      - --support-dir
+      - /data
+      - --chrome
+      - /usr/bin/chromium
+      - --url
+      - about:blank
+    healthcheck:
+      test: ["CMD", "crab-headless", "--check", "--support-dir", "/data"]
+      interval: 10s
+      timeout: 3s
+      start_period: 15s

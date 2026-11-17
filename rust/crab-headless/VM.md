@@ -3,7 +3,38 @@
 The image in `Dockerfile` is the supported VM artifact. It runs Chromium headless
 as a non-root user and publishes the agent endpoint under `/data`.
 
-## Build and run
+## Install
+
+The image is published, so a VM installs without building anything:
+
+```sh
+# install or upgrade; keeps /data
+CRAB_HEADLESS_DATA=/srv/crab-data sh install.sh
+```
+
+`install.sh` pulls `ghcr.io/chester-hill-solutions/crab-headless:latest`,
+creates the data directory as `0700` and owned by the image's `10001:10001`,
+replaces the container with the hardening below, waits for the health check and
+prints the probe result (`{"result":"ok","tools":28}`).
+
+Knobs: `CRAB_HEADLESS_IMAGE`, `CRAB_HEADLESS_DATA`, `CRAB_HEADLESS_NAME`,
+`CRAB_HEADLESS_MEMORY`, `CRAB_HEADLESS_CPUS`, `CRAB_HEADLESS_ARGS`
+(e.g. `"--allow-sensitive https://bank.example"`). `sh install.sh --uninstall`
+removes the container and keeps the data.
+
+Compose, if the host already uses it:
+
+```sh
+docker compose -f rust/crab-headless/docker-compose.yml up -d
+```
+
+Either path runs the same hardened container: `--read-only` image, `--tmpfs
+/tmp` (noexec), the image's own user, `--memory 4g`, `--cpus 2`,
+`--pids-limit 512`, `--init`, `--restart unless-stopped`, and `/data` as the
+only writable path. The endpoint is a Unix socket under `/data`, so nothing is
+published on the network.
+
+## Build from source (development)
 
 ```sh
 docker build -f rust/crab-headless/Dockerfile -t crab-headless .
@@ -16,6 +47,10 @@ docker run -d --name crab-headless \
   -v /srv/crab-data:/data \
   crab-headless
 ```
+
+A source build takes minutes on a 4-core VM and needs the Rust toolchain inside
+the builder stage. CI publishes the same image from `main` and from `v*` tags,
+so production hosts should pull rather than build.
 
 `/data` holds the discovery file (`rust-agent-headless.json`), the audit log, the
 Chromium profile/cache, and `run-<pid>/read.sock`.
@@ -77,6 +112,10 @@ pgrep -af 'chrome|chromium'   # must not show this container's processes
 - The container is the isolation boundary. Chromium runs with `--no-sandbox`
   because a non-root container normally has no user namespace; do not run this
   image with the host's namespaces or a shared `/data`.
+- The endpoint grants page actions (navigate, fill, upload) as well as reads;
+  there is no read-only headless mode. Run it where the agent is meant to act.
+- Keep the data directory `0700` and owned by `10001:10001`. A world-traversable
+  `/data` lets any local user talk to the browser agent.
 - The socket is `0600` in a `0700` run directory. Do not expose `/data` to
   untrusted users.
 - No TCP listener is published. A remote transport needs authentication and TLS

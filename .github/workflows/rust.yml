@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   contents: read
+  packages: write
 
 jobs:
   rust:
@@ -60,3 +61,39 @@ jobs:
             -v "$RUNNER_TEMP/headless-data:/data" crab-headless:ci \
             --once --url 'data:text/html,<h1>headless-ci</h1>' --png /data/shot.png
           python3 -c "import os,pathlib; b=(pathlib.Path(os.environ['RUNNER_TEMP'])/'headless-data/shot.png').read_bytes(); assert b[:8]==b'\x89PNG\r\n\x1a\n', b[:8]; print('headless PNG', len(b), 'bytes')"
+
+  # Publish the qualified image so a VM installs with `docker pull` +
+  # `install.sh` instead of a 10-minute source build. `main` moves `:latest`;
+  # a tag publishes the same tag, matching the release's version.
+  publish-image:
+    needs: headless-linux
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/crab-headless
+          tags: |
+            type=raw,value=latest
+            type=sha
+            type=ref,event=tag
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: rust/crab-headless/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
