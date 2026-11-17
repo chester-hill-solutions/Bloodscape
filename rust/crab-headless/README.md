@@ -7,6 +7,15 @@ the binary is Linux-first but runs on macOS for development.
 
 ## Run it
 
+On a Linux host the published image is the supported install:
+
+```sh
+CRAB_HEADLESS_DATA=/srv/crab-data sh rust/crab-headless/install.sh
+```
+
+It pulls the image, prepares `/data`, runs the hardened container and prints the
+probe. Building from source is the development path; see `VM.md`.
+
 ```sh
 cargo build -p crab-headless
 crab-headless --agent --support-dir ./agent-data --url about:blank

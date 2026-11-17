@@ -36,8 +36,15 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 # The service runs as uid 10001 inside the image, so the mount must belong to it.
+# Fail fast instead of hanging on a sudo password prompt.
 as_root() {
-    if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif sudo -n true 2>/dev/null; then
+        sudo -n "$@"
+    else
+        die "need root or passwordless sudo for: $*"
+    fi
 }
 
 printf 'image:   %s\n' "$IMAGE"
