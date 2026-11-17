@@ -769,14 +769,16 @@ impl BrowserProvider for JourneyProvider<'_> {
         }
     }
     fn approval_subject(&self, call: &ProviderCall) -> Option<ApprovalSubject> {
+        let tab_id = call.arguments.get("tab_id")?.as_str()?;
         let (origin, title) = if call.tool == "navigate" {
+            // A foreign or unknown tab must not be able to raise an approval.
+            self.owned(call, tab_id, true).ok()?;
             let url = call.arguments.get("url")?.as_str()?;
             (crab_agent::policy::origin_of(url)?, None)
         } else if matches!(
             call.tool.as_str(),
             "click" | "fill" | "press_key" | "select_option" | "scroll"
         ) {
-            let tab_id = call.arguments.get("tab_id")?.as_str()?;
             let (_, browser) = self.owned(call, tab_id, true).ok()?;
             let snapshot = self.snapshot(browser).ok()?;
             (

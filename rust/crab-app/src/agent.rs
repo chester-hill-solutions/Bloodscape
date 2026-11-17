@@ -162,6 +162,14 @@ pub(super) fn resolve(
     resolved
 }
 
+/// Revoke this run's agent authority. Unlike Pause, Resume cannot bring it back;
+/// the app must be relaunched with an explicit agent flag.
+pub(super) fn end_session(state: &mut State) {
+    stop(state);
+    state.agent_support = None;
+    state.agent_mode = None;
+}
+
 pub(super) fn resume(state: &mut State) {
     if state.agent.is_some() {
         return;

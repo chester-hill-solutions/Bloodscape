@@ -1828,8 +1828,12 @@ mod tests {
         agent::resume(&mut state);
         assert!(state.agent.is_some());
         assert!(root.join("rust-agent-read.json").exists());
-        agent::stop(&mut state);
+        agent::end_session(&mut state);
+        assert!(state.agent.is_none());
+        assert!(state.agent_mode.is_none());
         assert!(!root.join("rust-agent-read.json").exists());
+        agent::resume(&mut state);
+        assert!(state.agent.is_none(), "End must not be undone by Resume");
         std::fs::remove_dir_all(root).unwrap();
     }
 

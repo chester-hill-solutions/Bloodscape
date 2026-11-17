@@ -1,7 +1,7 @@
 # Agent mode — the browser-side control surface
 
-**Date:** 2026-11-18. **Status:** design; slices 1–4 implemented (activity, pause/resume,
-approval queue, sensitive-site gate). End session and chat remain.
+**Date:** 2026-11-18. **Status:** design; slices 1–5 implemented (activity, pause/resume,
+approval queue, sensitive-site gate, end session). Chat remains.
 **Related:** `.plan/agent-first-browser-gaps.md` (gap 2), `.plan/harbour-design-target.md`,
 `.plan/harbour-feel.md`, `AGENT-SURFACE.md` §6/§12.
 
@@ -85,10 +85,12 @@ even when the grant holds `act:page`. The gate belongs in `PolicyEngine` (so it 
 a different transport) and the sheet explains why. The list ships in the app, is versioned, and is
 not user-editable in this slice.
 
-### 5. End session (P0)
+### 5. End session (built, P0)
 
 One control that stops the endpoint, clears the feed, and **revokes the launch grant** until the app
-is relaunched with an explicit agent flag. Distinct from Pause: Pause can resume; End cannot.
+is relaunched with an explicit agent flag. Distinct from Pause: Pause can resume; End clears the
+stored support directory and mode, so the header's Resume does nothing afterwards. The app-level
+pause/resume test asserts that End cannot be undone by Resume.
 
 ## Data flow
 
@@ -132,6 +134,6 @@ agent ──MCP──▶ endpoint thread ──policy──▶ [allow] provider 
 2. **Pause / Resume** — done; endpoint lifecycle restart with a contract test.
 3. **Approval queue** — done; endpoint park/answer, page-area sheet, audit and bounded tests.
 4. **Sensitive-site gate** — done; policy list + provider origin resolution + Keyboard/Return/Escape.
-5. **End session** — revoke and clear.
+5. **End session** — done; stop, clear and drop the stored grant.
 6. Composer/chat only after a model backend exists; until then keep the draft disabled rather than
    ship a field that cannot send.
