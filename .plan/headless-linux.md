@@ -75,6 +75,26 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 This table is a supporting breakdown; MASTER-PLAN owns order and priority.
 
+## Headless v1 bar — met 2026-11-18
+
+A VM can run the image, mount `/data`, and drive a real agent browser through the
+socket: 28 capabilities-filtered tools, 27 implemented. Verified locally:
+
+| Area | Evidence |
+|---|---|
+| Perception | page text, DOM outline, console/dialog ring, handles, frame discovery and frame-scoped outline/handles |
+| Actions | click, click_at, fill, press_key, select_option, scroll, scroll_into_view in the top document and one-level same/cross-origin frames |
+| Lifecycle | open/close tabs, dialogs auto-dismissed, non-blocking waits, 12-tab cap |
+| Files | downloads to `<support>/downloads` + `list_downloads`; bounded `<support>/agent-uploads` + `upload_file` |
+| Pixels | viewport/full-page PNG, long-edge downscale, 8 MiB cap |
+| Safety | explicit interaction grant, `upload:file` only on the headless grant, sensitive origins refuse `confirmation_required`, digest audit |
+| Eval | `eval.py`, `smoke.py`, `transfer_smoke.py`, `frame_smoke.py` all pass |
+
+Explicitly outside the v1 bar: nested-frame coordinate mapping, an approval
+channel for sensitive origins, authenticated TCP/remote transport, VM run
+qualification on a Docker host, idle reclamation/crash metrics, and the shell
+(S1–S5).
+
 ## Next
 
 1. **Container qualification:** build and run the image on a Linux VM; verify non-root
