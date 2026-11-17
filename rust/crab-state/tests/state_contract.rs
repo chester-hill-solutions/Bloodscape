@@ -686,3 +686,49 @@ fn equalizing_panes_evens_the_split_fractions() {
         assert!(even, "unexpected fraction {fraction}");
     }
 }
+
+#[test]
+fn moving_a_tab_beside_another_reorders_the_panes() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = document.workspace().windows[0].id.clone();
+    let space = document.workspace().windows[0].spaces[0].id.clone();
+    let items: Vec<_> = document.workspace().windows[0].spaces[0]
+        .content
+        .iter()
+        .map(|pane| pane.item_id.clone())
+        .collect();
+    assert!(items.len() >= 2, "the fixture space has two panes");
+
+    document
+        .move_pane_beside(
+            &window,
+            &space,
+            &items[1],
+            &items[0],
+            crab_state::PaneDropPosition::Left,
+        )
+        .expect("moved");
+
+    let layout = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("layout");
+    let order: Vec<&str> = layout.pane_ids().iter().map(|id| id.as_str()).collect();
+    let source_pane = document.workspace().windows[0].spaces[0]
+        .content
+        .iter()
+        .find(|pane| pane.item_id == items[1])
+        .map(|pane| pane.id.as_str())
+        .expect("source pane");
+    assert_eq!(order.first().copied(), Some(source_pane));
+
+    // The same move again is not an edit.
+    assert!(document
+        .move_pane_beside(
+            &window,
+            &space,
+            &items[1],
+            &items[0],
+            crab_state::PaneDropPosition::Left,
+        )
+        .is_err());
+}

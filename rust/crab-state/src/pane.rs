@@ -383,6 +383,139 @@ impl PaneLayout {
         }
     }
 
+    /// Move `source` beside `target`.
+    ///
+    /// An edge creates a split; the centre exchanges the two positions. Pages,
+    /// browser identities and the pane records are untouched — this is placement
+    /// only. Returns `None` for unknown panes, the same pane, or a move that
+    /// would leave the layout as it is.
+    pub fn moving(
+        &self,
+        source: &PaneID,
+        target: &PaneID,
+        position: PaneDropPosition,
+    ) -> Option<Self> {
+        if source == target {
+            return None;
+        }
+        let panes = self.pane_ids();
+        if !panes.iter().any(|pane| *pane == source) || !panes.iter().any(|pane| *pane == target) {
+            return None;
+        }
+        if let Some(arrangement) = position.arrangement() {
+            if self.has_direct(source, target, arrangement, position.is_leading()) {
+                return None;
+            }
+        }
+        let result = match position.arrangement() {
+            None => self.swapped(source, target),
+            Some(arrangement) => {
+                let without = self.removing(source)?;
+                without.replacing_leaf(target, |target_leaf| {
+                    let source_leaf = PaneLayout::leaf(source.clone());
+                    let (first, second) = if position.is_leading() {
+                        (source_leaf, target_leaf)
+                    } else {
+                        (target_leaf, source_leaf)
+                    };
+                    PaneLayout::split(
+                        format!("split_{}", source.as_str()),
+                        arrangement,
+                        0.5,
+                        first,
+                        second,
+                    )
+                })?
+            }
+        };
+        (result != *self && result.is_valid()).then_some(result)
+    }
+
+    /// Whether the two panes are already arranged exactly this way.
+    fn has_direct(
+        &self,
+        source: &PaneID,
+        target: &PaneID,
+        arrangement: PaneArrangement,
+        source_leads: bool,
+    ) -> bool {
+        let Self::Split {
+            arrangement: axis,
+            first,
+            second,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let is = |node: &PaneLayout, pane: &PaneID| matches!(node, PaneLayout::Pane { pane: here } if here == pane);
+        if *axis == arrangement
+            && ((source_leads && is(first, source) && is(second, target))
+                || (!source_leads && is(first, target) && is(second, source)))
+        {
+            return true;
+        }
+        first.has_direct(source, target, arrangement, source_leads)
+            || second.has_direct(source, target, arrangement, source_leads)
+    }
+
+    fn swapped(&self, a: &PaneID, b: &PaneID) -> Self {
+        match self {
+            Self::Pane { pane } if pane == a => Self::leaf(b.clone()),
+            Self::Pane { pane } if pane == b => Self::leaf(a.clone()),
+            Self::Pane { .. } => self.clone(),
+            Self::Split {
+                id,
+                arrangement,
+                fraction,
+                first,
+                second,
+            } => Self::Split {
+                id: id.clone(),
+                arrangement: *arrangement,
+                fraction: *fraction,
+                first: Box::new(first.swapped(a, b)),
+                second: Box::new(second.swapped(a, b)),
+            },
+        }
+    }
+
+    fn replacing_leaf(
+        &self,
+        target: &PaneID,
+        replacement: impl Fn(PaneLayout) -> PaneLayout + Copy,
+    ) -> Option<Self> {
+        match self {
+            Self::Pane { pane } if pane == target => Some(replacement(self.clone())),
+            Self::Pane { .. } => None,
+            Self::Split {
+                id,
+                arrangement,
+                fraction,
+                first,
+                second,
+            } => {
+                if let Some(changed) = first.replacing_leaf(target, replacement) {
+                    return Some(Self::Split {
+                        id: id.clone(),
+                        arrangement: *arrangement,
+                        fraction: *fraction,
+                        first: Box::new(changed),
+                        second: second.clone(),
+                    });
+                }
+                let changed = second.replacing_leaf(target, replacement)?;
+                Some(Self::Split {
+                    id: id.clone(),
+                    arrangement: *arrangement,
+                    fraction: *fraction,
+                    first: first.clone(),
+                    second: Box::new(changed),
+                })
+            }
+        }
+    }
+
     /// Give every pane an equal share of its group, keeping the topology.
     ///
     /// Each split's fraction becomes the leaf count on its leading side over the
@@ -480,6 +613,41 @@ where
     Ok(value
         .and_then(|value| serde_json::from_value::<PaneLayout>(value).ok())
         .filter(PaneLayout::is_valid))
+}
+
+/// Where a moved pane lands relative to its target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaneDropPosition {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
+impl PaneDropPosition {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            "center" => Some(Self::Center),
+            _ => None,
+        }
+    }
+
+    fn arrangement(self) -> Option<PaneArrangement> {
+        match self {
+            Self::Left | Self::Right => Some(PaneArrangement::Row),
+            Self::Top | Self::Bottom => Some(PaneArrangement::Column),
+            Self::Center => None,
+        }
+    }
+
+    fn is_leading(self) -> bool {
+        matches!(self, Self::Left | Self::Top)
+    }
 }
 
 /// A rectangle in content points, origin at the content area's top-left.
@@ -858,6 +1026,62 @@ mod tests {
                 true
             ),
             None
+        );
+    }
+
+    #[test]
+    fn moving_a_pane_places_it_beside_its_target() {
+        let layout = PaneLayout::flat(&[pane("a"), pane("b"), pane("c")], PaneArrangement::Row)
+            .expect("flat");
+        let moved = layout
+            .moving(&PaneID::new("c"), &PaneID::new("a"), PaneDropPosition::Left)
+            .expect("moved");
+        let ids: Vec<&str> = moved.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["c", "a", "b"], "c lands left of a");
+        assert!(moved.is_valid());
+        assert_eq!(
+            moved.pane_ids().len(),
+            layout.pane_ids().len(),
+            "moving never loses a pane"
+        );
+
+        let middle = layout
+            .moving(
+                &PaneID::new("a"),
+                &PaneID::new("b"),
+                PaneDropPosition::Center,
+            )
+            .expect("swapped");
+        let ids: Vec<&str> = middle.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["b", "a", "c"], "the centre exchanges positions");
+
+        assert_eq!(
+            layout.moving(&PaneID::new("a"), &PaneID::new("a"), PaneDropPosition::Left),
+            None
+        );
+        assert_eq!(
+            layout.moving(
+                &PaneID::new("a"),
+                &PaneID::new("zz"),
+                PaneDropPosition::Left
+            ),
+            None
+        );
+        let already = PaneLayout::split(
+            "s",
+            PaneArrangement::Row,
+            0.5,
+            PaneLayout::leaf(PaneID::new("a")),
+            PaneLayout::leaf(PaneID::new("b")),
+        );
+        assert_eq!(
+            already.moving(
+                &PaneID::new("b"),
+                &PaneID::new("a"),
+                PaneDropPosition::Right
+            ),
+            None,
+            "a move that changes nothing is not an edit"
         );
     }
 

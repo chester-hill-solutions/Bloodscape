@@ -35,8 +35,8 @@ pub use model::{
 };
 pub use omnibox::{resolve_address, AddressKind, ResolvedAddress};
 pub use pane::{
-    PaneFrame, PaneGeometry, PaneLayout, PaneSplitGeometry, DIVIDER_THICKNESS, MAXIMUM_DEPTH,
-    MAXIMUM_NODES, MINIMUM_PANE_LENGTH,
+    PaneDropPosition, PaneFrame, PaneGeometry, PaneLayout, PaneSplitGeometry, DIVIDER_THICKNESS,
+    MAXIMUM_DEPTH, MAXIMUM_NODES, MINIMUM_PANE_LENGTH,
 };
 pub use profile::{Profile, ProfileError, MAX_PROFILE_NAME_LEN};
 pub use store::{LoadOutcome, StoreError, WorkspaceFileStore};

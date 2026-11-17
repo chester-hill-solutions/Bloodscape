@@ -163,5 +163,14 @@ first port slice is now in `crab-state`:
   it; `Equalize panes` and the `equalize_panes` control op apply it. Verified on
   a three-pane shell: 0.5 / 0.85 became 0.333 / 0.5.
 
-Still open for Rust parity, in order: drop placement (move a tab beside another),
+- **Placement** — `PaneLayout::moving(source, target, position)` places a pane
+  left/right/top/bottom of another (the centre swaps), rejecting unknown panes,
+  the same pane, and a move that changes nothing. `WorkspaceDocument::move_pane_beside`
+  stores it and the control socket exposes `move_tab_beside`. Verified on a
+  running shell: the second tab's pane moved left of the first.
+  **Still a model/control path only** — there is no drag gesture over the page
+  yet (that needs a drag source in the tab list plus a drop target over native
+  content).
+
+Still open for Rust parity, in order: the drop gesture over native content,
 pane focus by clicking a page, and the packaged checks PW6 covers.

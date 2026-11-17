@@ -127,6 +127,29 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
         "split" => split_active_pane(state, tx),
         "rotate_panes" => rotate_panes(state, tx),
         "equalize_panes" => equalize_panes(state, tx),
+        "move_tab_beside" => {
+            let (Some(source), Some(target), Some(position)) =
+                (text("item"), text("target"), text("position"))
+            else {
+                return json!({"ok": false, "error": "item, target and position are required"});
+            };
+            let Some(position) = crab_state::PaneDropPosition::parse(&position) else {
+                return json!({"ok": false, "error": "position must be left, right, top, bottom or center"});
+            };
+            match state.document.move_pane_beside(
+                &state.window,
+                &state.space,
+                &SidebarItemID::new(source),
+                &SidebarItemID::new(target),
+                position,
+            ) {
+                Ok(()) => {
+                    state.sync_browsers();
+                    tx.wake_after(Duration::from_millis(1));
+                }
+                Err(error) => return json!({"ok": false, "error": error.to_string()}),
+            }
+        }
         "resize_split" => {
             let (Some(split), Some(fraction)) = (
                 text("split"),

@@ -426,6 +426,51 @@ impl WorkspaceDocument {
         Ok(())
     }
 
+    /// Move a tab's pane beside another tab's pane.
+    pub fn move_pane_beside(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        source: &SidebarItemID,
+        target: &SidebarItemID,
+        position: crate::pane::PaneDropPosition,
+    ) -> Result<(), SelectionError> {
+        let space = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.space(space_id))
+            .ok_or(SelectionError::UnknownSpace)?;
+        let pane_for = |item: &SidebarItemID| {
+            space
+                .content
+                .iter()
+                .find(|pane| &pane.item_id == item)
+                .map(|pane| pane.id.clone())
+        };
+        let source_pane = pane_for(source).ok_or(SelectionError::ItemIsNotOpen)?;
+        let target_pane = pane_for(target).ok_or(SelectionError::ItemIsNotOpen)?;
+        let layout = space
+            .effective_pane_layout()
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        let moved = layout
+            .moving(&source_pane, &target_pane, position)
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        if let Some(space) = self
+            .envelope
+            .document
+            .windows
+            .iter_mut()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.spaces.iter_mut().find(|space| &space.id == space_id))
+        {
+            space.pane_layout = Some(moved);
+        }
+        Ok(())
+    }
+
     /// Give every pane in the space an equal share, keeping the layout.
     pub fn equalize_panes(
         &mut self,

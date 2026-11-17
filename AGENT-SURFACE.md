@@ -2196,8 +2196,8 @@ support directory.
   UI thread through `AppHandle::update`, in call order, so it is safe to script
   while the window is hidden, minimized or behind another app.
 - Ops: `state`, `navigate`, `new_tab`, `select_tab`, `close_tab`, `split`,
-  `rotate_panes`, `resize_split`, `equalize_panes`, `toggle_sidebar`,
-  `open_settings`, `quit`.
+  `rotate_panes`, `resize_split`, `equalize_panes`, `move_tab_beside`,
+  `toggle_sidebar`, `open_settings`, `quit`.
   Each reply is the shell snapshot (`active_tab`, `panes`, `tabs`, `url`,
   `address`, `notice`, `sidebar_collapsed`, …) plus `ok` and `op`.
 - Closing a tab is asynchronous: the reply shows the state at request time, and a
