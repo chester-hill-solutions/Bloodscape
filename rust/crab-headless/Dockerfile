@@ -13,6 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY rust /src/rust
 WORKDIR /src/rust
+# Constrain parallel rustc jobs so the image also builds on a small VM or an
+# emulated x86_64 builder. Native release builds can override with --build-arg.
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 RUN cargo build --release -p crab-headless --locked
 
 FROM debian:bookworm-slim AS runtime
