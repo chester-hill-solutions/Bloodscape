@@ -11,9 +11,9 @@ Raw evidence: `.cache/crab-rust/research/manifest.json` and `<slug>.txt` (local,
 **Status 2026-11-18.** R5.1 interaction is repaired and accepted (72 requests / 10 checks), and the
 branch is merged into the Harbour UI branch. `get_dom_outline` now runs through the interaction
 journey (75 requests / 11 checks). The action surface is complete for the catalogue's
-`scroll`, `select_option` and `press_key` (96 requests / 14 checks), so the journey now exposes 18
-executable tools under the explicit interaction grant. `screenshot` and `scroll_into_view` still
-have no Rust execution seam. The next product gap is the agent-mode surface, not more transport
+`scroll`, `select_option`, `press_key` and `scroll_into_view`, so the journey exposes 20 executable
+tools under the explicit interaction grant (101 requests / 16 checks). `screenshot` captures a
+displayed tab through the DevTools surface and refuses a tab with no displayed surface. The next product gap is the agent-mode surface, not more transport
 work.
 
 This memo deliberately covers only the **product-level agent-first browser** ground. Evidence verbs,
@@ -89,7 +89,7 @@ Severity: **P0** blocks an agent-first product; **P1** blocks parity; **P2** is 
 
 | # | Gap | Leaders | CrabScape today | Sev |
 |---|---|---|---|---|
-| 1 | **Interaction + perception** — click/type/fill/scroll/select; accessibility snapshot, handles, screenshot | Atlas opens tabs and clicks; Browser Use drives CDP; Playwright uses accessibility snapshots; Stagehand Act/Observe | Interaction now covers click, fill, press_key, select_option, scroll, element handles and a top-document DOM outline. Screenshot, `scroll_into_view` and frame-scoped reads remain catalogue-only | **P0 (narrowed)** |
+| 1 | **Interaction + perception** — click/type/fill/scroll/select; accessibility snapshot, handles, screenshot | Atlas opens tabs and clicks; Browser Use drives CDP; Playwright uses accessibility snapshots; Stagehand Act/Observe | Interaction now covers click, fill, press_key, select_option, scroll, scroll_into_view, element handles and a top-document DOM outline. Screenshot captures a displayed tab through the DevTools surface (background agent tabs are refused `not_displayed`); frame-scoped reads remain catalogue-only | **P0 (narrowed)** |
 | 2 | **Agent-mode UX** — a task/conversation thread, explicit approval before acting, pause/stop, sensitive-site gate, logged-out mode | Atlas asks before opening tabs and clicking, pauses on financial sites, offers logged-out mode; Edge sidepane; Dia/Comet assistant surfaces | Agent column now shows a bounded activity feed and Pause/Resume; sensitive origins (banking, government identity, webmail) park the call for Allow once / Allow session / Deny in the page area. No in-app chat yet | **P0 (narrowed)** |
 | 3 | **Memory / context** — remembered pages and cross-source context | Atlas browser memories; Edge memory; Dia across GSuite/Teams/Slack/Notion/tabs | History, bookmarks and downloads are stored per profile, but no journey tool exposes them and there is no memory | **P0/P1** |
 | 4 | **Tasks, background and parallel work** — queue, background runs, multiple agents, cloud browsers | Atlas agent mode; Browser Use Cloud; Browserbase sessions; Stagehand evals | One owned-tab connection; background tab yes, task queue/parallel agents/cloud no | **P1** |
@@ -108,8 +108,9 @@ away for parity.
 
 ## What to do next, in order
 
-1. **Land R5.1.** Click/fill, element handles and `get_dom_outline` are landed. Scroll, select and
-   screenshot remain. Keep the grant model: the journey holds `act:tabs(own)`, not the person's tabs.
+1. **Land R5.1.** Click/fill, element handles, `get_dom_outline`, scroll, select, keys,
+   `scroll_into_view` and a displayed-tab screenshot are landed. Keep the grant model: the journey
+   holds `act:tabs(own)`, not the person's tabs.
 2. **Agent-mode surface.** A conversation/task thread with an explicit "may I act?" step, pause/stop,
    and a sensitive-site gate. The catalogue already names `ask_user` and `request_permission`; the
    journey provider must implement them and the chat column must render the exchange.

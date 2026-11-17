@@ -1,6 +1,7 @@
 use crab_agent::{
     interaction::{
-        interaction_grant, DiffMode, InteractionRequest, SelectionChoice, SelectionTarget,
+        interaction_grant, DiffMode, InteractionRequest, ScreenshotOutput, SelectionChoice,
+        SelectionTarget,
     },
     journey::own_tab_grant,
 };
@@ -309,6 +310,68 @@ fn remaining_page_actions_parse_closed_bounded_requests() {
     );
 
     assert_eq!(
+        parse("screenshot", json!({"tab_id":"si_tab"})).unwrap(),
+        InteractionRequest::Screenshot {
+            tab_id: "si_tab".into(),
+            max_pixel_size: 1_200,
+            full_page: false,
+            output: ScreenshotOutput::Inline,
+        }
+    );
+    assert_eq!(
+        parse(
+            "screenshot",
+            json!({"tab_id":"si_tab","max_pixel_size":200,"full_page":true,"output":"file"})
+        )
+        .unwrap(),
+        InteractionRequest::Screenshot {
+            tab_id: "si_tab".into(),
+            max_pixel_size: 200,
+            full_page: true,
+            output: ScreenshotOutput::File,
+        }
+    );
+    assert_eq!(
+        parse("screenshot", json!({"tab_id":"si_tab","max_pixel_size":0}))
+            .unwrap_err()
+            .code(),
+        "out_of_range"
+    );
+    assert_eq!(
+        parse("screenshot", json!({"tab_id":"si_tab","output":"stream"}))
+            .unwrap_err()
+            .code(),
+        "unknown_value"
+    );
+
+    assert_eq!(
+        parse(
+            "scroll_into_view",
+            json!({"tab_id":"si_tab","handle":"eh_9"})
+        )
+        .unwrap(),
+        InteractionRequest::ScrollIntoView {
+            tab_id: "si_tab".into(),
+            handle: "eh_9".into(),
+        }
+    );
+    assert_eq!(
+        parse("scroll_into_view", json!({"tab_id":"si_tab"}))
+            .unwrap_err()
+            .code(),
+        "missing"
+    );
+    assert_eq!(
+        parse(
+            "scroll_into_view",
+            json!({"tab_id":"si_tab","handle":"btn_9"})
+        )
+        .unwrap_err()
+        .code(),
+        "not_an_id"
+    );
+
+    assert_eq!(
         parse(
             "select_option",
             json!({"tab_id":"si_tab","handle":"eh_1","label":"Second","diff":"full"})
@@ -401,7 +464,7 @@ fn remaining_page_actions_parse_closed_bounded_requests() {
 #[test]
 fn interaction_parser_does_not_expand_into_other_page_tools() {
     assert_eq!(
-        parse("screenshot", json!({"tab_id":"si_tab"}))
+        parse("click_at", json!({"tab_id":"si_tab","x":1,"y":1}))
             .unwrap_err()
             .code(),
         "unavailable"

@@ -19,7 +19,8 @@ use crate::cef150;
 pub use crate::page_interaction::{
     ElementHandle, ElementHandlesRequest, ElementHandlesRequestId, ElementHandlesResult,
     PageAction, PageActionDiff, PageActionDiffEntry, PageActionRequest, PageActionRequestId,
-    PageActionResult, ScrollRequest, ScrollRequestId, ScrollResult,
+    PageActionResult, ScreenshotRequest, ScreenshotRequestId, ScreenshotResult, ScrollRequest,
+    ScrollRequestId, ScrollResult,
 };
 use crate::page_text;
 pub use crate::page_text::{PageTextRequest, PageTextRequestId, PageTextResult, PageTextStatus};
@@ -610,6 +611,14 @@ pub enum CefError {
     PageScrollCancelled(ScrollRequestId),
     PageScrollDocumentChanged(ScrollRequestId),
     MalformedPageScrollReport(ScrollRequestId),
+    InvalidScreenshotRequest,
+    UnknownScreenshot(ScreenshotRequestId),
+    ScreenshotTimedOut(ScreenshotRequestId),
+    ScreenshotCancelled(ScreenshotRequestId),
+    ScreenshotDocumentChanged(ScreenshotRequestId),
+    MalformedScreenshotReport(ScreenshotRequestId),
+    /// The tab has no pixels (hidden, closing, or no DevTools surface).
+    ScreenshotUnavailable(BrowserId),
     UnknownPageTextRequest(PageTextRequestId),
     PageTextTimedOut(PageTextRequestId),
     PageDocumentChanged(PageTextRequestId),
@@ -791,6 +800,31 @@ impl std::fmt::Display for CefError {
                 "page scroll report {} was malformed or exceeded its bound",
                 id.0
             ),
+            Self::InvalidScreenshotRequest => {
+                f.write_str("screenshot request is outside its bounds")
+            }
+            Self::UnknownScreenshot(id) => write!(f, "unknown screenshot request {}", id.0),
+            Self::ScreenshotTimedOut(id) => write!(f, "screenshot request {} timed out", id.0),
+            Self::ScreenshotCancelled(id) => {
+                write!(f, "screenshot request {} was cancelled", id.0)
+            }
+            Self::ScreenshotDocumentChanged(id) => {
+                write!(
+                    f,
+                    "page document changed during screenshot request {}",
+                    id.0
+                )
+            }
+            Self::MalformedScreenshotReport(id) => write!(
+                f,
+                "screenshot report {} was malformed or exceeded its bound",
+                id.0
+            ),
+            Self::ScreenshotUnavailable(browser) => write!(
+                f,
+                "browser {} has no displayed surface to capture",
+                browser.0
+            ),
             Self::UnknownPageTextRequest(id) => write!(f, "unknown page text request {}", id.0),
             Self::PageTextTimedOut(id) => write!(f, "page text request {} timed out", id.0),
             Self::PageDocumentChanged(id) => {
@@ -950,6 +984,13 @@ impl RuntimeShared {
         } else {
             hidden_browsers.remove(&id);
         }
+    }
+
+    pub(crate) fn browser_hidden(&self, id: BrowserId) -> bool {
+        self.hidden_browsers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&id)
     }
 
     fn should_cancel_focus(&self, id: BrowserId) -> bool {
@@ -5424,6 +5465,34 @@ impl CefRuntime {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
         runtime_interaction::cancel_action(core, id)
+    }
+
+    /// Start one bounded PNG capture of a displayed tab.
+    pub fn begin_screenshot(
+        &mut self,
+        request: ScreenshotRequest,
+    ) -> Result<ScreenshotRequestId, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::begin_screenshot(core, request)
+    }
+
+    /// Return a completed screenshot, or `None` while CEF is working.
+    pub fn poll_screenshot(
+        &mut self,
+        id: ScreenshotRequestId,
+    ) -> Result<Option<ScreenshotResult>, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::expire(&core.shared, Instant::now());
+        runtime_interaction::poll_screenshot(core, id)
+    }
+
+    /// Cancel one pending screenshot. A late renderer result is ignored.
+    pub fn cancel_screenshot(&mut self, id: ScreenshotRequestId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        runtime_interaction::cancel_screenshot(core, id)
     }
 
     /// Start one bounded wheel scroll in an owned tab.

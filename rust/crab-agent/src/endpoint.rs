@@ -1217,7 +1217,17 @@ pub fn iso_now() -> String {
 }
 
 fn is_tab_action(tool: &str) -> bool {
-    matches!(tool, "open_tab" | "navigate" | "click" | "fill")
+    matches!(
+        tool,
+        "open_tab"
+            | "navigate"
+            | "click"
+            | "fill"
+            | "press_key"
+            | "select_option"
+            | "scroll"
+            | "scroll_into_view"
+    )
 }
 
 fn max_line(mode: EndpointMode) -> usize {
@@ -1248,7 +1258,9 @@ fn call_budget(params: &Value) -> Duration {
         // Native click/fill may spend up to five seconds in CEF plus time
         // returning a bounded DOM diff. Keep the endpoint deadline distinct
         // from the older three-second default.
-        Some("click" | "fill") => Duration::from_secs(7),
+        Some("click" | "fill" | "press_key" | "select_option" | "scroll" | "scroll_into_view") => {
+            Duration::from_secs(7)
+        }
         _ => Duration::from_secs(3),
     }
 }

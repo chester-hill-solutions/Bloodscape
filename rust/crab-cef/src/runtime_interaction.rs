@@ -1,6 +1,8 @@
 //! Runtime-owned correlation and cancellation for fixed page reports/actions.
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -15,6 +17,7 @@ static NEXT_HANDLES_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DOM_OUTLINE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SCROLL_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SCREENSHOT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DEVTOOLS_ID: AtomicU64 = AtomicU64::new(1);
 
 struct PendingHandles {
@@ -46,6 +49,38 @@ struct DomOutlinesState {
     pending: HashMap<String, PendingDomOutline>,
     ids: HashMap<api::DomOutlineRequestId, String>,
     results: HashMap<api::DomOutlineRequestId, Result<api::DomOutlineResult, CefError>>,
+}
+
+#[derive(Clone, Debug)]
+struct DevToolsResult {
+    success: bool,
+    body: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct PendingScreenshot {
+    id: api::ScreenshotRequestId,
+    request: api::ScreenshotRequest,
+    nonce: String,
+    start_url: String,
+    deadline: Instant,
+    stage: ScreenshotStage,
+}
+
+#[derive(Clone)]
+enum ScreenshotStage {
+    Metrics,
+    Capture {
+        message_id: i32,
+        metrics: api::ScreenshotMetrics,
+    },
+}
+
+#[derive(Default)]
+struct ScreenshotsState {
+    pending: HashMap<api::ScreenshotRequestId, PendingScreenshot>,
+    metrics: HashMap<String, Result<api::ScreenshotMetrics, CefError>>,
+    results: HashMap<api::ScreenshotRequestId, Result<api::ScreenshotResult, CefError>>,
 }
 
 #[derive(Clone)]
@@ -110,6 +145,10 @@ enum ActionStage {
         result: api::PageActionResult,
         before: Option<api::ParsedActionSnapshot>,
     },
+    WaitScrollIntoView {
+        nonce: String,
+        element: api::ElementHandle,
+    },
     Input {
         message_ids: Vec<i32>,
         result: api::PageActionResult,
@@ -141,6 +180,7 @@ struct ActionsState {
     diff_reports: HashMap<String, Result<api::ParsedActionSnapshot, CefError>>,
     selection_reports: HashMap<String, Result<api::SelectOptionReport, CefError>>,
     focus_reports: HashMap<String, Result<bool, CefError>>,
+    scroll_into_view_reports: HashMap<String, Result<api::ParsedScrollIntoView, CefError>>,
     results: HashMap<api::PageActionRequestId, Result<api::PageActionResult, CefError>>,
 }
 
@@ -164,8 +204,9 @@ pub(super) struct InteractionShared {
     handles: Mutex<HandlesState>,
     dom_outlines: Mutex<DomOutlinesState>,
     scrolls: Mutex<ScrollsState>,
+    screenshots: Mutex<ScreenshotsState>,
     actions: Mutex<ActionsState>,
-    devtools_results: Mutex<HashMap<(BrowserId, i32), bool>>,
+    devtools_results: Mutex<HashMap<(BrowserId, i32), DevToolsResult>>,
     registrations: Mutex<HashMap<BrowserId, Registration>>,
     /// Our own reference to each observer; CEF holds another for the
     /// registration's lifetime.
@@ -179,6 +220,7 @@ impl Default for InteractionShared {
             handles: Mutex::new(HandlesState::default()),
             dom_outlines: Mutex::new(DomOutlinesState::default()),
             scrolls: Mutex::new(ScrollsState::default()),
+            screenshots: Mutex::new(ScreenshotsState::default()),
             actions: Mutex::new(ActionsState::default()),
             devtools_results: Mutex::new(HashMap::new()),
             registrations: Mutex::new(HashMap::new()),
@@ -592,7 +634,7 @@ pub(super) fn poll_scroll(
             else {
                 return Ok(None);
             };
-            if !success {
+            if !success.success {
                 fail_scroll(
                     shared,
                     id,
@@ -600,20 +642,6 @@ pub(super) fn poll_scroll(
                 );
                 return Err(CefError::Native("CEF rejected the page scroll".into()));
             }
-            let browser = core
-                .browsers
-                .get(&pending.request.browser)
-                .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
-            let frame = super::OwnedCef::new(unsafe {
-                browser
-                    .cef_browser
-                    .as_ref()
-                    .get_main_frame
-                    .ok_or(CefError::BrowserCreationFailed)?(
-                    browser.cef_browser.as_ptr()
-                )
-            })
-            .ok_or(CefError::BrowserCreationFailed)?;
             let until = Instant::now() + Duration::from_millis(120);
             set_scroll_stage(shared, id, ScrollStage::Settle { until });
             shared.schedule_work(121);
@@ -762,6 +790,369 @@ fn fail_scroll(shared: &RuntimeShared, id: api::ScrollRequestId, error: CefError
     complete_scroll(shared, id, Err(error));
 }
 
+pub(super) fn begin_screenshot(
+    core: &mut RuntimeCore,
+    request: api::ScreenshotRequest,
+) -> Result<api::ScreenshotRequestId, CefError> {
+    if !api::validate_screenshot_request(&request) {
+        return Err(CefError::InvalidScreenshotRequest);
+    }
+    if core.shared.browser_hidden(request.browser) {
+        return Err(CefError::ScreenshotUnavailable(request.browser));
+    }
+    let snapshot = core
+        .shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&request.browser)
+        .cloned()
+        .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let id = api::ScreenshotRequestId(NEXT_SCREENSHOT_ID.fetch_add(1, Ordering::Relaxed));
+    validate_browser(
+        core,
+        request.browser,
+        request.expected_document_version,
+        &snapshot,
+    )
+    .map_err(|refusal| match refusal {
+        BrowserRefusal::Closed => CefError::UnknownBrowser(request.browser),
+        BrowserRefusal::Loading => CefError::PageBrowserLoading(request.browser),
+        BrowserRefusal::Closing => CefError::PageBrowserClosing(request.browser),
+        BrowserRefusal::DocumentChanged => CefError::ScreenshotDocumentChanged(id),
+    })?;
+    let browser = core
+        .browsers
+        .get(&request.browser)
+        .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let get_host = browser
+        .cef_browser
+        .as_ref()
+        .get_host
+        .ok_or(CefError::BrowserCreationFailed)?;
+    let host = super::OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
+        .ok_or(CefError::BrowserCreationFailed)?;
+    ensure_observer(&core.shared, request.browser, host.as_ptr())?;
+    let frame = super::OwnedCef::new(unsafe {
+        browser
+            .cef_browser
+            .as_ref()
+            .get_main_frame
+            .ok_or(CefError::BrowserCreationFailed)?(browser.cef_browser.as_ptr())
+    })
+    .ok_or(CefError::BrowserCreationFailed)?;
+    let (start_url, _) = unsafe { super::frame_identity(&core.shared, frame.as_ptr()) }
+        .ok_or(CefError::BrowserCreationFailed)?;
+    let nonce = format!(
+        "shot-{:x}-{:x}-{:x}",
+        std::process::id(),
+        request.browser.0,
+        id.0
+    );
+    core.shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .insert(
+            id,
+            PendingScreenshot {
+                id,
+                request,
+                nonce: nonce.clone(),
+                start_url,
+                deadline: Instant::now() + Duration::from_secs(7),
+                stage: ScreenshotStage::Metrics,
+            },
+        );
+    let script = api::screenshot_metrics_script(&nonce);
+    execute_script(
+        frame.as_ptr(),
+        &script,
+        "crab-cef-internal://screenshot-metrics",
+    )?;
+    core.shared.schedule_work(0);
+    Ok(id)
+}
+
+pub(super) fn poll_screenshot(
+    core: &mut RuntimeCore,
+    id: api::ScreenshotRequestId,
+) -> Result<Option<api::ScreenshotResult>, CefError> {
+    let shared = core.shared.clone();
+    let shared = &*shared;
+    if let Some(result) = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .results
+        .remove(&id)
+    {
+        return result.map(Some);
+    }
+    let pending = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .get(&id)
+        .cloned()
+        .ok_or(CefError::UnknownScreenshot(id))?;
+    if Instant::now() >= pending.deadline {
+        fail_screenshot(shared, id, CefError::ScreenshotTimedOut(id));
+        return Err(CefError::ScreenshotTimedOut(id));
+    }
+    let snapshot = shared
+        .snapshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&pending.request.browser)
+        .cloned()
+        .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+    if snapshot.document_version != pending.request.expected_document_version
+        || snapshot.url != pending.start_url
+        || snapshot.closed
+    {
+        fail_screenshot(shared, id, CefError::ScreenshotDocumentChanged(id));
+        return Err(CefError::ScreenshotDocumentChanged(id));
+    }
+    match pending.stage.clone() {
+        ScreenshotStage::Metrics => {
+            let report = shared
+                .interaction
+                .screenshots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .metrics
+                .remove(&pending.nonce);
+            let Some(report) = report else {
+                return Ok(None);
+            };
+            let metrics = report?;
+            let browser = core
+                .browsers
+                .get(&pending.request.browser)
+                .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+            let get_host = browser
+                .cef_browser
+                .as_ref()
+                .get_host
+                .ok_or(CefError::BrowserCreationFailed)?;
+            let host = super::OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
+                .ok_or(CefError::BrowserCreationFailed)?;
+            let message_id = next_devtools_id();
+            let bytes = screenshot_message(message_id, metrics, &pending.request);
+            if !send_devtools_raw(host.as_ptr(), &bytes) {
+                fail_screenshot(
+                    shared,
+                    id,
+                    CefError::Native("CEF rejected the screenshot request".into()),
+                );
+                return Err(CefError::Native(
+                    "CEF rejected the screenshot request".into(),
+                ));
+            }
+            set_screenshot_stage(
+                shared,
+                id,
+                ScreenshotStage::Capture {
+                    message_id,
+                    metrics,
+                },
+            );
+            shared.schedule_work(0);
+            Ok(None)
+        }
+        ScreenshotStage::Capture {
+            message_id,
+            metrics,
+        } => {
+            let Some(result) = take_devtools_result(shared, pending.request.browser, message_id)
+            else {
+                return Ok(None);
+            };
+            if !result.success {
+                fail_screenshot(
+                    shared,
+                    id,
+                    CefError::Native("CEF rejected the screenshot request".into()),
+                );
+                return Err(CefError::Native(
+                    "CEF rejected the screenshot request".into(),
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&result.body)
+                .map_err(|_| CefError::MalformedScreenshotReport(id))?;
+            let data = value
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(CefError::MalformedScreenshotReport(id))?;
+            let encoded = BASE64
+                .decode(data)
+                .map_err(|_| CefError::MalformedScreenshotReport(id))?;
+            let (png, width, height) =
+                normalize_screenshot(&encoded, pending.request.max_pixel_size)
+                    .ok_or(CefError::MalformedScreenshotReport(id))?;
+            let captured_height = if pending.request.full_page {
+                metrics.scroll_height.min(api::MAX_CAPTURE_CSS_HEIGHT)
+            } else {
+                metrics.inner_height
+            };
+            let result = api::ScreenshotResult {
+                browser: pending.request.browser,
+                document_version: pending.request.expected_document_version,
+                url: pending.start_url.clone(),
+                width,
+                height,
+                png,
+                css_width: if pending.request.full_page {
+                    metrics.scroll_width
+                } else {
+                    metrics.inner_width
+                },
+                css_height: captured_height,
+                page_height: pending.request.full_page.then_some(metrics.scroll_height),
+                captured_height: pending.request.full_page.then_some(captured_height),
+                is_truncated: pending.request.full_page
+                    && metrics.scroll_height > api::MAX_CAPTURE_CSS_HEIGHT,
+            };
+            complete_screenshot(shared, id, Ok(result));
+            Ok(Some(
+                shared
+                    .interaction
+                    .screenshots
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .results
+                    .remove(&id)
+                    .expect("completed screenshot result")
+                    .unwrap(),
+            ))
+        }
+    }
+}
+
+pub(super) fn cancel_screenshot(
+    core: &mut RuntimeCore,
+    id: api::ScreenshotRequestId,
+) -> Result<(), CefError> {
+    let shared = core.shared.clone();
+    let pending = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .remove(&id);
+    if pending.is_none() {
+        if shared
+            .interaction
+            .screenshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .results
+            .remove(&id)
+            .is_some()
+        {
+            return Ok(());
+        }
+        return Err(CefError::UnknownScreenshot(id));
+    }
+    complete_screenshot(&shared, id, Err(CefError::ScreenshotCancelled(id)));
+    Ok(())
+}
+
+fn set_screenshot_stage(
+    shared: &RuntimeShared,
+    id: api::ScreenshotRequestId,
+    stage: ScreenshotStage,
+) {
+    let mut state = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(pending) = state.pending.get_mut(&id) {
+        pending.stage = stage;
+    }
+    drop(state);
+    shared.wake();
+}
+
+fn complete_screenshot(
+    shared: &RuntimeShared,
+    id: api::ScreenshotRequestId,
+    result: Result<api::ScreenshotResult, CefError>,
+) {
+    let mut state = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    state.pending.remove(&id);
+    state.results.insert(id, result);
+    drop(state);
+    shared.wake();
+}
+
+fn fail_screenshot(shared: &RuntimeShared, id: api::ScreenshotRequestId, error: CefError) {
+    complete_screenshot(shared, id, Err(error));
+}
+
+/// Keep the PNG within the long-edge bound without enlarging it. The original
+/// bytes are returned unchanged when no downscale is needed.
+fn normalize_screenshot(png: &[u8], max_pixel_size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    let longest = image.width().max(image.height());
+    if longest <= max_pixel_size {
+        return Some((png.to_vec(), image.width(), image.height()));
+    }
+    let scale = f64::from(max_pixel_size) / f64::from(longest);
+    let width = ((f64::from(image.width()) * scale).round() as u32).max(1);
+    let height = ((f64::from(image.height()) * scale).round() as u32).max(1);
+    let resized = image.resize_exact(width, height, image::imageops::FilterType::Triangle);
+    let mut out = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some((out, resized.width(), resized.height()))
+}
+
+fn screenshot_message(
+    message_id: i32,
+    metrics: api::ScreenshotMetrics,
+    request: &api::ScreenshotRequest,
+) -> Vec<u8> {
+    let mut params = serde_json::json!({
+        "format": "png",
+        "fromSurface": true,
+        "captureBeyondViewport": request.full_page,
+    });
+    if request.full_page {
+        let height = metrics
+            .scroll_height
+            .max(1.0)
+            .min(api::MAX_CAPTURE_CSS_HEIGHT);
+        let width = metrics.scroll_width.max(1.0);
+        params["clip"] = serde_json::json!({
+            "x": 0.0,
+            "y": 0.0,
+            "width": width,
+            "height": height,
+            "scale": 1.0,
+        });
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "id": message_id,
+        "method": "Page.captureScreenshot",
+        "params": params,
+    }))
+    .expect("screenshot message serializes")
+}
+
 pub(super) fn begin_action(
     core: &mut RuntimeCore,
     request: api::PageActionRequest,
@@ -845,6 +1236,10 @@ pub(super) fn begin_action(
         started_at,
         stage: if matches!(request.action, api::PageAction::SelectOption { .. }) {
             ActionStage::StartSelectOption
+        } else if matches!(request.action, api::PageAction::ScrollIntoView { .. }) {
+            ActionStage::ResolveHandle {
+                nonce: nonce.clone(),
+            }
         } else {
             ActionStage::EnableFocus { message_id }
         },
@@ -856,7 +1251,23 @@ pub(super) fn begin_action(
         .unwrap_or_else(|p| p.into_inner())
         .pending
         .insert(id, pending);
-    if !send_devtools(
+    if matches!(request.action, api::PageAction::ScrollIntoView { .. }) {
+        let script = api::resolve_handle_script(&nonce, action_handle(&request.action));
+        if let Err(error) = execute_script(
+            frame.as_ptr(),
+            &script,
+            "crab-cef-internal://scroll-into-view-target",
+        ) {
+            core.shared
+                .interaction
+                .actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pending
+                .remove(&id);
+            return Err(error);
+        }
+    } else if !send_devtools(
         &core.shared,
         request.browser,
         host.as_ptr(),
@@ -927,7 +1338,7 @@ pub(super) fn poll_action(
             else {
                 return Ok(None);
             };
-            if !success {
+            if !success.success {
                 fail_action(
                     core,
                     id,
@@ -984,7 +1395,13 @@ pub(super) fn poll_action(
             };
             let click = matches!(pending.request.action, api::PageAction::Click { .. });
             let press = matches!(pending.request.action, api::PageAction::PressKey { .. });
-            let refusal = if !element.visible {
+            let scroll_into_view = matches!(
+                pending.request.action,
+                api::PageAction::ScrollIntoView { .. }
+            );
+            let refusal = if scroll_into_view {
+                None
+            } else if !element.visible {
                 Some(PageActionRefusal::NotDisplayed)
             } else if !element.in_viewport {
                 Some(PageActionRefusal::OutsideViewport)
@@ -1003,6 +1420,39 @@ pub(super) fn poll_action(
                 let error = CefError::PageActionRefused(id, reason);
                 fail_action(core, id, error.clone());
                 return Err(error);
+            }
+            if scroll_into_view {
+                let browser = core
+                    .browsers
+                    .get(&pending.request.browser)
+                    .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+                let frame = super::OwnedCef::new(unsafe {
+                    browser
+                        .cef_browser
+                        .as_ref()
+                        .get_main_frame
+                        .ok_or(CefError::BrowserCreationFailed)?(
+                        browser.cef_browser.as_ptr()
+                    )
+                })
+                .ok_or(CefError::BrowserCreationFailed)?;
+                let script =
+                    api::scroll_into_view_script(&nonce, action_handle(&pending.request.action));
+                execute_script(
+                    frame.as_ptr(),
+                    &script,
+                    "crab-cef-internal://scroll-into-view",
+                )?;
+                set_action_stage(
+                    shared,
+                    id,
+                    ActionStage::WaitScrollIntoView {
+                        nonce: pending.nonce.clone(),
+                        element,
+                    },
+                );
+                shared.schedule_work(0);
+                return Ok(None);
             }
             let point = (
                 element.box_css.x + element.box_css.width / 2.0,
@@ -1050,6 +1500,46 @@ pub(super) fn poll_action(
             dispatch_input(core, &pending, element, point, None)?;
             shared.schedule_work(0);
             Ok(None)
+        }
+        ActionStage::WaitScrollIntoView { nonce, element } => {
+            let report = shared
+                .interaction
+                .actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .scroll_into_view_reports
+                .remove(&nonce);
+            let Some(report) = report else {
+                return Ok(None);
+            };
+            let report = report?;
+            if !report.found {
+                let error = CefError::PageActionNoSuchHandle(id);
+                fail_action(core, id, error.clone());
+                return Err(error);
+            }
+            let point = (
+                report.box_css.x + report.box_css.width / 2.0,
+                report.box_css.y + report.box_css.height / 2.0,
+            );
+            let mut result = input_placeholder(&pending, point);
+            result.role = element.role;
+            result.box_css = Some(report.box_css);
+            result.in_viewport = Some(report.in_viewport);
+            result.scroll = Some(report.scroll);
+            result.delivered = true;
+            complete_action(shared, id, Ok(result));
+            Ok(Some(
+                shared
+                    .interaction
+                    .actions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .results
+                    .remove(&id)
+                    .expect("completed action result")
+                    .unwrap(),
+            ))
         }
         ActionStage::FocusTarget {
             nonce,
@@ -1382,6 +1872,9 @@ fn input_placeholder(pending: &PendingAction, point: (f64, f64)) -> api::PageAct
         key: None,
         modifiers: 0,
         selection: None,
+        box_css: None,
+        in_viewport: None,
+        scroll: None,
         delivered: false,
         diff: None,
     }
@@ -1582,9 +2075,9 @@ fn dispatch_input(
                 modifiers: *modifiers,
             });
         }
-        api::PageAction::SelectOption { .. } => {
-            // Programmatic selection never goes through pointer input.
-            unreachable!("select_option has its own script path")
+        api::PageAction::SelectOption { .. } | api::PageAction::ScrollIntoView { .. } => {
+            // These verbs never go through pointer input.
+            unreachable!("this action has its own script path")
         }
     }
     let shared = core.shared.clone();
@@ -1622,7 +2115,9 @@ fn dispatch_input(
         api::PageAction::Click { click_count, .. } => (*click_count, 0, None, 0),
         api::PageAction::Fill { text, .. } => (1, text.chars().count(), None, 0),
         api::PageAction::PressKey { key, modifiers, .. } => (0, 0, Some(key.clone()), *modifiers),
-        api::PageAction::SelectOption { .. } => (0, 0, None, 0),
+        api::PageAction::SelectOption { .. } | api::PageAction::ScrollIntoView { .. } => {
+            (0, 0, None, 0)
+        }
     };
     let result = api::PageActionResult {
         browser: pending.request.browser,
@@ -1636,6 +2131,9 @@ fn dispatch_input(
         key,
         modifiers,
         selection: None,
+        box_css: None,
+        in_viewport: None,
+        scroll: None,
         delivered: false,
         diff: None,
     };
@@ -1855,6 +2353,18 @@ pub(super) fn expire(shared: &RuntimeShared, now: Instant) {
     for id in expired {
         fail_scroll(shared, id, CefError::PageScrollTimedOut(id));
     }
+    let expired = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .values()
+        .filter_map(|pending| (pending.deadline <= now).then_some(pending.id))
+        .collect::<Vec<_>>();
+    for id in expired {
+        fail_screenshot(shared, id, CefError::ScreenshotTimedOut(id));
+    }
 }
 
 pub(super) fn next_delay(shared: &RuntimeShared, now: Instant) -> Option<Duration> {
@@ -1885,7 +2395,21 @@ pub(super) fn next_delay(shared: &RuntimeShared, now: Instant) -> Option<Duratio
         .values()
         .map(|pending| pending.deadline.saturating_duration_since(now))
         .min();
-    handles.into_iter().chain(outlines).chain(scrolls).min()
+    let screenshots = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending
+        .values()
+        .map(|pending| pending.deadline.saturating_duration_since(now))
+        .min();
+    handles
+        .into_iter()
+        .chain(outlines)
+        .chain(scrolls)
+        .chain(screenshots)
+        .min()
 }
 
 pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, document_changed: bool) {
@@ -1955,7 +2479,23 @@ pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, documen
             })
             .collect::<Vec<_>>()
     };
-    if removed_handles.is_empty() && removed_outlines.is_empty() && removed_scrolls.is_empty() {
+    let removed_screenshots = {
+        let state = shared
+            .interaction
+            .screenshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| (pending.request.browser == browser).then_some(*id))
+            .collect::<Vec<_>>()
+    };
+    if removed_handles.is_empty()
+        && removed_outlines.is_empty()
+        && removed_scrolls.is_empty()
+        && removed_screenshots.is_empty()
+    {
         return;
     }
     let mut state = shared
@@ -2001,6 +2541,21 @@ pub(super) fn cancel_browser(shared: &RuntimeShared, browser: BrowserId, documen
             CefError::PageScrollDocumentChanged(id)
         } else {
             CefError::Native("browser closed during page scroll".into())
+        };
+        state.results.insert(id, Err(error));
+    }
+    drop(state);
+    let mut state = shared
+        .interaction
+        .screenshots
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for id in removed_screenshots {
+        state.pending.remove(&id);
+        let error = if document_changed {
+            CefError::ScreenshotDocumentChanged(id)
+        } else {
+            CefError::ScreenshotUnavailable(browser)
         };
         state.results.insert(id, Err(error));
     }
@@ -2090,6 +2645,56 @@ pub(super) fn on_console_message(
             )),
         };
         finish_dom_outline(shared, browser, id, &nonce, result);
+        return true;
+    }
+    if has_sentinel(message_ptr, api::SCREENSHOT_METRICS_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::SCREENSHOT_METRICS_SENTINEL) else {
+            return true;
+        };
+        let text = super::utf16_from_cef(message_ptr);
+        let parsed = api::parse_screenshot_metrics(&text, &nonce);
+        let mut state = shared
+            .interaction
+            .screenshots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = state
+            .pending
+            .values()
+            .find(|pending| pending.nonce == nonce && pending.request.browser == browser)
+            .map(|pending| pending.id)
+        {
+            state
+                .metrics
+                .insert(nonce, parsed.ok_or(CefError::MalformedScreenshotReport(id)));
+        }
+        drop(state);
+        shared.wake();
+        return true;
+    }
+    if has_sentinel(message_ptr, api::SCROLL_INTO_VIEW_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::SCROLL_INTO_VIEW_SENTINEL) else {
+            return true;
+        };
+        let text = super::utf16_from_cef(message_ptr);
+        let parsed = api::parse_scroll_into_view_report(&text, &nonce);
+        let mut state = shared
+            .interaction
+            .actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = state
+            .pending
+            .values()
+            .find(|pending| pending.nonce == nonce && pending.request.browser == browser)
+            .map(|pending| pending.id)
+        {
+            state
+                .scroll_into_view_reports
+                .insert(nonce, parsed.ok_or(CefError::MalformedPageActionReport(id)));
+        }
+        drop(state);
+        shared.wake();
         return true;
     }
     if has_sentinel(message_ptr, api::FOCUS_SENTINEL) {
@@ -2713,7 +3318,7 @@ fn take_devtools_result(
     shared: &RuntimeShared,
     browser: BrowserId,
     message_id: i32,
-) -> Option<bool> {
+) -> Option<DevToolsResult> {
     shared
         .interaction
         .devtools_results
@@ -2723,7 +3328,7 @@ fn take_devtools_result(
 }
 
 fn take_devtools_results(
-    results: &mut HashMap<(BrowserId, i32), bool>,
+    results: &mut HashMap<(BrowserId, i32), DevToolsResult>,
     browser: BrowserId,
     message_ids: &[i32],
 ) -> Option<Vec<bool>> {
@@ -2740,6 +3345,7 @@ fn take_devtools_results(
                 results
                     .remove(&(browser, *message_id))
                     .expect("all DevTools results were checked before removal")
+                    .success
             })
             .collect(),
     )
@@ -2769,6 +3375,16 @@ fn send_devtools(
     (unsafe { send(host, bytes.as_ptr().cast(), bytes.len()) }) != 0
 }
 
+fn send_devtools_raw(host: *mut cef150::_cef_browser_host_t, bytes: &[u8]) -> bool {
+    let Some(host_ref) = (unsafe { host.as_ref() }) else {
+        return false;
+    };
+    let Some(send) = host_ref.send_dev_tools_message else {
+        return false;
+    };
+    (unsafe { send(host, bytes.as_ptr().cast(), bytes.len()) }) != 0
+}
+
 fn execute_script(
     frame: *mut cef150::_cef_frame_t,
     script: &str,
@@ -2793,6 +3409,7 @@ fn action_handle(action: &api::PageAction) -> &str {
         api::PageAction::Click { handle, .. }
         | api::PageAction::Fill { handle, .. }
         | api::PageAction::PressKey { handle, .. } => handle,
+        api::PageAction::ScrollIntoView { handle } => handle,
         api::PageAction::SelectOption { target, .. } => match target {
             api::SelectOptionTarget::Handle(handle) => handle,
             api::SelectOptionTarget::Selector(_) => "",
@@ -2889,12 +3506,20 @@ unsafe extern "C" fn observer_on_method_result(
     _: *mut cef150::_cef_browser_t,
     message_id: core::ffi::c_int,
     success: core::ffi::c_int,
-    _: *const core::ffi::c_void,
-    _: usize,
+    result: *const core::ffi::c_void,
+    result_size: usize,
 ) {
     if self_.is_null() {
         return;
     }
+    // Screenshot bodies are the only result payloads we need; everything else
+    // ignores the bytes. Cap the copy so a malformed peer cannot exhaust memory.
+    const MAX_RESULT_BODY: usize = 64 * 1024 * 1024;
+    let body = if result.is_null() || result_size == 0 || result_size > MAX_RESULT_BODY {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(result.cast::<u8>(), result_size) }.to_vec()
+    };
     let observer = unsafe { &*(self_.cast::<InteractionObserver>()) };
     observer
         .shared
@@ -2902,7 +3527,13 @@ unsafe extern "C" fn observer_on_method_result(
         .devtools_results
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert((observer.browser, message_id), success != 0);
+        .insert(
+            (observer.browser, message_id),
+            DevToolsResult {
+                success: success != 0,
+                body,
+            },
+        );
     observer.shared.schedule_work(0);
 }
 
@@ -3042,21 +3673,36 @@ impl super::CefRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{take_devtools_results, BrowserId, FixedCommand};
+    use super::{take_devtools_results, BrowserId, DevToolsResult, FixedCommand};
     use std::collections::HashMap;
 
     #[test]
     fn input_ack_poll_keeps_early_results_until_the_full_batch_is_ready() {
         let browser = BrowserId(7);
-        let mut results = HashMap::from([((browser, 10), true)]);
+        let mut results = HashMap::from([(
+            (browser, 10),
+            DevToolsResult {
+                success: true,
+                body: Vec::new(),
+            },
+        )]);
 
         assert_eq!(
             take_devtools_results(&mut results, browser, &[10, 11]),
             None
         );
-        assert_eq!(results.get(&(browser, 10)), Some(&true));
+        assert_eq!(
+            results.get(&(browser, 10)).map(|result| result.success),
+            Some(true)
+        );
 
-        results.insert((browser, 11), false);
+        results.insert(
+            (browser, 11),
+            DevToolsResult {
+                success: false,
+                body: Vec::new(),
+            },
+        );
         assert_eq!(
             take_devtools_results(&mut results, browser, &[10, 11]),
             Some(vec![true, false])
@@ -3081,5 +3727,40 @@ mod tests {
         assert_eq!(select_up["params"]["type"], "keyUp");
         assert_eq!(backspace_down["params"]["type"], "keyDown");
         assert_eq!(backspace_up["params"]["type"], "keyUp");
+    }
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::normalize_screenshot;
+    use std::io::Cursor;
+
+    #[test]
+    fn downscale_preserves_aspect_ratio_and_png_format() {
+        let source = image::RgbaImage::from_fn(40, 20, |x, y| {
+            image::Rgba([(x * 6) as u8, (y * 12) as u8, 200, 255])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(source)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode fixture");
+        let (out, width, height) = normalize_screenshot(&bytes, 10).expect("normalize");
+        assert_eq!((width, height), (10, 5));
+        assert_eq!(&out[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded =
+            image::load_from_memory_with_format(&out, image::ImageFormat::Png).expect("decode");
+        assert_eq!((decoded.width(), decoded.height()), (10, 5));
+    }
+
+    #[test]
+    fn already_small_images_keep_their_bytes() {
+        let source = image::RgbaImage::from_fn(8, 4, |_, _| image::Rgba([1, 2, 3, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(source)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("encode fixture");
+        let (out, width, height) = normalize_screenshot(&bytes, 100).expect("normalize");
+        assert_eq!((width, height), (8, 4));
+        assert_eq!(out, bytes);
     }
 }

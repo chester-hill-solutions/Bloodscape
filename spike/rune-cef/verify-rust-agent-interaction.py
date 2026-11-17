@@ -56,12 +56,12 @@ def main():
         clients.append(second)
         _, caps = first.success('capabilities')
         assert caps['capabilities'] == ['act:page', 'act:tabs(own)', 'read:page', 'read:sidebar'], caps
-        assert caps['tool_count'] == 18, caps
+        assert caps['tool_count'] == 20, caps
         tools = first.call('tools/list', {})['tools']
         expected = (Path(__file__).resolve().parents[2] / 'rust/crab-protocol/tests/fixtures/tool-name-contract.txt').read_text().splitlines()
         assert sorted(t['name'] for t in tools) == sorted(expected)
         assert 'get_dom_outline' in {tool['name'] for tool in tools}
-        checks.append('explicit interaction grant; 18 executable tools; unchanged 69 descriptors')
+        checks.append('explicit interaction grant; 20 executable tools; unchanged 69 descriptors')
         _, initial = first.success('get_active_context')
         mixed, peer = JOURNEY.verify_mixed_profiles(first, initial)
         for verb, extra in (('get_element_handles', {}), ('click', {'handle': 'eh_missing'}),
@@ -238,6 +238,30 @@ def main():
         _, restored = first.success('scroll', {'tab_id': tab, 'delta_y': -5000})
         assert restored['scroll']['y'] == 0, restored
         checks.append('bounded wheel scroll reports post-scroll offsets and clamps deltas to the contract bound')
+
+        offscreen = handle('#offscreen')
+        _, brought = first.success(
+            'scroll_into_view', {'tab_id': tab, 'handle': offscreen}
+        )
+        assert brought['handle'] == offscreen, brought
+        assert brought['in_viewport'] is True, brought
+        assert brought['scroll']['y'] > 0, brought
+        assert brought['box']['width'] >= 0 and brought['box']['height'] >= 0, brought
+        first.refused(
+            'scroll_into_view', {'tab_id': tab, 'handle': 'eh_unknown'}, 'no_such_handle'
+        )
+        first.success(
+            'scroll_into_view', {'tab_id': tab, 'handle': handle('#agent-field')}
+        )
+        checks.append('scroll_into_view re-derives the handle, reports box/in-viewport/scroll and restores the top')
+
+        # Agent tabs run in a background space; a tab with no displayed surface is
+        # refused rather than answered with a black image. Capture itself needs a
+        # person watching the agent space, so it is not exercised here.
+        first.refused(
+            'screenshot', {'tab_id': tab, 'max_pixel_size': 200}, 'not_displayed'
+        )
+        checks.append('screenshot refuses a tab with no displayed surface instead of returning pixels')
 
         # Every refusal must precede effects; a reported delivery is never treated as site success.
         for selector, verb, allowed in (

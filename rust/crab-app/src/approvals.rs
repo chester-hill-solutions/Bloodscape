@@ -1,7 +1,7 @@
 //! The browser-side approval surface: one agent action at a time, decided by the person.
 
 use super::*;
-use crab_agent::endpoint::{ApprovalDecision, ApprovalRequest};
+use crab_agent::endpoint::ApprovalDecision;
 
 pub(super) fn pending(state: &State) -> bool {
     !state.approvals.is_empty()

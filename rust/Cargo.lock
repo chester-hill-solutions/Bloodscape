@@ -684,6 +684,7 @@ dependencies = [
 name = "crab-app"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "crab-agent",
  "crab-cef",
  "crab-protocol",
@@ -698,6 +699,8 @@ dependencies = [
 name = "crab-cef"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "image",
  "libloading",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

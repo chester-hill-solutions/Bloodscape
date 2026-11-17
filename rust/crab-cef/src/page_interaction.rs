@@ -13,6 +13,8 @@ pub const MAX_SELECTOR_BYTES: usize = 8_192;
 pub const MAX_ACTION_TEXT_BYTES: usize = 32_768;
 pub const MAX_SELECTION_BYTES: usize = 4_096;
 pub const MAX_SCROLL_DELTA: f64 = 5_000.0;
+pub const MAX_SCREENSHOT_PIXELS: u32 = 4_000;
+pub const MAX_CAPTURE_CSS_HEIGHT: f64 = 20_000.0;
 pub const DEFAULT_DOM_OUTLINE_NODES: usize = 400;
 pub const MAX_DOM_OUTLINE_NODES: usize = 2_000;
 pub const MAX_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,6 +25,8 @@ pub(super) const DOM_OUTLINE_SENTINEL: &str = "__crab_distilled_dom__";
 pub(super) const SELECT_OPTION_SENTINEL: &str = "__crab_select_option__";
 pub(super) const SCROLL_SENTINEL: &str = "__crab_page_scroll__";
 pub(super) const FOCUS_SENTINEL: &str = "__crab_focus__";
+pub(super) const SCROLL_INTO_VIEW_SENTINEL: &str = "__crab_scroll_into_view__";
+pub(super) const SCREENSHOT_METRICS_SENTINEL: &str = "__crab_screenshot_metrics__";
 const MAX_REPORT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
@@ -169,6 +173,42 @@ pub struct SelectOptionReport {
     pub is_truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ScreenshotRequestId(pub u64);
+
+#[derive(Clone, Debug)]
+pub struct ScreenshotRequest {
+    pub browser: BrowserId,
+    pub expected_document_version: u64,
+    pub max_pixel_size: u32,
+    pub full_page: bool,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScreenshotResult {
+    pub browser: BrowserId,
+    pub document_version: u64,
+    pub url: String,
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub css_width: f64,
+    pub css_height: f64,
+    pub page_height: Option<f64>,
+    pub captured_height: Option<f64>,
+    pub is_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScreenshotMetrics {
+    pub inner_width: f64,
+    pub inner_height: f64,
+    pub device_pixel_ratio: f64,
+    pub scroll_width: f64,
+    pub scroll_height: f64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PageAction {
     Click {
@@ -187,6 +227,9 @@ pub enum PageAction {
     SelectOption {
         target: SelectOptionTarget,
         choice: SelectOptionChoice,
+    },
+    ScrollIntoView {
+        handle: String,
     },
 }
 
@@ -235,6 +278,10 @@ pub struct PageActionResult {
     pub key: Option<String>,
     pub modifiers: u32,
     pub selection: Option<SelectOptionReport>,
+    /// Where the element ended up after `scroll_into_view`; `None` for pointer actions.
+    pub box_css: Option<Rect>,
+    pub in_viewport: Option<bool>,
+    pub scroll: Option<ScrollPosition>,
     /// CEF accepted and completed the fixed input operation; this does not claim the page changed.
     pub delivered: bool,
     pub diff: Option<PageActionDiff>,
@@ -274,6 +321,7 @@ pub(crate) fn validate_action_request(request: &PageActionRequest) -> bool {
             key,
             modifiers,
         } => valid_handle(handle) && *modifiers <= 0b1111 && valid_press_key(key),
+        PageAction::ScrollIntoView { handle } => valid_handle(handle),
         PageAction::SelectOption { target, choice } => {
             let target_valid = match target {
                 SelectOptionTarget::Handle(handle) => valid_handle(handle),
@@ -300,6 +348,12 @@ pub(crate) fn validate_scroll_request(request: &ScrollRequest) -> bool {
         && request.delta_y.is_finite()
         && request.delta_x.abs() <= MAX_SCROLL_DELTA
         && request.delta_y.abs() <= MAX_SCROLL_DELTA
+}
+
+pub(crate) fn validate_screenshot_request(request: &ScreenshotRequest) -> bool {
+    (1..=MAX_SCREENSHOT_PIXELS).contains(&request.max_pixel_size)
+        && request.timeout > Duration::ZERO
+        && request.timeout <= MAX_ACTION_TIMEOUT
 }
 
 fn valid_press_key(key: &str) -> bool {
@@ -657,6 +711,103 @@ pub(crate) fn scroll_position_script(nonce: &str) -> String {
     )
 }
 
+pub(crate) fn scroll_into_view_script(nonce: &str, handle: &str) -> String {
+    let handle = serde_json::to_string(handle).expect("handle serialization is infallible");
+    format!(
+        r#"(function(){{try{{var doc=document,w=window,reg=w.__crabRustHandles,wanted={handle};
+          function report(slot){{console.log('{SCROLL_INTO_VIEW_SENTINEL}{nonce}:'+JSON.stringify(slot));}}
+          if(!reg||reg.doc!==doc){{report({{found:false}});return;}}
+          var el=reg.byHandle.get(wanted);
+          if(!el||!el.isConnected||el.ownerDocument!==doc){{report({{found:false}});return;}}
+          try{{el.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});}}catch(e){{try{{el.scrollIntoView();}}catch(_e){{}}}}
+          setTimeout(function(){{try{{
+            if(!el.isConnected||el.ownerDocument!==doc){{report({{found:false}});return;}}
+            var r=el.getBoundingClientRect(),tag=String(el.tagName||'').toLowerCase();
+            var role=(el.getAttribute&&el.getAttribute('role'))||(tag==='a'?'link':tag==='button'?'button':tag==='input'||tag==='textarea'?'textbox':'generic');
+            var x=r.left+r.width/2,y=r.top+r.height/2;
+            var root=doc.documentElement,width=root?root.clientWidth:0,height=root?root.clientHeight:0;
+            if(!(width>0))width=innerWidth||0;if(!(height>0))height=innerHeight||0;
+            report({{found:true,role:String(role),
+              in_viewport:x>=0&&y>=0&&x<innerWidth&&y<innerHeight,
+              box:{{x:r.left,y:r.top,width:r.width,height:r.height}},
+              scroll:{{x:Number(window.scrollX||window.pageXOffset||0),y:Number(window.scrollY||window.pageYOffset||0),
+                scroll_width:root?Number(root.scrollWidth||0):0,scroll_height:root?Number(root.scrollHeight||0):0,
+                viewport_width:width,viewport_height:height}}}});
+          }}catch(e){{}}}},60);
+        }}catch(e){{}}}})();"#,
+        handle = handle,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn parse_scroll_into_view_report(
+    message: &str,
+    nonce: &str,
+) -> Option<ParsedScrollIntoView> {
+    let prefix = format!("{SCROLL_INTO_VIEW_SENTINEL}{nonce}:");
+    let value = parse_json_report(message, &prefix)?;
+    let found = value.get("found")?.as_bool()?;
+    if !found {
+        return Some(ParsedScrollIntoView {
+            found: false,
+            box_css: Rect::default(),
+            in_viewport: false,
+            scroll: ScrollPosition {
+                x: 0.0,
+                y: 0.0,
+                scroll_width: 0.0,
+                scroll_height: 0.0,
+                viewport_width: 0.0,
+                viewport_height: 0.0,
+            },
+        });
+    }
+    let scroll = value.get("scroll")?;
+    Some(ParsedScrollIntoView {
+        found: true,
+        box_css: parse_rect(value.get("box")?)?,
+        in_viewport: value.get("in_viewport")?.as_bool()?,
+        scroll: ScrollPosition {
+            x: scroll.get("x")?.as_f64()?,
+            y: scroll.get("y")?.as_f64()?,
+            scroll_width: scroll.get("scroll_width")?.as_f64()?,
+            scroll_height: scroll.get("scroll_height")?.as_f64()?,
+            viewport_width: scroll.get("viewport_width")?.as_f64()?,
+            viewport_height: scroll.get("viewport_height")?.as_f64()?,
+        },
+    })
+}
+
+pub(crate) fn screenshot_metrics_script(nonce: &str) -> String {
+    format!(
+        r#"(function(){{try{{var d=document.documentElement;
+          console.log('{SCREENSHOT_METRICS_SENTINEL}{nonce}:'+JSON.stringify({{
+            inner_width:Number(innerWidth||0),inner_height:Number(innerHeight||0),
+            device_pixel_ratio:Number(devicePixelRatio||1),
+            scroll_width:d?Number(d.scrollWidth||0):0,scroll_height:d?Number(d.scrollHeight||0):0
+          }}));
+        }}catch(e){{}}}})();"#,
+        nonce = nonce,
+    )
+}
+
+pub(crate) fn parse_screenshot_metrics(message: &str, nonce: &str) -> Option<ScreenshotMetrics> {
+    let prefix = format!("{SCREENSHOT_METRICS_SENTINEL}{nonce}:");
+    let value = parse_json_report(message, &prefix)?;
+    let metrics = ScreenshotMetrics {
+        inner_width: value.get("inner_width")?.as_f64()?,
+        inner_height: value.get("inner_height")?.as_f64()?,
+        device_pixel_ratio: value.get("device_pixel_ratio")?.as_f64()?,
+        scroll_width: value.get("scroll_width")?.as_f64()?,
+        scroll_height: value.get("scroll_height")?.as_f64()?,
+    };
+    (metrics.inner_width > 0.0
+        && metrics.inner_height > 0.0
+        && metrics.device_pixel_ratio.is_finite()
+        && metrics.device_pixel_ratio > 0.0)
+        .then_some(metrics)
+}
+
 pub(crate) fn parse_handles_report(message: &str, nonce: &str) -> Option<ParsedHandles> {
     let prefix = format!("{HANDLES_SENTINEL}{nonce}:");
     let value = parse_json_report(message, &prefix)?;
@@ -960,6 +1111,14 @@ pub(crate) struct ParsedBox {
     pub found: bool,
     pub element: Option<ElementHandle>,
     pub mutation_gen: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ParsedScrollIntoView {
+    pub found: bool,
+    pub box_css: Rect,
+    pub in_viewport: bool,
+    pub scroll: ScrollPosition,
 }
 
 #[derive(Clone, Debug)]

@@ -46,6 +46,16 @@ pub enum InteractionRequest {
         delta_x: f64,
         delta_y: f64,
     },
+    ScrollIntoView {
+        tab_id: String,
+        handle: String,
+    },
+    Screenshot {
+        tab_id: String,
+        max_pixel_size: u32,
+        full_page: bool,
+        output: ScreenshotOutput,
+    },
     SelectOption {
         tab_id: String,
         target: SelectionTarget,
@@ -71,6 +81,12 @@ pub enum SelectionTarget {
 pub enum SelectionChoice {
     Label(String),
     Value(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScreenshotOutput {
+    Inline,
+    File,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,6 +195,47 @@ impl InteractionRequest {
                     delta_x: bounded_delta(args, "delta_x")?,
                     delta_y: bounded_delta(args, "delta_y")?,
                 })
+            }
+            "screenshot" => {
+                let tab_id = required_string(args, "tab_id")?;
+                validate_id("tab_id", &tab_id, &["si_", "tb_"])?;
+                let max_pixel_size = optional_scalar(args, "max_pixel_size")?
+                    .map(|value| parse_bounded_int("max_pixel_size", &value, 1, 4_000))
+                    .transpose()?
+                    .unwrap_or(1_200) as u32;
+                let full_page = match optional_scalar(args, "full_page")?.as_deref() {
+                    None | Some("false") => false,
+                    Some("true") => true,
+                    Some(value) => {
+                        return Err(JourneyError::UnknownValue {
+                            field: "full_page".into(),
+                            value: value.into(),
+                        })
+                    }
+                };
+                let output = match optional_scalar(args, "output")?.as_deref() {
+                    None | Some("inline") => ScreenshotOutput::Inline,
+                    Some("file") => ScreenshotOutput::File,
+                    Some(value) => {
+                        return Err(JourneyError::UnknownValue {
+                            field: "output".into(),
+                            value: value.into(),
+                        })
+                    }
+                };
+                Ok(Self::Screenshot {
+                    tab_id,
+                    max_pixel_size,
+                    full_page,
+                    output,
+                })
+            }
+            "scroll_into_view" => {
+                let tab_id = required_string(args, "tab_id")?;
+                validate_id("tab_id", &tab_id, &["si_", "tb_"])?;
+                let handle = required_string(args, "handle")?;
+                validate_id("handle", &handle, &["eh_"])?;
+                Ok(Self::ScrollIntoView { tab_id, handle })
             }
             "select_option" => {
                 let tab_id = required_string(args, "tab_id")?;

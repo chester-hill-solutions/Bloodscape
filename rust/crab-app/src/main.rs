@@ -1547,7 +1547,21 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                             agent::resume(state);
                         }
                     }),
-                ),
+                )
+                .child(if state.agent.is_some() {
+                    ui::Button::new("End")
+                        .variant(ui::ButtonVariant::Ghost)
+                        .size(ui::ButtonSize::Xs)
+                        .width(38.0)
+                        .build()
+                        .key("rust-agent-end")
+                        .label("End the agent session and revoke its authority")
+                        .on_press_tx(|state: &mut State, _tx: &mut Tx| {
+                            agent::end_session(state);
+                        })
+                } else {
+                    el().w(0.0)
+                }),
         )
         .child(el().h(1.0).w_full().fill(p.line))
         .child(

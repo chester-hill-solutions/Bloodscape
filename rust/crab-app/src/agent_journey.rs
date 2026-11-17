@@ -1,7 +1,10 @@
 //! Connection-owned background tab effects and nonblocking renderer/navigation work.
 use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use crab_agent::{
-    interaction::{DiffMode, InteractionRequest, SelectionChoice, SelectionTarget},
+    interaction::{
+        DiffMode, InteractionRequest, ScreenshotOutput, SelectionChoice, SelectionTarget,
+    },
     journey::{self, JourneyRequest, NavigationObservation, TabOwnership, ValidatedPageText},
     provider::{
         ApprovalSubject, BrowserProvider, ProviderCall, ProviderError, ProviderResult,
@@ -16,7 +19,8 @@ use crab_cef::{
     page_text::{PageTextRequest, PageTextRequestId, PageTextStatus},
     runtime::{
         CefError, ElementHandlesRequest, ElementHandlesRequestId, PageAction, PageActionDiff,
-        PageActionRefusal, PageActionRequest, PageActionRequestId, ScrollRequest, ScrollRequestId,
+        PageActionRefusal, PageActionRequest, PageActionRequestId, ScreenshotRequest,
+        ScreenshotRequestId, ScrollRequest, ScrollRequestId,
     },
 };
 use crab_protocol::{
@@ -58,6 +62,8 @@ const INTERACTION_TOOLS: &[&str] = &[
     "click",
     "fill",
     "scroll",
+    "scroll_into_view",
+    "screenshot",
     "select_option",
     "press_key",
 ];
@@ -115,6 +121,15 @@ enum Pending {
         native: ScrollRequestId,
         document_version: u64,
     },
+    Screenshot {
+        item: SidebarItemID,
+        browser: BrowserId,
+        native: ScreenshotRequestId,
+        document_version: u64,
+        full_page: bool,
+        output: ScreenshotOutput,
+        call_id: String,
+    },
 }
 pub(super) struct JourneyProvider<'a> {
     pub state: &'a mut State,
@@ -132,6 +147,10 @@ fn native_error(e: CefError) -> ProviderError {
         CefError::PageActionDocumentChanged(_) => "document_changed",
         CefError::PageScrollDocumentChanged(_) => "document_changed",
         CefError::PageScrollTimedOut(_) => "timed_out",
+        CefError::ScreenshotTimedOut(_) => "timed_out",
+        CefError::ScreenshotDocumentChanged(_) => "document_changed",
+        CefError::ScreenshotUnavailable(_) => "not_displayed",
+        CefError::InvalidScreenshotRequest => "out_of_range",
         CefError::InvalidPageScrollRequest => "out_of_range",
         CefError::UnknownPageScroll(_) => "no_such_tab",
         CefError::InvalidElementSelector(_) => "invalid_selector",
@@ -266,6 +285,9 @@ impl JourneyProvider<'_> {
             }
             Pending::Scroll { native, .. } => {
                 let _ = runtime.cancel_page_scroll(*native);
+            }
+            Pending::Screenshot { native, .. } => {
+                let _ = runtime.cancel_screenshot(*native);
             }
             Pending::Navigation { .. } => {}
         }
@@ -680,6 +702,19 @@ impl JourneyProvider<'_> {
                 delta_x,
                 delta_y,
             } => self.begin_scroll(call, tab_id, delta_x, delta_y),
+            InteractionRequest::ScrollIntoView { tab_id, handle } => self.begin_page_action(
+                call,
+                tab_id,
+                "scroll_into_view",
+                PageAction::ScrollIntoView { handle },
+                DiffMode::None,
+            ),
+            InteractionRequest::Screenshot {
+                tab_id,
+                max_pixel_size,
+                full_page,
+                output,
+            } => self.begin_screenshot(call, tab_id, max_pixel_size, full_page, output),
         }
     }
 
@@ -717,6 +752,47 @@ impl JourneyProvider<'_> {
             browser,
             native,
             document_version: snapshot.document_version,
+        }))
+    }
+
+    fn begin_screenshot(
+        &mut self,
+        call: &ProviderCall,
+        tab_id: String,
+        max_pixel_size: u32,
+        full_page: bool,
+        output: ScreenshotOutput,
+    ) -> Result<ProviderStart, ProviderError> {
+        let (item, browser) = self.owned(call, &tab_id, false)?;
+        if !call.grant.capabilities.contains(&Capability::ReadPage) {
+            return Err(failed("denied", "Missing read:page."));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let snapshot = self.snapshot(browser)?;
+        let native = self
+            .state
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+            .begin_screenshot(ScreenshotRequest {
+                browser,
+                expected_document_version: snapshot.document_version,
+                max_pixel_size,
+                full_page,
+                timeout: Duration::from_secs(7),
+            })
+            .map_err(native_error)?;
+        Ok(self.ticket(Pending::Screenshot {
+            item,
+            browser,
+            native,
+            document_version: snapshot.document_version,
+            full_page,
+            output,
+            call_id: call.call_id.clone(),
         }))
     }
 
@@ -758,6 +834,41 @@ impl JourneyProvider<'_> {
             tool: tool.into(),
         }))
     }
+}
+
+impl JourneyProvider<'_> {
+    fn screenshot_path(&self, call_id: &str) -> Option<PathBuf> {
+        let safe: String = call_id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+            .collect();
+        if safe.is_empty() {
+            return None;
+        }
+        let root = self.state.agent_support.clone()?;
+        Some(root.join("agent-screenshots").join(format!("{safe}.png")))
+    }
+}
+
+fn write_screenshot(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "screenshot path has no parent",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    use std::io::Write as _;
+    file.write_all(png)?;
+    file.sync_all()
 }
 
 impl BrowserProvider for JourneyProvider<'_> {
@@ -835,7 +946,14 @@ impl BrowserProvider for JourneyProvider<'_> {
         }
         if matches!(
             call.tool.as_str(),
-            "get_element_handles" | "click" | "fill" | "scroll" | "select_option" | "press_key"
+            "get_element_handles"
+                | "click"
+                | "fill"
+                | "scroll"
+                | "scroll_into_view"
+                | "screenshot"
+                | "select_option"
+                | "press_key"
         ) {
             return match InteractionRequest::parse(&call.tool, &call.arguments)
                 .map_err(contract_error)
@@ -861,7 +979,8 @@ impl BrowserProvider for JourneyProvider<'_> {
             | Pending::DomOutline { item, browser, .. }
             | Pending::ElementHandles { item, browser, .. }
             | Pending::PageAction { item, browser, .. }
-            | Pending::Scroll { item, browser, .. } => (item.clone(), *browser),
+            | Pending::Scroll { item, browser, .. }
+            | Pending::Screenshot { item, browser, .. } => (item.clone(), *browser),
         };
         if let Err(error) = self.pending_target(call, &item, browser) {
             self.cancel_native(&pending);
@@ -1257,6 +1376,122 @@ impl BrowserProvider for JourneyProvider<'_> {
                     }
                 }
             }
+            Pending::Screenshot {
+                native,
+                document_version,
+                full_page,
+                output,
+                call_id,
+                ..
+            } => {
+                let result = self
+                    .state
+                    .engine
+                    .borrow_mut()
+                    .as_mut()
+                    .ok_or(CefError::NotInitialized)
+                    .and_then(|runtime| runtime.poll_screenshot(native));
+                match result {
+                    Ok(None) => {
+                        self.state.journey.pending.insert(
+                            ticket,
+                            Pending::Screenshot {
+                                item,
+                                browser,
+                                native,
+                                document_version,
+                                full_page,
+                                output,
+                                call_id,
+                            },
+                        );
+                        None
+                    }
+                    Err(error) => Some(Err(native_error(error))),
+                    Ok(Some(result)) => {
+                        if result.browser != browser || result.document_version != document_version
+                        {
+                            return Some(Err(failed(
+                                "outcome_unknown",
+                                "The screenshot completed against a different document. Inspect the tab before retrying.",
+                            )));
+                        }
+                        if let Err(error) = self.pending_target(call, &item, browser) {
+                            return Some(Err(failed(
+                                "outcome_unknown",
+                                format!(
+                                    "The screenshot may have completed, but tab authority changed: {}",
+                                    error.message
+                                ),
+                            )));
+                        }
+                        let payload = match output {
+                            ScreenshotOutput::Inline => {
+                                let data = BASE64.encode(&result.png);
+                                if data.len() > 3 * 1024 * 1024 {
+                                    return Some(Err(failed(
+                                        "out_of_range",
+                                        "The inline PNG is too large for one reply; call screenshot with output=file.",
+                                    )));
+                                }
+                                json!({
+                                    "tab_id": item.as_str(),
+                                    "url": result.url,
+                                    "document_version": result.document_version,
+                                    "format": "png",
+                                    "encoding": "base64",
+                                    "width": result.width,
+                                    "height": result.height,
+                                    "css_width": result.css_width,
+                                    "css_height": result.css_height,
+                                    "page_height": result.page_height,
+                                    "captured_height": result.captured_height,
+                                    "is_truncated": result.is_truncated,
+                                    "bytes": result.png.len(),
+                                    "data": data,
+                                })
+                            }
+                            ScreenshotOutput::File => {
+                                let Some(path) = self.screenshot_path(&call_id) else {
+                                    return Some(Err(failed(
+                                        "state_unavailable",
+                                        "The agent support directory is unavailable; use output=inline.",
+                                    )));
+                                };
+                                if let Err(error) = write_screenshot(&path, &result.png) {
+                                    return Some(Err(failed(
+                                        "state_unavailable",
+                                        format!("Could not write the screenshot: {error}"),
+                                    )));
+                                }
+                                json!({
+                                    "tab_id": item.as_str(),
+                                    "url": result.url,
+                                    "document_version": result.document_version,
+                                    "format": "png",
+                                    "encoding": "file",
+                                    "width": result.width,
+                                    "height": result.height,
+                                    "css_width": result.css_width,
+                                    "css_height": result.css_height,
+                                    "page_height": result.page_height,
+                                    "captured_height": result.captured_height,
+                                    "is_truncated": result.is_truncated,
+                                    "bytes": result.png.len(),
+                                    "path": path.to_string_lossy(),
+                                })
+                            }
+                        };
+                        Some(Ok(page_content_result(
+                            "screenshot",
+                            payload,
+                            "The PNG is what the tab rendered at capture time. For a viewport capture, CSS sizes convert click_at points; for a full-page capture y is document-relative.",
+                            None,
+                            None,
+                        )))
+                    }
+                }
+            }
             Pending::PageAction {
                 native,
                 document_version,
@@ -1359,6 +1594,21 @@ impl BrowserProvider for JourneyProvider<'_> {
                                 "character_count": result.character_count,
                                 "key": result.key,
                                 "modifiers": result.modifiers,
+                                "box": result.box_css.map(|rect| json!({
+                                    "x": rect.x,
+                                    "y": rect.y,
+                                    "width": rect.width,
+                                    "height": rect.height,
+                                })),
+                                "in_viewport": result.in_viewport,
+                                "scroll": result.scroll.as_ref().map(|scroll| json!({
+                                    "x": scroll.x,
+                                    "y": scroll.y,
+                                    "scroll_width": scroll.scroll_width,
+                                    "scroll_height": scroll.scroll_height,
+                                    "viewport_width": scroll.viewport_width,
+                                    "viewport_height": scroll.viewport_height,
+                                })),
                                 "selection": result.selection.as_ref().map(|selection| json!({
                                     "value": selection.value,
                                     "label": selection.label,
@@ -1511,7 +1761,7 @@ mod mixed_profile_tests {
         assert_eq!(provider.implemented_tools(), INTERACTION_TOOLS);
         assert!(INTERACTION_TOOLS.starts_with(TOOLS));
         assert!(INTERACTION_TOOLS.contains(&"get_dom_outline"));
-        assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 6);
+        assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 8);
     }
 
     #[test]
