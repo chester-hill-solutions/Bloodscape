@@ -3,6 +3,7 @@
 //! The page-authored data returned here is untrusted. Scripts are private builders; callers can
 //! select only a bounded CSS scope and never supply JavaScript or a DevTools method.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::runtime::{BrowserId, Rect};
@@ -239,6 +240,35 @@ pub(crate) fn resolve_handle_script(nonce: &str, handle: &str) -> String {
     )
 }
 
+pub(crate) fn action_snapshot_script(nonce: &str) -> String {
+    format!(
+        r#"(function(){{try{{var doc=document,w=window,reg=w.__crabRustHandles;
+          if(!reg||reg.doc!==doc){{var gen=(w.crypto&&w.crypto.randomUUID)?w.crypto.randomUUID().replace(/-/g,''):
+            Date.now().toString(36)+Math.random().toString(36).slice(2);
+            reg={{doc:doc,prefix:'eh_'+gen+'_',next:1,byElement:new WeakMap(),byHandle:new Map()}};
+            w.__crabRustHandles=reg;}}
+          function handle(el){{var h=reg.byElement.get(el);if(h)return h;h=reg.prefix+reg.next++;
+            reg.byElement.set(el,h);reg.byHandle.set(h,el);return h;}}
+          function visible(el){{if(!el.isConnected)return false;var r=el.getBoundingClientRect();
+            if(r.width<=0||r.height<=0)return false;for(var n=el;n&&n.nodeType===1;n=n.parentElement){{
+              var s=getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||parseFloat(s.opacity||'1')<=0)return false;}}
+            return true;}}
+          var selector='a[href],button,input:not([type=hidden]),select,textarea,[contenteditable]:not([contenteditable=false]),[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="combobox"],[role="switch"],[role="option"],[role="menuitem"]';
+          var nodes=doc.querySelectorAll(selector),out=[],truncated=nodes.length>1000;
+          for(var i=0;i<nodes.length&&out.length<1000;i++){{var el=nodes[i];if(!visible(el))continue;
+            var tag=String(el.tagName||'').toLowerCase();if(tag==='input'&&String(el.type).toLowerCase()==='hidden')continue;
+            var role=(el.getAttribute&&el.getAttribute('role'))||(tag==='a'?'link':tag==='button'?'button':tag==='textarea'||tag==='input'?'textbox':'generic');
+            var name=(el.getAttribute&&el.getAttribute('aria-label'))||(el.getAttribute&&el.getAttribute('title'))||
+              ((tag==='input'||tag==='textarea'||tag==='select')?(el.getAttribute&&el.getAttribute('name'))||el.id:el.innerText||el.textContent||el.id)||'';
+            name=String(name).replace(/\s+/g,' ').trim().slice(0,120);
+            out.push({{handle:handle(el),role:String(role).slice(0,80),name:name}});
+          }}
+          console.log('{DIFF_SENTINEL}{nonce}:'+JSON.stringify({{url:String(location.href),title:String(doc.title||''),elements:out,is_truncated:truncated}}));
+        }}catch(e){{}}}})();"#,
+        nonce = nonce,
+    )
+}
+
 pub(crate) fn parse_handles_report(message: &str, nonce: &str) -> Option<ParsedHandles> {
     let prefix = format!("{HANDLES_SENTINEL}{nonce}:");
     let value = parse_json_report(message, &prefix)?;
@@ -288,37 +318,73 @@ pub(crate) fn parse_box_report(message: &str, nonce: &str) -> Option<ParsedBox> 
     })
 }
 
-pub(crate) fn parse_diff_report(message: &str, nonce: &str) -> Option<PageActionDiff> {
+pub(crate) fn parse_action_snapshot_report(
+    message: &str,
+    nonce: &str,
+) -> Option<ParsedActionSnapshot> {
     let prefix = format!("{DIFF_SENTINEL}{nonce}:");
     let value = parse_value(message, &prefix)?;
-    let parse_rows = |key: &str| -> Option<Vec<PageActionDiffEntry>> {
-        let rows = value.get(key)?.as_array()?;
-        rows.iter()
-            .take(20)
-            .map(|row| {
-                Some(PageActionDiffEntry {
-                    handle: capped(row.get("handle")?.as_str()?, 128),
-                    role: capped(row.get("role")?.as_str()?, 80),
-                    name: capped(row.get("name")?.as_str()?, 120),
-                })
+    let rows = value.get("elements")?.as_array()?;
+    let elements = rows
+        .iter()
+        .take(MAX_ELEMENT_HANDLES)
+        .map(|row| {
+            Some(PageActionDiffEntry {
+                handle: capped(row.get("handle")?.as_str()?, 128),
+                role: capped(row.get("role")?.as_str()?, 80),
+                name: capped(row.get("name")?.as_str()?, 120),
             })
-            .collect()
-    };
-    let added = parse_rows("added")?;
-    let removed = parse_rows("removed")?;
-    Some(PageActionDiff {
-        url_changed: value.get("url_changed")?.as_bool()?,
-        title_changed: value.get("title_changed")?.as_bool()?,
-        document_changed: value.get("document_changed")?.as_bool()?,
-        added,
-        removed,
-        added_count: value.get("added_count")?.as_u64()? as usize,
-        removed_count: value.get("removed_count")?.as_u64()? as usize,
-        is_truncated: value.get("is_truncated")?.as_bool()?
-            || value.get("added")?.as_array()?.len() > 20
-            || value.get("removed")?.as_array()?.len() > 20,
-        settled_ms: value.get("settled_ms")?.as_u64()?,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ParsedActionSnapshot {
+        url: capped(value.get("url")?.as_str()?, 2048),
+        title: capped(value.get("title")?.as_str()?, 512),
+        elements,
+        is_truncated: value.get("is_truncated")?.as_bool()? || rows.len() > MAX_ELEMENT_HANDLES,
     })
+}
+
+pub(crate) fn compare_action_snapshots(
+    before: ParsedActionSnapshot,
+    after: ParsedActionSnapshot,
+    settled_ms: u64,
+) -> PageActionDiff {
+    let before_by_handle = before
+        .elements
+        .iter()
+        .map(|entry| (entry.handle.as_str(), entry))
+        .collect::<HashMap<_, _>>();
+    let after_by_handle = after
+        .elements
+        .iter()
+        .map(|entry| (entry.handle.as_str(), entry))
+        .collect::<HashMap<_, _>>();
+    let added = after
+        .elements
+        .iter()
+        .filter(|entry| !before_by_handle.contains_key(entry.handle.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let removed = before
+        .elements
+        .iter()
+        .filter(|entry| !after_by_handle.contains_key(entry.handle.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    PageActionDiff {
+        url_changed: before.url != after.url,
+        title_changed: before.title != after.title,
+        document_changed: false,
+        added_count: added.len(),
+        removed_count: removed.len(),
+        is_truncated: before.is_truncated
+            || after.is_truncated
+            || added.len() > 20
+            || removed.len() > 20,
+        added: added.into_iter().take(20).collect(),
+        removed: removed.into_iter().take(20).collect(),
+        settled_ms,
+    }
 }
 
 fn parse_json_report(message: &str, prefix: &str) -> Option<serde_json::Value> {
@@ -397,6 +463,14 @@ pub(crate) struct ParsedBox {
     pub mutation_gen: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedActionSnapshot {
+    pub url: String,
+    pub title: String,
+    pub elements: Vec<PageActionDiffEntry>,
+    pub is_truncated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +537,36 @@ mod tests {
             &format!("{HANDLES_SENTINEL}n:")
         )
         .is_none());
+    }
+
+    #[test]
+    fn action_snapshots_produce_bounded_structural_diffs() {
+        let before = parse_action_snapshot_report(
+            &format!(
+                "{DIFF_SENTINEL}n:{{\"url\":\"https://example.test/\",\"title\":\"Before\",\
+                 \"elements\":[{{\"handle\":\"eh_a_1\",\"role\":\"button\",\"name\":\"Existing\"}}],\
+                 \"is_truncated\":false}}"
+            ),
+            "n",
+        )
+        .unwrap();
+        let after = parse_action_snapshot_report(
+            &format!(
+                "{DIFF_SENTINEL}n:{{\"url\":\"https://example.test/\",\"title\":\"After\",\
+                 \"elements\":[{{\"handle\":\"eh_a_1\",\"role\":\"button\",\"name\":\"Existing\"}},\
+                 {{\"handle\":\"eh_a_2\",\"role\":\"button\",\"name\":\"Added control\"}}],\
+                 \"is_truncated\":false}}"
+            ),
+            "n",
+        )
+        .unwrap();
+        let diff = compare_action_snapshots(before, after, 12);
+
+        assert!(diff.title_changed);
+        assert_eq!(diff.added_count, 1);
+        assert_eq!(diff.added[0].name, "Added control");
+        assert_eq!(diff.removed_count, 0);
+        assert_eq!(diff.settled_ms, 12);
+        assert!(action_snapshot_script("n").contains(&format!("{DIFF_SENTINEL}n:")));
     }
 }

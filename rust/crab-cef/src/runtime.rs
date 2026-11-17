@@ -524,6 +524,25 @@ pub struct CefRuntime {
 }
 
 /// Failures from CEF startup, native embedding, browser operations, or teardown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageActionRefusal {
+    NotDisplayed,
+    NotEditable,
+    OutsideViewport,
+    NotActionable,
+}
+
+impl std::fmt::Display for PageActionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotDisplayed => "not displayed",
+            Self::NotEditable => "not editable",
+            Self::OutsideViewport => "outside the viewport",
+            Self::NotActionable => "not actionable",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CefError {
     WrongThread,
@@ -579,6 +598,7 @@ pub enum CefError {
     PageActionDocumentChanged(PageActionRequestId),
     PageActionBrowserClosed(PageActionRequestId),
     MalformedPageActionReport(PageActionRequestId),
+    PageActionRefused(PageActionRequestId, PageActionRefusal),
     PageActionNotActionable(PageActionRequestId),
     /// Another page action is already running in this browser.
     PageActionBusy(BrowserId),
@@ -729,6 +749,9 @@ impl std::fmt::Display for CefError {
                 "page action report {} was malformed or exceeded its bound",
                 id.0
             ),
+            Self::PageActionRefused(id, reason) => {
+                write!(f, "page action target {} was refused: {reason}", id.0)
+            }
             Self::PageActionNotActionable(id) => {
                 write!(f, "page action target {} is not actionable", id.0)
             }

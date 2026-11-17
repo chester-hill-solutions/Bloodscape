@@ -10,7 +10,7 @@ use crab_cef::{
     page_text::{PageTextRequest, PageTextRequestId, PageTextStatus},
     runtime::{
         CefError, ElementHandlesRequest, ElementHandlesRequestId, PageAction, PageActionDiff,
-        PageActionRequest, PageActionRequestId,
+        PageActionRefusal, PageActionRequest, PageActionRequestId,
     },
 };
 use crab_protocol::{
@@ -105,8 +105,17 @@ fn native_error(e: CefError) -> ProviderError {
     let code = match e {
         CefError::PageTextTimedOut(_) => "timed_out",
         CefError::PageDocumentChanged(_) => "document_changed",
+        CefError::PageActionDocumentChanged(_) => "document_changed",
+        CefError::InvalidElementSelector(_) => "invalid_selector",
         CefError::PageBrowserClosed(_) => "no_such_tab",
         CefError::PageActionNoSuchHandle(_) => "no_such_handle",
+        CefError::PageActionNotActionable(_) => "not_actionable",
+        CefError::PageActionRefused(_, reason) => match reason {
+            PageActionRefusal::NotDisplayed => "not_displayed",
+            PageActionRefusal::NotEditable => "not_editable",
+            PageActionRefusal::OutsideViewport => "outside_viewport",
+            PageActionRefusal::NotActionable => "not_actionable",
+        },
         CefError::InvalidPageTextRequest => "out_of_range",
         _ => "state_unavailable",
     };

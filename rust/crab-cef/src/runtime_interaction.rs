@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::cef150;
 use crate::page_interaction as api;
-use crate::runtime::{BrowserId, CefError, RuntimeCore, RuntimeShared};
+use crate::runtime::{BrowserId, CefError, PageActionRefusal, RuntimeCore, RuntimeShared};
 
 static NEXT_HANDLES_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -38,9 +38,20 @@ enum ActionStage {
     ResolveHandle {
         nonce: String,
     },
+    CaptureBefore {
+        nonce: String,
+        element: api::ElementHandle,
+        point_css: (f64, f64),
+    },
     Input {
         message_ids: Vec<i32>,
         result: api::PageActionResult,
+        before: Option<api::ParsedActionSnapshot>,
+    },
+    CaptureAfter {
+        nonce: String,
+        result: api::PageActionResult,
+        before: api::ParsedActionSnapshot,
     },
 }
 
@@ -51,6 +62,7 @@ struct PendingAction {
     nonce: String,
     start_url: String,
     start_frame_identifier: String,
+    started_at: Instant,
     deadline: Instant,
     stage: ActionStage,
 }
@@ -59,6 +71,7 @@ struct PendingAction {
 struct ActionsState {
     pending: HashMap<api::PageActionRequestId, PendingAction>,
     reports: HashMap<String, Result<api::ParsedBox, CefError>>,
+    diff_reports: HashMap<String, Result<api::ParsedActionSnapshot, CefError>>,
     results: HashMap<api::PageActionRequestId, Result<api::PageActionResult, CefError>>,
 }
 
@@ -130,12 +143,19 @@ pub(super) fn begin_handles(
         .get(&request.browser)
         .cloned()
         .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let id = api::ElementHandlesRequestId(NEXT_HANDLES_ID.fetch_add(1, Ordering::Relaxed));
     validate_browser(
         core,
         request.browser,
         request.expected_document_version,
         &snapshot,
-    )?;
+    )
+    .map_err(|refusal| match refusal {
+        BrowserRefusal::Closed => CefError::UnknownBrowser(request.browser),
+        BrowserRefusal::Loading => CefError::PageBrowserLoading(request.browser),
+        BrowserRefusal::Closing => CefError::PageBrowserClosing(request.browser),
+        BrowserRefusal::DocumentChanged => CefError::ElementHandlesDocumentChanged(id),
+    })?;
     let get_frame = browser
         .cef_browser
         .as_ref()
@@ -156,7 +176,6 @@ pub(super) fn begin_handles(
     let (start_url, start_frame_identifier) =
         unsafe { super::frame_identity(&core.shared, frame.as_ptr()) }
             .ok_or(CefError::BrowserCreationFailed)?;
-    let id = api::ElementHandlesRequestId(NEXT_HANDLES_ID.fetch_add(1, Ordering::Relaxed));
     let nonce = format!(
         "{:x}-{:x}-{:x}",
         std::process::id(),
@@ -229,12 +248,19 @@ pub(super) fn begin_action(
         .get(&request.browser)
         .cloned()
         .ok_or(CefError::UnknownBrowser(request.browser))?;
+    let id = api::PageActionRequestId(NEXT_ACTION_ID.fetch_add(1, Ordering::Relaxed));
     validate_browser(
         core,
         request.browser,
         request.expected_document_version,
         &snapshot,
-    )?;
+    )
+    .map_err(|refusal| match refusal {
+        BrowserRefusal::Closed => CefError::UnknownBrowser(request.browser),
+        BrowserRefusal::Loading => CefError::PageActionDocumentChanged(id),
+        BrowserRefusal::Closing => CefError::PageBrowserClosing(request.browser),
+        BrowserRefusal::DocumentChanged => CefError::PageActionDocumentChanged(id),
+    })?;
     let browser = core
         .browsers
         .get(&request.browser)
@@ -272,7 +298,6 @@ pub(super) fn begin_action(
             return Err(CefError::PageActionBusy(request.browser));
         }
     }
-    let id = api::PageActionRequestId(NEXT_ACTION_ID.fetch_add(1, Ordering::Relaxed));
     let nonce = format!(
         "a-{:x}-{:x}-{:x}",
         std::process::id(),
@@ -280,13 +305,15 @@ pub(super) fn begin_action(
         id.0
     );
     let message_id = next_devtools_id();
+    let started_at = Instant::now();
     let pending = PendingAction {
         id,
-        deadline: Instant::now() + request.timeout,
+        deadline: started_at + request.timeout,
         request: request.clone(),
         nonce: nonce.clone(),
         start_url,
         start_frame_identifier,
+        started_at,
         stage: ActionStage::EnableFocus { message_id },
     };
     core.shared
@@ -322,7 +349,8 @@ pub(super) fn poll_action(
     core: &mut RuntimeCore,
     id: api::PageActionRequestId,
 ) -> Result<Option<api::PageActionResult>, CefError> {
-    let shared = &core.shared;
+    let shared = core.shared.clone();
+    let shared = &*shared;
     if let Some(result) = shared
         .interaction
         .actions
@@ -360,7 +388,7 @@ pub(super) fn poll_action(
         fail_action(core, id, CefError::PageActionDocumentChanged(id));
         return Err(CefError::PageActionDocumentChanged(id));
     }
-    match pending.stage {
+    match pending.stage.clone() {
         ActionStage::EnableFocus { message_id } => {
             let Some(success) = take_devtools_result(shared, pending.request.browser, message_id)
             else {
@@ -422,127 +450,104 @@ pub(super) fn poll_action(
                 return Err(CefError::PageActionNoSuchHandle(id));
             };
             let click = matches!(pending.request.action, api::PageAction::Click { .. });
-            if !element.visible
-                || !element.enabled
+            let refusal = if !element.visible {
+                Some(PageActionRefusal::NotDisplayed)
+            } else if !element.in_viewport {
+                Some(PageActionRefusal::OutsideViewport)
+            } else if !element.enabled
+                || element.native_control.is_some()
                 || !element.receives_events
                 || !element.is_stable
-                || !element.in_viewport
-                || element.native_control.is_some()
-                || (!click && !element.editable)
             {
-                fail_action(core, id, CefError::PageActionNotActionable(id));
-                return Err(CefError::PageActionNotActionable(id));
+                Some(PageActionRefusal::NotActionable)
+            } else if !click && !element.editable {
+                Some(PageActionRefusal::NotEditable)
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                let error = CefError::PageActionRefused(id, reason);
+                fail_action(core, id, error.clone());
+                return Err(error);
             }
             let point = (
                 element.box_css.x + element.box_css.width / 2.0,
                 element.box_css.y + element.box_css.height / 2.0,
             );
-            let browser = core
-                .browsers
-                .get(&pending.request.browser)
-                .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
-            let get_host = browser
-                .cef_browser
-                .as_ref()
-                .get_host
+            if pending.request.include_diff {
+                let browser = core
+                    .browsers
+                    .get(&pending.request.browser)
+                    .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+                let frame = super::OwnedCef::new(unsafe {
+                    browser
+                        .cef_browser
+                        .as_ref()
+                        .get_main_frame
+                        .ok_or(CefError::BrowserCreationFailed)?(
+                        browser.cef_browser.as_ptr()
+                    )
+                })
                 .ok_or(CefError::BrowserCreationFailed)?;
-            let host = super::OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) })
-                .ok_or(CefError::BrowserCreationFailed)?;
-            let mut commands = vec![
-                FixedCommand::MouseMove(point.0, point.1),
-                FixedCommand::MouseDown(point.0, point.1, 1),
-            ];
-            match &pending.request.action {
-                api::PageAction::Click { click_count, .. } => {
-                    commands[1] =
-                        FixedCommand::MouseDown(point.0, point.1, i32::from(*click_count));
-                    commands.push(FixedCommand::MouseUp(
-                        point.0,
-                        point.1,
-                        i32::from(*click_count),
-                    ));
-                }
-                api::PageAction::Fill { text, .. } => {
-                    commands.push(FixedCommand::MouseUp(point.0, point.1, 1));
-                    commands.push(FixedCommand::SelectAll);
-                    if text.is_empty() {
-                        commands.push(FixedCommand::Backspace);
-                    } else {
-                        commands.push(FixedCommand::InsertText(text.clone()));
-                    }
-                }
-            }
-            let mut message_ids = Vec::new();
-            for command in commands {
-                let message_id = next_devtools_id();
-                if !send_devtools(
+                let script = api::action_snapshot_script(&nonce);
+                execute_script(
+                    frame.as_ptr(),
+                    &script,
+                    "crab-cef-internal://page-action-diff-before",
+                )?;
+                set_action_stage(
                     shared,
-                    pending.request.browser,
-                    host.as_ptr(),
-                    message_id,
-                    command,
-                ) {
-                    fail_action(core, id, CefError::Native("CEF rejected page input".into()));
-                    return Err(CefError::Native("CEF rejected page input".into()));
-                }
-                message_ids.push(message_id);
-            }
-            let focus_id = next_devtools_id();
-            if !send_devtools(
-                shared,
-                pending.request.browser,
-                host.as_ptr(),
-                focus_id,
-                FixedCommand::Focus(false),
-            ) {
-                fail_action(
-                    core,
                     id,
-                    CefError::Native("CEF rejected focus cleanup".into()),
+                    ActionStage::CaptureBefore {
+                        nonce,
+                        element,
+                        point_css: point,
+                    },
                 );
-                return Err(CefError::Native("CEF rejected focus cleanup".into()));
+                shared.schedule_work(0);
+                return Ok(None);
             }
-            message_ids.push(focus_id);
-            let (click_count, character_count) = match &pending.request.action {
-                api::PageAction::Click { click_count, .. } => (*click_count, 0),
-                api::PageAction::Fill { text, .. } => (1, text.chars().count()),
+            dispatch_input(core, &pending, element, point, None)?;
+            shared.schedule_work(0);
+            Ok(None)
+        }
+        ActionStage::CaptureBefore {
+            nonce,
+            element,
+            point_css,
+        } => {
+            let snapshot = shared
+                .interaction
+                .actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .diff_reports
+                .remove(&nonce);
+            let Some(snapshot) = snapshot else {
+                return Ok(None);
             };
-            let result = api::PageActionResult {
-                browser: pending.request.browser,
-                document_version: pending.request.expected_document_version,
-                url: pending.start_url,
-                handle: action_handle(&pending.request.action).to_owned(),
-                role: element.role,
-                point_css: point,
-                click_count,
-                character_count,
-                delivered: false,
-                diff: None,
-            };
-            set_action_stage(
-                shared,
-                id,
-                ActionStage::Input {
-                    message_ids,
-                    result,
-                },
-            );
+            let snapshot = snapshot?;
+            dispatch_input(core, &pending, element, point_css, Some(snapshot))?;
             shared.schedule_work(0);
             Ok(None)
         }
         ActionStage::Input {
             message_ids,
             mut result,
+            before,
         } => {
-            let mut success = true;
-            for message_id in &message_ids {
-                let Some(accepted) =
-                    take_devtools_result(shared, pending.request.browser, *message_id)
-                else {
-                    return Ok(None);
-                };
-                success &= accepted;
-            }
+            let acknowledgements = {
+                let mut results = shared
+                    .interaction
+                    .devtools_results
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                take_devtools_results(&mut results, pending.request.browser, &message_ids)
+            };
+            let Some(acknowledgements) = acknowledgements else {
+                return Ok(None);
+            };
+            let success = acknowledgements.into_iter().all(|accepted| accepted);
             if !success {
                 fail_action(
                     core,
@@ -554,6 +559,77 @@ pub(super) fn poll_action(
                 ));
             }
             result.delivered = true;
+            if let Some(before) = before {
+                let browser = core
+                    .browsers
+                    .get(&pending.request.browser)
+                    .ok_or(CefError::UnknownBrowser(pending.request.browser))?;
+                let frame = super::OwnedCef::new(unsafe {
+                    browser
+                        .cef_browser
+                        .as_ref()
+                        .get_main_frame
+                        .ok_or(CefError::BrowserCreationFailed)?(
+                        browser.cef_browser.as_ptr()
+                    )
+                })
+                .ok_or(CefError::BrowserCreationFailed)?;
+                let script = api::action_snapshot_script(&pending.nonce);
+                execute_script(
+                    frame.as_ptr(),
+                    &script,
+                    "crab-cef-internal://page-action-diff-after",
+                )?;
+                set_action_stage(
+                    shared,
+                    id,
+                    ActionStage::CaptureAfter {
+                        nonce: pending.nonce,
+                        result,
+                        before,
+                    },
+                );
+                shared.schedule_work(0);
+                return Ok(None);
+            }
+            complete_action(shared, id, Ok(result));
+            Ok(Some(
+                shared
+                    .interaction
+                    .actions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .results
+                    .remove(&id)
+                    .expect("completed action result")
+                    .unwrap(),
+            ))
+        }
+        ActionStage::CaptureAfter {
+            nonce,
+            mut result,
+            before,
+        } => {
+            let snapshot = shared
+                .interaction
+                .actions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .diff_reports
+                .remove(&nonce);
+            let Some(snapshot) = snapshot else {
+                return Ok(None);
+            };
+            let snapshot = snapshot?;
+            result.diff = Some(api::compare_action_snapshots(
+                before,
+                snapshot,
+                pending
+                    .started_at
+                    .elapsed()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ));
             complete_action(shared, id, Ok(result));
             Ok(Some(
                 shared
@@ -622,6 +698,113 @@ pub(super) fn cancel_action(
         }
     }
     complete_action(&core.shared, id, Err(CefError::PageActionCancelled(id)));
+    Ok(())
+}
+
+fn dispatch_input(
+    core: &mut RuntimeCore,
+    pending: &PendingAction,
+    element: api::ElementHandle,
+    point_css: (f64, f64),
+    before: Option<api::ParsedActionSnapshot>,
+) -> Result<(), CefError> {
+    let Some(browser) = core.browsers.get(&pending.request.browser) else {
+        let error = CefError::UnknownBrowser(pending.request.browser);
+        fail_action(core, pending.id, error);
+        return Err(CefError::UnknownBrowser(pending.request.browser));
+    };
+    let Some(get_host) = browser.cef_browser.as_ref().get_host else {
+        let error = CefError::BrowserCreationFailed;
+        fail_action(core, pending.id, error);
+        return Err(CefError::BrowserCreationFailed);
+    };
+    let Some(host) = super::OwnedCef::new(unsafe { get_host(browser.cef_browser.as_ptr()) }) else {
+        let error = CefError::BrowserCreationFailed;
+        fail_action(core, pending.id, error);
+        return Err(CefError::BrowserCreationFailed);
+    };
+    let mut commands = vec![
+        FixedCommand::MouseMove(point_css.0, point_css.1),
+        FixedCommand::MouseDown(point_css.0, point_css.1, 1),
+    ];
+    match &pending.request.action {
+        api::PageAction::Click { click_count, .. } => {
+            commands[1] =
+                FixedCommand::MouseDown(point_css.0, point_css.1, i32::from(*click_count));
+            commands.push(FixedCommand::MouseUp(
+                point_css.0,
+                point_css.1,
+                i32::from(*click_count),
+            ));
+        }
+        api::PageAction::Fill { text, .. } => {
+            commands.push(FixedCommand::MouseUp(point_css.0, point_css.1, 1));
+            commands.push(FixedCommand::SelectAll);
+            commands.push(FixedCommand::SelectAllUp);
+            if text.is_empty() {
+                commands.push(FixedCommand::Backspace);
+                commands.push(FixedCommand::BackspaceUp);
+            } else {
+                commands.push(FixedCommand::InsertText(text.clone()));
+            }
+        }
+    }
+    let shared = core.shared.clone();
+    let shared = &*shared;
+    let mut message_ids = Vec::new();
+    for command in commands {
+        let message_id = next_devtools_id();
+        if !send_devtools(
+            shared,
+            pending.request.browser,
+            host.as_ptr(),
+            message_id,
+            command,
+        ) {
+            let error = CefError::Native("CEF rejected page input".into());
+            fail_action(core, pending.id, error);
+            return Err(CefError::Native("CEF rejected page input".into()));
+        }
+        message_ids.push(message_id);
+    }
+    let focus_id = next_devtools_id();
+    if !send_devtools(
+        shared,
+        pending.request.browser,
+        host.as_ptr(),
+        focus_id,
+        FixedCommand::Focus(false),
+    ) {
+        let error = CefError::Native("CEF rejected focus cleanup".into());
+        fail_action(core, pending.id, error);
+        return Err(CefError::Native("CEF rejected focus cleanup".into()));
+    }
+    message_ids.push(focus_id);
+    let (click_count, character_count) = match &pending.request.action {
+        api::PageAction::Click { click_count, .. } => (*click_count, 0),
+        api::PageAction::Fill { text, .. } => (1, text.chars().count()),
+    };
+    let result = api::PageActionResult {
+        browser: pending.request.browser,
+        document_version: pending.request.expected_document_version,
+        url: pending.start_url.clone(),
+        handle: action_handle(&pending.request.action).to_owned(),
+        role: element.role,
+        point_css,
+        click_count,
+        character_count,
+        delivered: false,
+        diff: None,
+    };
+    set_action_stage(
+        shared,
+        pending.id,
+        ActionStage::Input {
+            message_ids,
+            result,
+            before,
+        },
+    );
     Ok(())
 }
 
@@ -785,6 +968,31 @@ pub(super) fn on_console_message(
     browser: BrowserId,
     message_ptr: *const cef150::cef_string_t,
 ) -> bool {
+    if has_sentinel(message_ptr, api::DIFF_SENTINEL) {
+        let Some(nonce) = report_nonce(message_ptr, api::DIFF_SENTINEL) else {
+            return true;
+        };
+        let text = super::utf16_from_cef(message_ptr);
+        let parsed = api::parse_action_snapshot_report(&text, &nonce);
+        let mut state = shared
+            .interaction
+            .actions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = state
+            .pending
+            .values()
+            .find(|pending| pending.nonce == nonce && pending.request.browser == browser)
+            .map(|pending| pending.id)
+        {
+            state
+                .diff_reports
+                .insert(nonce, parsed.ok_or(CefError::MalformedPageActionReport(id)));
+        }
+        drop(state);
+        shared.wake();
+        return true;
+    }
     if has_sentinel(message_ptr, api::BOX_SENTINEL) {
         let Some(nonce) = report_nonce(message_ptr, api::BOX_SENTINEL) else {
             return true;
@@ -964,17 +1172,21 @@ fn cancel_handles_nonce(
     shared.wake();
 }
 
+enum BrowserRefusal {
+    Closed,
+    Loading,
+    Closing,
+    DocumentChanged,
+}
+
 fn validate_browser(
     core: &RuntimeCore,
     browser: BrowserId,
     version: u64,
     snapshot: &super::BrowserSnapshot,
-) -> Result<(), CefError> {
+) -> Result<(), BrowserRefusal> {
     if snapshot.closed {
-        return Err(CefError::UnknownBrowser(browser));
-    }
-    if snapshot.loading {
-        return Err(CefError::PageBrowserLoading(browser));
+        return Err(BrowserRefusal::Closed);
     }
     if core
         .shared
@@ -984,10 +1196,15 @@ fn validate_browser(
         .contains(&browser)
         || core.shared.is_close_ready(browser)
     {
-        return Err(CefError::PageBrowserClosing(browser));
+        return Err(BrowserRefusal::Closing);
     }
+    // A stale handle is a document-identity refusal even while the next document loads; only a
+    // handle that belongs to this document waits on the load.
     if snapshot.document_version != version {
-        return Err(CefError::PageBrowserLoading(browser));
+        return Err(BrowserRefusal::DocumentChanged);
+    }
+    if snapshot.loading {
+        return Err(BrowserRefusal::Loading);
     }
     Ok(())
 }
@@ -1061,7 +1278,9 @@ enum FixedCommand {
     MouseDown(f64, f64, i32),
     MouseUp(f64, f64, i32),
     SelectAll,
+    SelectAllUp,
     Backspace,
+    BackspaceUp,
     InsertText(String),
 }
 
@@ -1097,6 +1316,14 @@ impl FixedCommand {
                 "Input.dispatchKeyEvent",
                 json!({
                     "type": "keyDown", "modifiers": 4, "key": "a", "code": "KeyA",
+                    "commands": ["selectAll"],
+                    "windowsVirtualKeyCode": 65, "nativeVirtualKeyCode": 0
+                }),
+            ),
+            Self::SelectAllUp => (
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp", "modifiers": 4, "key": "a", "code": "KeyA",
                     "windowsVirtualKeyCode": 65, "nativeVirtualKeyCode": 0
                 }),
             ),
@@ -1104,6 +1331,14 @@ impl FixedCommand {
                 "Input.dispatchKeyEvent",
                 json!({
                     "type": "keyDown", "modifiers": 0, "key": "Backspace",
+                    "code": "Backspace", "windowsVirtualKeyCode": 8,
+                    "nativeVirtualKeyCode": 0
+                }),
+            ),
+            Self::BackspaceUp => (
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp", "modifiers": 0, "key": "Backspace",
                     "code": "Backspace", "windowsVirtualKeyCode": 8,
                     "nativeVirtualKeyCode": 0
                 }),
@@ -1130,6 +1365,29 @@ fn take_devtools_result(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&(browser, message_id))
+}
+
+fn take_devtools_results(
+    results: &mut HashMap<(BrowserId, i32), bool>,
+    browser: BrowserId,
+    message_ids: &[i32],
+) -> Option<Vec<bool>> {
+    if message_ids
+        .iter()
+        .any(|message_id| !results.contains_key(&(browser, *message_id)))
+    {
+        return None;
+    }
+    Some(
+        message_ids
+            .iter()
+            .map(|message_id| {
+                results
+                    .remove(&(browser, *message_id))
+                    .expect("all DevTools results were checked before removal")
+            })
+            .collect(),
+    )
 }
 
 fn send_devtools(
@@ -1392,4 +1650,48 @@ fn ensure_observer(
         browser.0
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{take_devtools_results, BrowserId, FixedCommand};
+    use std::collections::HashMap;
+
+    #[test]
+    fn input_ack_poll_keeps_early_results_until_the_full_batch_is_ready() {
+        let browser = BrowserId(7);
+        let mut results = HashMap::from([((browser, 10), true)]);
+
+        assert_eq!(
+            take_devtools_results(&mut results, browser, &[10, 11]),
+            None
+        );
+        assert_eq!(results.get(&(browser, 10)), Some(&true));
+
+        results.insert((browser, 11), false);
+        assert_eq!(
+            take_devtools_results(&mut results, browser, &[10, 11]),
+            Some(vec![true, false])
+        );
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn fill_shortcuts_use_native_select_all_and_release_events() {
+        let select_down: serde_json::Value =
+            serde_json::from_slice(&FixedCommand::SelectAll.message(1)).unwrap();
+        let select_up: serde_json::Value =
+            serde_json::from_slice(&FixedCommand::SelectAllUp.message(2)).unwrap();
+        let backspace_down: serde_json::Value =
+            serde_json::from_slice(&FixedCommand::Backspace.message(3)).unwrap();
+        let backspace_up: serde_json::Value =
+            serde_json::from_slice(&FixedCommand::BackspaceUp.message(4)).unwrap();
+
+        assert_eq!(select_down["params"]["type"], "keyDown");
+        assert_eq!(select_down["params"]["modifiers"], 4);
+        assert_eq!(select_down["params"]["commands"][0], "selectAll");
+        assert_eq!(select_up["params"]["type"], "keyUp");
+        assert_eq!(backspace_down["params"]["type"], "keyDown");
+        assert_eq!(backspace_up["params"]["type"], "keyUp");
+    }
 }

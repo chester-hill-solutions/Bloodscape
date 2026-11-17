@@ -144,7 +144,7 @@ def main():
         clicked = handle('#agent-click')
         envelope, payload = first.success('click', {'tab_id': tab, 'handle': clicked})
         assert payload['handle'] == clicked and payload['click_count'] == 1
-        assert isinstance(payload['x'], (int, float)) and isinstance(payload['y'], (int, float))
+        assert isinstance(payload['point']['x'], (int, float)) and isinstance(payload['point']['y'], (int, float))
         assert envelope['outcome']['delivered'] is True, envelope
         text_contains('Clicked: 1; trusted: true')
         change = envelope.get('change')
