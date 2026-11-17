@@ -30,6 +30,7 @@ use rune::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -67,6 +68,8 @@ struct State {
     agent: Option<crab_agent::endpoint::ReadEndpoint>,
     agent_clients: usize,
     agent_activity: Vec<crab_agent::endpoint::AgentActivity>,
+    agent_support: Option<PathBuf>,
+    agent_mode: Option<config::AgentMode>,
     journey: agent::JourneyState,
     find: find_ui::FindState,
     native_flows: native_flows::NativeFlows,
@@ -133,6 +136,8 @@ impl State {
             agent: None,
             agent_clients: 0,
             agent_activity: Vec::new(),
+            agent_support: None,
+            agent_mode: None,
             journey: agent::JourneyState::default(),
             find: find_ui::FindState::default(),
             native_flows: native_flows::NativeFlows::default(),
@@ -1498,6 +1503,31 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                         .w(0.0)
                         .grow(1.0)
                         .min_w(0.0),
+                )
+                .child(
+                    ui::Button::new(if state.agent.is_some() {
+                        "Pause"
+                    } else {
+                        "Resume"
+                    })
+                    .variant(ui::ButtonVariant::Ghost)
+                    .size(ui::ButtonSize::Xs)
+                    .width(56.0)
+                    .enabled(state.agent_support.is_some())
+                    .build()
+                    .key("rust-agent-toggle")
+                    .label(if state.agent.is_some() {
+                        "Pause the connected agent"
+                    } else {
+                        "Resume the agent endpoint"
+                    })
+                    .on_press_tx(|state: &mut State, _tx: &mut Tx| {
+                        if state.agent.is_some() {
+                            agent::pause(state);
+                        } else {
+                            agent::resume(state);
+                        }
+                    }),
                 ),
         )
         .child(el().h(1.0).w_full().fill(p.line))

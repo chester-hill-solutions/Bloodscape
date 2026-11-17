@@ -438,7 +438,7 @@ fn endpoint_requires_exact_interaction_grant_and_uses_separate_discovery() {
     let mut overbroad = interaction.clone();
     overbroad.capabilities.insert(Capability::AskUser);
     assert!(ReadEndpoint::start_interaction(&root, overbroad).is_err());
-    let endpoint = ReadEndpoint::start_interaction(&root, interaction)
+    let endpoint = ReadEndpoint::start_interaction(&root, interaction.clone())
         .expect("exact grant starts interaction endpoint");
     let discovery: Value =
         serde_json::from_slice(&fs::read(root.join("rust-agent-interaction.json")).unwrap())
@@ -451,5 +451,11 @@ fn endpoint_requires_exact_interaction_grant_and_uses_separate_discovery() {
     assert!(!root.join("rust-agent-journey.json").exists());
     drop(endpoint);
     assert!(!root.join("rust-agent-interaction.json").exists());
+    // Pause/resume: the same support directory can publish the endpoint again.
+    let restarted = ReadEndpoint::start_interaction(&root, interaction)
+        .expect("a stopped endpoint can be started again");
+    assert!(root.join("rust-agent-interaction.json").exists());
+    assert_eq!(restarted.connection_count(), 0);
+    drop(restarted);
     fs::remove_dir_all(root).unwrap();
 }

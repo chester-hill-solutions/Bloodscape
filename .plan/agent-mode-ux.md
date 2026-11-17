@@ -1,6 +1,6 @@
 # Agent mode — the browser-side control surface
 
-**Date:** 2026-11-18. **Status:** design; slice 1 (activity) implemented.
+**Date:** 2026-11-18. **Status:** design; slices 1 (activity) and 2 (pause/resume) implemented.
 **Related:** `.plan/agent-first-browser-gaps.md` (gap 2), `.plan/harbour-design-target.md`,
 `.plan/harbour-feel.md`, `AGENT-SURFACE.md` §6/§12.
 
@@ -37,8 +37,9 @@ silently does nothing.
 ### 1. Session header (built, tightened)
 
 - Agent label, connection dot, `N own-tab clients` or `No agent connected`.
-- A **Pause** button that appears only while a session exists. Pause stops the endpoint, closes its
-  sockets, removes discovery and clears the feed; Resume republishes with the same grant and mode.
+- A **Pause** control (built). Pause stops the endpoint, closes its sockets, removes discovery and
+  clears the feed; Resume republishes the same grant and mode without relaunching the app. A restart
+  test covers the stop/publish lifecycle. End session (below) is still the only way to revoke.
 - The grant in words under the header on first connect: `read:sidebar, read:page, act:tabs(own),
   act:page`. One line, truncated, with the full list on hover/AX label.
 
@@ -122,8 +123,8 @@ agent ──MCP──▶ endpoint thread ──policy──▶ [allow] provider 
 
 ## Order
 
-1. **Activity feed** — done in this slice; endpoint ring + panel rows + bound test.
-2. **Pause / Resume** — endpoint lifecycle restart; no protocol change.
+1. **Activity feed** — done; endpoint ring + panel rows + bound test.
+2. **Pause / Resume** — done; endpoint lifecycle restart with a contract test.
 3. **Approval queue** — policy park/answer + sheet + audit.
 4. **Sensitive-site gate** — policy table on top of the queue.
 5. **End session** — revoke and clear.

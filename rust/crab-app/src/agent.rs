@@ -16,6 +16,8 @@ pub(super) fn configure(
     support: &Path,
     mode: AgentMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    state.agent_support = Some(support.to_path_buf());
+    state.agent_mode = Some(mode);
     let profile =
         profiles::agent_profile_id(state).ok_or("The dedicated agent profile is not configured")?;
     let profile = EngineProfileId {
@@ -130,6 +132,26 @@ pub(super) fn poll(state: &mut State) -> bool {
     state.agent_activity = endpoint.activity();
     state.agent = Some(endpoint);
     state.agent_clients != before || state.document != before_document
+}
+
+/// Stop the endpoint and disconnect every agent. The launch grant is retained so
+/// Resume can publish the same endpoint again.
+pub(super) fn pause(state: &mut State) {
+    stop(state);
+    state.notice = "Agent paused".into();
+}
+
+pub(super) fn resume(state: &mut State) {
+    if state.agent.is_some() {
+        return;
+    }
+    let (Some(support), Some(mode)) = (state.agent_support.clone(), state.agent_mode) else {
+        return;
+    };
+    match configure(state, &support, mode) {
+        Ok(()) => state.notice = "Agent resumed".into(),
+        Err(error) => state.notice = format!("Could not resume the agent: {error}"),
+    }
 }
 
 pub(super) fn stop(state: &mut State) {
