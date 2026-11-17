@@ -56,7 +56,11 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 - Downloads land under `<support>/downloads` and are listed by `list_downloads`.
   Uploads come from `<support>/agent-uploads`, are capped at 1 MiB, refuse symlinks and
   paths, and use the headless grant's `upload:file` capability.
-- `crab-headless --once` prints page text and writes a PNG.
+- `crab-headless --once` prints page text and writes a PNG; `--check` validates
+  discovery/socket and `--probe` performs an MCP initialize + capabilities handshake.
+- The OCI image built and ran on Linux arm64; `--check`, `--probe` (28 tools), a
+  real PNG and a named-volume agent run passed. Native x86_64 is the user's next
+  spin on Ubuntu.
 - `Dockerfile` (Debian + Chromium, non-root, `/data` volume, healthcheck) and a Linux CI
   job that builds the container and checks a real PNG.
 - Local evidence: `python3 rust/crab-headless/smoke.py --binary … --chrome …` passes
@@ -69,7 +73,7 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 | H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | done for same-origin, cross-origin and nested frames; `frame_smoke.py` passes |
 | H2 | Downloads/uploads (`list_downloads`, bounded agent inbox) | parent | done; `transfer_smoke.py` passes |
 | H3 | Remote transport | parent | loopback TCP bridge + SSH tunnel; refuses non-loopback binds |
-| H4 | VM/container qualification | operator/CI | image authored with `--check` health; Docker host pending |
+| H4 | VM/container qualification | operator/CI | Linux arm64 container built; `--check`, `--probe` 28 tools and a real PNG pass; native x86_64 pending on the Ubuntu machine |
 | H5 | Task eval suite beyond the smoke | delegated then parent | `eval.py` passes; 28 tools |
 | S1 | Extract `crab-browser-core` and move the shell onto it | parent | design in [shell-on-core](shell-on-core.md) |
 
@@ -90,10 +94,10 @@ socket: 28 capabilities-filtered tools, 27 implemented. Verified locally:
 | Safety | explicit interaction grant, `upload:file` only on the headless grant, sensitive origins refuse `confirmation_required`, digest audit |
 | Eval | `eval.py`, `smoke.py`, `transfer_smoke.py`, `frame_smoke.py` all pass |
 
-Explicitly outside the v1 bar: VM run qualification on a Docker host (the
-remaining external check), an interactive per-action approval UI (headless uses
-a launch-time sensitive allowlist plus SSH transport), idle tab reclamation,
-and the shell (S1–S5).
+Explicitly outside the v1 bar: native x86_64 VM qualification (the remaining
+external check), an interactive per-action approval UI (headless uses a
+launch-time sensitive allowlist plus SSH transport), idle tab reclamation, and
+the shell (S1–S5).
 
 ## Next
 
