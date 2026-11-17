@@ -10,7 +10,7 @@
 mod cdp;
 mod provider;
 
-use crab_agent::{endpoint::ReadEndpoint, journey::own_tab_grant};
+use crab_agent::{endpoint::ReadEndpoint, interaction::interaction_grant};
 use crab_protocol::grant::{EngineProfileId, Transport};
 use provider::HeadlessProvider;
 use std::path::PathBuf;
@@ -89,7 +89,7 @@ fn run() -> Result<(), String> {
         libc::signal(libc::SIGINT, stop as *const () as usize);
         libc::signal(libc::SIGTERM, stop as *const () as usize);
     }
-    let grant = own_tab_grant(
+    let grant = interaction_grant(
         EngineProfileId {
             raw_value: "pf_headless".into(),
         },

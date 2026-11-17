@@ -49,6 +49,6 @@ users. A future TCP transport must add authentication before it is published.
 - Viewport is fixed at 1280×800 with DPR 1 via CDP emulation.
 - `screenshot` supports viewport and full-page capture and a long-edge
   downscale; CSS sizes are reported for click coordinates.
-- No desktop-only interaction verbs, panes, profiles UI, or downloads yet.
+- No DOM outline, frame-scoped reads, panes, profiles UI or downloads yet.
 - Linux/Chromium is a separate headless backend from the desktop CEF product;
   the wire contract, policy and audit are shared, feature parity is not claimed.

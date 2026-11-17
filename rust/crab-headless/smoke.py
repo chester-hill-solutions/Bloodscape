@@ -13,6 +13,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import urllib.parse
 
 
 class Client:
@@ -54,7 +55,23 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--chrome", type=Path, required=True)
     args = parser.parse_args()
-    url = "data:text/html,<h1>Headless CrabScape</h1><p>socket works</p>"
+    html = """<!doctype html><meta charset=utf-8><title>Headless</title>
+<h1>Headless CrabScape</h1>
+<label>Field <input id="field" value="old"></label>
+<button id="button" onclick="this.textContent='clicked'">go</button>
+<select id="choice" onchange="document.getElementById('out').textContent='select: '+this.value">
+  <option value="a">A</option><option value="b">B</option>
+</select>
+<p id="out">waiting</p>
+<div style="height:2200px" aria-hidden="true"></div>
+<button id="far" onclick="document.getElementById('out').textContent='far clicked'">far</button>
+<script>
+  const field = document.getElementById('field');
+  field.addEventListener('input', () => {
+    document.getElementById('out').textContent = 'value: ' + field.value;
+  });
+</script>"""
+    url = "data:text/html," + urllib.parse.quote(html)
     with tempfile.TemporaryDirectory(prefix="crab-headless-smoke-") as support:
         process = subprocess.Popen(
             [str(args.binary), "--agent", "--support-dir", support,
@@ -79,11 +96,53 @@ def main():
                 assert context["space_id"] == "sp_headless", context
                 tab = context["tab"]["id"]
                 _, page = client.success("get_page_text", {"tab_id": tab, "limit": 4096})
-                assert "socket works" in page["text"], page
+                assert "Headless CrabScape" in page["text"], page
+
+                def handle(selector):
+                    _, handles = client.success("get_element_handles", {
+                        "tab_id": tab, "selector": selector, "max_handles": 10
+                    })
+                    assert len(handles["elements"]) == 1, handles
+                    return handles["elements"][0]["handle"]
+
+                field = handle("#field")
+                _, filled = client.success("fill", {
+                    "tab_id": tab, "handle": field, "text": "café 日本", "diff": "none"
+                })
+                assert filled["characters"] == 7, filled
+                _, page = client.success("get_page_text", {"tab_id": tab})
+                assert "value: café 日本" in page["text"], page
+
+                key = handle("#field")
+                client.success("press_key", {"tab_id": tab, "handle": key, "key": "x"})
+                _, page = client.success("get_page_text", {"tab_id": tab})
+                assert "value: café 日本x" in page["text"], page
+
+                button = handle("#button")
+                _, clicked = client.success("click", {"tab_id": tab, "handle": button, "diff": "none"})
+                assert clicked["delivered"] is True, clicked
+                _, page = client.success("get_page_text", {"tab_id": tab})
+                assert "clicked" in page["text"], page
+
+                choice = handle("#choice")
+                _, selected = client.success("select_option", {
+                    "tab_id": tab, "handle": choice, "value": "b", "diff": "none"
+                })
+                assert selected["selection"]["value"] == "b", selected
+                _, page = client.success("get_page_text", {"tab_id": tab})
+                assert "select: b" in page["text"], page
+
+                far = handle("#far")
+                _, brought = client.success("scroll_into_view", {"tab_id": tab, "handle": far})
+                assert brought["in_viewport"] is True, brought
+                _, moved = client.success("scroll", {"tab_id": tab, "delta_y": -400})
+                assert moved["delta"]["y"] == -400, moved
+
                 _, shot = client.success("screenshot", {"tab_id": tab, "max_pixel_size": 240})
                 png = base64.b64decode(shot["data"])
                 assert png[:8] == b"\x89PNG\r\n\x1a\n", png[:8]
                 assert max(shot["width"], shot["height"]) <= 240, shot
+
                 _, opened = client.success("open_tab", {
                     "url": "data:text/html,<h1>Second</h1><p>tab</p>"
                 })
@@ -97,7 +156,9 @@ def main():
             finally:
                 client.close()
             print(json.dumps({"result": "pass", "tools": caps["tool_count"],
-                              "png_bytes": len(png), "png_size": [shot["width"], shot["height"]]}))
+                              "png_bytes": len(png), "png_size": [shot["width"], shot["height"]],
+                              "interaction": ["fill", "press_key", "click", "select_option",
+                                              "scroll", "scroll_into_view"]}))
         finally:
             process.terminate()
             try:

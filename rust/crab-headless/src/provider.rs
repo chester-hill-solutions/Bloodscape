@@ -2,6 +2,7 @@
 
 use crate::cdp::Cdp;
 use crab_agent::{
+    policy::sensitive_category,
     provider::{BrowserProvider, ProviderCall, ProviderError, ProviderResult, ProviderStart},
     reads::{self, LiveTab, ReadContext},
 };
@@ -35,6 +36,13 @@ const TOOLS: &[&str] = &[
     "wait_for_navigation",
     "get_page_text",
     "screenshot",
+    "get_element_handles",
+    "click",
+    "fill",
+    "press_key",
+    "select_option",
+    "scroll",
+    "scroll_into_view",
 ];
 
 struct TabState {
@@ -54,6 +62,7 @@ pub struct HeadlessProvider {
     tabs: BTreeMap<String, TabState>,
     active: Option<SidebarItemID>,
     next_id: u64,
+    document_version: u64,
 }
 
 impl HeadlessProvider {
@@ -97,6 +106,7 @@ impl HeadlessProvider {
             tabs: BTreeMap::new(),
             active: Some(SidebarItemID::new(FIRST_ITEM)),
             next_id: 2,
+            document_version: 1,
         };
         provider.attach_new_target(FIRST_ITEM.to_owned(), url)?;
         Ok(provider)
@@ -156,6 +166,7 @@ impl HeadlessProvider {
         let session = tab.session.clone();
         self.cdp
             .call("Page.navigate", json!({"url": url}), Some(&session))?;
+        self.document_version += 1;
         if let Some(tab) = self.tabs.get_mut(item.as_str()) {
             tab.url = url.to_owned();
             tab.loading = true;
@@ -515,12 +526,476 @@ impl HeadlessProvider {
                     }),
                 ))
             }
+            "get_element_handles" => self.handles(call),
+            "click" => self.click(call),
+            "fill" => self.fill(call),
+            "press_key" => self.press_key(call),
+            "select_option" => self.select_option(call),
+            "scroll" => self.scroll(call),
+            "scroll_into_view" => self.scroll_into_view(call),
             "screenshot" => self.screenshot(call),
             _ => Err(ProviderError::new(
                 "state_unavailable",
                 "This tool is not implemented by the headless browser.",
             )),
         }
+    }
+
+    fn tab_item(&self, call: &ProviderCall) -> Result<SidebarItemID, ProviderError> {
+        let raw = call
+            .arguments
+            .get("tab_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "tab_id is required"))?;
+        self.resolve(raw)
+    }
+
+    fn sensitive_error(&self, item: &SidebarItemID) -> Option<ProviderError> {
+        let url = self.tabs.get(item.as_str())?.url.clone();
+        let category = sensitive_category(&url)?;
+        Some(ProviderError::new(
+            "confirmation_required",
+            format!("{category} sites require the person's approval; headless has no approval channel yet."),
+        ))
+    }
+
+    fn resolve_element(
+        &mut self,
+        item: &SidebarItemID,
+        handle: &str,
+    ) -> Result<Value, ProviderError> {
+        let script = RESOLVE_SCRIPT.replace("__HANDLE__", &json_string(handle));
+        let value = self
+            .evaluate(item, &script)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        if value.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(ProviderError::new(
+                "no_such_handle",
+                "The handle is stale or does not exist in this document.",
+            ));
+        }
+        Ok(value)
+    }
+
+    fn actionability(&self, value: &Value, editable: bool) -> Result<(), ProviderError> {
+        if value.get("visible").and_then(Value::as_bool) != Some(true) {
+            return Err(ProviderError::new(
+                "not_displayed",
+                "The element is not displayed.",
+            ));
+        }
+        if value.get("in_viewport").and_then(Value::as_bool) != Some(true)
+            || value.get("receives_events").and_then(Value::as_bool) != Some(true)
+        {
+            return Err(ProviderError::new(
+                "not_actionable",
+                "The element is covered or its centre is outside the viewport.",
+            ));
+        }
+        if value.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return Err(ProviderError::new(
+                "not_actionable",
+                "The element is disabled.",
+            ));
+        }
+        if editable && value.get("editable").and_then(Value::as_bool) != Some(true) {
+            return Err(ProviderError::new(
+                "not_editable",
+                "The element is not editable.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn handles(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if call.arguments.contains_key("frame_id") {
+            return Err(ProviderError::new(
+                "unavailable",
+                "frame-scoped element reads are not implemented in the headless backend",
+            ));
+        }
+        let max = call
+            .arguments
+            .get("max_handles")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 1000);
+        let selector = match call.arguments.get("selector") {
+            None | Some(Value::Null) => "null".to_string(),
+            Some(Value::String(selector)) => json_string(selector),
+            Some(_) => {
+                return Err(ProviderError::new(
+                    "unknown_value",
+                    "selector must be a string",
+                ));
+            }
+        };
+        let script = HANDLES_SCRIPT
+            .replace("__SELECTOR__", &selector)
+            .replace("__MAX__", &max.to_string());
+        let value = self
+            .evaluate(&item, &script)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let elements = value
+            .get("elements")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if elements.is_empty()
+            && value.get("invalid_selector").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(ProviderError::new(
+                "invalid_selector",
+                "The CSS selector is invalid.",
+            ));
+        }
+        let tab = self.tabs.get(item.as_str());
+        let mut data = value.clone();
+        data["tab_id"] = json!(item.as_str());
+        data["url"] = json!(tab.map(|tab| tab.url.clone()));
+        data["stale_authority"] = json!(false);
+        data["document_changed"] = json!(false);
+        Ok(self.tool("get_element_handles", data))
+    }
+
+    fn click(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if let Some(error) = self.sensitive_error(&item) {
+            return Err(error);
+        }
+        let handle = call
+            .arguments
+            .get("handle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+        let value = self.resolve_element(&item, handle)?;
+        self.actionability(&value, false)?;
+        let x = value
+            .pointer("/point/x")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let y = value
+            .pointer("/point/y")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let count = call
+            .arguments
+            .get("click_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 2);
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+            self.cdp
+                .call(
+                    "Input.dispatchMouseEvent",
+                    json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count}),
+                    Some(&session),
+                )
+                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        }
+        Ok(self.tool(
+            "click",
+            json!({
+                "tab_id": item.as_str(),
+                "url": self.tabs.get(item.as_str()).map(|tab| tab.url.clone()),
+                "document_version": self.document_version,
+                "handle": handle,
+                "role": value.get("role").cloned().unwrap_or(Value::Null),
+                "point": {"x": x, "y": y},
+                "click_count": count,
+                "delivered": true,
+            }),
+        ))
+    }
+
+    fn fill(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if let Some(error) = self.sensitive_error(&item) {
+            return Err(error);
+        }
+        let handle = call
+            .arguments
+            .get("handle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+        let text = call
+            .arguments
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "text is required"))?;
+        let value = self.resolve_element(&item, handle)?;
+        self.actionability(&value, true)?;
+        if !value.get("native_control").is_none_or(Value::is_null) {
+            return Err(ProviderError::new(
+                "not_actionable",
+                "Native pickers are not filled in the headless backend.",
+            ));
+        }
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        let focus = FOCUS_SELECT_SCRIPT.replace("__HANDLE__", &json_string(handle));
+        let focused = self
+            .evaluate(&item, &focus)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        if focused.get("found").and_then(Value::as_bool) != Some(true) {
+            return Err(ProviderError::new("no_such_handle", "The handle is stale."));
+        }
+        if text.is_empty() {
+            self.cdp
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 0}),
+                    Some(&session),
+                )
+                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            self.cdp
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 0}),
+                    Some(&session),
+                )
+                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        } else {
+            self.cdp
+                .call("Input.insertText", json!({"text": text}), Some(&session))
+                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        }
+        Ok(self.tool(
+            "fill",
+            json!({
+                "tab_id": item.as_str(),
+                "url": self.tabs.get(item.as_str()).map(|tab| tab.url.clone()),
+                "document_version": self.document_version,
+                "handle": handle,
+                "role": value.get("role").cloned().unwrap_or(Value::Null),
+                "characters": text.chars().count(),
+                "character_count": text.chars().count(),
+                "delivered": true,
+            }),
+        ))
+    }
+
+    fn press_key(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if let Some(error) = self.sensitive_error(&item) {
+            return Err(error);
+        }
+        let handle = call
+            .arguments
+            .get("handle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+        let key = call
+            .arguments
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "key is required"))?;
+        let modifiers = parse_modifiers(call.arguments.get("modifiers"))?;
+        let value = self.resolve_element(&item, handle)?;
+        self.actionability(&value, false)?;
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        let focus = FOCUS_SCRIPT.replace("__HANDLE__", &json_string(handle));
+        self.evaluate(&item, &focus)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let (key, code, vk, text) = fixed_key(key, modifiers);
+        let mut params = json!({
+            "type": "keyDown", "modifiers": modifiers, "key": key, "code": code,
+            "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": 0
+        });
+        if let Some(text) = text {
+            params["text"] = json!(text);
+            params["unmodifiedText"] = json!(text);
+        }
+        self.cdp
+            .call("Input.dispatchKeyEvent", params, Some(&session))
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        self.cdp
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({"type": "keyUp", "modifiers": modifiers, "key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": 0}),
+                Some(&session),
+            )
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        Ok(self.tool(
+            "press_key",
+            json!({
+                "tab_id": item.as_str(),
+                "url": self.tabs.get(item.as_str()).map(|tab| tab.url.clone()),
+                "document_version": self.document_version,
+                "handle": handle,
+                "key": key,
+                "modifiers": modifiers,
+                "delivered": true,
+            }),
+        ))
+    }
+
+    fn select_option(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if let Some(error) = self.sensitive_error(&item) {
+            return Err(error);
+        }
+        let handle = call.arguments.get("handle").and_then(Value::as_str);
+        let selector = call.arguments.get("selector").and_then(Value::as_str);
+        if handle.is_some() == selector.is_some() {
+            return Err(ProviderError::new(
+                "unknown_value",
+                "Supply exactly one of handle or selector.",
+            ));
+        }
+        let label = call.arguments.get("label").and_then(Value::as_str);
+        let value = call.arguments.get("value").and_then(Value::as_str);
+        if label.is_some() == value.is_some() {
+            return Err(ProviderError::new(
+                "unknown_value",
+                "Supply exactly one of label or value.",
+            ));
+        }
+        if call.arguments.contains_key("frame_id") {
+            return Err(ProviderError::new(
+                "unavailable",
+                "frame-scoped select_option is not implemented in the headless backend",
+            ));
+        }
+        let locate = match handle {
+            Some(handle) => format!(
+                "var reg=window.__crabHeadless,el=reg&&reg.doc===document?reg.byHandle.get({}):null;",
+                json_string(handle)
+            ),
+            None => format!(
+                "var el;try{{el=document.querySelector({});}}catch(e){{return {{status:'invalid_selector'}};}}",
+                json_string(selector.unwrap_or(""))
+            ),
+        };
+        let (wanted, by_label) = match label {
+            Some(label) => (json_string(label), "true"),
+            None => (json_string(value.unwrap_or("")), "false"),
+        };
+        let script = SELECT_SCRIPT
+            .replace("__LOCATE__", &locate)
+            .replace("__WANTED__", &wanted)
+            .replace("__BY_LABEL__", by_label);
+        let selected = self
+            .evaluate(&item, &script)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        match selected.get("status").and_then(Value::as_str) {
+            Some("selected") => {}
+            Some("no_such_element") | Some("no_such_option") => {
+                return Err(ProviderError::new(
+                    "no_such_handle",
+                    "The select or option does not exist.",
+                ));
+            }
+            Some("ambiguous_option") | Some("ambiguous_element") | Some("refused") => {
+                return Err(ProviderError::new(
+                    "not_actionable",
+                    selected
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The select cannot be changed."),
+                ));
+            }
+            Some("invalid_selector") => {
+                return Err(ProviderError::new(
+                    "invalid_selector",
+                    "The CSS selector is invalid.",
+                ));
+            }
+            _ => {
+                return Err(ProviderError::new(
+                    "state_unavailable",
+                    "The page did not confirm the selection.",
+                ));
+            }
+        }
+        Ok(self.tool(
+            "select_option",
+            json!({
+                "tab_id": item.as_str(),
+                "url": self.tabs.get(item.as_str()).map(|tab| tab.url.clone()),
+                "document_version": self.document_version,
+                "selection": selected,
+                "delivered": true,
+            }),
+        ))
+    }
+
+    fn scroll(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if let Some(error) = self.sensitive_error(&item) {
+            return Err(error);
+        }
+        let delta_x = bounded_delta(&call.arguments, "delta_x")?;
+        let delta_y = bounded_delta(&call.arguments, "delta_y")?;
+        let point = self
+            .evaluate(&item, POINT_SCRIPT)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let x = point.get("x").and_then(Value::as_f64).unwrap_or(640.0);
+        let y = point.get("y").and_then(Value::as_f64).unwrap_or(400.0);
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        self.cdp
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": delta_x, "deltaY": delta_y, "button": "none", "buttons": 0}),
+                Some(&session),
+            )
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        std::thread::sleep(Duration::from_millis(120));
+        let scroll = self
+            .evaluate(&item, SCROLL_SCRIPT)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        Ok(self.tool(
+            "scroll",
+            json!({
+                "tab_id": item.as_str(),
+                "url": self.tabs.get(item.as_str()).map(|tab| tab.url.clone()),
+                "document_version": self.document_version,
+                "delta": {"x": delta_x, "y": delta_y},
+                "scroll": scroll,
+                "delivered": true,
+            }),
+        ))
+    }
+
+    fn scroll_into_view(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        let handle = call
+            .arguments
+            .get("handle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
+        let value = self.resolve_element(&item, handle)?;
+        Ok(self.tool(
+            "scroll_into_view",
+            json!({
+                "tab_id": item.as_str(),
+                "url": self.tabs.get(item.as_str()).map(|tab| tab.url.clone()),
+                "document_version": self.document_version,
+                "handle": handle,
+                "role": value.get("role").cloned().unwrap_or(Value::Null),
+                "box": value.get("box").cloned().unwrap_or(Value::Null),
+                "in_viewport": value.get("in_viewport").cloned().unwrap_or(Value::Bool(false)),
+                "scroll": value.get("scroll").cloned().unwrap_or(Value::Null),
+                "delivered": true,
+            }),
+        ))
     }
 
     fn screenshot(&mut self, call: &ProviderCall) -> ProviderResult {
@@ -589,6 +1064,214 @@ impl HeadlessProvider {
         ))
     }
 }
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).expect("string serializes")
+}
+
+fn bounded_delta(
+    arguments: &serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<f64, ProviderError> {
+    match arguments.get(field) {
+        None => Ok(0.0),
+        Some(value) => value
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(-5_000.0, 5_000.0))
+            .ok_or_else(|| {
+                ProviderError::new("out_of_range", format!("{field} must be a finite number"))
+            }),
+    }
+}
+
+fn parse_modifiers(raw: Option<&Value>) -> Result<u32, ProviderError> {
+    let Some(raw) = raw else {
+        return Ok(0);
+    };
+    let Some(raw) = raw.as_str() else {
+        return Err(ProviderError::new(
+            "unknown_value",
+            "modifiers must be a string",
+        ));
+    };
+    let mut modifiers = 0;
+    for token in raw
+        .split(',')
+        .map(|token| token.trim().to_ascii_lowercase())
+    {
+        if token.is_empty() {
+            continue;
+        }
+        modifiers |= match token.as_str() {
+            "option" | "alt" => 1,
+            "control" | "ctrl" => 2,
+            "cmd" | "command" => 4,
+            "shift" => 8,
+            _ => {
+                return Err(ProviderError::new(
+                    "unknown_value",
+                    format!("unknown modifier {token}"),
+                ))
+            }
+        };
+    }
+    Ok(modifiers)
+}
+
+fn fixed_key(raw: &str, modifiers: u32) -> (String, String, i32, Option<String>) {
+    let named = match raw {
+        "Enter" => Some(("Enter", "Enter", 13)),
+        "Tab" => Some(("Tab", "Tab", 9)),
+        "Escape" => Some(("Escape", "Escape", 27)),
+        "Backspace" => Some(("Backspace", "Backspace", 8)),
+        "ArrowUp" => Some(("ArrowUp", "ArrowUp", 38)),
+        "ArrowDown" => Some(("ArrowDown", "ArrowDown", 40)),
+        "ArrowLeft" => Some(("ArrowLeft", "ArrowLeft", 37)),
+        "ArrowRight" => Some(("ArrowRight", "ArrowRight", 39)),
+        "Home" => Some(("Home", "Home", 36)),
+        "End" => Some(("End", "End", 35)),
+        "PageUp" => Some(("PageUp", "PageUp", 33)),
+        "PageDown" => Some(("PageDown", "PageDown", 34)),
+        " " | "Space" => Some((" ", "Space", 32)),
+        _ => None,
+    };
+    if let Some((key, code, vk)) = named {
+        return (
+            key.to_owned(),
+            code.to_owned(),
+            vk,
+            (key == " ").then(|| " ".to_owned()),
+        );
+    }
+    let mut key = raw.to_owned();
+    if modifiers & 8 != 0 && key.chars().count() == 1 {
+        key = key.to_uppercase();
+    }
+    let upper = key.chars().next().unwrap_or(' ').to_ascii_uppercase();
+    let code = if upper.is_ascii_uppercase() {
+        format!("Key{upper}")
+    } else if upper.is_ascii_digit() {
+        format!("Digit{upper}")
+    } else {
+        String::new()
+    };
+    let text = if modifiers & 6 != 0 {
+        None
+    } else {
+        Some(key.clone())
+    };
+    (key, code, upper as i32, text)
+}
+
+const HANDLES_SCRIPT: &str = r#"(async () => {
+  const reg = window.__crabHeadless || (window.__crabHeadless = {doc: document, seq: 0, byHandle: new Map()});
+  if (reg.doc !== document) { reg.doc = document; reg.seq = 0; reg.byHandle = new Map(); }
+  const selector = __SELECTOR__;
+  const max = __MAX__;
+  let nodes;
+  try {
+    nodes = selector
+      ? Array.from(document.querySelectorAll(selector))
+      : Array.from(document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]'));
+  } catch (e) {
+    return {invalid_selector: true, elements: [], truncated: false, mutation_gen: 0, viewport: {x:0,y:0,width:innerWidth,height:innerHeight}};
+  }
+  const out = [];
+  for (const el of nodes) {
+    if (out.length >= max) break;
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const visible = style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0 && rect.width > 0 && rect.height > 0;
+    if (!visible) continue;
+    let handle = el.__crabHandle;
+    if (!handle) { handle = 'eh_' + (++reg.seq); el.__crabHandle = handle; reg.byHandle.set(handle, el); }
+    else if (!reg.byHandle.has(handle)) { reg.byHandle.set(handle, el); }
+    const tag = String(el.tagName || '').toLowerCase();
+    const type = String(el.type || '').toLowerCase();
+    const role = (el.getAttribute && el.getAttribute('role')) || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : (tag === 'input' || tag === 'textarea') ? 'textbox' : 'generic');
+    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    const hit = document.elementFromPoint(x, y);
+    const value = (tag === 'input' || tag === 'textarea' || tag === 'select') && type !== 'password' ? el.value : (el.innerText || el.textContent || '');
+    out.push({
+      handle,
+      role: String(role),
+      text: String(value || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+      tag,
+      id: el.id || null,
+      name: el.getAttribute && el.getAttribute('name') || null,
+      href: tag === 'a' && el.href ? String(el.href).slice(0, 2048) : null,
+      box: {x: rect.left, y: rect.top, width: rect.width, height: rect.height},
+      visible: true,
+      enabled: !el.disabled && !(el.matches && el.matches(':disabled')),
+      editable: !el.disabled && !el.readOnly && ((tag === 'textarea') || (tag === 'input' && ['', 'text','search','email','password','tel','url','number'].includes(type)) || el.isContentEditable),
+      receives_events: !!hit && (hit === el || el.contains(hit)),
+      in_viewport: x >= 0 && y >= 0 && x < innerWidth && y < innerHeight,
+      native_control: (tag === 'select' || ['file','date','time','color'].includes(type)) ? type : null,
+      mutation_gen: 0,
+    });
+  }
+  return {elements: out, truncated: nodes.length > out.length, mutation_gen: 0, viewport: {x:0,y:0,width:innerWidth,height:innerHeight}};
+})()"#;
+
+const RESOLVE_SCRIPT: &str = r#"(async () => {
+  const reg = window.__crabHeadless;
+  const el = reg && reg.doc === document ? reg.byHandle.get(__HANDLE__) : null;
+  if (!el || !el.isConnected) return {found: false};
+  el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const rect = el.getBoundingClientRect();
+  const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+  const tag = String(el.tagName || '').toLowerCase();
+  const type = String(el.type || '').toLowerCase();
+  const style = getComputedStyle(el);
+  const hit = document.elementFromPoint(x, y);
+  const role = (el.getAttribute && el.getAttribute('role')) || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : (tag === 'input' || tag === 'textarea') ? 'textbox' : 'generic');
+  return {
+    found: true,
+    box: {x: rect.left, y: rect.top, width: rect.width, height: rect.height},
+    point: {x, y},
+    role: String(role),
+    tag,
+    type,
+    id: el.id || null,
+    name: el.getAttribute && el.getAttribute('name') || null,
+    href: tag === 'a' && el.href ? String(el.href).slice(0, 2048) : null,
+    visible: style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0 && rect.width > 0 && rect.height > 0,
+    enabled: !el.disabled && !(el.matches && el.matches(':disabled')),
+    editable: !el.disabled && !el.readOnly && ((tag === 'textarea') || (tag === 'input' && ['', 'text','search','email','password','tel','url','number'].includes(type)) || el.isContentEditable),
+    native_control: (tag === 'select' || ['file','date','time','color'].includes(type)) ? type : null,
+    receives_events: !!hit && (hit === el || el.contains(hit)),
+    in_viewport: x >= 0 && y >= 0 && x < innerWidth && y < innerHeight,
+    scroll: {x: window.scrollX || 0, y: window.scrollY || 0, scroll_width: document.documentElement.scrollWidth || 0, scroll_height: document.documentElement.scrollHeight || 0, viewport_width: innerWidth, viewport_height: innerHeight},
+  };
+})()"#;
+
+const FOCUS_SCRIPT: &str = r#"(() => { const reg=window.__crabHeadless, el=reg&&reg.doc===document?reg.byHandle.get(__HANDLE__):null; if(el){el.focus();return true;} return false; })()"#;
+const FOCUS_SELECT_SCRIPT: &str = r#"(() => { const reg=window.__crabHeadless, el=reg&&reg.doc===document?reg.byHandle.get(__HANDLE__):null; if(!el) return {found:false}; el.focus(); try { if(el.select) el.select(); else if(document.execCommand) document.execCommand('selectAll'); } catch(e) {} return {found:true}; })()"#;
+const POINT_SCRIPT: &str = r#"(() => { const active=document.activeElement; if(active && active!==document.body){ const r=active.getBoundingClientRect(); if(r.width>0 && r.height>0) return {x:r.left+r.width/2,y:r.top+r.height/2}; } return {x:innerWidth/2,y:innerHeight/2}; })()"#;
+const SCROLL_SCRIPT: &str = r#"(() => ({x:window.scrollX||0,y:window.scrollY||0,scroll_width:document.documentElement.scrollWidth||0,scroll_height:document.documentElement.scrollHeight||0,viewport_width:innerWidth,viewport_height:innerHeight}))()"#;
+const SELECT_SCRIPT: &str = r#"(async () => {
+  __LOCATE__
+  if (!el) return {status: 'no_such_element'};
+  if (String(el.tagName || '').toLowerCase() !== 'select') return {status: 'refused', reason: 'not a native select'};
+  if (el.disabled || (el.matches && el.matches(':disabled'))) return {status: 'refused', reason: 'select is disabled'};
+  const normalize = s => String(s).replace(/\s+/g, ' ').trim();
+  const wanted = __WANTED__, byLabel = __BY_LABEL__;
+  const matches = [];
+  for (let i = 0; i < el.options.length; i++) {
+    const option = el.options[i];
+    if ((byLabel ? normalize(option.label) : String(option.value)) === (byLabel ? normalize(wanted) : wanted)) matches.push({option, index: i});
+  }
+  if (matches.length !== 1) return {status: matches.length ? 'ambiguous_option' : 'no_such_option', count: matches.length};
+  const option = matches[0].option;
+  if (option.disabled || (option.parentElement && String(option.parentElement.tagName).toLowerCase() === 'optgroup' && option.parentElement.disabled)) return {status: 'refused', reason: 'option or option group is disabled'};
+  for (let i = 0; i < el.options.length; i++) el.options[i].selected = i === matches[0].index;
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  const selected = Array.prototype.filter.call(el.options, o => o.selected);
+  return {status: 'selected', value: String(option.value), label: normalize(option.label), index: matches[0].index, events: ['input','change'], verified: selected.length === 1 && selected[0] === option, is_truncated: false};
+})()"#;
 
 fn normalize_png(png: &[u8], max_pixel_size: u32) -> Result<(Vec<u8>, u32, u32), String> {
     let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
