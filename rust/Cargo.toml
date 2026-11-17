@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crab-protocol", "crab-state", "crab-cef", "crab-agent", "crab-app", "crab-headless"]
+members = ["crab-protocol", "crab-state", "crab-cef", "crab-agent", "crab-app", "crab-headless", "crab-browser-core"]
 
 [patch.crates-io]
 # Rune pins this forked wgpu-hal source at the same immutable revision as the
