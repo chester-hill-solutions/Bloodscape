@@ -29,6 +29,14 @@ Use `--chrome PATH` or `CRAB_CHROME` when Chromium is not at a default path.
 `--sandbox` keeps Chromium's sandbox; the container path runs with
 `--no-sandbox` because a non-root container usually has no user namespace.
 
+Remote access is loopback-only: `--tcp 127.0.0.1:7777` writes `tcp.json` and
+bridges the Unix MCP socket over loopback. Use an SSH tunnel from the client
+(`ssh -L 7777:127.0.0.1:7777 vm`); the bridge refuses a non-loopback bind.
+
+Sensitive origins are refused unless explicitly allowed at launch, for example
+`--allow-sensitive https://www.chase.com`. This is the headless approval
+channel: an operator decision recorded at launch, not a per-action prompt.
+
 ## Container
 
 ```sh
@@ -52,8 +60,8 @@ users. A future TCP transport must add authentication before it is published.
   to answer them.
 - `screenshot` supports viewport and full-page capture and a long-edge
   downscale; CSS sizes are reported for click coordinates.
-- No nested-frame action mapping, panes, or profiles UI yet. Frame reads, fill and
-  click, downloads and bounded uploads are implemented. Waits are non-blocking, so a long wait on one
+- Nested-frame actions, panes and profiles UI are not part of the headless service.
+  Frame reads, fill and click, downloads and bounded uploads are implemented. Waits are non-blocking, so a long wait on one
   client does not stall another.
 - Linux/Chromium is a separate headless backend from the desktop CEF product;
   the wire contract, policy and audit are shared, feature parity is not claimed.

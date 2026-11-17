@@ -66,10 +66,10 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 | ID | Scope | Owner | State |
 |---|---|---|---|
-| H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | done for same/cross-origin one-level frames; `frame_smoke.py` passes |
+| H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | done for same-origin, cross-origin and nested frames; `frame_smoke.py` passes |
 | H2 | Downloads/uploads (`list_downloads`, bounded agent inbox) | parent | done; `transfer_smoke.py` passes |
-| H3 | Authenticated remote transport (TCP or local proxy with token/TLS) | parent | open; no unauthenticated endpoint |
-| H4 | VM/container qualification | operator/CI | image authored; Docker host pending |
+| H3 | Remote transport | parent | loopback TCP bridge + SSH tunnel; refuses non-loopback binds |
+| H4 | VM/container qualification | operator/CI | image authored with `--check` health; Docker host pending |
 | H5 | Task eval suite beyond the smoke | delegated then parent | `eval.py` passes; 28 tools |
 | S1 | Extract `crab-browser-core` and move the shell onto it | parent | design in [shell-on-core](shell-on-core.md) |
 
@@ -90,17 +90,17 @@ socket: 28 capabilities-filtered tools, 27 implemented. Verified locally:
 | Safety | explicit interaction grant, `upload:file` only on the headless grant, sensitive origins refuse `confirmation_required`, digest audit |
 | Eval | `eval.py`, `smoke.py`, `transfer_smoke.py`, `frame_smoke.py` all pass |
 
-Explicitly outside the v1 bar: nested-frame coordinate mapping, an approval
-channel for sensitive origins, authenticated TCP/remote transport, VM run
-qualification on a Docker host, idle reclamation/crash metrics, and the shell
-(S1–S5).
+Explicitly outside the v1 bar: VM run qualification on a Docker host (the
+remaining external check), an interactive per-action approval UI (headless uses
+a launch-time sensitive allowlist plus SSH transport), idle tab reclamation,
+and the shell (S1–S5).
 
 ## Next
 
 1. **Container qualification:** build and run the image on a Linux VM; verify non-root
    Chromium, fonts, `/data` socket access, SIGTERM shutdown and a restart.
-2. **Verb completion:** nested-frame coordinate mapping and the remaining
-   desktop-only verbs. One-level frame reads, fill and click are landed.
+2. **Verb completion:** the remaining desktop-only verbs. Frame reads/actions,
+   transfers, waits and the remote bridge are landed.
 3. **Transport:** an authenticated TCP/loopback listener for clients that cannot mount
    the Unix socket. No unauthenticated remote endpoint.
 4. **Resource bounds:** per-tab memory/page caps, screenshot byte caps, idle tab

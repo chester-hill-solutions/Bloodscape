@@ -63,15 +63,30 @@ pub struct HeadlessProvider {
     browser: HeadlessBrowser,
     waits: BTreeMap<u64, WaitState>,
     next_wait: u64,
+    allowed_sensitive: BTreeSet<String>,
 }
 
 impl HeadlessProvider {
-    pub fn start(chrome: &Path, support: &Path, url: &str, sandbox: bool) -> Result<Self, String> {
+    pub fn start(
+        chrome: &Path,
+        support: &Path,
+        url: &str,
+        sandbox: bool,
+        allowed_sensitive: Vec<String>,
+    ) -> Result<Self, String> {
         Ok(Self {
             browser: HeadlessBrowser::start(chrome, support, url, sandbox)?,
             waits: BTreeMap::new(),
             next_wait: 1,
+            allowed_sensitive: allowed_sensitive
+                .into_iter()
+                .filter_map(|raw| crab_agent::policy::origin_of(&raw))
+                .collect(),
         })
+    }
+
+    pub fn chrome_alive(&mut self) -> bool {
+        self.browser.chrome_alive()
     }
 
     pub fn smoke(&mut self, url: &str, png: Option<&Path>) -> Result<Value, String> {
@@ -109,9 +124,9 @@ impl HeadlessProvider {
         } else {
             let raw = call.arguments.get("tab_id").and_then(Value::as_str)?;
             let url = self.browser.tab_url(raw)?;
-            return sensitive_error(&url);
+            return self.sensitive_error_for_call(&url);
         };
-        sensitive_error(target)
+        self.sensitive_error_for_call(target)
     }
 
     fn begin_wait(&mut self, call: &ProviderCall) -> Option<ProviderStart> {
@@ -388,12 +403,36 @@ fn provider_error(error: CoreError) -> ProviderError {
     ProviderError::new(error.code, error.message)
 }
 
-fn sensitive_error(url: &str) -> Option<ProviderError> {
+fn sensitive_error_for(url: &str, allowed: &BTreeSet<String>) -> Option<ProviderError> {
     let category = sensitive_category(url)?;
+    let origin = crab_agent::policy::origin_of(url).unwrap_or_default();
+    if allowed.contains(&origin) {
+        return None;
+    }
     Some(ProviderError::new(
         "confirmation_required",
         format!(
-            "{category} sites require the person's approval; headless has no approval channel yet."
+            "{category} sites require the person's approval; allow the origin explicitly at launch."
         ),
     ))
+}
+
+impl HeadlessProvider {
+    fn sensitive_error_for_call(&self, url: &str) -> Option<ProviderError> {
+        sensitive_error_for(url, &self.allowed_sensitive)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sensitive_error_for;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn sensitive_origins_require_an_explicit_launch_allowlist() {
+        let allowed = BTreeSet::from(["https://www.chase.com".to_string()]);
+        assert!(sensitive_error_for("https://www.chase.com/login", &allowed).is_none());
+        assert!(sensitive_error_for("https://bank.example/", &allowed).is_none());
+        assert!(sensitive_error_for("https://www.chase.com/login", &BTreeSet::new()).is_some());
+    }
 }

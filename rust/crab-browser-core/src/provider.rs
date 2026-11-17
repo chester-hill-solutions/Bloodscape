@@ -147,6 +147,10 @@ impl HeadlessBrowser {
         Ok(provider)
     }
 
+    pub fn chrome_alive(&mut self) -> bool {
+        self.cdp.is_alive()
+    }
+
     pub fn document(&self) -> &WorkspaceDocument {
         &self.document
     }

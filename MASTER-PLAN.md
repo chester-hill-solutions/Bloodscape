@@ -98,7 +98,7 @@ R7 cleanup starts per replacement family once its Rust behavior and dependent ca
 2. **R5 (agent owner):** frame-scoped reads, the remaining declared wait/console verbs, and the daemon/CLI/transport slice. Keep 69 descriptors and the 20 executable tools compatible; update the catalogue, policy, fixtures and [AGENT-SURFACE.md](AGENT-SURFACE.md) together for any contract change.
 3. **R3 chat/Snip:** real chat delivery and rendered-pixel Snip only when the model/capture backends exist. Do not ship a composer that cannot send.
 4. **R4 (state/native owner):** one retained store/native family per slice with success, refusal, cancellation and cleanup evidence.
-5. **R8 (headless owner):** qualify the container on a Linux VM, then add nested-frame actions and authenticated remote transport. Downloads/uploads, one-level frame actions, non-blocking waits and resource caps are landed. Do not publish an unauthenticated TCP endpoint.
+5. **R8 (headless owner):** qualify the container on a Linux VM. Nested-frame actions, the loopback SSH bridge, sensitive allowlisting, health checks and transfers are landed. Do not publish an unauthenticated TCP endpoint.
 6. **Parent integration:** serialize shared composition/Cargo/lockfile edits, verify the affected Rust and native journey, and update this plan with the receipt. R6/R7/R9 remain open; R9 starts once R8 is qualified.
 
 Use the smallest useful swarm with explicit file ownership. Model availability and staffing are rediscovered at dispatch; old named model assignments and PIDs are not current instructions.

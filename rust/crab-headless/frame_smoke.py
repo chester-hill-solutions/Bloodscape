@@ -18,8 +18,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         port = self.server.server_port
-        if self.path == "/frame":
+        if self.path == "/nested":
+            body = b"""<h1>Nested frame</h1>
+<input id='inner-field' value='old'>
+<button id='inner-button' onclick="document.getElementById('inner-out').textContent='clicked'">inner button</button>
+<p id='inner-out'>wait</p>"""
+        elif self.path == "/frame":
             body = b"""<h1>Inner frame</h1>
+<iframe id='nested' src='/nested'></iframe>
 <input id='inner-field' value='old'>
 <button id='inner-button' onclick="document.getElementById('inner-out').textContent='clicked'">inner button</button>
 <p id='inner-out'>wait</p>"""
@@ -72,9 +78,9 @@ def main():
                     assert time.monotonic() < deadline, frames
                     time.sleep(0.2)
                 children = [f for f in frames["frames"] if not f["is_main"]]
-                assert len(children) == 2, frames
+                assert len(children) >= 3, frames
                 relations = {f["relation"] for f in children}
-                assert relations == {"same-origin", "cross-origin"}, frames
+                assert {"same-origin", "cross-origin"} <= relations, frames
                 for frame in children:
                     _, handles = client.success("get_element_handles", {
                         "tab_id": tab, "frame_id": frame["frame_id"],
@@ -86,7 +92,7 @@ def main():
                     _, outline = client.success("get_dom_outline", {
                         "tab_id": tab, "frame_id": frame["frame_id"], "max_nodes": 20
                     })
-                    assert outline["headings"][0]["text"] == "Inner frame", outline
+                    assert outline["headings"][0]["text"] in {"Inner frame", "Nested frame"}, outline
 
                     field = client.success("get_element_handles", {
                         "tab_id": tab, "frame_id": frame["frame_id"],

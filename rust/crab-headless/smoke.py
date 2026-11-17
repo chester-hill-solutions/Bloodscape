@@ -32,7 +32,11 @@ class Client:
         self.socket.sendall((json.dumps(request) + "\n").encode())
         raw = self.file.readline(4 * 1024 * 1024)
         assert raw.endswith(b"\n"), "complete bounded response required"
-        response = json.loads(raw)
+        try:
+            response = json.loads(raw)
+        except Exception:
+            print("RAW RESPONSE", repr(raw), file=sys.stderr)
+            raise
         assert response.get("id") == request["id"] and "error" not in response, response
         return response["result"]
 

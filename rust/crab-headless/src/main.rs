@@ -8,10 +8,12 @@
 //! and keeps running until SIGINT/SIGTERM.
 
 mod provider;
+mod tcp;
 
 use crab_agent::{endpoint::ReadEndpoint, interaction::headless_grant};
 use crab_protocol::grant::{EngineProfileId, Transport};
 use provider::HeadlessProvider;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -37,8 +39,11 @@ fn run() -> Result<(), String> {
     let mut url = "about:blank".to_string();
     let mut once = false;
     let mut agent = false;
+    let mut check = false;
     let mut png: Option<PathBuf> = None;
     let mut sandbox = false;
+    let mut allowed_sensitive: Vec<String> = Vec::new();
+    let mut tcp_address: Option<SocketAddr> = None;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -53,20 +58,38 @@ fn run() -> Result<(), String> {
             "--url" => url = arguments.next().ok_or("--url needs a value")?,
             "--once" => once = true,
             "--agent" => agent = true,
+            "--check" => check = true,
             "--png" => {
                 png = Some(PathBuf::from(
                     arguments.next().ok_or("--png needs a value")?,
                 ))
             }
             "--sandbox" => sandbox = true,
+            "--allow-sensitive" => allowed_sensitive.push(
+                arguments
+                    .next()
+                    .ok_or("--allow-sensitive needs an origin")?,
+            ),
+            "--tcp" => {
+                tcp_address = Some(
+                    arguments
+                        .next()
+                        .ok_or("--tcp needs an address")?
+                        .parse()
+                        .map_err(|error| format!("invalid --tcp address: {error}"))?,
+                );
+            }
             "--help" | "-h" => {
                 println!(
-                    "crab-headless [--agent] [--once] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox]"
+                    "crab-headless [--agent] [--once] [--check] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--tcp 127.0.0.1:PORT] [--allow-sensitive ORIGIN]..."
                 );
                 return Ok(());
             }
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if check {
+        return check_endpoint(&support);
     }
     if once == agent {
         return Err("choose exactly one of --once or --agent".into());
@@ -77,7 +100,8 @@ fn run() -> Result<(), String> {
         .ok_or("Chromium was not found; pass --chrome or CRAB_CHROME")?;
     std::fs::create_dir_all(&support).map_err(|error| error.to_string())?;
 
-    let mut provider = HeadlessProvider::start(&chrome, &support, &url, sandbox)?;
+    let mut provider =
+        HeadlessProvider::start(&chrome, &support, &url, sandbox, allowed_sensitive)?;
     if once {
         let payload = provider.smoke(&url, png.as_deref())?;
         println!("{}", serde_json::to_string(&payload).unwrap());
@@ -96,17 +120,45 @@ fn run() -> Result<(), String> {
     );
     let mut endpoint =
         ReadEndpoint::start_headless(&support, grant).map_err(|error| error.to_string())?;
+    if let Some(address) = tcp_address {
+        let local = tcp::start(address, support.clone())?;
+        eprintln!("crab-headless TCP bridge on {local} (loopback only; use an SSH tunnel)");
+    }
     eprintln!(
         "crab-headless ready support={} chrome={}",
         support.display(),
         chrome.display()
     );
+    let mut last_health = std::time::Instant::now();
     while !STOP.load(Ordering::Acquire) {
         endpoint.poll_provider(&mut provider);
+        if last_health.elapsed() >= Duration::from_millis(500) {
+            last_health = std::time::Instant::now();
+            if !provider.chrome_alive() {
+                eprintln!("crab-headless: Chromium exited; restarting the service");
+                endpoint.stop_provider(&mut provider);
+                std::process::exit(70);
+            }
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     endpoint.stop_provider(&mut provider);
     Ok(())
+}
+
+fn check_endpoint(support: &std::path::Path) -> Result<(), String> {
+    let discovery: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(support.join("rust-agent-headless.json"))
+            .map_err(|error| format!("no headless discovery: {error}"))?,
+    )
+    .map_err(|error| format!("invalid headless discovery: {error}"))?;
+    let socket = discovery
+        .get("socket")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("discovery has no socket")?;
+    std::os::unix::net::UnixStream::connect(socket)
+        .map(|_| ())
+        .map_err(|error| format!("socket is not accepting: {error}"))
 }
 
 fn default_chrome() -> Option<PathBuf> {

@@ -26,6 +26,6 @@ USER crab
 WORKDIR /data
 VOLUME ["/data"]
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s \
-    CMD test -f /data/rust-agent-headless.json || exit 1
+    CMD ["crab-headless", "--check", "--support-dir", "/data"]
 ENTRYPOINT ["crab-headless"]
 CMD ["--agent", "--support-dir", "/data", "--chrome", "/usr/bin/chromium", "--url", "about:blank"]

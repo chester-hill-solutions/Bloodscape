@@ -24,10 +24,21 @@ same directory and connects to that socket.
 ## Health and shutdown
 
 ```sh
-test -f /srv/crab-data/rust-agent-headless.json
+crab-headless --check --support-dir /srv/crab-data   # inside the container
 docker kill --signal TERM crab-headless
 docker logs --tail 20 crab-headless
 ```
+
+Remote clients use an SSH tunnel to the loopback bridge:
+
+```sh
+# inside the container: crab-headless ... --tcp 127.0.0.1:7777
+ssh -L 7777:127.0.0.1:7777 vm
+# then point the MCP client at 127.0.0.1:7777
+```
+
+Sensitive origins are refused unless the operator passes
+`--allow-sensitive https://host` at launch.
 
 The service handles SIGTERM by stopping the endpoint and killing Chromium. Check
 that no helper process survives:
@@ -46,6 +57,8 @@ pgrep -af 'chrome|chromium'   # must not show this container's processes
       `get_active_context`, navigates, fills a form and captures a PNG.
 - [ ] A second client can read while the first waits for an absent selector.
 - [ ] SIGTERM exits within 10 s; restart reuses `/data` and leaves no stale socket.
+- [ ] `--check` returns 0 while running and nonzero after shutdown.
+- [ ] The TCP bridge refuses a non-loopback bind and works through an SSH tunnel.
 - [ ] Memory stays under the container limit on a 10-tab navigation loop.
 
 ## Security

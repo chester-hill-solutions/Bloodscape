@@ -222,6 +222,11 @@ impl Cdp {
 }
 
 impl Cdp {
+    /// True while the Chromium child is still running.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Read pending renderer events and dismiss any JavaScript dialog. Called
     /// before answering a tool so an idle page cannot stay blocked.
     pub fn poll_events(&mut self) -> Result<(), String> {
