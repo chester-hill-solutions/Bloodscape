@@ -49,6 +49,7 @@ users. A future TCP transport must add authentication before it is published.
 - Viewport is fixed at 1280×800 with DPR 1 via CDP emulation.
 - `screenshot` supports viewport and full-page capture and a long-edge
   downscale; CSS sizes are reported for click coordinates.
-- No DOM outline, frame-scoped reads, panes, profiles UI or downloads yet.
+- No frame-scoped reads, panes, profiles UI or downloads yet. Waits block the single
+  service thread; multi-client concurrency needs a non-blocking wait state machine.
 - Linux/Chromium is a separate headless backend from the desktop CEF product;
   the wire contract, policy and audit are shared, feature parity is not claimed.

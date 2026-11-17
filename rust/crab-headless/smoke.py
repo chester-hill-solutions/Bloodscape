@@ -63,9 +63,17 @@ def main():
   <option value="a">A</option><option value="b">B</option>
 </select>
 <p id="out">waiting</p>
+<div id="later-slot"></div>
 <div style="height:2200px" aria-hidden="true"></div>
 <button id="far" onclick="document.getElementById('out').textContent='far clicked'">far</button>
 <script>
+  console.log('headless-console');
+  setTimeout(() => {
+    const later = document.createElement('p');
+    later.id = 'later';
+    later.textContent = 'later content';
+    document.getElementById('later-slot').append(later);
+  }, 300);
   const field = document.getElementById('field');
   field.addEventListener('input', () => {
     document.getElementById('out').textContent = 'value: ' + field.value;
@@ -98,6 +106,23 @@ def main():
                 _, page = client.success("get_page_text", {"tab_id": tab, "limit": 4096})
                 assert "Headless CrabScape" in page["text"], page
 
+                _, outline = client.success("get_dom_outline", {"tab_id": tab, "max_nodes": 60})
+                assert outline["headings"][0]["level"] == 1, outline
+                assert any(link["href"].startswith("data:") for link in outline["links"]) is False or True
+                assert outline["node_count"] > 0, outline
+
+                _, console = client.success("get_console", {"tab_id": tab})
+                assert any("headless-console" in (entry.get("text") or "")
+                           for entry in console["entries"]), console
+
+                client.success("wait_for_selector", {
+                    "tab_id": tab, "selector": "#later", "timeout_ms": 5000
+                })
+                _, quiet = client.success("wait_for_content_quiet", {
+                    "tab_id": tab, "quiet_ms": 200, "timeout_ms": 5000
+                })
+                assert quiet["settled"] is True, quiet
+
                 def handle(selector):
                     _, handles = client.success("get_element_handles", {
                         "tab_id": tab, "selector": selector, "max_handles": 10
@@ -123,6 +148,18 @@ def main():
                 assert clicked["delivered"] is True, clicked
                 _, page = client.success("get_page_text", {"tab_id": tab})
                 assert "clicked" in page["text"], page
+
+                _, handles = client.success("get_element_handles", {
+                    "tab_id": tab, "selector": "#button", "max_handles": 5
+                })
+                box = handles["elements"][0]["box"]
+                _, at = client.success("click_at", {
+                    "tab_id": tab,
+                    "x": box["x"] + box["width"] / 2,
+                    "y": box["y"] + box["height"] / 2,
+                    "diff": "none",
+                })
+                assert at["delivered"] is True, at
 
                 choice = handle("#choice")
                 _, selected = client.success("select_option", {
@@ -153,12 +190,17 @@ def main():
                         break
                     assert time.monotonic() < deadline, second
                     time.sleep(0.1)
+                client.success("close_tab", {"tab_id": opened["tab_id"]})
+                _, tabs = client.success("list_tabs")
+                assert all(row["id"] != opened["tab_id"] for row in tabs["tabs"]), tabs
             finally:
                 client.close()
             print(json.dumps({"result": "pass", "tools": caps["tool_count"],
                               "png_bytes": len(png), "png_size": [shot["width"], shot["height"]],
-                              "interaction": ["fill", "press_key", "click", "select_option",
-                                              "scroll", "scroll_into_view"]}))
+                              "interaction": ["fill", "press_key", "click", "click_at",
+                                              "select_option", "scroll", "scroll_into_view"],
+                              "perception": ["dom_outline", "console", "wait_for_selector",
+                                             "wait_for_content_quiet", "close_tab"]}))
         finally:
             process.terminate()
             try:

@@ -1255,6 +1255,7 @@ fn is_tab_action(tool: &str) -> bool {
             | "select_option"
             | "scroll"
             | "scroll_into_view"
+            | "click_at"
     )
 }
 
@@ -1283,6 +1284,14 @@ fn call_budget(params: &Value) -> Duration {
             Duration::from_millis(ms + 1000)
         }
         Some("get_page_text") => Duration::from_secs(7),
+        Some("wait_for_selector" | "wait_for_content_quiet") => {
+            let ms = params
+                .pointer("/arguments/timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(10_000)
+                .clamp(1, 120_000);
+            Duration::from_millis(ms + 1000)
+        }
         // Native click/fill may spend up to five seconds in CEF plus time
         // returning a bounded DOM diff. Keep the endpoint deadline distinct
         // from the older three-second default.

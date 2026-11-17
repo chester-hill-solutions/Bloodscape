@@ -21,6 +21,7 @@ pub struct Cdp {
     next_id: u64,
     buffer: Vec<u8>,
     results: HashMap<u64, Value>,
+    events: Vec<Value>,
 }
 
 impl Cdp {
@@ -83,6 +84,7 @@ impl Cdp {
             next_id: 0,
             buffer: Vec::new(),
             results: HashMap::new(),
+            events: Vec::new(),
         };
         cdp.wait_for_browser()?;
         Ok(cdp)
@@ -159,9 +161,19 @@ impl Cdp {
             };
             if let Some(id) = value.get("id").and_then(Value::as_u64) {
                 self.results.insert(id, value);
+            } else if self.events.len() < 2_000 {
+                self.events.push(value);
             }
         }
         Ok(())
+    }
+}
+
+impl Cdp {
+    /// Drain renderer events collected since the last call. The provider turns
+    /// console/log events into its bounded per-tab ring.
+    pub fn take_events(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.events)
     }
 }
 

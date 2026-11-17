@@ -43,6 +43,12 @@ const TOOLS: &[&str] = &[
     "select_option",
     "scroll",
     "scroll_into_view",
+    "click_at",
+    "get_dom_outline",
+    "get_console",
+    "wait_for_selector",
+    "wait_for_content_quiet",
+    "close_tab",
 ];
 
 struct TabState {
@@ -63,6 +69,7 @@ pub struct HeadlessProvider {
     active: Option<SidebarItemID>,
     next_id: u64,
     document_version: u64,
+    console: BTreeMap<String, Vec<Value>>,
 }
 
 impl HeadlessProvider {
@@ -107,6 +114,7 @@ impl HeadlessProvider {
             active: Some(SidebarItemID::new(FIRST_ITEM)),
             next_id: 2,
             document_version: 1,
+            console: BTreeMap::new(),
         };
         provider.attach_new_target(FIRST_ITEM.to_owned(), url)?;
         Ok(provider)
@@ -132,6 +140,8 @@ impl HeadlessProvider {
             .ok_or_else(|| "Target.attachToTarget returned no sessionId".to_string())?
             .to_owned();
         self.cdp.call("Page.enable", json!({}), Some(&session))?;
+        let _ = self.cdp.call("Runtime.enable", json!({}), Some(&session));
+        let _ = self.cdp.call("Log.enable", json!({}), Some(&session));
         self.cdp.call(
             "Emulation.setDeviceMetricsOverride",
             json!({
@@ -219,7 +229,7 @@ impl HeadlessProvider {
                 (
                     id.clone(),
                     LiveTab {
-                        engine_tab_id: Some(tab.target.clone()),
+                        engine_tab_id: Some(format!("tb_{}", tab.target)),
                         title: tab.title.clone(),
                         url: tab.url.clone(),
                         is_loading: tab.loading,
@@ -237,6 +247,11 @@ impl HeadlessProvider {
     }
 
     fn resolve(&self, raw: &str) -> Result<SidebarItemID, ProviderError> {
+        if let Some(target) = raw.strip_prefix("tb_") {
+            if let Some((item, _)) = self.tabs.iter().find(|(_, tab)| tab.target == target) {
+                return Ok(SidebarItemID::new(item.clone()));
+            }
+        }
         let item = SidebarItemID::new(raw);
         if !self.tabs.contains_key(item.as_str()) {
             return Err(ProviderError::new(
@@ -333,6 +348,7 @@ impl BrowserProvider for HeadlessProvider {
     }
 
     fn begin(&mut self, call: &ProviderCall) -> ProviderStart {
+        self.collect_events();
         if matches!(
             call.tool.as_str(),
             "list_windows"
@@ -353,7 +369,9 @@ impl BrowserProvider for HeadlessProvider {
                     .map_err(|error| ProviderError::new(error.code(), error.to_string())),
             );
         }
-        ProviderStart::Complete(self.begin_sync(call))
+        let result = self.begin_sync(call);
+        self.collect_events();
+        ProviderStart::Complete(result)
     }
 
     fn poll(&mut self, _: &ProviderCall, _: u64) -> Option<ProviderResult> {
@@ -533,6 +551,12 @@ impl HeadlessProvider {
             "select_option" => self.select_option(call),
             "scroll" => self.scroll(call),
             "scroll_into_view" => self.scroll_into_view(call),
+            "click_at" => self.click_at(call),
+            "get_dom_outline" => self.dom_outline(call),
+            "get_console" => self.console_entries(call),
+            "wait_for_selector" => self.wait_for_selector(call),
+            "wait_for_content_quiet" => self.wait_for_content_quiet(call),
+            "close_tab" => self.close_tab(call),
             "screenshot" => self.screenshot(call),
             _ => Err(ProviderError::new(
                 "state_unavailable",
@@ -998,6 +1022,300 @@ impl HeadlessProvider {
         ))
     }
 
+    fn collect_events(&mut self) {
+        for event in self.cdp.take_events() {
+            let Some(method) = event.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(session) = event.get("sessionId").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(item) = self
+                .tabs
+                .iter()
+                .find(|(_, tab)| tab.session == session)
+                .map(|(id, _)| id.clone())
+            else {
+                continue;
+            };
+            let entry = match method {
+                "Runtime.consoleAPICalled" => {
+                    let level = event
+                        .pointer("/params/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("log");
+                    let text = event
+                        .pointer("/params/args")
+                        .and_then(Value::as_array)
+                        .map(|args| {
+                            args.iter()
+                                .map(|arg| {
+                                    arg.get("value")
+                                        .map(|value| {
+                                            value
+                                                .as_str()
+                                                .map(str::to_owned)
+                                                .unwrap_or_else(|| value.to_string())
+                                        })
+                                        .or_else(|| {
+                                            arg.get("description")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_owned)
+                                        })
+                                        .unwrap_or_default()
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    json!({"source": "console", "level": level, "text": text})
+                }
+                "Log.entryAdded" => {
+                    let entry = event
+                        .pointer("/params/entry")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    json!({
+                        "source": "log",
+                        "level": entry.get("level").cloned().unwrap_or(Value::Null),
+                        "text": entry.get("text").cloned().unwrap_or(Value::Null),
+                        "url": entry.get("url").cloned().unwrap_or(Value::Null),
+                        "line": entry.get("lineNumber").cloned().unwrap_or(Value::Null),
+                    })
+                }
+                _ => continue,
+            };
+            let ring = self.console.entry(item).or_default();
+            ring.push(entry);
+            if ring.len() > 200 {
+                ring.remove(0);
+            }
+        }
+    }
+
+    fn console_entries(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        self.collect_events();
+        let limit = call
+            .arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 200) as usize;
+        let entries = self.console.get(item.as_str()).cloned().unwrap_or_default();
+        let truncated = entries.len() > limit;
+        let start = entries.len().saturating_sub(limit);
+        Ok(self.tool(
+            "get_console",
+            json!({
+                "tab_id": item.as_str(),
+                "entries": &entries[start..],
+                "truncated": truncated,
+            }),
+        ))
+    }
+
+    fn dom_outline(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        let max = call
+            .arguments
+            .get("max_nodes")
+            .and_then(Value::as_u64)
+            .unwrap_or(400)
+            .clamp(1, 2_000);
+        let script = OUTLINE_SCRIPT.replace("__MAX__", &max.to_string());
+        let value = self
+            .evaluate(&item, &script)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let mut data = value;
+        data["tab_id"] = json!(item.as_str());
+        Ok(self.tool("get_dom_outline", data))
+    }
+
+    fn wait_for_selector(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        let selector = call
+            .arguments
+            .get("selector")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("missing", "selector is required"))?;
+        let timeout = call
+            .arguments
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(1, 120_000);
+        let deadline = Instant::now() + Duration::from_millis(timeout);
+        loop {
+            self.collect_events();
+            let script = format!(
+                "(() => {{ try {{ return !!document.querySelector({}); }} catch(e) {{ return 'invalid'; }} }})()",
+                json_string(selector)
+            );
+            let value = self
+                .evaluate(&item, &script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            if value.as_bool() == Some(true) {
+                return Ok(self.tool(
+                    "wait_for_selector",
+                    json!({"tab_id": item.as_str(), "selector": selector, "found": true, "timed_out": false}),
+                ));
+            }
+            if value.as_str() == Some("invalid") {
+                return Err(ProviderError::new(
+                    "invalid_selector",
+                    "The CSS selector is invalid.",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Ok(self.tool(
+                    "wait_for_selector",
+                    json!({"tab_id": item.as_str(), "selector": selector, "found": false, "timed_out": true}),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_for_content_quiet(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        let quiet_ms = call
+            .arguments
+            .get("quiet_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(500)
+            .clamp(1, 10_000);
+        let timeout = call
+            .arguments
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(1, 120_000);
+        let deadline = Instant::now() + Duration::from_millis(timeout);
+        let mut last = u64::MAX;
+        let mut stable_since = Instant::now();
+        loop {
+            self.collect_events();
+            let script = "(() => ((document.body && document.body.innerText) || '').length)()";
+            let value = self
+                .evaluate(&item, script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+            let length = value.as_u64().unwrap_or(0);
+            if length != last {
+                last = length;
+                stable_since = Instant::now();
+            }
+            if stable_since.elapsed() >= Duration::from_millis(quiet_ms) {
+                return Ok(self.tool(
+                    "wait_for_content_quiet",
+                    json!({"tab_id": item.as_str(), "text_length": length, "settled": true, "timed_out": false}),
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Ok(self.tool(
+                    "wait_for_content_quiet",
+                    json!({"tab_id": item.as_str(), "text_length": length, "settled": false, "timed_out": true}),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn click_at(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        if let Some(error) = self.sensitive_error(&item) {
+            return Err(error);
+        }
+        let x = call
+            .arguments
+            .get("x")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| ProviderError::new("out_of_range", "x must be a non-negative number"))?;
+        let y = call
+            .arguments
+            .get("y")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| ProviderError::new("out_of_range", "y must be a non-negative number"))?;
+        let viewport = self
+            .evaluate(&item, "(() => ({width:innerWidth,height:innerHeight}))()")
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        if x >= viewport.get("width").and_then(Value::as_f64).unwrap_or(0.0)
+            || y >= viewport
+                .get("height")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        {
+            return Err(ProviderError::new(
+                "outside_viewport",
+                "The point is outside the viewport.",
+            ));
+        }
+        let count = call
+            .arguments
+            .get("click_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 2);
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+            self.cdp
+                .call(
+                    "Input.dispatchMouseEvent",
+                    json!({"type": kind, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": count}),
+                    Some(&session),
+                )
+                .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        }
+        Ok(self.tool(
+            "click_at",
+            json!({
+                "tab_id": item.as_str(),
+                "url": self.tabs.get(item.as_str()).map(|tab| tab.url.clone()),
+                "document_version": self.document_version,
+                "point": {"x": x, "y": y},
+                "click_count": count,
+                "delivered": true,
+            }),
+        ))
+    }
+
+    fn close_tab(&mut self, call: &ProviderCall) -> ProviderResult {
+        let item = self.tab_item(call)?;
+        let target = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.target.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        self.cdp
+            .call("Target.closeTarget", json!({"targetId": target}), None)
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        self.tabs.remove(item.as_str());
+        self.console.remove(item.as_str());
+        let _ = self
+            .document
+            .close_tab(&self.window, &self.space, &item, false, 0.0);
+        if self.active.as_ref() == Some(&item) {
+            self.active = self
+                .tabs
+                .keys()
+                .next()
+                .map(|id| SidebarItemID::new(id.clone()));
+            if let Some(active) = &self.active {
+                let _ = self.document.select_item(&self.window, &self.space, active);
+            }
+        }
+        Ok(self.tool(
+            "close_tab",
+            json!({"tab_id": item.as_str(), "closed": true}),
+        ))
+    }
+
     fn screenshot(&mut self, call: &ProviderCall) -> ProviderResult {
         let raw = call
             .arguments
@@ -1163,6 +1481,45 @@ fn fixed_key(raw: &str, modifiers: u32) -> (String, String, i32, Option<String>)
     };
     (key, code, upper as i32, text)
 }
+
+const OUTLINE_SCRIPT: &str = r#"(() => {
+  const max = __MAX__;
+  const nodes = [];
+  let truncated = false;
+  const skip = new Set(['script','style','noscript','template','svg','path','head']);
+  function walk(root, depth) {
+    if (!root || !root.children) return;
+    for (const el of root.children) {
+      if (nodes.length >= max) { truncated = true; return; }
+      const tag = String(el.tagName || '').toLowerCase();
+      if (skip.has(tag)) continue;
+      const rect = el.getBoundingClientRect();
+      const text = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      const role = (el.getAttribute && el.getAttribute('role')) || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : (tag === 'input' || tag === 'textarea') ? 'textbox' : tag === 'select' ? 'combobox' : 'generic');
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      nodes.push({
+        id: el.id || null, tag, role: String(role), text, depth,
+        box: {x: rect.left, y: rect.top, width: rect.width, height: rect.height},
+        in_viewport: x >= 0 && y >= 0 && x < innerWidth && y < innerHeight,
+        is_clipped: rect.left < 0 || rect.top < 0 || rect.right > innerWidth || rect.bottom > innerHeight,
+      });
+      walk(el, depth + 1);
+      if (truncated) return;
+    }
+  }
+  walk(document.body || document.documentElement, 0);
+  const headings = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6')).slice(0, 50).map(h => ({
+    level: Number(String(h.tagName).slice(1)), text: String(h.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 160)
+  }));
+  const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 50).map(a => ({
+    text: String(a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 160), href: String(a.href).slice(0, 2048)
+  }));
+  return {
+    title: document.title || '', lang: document.documentElement.lang || null, url: location.href,
+    headings, links, outline: nodes, node_count: nodes.length, is_truncated: truncated,
+    viewport: {x: 0, y: 0, width: innerWidth, height: innerHeight},
+  };
+})()"#;
 
 const HANDLES_SCRIPT: &str = r#"(async () => {
   const reg = window.__crabHeadless || (window.__crabHeadless = {doc: document, seq: 0, byHandle: new Map()});

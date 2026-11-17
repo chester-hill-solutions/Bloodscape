@@ -41,13 +41,15 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 - Chromium launch with `--headless=new`, a fixed 1280×800 DPR-1 viewport and a white
   background override; real PNG capture verified locally (1280×800 source, downscaled).
-- `capabilities` reports 19 capabilities-filtered tools (18 implemented plus
+- `capabilities` reports 25 capabilities-filtered tools (24 implemented plus
   `capabilities`).
 - `get_active_context`, `get_page_text`, `open_tab`, `navigate`, `wait_for_navigation`,
-  `screenshot`, `get_element_handles`, `click`, `fill`, `press_key`, `select_option`,
-  `scroll` and `scroll_into_view` are verified through the real MCP socket. The smoke
-  fills Unicode text, appends a key, clicks a button, selects an option, scrolls into
-  view and screenshots.
+  `screenshot`, `get_element_handles`, `click`, `click_at`, `fill`, `press_key`,
+  `select_option`, `scroll`, `scroll_into_view`, `get_dom_outline`, `get_console`,
+  `wait_for_selector`, `wait_for_content_quiet` and `close_tab` are verified through the
+  real MCP socket. The smoke fills Unicode text, appends a key, clicks a button and a
+  point, selects an option, scrolls into view, reads the DOM outline/console, waits for
+  delayed content, closes a tab and screenshots.
 - `crab-headless --once` smoke prints page text and writes a PNG.
 - `Dockerfile` (Debian + Chromium, non-root, `/data` volume, healthcheck) and a Linux CI
   job that builds the container and checks a real PNG.
@@ -58,7 +60,8 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 1. **Container qualification:** build and run the image on a Linux VM; verify non-root
    Chromium, fonts, `/data` socket access, SIGTERM shutdown and a restart.
-2. **Verb completion:** DOM outline and frame-scoped reads. The action verbs are
+2. **Verb completion:** frame-scoped reads, downloads/uploads and a non-blocking wait
+   state machine for multi-client use. The action and top-document perception verbs are
    landed; keep them aligned with the desktop refusal codes.
 3. **Transport:** an authenticated TCP/loopback listener for clients that cannot mount
    the Unix socket. No unauthenticated remote endpoint.
