@@ -5,6 +5,7 @@
 //! provider adapter and endpoint live in `crab-headless`.
 
 pub mod cdp;
+pub mod journey;
 mod provider;
 
 pub use provider::{BrowserCore, CoreError, CoreResult, HeadlessBrowser, Request, TabInfo};

@@ -1,0 +1,18 @@
+[package]
+name = "crab-cef-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "crab_cef_core"
+
+[features]
+# The windowed CEF engine only exists on macOS with the native host modules.
+native-host = ["crab-cef/native-host"]
+
+[dependencies]
+crab-browser-core = { path = "../crab-browser-core" }
+crab-cef = { path = "../crab-cef" }
+serde_json = "=1.0.154"
+base64 = "=0.22.1"

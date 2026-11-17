@@ -82,6 +82,9 @@ struct State {
     library: library::LibraryState,
     settings: settings::SettingsState,
     components: components::ComponentsState,
+    /// `--core-journey`: run the shared journey once, print the receipt, close.
+    core_journey: bool,
+    journey_done: bool,
     /// Decodes the bundled Crab mark; the `Image` keeps its cache entry alive.
     grab: Option<rune::Image>,
     organization: organization::OrganizationState,
@@ -155,6 +158,8 @@ impl State {
             library: library::LibraryState::default(),
             settings: settings::SettingsState::default(),
             components: components::ComponentsState::default(),
+            core_journey: false,
+            journey_done: false,
             grab: None,
             organization: organization::OrganizationState::default(),
             spaces: spaces::SpacesUi::default(),
@@ -877,6 +882,9 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     if state.shutdown {
         return false;
     }
+    if state.core_journey && !state.journey_done {
+        core_journey(state, tx);
+    }
     use crab_cef::macos_application::{ApplicationCommand, take_application_command};
     let mut changed = false;
     if crab_cef::macos_application::take_quit_request() {
@@ -1113,6 +1121,42 @@ fn purge_unused_profile_caches(state: &State) {
         Ok(_) => {}
         Err(error) => eprintln!("RUST_PROFILE_CACHE_PURGE_FAILED {error}"),
     }
+}
+
+/// Run the shared `BrowserCore` journey through the CEF adapter, print it and close.
+///
+/// The windowed engine owns its tab, so the journey adopts the displayed tab
+/// instead of opening one; everything after that is the same script the
+/// headless engine runs.
+fn core_journey(state: &mut State, tx: &mut Tx) {
+    if !matches!(*state.attached.borrow(), AttachmentState::Ready) {
+        return;
+    }
+    let Some(browser) = state.active_browser() else {
+        return;
+    };
+    state.journey_done = true;
+    let url = crab_browser_core::journey::fixture_url();
+    let bounds = state.viewport;
+    let engine = state.engine.clone();
+    let receipt = {
+        let mut slot = engine.borrow_mut();
+        let Some(mut runtime) = slot.take() else {
+            return;
+        };
+        let receipt = {
+            let mut core = crab_cef_core::CefBrowser::adopt(&mut runtime, browser, bounds);
+            crab_browser_core::journey::run(&mut core, &url, true)
+        };
+        *slot = Some(runtime);
+        receipt
+    };
+    println!("{}", serde_json::to_string(&receipt).unwrap());
+    eprintln!(
+        "RUST_BROWSER_CORE_JOURNEY ok={}",
+        receipt.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+    );
+    request_close(state, tx);
 }
 
 fn setup(state: &mut State, waker: rune::Waker) {
@@ -1773,6 +1817,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     persistence::attach_downloads(&mut startup_state, downloads_store)?;
     startup_state.components.open = config.components;
+    startup_state.core_journey = config.core_journey;
     if let Some(agent_mode) = config.agent_mode {
         agent::configure(&mut startup_state, &support, agent_mode)?;
     }

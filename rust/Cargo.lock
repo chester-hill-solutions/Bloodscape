@@ -686,7 +686,9 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "crab-agent",
+ "crab-browser-core",
  "crab-cef",
+ "crab-cef-core",
  "crab-protocol",
  "crab-state",
  "raw-window-handle",
@@ -718,6 +720,16 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "serde_json",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "crab-cef-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "crab-browser-core",
+ "crab-cef",
+ "serde_json",
 ]
 
 [[package]]

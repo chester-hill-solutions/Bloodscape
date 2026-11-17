@@ -25,6 +25,18 @@ One-shot smoke (navigate, read text, write a PNG):
 crab-headless --once --url 'data:text/html,<h1>hello</h1>' --png shot.png
 ```
 
+Shared core journey (the same script the windowed CEF adapter runs):
+
+```sh
+crab-headless --journey --support-dir ./agent-data
+```
+
+It navigates a self-contained `data:` page, reads text, lists handles, clicks
+the button, re-reads (the title must become `Pressed`), captures a PNG and closes
+the tab, then prints a JSON receipt and exits non-zero if any step failed. The
+script lives in `crab-browser-core::journey`; `crabscape --core-journey` runs it
+against the windowed CEF engine.
+
 Use `--chrome PATH` or `CRAB_CHROME` when Chromium is not at a default path.
 `--sandbox` keeps Chromium's sandbox; the container path runs with
 `--no-sandbox` because a non-root container usually has no user namespace.

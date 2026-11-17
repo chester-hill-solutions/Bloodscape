@@ -65,10 +65,37 @@ does not branch on engine except at the frame attachment point.
 |---|---|---|
 | **S1a** | Extract `crab-browser-core` from `crab-headless`: the CDP client, tab/frame/perception/action engine, downloads/uploads, screenshots and event rings move into the library. `crab-headless` keeps the MCP provider adapter and CLI. | The binary builds on the library; smoke/eval/transfer/frame checks pass. **Done 2026-11-18.** |
 | **S1b** | Remove `crab-agent`/MCP types from the core: move the `BrowserProvider` implementation, tool parsing, waits and reads context into a thin `crab-headless` adapter; add the engine-agnostic `BrowserCore` trait. | Core builds without `crab-agent`; the agent provider is a thin adapter; the shell can consume the core. **Done 2026-11-18.** |
-| **S2 — next** | Add a CEF adapter behind `BrowserCore`. Keep the existing windowed view and native input; move tab/navigation/perception/action state behind the core. | The same tab/action journey passes through the CEF adapter and the headless adapter. |
+| **S2 — done 2026-11-17** | Add a CEF adapter behind `BrowserCore`. Keep the existing windowed view and native input; move tab/navigation/perception/action state behind the core. | The same tab/action journey passes through the CEF adapter and the headless adapter. **Done:** `crab-cef-core` implements the trait over `CefRuntime` (tabs, navigate, page text, handles, click, screenshot, close), and `crab-browser-core::journey` is the shared script both engines run. Receipts: headless `own` mode and CEF `adopt` mode both `ok=true`; see "Evidence" below. |
 | **S3** | Move the Rune shell onto the core: one frame surface (native CEF view or headless frames), tab/space/folder operations, omnibox, focus/drafts. Apply the 2026-11-18 glassy/saccharine material pass (thin tinted translucency, gumdrop chrome, rubbery press; page content opaque). | The shell browses through the core with no direct engine calls outside the adapter. |
 | **S4** | Shell-owned surfaces on core data: approvals, downloads, history/bookmarks, settings, recovery. The agent endpoint reads/writes the same core state but keeps its own authority checks. | A person can approve a headless action, inspect a download and recover a session; the agent sees consistent state. |
 | **S5** | Remote shell: authenticated local/remote control channel for frames, input and shell data; the VM core can be driven by a desktop shell. | A shell on one machine drives a core on a VM with the same UI behavior and no agent-wire access. |
+
+## Evidence: the shared journey
+
+`crab-browser-core::journey::run` drives any `BrowserCore` through
+open → navigate → read → handles → click → read → screenshot → close against a
+self-contained `data:` page whose title changes when the button is pressed, so a
+click is proven rather than assumed.
+
+```sh
+# headless Chromium (own mode: opens and closes its tab)
+rust/target/debug/crab-headless --journey --support-dir /tmp/crab-journey
+
+# windowed CEF (adopt mode: uses the shell's displayed tab)
+CrabScape.app/Contents/MacOS/crabscape --core-journey --disposable --support-dir /tmp/crab-journey-cef
+```
+
+Both print the same receipt shape. 2026-11-17 results:
+
+| Engine | Mode | text | handles | click | re-read | screenshot | close |
+|---|---|---|---|---|---|---|---|
+| headless Chromium | own | 28 B | 1 | `eh_1` | title `Pressed` | 900×563 PNG | `gone: true` |
+| CEF 150 | adopt | 28 B | 1 | `eh_mwktusiwj6b3zjzefds_1` | title `Pressed` | 786×792 PNG | shell-owned |
+
+The CEF engine owns its window, so the journey adopts the displayed tab instead
+of opening one; `open_tab` is reported with `adopted: true` and `close_tab` is
+replaced by an `adopt` step. That is the shell boundary, not a gap in the
+journey: S3 moves the shell's own tab creation onto the adapter.
 
 ## Shell surfaces to reuse
 

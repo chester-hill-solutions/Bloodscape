@@ -18,4 +18,6 @@ base64 = "=0.22.1"
 crab-protocol = { path = "../crab-protocol" }
 crab-state = { path = "../crab-state" }
 crab-cef = { path = "../crab-cef", features = ["native-host"] }
+crab-cef-core = { path = "../crab-cef-core", features = ["native-host"] }
+crab-browser-core = { path = "../crab-browser-core" }
 crab-agent = { path = "../crab-agent" }

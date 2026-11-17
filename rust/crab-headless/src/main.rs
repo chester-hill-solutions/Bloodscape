@@ -41,6 +41,7 @@ fn run() -> Result<(), String> {
     let mut agent = false;
     let mut check = false;
     let mut probe = false;
+    let mut journey = false;
     let mut png: Option<PathBuf> = None;
     let mut sandbox = false;
     let mut allowed_sensitive: Vec<String> = Vec::new();
@@ -61,6 +62,7 @@ fn run() -> Result<(), String> {
             "--agent" => agent = true,
             "--check" => check = true,
             "--probe" => probe = true,
+            "--journey" => journey = true,
             "--png" => {
                 png = Some(PathBuf::from(
                     arguments.next().ok_or("--png needs a value")?,
@@ -83,7 +85,7 @@ fn run() -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "crab-headless [--agent] [--once] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--tcp 127.0.0.1:PORT] [--allow-sensitive ORIGIN]..."
+                    "crab-headless [--agent] [--once] [--journey] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--tcp 127.0.0.1:PORT] [--allow-sensitive ORIGIN]..."
                 );
                 return Ok(());
             }
@@ -96,7 +98,7 @@ fn run() -> Result<(), String> {
     if probe {
         return probe_endpoint(&support);
     }
-    if once == agent {
+    if once == agent && !journey {
         return Err("choose exactly one of --once or --agent".into());
     }
     let chrome = chrome
@@ -107,6 +109,21 @@ fn run() -> Result<(), String> {
 
     let mut provider =
         HeadlessProvider::start(&chrome, &support, &url, sandbox, allowed_sensitive)?;
+    if journey {
+        let url = if url == "about:blank" {
+            crab_browser_core::journey::fixture_url()
+        } else {
+            url
+        };
+        let receipt = provider.journey(&url);
+        println!("{}", serde_json::to_string(&receipt).unwrap());
+        let ok = receipt.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+        return if ok {
+            Ok(())
+        } else {
+            Err("journey failed".into())
+        };
+    }
     if once {
         let payload = provider.smoke(&url, png.as_deref())?;
         println!("{}", serde_json::to_string(&payload).unwrap());

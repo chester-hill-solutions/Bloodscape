@@ -93,6 +93,11 @@ impl HeadlessProvider {
         self.browser.smoke(url, png)
     }
 
+    /// Run the shared `BrowserCore` journey against the headless engine.
+    pub fn journey(&mut self, url: &str) -> Value {
+        crab_browser_core::journey::run(&mut self.browser, url, false)
+    }
+
     fn live(&self) -> BTreeMap<String, LiveTab> {
         self.browser
             .tabs_info()
