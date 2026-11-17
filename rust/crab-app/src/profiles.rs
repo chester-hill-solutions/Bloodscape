@@ -505,6 +505,16 @@ pub(super) fn select_for_review(
     select_profile_space_internal(state, space.clone(), tx, true)
 }
 
+/// Person-facing space selection through the same draft/focus/browser path the
+/// Profile menu uses.
+pub(super) fn select_space(
+    state: &mut State,
+    space_id: SpaceID,
+    tx: &mut Tx,
+) -> Result<(), String> {
+    select_profile_space_internal(state, space_id, tx, true)
+}
+
 fn select_profile_space_internal(
     state: &mut State,
     space_id: SpaceID,

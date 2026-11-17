@@ -17,6 +17,7 @@ mod organization;
 mod persistence;
 mod profiles;
 mod settings;
+mod spaces;
 mod ui;
 use lifecycle::CloseFlow;
 
@@ -80,6 +81,7 @@ struct State {
     library: library::LibraryState,
     settings: settings::SettingsState,
     organization: organization::OrganizationState,
+    spaces: spaces::SpacesUi,
     omnibox: omnibox::OmniboxState,
     observed_titles: BTreeMap<SidebarItemID, String>,
     /// The person's visit log, with per-profile attribution. A tab records one
@@ -149,6 +151,7 @@ impl State {
             library: library::LibraryState::default(),
             settings: settings::SettingsState::default(),
             organization: organization::OrganizationState::default(),
+            spaces: spaces::SpacesUi::default(),
             omnibox: omnibox::OmniboxState::default(),
             observed_titles: BTreeMap::new(),
             history: History::default(),
@@ -1173,68 +1176,70 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .on_press_tx(settings::toggle),
         )
         .child(el().h(6.0));
-    let space_title = state
-        .document
-        .workspace()
-        .window(&state.window)
-        .and_then(|window| window.active_space())
-        .map(|space| space.title.clone())
-        .unwrap_or_else(|| "Workspace".into());
-    let tab_rows = state
+    let tabs = state
         .document
         .tabs(&state.window, &state.space)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let tab_rows = spaces::entries(state)
         .into_iter()
-        .map(|tab| {
-            let item = tab.id.clone();
-            let title = display_tab_title(state, &item, &tab.title);
-            let needs_response = state.browsers.get(&item).is_some_and(|browser| {
-                state
-                    .pending_dialogs
-                    .iter()
-                    .any(|request| request.browser_id == *browser)
-                    || native_flows::needs_response(state, *browser)
-                    || auth_flows::needs_response(state, *browser)
-            });
-            let mut label = title.clone();
-            if tab.is_pinned {
-                label.push_str(" · Pinned");
+        .filter_map(|entry| match entry {
+            spaces::SpaceEntry::Folder { id, title, count } => {
+                Some(spaces::folder_row(state, &id, &title, count))
             }
-            if needs_response {
-                label.push_str(" · Needs response");
+            spaces::SpaceEntry::Tab { id, depth } => {
+                let tab = tabs.iter().find(|tab| tab.id == id)?;
+                let item = tab.id.clone();
+                let title = display_tab_title(state, &item, &tab.title);
+                let needs_response = state.browsers.get(&item).is_some_and(|browser| {
+                    state
+                        .pending_dialogs
+                        .iter()
+                        .any(|request| request.browser_id == *browser)
+                        || native_flows::needs_response(state, *browser)
+                        || auth_flows::needs_response(state, *browser)
+                });
+                let mut label = title.clone();
+                if tab.is_pinned {
+                    label.push_str(" · Pinned");
+                }
+                if needs_response {
+                    label.push_str(" · Needs response");
+                }
+                let active = tab.is_active;
+                let letter = title
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "•".into());
+                let avatar = el()
+                    .w(18.0)
+                    .h(18.0)
+                    .radius(4.0)
+                    .center()
+                    .fill(if active {
+                        rune::Color::WHITE.alpha(0.2)
+                    } else {
+                        p.rail
+                    })
+                    .child(text(letter).color(if active {
+                        rune::Color::WHITE
+                    } else {
+                        p.secondary
+                    }));
+                let row = ui::SidebarRow::new(title)
+                    .avatar(avatar)
+                    .selected(active)
+                    .depth(depth)
+                    .on_select(move |state: &mut State, tx: &mut Tx| {
+                        select_tab(state, item.clone(), tx)
+                    })
+                    .build(harbour::kit())
+                    .key(format!("rust-tab-{}", tab.id.as_str()))
+                    .label(label);
+                Some(if active { row.fill(p.blue) } else { row })
             }
-            let active = tab.is_active;
-            let letter = title
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "•".into());
-            let avatar = el()
-                .w(18.0)
-                .h(18.0)
-                .radius(4.0)
-                .center()
-                .fill(if active {
-                    rune::Color::WHITE.alpha(0.2)
-                } else {
-                    p.rail
-                })
-                .child(text(letter).color(if active {
-                    rune::Color::WHITE
-                } else {
-                    p.secondary
-                }));
-            let row = ui::SidebarRow::new(title)
-                .avatar(avatar)
-                .selected(active)
-                .on_select(move |state: &mut State, tx: &mut Tx| {
-                    select_tab(state, item.clone(), tx)
-                })
-                .build(harbour::kit())
-                .key(format!("rust-tab-{}", tab.id.as_str()))
-                .label(label);
-            if active { row.fill(p.blue) } else { row }
-        });
+        })
+        .collect::<Vec<_>>();
     let mut new_tab_row = ui::SidebarRow::new("New tab").icon(&icons::PLUS);
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
         new_tab_row = new_tab_row.on_select(new_tab);
@@ -1246,6 +1251,10 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     let mut organize_row = ui::SidebarRow::new("Organize tab").icon(&icons::DOC);
     if organization::can_open(state) {
         organize_row = organize_row.on_select(organization::open);
+    }
+    let mut new_folder_row = ui::SidebarRow::new("New folder").icon(&icons::PLUS);
+    if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
+        new_folder_row = new_folder_row.on_select(spaces::new_folder);
     }
     let footer = col()
         .w_full()
@@ -1268,12 +1277,20 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .build(harbour::kit())
                 .key("rust-organize-tab")
                 .w_full(),
+        )
+        .child(
+            new_folder_row
+                .build(harbour::kit())
+                .key("rust-new-folder")
+                .w_full(),
         );
     let tabs_sidebar = ui::Sidebar::new()
         .label("Tabs")
         .inset(8.0)
         .header(profiles::bar(state))
-        .section(ui::SidebarSection::new(space_title).rows(tab_rows))
+        .section(spaces::space_section(state))
+        .section(ui::SidebarSection::new("Tabs").rows(tab_rows))
+        .child(organization::view(state))
         .footer(footer)
         .build(harbour::kit())
         .key("rust-context")

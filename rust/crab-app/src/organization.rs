@@ -44,6 +44,7 @@ pub(super) fn is_open(state: &State) -> bool {
 }
 
 pub(super) fn close_for_context_change(state: &mut State) {
+    super::spaces::close_for_context_change(state);
     if !is_open(state) {
         return;
     }
@@ -450,6 +451,56 @@ fn blocked_except_organization(state: &State) -> bool {
         || auth_flows::review_open(state)
 }
 
+fn action_button(key: String, label: String, action: impl Fn(&mut State, &mut Tx) + 'static) -> El {
+    ui::Button::new(label.clone())
+        .variant(ui::ButtonVariant::Ghost)
+        .size(ui::ButtonSize::Xs)
+        .width(140.0)
+        .build()
+        .key(key)
+        .label(label)
+        .on_press_tx(action)
+}
+
+fn move_active_to_space(state: &mut State, target: &Target, destination: SpaceID, tx: &mut Tx) {
+    match state.document.move_tab_to_space(
+        &target.window,
+        &target.space,
+        &target.item,
+        &destination,
+    ) {
+        Ok(_) => {
+            if let Err(error) = profiles::select_space(state, destination, tx) {
+                state.notice = error;
+                return;
+            }
+            select_tab(state, target.item.clone(), tx);
+            cancel(state, tx);
+        }
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
+fn add_active_to_folder(state: &mut State, target: &Target, folder: SidebarItemID, tx: &mut Tx) {
+    match state
+        .document
+        .move_tab_into_folder(&target.window, &target.space, &target.item, &folder)
+    {
+        Ok(_) => cancel(state, tx),
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
+fn remove_active_from_folder(state: &mut State, target: &Target, tx: &mut Tx) {
+    match state
+        .document
+        .move_tab_out_of_folder(&target.window, &target.space, &target.item)
+    {
+        Ok(_) => cancel(state, tx),
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
 pub(super) fn view(state: &State) -> El {
     let p = harbour::palette();
     let Some(target) = state.organization.target.as_ref() else {
@@ -537,6 +588,94 @@ pub(super) fn view(state: &State) -> El {
         .child(
             button("rust-tab-cancel", "Cancel", 140.0).on_press_tx(|state, tx| cancel(state, tx)),
         );
+    let current = state
+        .document
+        .workspace()
+        .window(&target.window)
+        .and_then(|window| window.space(&target.space));
+    let current_folder = current.and_then(|space| {
+        space
+            .folders
+            .iter()
+            .find(|folder| is_folder_member(std::slice::from_ref(*folder), &target.item))
+    });
+    let mut extras = col().w_full().gap(4.0);
+    if let Some(space) = current {
+        let destinations = state
+            .document
+            .workspace()
+            .window(&target.window)
+            .map(|window| {
+                window
+                    .spaces
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.id != target.space && candidate.profile_id == space.profile_id
+                    })
+                    .map(|candidate| (candidate.id.clone(), candidate.title.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !destinations.is_empty() {
+            extras = extras.child(text("Move to space").color(p.secondary));
+        }
+        for (id, title) in destinations {
+            let captured = target.clone();
+            extras = extras.child(action_button(
+                format!("rust-tab-to-space-{}", id.as_str()),
+                format!("To {}", title),
+                move |state: &mut State, tx: &mut Tx| {
+                    move_active_to_space(state, &captured, id.clone(), tx)
+                },
+            ));
+        }
+        if current_folder.is_some() {
+            let captured = target.clone();
+            extras = extras.child(action_button(
+                "rust-tab-folder-out".into(),
+                "Remove from folder".into(),
+                move |state: &mut State, tx: &mut Tx| {
+                    remove_active_from_folder(state, &captured, tx)
+                },
+            ));
+        } else {
+            let folders = space
+                .folders
+                .iter()
+                .filter(|folder| {
+                    folder
+                        .get("tier")
+                        .and_then(Value::as_str)
+                        .is_some_and(|tier| (tier == "pinned") == target.pinned)
+                })
+                .filter_map(|folder| {
+                    let id = folder
+                        .get("id")
+                        .and_then(|id| id.get("rawValue"))
+                        .and_then(Value::as_str)?;
+                    let title = folder
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Folder");
+                    Some((SidebarItemID::new(id), title.to_owned()))
+                })
+                .collect::<Vec<_>>();
+            if !folders.is_empty() {
+                extras = extras.child(text("Folders").color(p.secondary));
+            }
+            for (id, title) in folders {
+                let captured = target.clone();
+                extras = extras.child(action_button(
+                    format!("rust-tab-to-folder-{}", id.as_str()),
+                    format!("Add to {}", title),
+                    move |state: &mut State, tx: &mut Tx| {
+                        add_active_to_folder(state, &captured, id.clone(), tx)
+                    },
+                ));
+            }
+        }
+    }
+    let controls = controls.child(extras);
     if !can_reorder {
         controls.child(
             text("Pinning and moving folder tabs is unavailable.")

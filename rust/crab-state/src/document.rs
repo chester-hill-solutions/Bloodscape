@@ -25,7 +25,16 @@ pub enum SelectionError {
     DuplicateID,
     ItemIsNotTab,
     ItemIsInFolder,
+    ItemIsNotInFolder,
+    ItemAlreadyInFolder,
     FolderIsNotTab,
+    UnknownFolder,
+    DuplicateFolderID,
+    FolderTierMismatch,
+    EmptySpaceTitle,
+    EmptyFolderTitle,
+    SpaceWouldBeEmpty,
+    TabBelongsToAnotherProfile,
     TopAppIsUnsupported,
     UnknownProfile,
     DuplicateProfileIdentity,
@@ -59,7 +68,20 @@ impl std::fmt::Display for SelectionError {
             Self::ItemIsInFolder => {
                 f.write_str("tabs inside folders are not supported by this operation")
             }
+            Self::ItemIsNotInFolder => f.write_str("tab is not inside that folder"),
+            Self::ItemAlreadyInFolder => f.write_str("tab is already inside a folder"),
             Self::FolderIsNotTab => f.write_str("sidebar folder is not a tab"),
+            Self::UnknownFolder => f.write_str("sidebar folder does not exist"),
+            Self::DuplicateFolderID => f.write_str("folder ID is already in use"),
+            Self::FolderTierMismatch => {
+                f.write_str("folder and tab are in different sidebar tiers")
+            }
+            Self::EmptySpaceTitle => f.write_str("space title cannot be blank"),
+            Self::EmptyFolderTitle => f.write_str("folder title cannot be blank"),
+            Self::SpaceWouldBeEmpty => f.write_str("the last tab cannot leave its space"),
+            Self::TabBelongsToAnotherProfile => {
+                f.write_str("tabs cannot move between profiles in this operation")
+            }
             Self::TopAppIsUnsupported => {
                 f.write_str("top-app items are not supported by this operation")
             }
@@ -504,6 +526,407 @@ impl WorkspaceDocument {
         };
         items.swap(item_index, destination);
         Ok(true)
+    }
+
+    /// Creates a space in an existing profile with one blank tab. The first tab
+    /// is part of the space invariant; callers navigate it afterwards.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_space(
+        &mut self,
+        window_id: &WindowID,
+        profile_id: &EngineProfileID,
+        space_id: SpaceID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        title: &str,
+        activate: bool,
+    ) -> Result<(), SelectionError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(SelectionError::EmptySpaceTitle);
+        }
+        self.open_space_for_profile(
+            window_id,
+            profile_id,
+            space_id,
+            pane_id,
+            item_id,
+            title.to_owned(),
+            None,
+            Some("about:blank".into()),
+            activate,
+        )
+    }
+
+    /// Renames a space in the addressed window. A blank title is refused; an
+    /// unchanged title is an exact no-op.
+    pub fn rename_space(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        title: &str,
+    ) -> Result<bool, SelectionError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(SelectionError::EmptySpaceTitle);
+        }
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let Some(space_index) = self.envelope.document.windows[window_index]
+            .spaces
+            .iter()
+            .position(|space| &space.id == space_id)
+        else {
+            return if self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .any(|other| other.spaces.iter().any(|space| &space.id == space_id))
+            {
+                Err(SelectionError::SpaceBelongsToAnotherWindow)
+            } else {
+                Err(SelectionError::UnknownSpace)
+            };
+        };
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        if space.title == title {
+            return Ok(false);
+        }
+        space.title = title.to_owned();
+        Ok(true)
+    }
+
+    /// Creates an empty folder in the active space. Folder records keep their
+    /// unknown fields; this writes only the known schema.
+    pub fn create_folder(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        folder_id: &SidebarItemID,
+        title: &str,
+        pinned: bool,
+    ) -> Result<(), SelectionError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(SelectionError::EmptyFolderTitle);
+        }
+        let (window_index, space_index) = self.active_space_indices(window_id, space_id)?;
+        if self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .flat_map(|window| &window.spaces)
+            .flat_map(|space| &space.folders)
+            .any(|folder| folder_id_value(folder) == Some(folder_id.as_str()))
+        {
+            return Err(SelectionError::DuplicateFolderID);
+        }
+        if self.envelope.document.item_location(folder_id).is_some()
+            || self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .flat_map(|window| &window.spaces)
+                .any(|space| space.id.as_str() == folder_id.as_str())
+            || self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .flat_map(|window| &window.spaces)
+                .flat_map(|space| &space.content)
+                .any(|pane| pane.id.as_str() == folder_id.as_str())
+        {
+            return Err(SelectionError::DuplicateID);
+        }
+        let folder = serde_json::json!({
+            "id": {"rawValue": folder_id.as_str()},
+            "title": title,
+            "tier": if pinned { "pinned" } else { "unpinned" },
+            "itemIDs": [],
+            "isCollapsed": false,
+        });
+        self.envelope.document.windows[window_index].spaces[space_index]
+            .folders
+            .push(folder);
+        Ok(())
+    }
+
+    /// Renames a folder in the active space. A blank title is refused.
+    pub fn rename_folder(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        folder_id: &SidebarItemID,
+        title: &str,
+    ) -> Result<bool, SelectionError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(SelectionError::EmptyFolderTitle);
+        }
+        let (window_index, space_index) = self.active_space_indices(window_id, space_id)?;
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        let Some(folder) = space
+            .folders
+            .iter_mut()
+            .find(|folder| folder_id_value(folder) == Some(folder_id.as_str()))
+        else {
+            return Err(SelectionError::UnknownFolder);
+        };
+        if folder.get("title").and_then(Value::as_str) == Some(title) {
+            return Ok(false);
+        }
+        folder["title"] = Value::String(title.to_owned());
+        Ok(true)
+    }
+
+    /// Adds a tab to a folder without changing its tier or pane. The folder and
+    /// tab must be in the same active space and sidebar tier.
+    pub fn move_tab_into_folder(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+        folder_id: &SidebarItemID,
+    ) -> Result<bool, SelectionError> {
+        let (window_index, space_index, tier, _, in_folder) =
+            self.organization_target(window_id, space_id, item_id)?;
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        let Some(folder_index) = space
+            .folders
+            .iter()
+            .position(|folder| folder_id_value(folder) == Some(folder_id.as_str()))
+        else {
+            return Err(SelectionError::UnknownFolder);
+        };
+        let folder = &space.folders[folder_index];
+        let folder_tier = match folder_tier_value(folder) {
+            Some("pinned") => TabTier::Pinned,
+            Some("unpinned") => TabTier::Unpinned,
+            _ => {
+                return Err(SelectionError::InvalidDocument(
+                    "folder has no valid tier".into(),
+                ))
+            }
+        };
+        if folder_tier != tier {
+            return Err(SelectionError::FolderTierMismatch);
+        }
+        if in_folder {
+            if folder_contains_item(folder, item_id) {
+                return Ok(false);
+            }
+            return Err(SelectionError::ItemAlreadyInFolder);
+        }
+        let folder = &mut space.folders[folder_index];
+        let Some(ids) = folder.get_mut("itemIDs").and_then(Value::as_array_mut) else {
+            return Err(SelectionError::InvalidDocument(
+                "folder has no itemIDs array".into(),
+            ));
+        };
+        ids.push(serde_json::json!({"rawValue": item_id.as_str()}));
+        Ok(true)
+    }
+
+    /// Removes a tab from its folder while leaving its tier, order and pane in
+    /// place. A tab outside every folder is an exact no-op.
+    pub fn move_tab_out_of_folder(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+    ) -> Result<bool, SelectionError> {
+        let (window_index, space_index, _, _, in_folder) =
+            self.organization_target(window_id, space_id, item_id)?;
+        if !in_folder {
+            return Ok(false);
+        }
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        let Some(folder) = space
+            .folders
+            .iter_mut()
+            .find(|folder| folder_contains_item(folder, item_id))
+        else {
+            return Err(SelectionError::ItemIsNotInFolder);
+        };
+        let Some(ids) = folder.get_mut("itemIDs").and_then(Value::as_array_mut) else {
+            return Err(SelectionError::InvalidDocument(
+                "folder has no itemIDs array".into(),
+            ));
+        };
+        ids.retain(|entry| entry.get("rawValue").and_then(Value::as_str) != Some(item_id.as_str()));
+        Ok(true)
+    }
+
+    /// Moves a tab to another space in the same window and profile. The tab
+    /// keeps its stable ID and pinned tier. A pane in the source that showed the
+    /// tab is repointed at the source's first remaining tab, so the source keeps
+    /// a usable layout; the destination's selection is unchanged.
+    pub fn move_tab_to_space(
+        &mut self,
+        window_id: &WindowID,
+        from_space: &SpaceID,
+        item_id: &SidebarItemID,
+        to_space: &SpaceID,
+    ) -> Result<bool, SelectionError> {
+        if from_space == to_space {
+            return Ok(false);
+        }
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let window = &self.envelope.document.windows[window_index];
+        let Some(from_index) = window
+            .spaces
+            .iter()
+            .position(|space| &space.id == from_space)
+        else {
+            return Err(SelectionError::UnknownSpace);
+        };
+        let Some(to_index) = window.spaces.iter().position(|space| &space.id == to_space) else {
+            return Err(SelectionError::UnknownSpace);
+        };
+        if window.active_space().map(|space| &space.id) != Some(from_space) {
+            return Err(SelectionError::SpaceIsNotActive);
+        }
+        let source = &window.spaces[from_index];
+        let destination = &window.spaces[to_index];
+        if source.profile_id != destination.profile_id {
+            return Err(SelectionError::TabBelongsToAnotherProfile);
+        }
+        if source.top_apps.iter().any(|item| &item.id == item_id) {
+            return Err(SelectionError::TopAppIsUnsupported);
+        }
+        let (pinned, item_index) = if let Some(index) =
+            source.pinned.iter().position(|item| &item.id == item_id)
+        {
+            (true, index)
+        } else if let Some(index) = source.unpinned.iter().position(|item| &item.id == item_id) {
+            (false, index)
+        } else {
+            return match self.envelope.document.item_location(item_id) {
+                Some((other_window, _)) if other_window != window_id => {
+                    Err(SelectionError::ItemBelongsToAnotherWindow)
+                }
+                Some((_, other_space)) if other_space != from_space => {
+                    Err(SelectionError::ItemIsNotInCurrentSpace)
+                }
+                Some(_) => Err(SelectionError::UnknownItem),
+                None => Err(SelectionError::UnknownItem),
+            };
+        };
+        let item = if pinned {
+            &source.pinned[item_index]
+        } else {
+            &source.unpinned[item_index]
+        };
+        if item.content.kind != ItemKind::Tab {
+            return Err(SelectionError::ItemIsNotTab);
+        }
+        if source
+            .folders
+            .iter()
+            .any(|folder| folder_contains_item(folder, item_id))
+        {
+            return Err(SelectionError::ItemIsInFolder);
+        }
+        if source.pinned.len() + source.unpinned.len() <= 1 {
+            return Err(SelectionError::SpaceWouldBeEmpty);
+        }
+        let pane = source
+            .content
+            .iter()
+            .position(|pane| &pane.item_id == item_id);
+        let replacement = source
+            .pinned
+            .iter()
+            .chain(&source.unpinned)
+            .map(|item| item.id.clone())
+            .find(|id| id != item_id && !source.content.iter().any(|pane| &pane.item_id == id));
+
+        let moved = {
+            let source = &mut self.envelope.document.windows[window_index].spaces[from_index];
+            if pinned {
+                source.pinned.remove(item_index)
+            } else {
+                source.unpinned.remove(item_index)
+            }
+        };
+        {
+            let destination = &mut self.envelope.document.windows[window_index].spaces[to_index];
+            if pinned {
+                destination.pinned.insert(0, moved);
+            } else {
+                destination.unpinned.insert(0, moved);
+            }
+        }
+        if let Some(pane_index) = pane {
+            let source = &mut self.envelope.document.windows[window_index].spaces[from_index];
+            match replacement {
+                Some(replacement) => {
+                    if let Some(pane) = source.content.get_mut(pane_index) {
+                        pane.item_id = replacement;
+                    }
+                }
+                None => {
+                    let removed = source.content.remove(pane_index);
+                    if source.active_pane_id.as_ref() == Some(&removed.id) {
+                        source.active_pane_id = source.content.first().map(|pane| pane.id.clone());
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn active_space_indices(
+        &self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+    ) -> Result<(usize, usize), SelectionError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let window = &self.envelope.document.windows[window_index];
+        let Some(space_index) = window.spaces.iter().position(|space| &space.id == space_id) else {
+            return if self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .any(|other| other.spaces.iter().any(|space| &space.id == space_id))
+            {
+                Err(SelectionError::SpaceBelongsToAnotherWindow)
+            } else {
+                Err(SelectionError::UnknownSpace)
+            };
+        };
+        if window.active_space().map(|space| &space.id) != Some(space_id) {
+            return Err(SelectionError::SpaceIsNotActive);
+        }
+        Ok((window_index, space_index))
     }
 
     fn organization_target(
@@ -1142,6 +1565,27 @@ pub enum TabMove {
 enum TabTier {
     Pinned,
     Unpinned,
+}
+
+fn folder_id_value(folder: &Value) -> Option<&str> {
+    folder
+        .get("id")
+        .and_then(|id| id.get("rawValue"))
+        .and_then(Value::as_str)
+}
+
+fn folder_tier_value(folder: &Value) -> Option<&str> {
+    folder.get("tier").and_then(Value::as_str)
+}
+
+fn folder_contains_item(folder: &Value, item_id: &SidebarItemID) -> bool {
+    folder
+        .get("itemIDs")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| {
+            ids.iter()
+                .any(|id| id.get("rawValue").and_then(Value::as_str) == Some(item_id.as_str()))
+        })
 }
 
 fn make_tab_item(id: SidebarItemID, title: Option<String>, url: Option<String>) -> SidebarItem {

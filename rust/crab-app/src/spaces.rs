@@ -1,0 +1,502 @@
+//! Space and folder organisation for the Harbour context sidebar.
+
+use super::*;
+use crab_state::Space;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RenameTarget {
+    Space(SpaceID),
+    Folder(SidebarItemID),
+}
+
+#[derive(Default)]
+pub(super) struct SpacesUi {
+    rename: TextEdit,
+    target: Option<RenameTarget>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum SpaceEntry {
+    Folder {
+        id: SidebarItemID,
+        title: String,
+        count: usize,
+    },
+    Tab {
+        id: SidebarItemID,
+        depth: u8,
+    },
+}
+
+fn rename_edit(state: &mut State) -> &mut TextEdit {
+    &mut state.spaces.rename
+}
+
+fn blocked(state: &State) -> bool {
+    state.shutdown
+        || state.close_flow.window_closing()
+        || state.review.is_some()
+        || state.find.open
+        || native_flows::review_open(state)
+        || auth_flows::review_open(state)
+}
+
+fn active_space(state: &State) -> Option<&Space> {
+    state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+}
+
+fn folder_id(folder: &serde_json::Value) -> Option<&str> {
+    folder
+        .get("id")
+        .and_then(|id| id.get("rawValue"))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn folder_title(folder: &serde_json::Value) -> &str {
+    folder
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Folder")
+}
+
+fn folder_tier(folder: &serde_json::Value) -> &str {
+    folder
+        .get("tier")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unpinned")
+}
+
+fn folder_members(folder: &serde_json::Value) -> Vec<String> {
+    folder
+        .get("itemIDs")
+        .and_then(serde_json::Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| {
+                    id.get("rawValue")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Folder headers and tabs in sidebar order. Folder members stay in their
+/// original tier, so the list is folders first and then the remaining tabs.
+pub(super) fn entries(state: &State) -> Vec<SpaceEntry> {
+    let Some(space) = active_space(state) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    let mut rendered = std::collections::BTreeSet::new();
+    for tier in ["pinned", "unpinned"] {
+        for folder in space
+            .folders
+            .iter()
+            .filter(|folder| folder_tier(folder) == tier)
+        {
+            let Some(id) = folder_id(folder) else {
+                continue;
+            };
+            let members = folder_members(folder);
+            entries.push(SpaceEntry::Folder {
+                id: SidebarItemID::new(id),
+                title: folder_title(folder).to_owned(),
+                count: members.len(),
+            });
+            for member in members {
+                if rendered.insert(member.clone()) {
+                    entries.push(SpaceEntry::Tab {
+                        id: SidebarItemID::new(member),
+                        depth: 1,
+                    });
+                }
+            }
+        }
+        let tabs: &[crab_state::SidebarItem] = if tier == "pinned" {
+            &space.pinned
+        } else {
+            &space.unpinned
+        };
+        for tab in tabs {
+            if rendered.insert(tab.id.as_str().to_owned()) {
+                entries.push(SpaceEntry::Tab {
+                    id: tab.id.clone(),
+                    depth: 0,
+                });
+            }
+        }
+    }
+    entries
+}
+
+pub(super) fn space_section(state: &State) -> ui::SidebarSection {
+    let Some(window) = state.document.workspace().window(&state.window) else {
+        return ui::SidebarSection::new("Spaces");
+    };
+    let agent_profiles = state
+        .document
+        .profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|profile| profile.is_agent_profile)
+        .map(|profile| profile.id.as_str().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    let rows = window
+        .spaces
+        .iter()
+        .filter(|space| !agent_profiles.contains(space.profile_id.as_str()))
+        .map(|space| {
+            let id = space.id.clone();
+            let selected = id == state.space;
+            let select_id = id.clone();
+            let rename_id = id.clone();
+            let rename_button_id = id.clone();
+            let mut row = ui::SidebarRow::new(space.title.clone())
+                .icon(&icons::DOC)
+                .selected(selected)
+                .trailing(
+                    ui::Button::new("Rename")
+                        .variant(ui::ButtonVariant::Ghost)
+                        .size(ui::ButtonSize::Xs)
+                        .width(46.0)
+                        .build()
+                        .key(format!("rust-space-rename-{}", id.as_str()))
+                        .label(format!("Rename {}", space.title))
+                        .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
+                            begin_rename_space(state, rename_button_id.clone());
+                        }),
+                )
+                .on_select(move |state: &mut State, tx: &mut Tx| {
+                    if let Err(error) = profiles::select_space(state, select_id.clone(), tx) {
+                        state.notice = error;
+                    }
+                })
+                .on_double_click(move |state: &mut State, _tx: &mut Tx| {
+                    begin_rename_space(state, rename_id.clone());
+                });
+            if state.spaces.target == Some(RenameTarget::Space(space.id.clone())) {
+                row = row.renaming(
+                    &state.spaces.rename,
+                    rename_edit,
+                    commit_rename,
+                    cancel_rename,
+                );
+            }
+            row.build(harbour::kit())
+                .key(format!("rust-space-{}", space.id.as_str()))
+                .w_full()
+        })
+        .chain(std::iter::once(
+            ui::SidebarRow::new("New space")
+                .icon(&icons::PLUS)
+                .on_select(new_space)
+                .build(harbour::kit())
+                .key("rust-new-space")
+                .w_full(),
+        ))
+        .collect::<Vec<_>>();
+    ui::SidebarSection::new("Spaces").rows(rows)
+}
+
+pub(super) fn folder_row(state: &State, id: &SidebarItemID, title: &str, count: usize) -> El {
+    let rename_id = id.clone();
+    let rename_button_id = id.clone();
+    let mut row = ui::SidebarRow::new(title.to_owned())
+        .icon(&icons::DOC)
+        .detail(count.to_string())
+        .trailing(
+            ui::Button::new("Rename")
+                .variant(ui::ButtonVariant::Ghost)
+                .size(ui::ButtonSize::Xs)
+                .width(46.0)
+                .build()
+                .key(format!("rust-folder-rename-{}", id.as_str()))
+                .label(format!("Rename {title}"))
+                .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
+                    begin_rename_folder(state, rename_button_id.clone());
+                }),
+        )
+        .on_double_click(move |state: &mut State, _tx: &mut Tx| {
+            begin_rename_folder(state, rename_id.clone());
+        });
+    if state.spaces.target == Some(RenameTarget::Folder(id.clone())) {
+        row = row.renaming(
+            &state.spaces.rename,
+            rename_edit,
+            commit_rename,
+            cancel_rename,
+        );
+    }
+    row.build(harbour::kit())
+        .key(format!("rust-folder-{}", id.as_str()))
+        .w_full()
+}
+
+pub(super) fn new_space(state: &mut State, tx: &mut Tx) {
+    if blocked(state) || state.next_id > 999_999_999_994 {
+        return;
+    }
+    let Some(space) = active_space(state) else {
+        return;
+    };
+    let profile = space.profile_id.clone();
+    let person_profile = state
+        .document
+        .profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|candidate| candidate.id == profile)
+        .is_some_and(|candidate| candidate.is_switchable());
+    if !person_profile {
+        state.notice = "New spaces are limited to person profiles".into();
+        return;
+    }
+    let space_id = SpaceID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    state.next_id += 1;
+    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    state.next_id += 1;
+    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    state.next_id += 1;
+    match state.document.create_space(
+        &state.window,
+        &profile,
+        space_id.clone(),
+        pane,
+        item,
+        "New space",
+        true,
+    ) {
+        Ok(()) => {
+            if let Err(error) = profiles::select_space(state, space_id.clone(), tx) {
+                state.notice = error;
+                return;
+            }
+            begin_rename_space(state, space_id);
+            tx.wake_after(Duration::from_millis(1));
+        }
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
+pub(super) fn new_folder(state: &mut State, tx: &mut Tx) {
+    if blocked(state) || state.next_id > 999_999_999_998 {
+        return;
+    }
+    let Some(space) = active_space(state) else {
+        return;
+    };
+    let pinned = state
+        .active_id()
+        .is_some_and(|item| space.pinned.iter().any(|tab| tab.id == item));
+    let folder = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
+    match state
+        .document
+        .create_folder(&state.window, &state.space, &folder, "New folder", pinned)
+    {
+        Ok(()) => {
+            state.next_id += 1;
+            begin_rename_folder(state, folder);
+            tx.wake_after(Duration::from_millis(1));
+        }
+        Err(error) => state.notice = error.to_string(),
+    }
+}
+
+pub(super) fn begin_rename_space(state: &mut State, id: SpaceID) {
+    let Some(title) = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&id))
+        .map(|space| space.title.clone())
+    else {
+        return;
+    };
+    state.spaces.rename.replace_text(title);
+    state.spaces.target = Some(RenameTarget::Space(id));
+    state.spaces.rename.focused = true;
+}
+
+pub(super) fn begin_rename_folder(state: &mut State, id: SidebarItemID) {
+    let Some(title) = active_space(state)
+        .and_then(|space| {
+            space
+                .folders
+                .iter()
+                .find(|folder| folder_id(folder) == Some(id.as_str()))
+        })
+        .map(|folder| folder_title(folder).to_owned())
+    else {
+        return;
+    };
+    state.spaces.rename.replace_text(title);
+    state.spaces.target = Some(RenameTarget::Folder(id));
+    state.spaces.rename.focused = true;
+}
+
+pub(super) fn commit_rename(state: &mut State, tx: &mut Tx) {
+    let Some(target) = state.spaces.target.clone() else {
+        return;
+    };
+    let title = state.spaces.rename.text.clone();
+    let result = match target {
+        RenameTarget::Space(id) => state
+            .document
+            .rename_space(&state.window, &id, &title)
+            .map(|_| ()),
+        RenameTarget::Folder(id) => state
+            .document
+            .rename_folder(&state.window, &state.space, &id, &title)
+            .map(|_| ()),
+    };
+    match result {
+        Ok(()) => {
+            state.spaces.target = None;
+            state.spaces.rename.focused = false;
+            state.spaces.error = None;
+            tx.wake_after(Duration::from_millis(1));
+        }
+        Err(error) => {
+            state.spaces.error = Some(error.to_string());
+            state.spaces.rename.focused = true;
+        }
+    }
+}
+
+pub(super) fn cancel_rename(state: &mut State, _tx: &mut Tx) {
+    state.spaces.target = None;
+    state.spaces.rename.focused = false;
+    state.spaces.error = None;
+}
+
+pub(super) fn close_for_context_change(state: &mut State) {
+    if state.spaces.target.is_none() {
+        return;
+    }
+    state.spaces.target = None;
+    state.spaces.rename = TextEdit::default();
+    state.spaces.error = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn configured() -> State {
+        let mut state = crate::initial_state();
+        profiles::configure(&mut state).unwrap();
+        // Production restores next_id from the document; tests construct it directly.
+        state.next_id = 1_000;
+        state
+    }
+
+    #[test]
+    fn new_space_selects_it_and_starts_a_rename() {
+        let mut state = configured();
+        let mut tx = Tx::default();
+        let before = state.document.workspace().windows[0].spaces.len();
+        new_space(&mut state, &mut tx);
+        assert_eq!(
+            state.document.workspace().windows[0].spaces.len(),
+            before + 1
+        );
+        let selected = state.space.clone();
+        assert_eq!(
+            state.document.workspace().windows[0].active_space_id,
+            Some(selected.clone())
+        );
+        assert!(state.spaces.rename.focused);
+        assert_eq!(
+            state.spaces.target,
+            Some(RenameTarget::Space(selected.clone()))
+        );
+
+        state.spaces.rename.replace_text("  Focus  ");
+        commit_rename(&mut state, &mut tx);
+        assert_eq!(
+            state.document.workspace().windows[0]
+                .space(&selected)
+                .unwrap()
+                .title,
+            "Focus"
+        );
+        assert!(state.spaces.target.is_none());
+
+        begin_rename_space(&mut state, selected.clone());
+        state.spaces.rename.replace_text("   ");
+        commit_rename(&mut state, &mut tx);
+        assert!(state.spaces.target.is_some());
+        assert!(state.spaces.error.is_some());
+        cancel_rename(&mut state, &mut tx);
+        assert!(state.spaces.target.is_none());
+    }
+
+    #[test]
+    fn new_folder_starts_a_rename_and_empty_folders_stay_visible() {
+        let mut state = configured();
+        let mut tx = Tx::default();
+        new_folder(&mut state, &mut tx);
+        assert!(state.notice.is_empty(), "{}", state.notice);
+        let space = active_space(&state).expect("space");
+        assert_eq!(space.folders.len(), 1);
+        let title = folder_title(&space.folders[0]);
+        assert_eq!(title, "New folder");
+        assert!(state.spaces.rename.focused);
+        let folder = SidebarItemID::new(folder_id(&space.folders[0]).unwrap());
+        assert_eq!(
+            state.spaces.target,
+            Some(RenameTarget::Folder(folder.clone()))
+        );
+        assert!(
+            entries(&state)
+                .iter()
+                .any(|entry| matches!(entry, SpaceEntry::Folder { id, .. } if id == &folder))
+        );
+    }
+
+    #[test]
+    fn folder_members_are_listed_under_the_folder_at_depth_one() {
+        let mut state = configured();
+        let mut tx = Tx::default();
+        new_folder(&mut state, &mut tx);
+        cancel_rename(&mut state, &mut tx);
+        let folder = active_space(&state)
+            .and_then(|space| space.folders.first())
+            .and_then(folder_id)
+            .map(SidebarItemID::new)
+            .expect("folder");
+        let item = state.active_id().expect("active tab");
+        state
+            .document
+            .move_tab_into_folder(&state.window, &state.space, &item, &folder)
+            .unwrap();
+        let entries = entries(&state);
+        let folder_index = entries
+            .iter()
+            .position(|entry| matches!(entry, SpaceEntry::Folder { id, .. } if id == &folder))
+            .expect("folder entry");
+        assert_eq!(
+            entries.get(folder_index + 1),
+            Some(&SpaceEntry::Tab { id: item, depth: 1 })
+        );
+    }
+
+    #[test]
+    fn closing_a_rename_does_not_touch_the_document() {
+        let mut state = configured();
+        let mut tx = Tx::default();
+        new_space(&mut state, &mut tx);
+        let document = state.document.clone();
+        state.spaces.rename.replace_text("unsaved");
+        cancel_rename(&mut state, &mut tx);
+        assert_eq!(state.document, document);
+        assert!(state.spaces.target.is_none());
+    }
+}
