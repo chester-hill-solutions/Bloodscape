@@ -35,8 +35,9 @@ pub struct Palette {
     pub rail: Color,
     pub sidebar: Color,
     pub page: Color,
-    /// Two dark washes behind the chrome so thin translucent columns read as
-    /// glass. Page content stays opaque, so the wash never shows through a page.
+    /// The quiet backdrop behind the chrome. Nearly neutral, a hair cool, so
+    /// thin translucent columns read as panels rather than as a colour wash.
+    /// Page content stays opaque, so this never shows through a page.
     pub wall_top: Color,
     pub wall_bottom: Color,
     pub control: Color,
@@ -58,8 +59,8 @@ pub struct Palette {
 pub fn palette() -> Palette {
     Palette {
         rail: rune::color::hex("#17191e").expect("valid Harbour color"),
-        wall_top: rune::color::hex("#2a2340").expect("valid Harbour color"),
-        wall_bottom: rune::color::hex("#14373a").expect("valid Harbour color"),
+        wall_top: rune::color::hex("#1c1c22").expect("valid Harbour color"),
+        wall_bottom: rune::color::hex("#17181c").expect("valid Harbour color"),
         sidebar: rune::color::hex("#1b1d22").expect("valid Harbour color"),
         page: rune::color::hex("#202228").expect("valid Harbour color"),
         control: rune::color::hex("#262930").expect("valid Harbour color"),
@@ -95,7 +96,7 @@ pub fn kit() -> &'static rune_kit::Kit {
         k.c.bg_base = p.sidebar.alpha(0.62);
         k.c.bg_deep = p.rail;
         k.c.layer_01 = p.sidebar;
-        k.c.layer_02 = p.control.alpha(0.58);
+        k.c.layer_02 = p.control.alpha(0.72);
         k.c.layer_03 = p.selected;
         k.c.layer_04 = p.hover;
         k.c.bg_button_neutral = p.control;

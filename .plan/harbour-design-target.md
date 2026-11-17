@@ -68,22 +68,25 @@ Component kit. It is a full-window gallery, not a product destination:
 
 ### 2026-11-17 shell material pass (S3)
 
-The accepted lab tokens are now in the shell:
+The accepted lab tokens are in the shell, kept quiet:
 
-- **A dark wall behind the chrome.** `wall_top` `#2a2340` → `wall_bottom`
-  `#14373a`, with three low-alpha blurred glows (coral, blueberry, mint) at
-  ~0.14–0.22 behind the columns. Page content stays opaque, so the wash shows
-  only in the rail, the context sidebar, the toolbar and the agent column.
-- **Chrome is a light film, not a darker fill.** Rail, sidebar and agent column
-  paint white at 0.05–0.06 over the wall; the toolbar paints `layer_01` at 0.72
+- **A near-neutral backdrop.** `wall_top` `#1c1c22` → `wall_bottom` `#17181c`,
+  almost no hue. Page content stays opaque, so this only shows behind the
+  chrome. A colourful violet→teal wash with blurred glows was tried first and
+  rejected as too loud: the shell is not the lab, and the wall must not compete
+  with page content.
+- **Chrome is a light film, not a darker fill.** Rail and agent column paint
+  white at 0.035, the context sidebar at 0.045, the toolbar `layer_01` at 0.72
   and cards `bg_base` at 0.62. A dark fill over a dark wall stays dark; a light
-  film takes the wall's hue and reads as glass.
+  film reads as a panel.
 - **Gumdrop radii.** Kit tokens move from 2/4/6/8/10 to 3/6/10/14/18, so
   controls are 10 and cards are 14 without per-component overrides.
 - **Glass hairlines.** `border_muted` is white at 0.10 rather than the solid
-  `line` colour, so card and input edges catch light on the wash.
+  `line` colour, so card and input edges catch light.
+- **Candy is accent-only.** The grab, the Snip claw, selection blue and status
+  dots carry colour; the background does not.
 
-Evidence: `.cache/crab-rust/shell-material5.png` (shell) and
+Evidence: `.cache/crab-rust/shell-material6.png` (shell) and
 `.cache/crab-rust/kit-shot19.png` (lab after the radius change).
 
 ### 2026-11-17 correction: less fog, more candy
