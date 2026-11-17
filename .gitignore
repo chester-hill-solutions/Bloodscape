@@ -40,3 +40,5 @@ __pycache__/
 # Local agent workspace surfaces (see the workspace skill)
 /.board/
 /.repl/
+
+/.cache/

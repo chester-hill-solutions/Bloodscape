@@ -1,0 +1,54 @@
+# crab-headless — a display-less CrabScape browser for VMs
+
+`crab-headless` runs a real Chromium in headless mode, keeps the page rendered
+(off-screen pixels included), and publishes the CrabScape own-tab agent surface
+over the same MCP contract as the desktop app. There is no Rune UI and no AppKit;
+the binary is Linux-first but runs on macOS for development.
+
+## Run it
+
+```sh
+cargo build -p crab-headless
+crab-headless --agent --support-dir ./agent-data --url about:blank
+```
+
+The service writes `rust-agent-headless.json` beside the support directory and
+a `0600` Unix socket under `<support>/run-<pid>/read.sock`. Point an MCP client
+at the discovery file. Implemented tools are the read sidebar tools plus
+`open_tab`, `navigate`, `wait_for_navigation`, `get_page_text` and `screenshot`.
+Desktop interaction verbs are not implemented here and return a typed
+`state_unavailable`.
+
+One-shot smoke (navigate, read text, write a PNG):
+
+```sh
+crab-headless --once --url 'data:text/html,<h1>hello</h1>' --png shot.png
+```
+
+Use `--chrome PATH` or `CRAB_CHROME` when Chromium is not at a default path.
+`--sandbox` keeps Chromium's sandbox; the container path runs with
+`--no-sandbox` because a non-root container usually has no user namespace.
+
+## Container
+
+```sh
+docker build -f rust/crab-headless/Dockerfile -t crab-headless .
+docker run --rm -v "$PWD/agent-data:/data" crab-headless
+```
+
+The image is Debian + Chromium. `/data` is the support volume: discovery,
+audit (`rust-agent-audit.jsonl`), Chromium profile/cache and the agent socket.
+Run the client on the VM with the same `/data` mount, or proxy the socket.
+
+The Chromium sandbox is disabled inside the container by default; the container
+boundary is the isolation boundary. Do not expose the socket to untrusted
+users. A future TCP transport must add authentication before it is published.
+
+## Limits
+
+- Viewport is fixed at 1280×800 with DPR 1 via CDP emulation.
+- `screenshot` supports viewport and full-page capture and a long-edge
+  downscale; CSS sizes are reported for click coordinates.
+- No desktop-only interaction verbs, panes, profiles UI, or downloads yet.
+- Linux/Chromium is a separate headless backend from the desktop CEF product;
+  the wire contract, policy and audit are shared, feature parity is not claimed.

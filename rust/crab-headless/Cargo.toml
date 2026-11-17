@@ -1,0 +1,18 @@
+[package]
+name = "crab-headless"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "crab-headless"
+path = "src/main.rs"
+
+[dependencies]
+crab-agent = { path = "../crab-agent" }
+crab-protocol = { path = "../crab-protocol" }
+crab-state = { path = "../crab-state" }
+serde_json = "=1.0.154"
+libc = "=0.2.191"
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+base64 = "=0.22.1"

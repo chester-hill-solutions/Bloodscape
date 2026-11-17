@@ -1,0 +1,79 @@
+# Headless Linux browser for VM delivery
+
+**Date:** 2026-11-18. **Status:** first slice implemented on `feat/harbour-har1`; container
+image authored, not yet built here (no Docker daemon in this environment).
+**Owner:** R8 in [MASTER-PLAN.md](../MASTER-PLAN.md).
+
+## Decision
+
+Ship a **display-less Linux x86_64 browser service** in an OCI image. It uses
+**headless Chromium over the DevTools pipe** (`--remote-debugging-pipe`) and exposes the
+existing CrabScape own-tab agent contract over a Unix socket. It is a separate deployment
+backend from the desktop CEF/Rune product: the wire contract, policy, grants, audit format
+and tool catalogue are shared; UI features and full desktop parity are not claimed.
+
+Why not CEF OSR now: porting the AppKit/CEF host to Linux off-screen rendering is a
+multi-week platform project. The VM deliverable needs to ship sooner, and Chromium's
+headless mode already provides real rendered pixels, layouts, fonts and screenshots
+without a display server. The desktop product keeps one engine (CEF); the headless
+service is an explicit second backend, not a replacement or a desktop fallback.
+
+## Shape
+
+```
+crab-headless
+  ├─ CDP pipe client (no websocket dependency)
+  ├─ HeadlessProvider (implements crab_agent::BrowserProvider)
+  │    ├─ read sidebar tools through crab_agent::reads
+  │    ├─ open_tab / navigate / wait_for_navigation / get_page_text
+  │    └─ screenshot (CDP Page.captureScreenshot, long-edge downscale)
+  └─ crab_agent::ReadEndpoint::start_headless
+       ├─ discovery: <support>/rust-agent-headless.json
+       ├─ scope: headless-agent-browser
+       └─ socket: <support>/run-<pid>/read.sock (0600)
+```
+
+The support directory is the container volume. It holds discovery, the audit log
+(`rust-agent-audit.jsonl`), the Chromium profile/cache and the socket, so a client on the
+VM can mount the same directory. The socket is never published on TCP in this slice.
+
+## Implemented
+
+- Chromium launch with `--headless=new`, a fixed 1280×800 DPR-1 viewport and a white
+  background override; real PNG capture verified locally (1280×800 source, downscaled).
+- `capabilities` reports 12 capabilities-filtered tools (11 implemented plus
+  `capabilities`).
+- `get_active_context`, `get_page_text`, `open_tab`, `navigate`, `wait_for_navigation`,
+  `screenshot` verified through the real MCP socket. `screenshot` supports viewport and
+  full-page capture and the long-edge bound.
+- `crab-headless --once` smoke prints page text and writes a PNG.
+- `Dockerfile` (Debian + Chromium, non-root, `/data` volume, healthcheck) and a Linux CI
+  job that builds the container and checks a real PNG.
+- Local evidence: `python3 rust/crab-headless/smoke.py --binary … --chrome …` passes
+  with 12 tools and a 240×150 PNG.
+
+## Next
+
+1. **Container qualification:** build and run the image on a Linux VM; verify non-root
+   Chromium, fonts, `/data` socket access, SIGTERM shutdown and a restart.
+2. **Verb completion:** element handles, DOM outline, click/fill/press/select/scroll,
+   frame-scoped reads. Reuse the CDP scripts already proven in the CEF interaction
+   layer where the contract allows.
+3. **Transport:** an authenticated TCP/loopback listener for clients that cannot mount
+   the Unix socket. No unauthenticated remote endpoint.
+4. **Resource bounds:** per-tab memory/page caps, screenshot byte caps, idle tab
+   reclamation and a maximum client count.
+5. **VM image:** pin Chromium, add a systemd unit/health probe, and document the
+   container-versus-VM isolation boundary.
+
+## Security notes
+
+- Chromium runs with `--no-sandbox` by default because a non-root container usually has
+  no user namespace. The container is the isolation boundary; `--sandbox` is available
+  outside the container.
+- The socket is `0600` inside a `0700` run directory. The support volume must not be
+  shared with untrusted users.
+- Page content is untrusted; the service keeps the existing provenance and digest-only
+  audit rules. No page text is written to the audit log.
+- A remote TCP transport is not shipped until it has authentication and a clear origin
+  policy.

@@ -1,0 +1,31 @@
+# Headless CrabScape for Linux VMs and containers.
+#
+#   docker build -f rust/crab-headless/Dockerfile -t crab-headless .
+#   docker run --rm -v "$PWD/agent-data:/data" crab-headless
+#
+# The agent endpoint is a Unix socket under the mounted /data directory; the
+# discovery file is /data/rust-agent-headless.json.
+
+FROM rust:1.90-bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git pkg-config && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY rust /src/rust
+WORKDIR /src/rust
+RUN cargo build --release -p crab-headless --locked
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        chromium ca-certificates fonts-liberation fonts-noto-color-emoji && \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt
+RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin crab && \
+    mkdir -p /data && chown crab:crab /data
+COPY --from=build /src/rust/target/release/crab-headless /usr/local/bin/crab-headless
+USER crab
+WORKDIR /data
+VOLUME ["/data"]
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s \
+    CMD test -f /data/rust-agent-headless.json || exit 1
+ENTRYPOINT ["crab-headless"]
+CMD ["--agent", "--support-dir", "/data", "--chrome", "/usr/bin/chromium", "--url", "about:blank"]

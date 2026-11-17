@@ -710,6 +710,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crab-headless"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "crab-agent",
+ "crab-protocol",
+ "crab-state",
+ "image",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "crab-protocol"
 version = "0.1.0"
 dependencies = [

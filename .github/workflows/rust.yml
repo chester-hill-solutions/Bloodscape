@@ -40,3 +40,23 @@ jobs:
           --output "$RUNNER_TEMP/CrabScape.app"
           --disposable
           --log-file "$RUNNER_TEMP/crabscape-runtime.log"
+
+  headless-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.99.1
+      - name: Build headless binary
+        run: cargo build --manifest-path rust/Cargo.toml --release -p crab-headless --locked
+      - name: Build container
+        run: docker build -f rust/crab-headless/Dockerfile -t crab-headless:ci .
+      - name: Smoke a real page and PNG
+        run: |
+          mkdir -p "$RUNNER_TEMP/headless-data"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$RUNNER_TEMP/headless-data:/data" crab-headless:ci \
+            --once --url 'data:text/html,<h1>headless-ci</h1>' --png /data/shot.png
+          python3 -c "import os,pathlib; b=(pathlib.Path(os.environ['RUNNER_TEMP'])/'headless-data/shot.png').read_bytes(); assert b[:8]==b'\x89PNG\r\n\x1a\n', b[:8]; print('headless PNG', len(b), 'bytes')"

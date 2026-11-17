@@ -85,6 +85,7 @@ enum EndpointMode {
     Read,
     Journey,
     Interaction,
+    Headless,
 }
 
 /// One bounded, content-free record of what a connected agent asked for.
@@ -215,6 +216,18 @@ impl ReadEndpoint {
         Self::start_inner(support, grant, EndpointMode::Interaction)
     }
 
+    /// Start the shipped headless browser endpoint. It has the same own-tab
+    /// authority as the journey preview but a production discovery label.
+    pub fn start_headless(support: &Path, grant: SessionGrant) -> io::Result<Self> {
+        let expected = crate::journey::own_tab_grant(grant.profile_id.clone(), grant.transport);
+        if grant != expected {
+            return Err(io::Error::other(
+                "headless endpoint requires the exact own-tab grant",
+            ));
+        }
+        Self::start_inner(support, grant, EndpointMode::Headless)
+    }
+
     fn start_inner(support: &Path, grant: SessionGrant, mode: EndpointMode) -> io::Result<Self> {
         let endpoint_nonce = nonce()?;
         // macOS sockaddr_un has a short path limit; keep the credential in a private short directory.
@@ -223,8 +236,20 @@ impl ReadEndpoint {
         } else {
             "/tmp"
         };
-        let directory = Path::new(short_root).join(format!("crab-read-{endpoint_nonce}"));
-        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        let directory = if mode == EndpointMode::Headless {
+            // A VM client reaches the socket through the mounted support
+            // directory, so keep it there instead of a host-only /tmp path.
+            let directory = support.join(format!("run-{}", std::process::id()));
+            if directory.exists() {
+                let _ = fs::remove_dir_all(&directory);
+            }
+            fs::DirBuilder::new().mode(0o700).create(&directory)?;
+            directory
+        } else {
+            let directory = Path::new(short_root).join(format!("crab-read-{endpoint_nonce}"));
+            fs::DirBuilder::new().mode(0o700).create(&directory)?;
+            directory
+        };
         let mut setup = SetupFiles {
             directory: directory.clone(),
             discovery: None,
@@ -244,6 +269,7 @@ impl ReadEndpoint {
             EndpointMode::Read => "rust-agent-read.json",
             EndpointMode::Journey => "rust-agent-journey.json",
             EndpointMode::Interaction => "rust-agent-interaction.json",
+            EndpointMode::Headless => "rust-agent-headless.json",
         });
         // Never truncate somebody else's discovery file, including a symlink.
         let mut file = OpenOptions::new()
@@ -255,7 +281,7 @@ impl ReadEndpoint {
         writeln!(
             file,
             "{}",
-            json!({"protocol_version":1,"scope":match mode { EndpointMode::Read => "disposable-agent-profile-read-preview", EndpointMode::Journey => "disposable-agent-profile-journey-preview", EndpointMode::Interaction => "disposable-agent-profile-interaction-preview" },"pid":std::process::id(),"socket":path,"profile_id":grant.profile_id.raw_value,"read_only":mode == EndpointMode::Read})
+            json!({"protocol_version":1,"scope":match mode { EndpointMode::Read => "disposable-agent-profile-read-preview", EndpointMode::Journey => "disposable-agent-profile-journey-preview", EndpointMode::Interaction => "disposable-agent-profile-interaction-preview", EndpointMode::Headless => "headless-agent-browser" },"pid":std::process::id(),"socket":path,"profile_id":grant.profile_id.raw_value,"read_only":mode == EndpointMode::Read})
         )?;
         file.sync_all()?;
         let audit = AuditLog::open(support.join("rust-agent-audit.jsonl"), 200)
@@ -868,7 +894,7 @@ impl ReadEndpoint {
             .collect::<Vec<_>>();
         capabilities.sort();
         let data = json!({"server":"crab-browser","read_only":crate::policy::is_read_only(&call.grant),"capabilities":capabilities,"tool_count":tools.len(),"tools":tools,"unmediated_devtools":{"enabled":false,"attached_clients":0,"detection":"available","audited":true}});
-        ToolResult{tool:call.tool.clone(),provenance:ToolProvenance::AppState,data:data.to_string(),note:Some(match self.mode { EndpointMode::Read => "Disposable Rust read preview. Only the tools listed here have an implemented backend; the complete catalogue retains compatibility names.", EndpointMode::Journey => "Disposable own-tab preview: only the listed tools are implemented, and navigation/page reads require this connection's own tabs.", EndpointMode::Interaction => "Disposable own-tab interaction preview: only the listed tools are implemented; page interactions require this connection's own tabs and the explicit act:page grant." }.into()),call_id:None,outcome:None,change:None,injection_signal:None}
+        ToolResult{tool:call.tool.clone(),provenance:ToolProvenance::AppState,data:data.to_string(),note:Some(match self.mode { EndpointMode::Read => "Disposable Rust read preview. Only the tools listed here have an implemented backend; the complete catalogue retains compatibility names.", EndpointMode::Journey => "Disposable own-tab preview: only the listed tools are implemented, and navigation/page reads require this connection's own tabs.", EndpointMode::Interaction => "Disposable own-tab interaction preview: only the listed tools are implemented; page interactions require this connection's own tabs and the explicit act:page grant.", EndpointMode::Headless => "Headless own-tab browser: only the listed tools are implemented; page reads and navigation require this connection's own tabs." }.into()),call_id:None,outcome:None,change:None,injection_signal:None}
     }
 
     fn record_activity(
@@ -1113,7 +1139,7 @@ fn serve(
                             params.get("protocolVersion").and_then(Value::as_str),
                         );
                         Ok(
-                            json!({"protocolVersion":revision,"capabilities":{"tools":{}},"serverInfo":{"name":"crab-browser","version":match mode { EndpointMode::Read => "rust-read-preview", EndpointMode::Journey => "rust-journey-preview", EndpointMode::Interaction => "rust-interaction-preview" }},"instructions":match mode { EndpointMode::Read => "Disposable agent-profile Rust read preview. Acting and page-text backends are unavailable; call capabilities for implemented tools.", EndpointMode::Journey => "Disposable own-tab journey preview. Call capabilities for implemented tools; navigation and page-text reads require this connection’s own tabs. Page interaction and arbitrary JavaScript are unavailable.", EndpointMode::Interaction => "Disposable own-tab page-interaction preview. Call capabilities for implemented tools; element reads and page actions require this connection’s own tabs. Arbitrary JavaScript is unavailable." }}),
+                            json!({"protocolVersion":revision,"capabilities":{"tools":{}},"serverInfo":{"name":"crab-browser","version":match mode { EndpointMode::Read => "rust-read-preview", EndpointMode::Journey => "rust-journey-preview", EndpointMode::Interaction => "rust-interaction-preview", EndpointMode::Headless => "rust-headless" }},"instructions":match mode { EndpointMode::Read => "Disposable agent-profile Rust read preview. Acting and page-text backends are unavailable; call capabilities for implemented tools.", EndpointMode::Journey => "Disposable own-tab journey preview. Call capabilities for implemented tools; navigation and page-text reads require this connection’s own tabs. Page interaction and arbitrary JavaScript are unavailable.", EndpointMode::Interaction => "Disposable own-tab page-interaction preview. Call capabilities for implemented tools; element reads and page actions require this connection’s own tabs. Arbitrary JavaScript is unavailable.", EndpointMode::Headless => "Headless own-tab browser. Call capabilities for implemented tools; navigation and page reads require this connection’s own tabs. Desktop-only interaction verbs are unavailable." }}),
                         )
                     }
                     Ok(Err(e)) => Err(e),
@@ -1233,7 +1259,7 @@ fn is_tab_action(tool: &str) -> bool {
 fn max_line(mode: EndpointMode) -> usize {
     match mode {
         EndpointMode::Interaction => MAX_INTERACTION_LINE,
-        EndpointMode::Read | EndpointMode::Journey => MAX_LINE,
+        EndpointMode::Read | EndpointMode::Journey | EndpointMode::Headless => MAX_LINE,
     }
 }
 
