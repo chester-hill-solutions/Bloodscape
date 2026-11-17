@@ -5,3 +5,8 @@ rust/target
 spike
 hillclimb
 **/__pycache__
+.build
+output
+evals
+reels
+applescript

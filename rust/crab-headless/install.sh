@@ -43,7 +43,10 @@ as_root() {
 printf 'image:   %s\n' "$IMAGE"
 printf 'data:    %s\n' "$DATA"
 
-docker pull "$IMAGE"
+# A local image (a source build, or an air-gapped host) needs no pull.
+if [ "${CRAB_HEADLESS_NO_PULL:-0}" != "1" ]; then
+    docker pull "$IMAGE"
+fi
 
 as_root mkdir -p "$DATA"
 as_root chown 10001:10001 "$DATA"
