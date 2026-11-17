@@ -139,6 +139,12 @@ first port slice is now in `crab-state`:
   `on_layout` resize, and only paints pages whose pane is in the space. A
   `Split right` row in the sidebar footer splits the active pane through
   `WorkspaceDocument::split_pane`, so a person can see two live pages now.
+- **Pane header** — each split pane carries a 24 pt header with its tab title, a
+  click that focuses the pane (selects its tab, updates the address) and a close
+  action. Closing a pane's tab removes the pane and the layout reconciles, so
+  the remaining panes take the space back. A focused pane draws an accent
+  border. Clicking the page itself still belongs to CEF, so focus comes from the
+  header.
 
 Still open for Rust parity, in order: the edit reducers (move/split by drop,
 rotate a group, drag a divider, equalize), pane focus by clicking a pane,

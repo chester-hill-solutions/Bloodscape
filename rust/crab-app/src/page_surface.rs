@@ -18,7 +18,8 @@ pub(super) const KEY: &str = "rust-native-page";
 /// `viewport`, which is what navigation and new browsers are sized to.
 pub(super) fn pane_slot(item: SidebarItemID, active: bool) -> El {
     el().w_full()
-        .h_full()
+        .h(0.0)
+        .grow(1.0)
         .on_layout(move |state: &mut State, rect| {
             let frame = Rect {
                 x: rect[0] as f64,

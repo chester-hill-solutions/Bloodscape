@@ -1310,6 +1310,52 @@ fn context_visible(width: f32, context_width: f32, collapsed: bool, forced: bool
     !collapsed && width - RAIL_WIDTH - CHAT_WIDTH - context_width >= PAGE_MIN_WIDTH
 }
 
+/// A split pane's own header: its title, a way to focus it, and a close action.
+///
+/// Only split layouts show this; a single pane keeps the top toolbar instead.
+fn pane_header(state: &State, item: &SidebarItemID, focused: bool) -> El {
+    let p = harbour::palette();
+    let title = state
+        .document
+        .tabs(&state.window, &state.space)
+        .and_then(|tabs| tabs.into_iter().find(|tab| &tab.id == item))
+        .map(|tab| display_tab_title(state, item, &tab.title))
+        .unwrap_or_else(|| "Tab".into());
+    let select = item.clone();
+    let close = item.clone();
+    row()
+        .w_full()
+        .h(24.0)
+        .px(6.0)
+        .gap(4.0)
+        .center_y()
+        .fill(if focused {
+            p.selected.alpha(0.55)
+        } else {
+            p.control.alpha(0.30)
+        })
+        .hit()
+        .on_press_tx(move |state: &mut State, tx: &mut Tx| select_tab(state, select.clone(), tx))
+        .child(
+            text(title)
+                .font(type_::LABEL)
+                .color(if focused { p.text } else { p.secondary })
+                .w(0.0)
+                .grow(1.0)
+                .single_line(),
+        )
+        .child(
+            rune_kit::IconButton::new(&icons::CLOSE)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Small)
+                .label("Close pane")
+                .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                    close_tab_confirmed(state, &close, tx)
+                })
+                .build(harbour::kit()),
+        )
+}
+
 /// The page area: one slot for a single pane, or the split layout.
 fn pane_area(state: &State) -> El {
     let panes = pane_items(state);
@@ -1355,8 +1401,10 @@ fn pane_area(state: &State) -> El {
         };
         let focused = active.as_ref() == Some(&item);
         canvas = canvas.child(
-            el().absolute(frame.x as f32, frame.y as f32)
-                .size(frame.width as f32, frame.height as f32)
+            col()
+                .absolute(frame.x as f32, frame.y as f32)
+                .w(frame.width as f32)
+                .h(frame.height as f32)
                 .fill(harbour::palette().page)
                 .border(
                     1.0,
@@ -1366,6 +1414,7 @@ fn pane_area(state: &State) -> El {
                         line
                     },
                 )
+                .child(pane_header(state, &item, focused))
                 .child(page_surface::pane_slot(item, focused)),
         );
     }
