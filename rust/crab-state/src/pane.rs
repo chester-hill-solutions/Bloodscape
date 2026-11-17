@@ -211,6 +211,75 @@ impl PaneLayout {
         result.filter(PaneLayout::is_valid)
     }
 
+    /// `self` with `pane` split in beside `beside`.
+    ///
+    /// `leading` places the new pane before the target (left of a row, above a
+    /// column). Returns `None` when the target is not in this tree or the result
+    /// would be invalid.
+    pub fn inserting(
+        &self,
+        beside: &PaneID,
+        pane: PaneID,
+        arrangement: PaneArrangement,
+        leading: bool,
+    ) -> Option<Self> {
+        let inserted = self.insert_leaf(beside, pane, arrangement, leading);
+        inserted.filter(PaneLayout::is_valid)
+    }
+
+    fn insert_leaf(
+        &self,
+        beside: &PaneID,
+        pane: PaneID,
+        arrangement: PaneArrangement,
+        leading: bool,
+    ) -> Option<Self> {
+        match self {
+            Self::Pane { pane: here } if here == beside => Some(Self::split(
+                format!("split_{}", pane.as_str()),
+                arrangement,
+                0.5,
+                if leading {
+                    Self::leaf(pane.clone())
+                } else {
+                    Self::leaf(here.clone())
+                },
+                if leading {
+                    Self::leaf(here.clone())
+                } else {
+                    Self::leaf(pane.clone())
+                },
+            )),
+            Self::Pane { .. } => None,
+            Self::Split {
+                id,
+                arrangement: axis,
+                fraction,
+                first,
+                second,
+            } => {
+                if let Some(changed) = first.insert_leaf(beside, pane.clone(), arrangement, leading)
+                {
+                    return Some(Self::Split {
+                        id: id.clone(),
+                        arrangement: *axis,
+                        fraction: *fraction,
+                        first: Box::new(changed),
+                        second: second.clone(),
+                    });
+                }
+                let changed = second.insert_leaf(beside, pane, arrangement, leading)?;
+                Some(Self::Split {
+                    id: id.clone(),
+                    arrangement: *axis,
+                    fraction: *fraction,
+                    first: first.clone(),
+                    second: Box::new(changed),
+                })
+            }
+        }
+    }
+
     /// The tree without `pane`, or `None` when nothing would be left.
     pub fn removing(&self, pane: &PaneID) -> Option<Self> {
         let keep: BTreeSet<&PaneID> = self
@@ -546,6 +615,42 @@ mod tests {
         assert_eq!(
             layout.removing(&PaneID::new("b")),
             Some(PaneLayout::leaf(PaneID::new("a")))
+        );
+    }
+
+    #[test]
+    fn splitting_beside_a_pane_keeps_the_rest_of_the_tree() {
+        let layout = PaneLayout::flat(&[pane("a"), pane("b")], PaneArrangement::Row).expect("flat");
+        let split = layout
+            .inserting(
+                &PaneID::new("b"),
+                PaneID::new("c"),
+                PaneArrangement::Column,
+                false,
+            )
+            .expect("inserted");
+        assert!(split.is_valid());
+        let ids: Vec<&str> = split.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(split.arrangement(), Some(PaneArrangement::Row));
+        let leading = layout
+            .inserting(
+                &PaneID::new("a"),
+                PaneID::new("c"),
+                PaneArrangement::Row,
+                true,
+            )
+            .expect("inserted leading");
+        let ids: Vec<&str> = leading.pane_ids().iter().map(|id| id.as_str()).collect();
+        assert_eq!(ids, ["c", "a", "b"]);
+        assert_eq!(
+            layout.inserting(
+                &PaneID::new("missing"),
+                PaneID::new("c"),
+                PaneArrangement::Row,
+                true
+            ),
+            None
         );
     }
 

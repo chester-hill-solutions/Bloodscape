@@ -350,6 +350,49 @@ impl WorkspaceDocument {
         Ok(())
     }
 
+    /// Split `source` and open a new tab in the pane beside it.
+    ///
+    /// Placement only: the pane list, item and browser identities keep their
+    /// meaning, and the new pane joins the stored tree as a sibling of `source`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_pane(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        source: &PaneID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        title: Option<String>,
+        url: Option<String>,
+        arrangement: PaneArrangement,
+        leading: bool,
+    ) -> Result<(), SelectionError> {
+        let base = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .find(|window| &window.id == window_id)
+            .and_then(|window| window.space(space_id))
+            .and_then(|space| space.effective_pane_layout())
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        let layout = base
+            .inserting(source, pane_id.clone(), arrangement, leading)
+            .ok_or(SelectionError::NoPaneAvailable)?;
+        self.open_tab(window_id, space_id, pane_id, item_id, title, url, true)?;
+        if let Some(space) = self
+            .envelope
+            .document
+            .windows
+            .iter_mut()
+            .find(|w| &w.id == window_id)
+            .and_then(|window| window.spaces.iter_mut().find(|s| &s.id == space_id))
+        {
+            space.pane_layout = Some(layout);
+        }
+        Ok(())
+    }
+
     /// Closes a tab's pane using `Workspace.closePane` model semantics. The UI
     /// applies any last-visible-pane rule; this reducer permits an empty space.
     /// Swift `Date`'s default JSON encoding is seconds since 2001-01-01 UTC.

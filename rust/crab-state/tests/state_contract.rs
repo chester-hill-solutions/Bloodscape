@@ -468,3 +468,58 @@ fn open_and_close_stale_or_cross_window_ids_are_transactional() {
     );
     assert_eq!(populated, populated_before);
 }
+
+#[test]
+fn splitting_a_pane_places_a_new_tab_beside_it() {
+    let mut document = WorkspaceDocument::from_json(V7).unwrap();
+    let window = document.workspace().windows[0].id.clone();
+    let space = document.workspace().windows[0].spaces[0].id.clone();
+    let source = document.workspace().windows[0].spaces[0].content[0]
+        .id
+        .clone();
+    let before = document.workspace().windows[0].spaces[0]
+        .effective_pane_layout()
+        .expect("a layout before the split");
+    let before_count = before.pane_ids().len();
+
+    document
+        .split_pane(
+            &window,
+            &space,
+            &source,
+            PaneID::new("pn_split"),
+            SidebarItemID::new("si_split"),
+            Some("Split tab".into()),
+            None,
+            crab_state::PaneArrangement::Row,
+            false,
+        )
+        .expect("split");
+
+    let space_after = &document.workspace().windows[0].spaces[0];
+    assert_eq!(space_after.content.len(), before_count + 1);
+    let layout = space_after.effective_pane_layout().expect("layout");
+    let ids: Vec<&str> = layout.pane_ids().iter().map(|id| id.as_str()).collect();
+    assert_eq!(ids.len(), before_count + 1);
+    let source_at = ids
+        .iter()
+        .position(|id| *id == source.as_str())
+        .expect("source pane");
+    assert_eq!(
+        ids[source_at + 1],
+        "pn_split",
+        "the new pane sits beside its source"
+    );
+    assert_eq!(
+        space_after.active_pane_id.as_ref().map(|id| id.as_str()),
+        Some("pn_split")
+    );
+    assert_eq!(layout.arrangement(), Some(crab_state::PaneArrangement::Row));
+
+    // The new pane is a sibling, so removing it leaves the original panes.
+    let shrunk = layout
+        .removing(&PaneID::new("pn_split"))
+        .expect("remaining");
+    assert_eq!(shrunk.pane_ids().len(), before_count);
+    assert!(!shrunk.pane_ids().iter().any(|id| id.as_str() == "pn_split"));
+}
