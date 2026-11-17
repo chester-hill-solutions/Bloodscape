@@ -186,7 +186,15 @@ first port slice is now in `crab-state`:
   sidebar footer, and `move_tab left|right [item]` is a control op. Verified on
   a running shell: `[a, b, c]` with `c` active became `[a, c, b]`.
 
-Still open for Rust parity, in order: the pointer drag over native content (a
-drag source in the tab list, a drop target and preview over the page; the
-menu/keyboard path above is the required alternative and is in place), and the
-packaged checks PW6 covers.
+- **Pointer drop** — a tab row is the drag source and the pane header is the
+  target (it is Rune-drawn, so it sees the pointer even though the page below is
+  a native view). The header's own group axis picks the halves: left/right for a
+  row group, above/below for a stacked one; `drop_side` is unit-tested, the drop
+  shows a marker in the target header, and the release calls the same
+  `move_pane_beside` the menu path uses.
+  The gesture itself could not be confirmed with injected input in this run (the
+  same synthetic-click flakiness as before) — it needs one human drag to
+  confirm. The model path it calls is verified.
+
+Still open for Rust parity: the packaged checks PW6 covers, and the gesture
+confirmation above.

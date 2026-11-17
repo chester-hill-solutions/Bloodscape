@@ -516,6 +516,32 @@ impl PaneLayout {
         }
     }
 
+    /// The axis of the smallest split that directly contains `pane`.
+    ///
+    /// A pointer drop uses it to choose which halves of a pane's header mean
+    /// "left/right" and which mean "above/below".
+    pub fn group_arrangement(&self, pane: &PaneID) -> Option<PaneArrangement> {
+        match self {
+            Self::Pane { .. } => None,
+            Self::Split {
+                arrangement,
+                first,
+                second,
+                ..
+            } => {
+                let in_first = first.pane_ids().iter().any(|id| *id == pane);
+                let in_second = second.pane_ids().iter().any(|id| *id == pane);
+                if in_first {
+                    first.group_arrangement(pane).or(Some(*arrangement))
+                } else if in_second {
+                    second.group_arrangement(pane).or(Some(*arrangement))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// The pane one position before or after `pane` in reading order.
     pub fn adjacent(&self, pane: &PaneID, delta: isize) -> Option<PaneID> {
         let panes = self.pane_ids();
@@ -1093,6 +1119,36 @@ mod tests {
             ),
             None,
             "a move that changes nothing is not an edit"
+        );
+    }
+
+    #[test]
+    fn a_pane_reports_the_axis_of_its_group() {
+        let layout = PaneLayout::split(
+            "outer",
+            PaneArrangement::Row,
+            0.5,
+            PaneLayout::leaf(PaneID::new("a")),
+            PaneLayout::split(
+                "inner",
+                PaneArrangement::Column,
+                0.5,
+                PaneLayout::leaf(PaneID::new("b")),
+                PaneLayout::leaf(PaneID::new("c")),
+            ),
+        );
+        assert_eq!(
+            layout.group_arrangement(&PaneID::new("a")),
+            Some(PaneArrangement::Row)
+        );
+        assert_eq!(
+            layout.group_arrangement(&PaneID::new("b")),
+            Some(PaneArrangement::Column)
+        );
+        assert_eq!(layout.group_arrangement(&PaneID::new("zz")), None);
+        assert_eq!(
+            PaneLayout::leaf(PaneID::new("a")).group_arrangement(&PaneID::new("a")),
+            None
         );
     }
 

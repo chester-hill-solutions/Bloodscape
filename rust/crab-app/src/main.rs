@@ -90,6 +90,12 @@ struct State {
     window_width: f32,
     /// The rectangle each pane's page was last laid out in.
     pane_rects: std::collections::BTreeMap<SidebarItemID, Rect>,
+    /// Absolute rectangles of the tab rows and pane headers, for pointer drops.
+    tab_row_rects: std::collections::BTreeMap<SidebarItemID, [f32; 4]>,
+    pane_header_rects: std::collections::BTreeMap<SidebarItemID, [f32; 4]>,
+    /// The tab a pointer drag is carrying, and where it would land.
+    drag_tab: Option<SidebarItemID>,
+    drop_preview: Option<(SidebarItemID, crab_state::PaneDropPosition)>,
     /// The size of the pane area, so pane geometry can be resolved in the view.
     pane_area: (f32, f32),
     /// The person collapsed the contextual sidebar on purpose.
@@ -172,6 +178,10 @@ impl State {
             components: components::ComponentsState::default(),
             window_width: 1_280.0,
             pane_rects: std::collections::BTreeMap::new(),
+            tab_row_rects: std::collections::BTreeMap::new(),
+            pane_header_rects: std::collections::BTreeMap::new(),
+            drag_tab: None,
+            drop_preview: None,
             pane_area: (0.0, 0.0),
             context_collapsed: false,
             core_journey: false,
@@ -757,6 +767,58 @@ fn split_active_pane(state: &mut State, tx: &mut Tx) {
         }
         Err(error) => state.notice = error.to_string(),
     }
+}
+
+/// Which half of a header a pointer is over: left/right for a row group,
+/// above/below for a stacked one.
+fn drop_side(rect: [f32; 4], point: (f32, f32), column: bool) -> crab_state::PaneDropPosition {
+    if column {
+        if point.1 < rect[1] + rect[3] / 2.0 {
+            crab_state::PaneDropPosition::Top
+        } else {
+            crab_state::PaneDropPosition::Bottom
+        }
+    } else if point.0 < rect[0] + rect[2] / 2.0 {
+        crab_state::PaneDropPosition::Left
+    } else {
+        crab_state::PaneDropPosition::Right
+    }
+}
+
+/// Where a pointer at `point` would drop the tab being dragged.
+///
+/// The pane header is the target: it is Rune-drawn, so it sees the pointer even
+/// though the page below it is a native view. The header's own group axis picks
+/// which halves mean left/right and which mean above/below.
+fn drop_target(
+    state: &State,
+    point: (f32, f32),
+) -> Option<(SidebarItemID, crab_state::PaneDropPosition)> {
+    let layout = state
+        .document
+        .workspace()
+        .window(&state.window)
+        .and_then(|window| window.space(&state.space))
+        .and_then(|space| space.effective_pane_layout())?;
+    for (item, rect) in &state.pane_header_rects {
+        let inside = point.0 >= rect[0]
+            && point.0 <= rect[0] + rect[2]
+            && point.1 >= rect[1]
+            && point.1 <= rect[1] + rect[3];
+        if !inside {
+            continue;
+        }
+        let pane = state
+            .document
+            .workspace()
+            .window(&state.window)
+            .and_then(|window| window.space(&state.space))
+            .and_then(|space| space.content.iter().find(|pane| &pane.item_id == item))
+            .map(|pane| pane.id.clone())?;
+        let column = layout.group_arrangement(&pane) == Some(crab_state::PaneArrangement::Column);
+        return Some((item.clone(), drop_side(*rect, point, column)));
+    }
+    None
 }
 
 /// Swap the active tab's pane with its left (-1) or right (+1) neighbour.
@@ -1479,12 +1541,16 @@ fn pane_header(state: &State, item: &SidebarItemID, focused: bool) -> El {
         .unwrap_or_else(|| "Tab".into());
     let select = item.clone();
     let close = item.clone();
+    let drop_rect = item.clone();
     row()
         .w_full()
         .h(24.0)
         .px(6.0)
         .gap(4.0)
         .center_y()
+        .on_layout(move |state: &mut State, rect| {
+            state.pane_header_rects.insert(drop_rect.clone(), rect);
+        })
         .fill(if focused {
             p.selected.alpha(0.55)
         } else {
@@ -1499,6 +1565,20 @@ fn pane_header(state: &State, item: &SidebarItemID, focused: bool) -> El {
                 .w(0.0)
                 .grow(1.0)
                 .single_line(),
+        )
+        .child(
+            if state
+                .drop_preview
+                .as_ref()
+                .is_some_and(|(target, _)| target == item)
+            {
+                el().w(6.0)
+                    .h_full()
+                    .radius(3.0)
+                    .fill(harbour::palette().focus.alpha(0.8))
+            } else {
+                el().w(0.0)
+            },
         )
         .child(
             rune_kit::IconButton::new(&icons::CLOSE)
@@ -1764,6 +1844,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     } else {
                         p.secondary
                     }));
+                let drag_item = item.clone();
+                let drop_item = item.clone();
                 let row = ui::SidebarRow::new(title)
                     .avatar(avatar)
                     .selected(active)
@@ -1773,7 +1855,57 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     })
                     .build(harbour::kit())
                     .key(format!("rust-tab-{}", tab.id.as_str()))
-                    .label(label);
+                    .label(label)
+                    .on_layout(move |state: &mut State, rect| {
+                        state.tab_row_rects.insert(drop_item.clone(), rect);
+                    })
+                    .on_drag(
+                        move |state: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
+                            let origin = state
+                                .tab_row_rects
+                                .get(&drag_item)
+                                .copied()
+                                .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                            let point = (origin[0] + drag.x, origin[1] + drag.y);
+                            match drag.phase {
+                                rune::Phase::Down => {
+                                    state.drag_tab = Some(drag_item.clone());
+                                    state.drop_preview = None;
+                                }
+                                rune::Phase::Move => {
+                                    state.drop_preview = drop_target(state, point);
+                                }
+                                rune::Phase::Up => {
+                                    let source = state.drag_tab.take();
+                                    let preview = state.drop_preview.take();
+                                    if drag.cancelled() {
+                                        return;
+                                    }
+                                    let (Some(source), Some((target, position))) =
+                                        (source, preview)
+                                    else {
+                                        return;
+                                    };
+                                    if source == target {
+                                        return;
+                                    }
+                                    match state.document.move_pane_beside(
+                                        &state.window,
+                                        &state.space,
+                                        &source,
+                                        &target,
+                                        position,
+                                    ) {
+                                        Ok(()) => {
+                                            state.sync_browsers();
+                                            tx.wake_after(Duration::from_millis(1));
+                                        }
+                                        Err(error) => state.notice = error.to_string(),
+                                    }
+                                }
+                            }
+                        },
+                    );
                 Some(if active { row.fill(p.blue) } else { row })
             }
         })
@@ -2446,6 +2578,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_half_names_the_drop_side() {
+        let rect = [100.0, 40.0, 400.0, 24.0];
+        assert_eq!(
+            drop_side(rect, (150.0, 52.0), false),
+            crab_state::PaneDropPosition::Left
+        );
+        assert_eq!(
+            drop_side(rect, (450.0, 52.0), false),
+            crab_state::PaneDropPosition::Right
+        );
+        assert_eq!(
+            drop_side(rect, (300.0, 41.0), true),
+            crab_state::PaneDropPosition::Top
+        );
+        assert_eq!(
+            drop_side(rect, (300.0, 60.0), true),
+            crab_state::PaneDropPosition::Bottom
+        );
+    }
 
     #[test]
     fn the_context_sidebar_yields_before_the_page_does() {
