@@ -19,7 +19,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         port = self.server.server_port
         if self.path == "/frame":
-            body = b"<h1>Inner frame</h1><button id='inner'>inner button</button>"
+            body = b"""<h1>Inner frame</h1>
+<input id='inner-field' value='old'>
+<button id='inner-button' onclick="document.getElementById('inner-out').textContent='clicked'">inner button</button>
+<p id='inner-out'>wait</p>"""
         else:
             body = (
                 f"<h1>Top</h1><iframe id='same' src='/frame'></iframe>"
@@ -75,17 +78,48 @@ def main():
                 for frame in children:
                     _, handles = client.success("get_element_handles", {
                         "tab_id": tab, "frame_id": frame["frame_id"],
-                        "selector": "#inner", "max_handles": 5
+                        "selector": "#inner-field", "max_handles": 5
                     })
                     assert len(handles["elements"]) == 1, handles
-                    assert handles["elements"][0]["id"] == "inner", handles
+                    assert handles["elements"][0]["id"] == "inner-field", handles
                     assert handles["coordinates"] == "frame", handles
                     _, outline = client.success("get_dom_outline", {
                         "tab_id": tab, "frame_id": frame["frame_id"], "max_nodes": 20
                     })
                     assert outline["headings"][0]["text"] == "Inner frame", outline
+
+                    field = client.success("get_element_handles", {
+                        "tab_id": tab, "frame_id": frame["frame_id"],
+                        "selector": "#inner-field", "max_handles": 5
+                    })[1]["elements"][0]["handle"]
+                    client.success("fill", {
+                        "tab_id": tab, "handle": field, "text": "frame text", "diff": "none"
+                    })
+                    _, refreshed = client.success("get_element_handles", {
+                        "tab_id": tab, "frame_id": frame["frame_id"],
+                        "selector": "#inner-field", "max_handles": 5
+                    })
+                    assert refreshed["elements"][0]["text"] == "frame text", refreshed
+
+                    button = client.success("get_element_handles", {
+                        "tab_id": tab, "frame_id": frame["frame_id"],
+                        "selector": "#inner-button", "max_handles": 5
+                    })[1]["elements"][0]["handle"]
+                    client.success("click", {
+                        "tab_id": tab, "handle": button, "diff": "none"
+                    })
+                    deadline = time.monotonic() + 5
+                    while True:
+                        _, out = client.success("get_element_handles", {
+                            "tab_id": tab, "frame_id": frame["frame_id"],
+                            "selector": "#inner-out", "max_handles": 5
+                        })
+                        if out["elements"][0]["text"] == "clicked":
+                            break
+                        assert time.monotonic() < deadline, out
+                        time.sleep(0.1)
                 answer = client.tool("get_element_handles", {
-                    "tab_id": tab, "frame_id": "fr_missing", "selector": "#inner"
+                    "tab_id": tab, "frame_id": "fr_missing", "selector": "#inner-field"
                 })
                 assert answer.get("isError") and answer["structuredContent"]["code"] == "no_such_frame", answer
                 print(json.dumps({"result": "pass", "frames": len(frames["frames"]),

@@ -814,28 +814,34 @@ impl HeadlessProvider {
         ))
     }
 
+    fn frame_from_handle(handle: &str) -> Option<String> {
+        let rest = handle.strip_prefix("eh_")?;
+        let (frame, index) = rest.rsplit_once('_')?;
+        (frame.len() == 32 && index.chars().all(|ch| ch.is_ascii_digit())).then(|| frame.to_owned())
+    }
+
     fn resolve_element(
         &mut self,
         item: &SidebarItemID,
         handle: &str,
     ) -> Result<Value, ProviderError> {
         let script = RESOLVE_SCRIPT.replace("__HANDLE__", &json_string(handle));
-        let value = self
-            .evaluate(item, &script)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let frame = Self::frame_from_handle(handle);
+        let mut value = if let Some(frame) = &frame {
+            let context = self.frame_context(item, frame)?;
+            self.evaluate_in_context(item, context, &script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?
+        } else {
+            self.evaluate(item, &script)
+                .map_err(|error| ProviderError::new("state_unavailable", error))?
+        };
+        if let Some(frame) = frame {
+            value["frame_id"] = json!(frame);
+        }
         if value.get("found").and_then(Value::as_bool) != Some(true) {
-            let frame_handle = handle.starts_with("eh_") && handle.matches('_').count() >= 2;
             return Err(ProviderError::new(
-                if frame_handle {
-                    "unavailable"
-                } else {
-                    "no_such_handle"
-                },
-                if frame_handle {
-                    "Frame-scoped actions are not implemented yet; re-read the frame or act in the top document."
-                } else {
-                    "The handle is stale or does not exist in this document."
-                },
+                "no_such_handle",
+                "The handle is stale or does not exist in this document.",
             ));
         }
         Ok(value)
@@ -948,14 +954,19 @@ impl HeadlessProvider {
             .ok_or_else(|| ProviderError::new("missing", "handle is required"))?;
         let value = self.resolve_element(&item, handle)?;
         self.actionability(&value, false)?;
-        let x = value
+        let mut x = value
             .pointer("/point/x")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        let y = value
+        let mut y = value
             .pointer("/point/y")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        if let Some(frame) = value.get("frame_id").and_then(Value::as_str) {
+            let (origin_x, origin_y) = self.frame_owner_origin(&item, frame)?;
+            x += origin_x;
+            y += origin_y;
+        }
         let count = call
             .arguments
             .get("click_count")
@@ -1026,9 +1037,13 @@ impl HeadlessProvider {
             .map(|tab| tab.session.clone())
             .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
         let focus = FOCUS_SELECT_SCRIPT.replace("__HANDLE__", &json_string(handle));
-        let focused = self
-            .evaluate(&item, &focus)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let focused = if let Some(frame) = value.get("frame_id").and_then(Value::as_str) {
+            let context = self.frame_context(&item, frame)?;
+            self.evaluate_in_context(&item, context, &focus)
+        } else {
+            self.evaluate(&item, &focus)
+        }
+        .map_err(|error| ProviderError::new("state_unavailable", error))?;
         if focused.get("found").and_then(Value::as_bool) != Some(true) {
             return Err(ProviderError::new("no_such_handle", "The handle is stale."));
         }
@@ -1091,8 +1106,13 @@ impl HeadlessProvider {
             .map(|tab| tab.session.clone())
             .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
         let focus = FOCUS_SCRIPT.replace("__HANDLE__", &json_string(handle));
-        self.evaluate(&item, &focus)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        if let Some(frame) = value.get("frame_id").and_then(Value::as_str) {
+            let context = self.frame_context(&item, frame)?;
+            self.evaluate_in_context(&item, context, &focus)
+        } else {
+            self.evaluate(&item, &focus)
+        }
+        .map_err(|error| ProviderError::new("state_unavailable", error))?;
         let (key, code, vk, text) = fixed_key(key, modifiers);
         let mut params = json!({
             "type": "keyDown", "modifiers": modifiers, "key": key, "code": code,
@@ -1171,9 +1191,13 @@ impl HeadlessProvider {
             .replace("__LOCATE__", &locate)
             .replace("__WANTED__", &wanted)
             .replace("__BY_LABEL__", by_label);
-        let selected = self
-            .evaluate(&item, &script)
-            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let selected = if let Some(frame) = handle.and_then(Self::frame_from_handle) {
+            let context = self.frame_context(&item, &frame)?;
+            self.evaluate_in_context(&item, context, &script)
+        } else {
+            self.evaluate(&item, &script)
+        }
+        .map_err(|error| ProviderError::new("state_unavailable", error))?;
         match selected.get("status").and_then(Value::as_str) {
             Some("selected") => {}
             Some("no_such_element") | Some("no_such_option") => {
@@ -1725,6 +1749,54 @@ impl HeadlessProvider {
             "list_frames",
             json!({"tab_id": item.as_str(), "frames": frames, "truncated": truncated}),
         ))
+    }
+
+    fn frame_owner_origin(
+        &mut self,
+        item: &SidebarItemID,
+        frame_id: &str,
+    ) -> Result<(f64, f64), ProviderError> {
+        let session = self
+            .tabs
+            .get(item.as_str())
+            .map(|tab| tab.session.clone())
+            .ok_or_else(|| ProviderError::new("no_such_tab", "The tab is gone."))?;
+        let owner = self
+            .cdp
+            .call(
+                "DOM.getFrameOwner",
+                json!({"frameId": frame_id}),
+                Some(&session),
+            )
+            .map_err(|_| {
+                ProviderError::new("no_such_frame", "The frame is detached or unknown.")
+            })?;
+        let backend = owner
+            .get("backendNodeId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ProviderError::new("no_such_frame", "The frame has no owner node."))?;
+        let _ = self.cdp.call(
+            "DOM.scrollIntoViewIfNeeded",
+            json!({"backendNodeId": backend}),
+            Some(&session),
+        );
+        let model = self
+            .cdp
+            .call(
+                "DOM.getBoxModel",
+                json!({"backendNodeId": backend}),
+                Some(&session),
+            )
+            .map_err(|error| ProviderError::new("state_unavailable", error))?;
+        let content = model
+            .pointer("/model/content")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ProviderError::new("state_unavailable", "The frame owner has no box.")
+            })?;
+        let x = content.first().and_then(Value::as_f64).unwrap_or(0.0);
+        let y = content.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+        Ok((x, y))
     }
 
     fn frame_context(

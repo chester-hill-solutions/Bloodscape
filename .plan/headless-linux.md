@@ -66,7 +66,7 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 
 | ID | Scope | Owner | State |
 |---|---|---|---|
-| H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | reads done; `frame_smoke.py` passes; actions open |
+| H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | done for same/cross-origin one-level frames; `frame_smoke.py` passes |
 | H2 | Downloads/uploads (`list_downloads`, bounded agent inbox) | parent | done; `transfer_smoke.py` passes |
 | H3 | Authenticated remote transport (TCP or local proxy with token/TLS) | parent | open; no unauthenticated endpoint |
 | H4 | VM/container qualification | operator/CI | image authored; Docker host pending |
@@ -79,9 +79,8 @@ This table is a supporting breakdown; MASTER-PLAN owns order and priority.
 
 1. **Container qualification:** build and run the image on a Linux VM; verify non-root
    Chromium, fonts, `/data` socket access, SIGTERM shutdown and a restart.
-2. **Verb completion:** frame-scoped actions (coordinate mapping through the frame
-   owner) and the remaining desktop-only verbs. Frame reads, actions in the top
-   document, transfers and non-blocking waits are landed.
+2. **Verb completion:** nested-frame coordinate mapping and the remaining
+   desktop-only verbs. One-level frame reads, fill and click are landed.
 3. **Transport:** an authenticated TCP/loopback listener for clients that cannot mount
    the Unix socket. No unauthenticated remote endpoint.
 4. **Resource bounds:** per-tab memory/page caps, screenshot byte caps, idle tab
