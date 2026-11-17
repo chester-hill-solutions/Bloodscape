@@ -6,6 +6,7 @@ mod approvals;
 mod auth_flows;
 mod components;
 mod config;
+mod control;
 mod dialogs;
 mod find_ui;
 mod harbour;
@@ -2302,6 +2303,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .on_close(native_close)
         .keep_running();
+    if config.agent_ui {
+        match control::start(&support, app.handle()) {
+            Ok(path) => eprintln!("RUST_BROWSER_AGENT_UI socket={}", path.display()),
+            Err(error) => eprintln!("RUST_BROWSER_AGENT_UI_FAILED {error}"),
+        }
+    }
     app.run();
     if let Some(runtime) = engine.borrow_mut().as_mut() {
         if !runtime.try_shutdown()? {

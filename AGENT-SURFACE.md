@@ -2183,3 +2183,33 @@ A person can prepare an exact-passage revision. Its request carries `answer_mode
 must remain the latest answered version in that conversation, and ranges must cover whole Unicode
 characters. Previous replies are immutable. Changed sessions or superseded replies require a new
 person-prepared request with fresh consent. Ordinary follow-ups retain `answer_mode=full_answer`.
+
+## Shell control without focus
+
+Page content is reachable through the agent endpoint, which drives CEF whether or
+not the window is in front. The shell's own surfaces now have the same property:
+`crabscape --agent-ui` (or `CRAB_RUST_AGENT_UI=1`) opens
+`<support>/shell-control.sock`, a `0600` Unix socket inside the app's `0700`
+support directory.
+
+- One JSON object per line in, one per line back. Every request is applied on the
+  UI thread through `AppHandle::update`, in call order, so it is safe to script
+  while the window is hidden, minimized or behind another app.
+- Ops: `state`, `navigate`, `new_tab`, `select_tab`, `close_tab`, `split`,
+  `rotate_panes`, `resize_split`, `toggle_sidebar`, `open_settings`, `quit`.
+  Each reply is the shell snapshot (`active_tab`, `panes`, `tabs`, `url`,
+  `address`, `notice`, `sidebar_collapsed`, …) plus `ok` and `op`.
+- Closing a tab is asynchronous: the reply shows the state at request time, and a
+  later `state` call reflects the closed pane.
+- Client: `scripts/shell-control.py --support <dir> <op> [args]`.
+
+This is a **person-level** channel, not an agent grant: it has no approval or
+grant ops, it cannot act on a page, and the agent endpoint's policy, grants and
+audit are unchanged. Access is by file permission, so anything running as the
+same user can use it — the same trust boundary as the person's own terminal.
+Do not expose it over TCP and do not put it in a shared directory.
+
+It exists because agent verification used to depend on synthetic clicks into a
+focused window, which is both fragile and unavailable headless. With this
+socket, splitting, rotating and resizing panes can be driven and asserted from a
+script with the app in the background.

@@ -29,6 +29,8 @@ pub struct LaunchConfig {
     pub components: bool,
     /// Run the shared `BrowserCore` journey once through the CEF adapter.
     pub core_journey: bool,
+    /// Open the local shell-control socket so the shell can be driven unfocused.
+    pub agent_ui: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,6 +101,7 @@ impl Command {
         let mut fake_media = env::var("CRAB_RUST_FAKE_MEDIA").as_deref() == Ok("1");
         let mut components = env::var("CRAB_RUST_COMPONENTS").as_deref() == Ok("1");
         let mut core_journey = env::var("CRAB_RUST_CORE_JOURNEY").as_deref() == Ok("1");
+        let mut agent_ui = env::var("CRAB_RUST_AGENT_UI").as_deref() == Ok("1");
 
         let mut args = args.into_iter().peekable();
         while let Some(argument) = args.next() {
@@ -121,6 +124,8 @@ impl Command {
                 components = true;
             } else if argument == "--core-journey" {
                 core_journey = true;
+            } else if argument == "--agent-ui" {
+                agent_ui = true;
             } else if argument == "--support-dir" {
                 support_dir = Some(PathBuf::from(next_value(&mut args, "--support-dir")?));
             } else if argument == "--url" || argument == "--start-url" {
@@ -176,6 +181,7 @@ impl Command {
             fake_media,
             components,
             core_journey,
+            agent_ui,
         }))
     }
 }
@@ -247,6 +253,7 @@ Options:\n\
   --fake-media              Use disposable fake media devices\n\
   --components              Open the component kit page\n\
   --core-journey            Run the shared BrowserCore journey through CEF and exit\n\
+  --agent-ui                Open the local shell-control socket (unfocused control)\n\
   --disposable              Use Chromium's mock keychain for disposable data\n\
   -h, --help                Print help before loading CEF\n\
   -V, --version             Print version before loading CEF\n";

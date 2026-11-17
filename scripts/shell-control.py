@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Drive a running CrabScape shell over its local control socket.
+
+The app opens `<support>/shell-control.sock` with `--agent-ui` (or
+`CRAB_RUST_AGENT_UI=1`). Requests are JSON lines; each is applied on the UI
+thread, in call order, and answered with the shell's state.
+
+  shell-control.py --support /tmp/x state
+  shell-control.py --support /tmp/x navigate https://example.com
+  shell-control.py --support /tmp/x split
+  shell-control.py --support /tmp/x rotate_panes
+  shell-control.py --support /tmp/x resize_split <split-id> 0.35
+  shell-control.py --support /tmp/x new_tab
+  shell-control.py --support /tmp/x select_tab <item-id>
+  shell-control.py --support /tmp/x close_tab [item-id]
+  shell-control.py --support /tmp/x toggle_sidebar
+  shell-control.py --support /tmp/x quit
+"""
+
+import argparse
+import json
+import socket
+import sys
+from pathlib import Path
+
+
+def request(path: Path, payload: dict) -> dict:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(15)
+        client.connect(str(path))
+        client.sendall((json.dumps(payload) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return json.loads(data.decode() or "{}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--support", type=Path, required=True)
+    parser.add_argument("op")
+    parser.add_argument("args", nargs="*")
+    namespace = parser.parse_args()
+    payload = {"op": namespace.op}
+    match namespace.op:
+        case "navigate":
+            payload["url"] = namespace.args[0]
+        case "select_tab" | "close_tab":
+            if namespace.args:
+                payload["item"] = namespace.args[0]
+        case "resize_split":
+            payload["split"], payload["fraction"] = namespace.args[0], float(namespace.args[1])
+    reply = request(namespace.support / "shell-control.sock", payload)
+    print(json.dumps(reply, indent=2))
+    return 0 if reply.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
