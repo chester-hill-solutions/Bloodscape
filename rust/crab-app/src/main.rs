@@ -664,6 +664,7 @@ fn advance_close(state: &mut State) {
 }
 
 fn select_tab(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
+    state.pane_menu = None;
     if auth_flows::review_open(state) {
         return;
     }
@@ -1053,8 +1054,13 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if profiles::key(state, event, tx) {
         return true;
     }
-    if event.key == Key::Escape && dialogs::escape(state, tx) {
-        return true;
+    if event.key == Key::Escape {
+        if state.pane_menu.take().is_some() {
+            return true;
+        }
+        if dialogs::escape(state, tx) {
+            return true;
+        }
     }
     if event.is_command('q') {
         request_close(state, tx);
