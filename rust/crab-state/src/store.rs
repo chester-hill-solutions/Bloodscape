@@ -104,6 +104,32 @@ impl WorkspaceFileStore {
         &self.write_path
     }
 
+    /// Move a primary file that cannot be decoded out of the way, preserving it
+    /// for forensics, so the next `load` starts fresh instead of the app
+    /// refusing to launch. Only a decoding failure qualifies: io errors and
+    /// unsafe paths are surfaced, not hidden.
+    pub fn quarantine_corrupt(&mut self) -> Result<PathBuf, StoreError> {
+        if !self.primary_path.exists() {
+            return Err(StoreError::Io {
+                path: self.primary_path.clone(),
+                source: io::Error::new(io::ErrorKind::NotFound, "no primary file"),
+            });
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let quarantined = self
+            .primary_path
+            .with_extension(format!("corrupt-{stamp}.json"));
+        fs::rename(&self.primary_path, &quarantined).map_err(|source| StoreError::Io {
+            path: self.primary_path.clone(),
+            source,
+        })?;
+        self.write_path = self.primary_path.clone();
+        Ok(quarantined)
+    }
+
     pub fn load(&self) -> Result<Option<WorkspaceDocument>, StoreError> {
         match fs::symlink_metadata(&self.write_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -990,5 +1016,60 @@ mod tests {
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_corrupt_primary_is_preserved_and_the_next_load_starts_fresh() {
+        let root = std::env::temp_dir().join(format!("crab-quarantine-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("workspace-v7.json");
+        fs::write(&store_path, "{\"document\": {\"broken\": tru").unwrap();
+
+        let mut store = WorkspaceFileStore::acquire(&store_path).unwrap();
+        assert!(matches!(store.load(), Err(StoreError::InvalidDocument(_)),));
+
+        let quarantined = store.quarantine_corrupt().expect("quarantined");
+        assert!(quarantined.to_string_lossy().contains("corrupt-"));
+        assert!(!store_path.exists(), "the primary is renamed");
+        assert!(quarantined.exists(), "the bytes are preserved");
+        assert!(matches!(store.load(), Ok(None)), "the next load is fresh");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_primary_has_nothing_to_quarantine() {
+        let root =
+            std::env::temp_dir().join(format!("crab-quarantine-none-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("workspace-v7.json");
+        let mut store = WorkspaceFileStore::acquire(&store_path).unwrap();
+        assert!(store.quarantine_corrupt().is_err());
+        assert!(matches!(store.load(), Ok(None)));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_unsafe_path_is_never_quarantined() {
+        let root =
+            std::env::temp_dir().join(format!("crab-quarantine-link-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("workspace-v7.json");
+        let target = root.join("elsewhere.json");
+        fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, &store_path).unwrap();
+        let refused = WorkspaceFileStore::acquire(&store_path)
+            .err()
+            .expect("a symlinked store path is refused at acquire");
+        assert!(matches!(refused, StoreError::UnsafePath(_)));
+        assert!(store_path.exists(), "the symlink is preserved");
+        assert!(store_path.exists(), "the symlink is preserved");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

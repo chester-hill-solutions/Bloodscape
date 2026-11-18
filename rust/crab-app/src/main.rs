@@ -2516,8 +2516,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.private_profiles,
         config.agent_mode.is_some(),
     )?;
-    let store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
-    let restored = store.load()?;
+    let mut store = crab_state::WorkspaceFileStore::acquire(support.join("workspace-v7.json"))?;
+    // A corrupt workspace file must not keep the app from launching: quarantine
+    // it (preserved next to itself) and start fresh, telling the person.
+    let restored = match store.load() {
+        Ok(restored) => restored,
+        Err(crab_state::StoreError::InvalidDocument(_)) => match store.quarantine_corrupt() {
+            Ok(quarantined) => {
+                let quarantined = quarantined.display().to_string();
+                eprintln!("RUST_WORKSPACE_QUARANTINED file={quarantined}");
+                startup_state.notice = format!(
+                    "Your workspace file was corrupt and has been preserved as {quarantined}. Starting with a fresh session."
+                );
+                None
+            }
+            Err(quarantine_error) => return Err(quarantine_error.to_string().into()),
+        },
+        Err(error) => return Err(error.to_string().into()),
+    };
     persistence::attach(&mut startup_state, store, restored)?;
     let history_store = HistoryFileStore::acquire(support.join("history.json"))
         .map_err(|error| error.to_string())?;
