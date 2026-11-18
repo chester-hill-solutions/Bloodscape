@@ -198,3 +198,51 @@ first port slice is now in `crab-state`:
 
 Still open for Rust parity: the packaged checks PW6 covers, the gesture
 confirmation above, and click-away dismissal for the pane actions panel.
+
+
+## Windows (W0 design, 2026-11-18)
+
+Rune supports real multi-window apps: `rune::window::open_window(WindowSpec<S>)`
+opens another window with its own state, retained tree, focus and clocks, and a
+unique key; `WindowSpec::from_app` even supports child windows. The blocker is
+not Rune — it is our `State`.
+
+`State` today mixes two layers:
+
+- **App-level** (one owner): the engine runtime (`Rc<RefCell<Option<CefRuntime>>>`),
+  the workspace document and its file store, history/bookmarks/downloads writers,
+  the agent endpoint and its clients, the profile registry, the `next_id` counter.
+- **Window-level** (per window): `window`/`space` selection, `address` +
+  validation, `draft`, `viewport`, `browsers` (each window shows its own tabs and
+  therefore owns its own CEF views), `close_flow`, `pending_dialogs`,
+  `pane_rects`/`pane_area`/`pane_origin`/`tab_row_rects`/`pane_header_rects`,
+  `drag_tab`/`drop_preview`/`pane_menu`, `loading`/`page_error`,
+  `observed_titles`/`recorded_visits`, `can_back`/`can_forward`.
+
+A second window cannot share one `State`: `state.window`/`state.space` are
+single fields, and the document is a plain owned `WorkspaceDocument`, so two
+window views would fight over one "current space" and diverge on writes.
+
+### Slices
+
+- **W1 — state split.** Move the window-level fields into
+  `State { app: AppState, windows: BTreeMap<WindowKey, WindowUI> }` with the
+  single window bound at launch. Every call site that touches a window field
+  goes through `state.window_ui(&cx)` (Rune's `Cx` carries the window key, and
+  `open_window` keys specs by that key). No behaviour change; 344 tests must
+  stay green. This is the mechanical, multi-turn step.
+- **W2 — open a second window.** "New window" creates a `WindowID` in the
+  document (the model already holds `windows: Vec<Window>`), opens a Rune window
+  bound to a new `WindowUI`, and `sync_browsers` becomes per-window (each
+  window's browser views attach to *its* NSView). Closing the last tab in a
+  window closes that window; closing the last window quits, as the close flow
+  already models.
+- **W3 — per-window chrome.** Address, omnibox state, pane geometry and the
+  approval/permission panels follow the window; the dock "reopen" reopens the
+  last closed window (the close flow already queues it).
+- **W4 — tab drag between windows.** Rune's `open_window` docs describe the
+  "tab dragged out of its strip" case; it reuses the placement reducer.
+
+The engine and profile contexts stay app-level: CEF runtimes hold the profile
+contexts, and `create_browser_in_profile` attaches the view to the requesting
+window's parent view.
