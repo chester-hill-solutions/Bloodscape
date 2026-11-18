@@ -196,5 +196,5 @@ first port slice is now in `crab-state`:
   same synthetic-click flakiness as before) — it needs one human drag to
   confirm. The model path it calls is verified.
 
-Still open for Rust parity: the packaged checks PW6 covers, and the gesture
-confirmation above.
+Still open for Rust parity: the packaged checks PW6 covers, the gesture
+confirmation above, and click-away dismissal for the pane actions panel.

@@ -7,11 +7,12 @@ thread, in call order, and answered with the shell's state.
 
   shell-control.py --support /tmp/x state
   shell-control.py --support /tmp/x navigate https://example.com
-  shell-control.py --support /tmp/x split
+  shell-control.py --support /tmp/x split [row|column]
   shell-control.py --support /tmp/x rotate_panes
   shell-control.py --support /tmp/x resize_split <split-id> 0.35
   shell-control.py --support /tmp/x equalize_panes
   shell-control.py --support /tmp/x move_tab_beside <item> <target> left|right|top|bottom|center
+  shell-control.py --support /tmp/x pane_menu <item>
   shell-control.py --support /tmp/x move_tab left|right [item]
   shell-control.py --support /tmp/x new_tab
   shell-control.py --support /tmp/x select_tab <item-id>
@@ -57,6 +58,11 @@ def main() -> int:
                 payload["item"] = namespace.args[0]
         case "resize_split":
             payload["split"], payload["fraction"] = namespace.args[0], float(namespace.args[1])
+        case "split":
+            if namespace.args:
+                payload["axis"] = namespace.args[0]
+        case "pane_menu":
+            payload["item"] = namespace.args[0]
         case "move_tab":
             payload["direction"] = namespace.args[0]
             if len(namespace.args) > 1:

@@ -93,11 +93,15 @@ struct State {
     /// Absolute rectangles of the tab rows and pane headers, for pointer drops.
     tab_row_rects: std::collections::BTreeMap<SidebarItemID, [f32; 4]>,
     pane_header_rects: std::collections::BTreeMap<SidebarItemID, [f32; 4]>,
+    /// The pane whose header menu is open, if any.
+    pane_menu: Option<SidebarItemID>,
     /// The tab a pointer drag is carrying, and where it would land.
     drag_tab: Option<SidebarItemID>,
     drop_preview: Option<(SidebarItemID, crab_state::PaneDropPosition)>,
-    /// The size of the pane area, so pane geometry can be resolved in the view.
+    /// The size and window origin of the pane area, so pane geometry can be
+    /// resolved in the view and overlays can be placed inside it.
     pane_area: (f32, f32),
+    pane_origin: (f32, f32),
     /// The person collapsed the contextual sidebar on purpose.
     context_collapsed: bool,
     /// `--core-journey`: run the shared journey once, print the receipt, close.
@@ -180,9 +184,11 @@ impl State {
             pane_rects: std::collections::BTreeMap::new(),
             tab_row_rects: std::collections::BTreeMap::new(),
             pane_header_rects: std::collections::BTreeMap::new(),
+            pane_menu: None,
             drag_tab: None,
             drop_preview: None,
             pane_area: (0.0, 0.0),
+            pane_origin: (0.0, 0.0),
             context_collapsed: false,
             core_journey: false,
             journey_done: false,
@@ -728,6 +734,11 @@ fn new_tab(state: &mut State, tx: &mut Tx) {
 
 /// Split the active pane and focus the new tab beside it.
 fn split_active_pane(state: &mut State, tx: &mut Tx) {
+    split_active_pane_along(state, tx, crab_state::PaneArrangement::Row);
+}
+
+/// Split the active pane, stacking the new pane below when `axis` is a column.
+fn split_active_pane_along(state: &mut State, tx: &mut Tx, axis: crab_state::PaneArrangement) {
     if auth_flows::review_open(state) || state.close_flow.window_closing() {
         return;
     }
@@ -758,7 +769,7 @@ fn split_active_pane(state: &mut State, tx: &mut Tx) {
         item.clone(),
         None,
         Some("about:blank".into()),
-        crab_state::PaneArrangement::Row,
+        axis,
         false,
     ) {
         Ok(()) => {
@@ -1425,26 +1436,15 @@ fn pane_split(state: &State, split_id: &str) -> Option<(f64, crab_state::PaneSpl
     Some((fraction, split))
 }
 
-fn pane_count(state: &State) -> usize {
-    state
-        .document
-        .workspace()
-        .window(&state.window)
-        .and_then(|window| window.space(&state.space))
-        .map(|space| space.content.len())
-        .unwrap_or(0)
-}
-
 /// Follow a click into a pane's page.
 ///
 /// CEF's view becomes AppKit's first responder when a person clicks the page,
 /// which is the only signal the shell gets for "this pane is the one I am
 /// using". Polling it keeps the active tab, the address and the pane border in
-/// step without stealing focus back from the page.
+/// step without stealing focus back from the page. Rune draws its own text
+/// fields, so "chrome owns focus" is not a reliable guard: a page that is
+/// actually first responder wins.
 fn sync_page_focus(state: &mut State) -> bool {
-    // Rune draws its own text fields, so "chrome owns focus" and "CEF's view is
-    // first responder" can both be true. A page that is actually first responder
-    // is the stronger signal: that is where the person just clicked.
     if state.close_flow.window_closing() {
         return false;
     }
@@ -1541,6 +1541,7 @@ fn pane_header(state: &State, item: &SidebarItemID, focused: bool) -> El {
         .unwrap_or_else(|| "Tab".into());
     let select = item.clone();
     let close = item.clone();
+    let menu = item.clone();
     let drop_rect = item.clone();
     row()
         .w_full()
@@ -1579,6 +1580,20 @@ fn pane_header(state: &State, item: &SidebarItemID, focused: bool) -> El {
             } else {
                 el().w(0.0)
             },
+        )
+        .child(
+            rune_kit::IconButton::new(&icons::MORE)
+                .variant(rune_kit::IconButtonVariant::Ghost)
+                .control_size(rune_kit::ControlSize::Small)
+                .label("Pane actions")
+                .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
+                    state.pane_menu = if state.pane_menu.as_ref() == Some(&menu) {
+                        None
+                    } else {
+                        Some(menu.clone())
+                    };
+                })
+                .build(harbour::kit()),
         )
         .child(
             rune_kit::IconButton::new(&icons::CLOSE)
@@ -1624,6 +1639,9 @@ fn pane_area(state: &State) -> El {
             let size = (rect[2], rect[3]);
             if size.0.is_finite() && size.1.is_finite() && size.0 > 0.0 && size.1 > 0.0 {
                 state.pane_area = size;
+            }
+            if rect[0].is_finite() && rect[1].is_finite() {
+                state.pane_origin = (rect[0], rect[1]);
             }
         });
     let line = harbour::palette().line;
@@ -1926,23 +1944,11 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
         split_row = split_row.on_select(split_active_pane);
     }
-    let mut rotate_row = ui::SidebarRow::new("Rotate panes").icon(&icons::PANEL);
-    if pane_count(state) > 1 && !auth_flows::review_open(state) {
-        rotate_row = rotate_row.on_select(rotate_panes);
-    }
-    let mut move_left_row = ui::SidebarRow::new("Move tab left").icon(&icons::CHEVRON_LEFT);
-    if pane_count(state) > 1 && !auth_flows::review_open(state) {
-        move_left_row = move_left_row
-            .on_select(|state: &mut State, tx: &mut Tx| move_tab_sideways(state, tx, -1));
-    }
-    let mut move_right_row = ui::SidebarRow::new("Move tab right").icon(&icons::CHEVRON_RIGHT);
-    if pane_count(state) > 1 && !auth_flows::review_open(state) {
-        move_right_row = move_right_row
-            .on_select(|state: &mut State, tx: &mut Tx| move_tab_sideways(state, tx, 1));
-    }
-    let mut equalize_row = ui::SidebarRow::new("Equalize panes").icon(&icons::PANEL);
-    if pane_count(state) > 1 && !auth_flows::review_open(state) {
-        equalize_row = equalize_row.on_select(equalize_panes);
+    let mut split_down_row = ui::SidebarRow::new("Split down").icon(&icons::PANEL);
+    if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
+        split_down_row = split_down_row.on_select(|state: &mut State, tx: &mut Tx| {
+            split_active_pane_along(state, tx, crab_state::PaneArrangement::Column)
+        });
     }
     let mut new_folder_row = ui::SidebarRow::new("New folder").icon(&icons::PLUS);
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
@@ -1977,27 +1983,9 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .w_full(),
         )
         .child(
-            rotate_row
+            split_down_row
                 .build(harbour::kit())
-                .key("rust-rotate-panes")
-                .w_full(),
-        )
-        .child(
-            move_left_row
-                .build(harbour::kit())
-                .key("rust-move-tab-left")
-                .w_full(),
-        )
-        .child(
-            move_right_row
-                .build(harbour::kit())
-                .key("rust-move-tab-right")
-                .w_full(),
-        )
-        .child(
-            equalize_row
-                .build(harbour::kit())
-                .key("rust-equalize-panes")
+                .key("rust-split-down")
                 .w_full(),
         )
         .child(
@@ -2006,20 +1994,71 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .key("rust-new-folder")
                 .w_full(),
         );
-    let tabs_sidebar = ui::Sidebar::new()
-        .label("Tabs")
-        .inset(8.0)
-        .header(profiles::bar(state))
-        .section(spaces::space_section(state))
-        .section(ui::SidebarSection::new("Tabs").rows(tab_rows))
-        .child(organization::view(state))
-        .footer(footer)
-        .build(harbour::kit())
-        .key("rust-context")
-        .w(154.0)
-        .min_w(154.0)
-        .h_full()
-        .fill(rune::Color::WHITE.alpha(0.045));
+    let pane_actions = if let Some(item) = &state.pane_menu {
+        let title = state
+            .document
+            .tabs(&state.window, &state.space)
+            .and_then(|tabs| tabs.into_iter().find(|tab| &tab.id == item))
+            .map(|tab| display_tab_title(state, item, &tab.title))
+            .unwrap_or_else(|| "Tab".into());
+        Some(
+            ui::SidebarSection::new(format!("Pane · {title}")).rows(vec![
+                ui::SidebarRow::new("Rotate group")
+                    .on_select(|state: &mut State, tx: &mut Tx| {
+                        rotate_panes(state, tx);
+                        state.pane_menu = None;
+                    })
+                    .build(harbour::kit()),
+                ui::SidebarRow::new("Move left")
+                    .on_select(|state: &mut State, tx: &mut Tx| {
+                        move_tab_sideways(state, tx, -1);
+                        state.pane_menu = None;
+                    })
+                    .build(harbour::kit()),
+                ui::SidebarRow::new("Move right")
+                    .on_select(|state: &mut State, tx: &mut Tx| {
+                        move_tab_sideways(state, tx, 1);
+                        state.pane_menu = None;
+                    })
+                    .build(harbour::kit()),
+                ui::SidebarRow::new("Equalize panes")
+                    .on_select(|state: &mut State, tx: &mut Tx| {
+                        equalize_panes(state, tx);
+                        state.pane_menu = None;
+                    })
+                    .build(harbour::kit()),
+                ui::SidebarRow::new("Close pane")
+                    .on_select(|state: &mut State, tx: &mut Tx| {
+                        if let Some(item) = state.pane_menu.take() {
+                            close_tab_confirmed(state, &item, tx);
+                        }
+                    })
+                    .build(harbour::kit()),
+            ]),
+        )
+    } else {
+        None
+    };
+    let tabs_sidebar = {
+        let mut sidebar = ui::Sidebar::new()
+            .label("Tabs")
+            .inset(8.0)
+            .header(profiles::bar(state))
+            .section(spaces::space_section(state))
+            .section(ui::SidebarSection::new("Tabs").rows(tab_rows))
+            .child(organization::view(state));
+        if let Some(section) = pane_actions {
+            sidebar = sidebar.section(section);
+        }
+        sidebar
+            .footer(footer)
+            .build(harbour::kit())
+            .key("rust-context")
+            .w(154.0)
+            .min_w(154.0)
+            .h_full()
+            .fill(rune::Color::WHITE.alpha(0.045))
+    };
     let context = if switcher_open {
         profiles::sidebar(state)
     } else if settings::is_open(state) {

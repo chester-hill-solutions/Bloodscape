@@ -124,7 +124,13 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             };
             close_tab_confirmed(state, &item, tx);
         }
-        "split" => split_active_pane(state, tx),
+        "split" => {
+            let axis = match text("axis").as_deref() {
+                Some("column") | Some("down") => crab_state::PaneArrangement::Column,
+                _ => crab_state::PaneArrangement::Row,
+            };
+            split_active_pane_along(state, tx, axis);
+        }
         "rotate_panes" => rotate_panes(state, tx),
         "equalize_panes" => equalize_panes(state, tx),
         "move_tab_beside" => {
@@ -210,6 +216,18 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
                 }
                 Err(error) => return json!({"ok": false, "error": error.to_string()}),
             }
+        }
+        "pane_menu" => {
+            let Some(item) = text("item") else {
+                return json!({"ok": false, "error": "item is required"});
+            };
+            let item = SidebarItemID::new(item);
+            state.pane_menu = if state.pane_menu.as_ref() == Some(&item) {
+                None
+            } else {
+                Some(item)
+            };
+            tx.wake_after(Duration::from_millis(1));
         }
         "toggle_sidebar" => state.context_collapsed = !state.context_collapsed,
         "open_settings" => settings::open(state),
