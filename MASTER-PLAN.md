@@ -20,7 +20,7 @@ Swift path. A working preview is not that.
 | Agent surface | 69 descriptors, 20 executable tools, immutable per-session grants bound to a dedicated Agent profile, approval parking, digest-only audit, pause/resume/end |
 | Headless | `rust/crab-headless`: headless Chromium, 28 tools, verified inside a hardened container on the user's x86_64 Ubuntu host |
 | Shared core | `crab-browser-core` with a `BrowserCore` trait; CEF (`crab-cef-core`) and headless both pass the same journey |
-| Verification | `cargo +1.99.1 test --workspace --all-features --locked` → **343 tests**; fmt and `-D warnings` clean; one CI workflow ([`rust.yml`](.github/workflows/rust.yml)) |
+| Verification | `cargo +1.99.1 test --workspace --all-features --locked` → **344 tests**; fmt and `-D warnings` clean; one CI workflow ([`rust.yml`](.github/workflows/rust.yml)) |
 | Retired | The Swift application and the Rune/CEF spike (history at `d4b29067` and `897c114e`); receipts in [`evidence/`](evidence/README.md) |
 
 R1, R2 and R7 are complete. R3, R4, R5, R6, R8 and R9 are the live milestones; the
@@ -57,7 +57,7 @@ stays per window. Design and field audit:
 
 - **W1 — state split. Done 2026-11-19.** The 40 window-level fields live in `WindowUI`
   (`rust/crab-app/src/main.rs`); every call site reads `state.ui.*`, so the two layers are
-  visible in the field path and Rust keeps field-level borrows. 343 tests, fmt, `-D warnings`
+  visible in the field path and Rust keeps field-level borrows. 344 tests, fmt, `-D warnings`
   and a driven packaged run are green. Wide but type-driven: rustc's own spans did the edit.
 - **W2 — open a second window.** Share the app half and give each Rune window its own
   `WindowUI`: a `WindowID` in the document, `sync_browsers` and the native slot per window,

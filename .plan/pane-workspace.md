@@ -239,7 +239,7 @@ is what that changes in practice, and W2 is where the app half becomes `Rc`s.
   while app-level ones still read `state.document`, so the two layers are
   visible in the field path, and Rust keeps field-level borrows
   (`&state.ui.browsers` beside `&mut state.ui.observed_titles`), which a
-  `Deref`-to-window shortcut would have destroyed. 40 fields; 343 tests, fmt and
+  `Deref`-to-window shortcut would have destroyed. 40 fields; 344 tests, fmt and
   `-D warnings` green; a packaged run was driven unfocused through
   `scripts/shell-control.py` (split, new tab, navigate, sidebar, equalize) with
   the same notices as `main`.
