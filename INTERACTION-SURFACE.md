@@ -1,10 +1,13 @@
-# Interaction Surface Plan
+# Interaction surface contract
 
-> **Authority update, 2026-11-14:** [MASTER-PLAN.md](MASTER-PLAN.md) is the sole active execution plan. This is a behavioral specification with historical wave status. Reconcile unmet criteria against current cooperation, handoff, feedback and provenance code before dispatch. The original FINAL/go-ahead text and local wave queue below are historical; the latest user direction activates Rust/Rune/Harbour implementation now, with browser acceptance retained for cutover/release in the master plan.
-
-> **Status: FINAL — synthesized by a coordinated agent pipeline.**
-> Mission, decisions, backlog, scope, risks, rubric, and verification are complete. The document
-> is a plan; execution begins only on an explicit go-ahead (§14).
+> **Role:** this is a contract, not a queue. [MASTER-PLAN.md](MASTER-PLAN.md) is the only
+> plan; it cites the unmet criteria here when a milestone touches the person↔agent surface.
+> Reconcile a criterion against the current cooperation, handoff, feedback and provenance
+> code before implementing it.
+>
+> **Status: FINAL behavioral specification** — mission, decisions, predicates, scope, risks
+> and verification, synthesized by a coordinated agent pipeline. Its wave plan, go-ahead
+> sequence and local status markers are historical.
 
 This document takes CrabScape from "a browser an agent can drive" to "a shared interaction surface
 a person and an agent use together": the person hands the agent page context, the agent works in the

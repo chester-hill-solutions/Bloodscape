@@ -46,7 +46,7 @@ Changing these would buy benchmark points by spending the properties that make t
 
 | Change (slice) | Evidence | Effect |
 |---|---|---|
-| **Provenance scalar → scalar + set** (S32) | `INTERACTION-SURFACE-PLAN D9`: scalar cannot express incomparable classes (`appState` + `pageContent`). Additive `provenanceClasses` beside scalar preserves wire compat. | Judge/human can see trusted address + untrusted text separately; no behavior widened. |
+| **Provenance scalar → scalar + set** (S32) | `INTERACTION-SURFACE D9`: scalar cannot express incomparable classes (`appState` + `pageContent`). Additive `provenanceClasses` beside scalar preserves wire compat. | Judge/human can see trusted address + untrusted text separately; no behavior widened. |
 | **CDP session-target enforcement** (S33) | `Target.createTarget` bypasses `ensureBackgroundHost()` → foreground CEF windows (`ROADMAP M4`). `newPage()` throws zero-target *and* with-target (`FIELD-NOTES-2 F5`). Doc promises hidden-host birth. | Closes enforcement gap; unblocks Tier 2A (CDP lane) on contact. |
 | **Persistent dedicated agent profile via launch flag** (S35) | “Remember agent sign-ins” exists as Settings opt-in (`README`), but no harness flag. In-memory default is why WebArena GitLab / WebBench write tasks fail before the agent plans. | Dedicated + isolated stays; lifetime becomes opt-in persistent for evals. Personal cookies still never copied. |
 | **Upload from agent's own out-dir + download read-back** (S34) | `upload_file` = person inbox only, filename not path, ≤1 MiB. `list_downloads` metadata-only. Download→re-upload roundtrip impossible. | Allow files the session itself wrote (`screenshot file`, `grep file`) under the same cap + `upload:file` grant. No arbitrary path read. |

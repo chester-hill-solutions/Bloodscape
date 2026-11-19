@@ -187,7 +187,7 @@ AX bridge respects its modality and does not expose blocked content behind it.
 - [ ] **REL-02 — Failure isolation:** renderer crash/hang, GPU-process restart and agent-service loss leave recoverable browser UI. No frozen native modal or blocked main thread; losing the agent does not break personal browsing.
 - [ ] **REL-03 — Interruption:** sleep/wake, background/occlusion, network disconnect/reconnect and display attach/detach preserve valid pages and restore usable input/rendering.
 - [ ] **REL-04 — Measured performance:** compare cold/warm startup, tab switch, scrolling/resize, input latency, idle CPU/wakeups and app+helper memory with the same Swift fixtures. No permanent busy redraw/poll loop introduced by Rune. Record CEF's existing 30 Hz fallback separately.
-  Measurement protocol: [ARD-03a](../MASTER-PLAN.md#acceptance-carried-into-the-migration) applies Ardia's interleaved local-fixture methodology to this existing gate; it records engine/signing/occlusion differences and establishes repeatability before thresholds. This is validation support, not a new completed acceptance claim.
+  Measurement protocol: [ARD-03a](../MASTER-PLAN.md#acceptance-carried-into-the-milestones) applies Ardia's interleaved local-fixture methodology to this existing gate; it records engine/signing/occlusion differences and establishes repeatability before thresholds. This is validation support, not a new completed acceptance claim.
 - [ ] **REL-05 — Repeated clean lifecycle:** at least 20 launch/browse/close cycles, including every quit route, with process/resource checks. No helper/PTY leaks or failure that appears only after relaunch.
 
 ## How we will prove it

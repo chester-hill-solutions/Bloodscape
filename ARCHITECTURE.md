@@ -269,7 +269,8 @@ Two findings from getting it running, both worth designing around:
    renderers, no CDP. This is not merely "grants won't persist" — it stops the app. Development
    therefore sets `credentialStorage: .ephemeral` (CEF's `--use-mock-keychain`); production,
    once there is a real signing identity, uses the keychain Chrome-style. **This makes the
-   `SIGNING.md` blocker more urgent than first documented.**
+   signing/identity blocker more urgent than first documented** (see
+   [RELEASE-THREAT-MODEL.md](RELEASE-THREAT-MODEL.md)).
 2. **Killing the app without answering that prompt leaves a zombie dialog.** The prompt is owned
    by `securityd`/`SecurityAgent`, not by the app, so it survives the process. This cost real
    debugging time — it looks exactly like a live bug, and only killing the app and observing
@@ -523,7 +524,8 @@ migrated by `WorkspaceMigration.migrateV2`, which puts the window's panes on the
 active**: that is the space the person was looking at, and the only answer that keeps what was on screen
 on screen. Every other space starts empty, which is now a legitimate state the UI renders (the
 empty-space view) rather than a hole. This is the change that makes a space an instance rather than a
-filter; the measurement that forced it and the live verification are in `ROADMAP.md` (M3).
+filter; the measurement that forced it and the live verification are recorded in the M3 row
+of [PLAN-HISTORY.md](PLAN-HISTORY.md).
 
 ## 4. Storage & sync
 

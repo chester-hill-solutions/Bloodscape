@@ -21,7 +21,7 @@ result type, and a sidebar query model. None of that is for humans.
 | 4 | **Agent gets a dedicated profile by default.** | Every agent session binds to its own `EngineProfile` / `CefRequestContext`. Reaching the user's real profile is an explicit, per-session escalation, never a default. |
 
 **Decision review (2026-11-09).** The four above remain locked. What changes is narrowing, not reversal:
-provenance becomes scalar + set (`INTERACTION-SURFACE-PLAN D9`), CDP target creation is
+provenance becomes scalar + set (`INTERACTION-SURFACE D9`), CDP target creation is
 enforced to the hidden host (`Target.createTarget` currently bypasses it), the dedicated
 profile's *lifetime* gains a launch-flag persistent opt-in (dedication stays, copying of personal
 cookies does not), `upload_file` extends narrowly to files the session itself wrote under
@@ -29,8 +29,9 @@ cookies does not), `upload_file` extends narrowly to files the session itself wr
 through the same actionability predicates. No generic `execute_javascript`, no fake load states,
 no `file:`/`javascript:` nav, no CDP-by-default, no remote tier 3. Intentional refusals score
 as `blocked`, not `failed`. Full rationale and slices S31–S37: [`.plan/browser-decisions-2026-11.md`](.plan/browser-decisions-2026-11.md),
-priorities: [`evals/BENCHMARKS.md §5–§6`](evals/BENCHMARKS.md). This note changes no contract;
-each slice updates this document in the same commit per `PIPELINE.md` rule 2.
+priorities: [`.plan/agent-benchmark.md`](.plan/agent-benchmark.md). This note changes no contract;
+each slice updates this document in the same commit as its catalogue, policy and tests
+([MASTER-PLAN.md](MASTER-PLAN.md) §7).
 
 ## 1. Two surfaces, deliberately
 
@@ -1548,8 +1549,8 @@ foreground — is one of the allowed ones.
 **Status: built, with one gap.** What exists: the offscreen host, the provenance envelope, the audit
 log, the sidebar tiers and grouping, the activity surface, the request/approval flow, session-scoped
 reclaim, and the retire/adopt machinery. What does not: the `Target.createTarget` enforcement point.
-Recorded here so the gap is a rule with a mechanism owed, not a preference — see `ROADMAP.md`, M4
-known gaps.
+Recorded here so the gap is a rule with a mechanism owed, not a preference; the M4 known-gaps
+list is in [PLAN-HISTORY.md](PLAN-HISTORY.md).
 
 ## 9. Architecture impact
 

@@ -87,7 +87,7 @@ For a clean first measurement, use one serial lane and multiple paired repetitio
 
 ## Implementation priorities from source comparison
 
-Follow-up source comparison, 2026-11-11. These are recommendations for incremental slices, not completed work. **The existing [basic-browser validation gate](basic-browser-validation.md) remains first.** Of these proposals, REL-04 performance measurement supports that gate now; the agent-eval expansion and product features below wait for it. The [canonical plan](../MASTER-PLAN.md#supporting-agent-improvements--follow-measured-need) sets execution order; the [historical master table](../PLAN-HISTORY.md#ardia-adoption--prioritized-2026-11-11) retains detailed acceptance; the sections below group supporting source findings by topic.
+Follow-up source comparison, 2026-11-11. These are recommendations for incremental slices, not completed work. **The existing [basic-browser validation gate](basic-browser-validation.md) remains first.** Of these proposals, REL-04 performance measurement supports that gate now; the agent-eval expansion and product features below wait for it. The [canonical plan](../MASTER-PLAN.md#5-follow-measured-need) sets execution order; the [historical master table](../PLAN-HISTORY.md#ardia-adoption--prioritized-2026-11-11) retains detailed acceptance; the sections below group supporting source findings by topic.
 
 ### Existing overlap: extend these surfaces instead of rebuilding them
 

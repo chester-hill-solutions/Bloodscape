@@ -1,174 +1,173 @@
-# CrabScape — canonical Rust execution plan
+# CrabScape — the plan
 
-**Updated:** 2026-11-18, America/Toronto. **Decision:** the complete application moves to Rust, with Rune and the Harbour redesign. **Current implementation:** `main` — the Harbour shell, the agent panel and control surface, 20 executable desktop agent tools, the extracted `crab-browser-core`, and a 28-tool headless Chromium VM service (`crab-headless`). R1/R2, bounded R3.1 and the R5.1 interaction slice are accepted below; full product replacement remains open.
+**Updated:** 2026-11-19. **Build:** `main` @ `d790af88` — one Cargo workspace under
+[`rust/`](rust/README.md), one product application (`crabscape`), no Swift in the tree.
 
-This is the **only active execution plan**. It owns priorities, dependencies, completion criteria and the next dispatch. Supporting specifications supply contracts and design detail; their older queues, Swift ownership diagrams and gate-first schedules are superseded here. Earlier execution commentary remains in Git history at `66db8f09` and in the immutable receipts; [PLAN-HISTORY.md](PLAN-HISTORY.md) preserves the earlier program history.
+This is the **only plan**. It owns priority, order, completion criteria and what gets
+dispatched next. Everything else in the repository is a contract, a design record or
+dated evidence, and none of them schedules work — where an older document says what to
+do next, this file has replaced it. The document map at the end says which is which.
 
-## Plan corpus
+**Finished** means the retained CrabScape product builds, runs, persists, serves agents,
+packages and releases through Rust/Rune, with accepted behavior and no active app-owned
+Swift path. A working preview is not that.
 
-Only this file schedules work. The documents below are contracts, research or records; their own "next" sections are historical or supporting, never a competing queue.
+## 1. Where the product is
 
-| Document | Role |
+| | Today |
 |---|---|
-| [AGENT-SURFACE.md](AGENT-SURFACE.md) | Agent contract: grants, 69 descriptors, refusal and audit semantics. |
-| [INTERACTION-SURFACE-PLAN.md](INTERACTION-SURFACE-PLAN.md) | Interaction/action contracts and predicates. |
-| [.plan/r5.1-repair.md](.plan/r5.1-repair.md) | R5.1 repair record, root causes and native acceptance. |
-| [.plan/agent-mode-ux.md](.plan/agent-mode-ux.md) | Agent-mode control-surface design and implemented slices. |
-| [.plan/agent-first-browser-gaps.md](.plan/agent-first-browser-gaps.md) | Product-level gap research against Atlas/Comet/Edge/Dia. |
-| [.plan/harbour-design-target.md](.plan/harbour-design-target.md), [.plan/harbour-feel.md](.plan/harbour-feel.md) | Approved Harbour layout and feel rules. |
-| [.plan/profile-parity.md](.plan/profile-parity.md) | R2.1 profile slice design. |
-| [.plan/agent-landscape.md](.plan/agent-landscape.md), [.plan/agent-landscape-2.md](.plan/agent-landscape-2.md), [.plan/agent-surface-gaps.md](.plan/agent-surface-gaps.md), [.plan/agent-benchmark.md](.plan/agent-benchmark.md) | Research and benchmarks; no schedule. |
-| [.plan/browser-decisions-2026-11.md](.plan/browser-decisions-2026-11.md), [.plan/reconciliation.md](.plan/reconciliation.md) | Dated decisions; rationale only. |
-| [.plan/next-steps-orchestrator.md](.plan/next-steps-orchestrator.md), [.plan/orchestration-pipeline.md](.plan/orchestration-pipeline.md), [.plan/engineering-breakdown.md](.plan/engineering-breakdown.md), [.plan/w0-w1-execution-spec.md](.plan/w0-w1-execution-spec.md) | Superseded schedules; read for contracts and evidence only. |
-| [.plan/rune-ui-migration.md](.plan/rune-ui-migration.md), [.plan/rust-headless-extraction.md](.plan/rust-headless-extraction.md) | Migration references; not active queues. |
-| `.plan/basic-browser-validation.md`, `.plan/field-notes-*.md` | Evidence and field records. |
+| Product | `rust/crab-app` → `crabscape`: Rune/Harbour shell over the CEF host, one workspace document, one file-store writer |
+| Agent surface | 69 descriptors, 20 executable tools, immutable per-session grants bound to a dedicated Agent profile, approval parking, digest-only audit, pause/resume/end |
+| Headless | `rust/crab-headless`: headless Chromium, 28 tools, verified inside a hardened container on the user's x86_64 Ubuntu host |
+| Shared core | `crab-browser-core` with a `BrowserCore` trait; CEF (`crab-cef-core`) and headless both pass the same journey |
+| Verification | `cargo +1.99.1 test --workspace --all-features --locked` → **343 tests**; fmt and `-D warnings` clean; one CI workflow ([`rust.yml`](.github/workflows/rust.yml)) |
+| Retired | The Swift application and the Rune/CEF spike (history at `d4b29067` and `897c114e`); receipts in [`evidence/`](evidence/README.md) |
 
-## The Rust decision
+R1, R2 and R7 are complete. R3, R4, R5, R6, R8 and R9 are the live milestones; the
+ordering below is the commitment.
 
-The user’s direction — “we want to fully off Swift to rust,” followed by “Who cares about Swift” — selects a **Swift-free product**, including its application, stores, agent service/CLI, CEF host/helpers and platform lifecycle. Rust/Rune is the primary engineering target now. This is a product replacement program, beyond an agent extraction or a UI experiment.
+## 2. Classification of work
 
-- **Build forward in Rust.** Extend the existing Rust owners and Rune UI. Do not add or maintain a Swift browser bridge, Swift store owner, Swift UI adapter or permanent Swift backend for this program.
-- **Swift is historical reference material.** Existing source, sanitized fixtures and recorded behavior can explain contracts. A working Swift executable, refreshed Swift comparison build or passing Swift suite is never a prerequisite for Rust work. Preserve unrelated work and user data; this decision does not authorize erasing them.
-- **Keep the engine decision.** Retain pinned Chromium/CEF. Rust may call macOS frameworks and CEF’s C/C++ APIs through the existing native boundary. Removing Swift does not require rewriting Chromium or eliminating AppKit before making progress.
-- **Advance Rune and Harbour with the product.** Browser organization, adaptive layouts, agent review and real interaction journeys are active work alongside native and service implementation. Their behavioral acceptance travels with each slice.
-- **Preserve contracts, not implementation language.** Keep stable IDs, supported store behavior, agent authority/refusal semantics and the current 69-tool catalogue. Extend or deliberately change contracts with corresponding fixtures, policy and documentation.
-- **Retire replaced Swift ownership as work lands.** After a replacement family is accepted and its dependents are migrated, remove the obsolete target/path. Complete removal is an explicit milestone; an unused Swift tree is not the finished destination.
+Three tiers, and only the first is a schedule:
 
-Changing engineering authority does not claim that production defaults, real profiles or distribution have already moved. Those changes require the Rust product acceptance below. There is no requirement to keep a live Swift fallback; a controlled recovery artifact protects data and rollback when migration reaches real stores.
+1. **Milestones** (§3) — the product is not finished without them. Ordered; each has an
+   observable exit.
+2. **Follow-ups** (§4) — known gaps inside a landed slice, fixed when their milestone is
+   next touched or when they block a person.
+3. **Follow measured need** (§5) — agent/eval/product work that waits for a measured gap.
+   It never displaces a milestone.
 
-## Current Rust baseline
+## 3. Milestones
 
-The current product implementation is branch `feat/harbour-har1` at `c8eeb899` (not yet merged or pushed). It carries the Harbour rail/context/chat/settings shell, the accepted profile slice, and the agent surface: 69 descriptors, 20 executable tools, approval parking for sensitive origins, activity/pause/resume/end control. `cargo +1.99.1 test --workspace --all-features --locked --offline` passes **301 tests**. The packaged interaction acceptance passes **101 requests / 16 checks**; its receipt is local and git-ignored at `.cache/crab-rust/r51-actions-validation.json`. The older V29 receipts and preview bundles below remain historical evidence.
+| ID | State | Deliverable | Observable exit |
+|---|---|---|---|
+| **R3 — Harbour browser journeys** | in progress | Complete the shell: space organization end to end, **windows** (W1–W4 below), real chat/decision delivery, rendered-pixel Snip, and the HAR-6 rollout of the approved primitives to the remaining views. Tab rows, panes, the material pass and the adaptive sidebar are landed. | Launch → browse → organize/split → connect/review → recover → relaunch works at supported sizes with keyboard and accessibility checks. Snip is capture → review → attach → explicit Send. No simulated Send, implicit grant or page-content logging. |
+| **R4 — retained state and native families** | open | Complete codecs and stores for the retained product (settings, history, bookmarks/archive, undo/import, recovery) and the remaining native families (navigation/popup/file/print/PDF/media), plus the terminal/PTY replacement inside the Rust CEF owner. | Required stores migrate safely, preserve supported IDs and fields, refuse unsupported or corrupt data, and restore the supported topology under one writer. Native journeys prove success, refusal, cancellation and process cleanup. Terminal works without SwiftTerm. |
+| **R5 — agent service and CLI** | in progress | Finish the remaining tool families (frame-scoped reads, the declared wait/console verbs), approval/lease/document-identity backends, typed provider IPC, `crab-agentd`, CLI/MCP clients, stdio/loopback transports, discovery and supervision. | Retained agent behavior executes through Rust backends with compatible wire/error/refusal semantics, exact session/profile authority and digest-only audit. Service failure or disconnect leaves browsing and user work intact. Unsupported states are explicit. |
+| **R6 — integrated product qualification** | open | Run the product acceptance on the packaged Rust app: browser, store, accessibility, lifecycle, security and performance cases; qualify signed helpers/framework, real-profile/keychain migration, clean-Mac install/update/recovery and release operations. The signing and update contracts have to be written for the Rust artifact (the Swift-era signing document is retired with the tree). | Current evidence for the same Rust candidate satisfies the required gate cases, including repeated clean lifecycle, no lost work or owned-process leaks, boundary checks and tested recovery. AUTH-05 keeps its exact exception. |
+| **R8 — headless Linux VM service** | in progress | Maintain `crab-headless` as its own backend: image, VM operations, authenticated transport and resource bounds. | Remaining: authenticated TCP/loopback transport for clients that cannot mount the Unix socket (never unauthenticated), per-tab/idle and screenshot bounds plus a maximum client count, a systemd unit and health probe, the container-versus-VM isolation note, and making the GHCR package pullable without credentials (it is private today). |
+| **R9 — shell on the browser core** | in progress | S1–S3a/S3b are done: the core is agent-free, CEF and headless implement `BrowserCore`, the shell browses through it (`with_browser_core`), and `page_surface` owns the native slot, resize and parking. | Remaining: **S3 rest** — tab creation and the window-chrome verbs (resize, focus, find, dialogs, downloads) move behind the trait or are explicitly modelled as shell-only; **S4** — shell-owned surfaces on core data: a person approves a headless action, inspects a download, and recovers a session, with the agent reading the same state; **S5** — an authenticated remote channel so a desktop shell can drive a VM core with the same UI behavior and no agent-wire access. |
 
-| Area | Existing Rust implementation | Remaining scope |
-|---|---|---|
-| Application and Rune UI | [crab-app](rust/crab-app): primary `crabscape` Cargo target, Harbour rail/context sidebar/chat column, settings, profiles, Find, native review, drafts, windowed CEF pages, live tab titles, rename/pin/reorder, current-space address picker, agent activity and approval sheet; adaptive context sidebar. Nested pane layout is typed in `crab-state` and rendered (one native view per pane, ``Split right` / `Split down``) | Complete pane drag/rotate/divider editing, windows, real chat/Snip and the remaining adaptive modes through R3. |
-| Domain and persistence | [crab-state](rust/crab-state): typed v7 topology/transitions, unknown-field preservation, atomic save/recovery/refusal, private projection and one writer | Complete retained application stores, schema migrations and full topology; qualify backed-up real-store migration. Disposable preview acceptance is not real-profile acceptance. |
-| Native engine and platform | [crab-cef](rust/crab-cef): pinned loader/bindings, helper/pump, native views/input/accessibility, dialogs/close, Find, permissions, downloads, profile contexts and Basic auth | Extend remaining native families and failure coverage, real authentication/keychain, renderer/crash/sleep resilience, IME and VoiceOver. The native Rust host already exists; do not restart that foundation. |
-| Agent authority and provider | [crab-agent](rust/crab-agent), [crab-protocol](rust/crab-protocol): policy/grants/sessions, digest audit, all 69 descriptors, 20 executable tools, approval queue and sensitive-site gate, activity/pause/end, personal + session-only Private + dedicated Agent profile under one document/writer | Complete remaining tool backends (frames, waits, console), daemon/provider IPC, production transports, CLI/discovery/supervision and cooperation delivery. |
-| Headless VM service | `rust/crab-headless`: headless Chromium over the DevTools pipe, own-tab provider with handles/click/click_at/fill/press/select/scroll/scroll_into_view, top-document DOM outline, console, waits, close_tab, downloads and bounded uploads, frame discovery with frame-scoped handles/outline/fill/click, task eval, headless discovery/socket, one-shot smoke, Dockerfile and Linux CI job | Container qualification on a VM, frame-scoped reads, downloads/uploads, authenticated TCP transport and VM resource bounds. |
-| Build and validation | [Product build/package](rust/README.md) uses pinned Cargo Git Rune/wgpu-hal and independently acquired CEF. The Harbour branch passes fmt/check and **312 Rust tests**; the packaged interaction receipt passes 101 requests / 16 checks; the headless smoke passes through its real MCP socket. [Rust CI](.github/workflows/rust.yml) includes these paths. | Remote CI has not been observed. Release-profile, signing/distribution, clean-Mac and real-store/keychain qualification remain open. |
-| Legacy footprint | **Retired 2026-11-19.** `Sources/`, `Tests/`, `Vendor/CefSwift`, `Package.swift`/`Package.resolved`, the `check`/`browser`/`release` workflows, the Swift bundle/smoke scripts, `applescript/` and the Swift-app docs came out of the tree with the spike (history at `897c114e`; receipts in [`evidence/`](evidence/README.md)) | Nothing left to retire for R7. Default development, test, package and launch paths are Rust. |
+### R3 windows (W1–W4)
 
-Accepted work carries forward through its source/binary evidence. The [browsing](evidence/rust-native-browser-validation.json), [store/dialog](evidence/rust-native-flows-validation.json), [agent read](evidence/rust-agent-read-validation.json), [owned-tab/Find](evidence/rust-agent-journey-validation.json), [permission/download](evidence/rust-native-services-validation.json), [keyboard](evidence/rust-keyboard-validation.json), [persistent-profile](evidence/rust-profile-validation.json) and [auth/private](evidence/rust-auth-private-validation.json) receipts describe bounded, capture-time acceptance. V25 supersedes V23’s unqualified private-context and Basic-auth gaps; real providers, keychain and broader privacy remain open.
+Rune supports real multiple windows (`rune::window::open_window`, per-window state and
+views); the blocker is our `State`, which mixes app-level and window-level fields.
+Design and field audit: [`.plan/pane-workspace.md`](.plan/pane-workspace.md#windows-w0-design-2026-11-18).
 
-V29 and the later preview bundles are historical evidence, not the current candidate; their "left open" statements are retired, and the bundles themselves were development output that is rebuilt on demand (`python3 scripts/build-rust-app.py`). The Harbour line is qualified by the receipts named above and by `.cache/crab-rust/previews/` bundles produced at review time. Profile data, evidence archives, pinned dependencies and the active Rust cache remain preserved. New product packaging uses the pinned SDK directly.
+- **W1 — state split.** Move the 41 window-level fields into a per-window `WindowUI`, keep
+  343 tests green. Mechanical but wide: do it in an editor that understands types, in a
+  session with no other goal.
+- **W2 — open a second window.** Create a `WindowID` in the document, open a Rune window
+  bound to a new `WindowUI`, make `sync_browsers` per window, and close the window when its
+  last tab goes.
+- **W3 — per-window chrome.** Address, omnibox, pane geometry and approval panels follow the
+  window; dock "reopen" restores the last closed window.
+- **W4 — tabs between windows.** Reuse the placement reducer on tear-out.
 
-## Target ownership
+## 4. Follow-ups
 
-| Responsibility | Rust destination and rule |
+Known gaps inside landed work. Fix when their milestone is next touched, or immediately if
+a person hits them.
+
+| Area | Gap |
 |---|---|
-| Composition, windows, effects and Rune presentation | Product application target in the Cargo workspace, promoted from the current consumer. UI-local edits remain presentation state; domain transitions and persistence use the shared Rust owner. |
-| Workspace and application stores | Extend `crab-state` and the existing store boundary. Exactly one authoritative workspace and one writer; no parallel preview store or Swift projection owner. |
-| Browser/native lifecycle | Extend `crab-cef` and Rust platform modules. Keep native handles, CEF callbacks and thread/lifetime management inside this boundary. |
-| Agent execution | Extend `crab-agent`/`crab-protocol` and the existing browser provider. The service consumes snapshots and approved commands; it does not own a competing workspace or CEF pointers. |
-| Shipping toolchain | Cargo builds/tests, pinned native artifacts, Rust product packaging/signing/CI and Rust CLI/service executables. No active SwiftPM, CefSwift, SwiftTerm or `libCrabRuneCEF` dependency at completion. |
+| Shell control | The pane gestures are driven and unit-tested, but divider drag and tab-row → pane-header drop still want one human confirmation each. |
+| Tab rows | Rename is a double-click (Finder's slow double-click is not distinguishable through the row API); the menu is capped to the chrome width because the native page paints above Rune content. |
+| Headless | Frame-scoped reads and the remaining desktop-only verbs; container health beyond `--check`. |
+| Profiles | Importing a Swift-era workspace is out of scope deliberately; private identity is recreated on restart. |
+| Pane menu | `Split right` / `Split down` live in the pane's `⋯` panel; the footer is `New tab` only. `crab-state` still models folders, but the chrome no longer creates them. |
 
-## Ordered delivery milestones
+## 5. Follow measured need
 
-These are the active work IDs. Existing T/U/HAR/WS IDs remain traceability to detailed contracts, not competing schedules. R1 and R2 are accepted as the bounded V26 development milestone; R3.1 (V29) and R5.1 are accepted slices. R3 and R5 continue; native/store work can progress when its owner and shared-file boundaries are ready. Daemon completion is not a prerequisite for usable Rune UI.
+Extend only when an observed gap justifies it; none of this displaces §3.
 
-| ID / priority | Deliverable | Observable exit |
-|---|---|---|
-| **R1 — complete: primary Rust development application** (`U5.3–U5.4`, early `U6.1`) | Promote the accepted consumer into a product application target under `rust/`; reuse its state, CEF and UI modules. Establish normal launch/configuration, pinned Rune/CEF acquisition, build/package commands and app tests in Rust CI. Keep spike code as fixture/history support rather than a second implementation. | A clean checkout builds, launches, tests and packages the real Rust/Rune app without Swift commands, cached Swift bundles or a Swift host. Normal development instructions lead to this target. This establishes development authority; distribution qualification remains R6. |
-| **R2 — complete: bounded person/agent/profile integration; R2.1 profile parity accepted** (`T1b–T1d`, `U3.1`, `HAR-3`) | Combine the existing agent journey and persistent/private profile UI through the same workspace owner/writer. Resolve immutable grants to the exact dedicated agent profile and extend existing provider paths. R2.1 replaces the disposable A/B preview with the shipped person-profile feature: durable first-run identity, create, switch, rename, one session-only private space, restart projection. | One build supports ordinary browsing, profile switching and a connected agent; foreign/private refusal, private/ephemeral persistence projection, background focus/draft preservation, cancellation and disconnect retention pass. The 69 descriptors and twenty executable tools remain compatible. Profile acceptance: [receipt](evidence/profile-slice-validation.json), [design](.plan/profile-parity.md). Per-profile stores and Swift-workspace migration remain open. |
-| **R3 — in progress: Harbour browser journeys** (`U1–U4`, `HAR-1–HAR-6`) | The Harbour shell, agent panel, settings/profile surfaces and approval sheet are landed. Complete space organization, panes/windows, real chat/decision delivery, rendered-pixel Snip and adaptive layouts. The tab list's own rows now carry rename (in place), pin (on hover), close (always on the front tab), reorder by drag and a `⋯`/right-click menu; the footer is `New tab` only and splitting lives in the pane's `⋯` panel ([notes](.plan/pane-workspace.md#tab-row-controls-2026-11-19)). The shell material pass follows the 2026-11-18 glassy/saccharine direction and its 2026-11-17 correction (less fog, more candy): thin tinted translucency, gumdrop chrome and rubbery press, with page content opaque. The in-app component kit (`--components`) is the iteration surface; its accepted tokens are now in the shell (near-neutral backdrop, light chrome film, 3/6/10/14/18 radii, white hairlines; colour is accent-only). | Launch → browse → organize/split → connect/review → recover → relaunch works in the Rust app at supported sizes with keyboard and accessibility checks. Snip follows capture → review → attach → explicit Send. No simulated Send, implicit grant or page-content logging. |
-| **R4 — open: retained state and native families** (`U5.1–U5.2`, `RUST-CEF-1..4` remainder, store/native IDs below) | Extend existing codecs, transitions and stores for the full retained product: settings, history, bookmarks/archive, undo/import and recovery. Complete remaining navigation/popup/file/print/PDF/media/native behaviors and the terminal/PTY replacement. Use the existing Rust CEF owner, not another host. | Required stores migrate safely, preserve supported IDs/fields, refuse unsupported/corrupt data and restore the supported topology under one writer. The workspace store already quarantines a corrupt primary on launch (preserved beside itself, the session starts fresh with a notice) instead of refusing to start. Native journeys prove success, refusal, cancellation and process cleanup. Terminal is functional without SwiftTerm. No placeholder store or hidden Swift call remains. |
-| **R5 — in progress: Rust agent service and CLI** (`T1c–T1d`, interaction/cooperation contracts) | R5.1 interaction and the agent control surface are landed. Finish remaining tool families, approval/lease/document-identity backends, typed provider IPC, `crab-agentd`, CLI/MCP clients, stdio/loopback transports, discovery and supervision. Reuse current catalogue/policy/audit/provider logic. | Retained agent behavior executes through Rust backends with compatible wire/error/refusal semantics, exact session/profile authority and digest-only audit. Service failure/disconnect leaves browsing and user work intact. Unsupported states are explicit; no fabricated success or Swift relay. |
-| **R6 — open: integrated Rust product qualification** (`U6.2–U6.4`, `REL/AX/STORE/MAC`, `WS-A/F`) | Run applicable browser, store, accessibility, lifecycle, security and performance acceptance on the packaged Rust app. Qualify signed helpers/framework, real-profile/keychain migration, clean-Mac installation/update/recovery and release operations. | Current evidence for the same Rust candidate satisfies required release cases, including repeated clean lifecycle, no lost work/owned-process leaks, boundary checks and tested data recovery. Preserve the exact AUTH-05 exception. |
-| **R8 — in progress: headless Linux VM service** (`H1–H4`, [design](.plan/headless-linux.md)) | Maintain `crab-headless`: headless Chromium, the own-tab agent surface with page actions, an OCI image and VM operations. It is a separate backend from the desktop CEF/Rune product; share the wire/policy/audit contracts, not a UI-parity claim. | Headless v1 is met locally, and on the user's x86_64 Ubuntu host (`nathaniel`, 10.0.0.38): a hardened container runs from a source-built image, `--probe` reports 28 tools, `--check` exits 0, a one-shot capture writes a real PNG, and the shared `--journey` passes inside the container. Install is now `docker pull` + `install.sh` (CI publishes to GHCR); `/data` is `0700` with `0600` socket and discovery. TCP auth remains the loopback SSH bridge. |
-| **R9 — in progress: shell on the browser core** (`S1a/S1b–S5`, [design](.plan/shell-on-core.md)) | S1a extracts `crab-browser-core` and moves the headless engine into it; S1b removes the MCP adapter from the core and adds the engine-agnostic trait. Then put CEF and headless Chromium behind the trait and move the Harbour shell onto it with frame attachment, approvals, downloads and remote-shell support. It starts after R8's headless bar; it does not delay the headless service. | S1 and S2 done: the core is agent-free, and `crab-browser-core::journey` passes through both the headless adapter and the new `crab-cef-core` CEF adapter. S3a: the shell's navigate/back/forward/reload/close go through the core. Remaining: the frame surface and the rest of the shell (S3), shell-owned surfaces (S4), remote transport (S5). |
-| **R7 — complete: Swift retirement** (`T1d.6–T1d.7`, `U6`) | Done: removed Swift targets/source, the Swift CEF/NSApplication host, SwiftPM build/release/check paths, the Swift CI workflows and their bundle/smoke scripts, and the retired spike. Evidence and user data retained. | Default development, test, package, launch, update and release paths use the Rust product. Dependency/linkage audits find no app-owned Swift host/runtime or active SwiftPM/CefSwift/SwiftTerm requirement. No required product capability routes to Swift. Relevant Rust and packaged acceptance remain green. |
+| IDs | Obligation |
+|---|---|
+| ARD-01a → ARD-01b | Before relying on eval scores: independently failing verdict controls, immutable batch metrics, UTF-8 bytes, elapsed/tool time and complete local call/model records. |
+| ARD-02 → ARD-04 / S37 stage 1 | After trustworthy records: pinned local tasks, reset/deadline/teardown, independent scripted checks. Reuse [historical contracts](PLAN-HISTORY.md#ardia-adoption--prioritized-2026-11-11). |
+| S28/S30; S31–S36; ARD-05/06/07; ARD-03b | Extend only observed shortcut/read/diff/provenance/destination/owned-file gaps; inspect existing code before porting. No automatic paid matrix, no new generic JS surface. |
+| Interaction remainder | Apply unmet [interaction requirements](INTERACTION-SURFACE.md) to R3/R5. Landed cooperation/provenance work supplies behavior references, not automatic acceptance. |
 
-R7 cleanup starts per replacement family once its Rust behavior and dependent call sites are accepted; it does not wait as a single giant deletion at the end. Completion still requires the integrated product and data-migration acceptance. Do not delete unported behavior, live profiles or another owner’s unfinished work to manufacture a Swift-free result.
+## 6. Next dispatch
 
-## Next dispatch
+1. **R3 windows W1** — the state split, alone, with the test suite as the gate.
+2. **R3 chat/Snip** only when the model and capture backends exist; never a composer that
+   cannot send.
+3. **R9 S4** — approvals, downloads, history/bookmarks and recovery reading core state, so
+   a person can approve a headless action and see the same state the agent does.
+4. **R5** — frame-scoped reads and the declared wait/console verbs, then the daemon and
+   transports.
+5. **R8** — the authenticated transport and resource bounds, then a public pull.
+6. **R6** — one family at a time, on the packaged candidate.
 
-**Accepted slice — R3.1 (V29, historical):** native tab rename/pin/reorder, live page titles, blank New Tab address focus and a keyboard-operable current-space open-tab address picker. Retained as evidence; the V29 preview bundle and its "left open" statement are historical.
+Use the smallest useful swarm with explicit file ownership. Model availability and staffing
+are rediscovered at dispatch; old named assignments and PIDs are not instructions.
 
-**Accepted slice — R2.1 person profiles:** durable first-run identity, create/switch/rename/delete, one session-only private space, per-profile history/bookmarks/downloads and restart projection. Evidence: packaged native Library → Profile-menu journey ([receipt](evidence/profile-slice-validation.json)). Swift workspace import remains out.
+## 7. Validation policy
 
-**Accepted slice — R5.1 interaction + action surface:** click, fill, press_key, select_option, scroll, scroll_into_view, element handles, top-document DOM outline and a displayed-tab screenshot seam under the explicit interaction grant. Packaged acceptance: 101 requests / 16 checks ([local receipt](.cache/crab-rust/r51-actions-validation.json)). Background agent tabs refuse screenshot as `not_displayed`; positive capture needs the person watching the agent space. Frame-scoped reads and the remaining declared verbs are not implemented.
+**Rust work is gated by Rust checks and actual Rust behavior.** Workspace formatting,
+all-feature/all-target checks, the core/application test suites and the affected native
+journeys. Run only existing, relevant commands; a planned helper is not evidence that a
+check ran. Source-export validation uses a separate Cargo target directory, because reused
+test binaries can embed the previous checkout's `CARGO_MANIFEST_DIR`.
 
-**Accepted slice — shell control without focus:** `crabscape --agent-ui` opens a `0600` Unix socket in the app's `0700` support directory and applies JSON-line requests on the UI thread (`state`, `navigate`, `new_tab`, `select_tab`, `close_tab`, `split`, `rotate_panes`, `resize_split`, `toggle_sidebar`, `open_settings`, `quit`), with `scripts/shell-control.py` as the client. It is a person-level channel with no page access or approval ops, and it exists so the shell can be driven and verified with the window unfocused. Verified live: state, split, rotate (`arrangement: column`), resize (`fraction: 0.35`), navigate (title `Example Domain`), sidebar collapse and a clean quit, all with the app in the background.
+The agent contract is **69 descriptors with 20 executable tools**. Preserve catalogue,
+capability/refusal and data-format semantics; any intentional change updates
+[AGENT-SURFACE.md](AGENT-SURFACE.md), fixtures, policy and tests together. Do not turn a
+declared-but-unimplemented tool into a passing result.
 
-**Accepted slice — panes render:** the shell lays the active space's panes out at their `PaneGeometry` rectangles with one native CEF view and one `on_layout` resize per pane, and only the panes' pages paint. `Split right` in the sidebar footer splits the active pane through `WorkspaceDocument::split_pane`, and the new tab opens beside it with the address bar focused. Panes carry a header with their title, focus-on-click and a close action, and a closed pane's space is reclaimed by the layout. Group rotation (`Rotate panes`), divider dragging (clamped, minimum-respecting) and `Equalize panes` are in, along with pane placement (`move_tab_beside`), and the shell-control socket drives all of them unfocused. Page focus follows the pane's first responder, and panes move with `Move tab left/right` (the keyboard/menu form of a drop). The pointer drop is wired (tab row → pane header, side from the header's axis) but wants one human drag to confirm.
+### Acceptance carried into the milestones
 
-**Accepted slice — Rust pane layout model:** `crab_state::PaneLayout` decodes the stored split tree (`kind`/`paneID`/`id`/`arrangement`/`fraction`/`first`/`second`) with depth/node bounds and unique ids, migrates a flat space to a balanced tree from pane shares, repairs a tree whose panes closed or opened, and resolves pane/divider rectangles with the 160 pt minimum and 6 pt divider. `crab-agent` now projects its `pane_layout` metadata from the typed tree. Rendering and the edit reducers remain.
-
-**Accepted slice — R3 adaptive context sidebar:** the shell now measures its own content width and collapses the contextual sidebar before the page drops under 600 pt (the rail and agent column stay fixed). A rail toggle collapses or restores it on purpose; a surface that lives in the sidebar (settings, library, profile switcher) always reveals it. At 1,280 pt the sidebar shows (786 pt page); under 1,094 pt it collapses on its own. Unit tests cover the budget boundary, the person's collapse and the forced reveal.
-
-**Accepted slice — R9 S3a shell verbs on the core:** the shell's omnibox navigate, back, forward, reload and tab close now call `BrowserCore` through `with_browser_core` instead of the CEF runtime, and the shared journey proves back/forward on both engines (second page, step back, step forward, body text asserted each time). Creation stays direct because it is profile-aware; window chrome (resize, focus, find, dialogs, downloads) stays direct because the trait does not model it yet.
-
-**Accepted slice — R9 S2 engine journey:** `crab-cef-core` implements `BrowserCore` over the windowed `CefRuntime` (tabs, navigate, page text, element handles, click, screenshot, close), and `crab-browser-core::journey` is the one script both engines run against a self-contained `data:` page whose title changes when the button is pressed. Headless `own` mode and CEF `adopt` mode both return `ok: true` with the same steps; the CEF engine adopts the shell's displayed tab because the shell owns tab creation until S3. Evidence: [design](.plan/shell-on-core.md#evidence-the-shared-journey).
-
-**Accepted slice — agent-mode control surface:** the agent column shows a bounded, content-free activity feed; Pause disconnects and Resume republishes; End revokes the stored support/mode. Sensitive origins (banking, government identity, webmail) park the call for Allow once / Allow for session / Deny in the page area, with Return/Escape shortcuts. Deny, expiry and disconnect answer `denied` / `confirmation_required` / `session_ended`. Design and limits: [.plan/agent-mode-ux.md](.plan/agent-mode-ux.md). The approval sheet is contract-tested but not pixel-verified in this environment.
-
-**Next dispatch:**
-
-1. **R3 (Rune/application owner):** space/folder organization, then panes/windows and adaptive Harbour presentation. Reuse the document reducers and the landed context surfaces; preserve drafts, focus, profile boundaries and the agent approval sheet.
-2. **R5 (agent owner):** frame-scoped reads, the remaining declared wait/console verbs, and the daemon/CLI/transport slice. Keep 69 descriptors and the 20 executable tools compatible; update the catalogue, policy, fixtures and [AGENT-SURFACE.md](AGENT-SURFACE.md) together for any contract change.
-3. **R3 chat/Snip:** real chat delivery and rendered-pixel Snip only when the model/capture backends exist. Do not ship a composer that cannot send.
-4. **R4 (state/native owner):** one retained store/native family per slice with success, refusal, cancellation and cleanup evidence.
-5. **R8 (headless owner):** qualify the same image on the user's native x86_64 Ubuntu machine; arm64 Linux is already verified. Nested-frame actions, the loopback SSH bridge, sensitive allowlisting, health checks and transfers are landed. Do not publish an unauthenticated TCP endpoint.
-6. **Parent integration:** serialize shared composition/Cargo/lockfile edits, verify the affected Rust and native journey, and update this plan with the receipt. R6/R7 remain open; R9 S3 (shell on the trait) is the next implementation chunk.
-
-Use the smallest useful swarm with explicit file ownership. Model availability and staffing are rediscovered at dispatch; old named model assignments and PIDs are not current instructions.
-
-## Validation policy
-
-**Rust work is gated by Rust checks and actual Rust behavior.** Use workspace formatting, all-feature/all-target checks, core tests and application/consumer tests, plus the affected fixture and native journeys. The application and its tests now run in the same Cargo workspace; a separate spike Cargo invocation is unnecessary for product validation. Run only existing, relevant commands; planned benchmark/lifecycle helpers are not evidence that those checks ran. Source-export validation uses a separate Cargo target directory: reused test binaries can embed the previous checkout’s `CARGO_MANIFEST_DIR` and point fixture reads at a retired path. V29 removed only the affected workspace artifacts after reproducing that cache issue; pinned dependencies were retained.
-
-The Swift application and its suites are no longer in the tree (history at `897c114e`), so there is no legacy suite to run and nothing to compare live. Compatibility is carried by the sanitized fixtures, contracts and recorded receipts in [`evidence/`](evidence/README.md); a decision that needs the old behaviour reads the history, not a build.
-
-The current agent contract is **69 descriptors**, with **twenty executable tools** in the bounded Rust provider. Preserve catalogue, capability/refusal and data-format semantics as implementation moves. Any intentional API change updates [AGENT-SURFACE.md](AGENT-SURFACE.md), fixtures, policy and tests together. Do not turn a declared-but-unimplemented tool into a passing result.
-
-### Acceptance carried into the migration
-
-The [75-case ledger](evidence/gate-ledger.json) remains **0 Pass / 44 Partial / 31 Not run / 0 Fail / 0 Blocked**. V26/V29 development acceptance changes no ledger case status. Carry the case IDs and behavioral requirements into Rust-native entrypoints and harnesses; it does not require executing or refreshing the Swift application.
+The [75-case ledger](evidence/gate-ledger.json) remains **0 Pass / 44 Partial / 31 Not run /
+0 Fail / 0 Blocked**. Development acceptance does not change a case status.
 
 | IDs | Rust acceptance to complete |
 |---|---|
-| VG-00/01, SET-01..05 | Identify the packaged Rust build/source inputs and verify startup, preferences and restart. Historical comparison snapshots are optional reference, not a new Swift-baseline task. |
-| VG-02..06r/06, VG-15/16; AUTH-03/04/05 | Extend accepted disposable isolation/auth/private journeys to remaining retention, real-provider/keychain, crash, renderer/refcount and teardown coverage. AUTH-05 remains Not run under its exact exception; no partial clear-profile-data action. |
-| VG-07/08/09/10 | Qualify navigation, redirects/popups/TLS, clipboard/drag/forms, web/media and pane/focus/geometry through the Rust owner, including the relevant repaint/layout scenario. |
-| VG-11/12/13; REL-01..05 / AX-01..04 | Renderer/crash/occlusion/sleep resilience, keyboard/IME/VoiceOver/text scale, sustained use and repeated launch/browse/quit with no helper/PTY leaks. Twenty clean lifecycle runs remain a release obligation. |
-| VG-14; STORE-01..06 / TAB-02 / MAC-02..05 | Complete codecs/migrations, one-writer recovery, private/agent boundaries and real-store/native behavior against retained contracts. |
-| ARD-03a / REL-04; KIT-01 | Measure Rust launch/input/layout/CPU/wakeups/full-process memory against pinned scenarios; qualify any comparison by engine/build differences. Use recorded or Rust baselines when adequate. A Swift/Rune paired benchmark or tool-result comparator is supporting work, not an implementation prerequisite. |
+| VG-00/01, SET-01..05 | Identify the packaged Rust build/source inputs and verify startup, preferences and restart. |
+| VG-02..06r/06, VG-15/16; AUTH-03/04/05 | Extend the accepted disposable isolation/auth/private journeys to remaining retention, real-provider/keychain, crash, renderer/refcount and teardown coverage. AUTH-05 stays Not run under its exact exception. |
+| VG-07/08/09/10 | Qualify navigation, redirects/popups/TLS, clipboard/drag/forms, web/media and pane/focus/geometry through the Rust owner. |
+| VG-11/12/13; REL-01..05 / AX-01..04 | Renderer/crash/occlusion/sleep resilience, keyboard/IME/VoiceOver/text scale, sustained use, and twenty clean lifecycle runs without helper/PTY leaks. |
+| VG-14; STORE-01..06 / TAB-02 / MAC-02..05 | Complete codecs/migrations, one-writer recovery, private/agent boundaries and real-store behavior against the retained contracts. |
+| ARD-03a / REL-04; KIT-01 | Measure Rust launch, input, layout, CPU, wakeups and full-process memory against pinned scenarios; qualify any comparison by engine/build differences. |
 
-Public cutover/release requires current Pass evidence for every required case except the [explicit AUTH-05 exception](evidence/auth05-gate-exception.json), plus the packaged Rust acceptance in R6/R7. Partial/Not run is never Pass. This governs moving real users/data and distribution; it does not defer Rust’s primary engineering target or require a maintained Swift fallback.
+Public cutover or release requires current Pass evidence for every required case except
+[AUTH-05](evidence/auth05-gate-exception.json), plus the packaged acceptance in R6.
 
-### Supporting agent improvements — follow measured need
+## 8. Decisions and retained scope
 
-These extend the Rust product when a measured gap warrants them; they do not displace R1–R7 or create a second queue.
-
-| IDs | Retained obligation |
+| ID / stream | State |
 |---|---|
-| ARD-01a → ARD-01b | Before relying on eval scores: independently failing verdict controls, immutable batch metrics, UTF-8 bytes, elapsed/tool time and complete local call/model records. |
-| ARD-02 → ARD-04 / S37 stage 1 | After trustworthy records: pinned local tasks, reset/deadline/teardown and independent scripted checks. Reuse [historical contracts](PLAN-HISTORY.md#ardia-adoption--prioritized-2026-11-11) and existing eval infrastructure. |
-| S28/S30; S31–S36; ARD-05/06/07; ARD-03b | Extend only observed shortcut/read/diff/provenance/destination/owned-file gaps; inspect existing code before porting or adding. No automatic paid matrix or new generic JS surface. |
-| Interaction remainder | Apply unmet [interaction requirements](INTERACTION-SURFACE-PLAN.md) to R2/R3/R5. Completed legacy cooperation/provenance work supplies behavior references, not automatic Rust acceptance. |
+| DEC-1 / F1; WS-A / A1–A6; B2 | Qualify the Rust distribution channel, sandbox/entitlements, Developer ID/notarization, clean-Mac install, owned feed/archive, update and rollback. The Swift signing implementation and its configured workflows do not establish a Rust release pass. [Threat model](RELEASE-THREAT-MODEL.md) still governs what must be proven. |
+| DEC-2 / C1; WS-C / C2–C5 | Commercial model undecided; do not invent prices or entitlement limits. Core browsing and the safety boundary stay outside a paywall. |
+| DEC-3; WS-D / D1–D5 | Remote collection stays a product/privacy decision. Local diagnostics only; no telemetry service, page-content analytics or session replay. |
+| DEC-4 | Keep verified download, signature verification, atomic install and relaunch in the Rust update path. |
+| DEC-5 | Shared workspace, one controller per window, one persistence owner. |
+| WS-F / F1–F4; D-KIT-1/2; KIT-02 | Before release: settle capability versus per-origin policy and post-settle enforcement, port the destination guard, validate signed-artifact boundaries. `navigate:private-network` stays a proposal. |
+| MCE-01..MCE-06 | Preserve the [integration contract](.plan/mcp-events-integration.md); hosted deployment and real binding/delivery are separate from the product milestones. |
+| Deferred / rejected | No engine fork or second desktop engine, no WebMCP, generic eval/JS, remote page principal, bundled model, new sync service, or simultaneous Windows/Linux/App Store release. The R8 headless service is a separate Chromium/CDP backend with no desktop-parity claim. Reopen the desktop engine only for a documented blocker and explicit decision. |
 
-## Decisions and retained scope
+## 9. Rules
 
-| ID / stream | State under the Rust decision |
+- Inspect current source, receipts and data paths before dispatch. Reuse `crab-state`,
+  `crab-cef`, `crab-agent`, `crab-protocol`, `crab-browser-core` and the accepted Rune
+  modules; retired code supplies contracts only.
+- Preserve one workspace/store owner, exact native request identity and thread/lifetime
+  boundaries, immutable agent grants, digest-only audit and explicit approval. The agent
+  service stays removable without losing browsing.
+- Ship one reviewable journey at a time, with source/binary identity, the relevant automated
+  checks and real native evidence. Keep failures, limits and unsupported states explicit.
+- Keep one current development preview after acceptance. Preserve user data and useful
+  evidence; delete obsolete generated bundles rather than maintaining parallel versions.
+- Update this document as milestones land. Nothing in §10 may reintroduce a competing queue.
+
+## 10. Document map
+
+Only §3 schedules work. These are the documents everything else defers to, by role:
+
+| Kind | Documents |
 |---|---|
-| DEC-1 / F1; WS-A / A1–A6; B2 | Qualify the Rust distribution channel, sandbox/entitlements, Developer ID/notarization, clean-Mac install, owned feed/archive, update and rollback. Reuse signing/update knowledge; existing Swift implementations or configured workflows do not establish a Rust release pass. See [SIGNING.md](SIGNING.md) and [release threat model](RELEASE-THREAT-MODEL.md). |
-| DEC-2 / C1; WS-C / C2–C5 | Commercial model remains undecided; do not invent prices or entitlement limits. Core browsing and the safety boundary stay outside a paywall. |
-| DEC-3; WS-D / D1–D5 | Remote collection remains a product/privacy decision. Retain local diagnostics requirements; no new telemetry service, page-content analytics or session replay. |
-| DEC-4 | Retain verified download, signature verification, atomic install and relaunch behavior in the Rust update path. Feed publication and notarized update acceptance remain open. |
-| DEC-5 | Shared workspace, controller per window; preserve one persistence owner in Rust. |
-| WS-F / F1–F4; D-KIT-1/2; KIT-02 | Before release, settle capability versus per-origin policy and post-settle enforcement, port the agreed destination guard and validate signed-artifact boundaries. `navigate:private-network` remains a proposal, not an automatically approved contract. Retain DNS/rebinding/subresource limitations. |
-| WS-B/E/G/H/I | Legacy implementations are capability references for Rust parity. Do not rebuild features already accepted in Rust or assume that legacy CI/logging/multi-window/store/agent acceptance transfers automatically. |
-| MCE-01..MCE-06 | Preserve the [integration contract](.plan/mcp-events-integration.md); hosted deployment and real binding/delivery remain separate from Rust migration and are not claimed by local work. |
-| Deferred/rejected | No engine fork or second engine in the desktop product, no WebMCP, generic eval/JS, remote page principal, bundled model, new sync service or simultaneous desktop Windows/Linux/App Store release. The R8 headless VM service is an explicit separate Chromium/CDP backend with no desktop-parity claim. Reopen the desktop engine only for a documented blocker and explicit decision. |
-
-## Execution and retirement rules
-
-- Inspect current source, receipts, file claims and data paths before dispatch. Reuse `crab-state`, `crab-cef`, `crab-agent`, `crab-protocol` and accepted Rune modules; historical Swift files supply contracts only.
-- Preserve one workspace/store owner, exact native request identity and thread/lifetime boundaries, immutable agent grants, digest-only audit and explicit approval. Keep the agent service removable without losing browsing.
-- Ship one reviewable Rust journey at a time. Attach source/binary identity, relevant automated checks and actual native evidence. Keep failures, limits and unsupported states explicit.
-- Keep one current development preview after acceptance. Preserve all user data and useful evidence; remove obsolete generated bundles/caches rather than maintaining parallel versions.
-- Update this document as milestones land. The [plan corpus](#plan-corpus) lists which documents are contracts, research or records; none of them can reintroduce a Swift owner, live fallback, gate-first queue or Swift test dependency.
-
-**Finished means the retained CrabScape product builds, runs, persists, serves agents, packages and releases through Rust/Rune, with accepted behavior and no active app-owned Swift path.** A working preview alone does not complete that decision.
+| Contracts | [AGENT-SURFACE.md](AGENT-SURFACE.md) (grants, descriptors, refusal, audit), [INTERACTION-SURFACE.md](INTERACTION-SURFACE.md) (person↔agent behavior and predicates), [ARCHITECTURE.md](ARCHITECTURE.md) (engine rationale, state and domain model) |
+| Designs for live milestones | [.plan/shell-on-core.md](.plan/shell-on-core.md) (R9 S1–S5), [.plan/pane-workspace.md](.plan/pane-workspace.md) (panes, windows W0–W4), [.plan/headless-linux.md](.plan/headless-linux.md) (R8), [.plan/harbour-design-target.md](.plan/harbour-design-target.md) + [.plan/harbour-feel.md](.plan/harbour-feel.md) (R3 look and feel), [.plan/profile-parity.md](.plan/profile-parity.md) (R2.1), [.plan/agent-mode-ux.md](.plan/agent-mode-ux.md) (R5 surface), [.plan/mcp-events-integration.md](.plan/mcp-events-integration.md) (MCE), [.plan/basic-browser-validation.md](.plan/basic-browser-validation.md) (the 75 cases) |
+| Research and dated decisions | [.plan/agent-landscape.md](.plan/agent-landscape.md), [.plan/agent-landscape-2.md](.plan/agent-landscape-2.md), [.plan/agent-surface-gaps.md](.plan/agent-surface-gaps.md), [.plan/agent-first-browser-gaps.md](.plan/agent-first-browser-gaps.md), [.plan/agent-benchmark.md](.plan/agent-benchmark.md), [.plan/browser-decisions-2026-11.md](.plan/browser-decisions-2026-11.md); no schedule |
+| Records | [PLAN-HISTORY.md](PLAN-HISTORY.md) (program history), [HANDOVER.md](HANDOVER.md), `FIELD-NOTES-*.md`, the dated `.plan/*` reconciliations, and every receipt in [`evidence/`](evidence/README.md) |
+| Retired | The Swift application, the Rune/CEF spike and their documentation (history at `897c114e`); the superseded schedules `.plan/next-steps-orchestrator.md`, `.plan/orchestration-pipeline.md`, `.plan/engineering-breakdown.md` and `.plan/w0-w1-execution-spec.md` (git history); the gate-first queue they encoded |
