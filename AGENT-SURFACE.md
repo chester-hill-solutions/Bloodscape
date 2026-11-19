@@ -1549,8 +1549,7 @@ foreground — is one of the allowed ones.
 **Status: built, with one gap.** What exists: the offscreen host, the provenance envelope, the audit
 log, the sidebar tiers and grouping, the activity surface, the request/approval flow, session-scoped
 reclaim, and the retire/adopt machinery. What does not: the `Target.createTarget` enforcement point.
-Recorded here so the gap is a rule with a mechanism owed, not a preference; the M4 known-gaps
-list is in [PLAN-HISTORY.md](PLAN-HISTORY.md).
+Recorded here so the gap is a rule with a mechanism owed, not a preference.
 
 ## 9. Architecture impact
 

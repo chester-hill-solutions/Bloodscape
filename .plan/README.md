@@ -71,5 +71,10 @@ Dated evidence and reasoning, kept because the plan's claims should be checkable
 ## Not here
 
 The retired schedules (`next-steps-orchestrator`, `orchestration-pipeline`,
-`engineering-breakdown`, `w0-w1-execution-spec`) are in git history. The Swift application and
-the Rune/CEF spike are too — see [evidence/README.md](../evidence/README.md).
+`engineering-breakdown`, `w0-w1-execution-spec`), the program history (`PLAN-HISTORY.md`) and the
+subsystem handover (`HANDOVER.md`) are in git history, as are the Swift application and the Rune/CEF
+spike — see [evidence/README.md](../evidence/README.md). The acceptance those documents carried now
+lives where the work does: per-ID ARD contracts in
+[ardia-benchmark-research.md](ardia-benchmark-research.md#adoption-register-ard-ids-2026-11-11),
+KIT contracts in [kitesurf.md](kitesurf.md), and the invariants in
+[ARCHITECTURE.md](../ARCHITECTURE.md).

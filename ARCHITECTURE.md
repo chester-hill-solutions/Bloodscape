@@ -524,8 +524,8 @@ migrated by `WorkspaceMigration.migrateV2`, which puts the window's panes on the
 active**: that is the space the person was looking at, and the only answer that keeps what was on screen
 on screen. Every other space starts empty, which is now a legitimate state the UI renders (the
 empty-space view) rather than a hole. This is the change that makes a space an instance rather than a
-filter; the measurement that forced it and the live verification are recorded in the M3 row
-of [PLAN-HISTORY.md](PLAN-HISTORY.md).
+filter; the measurement that forced it was taken on the Swift app before the Rust port, and is in
+git history.
 
 ## 4. Storage & sync
 
@@ -551,56 +551,46 @@ struct Command { let id: CommandID; let title: String; let symbol: String
 Register once → menu bar, ⌘K/⌘T command bar, context menus and the shortcut editor all read
 from it. This is the cheapest large win.
 
-## 6. Feature roadmap (phased)
+## 6. Remaining product surface
 
-**P0 — a browser that works**
-`TabStrip`, `Sidebar` (pinned/unpinned), `URLInputter` (omnibox), `ContentPanel` (web view +
-toolbar), `ContextMenus`, `Favicons`, `Downloads`, `History`, `Settings/Preferences`,
-`Profiles` (basic), `Archive` (close ≠ quit), `RestoreData` (session restore), `AdBlocking`.
+The phased P0–P3 feature list this section used to hold was the Swift bootstrap's build order and
+named Swift types; it is retired with that implementation. What remains to build is in
+[MASTER-PLAN.md](MASTER-PLAN.md) §3 — retained stores and native families (R4), windows and the
+Harbour rollout (R3), the agent service and transports (R5), distribution qualification (R6) — and
+the acceptance cases those milestones answer to are the 75 in
+[`.plan/basic-browser-validation.md`](.plan/basic-browser-validation.md). Do not restate a roadmap
+here: one doc schedules work.
 
-**P1 — the differentiators**
-`Spaces` + `SpaceCreation` + `SpaceStyleEditor` + `WindowThemeUI` (theming),
-`SplitView` (split view + separate pane), `LittleBrowser` (Little quick-peek window),
-`Library` (Easels/Notes/Documents), `ImportFeature` (from other browsers),
-`CommandBar` (ranked suggestions, incl. per-host de-dup),
-`KeyboardShortcutsEducationFeature`.
+## 7. Visual system
 
-**P2 — power features**
-`Boosts` (per-site CSS/JS injection — scope carefully), `Capture` (screenshot / full page /
-portrait), `PictureInPicture` + `MediaControlsFeature`, `Translation`, `WebSearch`,
-`ProfilesUI`, `Extension` management, `AutoArchive`/`SadTab` crash page, `Toasts`.
+The material is decided: [`.plan/harbour-design-target.md`](.plan/harbour-design-target.md) holds the
+approved layout and feel, and [`.plan/harbour-feel.md`](.plan/harbour-feel.md) the interaction rules
+(thin tinted translucency on chrome, page content opaque, gumdrop radii, hairlines, colour as accent
+only). The asset-catalog and SF Symbol vocabulary this section used to describe belonged to the
+retired Swift app; the Rust shell composes `rune-kit` through the Harbour kit in
+`rust/crab-app/src/harbour.rs` and `ui.rs`, and `--components` is the iteration surface.
 
-**P3 — monetisation / growth (optional, and mostly skip)**
-`MembershipCard`, `ReferralCodeFeature`, `AuthFeature`, `DeleteAccountFeature`,
-`SidebarBanner`, `GlowProgressLoadingIndicator`, `WelcomeFeature`.
+## 8. Invariants, each enforced by something that runs
 
-**Deliberately leave out** (heavy): the full telemetry stack
-(Datadog + Sentry + Segment + OpenTelemetry — pick at most one), LaunchDarkly (start with a
-local flag file), Firebase/Firestore, the AI stack (`AskInPage`/`LLM`/`WebSearch`),
-`TypeTravel` ("type to travel" to other apps), `Cast`, `peekEmail`,
-`joinLiveMeeting`, `MembershipCard`.
+These are the properties the boundary work exists to keep. They were written for the Swift modules
+and carried over unchanged in the Rust tree; the module names are the current crates.
 
-## 7. Design system
-
-The visual layer is asset-catalog driven. Use a conventional semantic palette — mirror the
-*naming* conventions, define your own values:
-
-`BackgroundColor`, `ForegroundColor`, `SecondaryColor`, `SecondarySurfaceColor`,
-`ComponentBackgroundColor`, `ComponentBorderColor`, `SidebarBorderColor`,
-`PageBackgroundColor`, `TextColor`, `TextColorForSelectedCells`, `AccentColor`/`Accent`,
-`DarkAccentColor`, `ErrorMessageForegroundColor`, `CommandBarTextPrimaryColor` /
-`…SecondaryColor` / `…RowHoverBackgroundColor` / `…HairlineDividerColor`,
-`BackgroundGradientTopColor`/`…BottomColor`, plus per-feature colours
-(`AddSpacePlus*Color`, `DocumentPiP*Color`, `ShareCard*Color`, `ToastColor`).
-
-Fonts are shipped in `Resources/Fonts` (`ATSApplicationFontsPath`); the app uses SF Symbols
-throughout (every command carries one).
-
-## 8. Immediate next steps
-
-1. **Decide the engine** (§1). This gates everything.
-2. Scaffold `EngineBridge` with a protocol + one concrete backend; prove load/navigate/close.
-3. Define `SidebarItem` as an enum, `Space`, `Window`, `Profile`; persist via a `Storable*`
-   layer with a schema version.
-4. Stand up the `Command` registry and wire menu + shortcuts + omnibox to it.
-5. Build P0, then Spaces/SplitView.
+1. **The engine seam.** The domain's view of an engine is a trait, not a framework type:
+   `crab-browser-core::BrowserCore` implemented by `crab-cef-core` and by the headless engine. A
+   shell call that reaches past it is a bug, and S3/R9 exists to shrink that set to the native
+   window chrome it cannot model yet.
+2. **One owner per decision.** Every document mutation runs through `crab-state`'s reducers, and the
+   shell performs presentation edits only. A person's action and an agent's action therefore obey
+   the same invariants — the last-pane rule, undo, persistence — instead of drifting into two
+   implementations.
+3. **The agent surface is a leaf.** `crab-agent` depends on `crab-protocol` and the core's published
+   surface, never the reverse; the app composes it. That is what keeps it removable, and what makes
+   it testable without a browser.
+4. **No page content reaches the policy input.** A policy request carries the tool, the origin and
+   the grant; it has no field that could hold page text, so a decision cannot be influenced by what
+   the agent just read. A fixture keeps the shape honest.
+5. **Provenance on every tool result.** `appState` versus `pageContent`, computed from the worst
+   field present and labelled at the envelope — the last place the distinction survives to the
+   model.
+6. **One writer.** Exactly one process writes the workspace; corruption is quarantined beside
+   itself and the session starts with a notice rather than refusing to start.
