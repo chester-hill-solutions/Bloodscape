@@ -88,6 +88,12 @@ recreated on restart.
 Use the same profile/agent launch flags when restoring that candidate’s support
 directory; unsupported topology is refused with the file preserved.
 
+Tab rows carry their own controls: in-place rename from a double-click, the
+right-click menu or the row's `⋯`, pin on hover, close on every row, and
+drag-reorder. The pane's `⋯` panel holds the split actions, and the tab column's
+footer is `New tab` only — folders are still modelled in `crab-state` but the
+chrome no longer creates them.
+
 ## Checks
 
 ```sh
@@ -133,7 +139,7 @@ browser/helper hashes. That clean-export result applies to V26. Use a separate
 Cargo target directory for source-export checks: test binaries may embed their
 checkout path for fixture reads. V29 has a complete 86-input compile-source archive.
 Remote CI, release/distribution, compact-layout, IME and VoiceOver acceptance
-remain open; R3.2 next adds space/folder organization through the same Rust owners.
+remain open.
 
 Historical receipts describe bounded capture-time acceptance, not the current
 process inventory or a distribution pass. The V25 [authentication/private
@@ -148,6 +154,9 @@ context retirement/restart and two clean exits. Earlier accepted slices cover
 [keyboard](../evidence/rust-keyboard-validation.json) and
 [persistent profiles](../evidence/rust-profile-validation.json).
 
-Real providers, keychain behavior, real-store migration, full accessibility,
-remaining native/tool families and complete Swift retirement remain open.
+Real providers, keychain behavior, real-store migration, full accessibility and
+the remaining native/tool families remain open.
 The 75-case browser ledger and the exact AUTH-05 exception remain unchanged.
+What is left to build is [MASTER-PLAN.md](../MASTER-PLAN.md) §3: the next slice is
+a second window (W2), now that the shell's window state is its own `WindowUI`
+rather than fields shared with the app half.
