@@ -1,9 +1,0 @@
-.cache/
-target/
-.build/
-.cef/
-baseline-support/
-
-# TLS fixture identity is generated locally; never publish private key material.
-/fixtures/tls-key.pem
-/fixtures/tls-cert.pem

@@ -1,6 +1,6 @@
 # crab-browser
 
-**The application is called CrabScape.** The repository remains `crab-browser`. The active product direction is fully Rust with Rune and the Harbour redesign; [MASTER-PLAN.md](MASTER-PLAN.md) owns the implementation order. Preserve data/schema/ID and `CRAB_*` compatibility while replacing legacy entrypoints. SwiftPM target and process names below describe the historical Swift implementation.
+**The application is called CrabScape.** The repository remains `crab-browser`. The active product direction is fully Rust with Rune and the Harbour redesign; [MASTER-PLAN.md](MASTER-PLAN.md) owns the implementation order. Preserve data/schema/ID and `CRAB_*` compatibility while replacing legacy entrypoints. SwiftPM target and process names below describe the historical Swift implementation. The `spike/` tree and its probe scripts are retired: their receipts live in [`evidence/`](evidence/README.md), and the scripts remain in git history at `d4b29067`.
 
 A macOS browser built so that **agents can drive it safely** — not a browser with an automation
 bolt-on, but one where the agent surface and the safety boundary were designed into the structure
@@ -53,7 +53,7 @@ page-level, two surfaces" split.
 
 For the baseline, ownership, remaining work and next action, use **[MASTER-PLAN.md](MASTER-PLAN.md)**, the sole active execution plan. The primary application is now `rust/crab-app` / `crabscape`. V26 combines personal A/B, Private and a dedicated Agent profile under one workspace writer. Its recorded clean source export built and packaged identical browser/helper bytes through the pinned Rust/CEF path, with no Swift commands or host.
 
-The [V29 receipt](spike/rune-cef/rust-harbour-validation.json) records 201 distinct Rust tests, 13 SDK/packaging checks, native organization/picker journeys, preserved page input and personal typing, profile boundaries, restored tab names/pins/order and two clean exits. The [V26 receipt](spike/rune-cef/rust-product-validation.json) retains the earlier product promotion and clean-export evidence. All 69 descriptors remain discoverable and eleven tools execute. V29 adds tab rename/pin/reorder, live titles and a current-space address picker; space/folder organization is next. Full service/tool/store/native parity, real profiles, distribution and complete Swift retirement remain open. Historical Swift capabilities below supply behavior references; maintaining or rebuilding Swift does not gate Rust work.
+The [V29 receipt](evidence/rust-harbour-validation.json) records 201 distinct Rust tests, 13 SDK/packaging checks, native organization/picker journeys, preserved page input and personal typing, profile boundaries, restored tab names/pins/order and two clean exits. The [V26 receipt](evidence/rust-product-validation.json) retains the earlier product promotion and clean-export evidence. All 69 descriptors remain discoverable and eleven tools execute. V29 adds tab rename/pin/reorder, live titles and a current-space address picker; space/folder organization is next. Full service/tool/store/native parity, real profiles, distribution and complete Swift retirement remain open. Historical Swift capabilities below supply behavior references; maintaining or rebuilding Swift does not gate Rust work.
 
 ### Historical Swift capability inventory
 
@@ -96,8 +96,8 @@ rather than a script pretending to be a person. The read also takes an optional 
 match becomes addressable, including a plain-text row that carries no interactive role, with `tag`/`id`/`name`
 identity — the batch form of an outline, for a file list or a report table. The cooperation build now delivers text, clicks, control keys and scrolling directly to the target
 browser's native input view. It does not change the person's window first responder. The live
-renderer regression probe is `spike/tools/coop-engine-probe.py`; earlier delivery investigations
-remain in `HANDOVER.md` §4.N.
+renderer was checked by a regression probe (retired with the spike, `d4b29067` has it); earlier
+delivery investigations remain in `HANDOVER.md` §4.N.
 
 ## Pane workspace
 

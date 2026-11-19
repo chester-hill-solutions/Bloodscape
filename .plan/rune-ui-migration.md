@@ -10,7 +10,7 @@
 
 **Updated user direction, 2026-11-14:** fully replace Swift with Rust, including application/state ownership, agent service and CEF/platform integration. The in-process Swift-owner UI adapter described in the older architecture below is superseded as an implementation priority; new callback scaffolding was stopped. Build Rust-owned state and direct Rust CEF integration now, using existing fixtures, recorded behavior and historical Swift source for contract reference only. Complete the browser checklist for cutover/release, but do not make it a prerequisite for development. The final app must build and run without Swift targets or `libCrabRuneCEF`; CEF backend replacement is required scope. [MASTER-PLAN.md](../MASTER-PLAN.md) owns current sequencing.
 
-**2026-11-11 feasibility update:** the isolated [live spike](../spike/rune-cef/README.md)
+**2026-11-11 feasibility update:** the isolated [live spike](../../evidence/README.md)
 now builds pinned Rune and renders a real windowed CEF page under Rune's ordinary
 window host. Observed passes: Rune pointer/keyboard activation, trusted page clicks
 and full text entry, native select menu, page scrolling, return of focus to Rune,
@@ -262,7 +262,7 @@ At the inspected revision, `LayerHost::frame` cancels native popup requests and 
 * Fullscreen/minimize/hide/reopen, last-window close, multiple windows, daemon death, renderer death and repeated quit work. CEF receives its proper close completion before host teardown; no shell/renderer/helper leaks.
 * Measure idle CPU/frame wakes, resize frame time and long-task input latency with CEF active. Reject a host integration that burns a permanent polling core or blocks input during page reads.
 
-Keep a small reproducible integration app and fixtures in `spike/rune-cef/` during the experiment, then retain only the selected route as a regression harness. All paths and commands in this paragraph are **planned additions**, not existing verified tooling.
+Keep a small reproducible integration app and fixtures in `../evidence/` during the experiment, then retain only the selected route as a regression harness. All paths and commands in this paragraph are **planned additions**, not existing verified tooling.
 
 ## 6. State, input and effects contracts
 

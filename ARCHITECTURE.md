@@ -206,8 +206,9 @@ stream as real errors.
 
 ### Spike results (verified on this machine)
 
-A throwaway spike lives in [`spike/`](spike/). It proved the following, so these are
-*measured* rather than assumed:
+A throwaway spike (`spike/`, retired) proved the following, so these are *measured*
+rather than assumed. Its receipts are in [`evidence/`](evidence/README.md); the code is
+in git history at `d4b29067`.
 
 | Question | Result |
 |---|---|

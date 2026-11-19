@@ -107,15 +107,15 @@ The current review preview is `dist/CrabScape-Library-P20.app` (display name
 [dist receipt](../dist/CrabScape-Library-P20-validation.json). V29 remains the
 prior accepted Harbour preview for comparison.
 
-[Profile-slice acceptance](../spike/rune-cef/profile-slice-validation.json) records
+[Profile-slice acceptance](../../evidence/profile-slice-validation.json) records
 the person-profile surface: durable first-run identity, create, switch, rename,
 one session-only private space, the restart projection and a confirmed delete
 with the startup cache purge, the native Profile menu, per-profile history, bookmarks and downloads, the
 Library panel and the toolbar star, with 271 Rust tests
-and the packaged native journeys (`spike/rune-cef/verify-rust-profiles.py`). `.plan/profile-parity.md` is the design and
+and the packaged native journeys (`../evidence/verify-rust-profiles.py`). `.plan/profile-parity.md` is the design and
 parity record.
 
-[V29 Harbour acceptance](../spike/rune-cef/rust-harbour-validation.json) records
+[V29 Harbour acceptance](../../evidence/rust-harbour-validation.json) records
 201 distinct Rust tests (146 core + 55 app), 13 SDK/packaging checks and the
 packaged native rename/pin/reorder, live-title, blank-tab and current-space
 address-picker journeys. Page inputs and chat drafts kept focus and values;
@@ -126,7 +126,7 @@ the saved workspace. Two audited exits left zero owned processes, an unlocked
 writer and no endpoint. V29 is open in a third review session. Superseded
 V26/V27/V28 generated previews were removed, with profiles and evidence retained.
 
-The earlier [V26 product acceptance](../spike/rune-cef/rust-product-validation.json)
+The earlier [V26 product acceptance](../../evidence/rust-product-validation.json)
 records the R1/R2 promotion and a clean source-export build/package with identical
 browser/helper hashes. That clean-export result applies to V26. Use a separate
 Cargo target directory for source-export checks: test binaries may embed their
@@ -136,16 +136,16 @@ remain open; R3.2 next adds space/folder organization through the same Rust owne
 
 Historical receipts describe bounded capture-time acceptance, not the current
 process inventory or a distribution pass. The V25 [authentication/private
-receipt](../spike/rune-cef/rust-auth-private-validation.json) records 170 Rust
+receipt](../../evidence/rust-auth-private-validation.json) records 170 Rust
 tests and 45 fixture tests, nine fixed-loopback Basic-auth challenges, private
 context retirement/restart and two clean exits. Earlier accepted slices cover
-[browsing](../spike/rune-cef/rust-native-browser-validation.json),
-[store/dialog lifecycle](../spike/rune-cef/rust-native-flows-validation.json),
-[agent reads](../spike/rune-cef/rust-agent-read-validation.json),
-[owned tabs/Find](../spike/rune-cef/rust-agent-journey-validation.json),
-[permissions/downloads](../spike/rune-cef/rust-native-services-validation.json),
-[keyboard](../spike/rune-cef/rust-keyboard-validation.json) and
-[persistent profiles](../spike/rune-cef/rust-profile-validation.json).
+[browsing](../../evidence/rust-native-browser-validation.json),
+[store/dialog lifecycle](../../evidence/rust-native-flows-validation.json),
+[agent reads](../../evidence/rust-agent-read-validation.json),
+[owned tabs/Find](../../evidence/rust-agent-journey-validation.json),
+[permissions/downloads](../../evidence/rust-native-services-validation.json),
+[keyboard](../../evidence/rust-keyboard-validation.json) and
+[persistent profiles](../../evidence/rust-profile-validation.json).
 
 Real providers, keychain behavior, real-store migration, full accessibility,
 remaining native/tool families and complete Swift retirement remain open.

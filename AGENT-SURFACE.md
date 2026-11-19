@@ -42,9 +42,9 @@ each slice updates this document in the same commit per `PIPELINE.md` rule 2.
 Do **not** try to make one surface do both. CDP is a web-page contract; crab MCP is a
 browser-model contract.
 
-**Verified end to end** (see `spike/tools/cdp-drive.mjs`, a dependency-free driver using only
-Node's built-in `fetch` and global `WebSocket`). It attached to the running build, navigated a
-tab to a live page, and read it back:
+**Verified end to end** by a dependency-free driver using only Node's built-in `fetch` and
+global `WebSocket` (retired with the spike; `d4b29067` has it). It attached to the running
+build, navigated a tab to a live page, and read it back:
 
 | Step | Result |
 |---|---|

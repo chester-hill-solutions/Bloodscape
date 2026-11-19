@@ -2,8 +2,6 @@
 .build/
 dist/
 .cef/
-spike/.cef/
-spike/dist/
 /.cache/crab-rust/
 
 # A 75 MB binary slice of Arc.app. The part worth keeping is the report beside it
@@ -16,14 +14,6 @@ re/thin/
 # A stray capture is easy to miss, and none of it is source.
 *.log
 
-# Captures from spike/tools/wave1-window.sh. A window capture is a copy of a workspace, so it can carry tab
-# titles and whatever was in the omnibox. Useful to look at once, never useful to commit.
-spike/tools/out/
-
-# Captures and measurements from the T0 terminal spike (TERMINAL-PANEL.md). A whole-screen capture can
-# carry whatever was on the desktop, and the measurement files are machine-specific.
-spike/terminal/out/
-
 # Demo captures and one-off screenshots. The icon assets under output/imagegen are tracked.
 output/*.mp4
 output/*.png
@@ -33,7 +23,7 @@ output/*.png
 hillclimb/runs/
 hillclimb/scores/
 
-# Python bytecode from spike/tools.
+# Python bytecode.
 __pycache__/
 *.pyc
 

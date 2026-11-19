@@ -56,7 +56,7 @@ Deployment remains the final reviewable step, after code and checks. The Railway
 ## Evidence and remaining gates
 
 The Rune prototype batch is documented separately in
-`spike/rune-cef/README.md` and `.plan/basic-browser-validation.md`. Its full
+`../evidence/README.md` and `.plan/basic-browser-validation.md`. Its full
 75-case browser gate remains open. This event bridge does not authorize a UI
 migration or relax browser permissions.
 

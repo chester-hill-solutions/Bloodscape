@@ -1,7 +1,7 @@
 # Rust profile parity — identity, switcher and persistence
 
 Status: implemented and accepted on `feat/harbour-har1`; packaged evidence is
-[profile-slice-validation.json](../spike/rune-cef/profile-slice-validation.json).
+[profile-slice-validation.json](../../evidence/profile-slice-validation.json).
 Owner: profile slice (person identity), Rust product. Supporting design;
 [MASTER-PLAN.md](../MASTER-PLAN.md) owns scheduling.
 Supersedes: the disposable `--profiles` A/B preview harness.
@@ -133,7 +133,7 @@ refusal, engine context kind, Escape routing, delete selection and refusals).
 `crab-cef` tests cover cache-directory removal, symlink refusal and orphan
 purging.
 
-Native: [profile-slice validation receipt](../spike/rune-cef/profile-slice-validation.json)
+Native: [profile-slice validation receipt](../../evidence/profile-slice-validation.json)
 (create → rename → private → switch → restart, then delete → confirm → startup
 purge, with the workspace projection and clean exits).
 
@@ -152,7 +152,7 @@ purge, with the workspace projection and clean exits).
 - A saved workspace from the Swift product is refused, not migrated (see
   Section 4). Nothing writes to a real profile directory yet.
 - The native journey is reproducible:
-  `spike/rune-cef/verify-rust-profiles.py` drives the app through the
+  `../evidence/verify-rust-profiles.py` drives the app through the
   accessibility API (press and value actions) and window-id captures, so it
   does not depend on the window being frontmost. Key events target the
   frontmost app and are never used. The verifier requires an executable name no

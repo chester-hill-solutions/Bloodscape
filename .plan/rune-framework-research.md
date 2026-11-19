@@ -2,7 +2,7 @@
 
 **Purpose:** evidence for Crab's Rust UI migration plan. The original assessment below used source inspection; no build or GUI test ran during that research pass.
 
-**Subsequent runtime evidence:** the [isolated live probe](../spike/rune-cef/README.md)
+**Subsequent runtime evidence:** the [isolated live probe](../../evidence/README.md)
 has since built Rune and hosted a real windowed CEF page, including trusted input
 and graceful shutdown. A subsequent prototype-local native bridge now exposes
 both AX trees and passes native actions/focus/hit testing; full VoiceOver and

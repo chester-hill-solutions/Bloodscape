@@ -1,8 +1,8 @@
 # Basic browser functionality — required validation gate
 
 **Requested:** 2026-11-11.\
-**Status, reconciled 2026-11-14:** **validation incomplete**. The hash-checked 75-case ledger is 0 Pass / 44 Partial / 31 Not run. [MASTER-PLAN.md](../MASTER-PLAN.md) owns the current baseline, active Rust/Rune/Harbour program and scheduling; this document owns required case definitions and acceptance. Historical BV execution narratives below are evidence context, not competing next-action lists. [AUTH-05](../spike/rune-cef/auth05-gate-exception.json) remains Not run under its explicit approved exception; only that case may be excluded from candidate exit after all other requirements pass. Corrected [persistence timing evidence](../spike/rune-cef/vg16-session-cookie-persistence-retest.json) restored sign-in across two clean relaunches in one fresh profile; broader reliability/isolated-pair/Incognito/crash coverage and intermittent shutdown hang stay open. The layout/divider repaint repair remains a targeted host acceptance item; no composite case is promoted.\
-**AUTH-05 exception:** The user approved `AUTH-05-CEF150-CLEAR-DATA-UNSUPPORTED` in [`spike/rune-cef/auth05-gate-exception.json`](../spike/rune-cef/auth05-gate-exception.json). The case remains Not run and is excluded from this candidate gate's exit criteria only; no partial clear action or Pass is claimed. All other 74 cases and exit checks remain required. The pinned CEF limitation is detailed in [`spike/rune-cef/cef150-profile-clear-assessment.md`](../spike/rune-cef/cef150-profile-clear-assessment.md).\
+**Status, reconciled 2026-11-14:** **validation incomplete**. The hash-checked 75-case ledger is 0 Pass / 44 Partial / 31 Not run. [MASTER-PLAN.md](../MASTER-PLAN.md) owns the current baseline, active Rust/Rune/Harbour program and scheduling; this document owns required case definitions and acceptance. Historical BV execution narratives below are evidence context, not competing next-action lists. [AUTH-05](../../evidence/auth05-gate-exception.json) remains Not run under its explicit approved exception; only that case may be excluded from candidate exit after all other requirements pass. Corrected [persistence timing evidence](../../evidence/vg16-session-cookie-persistence-retest.json) restored sign-in across two clean relaunches in one fresh profile; broader reliability/isolated-pair/Incognito/crash coverage and intermittent shutdown hang stay open. The layout/divider repaint repair remains a targeted host acceptance item; no composite case is promoted.\
+**AUTH-05 exception:** The user approved `AUTH-05-CEF150-CLEAR-DATA-UNSUPPORTED` in [`../evidence/auth05-gate-exception.json`](../../evidence/auth05-gate-exception.json). The case remains Not run and is excluded from this candidate gate's exit criteria only; no partial clear action or Pass is claimed. All other 74 cases and exit checks remain required. The pinned CEF limitation is detailed in [`../evidence/cef150-profile-clear-assessment.md`](../../evidence/cef150-profile-clear-assessment.md).\
 **Applies to:** the macOS Rune/CEF candidate, compared with the current Swift browser.\
 **Current sequencing, 2026-11-14:** the user explicitly prioritized Rust, Rune and the redesign now, superseding the earlier gate-before-implementation rule. Develop the isolated replacement now and validate cases with each journey. Complete this checklist, with only recorded exceptions, before production cutover/default changes and release; do not claim the gate has passed.
 
@@ -200,7 +200,7 @@ AX bridge respects its modality and does not expose blocked content behind it.
 
 Suggested environment matrix: fresh/restored/private profiles; 900×650, 1280×800, 1600×1000 and Little Window; light/dark; normal and 200% UI text; 1×/2× displays; one/two windows and panes; online/offline. Run a representative cross-product of high-risk cases, not every possible combination. Cases involving two displays or special input hardware remain Blocked until that environment is available.
 
-Reuse anchors: [command catalog](../Sources/BaseKit/CommandCatalog.swift), [engine tab interface](../Sources/EngineBridge/EngineTab.swift), [existing form fixture](../scripts/fixtures/form.html), [browser fixture](../scripts/fixtures/browser-gate.html), [download smoke](../scripts/download-smoke.sh), [native-surface smoke](../scripts/native-surfaces-smoke.sh), [normal checks](../scripts/check.sh), and the [live Rune probe](../spike/rune-cef/README.md). New harness code should adapt those seams, without porting the application state or redesigning product screens.
+Reuse anchors: [command catalog](../Sources/BaseKit/CommandCatalog.swift), [engine tab interface](../Sources/EngineBridge/EngineTab.swift), [existing form fixture](../scripts/fixtures/form.html), [browser fixture](../scripts/fixtures/browser-gate.html), [download smoke](../scripts/download-smoke.sh), [native-surface smoke](../scripts/native-surfaces-smoke.sh), [normal checks](../scripts/check.sh), and the [live Rune probe](../../evidence/README.md). New harness code should adapt those seams, without porting the application state or redesigning product screens.
 
 ## Current evidence and next work
 
@@ -209,7 +209,7 @@ The Rune spike now covers retained two-pane tabs in two native windows (bounded 
 The mixed accessibility omission has since been fixed in that prototype. A
 matched-build disabled/enabled comparison verifies both trees, unique nodes,
 native actions and values, focus transitions, parent relationships, point hit
-testing and clean detach. See the [bridge results](../spike/rune-cef/README.md#accessibility-bridge--diagnosis-and-verified-fix).
+testing and clean detach. See the [bridge results](../../evidence/README.md#accessibility-bridge--diagnosis-and-verified-fix).
 Full AX-01 and actual VoiceOver acceptance remain open for the browser candidate.
 
 ### Bounded prototype batch — complete, with limitations
@@ -225,7 +225,7 @@ review and all live desktop acceptance. Only the parent operated the live deskto
 | ID | Deliverable and owned scope | Dependencies | Observable acceptance |
 |---|---|---|---|
 | BV-01 | Worker: rebuild the Swift baseline using existing scripts, with a uniquely named bundle and disposable support directory; record source/build provenance and per-case evidence. Writes limited to generated baseline artifacts and evidence, with no product-source repair bundled into this task. | — | Baseline launches, navigates and exits through a normal quit path; record failures rather than silently changing scope. Covers the start of SET-01/03/05. |
-| BV-02 | Worker: normal window close/Cmd-Q and actual resizing in `spike/rune-cef/src/main.rs` and `cef-host/Sources/CrabRuneCEF/Host.swift`; add focused regression assertions in the existing verifier. | BV-01; parent locks close/quit ordering | Normal close/quit wait for CEF completion and leave no test helpers. Resizing visibly changes viewport geometry while preserving browser identity and field value. Covers parts of LIFE-02/03 and VIEW-01/03. |
+| BV-02 | Worker: normal window close/Cmd-Q and actual resizing in `../evidence/src/main.rs` and `cef-host/Sources/CrabRuneCEF/Host.swift`; add focused regression assertions in the existing verifier. | BV-01; parent locks close/quit ordering | Normal close/quit wait for CEF completion and leave no test helpers. Resizing visibly changes viewport geometry while preserving browser identity and field value. Covers parts of LIFE-02/03 and VIEW-01/03. |
 | BV-03 | Worker: extend `NativeAXBridge.m` and its header from one native host to an ordered weak-host registry per root; retain the existing Rune forwarding methods and original content view. | Parent reviews the registry/lifetime contract; after BV-02 | Two registered native subtrees remain distinct; focus/hit tests route correctly; hiding/detaching one removes only that subtree; final detach restores/inerts the wrapper safely. Existing single-page off/on regression still passes. |
 | BV-04 | Worker: two stable CEF page slots and fixtures in `Host.swift`, `src/main.rs` and `fixture.html`; extend native audits and verification. Reuse the existing CEF backend. | BV-02/03 | Both pages render and accept independent input; resize/switch focus without recreation; both appear once in AX; closing one leaves the other's document/value intact. Covers parts of VIEW-01/02 and AX-01. |
 | BV-05 | Worker: minimal pending-request indicator and deliberate Review/answer controls in the prototype, using intercepted CEF JS-dialog callbacks and tab/document identity. Reuse existing dialog value shapes; no new public protocol or presentation system. | BV-04; parent locks callback/reset/close behavior | Trigger alert/confirm/prompt while typing in the other pane: focus/selection/composition stay put, subsequent keys reach the original editor, the request is discoverable, and only an explicit response resumes it. Reset/close cannot resolve the wrong document. Covers FORM-03 and INPUT-04. |
@@ -233,13 +233,13 @@ review and all live desktop acceptance. Only the parent operated the live deskto
 
 Execution record (2026-11-11):
 
-* **BV-01 bounded pass:** fresh Swift build, unique bundle identity, disposable support, mock keychain; parent observed local-page navigation/rendering and Cmd-Q with no remaining helpers. Page content was absent from baseline OS AX and coordinate Act clicks did not update the result; no baseline interaction/AX pass is implied. Provenance: `spike/rune-cef/baseline-results.json`.
+* **BV-01 bounded pass:** fresh Swift build, unique bundle identity, disposable support, mock keychain; parent observed local-page navigation/rendering and Cmd-Q with no remaining helpers. Page content was absent from baseline OS AX and coordinate Act clicks did not update the result; no baseline interaction/AX pass is implied. Provenance: `../evidence/baseline-results.json`.
 * **BV-02 implementation and live pass:** ordinary titled/resizable window close and Cmd-Q exit with no helpers; synchronous Rune quit audit reports CEF uninitialized and zero owned browsers. Native viewport bounds change with browser identity stable. Evidence: `bv02-window-close.json`, `bv02-native-quit.json`.
 * **BV-03 implementation reviewed/built:** ordered weak-host registry preserves Rune forwarding/content view; per-host hit tests, occurrence counts, visibility filtering and independent removal implemented.
-* **BV-04 bounded live pass:** two stable browser IDs, independent trusted input/click, native titlebar zoom resize with values retained, two hide/show cycles, independent left close/right input and Finish/no-helper cleanup passed. Initial show lost Chromium AX children; layout notifications alone failed. Reasserting CEF accessibility on show restored its subtree without recreating browser/document or moving the peer's focus. Evidence: `spike/rune-cef/bv04-two-pane.json`; earlier partial/failure records retained as diagnosis evidence.
-* **BV-05/BV-06 bounded live pass:** all five answer paths (alert OK; confirm OK/Cancel; prompt supplied text/Cancel) preserve the peer's selection and subsequent trusted typing. Deliberate Review and observed editor return passed. Closing a pending page leaves its peer usable. Explicit Reload deliberately cancels old-page requests before reloading the same browser; no request is answered on arrival. Deferred focus return passed in live CUA. The enabled two-pane dialog/reset/resize/hide/close/Finish verifier passed: `spike/rune-cef/bv05-two-pane-dialogs.json`. Single-pane bridge-off omission reproduced and bridge-on regression passed: `bv06-single-pane-control.json`, `bv06-single-pane-enabled.json`. Two-pane Cmd-Q audit passed with zero initialized CEF runtime and zero owned browsers: `bv06-native-quit.json`.
+* **BV-04 bounded live pass:** two stable browser IDs, independent trusted input/click, native titlebar zoom resize with values retained, two hide/show cycles, independent left close/right input and Finish/no-helper cleanup passed. Initial show lost Chromium AX children; layout notifications alone failed. Reasserting CEF accessibility on show restored its subtree without recreating browser/document or moving the peer's focus. Evidence: `../evidence/bv04-two-pane.json`; earlier partial/failure records retained as diagnosis evidence.
+* **BV-05/BV-06 bounded live pass:** all five answer paths (alert OK; confirm OK/Cancel; prompt supplied text/Cancel) preserve the peer's selection and subsequent trusted typing. Deliberate Review and observed editor return passed. Closing a pending page leaves its peer usable. Explicit Reload deliberately cancels old-page requests before reloading the same browser; no request is answered on arrival. Deferred focus return passed in live CUA. The enabled two-pane dialog/reset/resize/hide/close/Finish verifier passed: `../evidence/bv05-two-pane-dialogs.json`. Single-pane bridge-off omission reproduced and bridge-on regression passed: `bv06-single-pane-control.json`, `bv06-single-pane-enabled.json`. Two-pane Cmd-Q audit passed with zero initialized CEF runtime and zero owned browsers: `bv06-native-quit.json`.
 
-Source, Rust executable and native library hashes match between the current single-pane bridge-off and bridge-on evidence; bundle hashes differ because their launch configuration differs. The baseline build and bounded launch evidence is `spike/rune-cef/baseline-results.json`; baseline page controls were absent from OS AX and coordinate clicks did not update the page, so no interaction parity is claimed.
+Source, Rust executable and native library hashes match between the current single-pane bridge-off and bridge-on evidence; bundle hashes differ because their launch configuration differs. The baseline build and bounded launch evidence is `../evidence/baseline-results.json`; baseline page controls were absent from OS AX and coordinate clicks did not update the page, so no interaction parity is claimed.
 
 **Modal/visibility result:** the strict CEF 150 rerun showed that logical conceal/show restores the requesting pane's real AX subtree while its JavaScript alert remains pending; the peer's selection remained intact. Earlier NSView-hide experiments that lost the paused page's AX cache remain historical diagnostics, not the final candidate result.
 
@@ -289,7 +289,7 @@ outside this batch.
 
 | ID | Owner / model | Depends on | Deliverable and acceptance |
 |---|---|---|---|
-| BV-14 | `auth_surface`: native ownership/tests; `browser_validation_worker`: Rune controls. Parent: contracts, review and live acceptance. | BV-13 | **Bounded prototype pass.** Opt-in tabs retain two real panes; visible and keyboard create/select/close preserve browser IDs and drafts. Only selected-tab hosts appear in AX/input. Background requests stay passive while peer editing continues; Review resolves the correct browser. Scoped Stay/Leave and queued all-tab quit pass; legacy two-pane mode remains usable. Full TAB-01/02/04 remain open for reopen, pin/mute, organization, persistence and window/space movement. See `spike/rune-cef/bv28-tabs-validation.json`. |
+| BV-14 | `auth_surface`: native ownership/tests; `browser_validation_worker`: Rune controls. Parent: contracts, review and live acceptance. | BV-13 | **Bounded prototype pass.** Opt-in tabs retain two real panes; visible and keyboard create/select/close preserve browser IDs and drafts. Only selected-tab hosts appear in AX/input. Background requests stay passive while peer editing continues; Review resolves the correct browser. Scoped Stay/Leave and queued all-tab quit pass; legacy two-pane mode remains usable. Full TAB-01/02/04 remain open for reopen, pin/mute, organization, persistence and window/space movement. See `../evidence/bv28-tabs-validation.json`. |
 | BV-15 | Parent owns window contract after BV-14; bounded worker assignments follow that contract. | BV-14 | Separate per-window ownership and close from process quit, then create/switch/close two native Rune windows and verify commands, AX and requests route to the intended owner. Bounded two-window ownership, quiet background requests, independent navigation/tabs, local/global closing and legacy regressions pass (BV-38). The reproduced window-Stay tab-control defect is repaired; full window/lifecycle matrices remain open. |
 
 Backout is limited to prototype sources and the disposable CEF 150 workspace.
@@ -374,7 +374,7 @@ obsolete generated caches were removed, and the user was asked to free at least
 not been refreshed or overwritten. Resume with source refresh, full build/native
 tests, then the two-window and legacy UI sequences above. Five synthetic provenance tests pass, and the live verifier is prepared but has
 not been exercised against a new window session. Evidence:
-`spike/rune-cef/bv29-window-implementation.json`. No migration gate closes
+`../evidence/bv29-window-implementation.json`. No migration gate closes
 from these isolated checks.
 
 BV-30 pre-push update: disk capacity recovered. The isolated CEF 150 workspace
@@ -382,7 +382,7 @@ was refreshed and the multi-window/tab candidate built and packaged successfully
 All 23 integrated native tests (8 XCTest + 15 Swift Testing), five provenance
 tests and seven fixture-server tests pass. Build artifacts still match their
 recorded source and binary hashes after testing. See
-`spike/rune-cef/bv30-window-build.json`. BV-29 remains a historical record of the
+`../evidence/bv30-window-build.json`. BV-29 remains a historical record of the
 earlier disk blocker; BV-28 is preserved in its source/binary snapshot, while the
 active isolated app is now the untested-live BV-30 candidate. No live acceptance
 or migration gate is passed by a build.
@@ -428,7 +428,7 @@ runs (BV-34/BV-35) and both legacy configurations (BV-36/BV-37) share the final
 compiled source; package signatures differ by feature flags. The exact tested
 multi-window/tab manifest was restored. The fixture server and prototype/helpers
 are stopped; the user's keep-awake process remains running. See
-`spike/rune-cef/bv38-window-validation.json`; the original failure and pre-fix runs
+`../evidence/bv38-window-validation.json`; the original failure and pre-fix runs
 remain historical records, not final-source passes.
 
 The AX verifier was corrected to accept Objective-C NSNumber flag integers as well
@@ -550,7 +550,7 @@ sufficient; no repeated broad audit or framework research after they pass.
 
 **Execution complete, bounded:** the user said “Do it.” BV-16A/B/C/D now have
 prototype geolocation Block/Dismiss acceptance recorded in
-[BV-40 permission validation](../spike/rune-cef/bv40-permissions-validation.json).
+[BV-40 permission validation](../../evidence/bv40-permissions-validation.json).
 The tested BV-38 source, manifest, signed/raw executables
 and native library are preserved in `.cache/bv38-source-snapshot` after hash
 verification. The eight fixture tests and five provenance tests pass; this does
@@ -586,18 +586,18 @@ handling. The full SEC-01 and 75-case gates stay open.
 
 Execution update:
 
-* BV-11/BV-13: the CEF 148 cancellation failure (`spike/rune-cef/bv17-file-cancel-failure.json`) is retained as historical evidence. In the isolated CEF 150 candidate, the strict single/multiple file-picker verifier passed: Cancel preserved each selected DOM FileList, fired the trusted cancel event, and did not add input/change events. The two generated uploads also matched expected names, byte counts and hashes. Cross-origin keyboard input and Unicode paste passed. See `spike/rune-cef/bv19-file-picker.json` and `bv18-upload-results.json`.
-* BV-13: the isolated CEF 150.0.9 / Chromium 150.0.7871.46 candidate passed native tests and strict live file-picker, navigation, paused-alert AX, authentication and close verifiers. The consolidated [BV-22 engine-update result](../spike/rune-cef/bv22-engine-update.json) records component hashes, 14 native test passes and API 14800/header alignment. It separately confirms the shared production CEF 148 vendor copy was not changed. The candidate workspace is disposable at `spike/rune-cef/.cache/cef150-evaluation/workspace`; `spike/rune-cef/prepare-cef150-evaluation.py` verifies archive/API compatibility and creates or checks the isolated clone. No production dependency update or migration ratification follows from this experiment.
-* BV-12/BV-20: quiet Basic authentication in CEF 150 passes strict live verification (`spike/rune-cef/bv20-authentication.json`): peer focus/selection and typing survive arrival; Review alone opens the credential sheet; Cancel restores peer focus; wrong credentials retry and the fixture credentials succeed. Navigation, Stop and page close cancel waiting callbacks. Six request identities resolve once, then shutdown is clean. The earlier CEF 148 auth evidence remains in `bv16-authentication.json`.
-* BV-07: the later strict provenance-bound rerun passes. Logical host concealment leaves Chromium's native view attached, excludes it from input and AX while concealed, and restores the real subtree while the same alert is pending. The peer's selection and subsequent trusted typing survived this rerun. Japanese marked-text preservation was observed in the earlier BV-09 run. See `spike/rune-cef/bv13-paused-alert-accessibility.json` and `bv13-navigation-accessibility.log`.
-* BV-08: the strict provenance-bound navigation result passes its bounded sequence. Both panes accepted immediate typed URLs; draft text survived Rune polling and Escape restored the actual URL; native page clicks synchronized the address. History, redirect, slow-load Stop, Reload, peer editing/SPA draft, 503 and refused-connection attempted-URL reporting passed. Browser IDs remained stable. See `spike/rune-cef/bv13-navigation.json` and `bv13-navigation-accessibility.log`. This does not validate all NAV cases or close the 75-case gate.
-* BV-09: native Japanese composition/conversion and Rune Hiragana commit were observed, including no address submission on composition commit and continued peer composition when an alert arrived. `spike/rune-cef/bv09-input-accessibility.json` records the bounded scope. VoiceOver was temporarily enabled with user authorization, but its navigation/spoken output was not independently observable through the desktop tooling; AX-02 remains open. VoiceOver, Canadian-only input, input-menu visibility, Globe key and Dictation languages were all restored to their original settings.
-* BV-10/BV-21: strict provenance-bound CEF 150 close verification passes. Diagnostic AppKit close, Command-W and Rune Close-menu each produced a quiet request; Stay preserved both drafts and peer selection. Command-Q then closed left after Leave, requested right afterward, and allowed right Stay before retrying with Leave. Six callbacks were reviewed exactly once and CEF shut down before exit. Native zoom changed both pane bounds while browser IDs remained stable. See `spike/rune-cef/bv21-close.json`. Physical titlebar close pointer action remains unverified; LIFE-04 stays open for the broader matrix.
+* BV-11/BV-13: the CEF 148 cancellation failure (`../evidence/bv17-file-cancel-failure.json`) is retained as historical evidence. In the isolated CEF 150 candidate, the strict single/multiple file-picker verifier passed: Cancel preserved each selected DOM FileList, fired the trusted cancel event, and did not add input/change events. The two generated uploads also matched expected names, byte counts and hashes. Cross-origin keyboard input and Unicode paste passed. See `../evidence/bv19-file-picker.json` and `bv18-upload-results.json`.
+* BV-13: the isolated CEF 150.0.9 / Chromium 150.0.7871.46 candidate passed native tests and strict live file-picker, navigation, paused-alert AX, authentication and close verifiers. The consolidated [BV-22 engine-update result](../../evidence/bv22-engine-update.json) records component hashes, 14 native test passes and API 14800/header alignment. It separately confirms the shared production CEF 148 vendor copy was not changed. The candidate workspace is disposable at `../evidence/.cache/cef150-evaluation/workspace`; `../evidence/prepare-cef150-evaluation.py` verifies archive/API compatibility and creates or checks the isolated clone. No production dependency update or migration ratification follows from this experiment.
+* BV-12/BV-20: quiet Basic authentication in CEF 150 passes strict live verification (`../evidence/bv20-authentication.json`): peer focus/selection and typing survive arrival; Review alone opens the credential sheet; Cancel restores peer focus; wrong credentials retry and the fixture credentials succeed. Navigation, Stop and page close cancel waiting callbacks. Six request identities resolve once, then shutdown is clean. The earlier CEF 148 auth evidence remains in `bv16-authentication.json`.
+* BV-07: the later strict provenance-bound rerun passes. Logical host concealment leaves Chromium's native view attached, excludes it from input and AX while concealed, and restores the real subtree while the same alert is pending. The peer's selection and subsequent trusted typing survived this rerun. Japanese marked-text preservation was observed in the earlier BV-09 run. See `../evidence/bv13-paused-alert-accessibility.json` and `bv13-navigation-accessibility.log`.
+* BV-08: the strict provenance-bound navigation result passes its bounded sequence. Both panes accepted immediate typed URLs; draft text survived Rune polling and Escape restored the actual URL; native page clicks synchronized the address. History, redirect, slow-load Stop, Reload, peer editing/SPA draft, 503 and refused-connection attempted-URL reporting passed. Browser IDs remained stable. See `../evidence/bv13-navigation.json` and `bv13-navigation-accessibility.log`. This does not validate all NAV cases or close the 75-case gate.
+* BV-09: native Japanese composition/conversion and Rune Hiragana commit were observed, including no address submission on composition commit and continued peer composition when an alert arrived. `../evidence/bv09-input-accessibility.json` records the bounded scope. VoiceOver was temporarily enabled with user authorization, but its navigation/spoken output was not independently observable through the desktop tooling; AX-02 remains open. VoiceOver, Canadian-only input, input-menu visibility, Globe key and Dictation languages were all restored to their original settings.
+* BV-10/BV-21: strict provenance-bound CEF 150 close verification passes. Diagnostic AppKit close, Command-W and Rune Close-menu each produced a quiet request; Stay preserved both drafts and peer selection. Command-Q then closed left after Leave, requested right afterward, and allowed right Stay before retrying with Leave. Six callbacks were reviewed exactly once and CEF shut down before exit. Native zoom changed both pane bounds while browser IDs remained stable. See `../evidence/bv21-close.json`. Physical titlebar close pointer action remains unverified; LIFE-04 stays open for the broader matrix.
 * Earlier capability evidence (`bv13-live-observations.json`) retains the download-byte check and quiet popup refusal. CEF 150 results are bounded; full FILE-03, AUTH-01, AX-02, OS notifications/background activation, VoiceOver, broader tab workflows, multiple windows, and the complete 75-case matrix remain open.
 * Evidence was strengthened after discovering that reading current source/binary hashes can misattribute an older log to a later build. The build captures a manifest; the running candidate validates/logs its signed executable and native library fingerprints; verifiers require that startup record and matching compiled sources. Historical pre-provenance logs remain useful observations, not current-candidate release proof.
 * Live CEF 150 tests completed with a temporary keep-awake assertion. Candidate helpers and fixture server were stopped; the task-created assertion was stopped, while the user's own caffeine process was left untouched. No candidate helper remained. The complete 75-case gate remains open.
-* BV-14/BV-28: bounded opt-in retained-tabs acceptance passed. Three sequential tabs owned six stable browser IDs; four initial pane drafts survived switches. A background alert remained passive while the selected peer retained focus and accepted typing; returning to the paused tab restored its AX subtree before Review. The correct second-tab browser handled Basic authentication. Scoped Stay preserved the tab; Leave closed only the requested tab with predecessor fallback. Last-tab close and queued Cmd-Q Stay/Leave paths shut down cleanly; original two-pane mode passed again. Evidence: `spike/rune-cef/bv28-tabs-validation.json`. BV-23/BV-24 used source fingerprint `d08db89a…`; BV-26/BV-27 used final fingerprint `7c614f7c…`, so these component passes are not attributed to one binary. The isolated tab-enabled manifest was restored to the BV-26 candidate. Seventeen native and five provenance tests passed. Three tabs were exercised live. Model tests cover the eight-live-tab limit; the UI at that limit and broader tab features remain unvalidated.
-* BV-16C/D: bounded CEF 150 geolocation evidence passes in two strict replays. The decision run recorded five real native requests, Block/Dismiss decisions, separate matching page error results without retries, and retained peer focus/selection/typing for background-window and background-tab requests. A fresh-context lifecycle run covered explicit navigation, reload, Stop, close, unsolicited native dismissal, and quit with an open sheet; host-retained and final runtime/browser audits were clean. A prior repeated-request attempt is retained as a failure because Chromium refused retries without a new native callback. The exact BV-40 startup manifest is embedded with its raw-file hash in [BV-40 permission validation](../spike/rune-cef/bv40-permissions-validation.json); the replay verifier hash is recorded separately from the packaged verifier hash. BV-39 fixture tests (9), BV-40 native tests (12 XCTest and 15 Swift Testing), and the two replay logs/results are hash-recorded there. Scope is prototype-only Block/Dismiss: no grants, no production Vendor change, and no complete SEC-01 or 75-case pass. Focused final-source regressions also pass: BV-43 local-close Stay and global-quit Stay preserve the draft and restore tab controls, followed by real new-tab/close and peer typing; BV-44 windows-off tabs-on preserves drafts and completes a deferred permission through Dismiss; BV-45 original two-pane mode completes Block while the peer keeps editing. Each ends with clean shutdown. Four negative controls reject an uncompleted callback, unexpected location success, wrong-document result and duplicate result. Summaries use only the last runtime session in each cumulative raw log. The restored window/tab package matches the original compiled sources, native library and signed executable; only the corrected runtime verifier hash differs. Candidate/helpers and the fixture server are stopped; the user’s caffeine process is untouched. Broader lifecycle, SEC-01, AX/VoiceOver and full browser gates remain open.
+* BV-14/BV-28: bounded opt-in retained-tabs acceptance passed. Three sequential tabs owned six stable browser IDs; four initial pane drafts survived switches. A background alert remained passive while the selected peer retained focus and accepted typing; returning to the paused tab restored its AX subtree before Review. The correct second-tab browser handled Basic authentication. Scoped Stay preserved the tab; Leave closed only the requested tab with predecessor fallback. Last-tab close and queued Cmd-Q Stay/Leave paths shut down cleanly; original two-pane mode passed again. Evidence: `../evidence/bv28-tabs-validation.json`. BV-23/BV-24 used source fingerprint `d08db89a…`; BV-26/BV-27 used final fingerprint `7c614f7c…`, so these component passes are not attributed to one binary. The isolated tab-enabled manifest was restored to the BV-26 candidate. Seventeen native and five provenance tests passed. Three tabs were exercised live. Model tests cover the eight-live-tab limit; the UI at that limit and broader tab features remain unvalidated.
+* BV-16C/D: bounded CEF 150 geolocation evidence passes in two strict replays. The decision run recorded five real native requests, Block/Dismiss decisions, separate matching page error results without retries, and retained peer focus/selection/typing for background-window and background-tab requests. A fresh-context lifecycle run covered explicit navigation, reload, Stop, close, unsolicited native dismissal, and quit with an open sheet; host-retained and final runtime/browser audits were clean. A prior repeated-request attempt is retained as a failure because Chromium refused retries without a new native callback. The exact BV-40 startup manifest is embedded with its raw-file hash in [BV-40 permission validation](../../evidence/bv40-permissions-validation.json); the replay verifier hash is recorded separately from the packaged verifier hash. BV-39 fixture tests (9), BV-40 native tests (12 XCTest and 15 Swift Testing), and the two replay logs/results are hash-recorded there. Scope is prototype-only Block/Dismiss: no grants, no production Vendor change, and no complete SEC-01 or 75-case pass. Focused final-source regressions also pass: BV-43 local-close Stay and global-quit Stay preserve the draft and restore tab controls, followed by real new-tab/close and peer typing; BV-44 windows-off tabs-on preserves drafts and completes a deferred permission through Dismiss; BV-45 original two-pane mode completes Block while the peer keeps editing. Each ends with clean shutdown. Four negative controls reject an uncompleted callback, unexpected location success, wrong-document result and duplicate result. Summaries use only the last runtime session in each cumulative raw log. The restored window/tab package matches the original compiled sources, native library and signed executable; only the corrected runtime verifier hash differs. Candidate/helpers and the fixture server are stopped; the user’s caffeine process is untouched. Broader lifecycle, SEC-01, AX/VoiceOver and full browser gates remain open.
 
 Remaining work continues through broader tab/window workflows, file/auth/permission
 surfaces and the rest of the checklist. This batch does not close those cases.
@@ -668,7 +668,7 @@ existing permission stores and unrelated dirty work remain outside these edits.
 Parent alone refreshes/builds the stopped candidate. One integrated review and
 focused recheck of concrete failures; no repeated broad research or audits.
 
-**Execution result — BV-54:** [consolidated media evidence](../spike/rune-cef/bv54-media-validation.json)
+**Execution result — BV-54:** [consolidated media evidence](../../evidence/bv54-media-validation.json)
 records 32 native tests (17 XCTest counted once, 15 Swift Testing), 11 fixture
 tests, five provenance tests and eight rejecting verifier controls. BV-48 has
 eight native decisions: camera/microphone/combined Allow once with exact live
@@ -713,7 +713,7 @@ passes; the migration gate is still **validation incomplete**.
 ## BV-18 — bounded frame lifecycle complete; full capture acceptance open
 
 The user explicitly approved the pending physical-media tests with “Yes you may
-do anything you need to”. [BV-55 evidence](../spike/rune-cef/bv55-platform-media-validation.json)
+do anything you need to”. [BV-55 evidence](../../evidence/bv55-platform-media-validation.json)
 verifies non-fake camera Allow, page Stop, fresh
 Review and Block. Microphone and combined requests stalled before a Host receipt;
 the AudioService main thread remained in synchronous CoreAudio/HAL IPC in two
@@ -742,7 +742,7 @@ store or production Vendor change. Snapshot compiled/runtime inputs is at
 The full browser and migration gates remain open. Build only with the app stopped;
 restore the explicit synthetic configuration after physical checks.
 
-**Observed result — [BV-56](../spike/rune-cef/bv56-frame-media-validation.json):**
+**Observed result — [BV-56](../../evidence/bv56-frame-media-validation.json):**
 33 native tests pass (18 XCTest counted once plus 15 Swift Testing), with 18
 fixture/provenance tests (13 fixture, five provenance) and five rejecting evidence
 controls. The first native attempt
@@ -860,7 +860,7 @@ That diagnostic boundary was superseded by the user's subsequent “Fix it”
 instruction; BV-20 below proceeds with recovery. This was an availability
 constraint, not a renewed request for the already approved browser media tests.
 
-**Record:** [BV-57/BV-58 comparison and native reproduction](../spike/rune-cef/bv57-audio-host-comparison.json).
+**Record:** [BV-57/BV-58 comparison and native reproduction](../../evidence/bv57-audio-host-comparison.json).
 BV-19A/B are complete. BV-19C completed both host runs and minimized the failure
 to standalone AUHAL configuration; it has not established a repair. Four isolated
 negative controls reject altered event payloads, an omitted relevant source
@@ -897,7 +897,7 @@ acceptance or the full browser gate.
 **Cleanup/evidence:** owned probe processes stopped; Activity Monitor and the main
 System Settings process exited; the settings agent remains. User caffeinate is
 untouched. Prototype package/provenance are unchanged. Record:
-[BV-59 recovery attempts](../spike/rune-cef/bv59-audio-recovery.json).
+[BV-59 recovery attempts](../../evidence/bv59-audio-recovery.json).
 
 ## BV-21 — download edge cases while audio recovery is deferred
 
@@ -953,7 +953,7 @@ verification passed. This supports part of FILE-01; a 2 MiB fixture does not
 establish large-file stress behavior. Cancel/pause/retry, partial-transfer
 recovery, reveal/open, user-selected destinations and baseline comparisons remain
 open. No commit/push or production dependency change was made. Record:
-[BV-60 download validation](../spike/rune-cef/bv60-downloads-validation.json).
+[BV-60 download validation](../../evidence/bv60-downloads-validation.json).
 
 ## BV-22 — microphone access reported; bounded media recovery verified
 
@@ -999,7 +999,7 @@ cover OS denial/revocation, remembered grants, persistent profiles and additiona
 devices. The generic checker deliberately leaves full hardware/media gates false;
 the parent accepts only these bounded non-synthetic stream creation/Stop sequences.
 The 75-case gate remains open. Record:
-[BV-61 media recovery](../spike/rune-cef/bv61-media-recovery.json).
+[BV-61 media recovery](../../evidence/bv61-media-recovery.json).
 
 ## BV-23 — finish frame capture and advance independent browser gates
 
@@ -1046,7 +1046,7 @@ untouched, the full run passed without weakening any check. Foreground/key-owner
 preconditions were explicitly verified. Both windows quit with zero audits and
 no remaining owned helpers. Snapshot source and per-run manifest identify the
 pre-integration `0ace9bd…` candidate. Record:
-[BV-62 frame acceptance](../spike/rune-cef/bv62-frame-media-validation.json).
+[BV-62 frame acceptance](../../evidence/bv62-frame-media-validation.json).
 
 **Gate inventory:** the worker mapped all 75 checklist IDs (five setup and 70
 functional cases), conservatively retaining Partial/Not run where whole-case
@@ -1066,11 +1066,11 @@ claim an exact number of interrupted payload bytes. Five repeated before-downloa
 policy callbacks on the interrupted item retain the same owner/tab/pane/browser/
 download identity and destination between its single start and finish. The
 initial failed retry diagnostic (seven starts, two finishes) is retained and
-superseded by the deduplicated final run. The [BV-63 lifecycle result](../spike/rune-cef/bv63-download-lifecycle-validation.json)
+superseded by the deduplicated final run. The [BV-63 lifecycle result](../../evidence/bv63-download-lifecycle-validation.json)
 binds the run to source fingerprint `a6da8a…` and records the 41 native, 21
 fixture, 13 checker and five provenance checks (80 total), with log hashes.
 The exact BV-63 source/runtime snapshot is archived in
-`spike/rune-cef/.cache/bv63-source-snapshot`; later Find-control work is a
+`../evidence/.cache/bv63-source-snapshot`; later Find-control work is a
 separate candidate and is not folded into this evidence. The full 75-case matrix
 remains open.
 
@@ -1103,7 +1103,7 @@ re-clicking it. Cmd-F repeat, Cmd-L, pane switch, tab switch, same-URL reload an
 returning to the prior tab retained the correct target and drafts. Four native
 focus receipts all report the expected browser as first responder, and all
 four browser IDs drained before zero-runtime quit. The strict log and separate
-manual observations are in [BV-64 Find validation](../spike/rune-cef/bv64-find-validation.json).
+manual observations are in [BV-64 Find validation](../../evidence/bv64-find-validation.json).
 
 One interaction remains incomplete: batched AX Next/Close after a pane switch
 produced no observable action or native request, although a trusted pointer
@@ -1129,7 +1129,7 @@ Cancel returned to the PDF and retained the peer draft. The recorded native
 session independently confirms the trusted inline link, one completed download,
 matching browser/download identity, the exact saved-file bytes, and a clean
 zero-browser quit. Manual desktop observations and native log assertions are
-kept separate in [BV-66 evidence](../spike/rune-cef/bv66-pdf-validation.json).
+kept separate in [BV-66 evidence](../../evidence/bv66-pdf-validation.json).
 
 This local HTTP result is a bounded subset, not full WEB-04 or FILE-05. A
 separate HTTPS run in the final Find candidate opened the W3C dummy PDF in the
