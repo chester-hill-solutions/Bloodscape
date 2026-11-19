@@ -58,6 +58,7 @@ pub(super) fn live(state: &State) -> BTreeMap<String, LiveTab> {
         return BTreeMap::new();
     };
     state
+        .ui
         .browsers
         .iter()
         .filter_map(|(item, id)| {
@@ -100,7 +101,7 @@ pub(super) fn poll(state: &mut State) -> bool {
             .timeouts
             .keys()
             .filter(|item| {
-                let snapshot = state.browsers.get(*item).and_then(|id| {
+                let snapshot = state.ui.browsers.get(*item).and_then(|id| {
                     slot.as_ref()
                         .and_then(|runtime| runtime.browser_state(*id).ok())
                 });
@@ -124,7 +125,7 @@ pub(super) fn poll(state: &mut State) -> bool {
         let live = live(state);
         endpoint.poll(&ReadContext {
             document: &state.document,
-            active_window: &state.window,
+            active_window: &state.ui.window,
             live: &live,
         });
     }
@@ -178,7 +179,7 @@ pub(super) fn resume(state: &mut State) {
         return;
     };
     if let Err(error) = configure(state, &support, mode) {
-        state.notice = format!("Could not resume the agent: {error}");
+        state.ui.notice = format!("Could not resume the agent: {error}");
     }
 }
 

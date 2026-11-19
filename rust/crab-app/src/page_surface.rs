@@ -24,9 +24,9 @@ pub(super) fn pane_slot(item: SidebarItemID, active: bool) -> El {
                 width: rect[2] as f64,
                 height: rect[3] as f64,
             };
-            state.pane_rects.insert(item.clone(), frame);
+            state.ui.pane_rects.insert(item.clone(), frame);
             if active {
-                state.viewport = frame;
+                state.ui.viewport = frame;
             }
             resize_all(state);
         })
@@ -38,8 +38,8 @@ fn resize_all(state: &State) {
     let Some(runtime) = slot.as_mut() else {
         return;
     };
-    for (item, id) in &state.browsers {
-        if let Some(frame) = state.pane_rects.get(item) {
+    for (item, id) in &state.ui.browsers {
+        if let Some(frame) = state.ui.pane_rects.get(item) {
             let _ = runtime.resize(*id, *frame);
         }
     }
@@ -61,7 +61,7 @@ pub(super) fn park(state: &State) {
         width: 1.0,
         height: 1.0,
     };
-    for id in state.browsers.values() {
+    for id in state.ui.browsers.values() {
         let _ = runtime.resize(*id, parked);
     }
 }

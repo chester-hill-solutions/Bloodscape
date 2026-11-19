@@ -44,15 +44,16 @@ fn kind_label(kind: &PageDialogKind) -> &'static str {
 }
 
 pub(super) fn refresh(state: &mut State, pending: Vec<PendingPageDialog>, tx: &mut Tx) -> bool {
-    let changed = state.pending_dialogs != pending;
-    state.pending_dialogs = pending;
+    let changed = state.ui.pending_dialogs != pending;
+    state.ui.pending_dialogs = pending;
     if state
+        .ui
         .review
         .as_ref()
-        .is_some_and(|review| !state.pending_dialogs.iter().any(|p| p.id == review.id))
+        .is_some_and(|review| !state.ui.pending_dialogs.iter().any(|p| p.id == review.id))
     {
         finish_review(state, tx);
-        state.notice = "Page request ended".into();
+        state.ui.notice = "Page request ended".into();
         return true;
     }
     changed
@@ -62,12 +63,19 @@ fn begin_review(state: &mut State, id: PendingDialogId, tx: &mut Tx) {
     if auth_flows::review_open(state) || native_flows::review_open(state) {
         return;
     }
-    let Some(pending) = state.pending_dialogs.iter().find(|p| p.id == id).cloned() else {
+    let Some(pending) = state
+        .ui
+        .pending_dialogs
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+    else {
         return;
     };
-    let return_focus = state.last_chrome_edit;
+    let return_focus = state.ui.last_chrome_edit;
     if state.active_browser() != Some(pending.browser_id) {
         let item = state
+            .ui
             .browsers
             .iter()
             .find_map(|(item, browser)| (*browser == pending.browser_id).then(|| item.clone()));
@@ -75,37 +83,38 @@ fn begin_review(state: &mut State, id: PendingDialogId, tx: &mut Tx) {
             // Explicit Review may select a queued request in a concealed profile.
             if profiles::enabled(state) {
                 if let Err(error) = profiles::select_for_review(state, &item, tx) {
-                    state.notice = error;
+                    state.ui.notice = error;
                     return;
                 }
             }
             if let Err(error) = state
                 .document
-                .select_item(&state.window, &state.space, &item)
+                .select_item(&state.ui.window, &state.ui.space, &item)
             {
-                state.notice = error.to_string();
+                state.ui.notice = error.to_string();
                 return;
             }
             state.sync_browsers();
         }
     }
-    state.review = Some(Review { id, return_focus });
+    state.ui.review = Some(Review { id, return_focus });
     state
+        .ui
         .dialog_prompt
         .replace_text(&pending.default_prompt_text);
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.dialog_prompt.focused = matches!(pending.kind, PageDialogKind::Prompt);
-    state.chrome_focused = true;
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.dialog_prompt.focused = matches!(pending.kind, PageDialogKind::Prompt);
+    state.ui.chrome_focused = true;
     // Review is an explicit request to work with this window. Reveal and
     // activate it before coordinating Rune/AppKit focus; arrival never does so.
-    if let Some(window) = state.shell.borrow().as_ref() {
+    if let Some(window) = state.ui.shell.borrow().as_ref() {
         window.open();
     }
     if let Some(runtime) = state.engine.borrow_mut().as_mut() {
         // A global close may have reached a formerly hidden tab. Review shows
         // exactly that page while keeping every other native view concealed.
-        for browser in state.browsers.values() {
+        for browser in state.ui.browsers.values() {
             let _ = runtime.set_visible(*browser, *browser == pending.browser_id);
         }
         let _ = runtime.focus(pending.browser_id, false);
@@ -121,16 +130,16 @@ fn begin_review(state: &mut State, id: PendingDialogId, tx: &mut Tx) {
 }
 
 fn finish_review(state: &mut State, tx: &mut Tx) {
-    let Some(review) = state.review.take() else {
+    let Some(review) = state.ui.review.take() else {
         return;
     };
-    state.dialog_prompt.focused = false;
+    state.ui.dialog_prompt.focused = false;
     match review.return_focus {
         ReturnFocus::Draft | ReturnFocus::Address => {
             let draft = matches!(review.return_focus, ReturnFocus::Draft);
-            state.draft.focused = draft;
-            state.address.focused = !draft;
-            state.chrome_focused = true;
+            state.ui.draft.focused = draft;
+            state.ui.address.focused = !draft;
+            state.ui.chrome_focused = true;
             if let (Some(browser), Some(runtime)) =
                 (state.active_browser(), state.engine.borrow_mut().as_mut())
             {
@@ -139,7 +148,7 @@ fn finish_review(state: &mut State, tx: &mut Tx) {
             tx.focus(if draft { "rust-draft" } else { "rust-address" }, true);
         }
         ReturnFocus::Page => {
-            state.chrome_focused = false;
+            state.ui.chrome_focused = false;
             tx.blur();
             if let (Some(browser), Some(runtime)) =
                 (state.active_browser(), state.engine.borrow_mut().as_mut())
@@ -152,10 +161,16 @@ fn finish_review(state: &mut State, tx: &mut Tx) {
 
 fn resolve(state: &mut State, id: PendingDialogId, decision: PageDialogDecision, tx: &mut Tx) {
     // A detached/stale AX control cannot answer a newer request.
-    if state.review.as_ref().map(|r| r.id) != Some(id) {
+    if state.ui.review.as_ref().map(|r| r.id) != Some(id) {
         return;
     }
-    let Some(pending) = state.pending_dialogs.iter().find(|p| p.id == id).cloned() else {
+    let Some(pending) = state
+        .ui
+        .pending_dialogs
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+    else {
         return;
     };
     let stayed = matches!(decision, PageDialogDecision::Stay);
@@ -167,32 +182,32 @@ fn resolve(state: &mut State, id: PendingDialogId, decision: PageDialogDecision,
     match result {
         Some(Ok(())) => {
             if stayed {
-                if let Some(item) = state.browsers.iter().find_map(|(item, browser)| {
+                if let Some(item) = state.ui.browsers.iter().find_map(|(item, browser)| {
                     (*browser == pending.browser_id).then(|| item.clone())
                 }) {
-                    state.close_flow.cancel(&item);
+                    state.ui.close_flow.cancel(&item);
                 }
-                state.notice = "Stayed on page · close cancelled".into();
-                if let Some(window) = state.shell.borrow().as_ref() {
+                state.ui.notice = "Stayed on page · close cancelled".into();
+                if let Some(window) = state.ui.shell.borrow().as_ref() {
                     window.show();
                 }
             } else {
-                state.notice.clear();
+                state.ui.notice.clear();
             }
-            state.pending_dialogs.retain(|p| p.id != id);
+            state.ui.pending_dialogs.retain(|p| p.id != id);
             finish_review(state, tx);
         }
-        Some(Err(error)) => state.notice = error.to_string(),
-        None => state.notice = "Browser unavailable".into(),
+        Some(Err(error)) => state.ui.notice = error.to_string(),
+        None => state.ui.notice = "Browser unavailable".into(),
     }
     tx.wake_after(Duration::from_millis(1));
 }
 
 pub(super) fn escape(state: &mut State, tx: &mut Tx) -> bool {
-    let Some(id) = state.review.as_ref().map(|r| r.id) else {
+    let Some(id) = state.ui.review.as_ref().map(|r| r.id) else {
         return false;
     };
-    let Some(pending) = state.pending_dialogs.iter().find(|p| p.id == id) else {
+    let Some(pending) = state.ui.pending_dialogs.iter().find(|p| p.id == id) else {
         return false;
     };
     let decision = match pending.kind {
@@ -207,15 +222,17 @@ pub(super) fn escape(state: &mut State, tx: &mut Tx) -> bool {
 pub(super) fn panel(state: &State) -> El {
     let p = harbour::palette();
     let pending = state
+        .ui
         .review
         .as_ref()
-        .and_then(|review| state.pending_dialogs.iter().find(|d| d.id == review.id));
+        .and_then(|review| state.ui.pending_dialogs.iter().find(|d| d.id == review.id));
     let Some(pending) = pending else {
         let candidate = state
+            .ui
             .pending_dialogs
             .iter()
             .find(|d| Some(d.browser_id) == state.active_browser())
-            .or(state.pending_dialogs.first());
+            .or(state.ui.pending_dialogs.first());
         let Some(candidate) = candidate else {
             return el().h(0.0);
         };
@@ -228,7 +245,7 @@ pub(super) fn panel(state: &State) -> El {
             .child(
                 text(format!(
                     "Page response needed ({})",
-                    state.pending_dialogs.len()
+                    state.ui.pending_dialogs.len()
                 ))
                 .role("status")
                 .wrap()
@@ -282,7 +299,7 @@ pub(super) fn panel(state: &State) -> El {
         PageDialogKind::Prompt => {
             panel = panel
                 .child(
-                    text_input(&state.dialog_prompt, type_::BODY)
+                    text_input(&state.ui.dialog_prompt, type_::BODY)
                         .key(control_key(id, "text"))
                         .label("Page response text")
                         .single_line()
@@ -290,12 +307,12 @@ pub(super) fn panel(state: &State) -> El {
                         .h(44.0)
                         .padding(8.0)
                         .fill(p.control)
-                        .on_edit(|s: &mut State| &mut s.dialog_prompt)
+                        .on_edit(|s: &mut State| &mut s.ui.dialog_prompt)
                         .on_submit(move |s: &mut State, tx| {
                             resolve(
                                 s,
                                 id,
-                                PageDialogDecision::SubmitPrompt(s.dialog_prompt.text.clone()),
+                                PageDialogDecision::SubmitPrompt(s.ui.dialog_prompt.text.clone()),
                                 tx,
                             )
                         })
@@ -310,7 +327,7 @@ pub(super) fn panel(state: &State) -> El {
                         resolve(
                             s,
                             id,
-                            PageDialogDecision::SubmitPrompt(s.dialog_prompt.text.clone()),
+                            PageDialogDecision::SubmitPrompt(s.ui.dialog_prompt.text.clone()),
                             tx,
                         )
                     },
@@ -347,19 +364,19 @@ mod tests {
             "about:blank".into(),
         );
         let current = PendingDialogId(2);
-        state.review = Some(Review {
+        state.ui.review = Some(Review {
             id: current,
             return_focus: ReturnFocus::Draft,
         });
-        state.notice = "untouched".into();
+        state.ui.notice = "untouched".into();
         resolve(
             &mut state,
             PendingDialogId(1),
             PageDialogDecision::Leave,
             &mut Tx::default(),
         );
-        assert_eq!(state.review.as_ref().unwrap().id, current);
-        assert_eq!(state.notice, "untouched");
+        assert_eq!(state.ui.review.as_ref().unwrap().id, current);
+        assert_eq!(state.ui.notice, "untouched");
         assert_ne!(
             control_key(current, "leave"),
             control_key(PendingDialogId(1), "leave")

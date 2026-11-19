@@ -88,8 +88,8 @@ pub(super) fn configure(state: &mut State) -> Result<(), String> {
         Some(state.initial_url.clone()),
     );
     state.document = document;
-    state.window = WindowID::new(WINDOW_ID);
-    state.space = SpaceID::new(DEFAULT_SPACE_ID);
+    state.ui.window = WindowID::new(WINDOW_ID);
+    state.ui.space = SpaceID::new(DEFAULT_SPACE_ID);
     state.profile_ui.enabled = true;
     state.profile_ui.switcher = Switcher::default();
     validate_product_document(state, &state.document)
@@ -128,7 +128,7 @@ pub(super) fn is_private_active(state: &State) -> bool {
         .profile_ui
         .private_space_id
         .as_ref()
-        .is_some_and(|space| &state.space == space)
+        .is_some_and(|space| &state.ui.space == space)
 }
 
 pub(super) fn is_agent_active(state: &State) -> bool {
@@ -136,7 +136,7 @@ pub(super) fn is_agent_active(state: &State) -> bool {
         .profile_ui
         .agent_space_id
         .as_ref()
-        .is_some_and(|space| &state.space == space)
+        .is_some_and(|space| &state.ui.space == space)
 }
 
 /// A live document must keep one profile per space, at least one person
@@ -250,7 +250,7 @@ fn adopt_private_space(
 ) -> Result<(), String> {
     let profile_id = document
         .workspace()
-        .window(&state.window)
+        .window(&state.ui.window)
         .and_then(|window| window.space(&space))
         .map(|space| space.profile_id.as_str().to_owned())
         .ok_or_else(|| "The private space is missing from the window".to_owned())?;
@@ -471,7 +471,7 @@ pub(super) fn spec_for_item(state: &State, item: &SidebarItemID) -> Result<Profi
 
 fn current_profile(state: &State) -> Option<Profile> {
     let workspace = state.document.workspace();
-    let space = workspace.window(&state.window)?.space(&state.space)?;
+    let space = workspace.window(&state.ui.window)?.space(&state.ui.space)?;
     state
         .document
         .profiles()
@@ -488,7 +488,7 @@ pub(super) fn select_for_review(
     tx: &mut Tx,
 ) -> Result<(), String> {
     if !enabled(state)
-        || state.review.is_some()
+        || state.ui.review.is_some()
         || native_flows::review_open(state)
         || auth_flows::review_open(state)
     {
@@ -498,7 +498,7 @@ pub(super) fn select_for_review(
     let (window, space) = workspace
         .item_location(item)
         .ok_or_else(|| "Requested tab is no longer in the workspace".to_owned())?;
-    if window != &state.window {
+    if window != &state.ui.window {
         return Err("Requested tab belongs to another window".into());
     }
     select_profile_space_internal(state, space.clone(), tx, true)
@@ -521,20 +521,20 @@ fn select_profile_space_internal(
     allow_window_close: bool,
 ) -> Result<(), String> {
     if !enabled(state)
-        || state.review.is_some()
-        || state.find.open
+        || state.ui.review.is_some()
+        || state.ui.find.open
         || native_flows::review_open(state)
         || auth_flows::review_open(state)
-        || (!allow_window_close && state.close_flow.window_closing())
+        || (!allow_window_close && state.ui.close_flow.window_closing())
     {
         return Err("Profile selection is unavailable right now".into());
     }
-    if state.space == space_id {
+    if state.ui.space == space_id {
         return Ok(());
     }
     tab_menu::settle(state, tx);
     omnibox::dismiss(state, tx);
-    let Some(window) = state.document.workspace().window(&state.window) else {
+    let Some(window) = state.document.workspace().window(&state.ui.window) else {
         return Err("Profile window is missing".into());
     };
     if !window.spaces.iter().any(|space| space.id == space_id) {
@@ -544,19 +544,19 @@ fn select_profile_space_internal(
     state
         .profile_ui
         .drafts
-        .insert(state.space.clone(), state.draft.text.clone());
-    if let Err(error) = state.document.select_space(&state.window, &space_id) {
+        .insert(state.ui.space.clone(), state.ui.draft.text.clone());
+    if let Err(error) = state.document.select_space(&state.ui.window, &space_id) {
         return Err(error.to_string());
     }
-    state.space = space_id.clone();
+    state.ui.space = space_id.clone();
     native_flows::profile_changed(state);
     auth_flows::profile_changed(state);
     if !allow_window_close {
-        state.pending_dialogs.clear();
+        state.ui.pending_dialogs.clear();
     }
     let next_url = state
         .document
-        .current_url(&state.window)
+        .current_url(&state.ui.window)
         .unwrap_or("about:blank")
         .to_owned();
     let next_draft = state
@@ -566,12 +566,12 @@ fn select_profile_space_internal(
         .cloned()
         .unwrap_or_default();
     clear_address_validation_error(state);
-    state.address.replace_text(next_url);
-    state.draft.replace_text(next_draft);
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.dialog_prompt.focused = false;
-    state.chrome_focused = false;
+    state.ui.address.replace_text(next_url);
+    state.ui.draft.replace_text(next_draft);
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.dialog_prompt.focused = false;
+    state.ui.chrome_focused = false;
     if !allow_window_close {
         state.sync_browsers();
     }
@@ -580,9 +580,9 @@ fn select_profile_space_internal(
 }
 
 fn switcher_blocked(state: &State) -> bool {
-    state.close_flow.window_closing()
-        || state.review.is_some()
-        || state.find.open
+    state.ui.close_flow.window_closing()
+        || state.ui.review.is_some()
+        || state.ui.find.open
         || native_flows::review_open(state)
         || auth_flows::review_open(state)
 }
@@ -606,9 +606,9 @@ pub(super) fn open_switcher(state: &mut State, tx: &mut Tx) {
     switcher.name.focused = true;
     switcher.deferred_focus = Some(FocusField::NewName);
     switcher.defer_focus_once = true;
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.chrome_focused = true;
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.chrome_focused = true;
     if let (Some(browser), Some(runtime)) =
         (state.active_browser(), state.engine.borrow_mut().as_mut())
     {
@@ -628,7 +628,7 @@ pub(super) fn close_switcher(state: &mut State, tx: &mut Tx) {
     switcher.deferred_focus = None;
     switcher.defer_focus_once = false;
     switcher.error = None;
-    state.chrome_focused = false;
+    state.ui.chrome_focused = false;
     if let Some(browser) = state.active_browser() {
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
             let _ = runtime.focus(browser, true);
@@ -680,7 +680,7 @@ pub(super) fn add_profile(state: &mut State, name: &str, _tx: &mut Tx) -> Result
     state
         .document
         .open_profile(
-            &state.window,
+            &state.ui.window,
             profile,
             space.clone(),
             pane,
@@ -691,8 +691,8 @@ pub(super) fn add_profile(state: &mut State, name: &str, _tx: &mut Tx) -> Result
             true,
         )
         .map_err(|error| selection_error_copy(&error, &name))?;
-    state.space = space;
-    state.notice = format!("Created profile {name}");
+    state.ui.space = space;
+    state.ui.notice = format!("Created profile {name}");
     state.sync_browsers();
     Ok(())
 }
@@ -715,7 +715,7 @@ fn switch_to_profile(state: &mut State, profile_id: &EngineProfileID, tx: &mut T
     };
     if let Some(space) = state
         .document
-        .first_space_for_profile(&state.window, &profile.id)
+        .first_space_for_profile(&state.ui.window, &profile.id)
     {
         let _ = select_profile_space_internal(state, space, tx, false);
     } else {
@@ -724,7 +724,7 @@ fn switch_to_profile(state: &mut State, profile_id: &EngineProfileID, tx: &mut T
         }
     }
     close_switcher(state, tx);
-    state.notice = format!("Switched to {}", profile.name);
+    state.ui.notice = format!("Switched to {}", profile.name);
 }
 
 fn open_space_for(state: &mut State, profile: &Profile) -> Option<SpaceID> {
@@ -732,7 +732,7 @@ fn open_space_for(state: &mut State, profile: &Profile) -> Option<SpaceID> {
     let (pane, item) = next_tab_ids(state)?;
     let space = SpaceID::new(format!("sp_{token}"));
     match state.document.open_space_for_profile(
-        &state.window,
+        &state.ui.window,
         &profile.id,
         space.clone(),
         pane,
@@ -759,7 +759,7 @@ fn rename_current_profile(state: &mut State) -> bool {
     match state.document.rename_profile(&profile.id, &name) {
         Ok(()) => {
             state.profile_ui.switcher.error = None;
-            state.notice = format!("Renamed profile to {name}");
+            state.ui.notice = format!("Renamed profile to {name}");
             true
         }
         Err(error) => {
@@ -777,7 +777,7 @@ pub(super) fn open_private_space(state: &mut State, tx: &mut Tx) {
     }
     if let Some(space) = state.profile_ui.private_space_id.clone() {
         let _ = select_profile_space_internal(state, space, tx, false);
-        state.notice = "Private space — history and tabs are not saved".into();
+        state.ui.notice = "Private space — history and tabs are not saved".into();
         close_switcher(state, tx);
         return;
     }
@@ -788,7 +788,7 @@ pub(super) fn open_private_space(state: &mut State, tx: &mut Tx) {
             state.document = document;
             if let Some(space) = state.profile_ui.private_space_id.clone() {
                 let _ = select_profile_space_internal(state, space, tx, false);
-                state.notice = "Private space — history and tabs are not saved".into();
+                state.ui.notice = "Private space — history and tabs are not saved".into();
             }
             close_switcher(state, tx);
         }
@@ -861,13 +861,14 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
     }
     let mut browsers = Vec::new();
     for item in &removed_items {
-        if let Some(browser) = state.browsers.remove(item) {
-            state.observed_titles.remove(item);
+        if let Some(browser) = state.ui.browsers.remove(item) {
+            state.ui.observed_titles.remove(item);
             browsers.push(browser);
         }
     }
     if !browsers.is_empty() {
         state
+            .ui
             .pending_dialogs
             .retain(|request| !browsers.contains(&request.browser_id));
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
@@ -876,7 +877,7 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
             }
         }
     }
-    let old_space = state.space.clone();
+    let old_space = state.ui.space.clone();
     let removed_spaces = match state.document.delete_profile(&profile.id) {
         Ok(spaces) => spaces,
         Err(error) => {
@@ -909,7 +910,7 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
         if let Some(next) = next {
             let space = state
                 .document
-                .first_space_for_profile(&state.window, &next.id)
+                .first_space_for_profile(&state.ui.window, &next.id)
                 .or_else(|| open_space_for(state, &next));
             if let Some(space) = space {
                 let _ = select_profile_space_internal(state, space, tx, false);
@@ -925,7 +926,7 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
     }
     state.profile_ui.switcher.confirm_delete = None;
     close_switcher(state, tx);
-    state.notice = format!("Deleted profile {}", profile.name);
+    state.ui.notice = format!("Deleted profile {}", profile.name);
     state.sync_browsers();
     true
 }
@@ -933,7 +934,7 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
 /// Switcher keys travel through the same global handler as every other chrome
 /// surface. Escape closes; the chords match the shipped menu where one exists.
 pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if !enabled(state) || state.close_flow.window_closing() {
+    if !enabled(state) || state.ui.close_flow.window_closing() {
         return false;
     }
     let composing = state.profile_ui.switcher.name.is_composing()
@@ -1267,6 +1268,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
         }
     }
     let mut requests = state
+        .ui
         .pending_dialogs
         .iter()
         .map(|request| request.browser_id)
@@ -1290,6 +1292,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     requests.extend(permission_requests);
     requests.extend(
         state
+            .ui
             .browsers
             .values()
             .copied()
@@ -1303,6 +1306,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     };
     for browser in requests {
         let Some((item, _)) = state
+            .ui
             .browsers
             .iter()
             .find(|(_, candidate)| **candidate == browser)
@@ -1366,7 +1370,7 @@ mod tests_support {
         let profile = state.document.profiles().unwrap().remove(0);
         assert!(profile.storage_id.starts_with("st-"));
         assert_eq!(
-            spec_for_space(&state, &state.space).unwrap().id.as_str(),
+            spec_for_space(&state, &state.ui.space).unwrap().id.as_str(),
             profile.id.as_str()
         );
     }
@@ -1426,13 +1430,13 @@ mod tests_support {
         assert!(current.storage_id.starts_with("st-"));
         let profile_space = state
             .document
-            .first_space_for_profile(&state.window, &current.id)
+            .first_space_for_profile(&state.ui.window, &current.id)
             .unwrap();
-        assert_eq!(state.space, profile_space);
+        assert_eq!(state.ui.space, profile_space);
         assert_eq!(
             state
                 .document
-                .tabs(&state.window, &profile_space)
+                .tabs(&state.ui.window, &profile_space)
                 .unwrap()
                 .len(),
             1
@@ -1474,13 +1478,13 @@ mod tests_support {
         open_switcher(&mut state, &mut Tx::default());
         state.profile_ui.switcher.name.replace_text("Work");
         assert!(create_profile(&mut state, &mut Tx::default()));
-        state.draft.replace_text("work draft");
-        let work_space = state.space.clone();
+        state.ui.draft.replace_text("work draft");
+        let work_space = state.ui.space.clone();
         switch_to(&mut state, DEFAULT_PROFILE_NAME);
-        assert_eq!(state.draft.text, "");
-        assert_ne!(state.space, work_space);
+        assert_eq!(state.ui.draft.text, "");
+        assert_ne!(state.ui.space, work_space);
         switch_to(&mut state, "Work");
-        assert_eq!(state.draft.text, "work draft");
+        assert_eq!(state.ui.draft.text, "work draft");
         let workspace = state.document.workspace();
         let personal = workspace
             .windows
@@ -1516,10 +1520,13 @@ mod tests_support {
         let profile = state.document.profiles().unwrap().remove(0);
         let space = state
             .document
-            .first_space_for_profile(&state.window, &profile.id)
+            .first_space_for_profile(&state.ui.window, &profile.id)
             .unwrap();
-        assert_eq!(state.space, space);
-        assert_eq!(state.document.tabs(&state.window, &space).unwrap().len(), 1);
+        assert_eq!(state.ui.space, space);
+        assert_eq!(
+            state.document.tabs(&state.ui.window, &space).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -1535,9 +1542,9 @@ mod tests_support {
         let space = state
             .document
             .workspace()
-            .window(&state.window)
+            .window(&state.ui.window)
             .unwrap()
-            .space(&state.space)
+            .space(&state.ui.space)
             .unwrap();
         assert_eq!(space.title, "Home");
     }
@@ -1548,7 +1555,7 @@ mod tests_support {
         configure(&mut state).unwrap();
         open_private_space(&mut state, &mut Tx::default());
         let first = state.profile_ui.private_space_id.clone().unwrap();
-        assert_eq!(state.space, first);
+        assert_eq!(state.ui.space, first);
         assert!(is_private_active(&state));
         open_private_space(&mut state, &mut Tx::default());
         assert_eq!(state.profile_ui.private_space_id.as_ref().unwrap(), &first);
@@ -1598,7 +1605,7 @@ mod tests_support {
             original_private
         );
         assert_eq!(
-            startup.document.tabs(&startup.window, &fresh).unwrap()[0]
+            startup.document.tabs(&startup.ui.window, &fresh).unwrap()[0]
                 .url
                 .as_deref(),
             Some("about:blank")
@@ -1628,16 +1635,16 @@ mod tests_support {
         open_switcher(&mut state, &mut Tx::default());
         state.profile_ui.switcher.name.replace_text("Work");
         assert!(create_profile(&mut state, &mut Tx::default()));
-        let work = state.space.clone();
+        let work = state.ui.space.clone();
         let work_spec = spec_for_space(&state, &work).unwrap();
         assert_eq!(work_spec.storage, ProfileStorage::Persistent);
-        let item = state.document.tabs(&state.window, &work).unwrap()[0]
+        let item = state.document.tabs(&state.ui.window, &work).unwrap()[0]
             .id
             .clone();
         assert_eq!(spec_for_item(&state, &item).unwrap(), work_spec);
 
         switch_to(&mut state, DEFAULT_PROFILE_NAME);
-        assert_ne!(spec_for_space(&state, &state.space).unwrap(), work_spec);
+        assert_ne!(spec_for_space(&state, &state.ui.space).unwrap(), work_spec);
     }
 
     #[test]
@@ -1693,8 +1700,8 @@ mod delete_tests {
         configure(&mut state).unwrap();
         let mut tx = Tx::default();
         add_profile(&mut state, "Work", &mut tx).unwrap();
-        let work_space = state.space.clone();
-        state.draft.replace_text("work draft");
+        let work_space = state.ui.space.clone();
+        state.ui.draft.replace_text("work draft");
         state.profile_ui.switcher.confirm_delete =
             Some(current_profile(&state).unwrap().id.as_str().to_owned());
 
@@ -1703,10 +1710,10 @@ mod delete_tests {
         assert_eq!(workspace.profiles.len(), 1);
         assert_eq!(workspace.profiles[0]["name"], "Personal");
         assert!(workspace.windows[0].space(&work_space).is_none());
-        assert_eq!(state.space.as_str(), DEFAULT_SPACE_ID);
+        assert_eq!(state.ui.space.as_str(), DEFAULT_SPACE_ID);
         assert!(!state.profile_ui.drafts.contains_key(&work_space));
         assert!(state.profile_ui.switcher.confirm_delete.is_none());
-        assert!(state.notice.contains("Deleted profile Work"));
+        assert!(state.ui.notice.contains("Deleted profile Work"));
     }
 
     #[test]

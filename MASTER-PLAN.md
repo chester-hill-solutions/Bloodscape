@@ -50,16 +50,18 @@ Three tiers, and only the first is a schedule:
 
 ### R3 windows (W1–W4)
 
-Rune supports real multiple windows (`rune::window::open_window`, per-window state and
-views); the blocker is our `State`, which mixes app-level and window-level fields.
-Design and field audit: [`.plan/pane-workspace.md`](.plan/pane-workspace.md#windows-w0-design-2026-11-18).
+Rune supports real multiple windows, and gives each window its **own state value**
+(`WindowSpec::new`, `open_window`), so the app half has to be shareable while the window half
+stays per window. Design and field audit:
+[`.plan/pane-workspace.md`](.plan/pane-workspace.md#windows-w0-design-2026-11-18).
 
-- **W1 — state split.** Move the 41 window-level fields into a per-window `WindowUI`, keep
-  343 tests green. Mechanical but wide: do it in an editor that understands types, in a
-  session with no other goal.
-- **W2 — open a second window.** Create a `WindowID` in the document, open a Rune window
-  bound to a new `WindowUI`, make `sync_browsers` per window, and close the window when its
-  last tab goes.
+- **W1 — state split. Done 2026-11-19.** The 40 window-level fields live in `WindowUI`
+  (`rust/crab-app/src/main.rs`); every call site reads `state.ui.*`, so the two layers are
+  visible in the field path and Rust keeps field-level borrows. 343 tests, fmt, `-D warnings`
+  and a driven packaged run are green. Wide but type-driven: rustc's own spans did the edit.
+- **W2 — open a second window.** Share the app half and give each Rune window its own
+  `WindowUI`: a `WindowID` in the document, `sync_browsers` and the native slot per window,
+  and closing a window when its last tab goes.
 - **W3 — per-window chrome.** Address, omnibox, pane geometry and approval panels follow the
   window; dock "reopen" restores the last closed window.
 - **W4 — tabs between windows.** Reuse the placement reducer on tear-out.
@@ -90,7 +92,8 @@ Extend only when an observed gap justifies it; none of this displaces §3.
 
 ## 6. Next dispatch
 
-1. **R3 windows W1** — the state split, alone, with the test suite as the gate.
+1. **R3 windows W2** — share the app half, give each Rune window its own `WindowUI`, and
+   open a second window from the document.
 2. **R3 chat/Snip** only when the model and capture backends exist; never a composer that
    cannot send.
 3. **R9 S4** — approvals, downloads, history/bookmarks and recovery reading core state, so

@@ -207,7 +207,7 @@ opens another window with its own state, retained tree, focus and clocks, and a
 unique key; `WindowSpec::from_app` even supports child windows. The blocker is
 not Rune — it is our `State`.
 
-`State` today mixes two layers:
+`State` mixed two layers until W1:
 
 - **App-level** (one owner): the engine runtime (`Rc<RefCell<Option<CefRuntime>>>`),
   the workspace document and its file store, history/bookmarks/downloads writers,
@@ -219,23 +219,42 @@ not Rune — it is our `State`.
   `drag_tab`/`drop_preview`/`pane_menu`, `loading`/`page_error`,
   `observed_titles`/`recorded_visits`, `can_back`/`can_forward`.
 
-A second window cannot share one `State`: `state.window`/`state.space` are
+A second window cannot share one `State`: `state.ui.window`/`state.ui.space` are
 single fields, and the document is a plain owned `WorkspaceDocument`, so two
 window views would fight over one "current space" and diverge on writes.
 
+**Corrected 2026-11-19.** The sketch above assumed one `State` holding a
+`BTreeMap` of window UIs keyed by `Cx`'s window key. Rune does not work that way:
+`WindowSpec::new`/`open_window` build **a separate state value per window**
+(`AppSpec::init` is `FnOnce`; windows may even use different state types), and
+`Cx` carries no window key. So the split is two-sided: each window gets its own
+`State` with its own `WindowUI`, and the app half must be shareable. W1 below
+is what that changes in practice, and W2 is where the app half becomes `Rc`s.
+
 ### Slices
 
-- **W1 — state split.** Move the window-level fields into
-  `State { app: AppState, windows: BTreeMap<WindowKey, WindowUI> }` with the
-  single window bound at launch. Every call site that touches a window field
-  goes through `state.window_ui(&cx)` (Rune's `Cx` carries the window key, and
-  `open_window` keys specs by that key). No behaviour change; 344 tests must
-  stay green. This is the mechanical, multi-turn step.
+- **W1 — state split. Done 2026-11-19.** The window-level fields moved into
+  `struct WindowUI` in `rust/crab-app/src/main.rs`, held as `state.ui`; the app
+  half stayed flat on `State`. Every call site now reads `state.ui.address`
+  while app-level ones still read `state.document`, so the two layers are
+  visible in the field path, and Rust keeps field-level borrows
+  (`&state.ui.browsers` beside `&mut state.ui.observed_titles`), which a
+  `Deref`-to-window shortcut would have destroyed. 40 fields; 343 tests, fmt and
+  `-D warnings` green; a packaged run was driven unfocused through
+  `scripts/shell-control.py` (split, new tab, navigate, sidebar, equalize) with
+  the same notices as `main`.
+  The edit was type-driven, not textual: a script ran `cargo check
+  --message-format=json`, took rustc's own `E0609` spans for `` no field `x` on
+  type `&State` `` and inserted `.ui` at each field identifier, repeating until
+  no such diagnostic remained (1,116 accesses across 19 files). Nothing else
+  changed; the compiler proved every rewrite.
 - **W2 — open a second window.** "New window" creates a `WindowID` in the
-  document (the model already holds `windows: Vec<Window>`), opens a Rune window
-  bound to a new `WindowUI`, and `sync_browsers` becomes per-window (each
-  window's browser views attach to *its* NSView). Closing the last tab in a
-  window closes that window; closing the last window quits, as the close flow
+  document (the model already holds `windows: Vec<Window>`) and opens a Rune
+  window whose `WindowUI` is fresh. The app half (`document`, stores, agent
+  endpoint, engine, `next_id`) becomes a shared handle so both windows mutate
+  one workspace; `sync_browsers` and the native page slot become per-window
+  (each window's browser views attach to *its* NSView). Closing the last tab in
+  a window closes that window; closing the last window quits, as the close flow
   already models.
 - **W3 — per-window chrome.** Address, omnibox state, pane geometry and the
   approval/permission panels follow the window; the dock "reopen" reopens the

@@ -13,18 +13,18 @@ pub(super) struct SettingsState {
 }
 
 pub(super) fn is_open(state: &State) -> bool {
-    state.settings.open
+    state.ui.settings.open
 }
 
 pub(super) fn open(state: &mut State) {
-    state.settings.open = true;
-    state.settings.confirm = None;
+    state.ui.settings.open = true;
+    state.ui.settings.confirm = None;
     library::dismiss(state);
 }
 
 pub(super) fn close(state: &mut State) {
-    state.settings.open = false;
-    state.settings.confirm = None;
+    state.ui.settings.open = false;
+    state.ui.settings.confirm = None;
 }
 
 pub(super) fn toggle(state: &mut State, _tx: &mut Tx) {
@@ -39,8 +39,8 @@ fn current_profile(state: &State) -> Option<EngineProfileID> {
     state
         .document
         .workspace()
-        .window(&state.window)?
-        .space(&state.space)
+        .window(&state.ui.window)?
+        .space(&state.ui.space)
         .map(|space| space.profile_id.clone())
 }
 
@@ -108,11 +108,11 @@ pub(super) fn sidebar(state: &State) -> El {
         );
 
     let clear_row = |index: u8, label: &'static str| {
-        let confirm = state.settings.confirm == Some(index);
+        let confirm = state.ui.settings.confirm == Some(index);
         let shown = if confirm { "Confirm clear" } else { label };
         ui::SidebarRow::new(shown)
             .on_select(move |state: &mut State, _tx: &mut Tx| {
-                if state.settings.confirm == Some(index) {
+                if state.ui.settings.confirm == Some(index) {
                     if let Some(profile) = current_profile(state) {
                         match index {
                             0 => {
@@ -126,9 +126,9 @@ pub(super) fn sidebar(state: &State) -> El {
                             }
                         }
                     }
-                    state.settings.confirm = None;
+                    state.ui.settings.confirm = None;
                 } else {
-                    state.settings.confirm = Some(index);
+                    state.ui.settings.confirm = Some(index);
                 }
             })
             .build(k)

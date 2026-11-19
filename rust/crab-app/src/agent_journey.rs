@@ -171,7 +171,7 @@ fn native_error(e: CefError) -> ProviderError {
 
 impl JourneyProvider<'_> {
     fn verify_profile(&self, call: &ProviderCall) -> Result<(), ProviderError> {
-        if self.state.shutdown || self.state.close_flow.window_closing() {
+        if self.state.shutdown || self.state.ui.close_flow.window_closing() {
             return Err(failed("state_unavailable", "The browser is closing."));
         }
         if profiles::agent_profile_id(self.state) != Some(call.grant.profile_id.raw_value.as_str())
@@ -243,7 +243,7 @@ impl JourneyProvider<'_> {
                 "This preview does not navigate a foreground tab. Use a background tab opened by this connection.",
             ));
         }
-        let browser = *self.state.browsers.get(&item).ok_or_else(|| {
+        let browser = *self.state.ui.browsers.get(&item).ok_or_else(|| {
             failed(
                 "state_unavailable",
                 "The tab has no existing browser. A read never creates one.",
@@ -380,7 +380,7 @@ impl JourneyProvider<'_> {
                     .state
                     .document
                     .workspace()
-                    .window(&self.state.window)
+                    .window(&self.state.ui.window)
                     .and_then(|w| w.spaces.iter().find(|s| &s.id == agent_space))
                     .ok_or_else(|| {
                         failed("state_unavailable", "The agent space is unavailable.")
@@ -402,7 +402,7 @@ impl JourneyProvider<'_> {
                 let mut staged = self.state.document.clone();
                 staged
                     .open_tab(
-                        &self.state.window,
+                        &self.state.ui.window,
                         agent_space,
                         pane,
                         item.clone(),
@@ -426,7 +426,7 @@ impl JourneyProvider<'_> {
                     .borrow_mut()
                     .as_mut()
                     .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
-                    .create_background_browser_in_profile(&profile, self.state.viewport, actual)
+                    .create_background_browser_in_profile(&profile, self.state.ui.viewport, actual)
                     .map_err(native_error)?;
                 if let Err(e) = self
                     .state
@@ -441,7 +441,7 @@ impl JourneyProvider<'_> {
                 }
                 self.state.next_id += 2;
                 self.state.document = staged;
-                self.state.browsers.insert(item.clone(), browser);
+                self.state.ui.browsers.insert(item.clone(), browser);
                 self.state.journey.navigation.insert(
                     item.clone(),
                     NavigationFence {
@@ -937,7 +937,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                     &call.grant,
                     &ReadContext {
                         document: &self.state.document,
-                        active_window: &self.state.window,
+                        active_window: &self.state.ui.window,
                         live: &live,
                     },
                 )
@@ -1767,13 +1767,16 @@ mod mixed_profile_tests {
     #[test]
     fn journey_item_scope_rejects_person_and_private_tabs() {
         let mut state = state();
-        let person_item = state.document.tabs(&state.window, &state.space).unwrap()[0]
+        let person_item = state
+            .document
+            .tabs(&state.ui.window, &state.ui.space)
+            .unwrap()[0]
             .id
             .clone();
         let private_item = state
             .document
             .tabs(
-                &state.window,
+                &state.ui.window,
                 state.profile_ui.private_space_id.as_ref().unwrap(),
             )
             .unwrap()[0]

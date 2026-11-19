@@ -97,24 +97,25 @@ impl Default for NativeFlows {
 }
 
 pub(super) fn review_open(state: &State) -> bool {
-    state.native_flows.review.is_some() || state.native_flows.confirmation.is_some()
+    state.ui.native_flows.review.is_some() || state.ui.native_flows.confirmation.is_some()
 }
 
 /// Clear profile-local projections synchronously so the next rendered frame
 /// cannot show the previous profile's permissions or file names.
 pub(super) fn profile_changed(state: &mut State) {
-    state.native_flows.permissions.clear();
-    state.native_flows.downloads.clear();
-    state.native_flows.download_order.clear();
-    state.native_flows.visible_profile = None;
-    state.native_flows.review = None;
-    state.native_flows.confirmation = None;
-    state.native_flows.deferred_focus = None;
-    state.native_flows.defer_focus_once = false;
+    state.ui.native_flows.permissions.clear();
+    state.ui.native_flows.downloads.clear();
+    state.ui.native_flows.download_order.clear();
+    state.ui.native_flows.visible_profile = None;
+    state.ui.native_flows.review = None;
+    state.ui.native_flows.confirmation = None;
+    state.ui.native_flows.deferred_focus = None;
+    state.ui.native_flows.defer_focus_once = false;
 }
 
 pub(super) fn needs_response(state: &State, browser: BrowserId) -> bool {
     state
+        .ui
         .native_flows
         .permissions
         .iter()
@@ -125,7 +126,7 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
     if state.shutdown {
         return false;
     }
-    let profile = profiles::spec_for_space(state, &state.space).ok();
+    let profile = profiles::spec_for_space(state, &state.ui.space).ok();
     let (permissions, download_result) = {
         let mut slot = state.engine.borrow_mut();
         let Some(runtime) = slot.as_mut() else {
@@ -156,25 +157,27 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
         Ok((all, visible)) => (all, visible, None),
         Err(error) => (Vec::new(), Vec::new(), Some(error.to_string())),
     };
-    let profile_changed = state.native_flows.visible_profile != profile;
+    let profile_changed = state.ui.native_flows.visible_profile != profile;
     let mut changed = profile_changed
-        || state.native_flows.permissions != permissions
-        || state.native_flows.download_error != download_error
-        || state.native_flows.all_downloads.len() != all_downloads.len()
+        || state.ui.native_flows.permissions != permissions
+        || state.ui.native_flows.download_error != download_error
+        || state.ui.native_flows.all_downloads.len() != all_downloads.len()
         || state
+            .ui
             .native_flows
             .all_downloads
             .iter()
             .zip(&all_downloads)
             .any(|(old, new)| !download_snapshot_eq(old, new));
     let seen = all_downloads.clone();
-    state.native_flows.all_downloads = all_downloads;
+    state.ui.native_flows.all_downloads = all_downloads;
     // Terminal downloads belong to the profile of the tab that started them.
     for snapshot in seen {
         if !snapshot.phase.is_terminal() {
             continue;
         }
         let Some((item, _)) = state
+            .ui
             .browsers
             .iter()
             .find(|(_, browser)| browser.0 == snapshot.key.browser_id)
@@ -185,6 +188,7 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             continue;
         };
         let id = state
+            .ui
             .native_flows
             .download_ids
             .entry((snapshot.key.browser_id, snapshot.key.download_id))
@@ -221,42 +225,48 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
         });
     }
     if profile_changed {
-        state.native_flows.downloads.clear();
-        state.native_flows.download_order.clear();
-        state.native_flows.review = None;
-        state.native_flows.confirmation = None;
-        state.native_flows.deferred_focus = None;
-        state.native_flows.defer_focus_once = false;
-        state.native_flows.visible_profile = profile;
+        state.ui.native_flows.downloads.clear();
+        state.ui.native_flows.download_order.clear();
+        state.ui.native_flows.review = None;
+        state.ui.native_flows.confirmation = None;
+        state.ui.native_flows.deferred_focus = None;
+        state.ui.native_flows.defer_focus_once = false;
+        state.ui.native_flows.visible_profile = profile;
     }
-    state.native_flows.download_error = download_error;
-    state.native_flows.permissions = permissions;
+    state.ui.native_flows.download_error = download_error;
+    state.ui.native_flows.permissions = permissions;
 
     // A deliberate JavaScript dialog Review takes priority over this panel.
     // Keep the native request pending so it can be reviewed afterward.
-    if state.review.is_some() || auth_flows::review_open(state) {
-        if state.native_flows.review.take().is_some() {
-            state.dialog_prompt.focused = false;
-            state.notice = "Permission review paused while a page request is open".into();
+    if state.ui.review.is_some() || auth_flows::review_open(state) {
+        if state.ui.native_flows.review.take().is_some() {
+            state.ui.dialog_prompt.focused = false;
+            state.ui.notice = "Permission review paused while a page request is open".into();
             changed = true;
         }
-        if state.native_flows.confirmation.take().is_some() {
-            state.notice = "Download confirmation paused while a page request is open".into();
+        if state.ui.native_flows.confirmation.take().is_some() {
+            state.ui.notice = "Download confirmation paused while a page request is open".into();
             changed = true;
         }
     }
 
     for snapshot in downloads.into_iter().rev() {
         if !state
+            .ui
             .native_flows
             .download_order
             .iter()
             .any(|key| key == &snapshot.key)
         {
-            state.native_flows.download_order.push(snapshot.key.clone());
+            state
+                .ui
+                .native_flows
+                .download_order
+                .push(snapshot.key.clone());
             changed = true;
         }
         if let Some(existing) = state
+            .ui
             .native_flows
             .downloads
             .iter_mut()
@@ -267,17 +277,19 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
                 changed = true;
             }
         } else {
-            state.native_flows.downloads.push(snapshot);
+            state.ui.native_flows.downloads.push(snapshot);
             changed = true;
         }
     }
 
     let ended_review = state
+        .ui
         .native_flows
         .review
         .as_ref()
         .filter(|review| {
             !state
+                .ui
                 .native_flows
                 .permissions
                 .iter()
@@ -300,14 +312,14 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
                 .is_some_and(|snapshot| snapshot.document_version == document_version);
         if same_document {
             finish_permission_review(state, tx, return_focus);
-            state.notice = "Permission request ended".into();
+            state.ui.notice = "Permission request ended".into();
         } else {
-            state.native_flows.review = None;
-            state.native_flows.deferred_focus = None;
-            state.native_flows.defer_focus_once = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = false;
-            state.notice = "Permission request ended after the page changed".into();
+            state.ui.native_flows.review = None;
+            state.ui.native_flows.deferred_focus = None;
+            state.ui.native_flows.defer_focus_once = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = false;
+            state.ui.notice = "Permission request ended after the page changed".into();
         }
         changed = true;
     }
@@ -318,8 +330,12 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             .focused()
             .is_some_and(|focused| controls.iter().any(|control| control.key == focused));
         if !focused_is_current {
-            state.native_flows.focus_index = state.native_flows.focus_index.min(controls.len() - 1);
-            tx.focus(controls[state.native_flows.focus_index].key.clone(), true);
+            state.ui.native_flows.focus_index =
+                state.ui.native_flows.focus_index.min(controls.len() - 1);
+            tx.focus(
+                controls[state.ui.native_flows.focus_index].key.clone(),
+                true,
+            );
             changed = true;
         }
     }
@@ -340,12 +356,12 @@ fn download_snapshot_eq(left: &DownloadSnapshot, right: &DownloadSnapshot) -> bo
 }
 
 fn capture_return_focus(state: &State) -> dialogs::ReturnFocus {
-    if state.draft.focused {
+    if state.ui.draft.focused {
         dialogs::ReturnFocus::Draft
-    } else if state.address.focused {
+    } else if state.ui.address.focused {
         dialogs::ReturnFocus::Address
     } else {
-        match state.last_chrome_edit {
+        match state.ui.last_chrome_edit {
             dialogs::ReturnFocus::Draft => dialogs::ReturnFocus::Draft,
             dialogs::ReturnFocus::Address => dialogs::ReturnFocus::Address,
             dialogs::ReturnFocus::Page => dialogs::ReturnFocus::Page,
@@ -354,11 +370,11 @@ fn capture_return_focus(state: &State) -> dialogs::ReturnFocus {
 }
 
 fn focus_confirmation(state: &mut State, key: &'static str, tx: &mut Tx) {
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.dialog_prompt.focused = false;
-    state.chrome_focused = true;
-    state.native_flows.focus_index = 0;
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.dialog_prompt.focused = false;
+    state.ui.chrome_focused = true;
+    state.ui.native_flows.focus_index = 0;
     tx.focus(key, true);
     queue_rune_focus(state, key);
 }
@@ -366,26 +382,26 @@ fn focus_confirmation(state: &mut State, key: &'static str, tx: &mut Tx) {
 fn focus_key(state: &mut State, focus: dialogs::ReturnFocus, tx: &mut Tx) {
     match focus {
         dialogs::ReturnFocus::Draft => {
-            state.address.focused = false;
-            state.draft.focused = true;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = true;
+            state.ui.address.focused = false;
+            state.ui.draft.focused = true;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = true;
             tx.focus("rust-draft", true);
             queue_rune_focus(state, "rust-draft");
         }
         dialogs::ReturnFocus::Address => {
-            state.address.focused = true;
-            state.draft.focused = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = true;
+            state.ui.address.focused = true;
+            state.ui.draft.focused = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = true;
             tx.focus("rust-address", true);
             queue_rune_focus(state, "rust-address");
         }
         dialogs::ReturnFocus::Page => {
-            state.address.focused = false;
-            state.draft.focused = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = false;
+            state.ui.address.focused = false;
+            state.ui.draft.focused = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = false;
             tx.blur();
             if let (Some(item), Some(browser)) = (state.active_id(), state.active_browser()) {
                 let version = state
@@ -395,12 +411,12 @@ fn focus_key(state: &mut State, focus: dialogs::ReturnFocus, tx: &mut Tx) {
                     .and_then(|runtime| runtime.browser_state(browser).ok())
                     .map(|snapshot| snapshot.document_version);
                 if let Some(document_version) = version {
-                    state.native_flows.deferred_focus = Some(DeferredFocus::Page {
+                    state.ui.native_flows.deferred_focus = Some(DeferredFocus::Page {
                         item,
                         browser,
                         document_version,
                     });
-                    state.native_flows.defer_focus_once = true;
+                    state.ui.native_flows.defer_focus_once = true;
                 }
             }
         }
@@ -408,20 +424,20 @@ fn focus_key(state: &mut State, focus: dialogs::ReturnFocus, tx: &mut Tx) {
 }
 
 fn queue_rune_focus(state: &mut State, key: impl Into<String>) {
-    state.native_flows.deferred_focus = Some(DeferredFocus::Rune { key: key.into() });
-    state.native_flows.defer_focus_once = true;
+    state.ui.native_flows.deferred_focus = Some(DeferredFocus::Rune { key: key.into() });
+    state.ui.native_flows.defer_focus_once = true;
 }
 
 fn settle_deferred_focus(state: &mut State, tx: &mut Tx) -> bool {
-    let Some(pending) = state.native_flows.deferred_focus.clone() else {
+    let Some(pending) = state.ui.native_flows.deferred_focus.clone() else {
         return false;
     };
-    if state.native_flows.defer_focus_once {
-        state.native_flows.defer_focus_once = false;
+    if state.ui.native_flows.defer_focus_once {
+        state.ui.native_flows.defer_focus_once = false;
         tx.wake_after(Duration::from_millis(1));
         return false;
     }
-    state.native_flows.deferred_focus = None;
+    state.ui.native_flows.deferred_focus = None;
     let (target, accepted) = match pending {
         DeferredFocus::Rune { key } => {
             let accepted = state
@@ -460,15 +476,16 @@ fn settle_deferred_focus(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn open_permission_review(state: &mut State, id: PermissionRequestId, tx: &mut Tx) {
-    if state.find.open
-        || state.review.is_some()
+    if state.ui.find.open
+        || state.ui.review.is_some()
         || auth_flows::review_open(state)
-        || state.native_flows.confirmation.is_some()
-        || state.close_flow.window_closing()
+        || state.ui.native_flows.confirmation.is_some()
+        || state.ui.close_flow.window_closing()
     {
         return;
     }
     let Some(request) = state
+        .ui
         .native_flows
         .permissions
         .iter()
@@ -478,34 +495,35 @@ fn open_permission_review(state: &mut State, id: PermissionRequestId, tx: &mut T
         return;
     };
     let Some(item) = state
+        .ui
         .browsers
         .iter()
         .find_map(|(item, browser)| (*browser == request.browser_id).then(|| item.clone()))
     else {
-        state.notice = "Requesting page is unavailable".into();
+        state.ui.notice = "Requesting page is unavailable".into();
         return;
     };
     let return_focus = capture_return_focus(state);
     if state.active_id().as_ref() != Some(&item) {
         let _ = state
             .document
-            .select_item(&state.window, &state.space, &item);
+            .select_item(&state.ui.window, &state.ui.space, &item);
         state.sync_browsers();
     }
-    state.native_flows.review = Some(PermissionReview {
+    state.ui.native_flows.review = Some(PermissionReview {
         request: request.clone(),
         return_focus,
     });
-    state.dialog_prompt.focused = false;
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.chrome_focused = true;
-    state.native_flows.focus_index = default_permission_control_index(request.kind);
-    if let Some(window) = state.shell.borrow().as_ref() {
+    state.ui.dialog_prompt.focused = false;
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.chrome_focused = true;
+    state.ui.native_flows.focus_index = default_permission_control_index(request.kind);
+    if let Some(window) = state.ui.shell.borrow().as_ref() {
         window.open();
     }
     if let Some(runtime) = state.engine.borrow_mut().as_mut() {
-        for browser in state.browsers.values() {
+        for browser in state.ui.browsers.values() {
             let _ = runtime.set_visible(*browser, *browser == request.browser_id);
         }
     }
@@ -519,12 +537,13 @@ fn permission_control_key(id: PermissionRequestId, action: &str) -> String {
 }
 
 fn modal_controls(state: &State) -> Vec<ModalControl> {
-    if let Some(review) = state.native_flows.review.as_ref() {
+    if let Some(review) = state.ui.native_flows.review.as_ref() {
         return permission_controls(review.request.id, review.request.kind);
     }
-    match state.native_flows.confirmation.as_ref() {
+    match state.ui.native_flows.confirmation.as_ref() {
         Some(Confirmation::Download { key, .. }) => download_controls(
             state
+                .ui
                 .native_flows
                 .downloads
                 .iter()
@@ -611,11 +630,12 @@ fn resolve_permission(
     decision: PermissionDecision,
     tx: &mut Tx,
 ) {
-    let Some(review) = state.native_flows.review.as_ref() else {
+    let Some(review) = state.ui.native_flows.review.as_ref() else {
         return;
     };
     if review.request.id != id
         || !state
+            .ui
             .native_flows
             .permissions
             .iter()
@@ -631,27 +651,29 @@ fn resolve_permission(
     match result {
         Some(Ok(())) => {
             let return_focus = state
+                .ui
                 .native_flows
                 .review
                 .take()
                 .map(|review| review.return_focus)
                 .unwrap_or(dialogs::ReturnFocus::Page);
             state
+                .ui
                 .native_flows
                 .permissions
                 .retain(|request| request.id != id);
-            state.notice.clear();
+            state.ui.notice.clear();
             focus_key(state, return_focus, tx);
         }
-        Some(Err(error)) => state.notice = error.to_string(),
-        None => state.notice = "Browser unavailable".into(),
+        Some(Err(error)) => state.ui.notice = error.to_string(),
+        None => state.ui.notice = "Browser unavailable".into(),
     }
     tx.wake_after(Duration::from_millis(1));
 }
 
 fn finish_permission_review(state: &mut State, tx: &mut Tx, return_focus: dialogs::ReturnFocus) {
-    state.native_flows.review = None;
-    state.dialog_prompt.focused = false;
+    state.ui.native_flows.review = None;
+    state.ui.dialog_prompt.focused = false;
     focus_key(state, return_focus, tx);
 }
 
@@ -669,6 +691,7 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             if let Some(id) = state
+                .ui
                 .native_flows
                 .review
                 .as_ref()
@@ -684,9 +707,9 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             let current = tx
                 .focused()
                 .and_then(|focused| controls.iter().position(|control| control.key == focused))
-                .unwrap_or_else(|| state.native_flows.focus_index.min(controls.len() - 1));
+                .unwrap_or_else(|| state.ui.native_flows.focus_index.min(controls.len() - 1));
             let next = next_control_index(current, controls.len(), event.mods.shift);
-            state.native_flows.focus_index = next;
+            state.ui.native_flows.focus_index = next;
             tx.focus(controls[next].key.clone(), true);
             true
         }
@@ -721,24 +744,25 @@ fn active_download(snapshot: &DownloadSnapshot) -> bool {
 }
 
 pub(super) fn guard_close(state: &mut State, intent: CloseIntent, tx: &mut Tx) -> bool {
-    if let Some(confirmation) = state.native_flows.confirmation.as_ref() {
+    if let Some(confirmation) = state.ui.native_flows.confirmation.as_ref() {
         if let Confirmation::Close(current) = confirmation {
             if current.intent == intent {
                 return true;
             }
         }
     }
-    if state.native_flows.review.is_some()
-        || state.review.is_some()
+    if state.ui.native_flows.review.is_some()
+        || state.ui.review.is_some()
         || auth_flows::review_open(state)
     {
-        state.notice = "Finish the open request review before closing.".into();
+        state.ui.notice = "Finish the open request review before closing.".into();
         return true;
     }
-    if state.find.open {
+    if state.ui.find.open {
         find_ui::close_for_overlay(state, tx);
     }
     let keys = state
+        .ui
         .native_flows
         .all_downloads
         .iter()
@@ -754,6 +778,7 @@ pub(super) fn guard_close(state: &mut State, intent: CloseIntent, tx: &mut Tx) -
         .iter()
         .filter_map(|key| {
             state
+                .ui
                 .native_flows
                 .all_downloads
                 .iter()
@@ -762,7 +787,7 @@ pub(super) fn guard_close(state: &mut State, intent: CloseIntent, tx: &mut Tx) -
         })
         .collect();
     let return_focus = capture_return_focus(state);
-    state.native_flows.confirmation = Some(Confirmation::Close(CloseConfirmation {
+    state.ui.native_flows.confirmation = Some(Confirmation::Close(CloseConfirmation {
         intent,
         keys,
         names,
@@ -781,6 +806,7 @@ fn intent_matches_download(
     match intent {
         CloseIntent::Window => true,
         CloseIntent::Tab(item) => state
+            .ui
             .browsers
             .get(item)
             .is_some_and(|browser| browser.0 == snapshot.key.browser_id),
@@ -789,6 +815,7 @@ fn intent_matches_download(
 
 fn request_download_cancel(state: &mut State, key: &DownloadKey) -> bool {
     if !state
+        .ui
         .native_flows
         .all_downloads
         .iter()
@@ -804,7 +831,7 @@ fn request_download_cancel(state: &mut State, key: &DownloadKey) -> bool {
         .map(|runtime| runtime.cancel_download(key.clone()));
     match result {
         Some(Ok(())) => {
-            let flows = &mut state.native_flows;
+            let flows = &mut state.ui.native_flows;
             for snapshot in flows
                 .all_downloads
                 .iter_mut()
@@ -818,26 +845,27 @@ fn request_download_cancel(state: &mut State, key: &DownloadKey) -> bool {
             true
         }
         Some(Err(error)) => {
-            state.notice = error.to_string();
+            state.ui.notice = error.to_string();
             false
         }
         None => {
-            state.notice = "Browser unavailable".into();
+            state.ui.notice = "Browser unavailable".into();
             false
         }
     }
 }
 
 fn begin_download_cancel(state: &mut State, key: DownloadKey, tx: &mut Tx) {
-    if state.native_flows.review.is_some()
-        || state.review.is_some()
+    if state.ui.native_flows.review.is_some()
+        || state.ui.review.is_some()
         || auth_flows::review_open(state)
-        || state.find.open
+        || state.ui.find.open
     {
-        state.notice = "Finish the open review before stopping a download.".into();
+        state.ui.notice = "Finish the open review before stopping a download.".into();
         return;
     }
     let name = state
+        .ui
         .native_flows
         .downloads
         .iter()
@@ -846,7 +874,7 @@ fn begin_download_cancel(state: &mut State, key: DownloadKey, tx: &mut Tx) {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "this download".into());
     let return_focus = capture_return_focus(state);
-    state.native_flows.confirmation = Some(Confirmation::Download {
+    state.ui.native_flows.confirmation = Some(Confirmation::Download {
         key,
         name,
         return_focus,
@@ -856,7 +884,7 @@ fn begin_download_cancel(state: &mut State, key: DownloadKey, tx: &mut Tx) {
 }
 
 fn dismiss_confirmation(state: &mut State, tx: &mut Tx) {
-    let confirmation = state.native_flows.confirmation.take();
+    let confirmation = state.ui.native_flows.confirmation.take();
     match confirmation {
         Some(Confirmation::Close(close)) => focus_key(state, close.return_focus, tx),
         Some(Confirmation::Download { return_focus, .. }) => focus_key(state, return_focus, tx),
@@ -865,7 +893,7 @@ fn dismiss_confirmation(state: &mut State, tx: &mut Tx) {
 }
 
 fn confirm_stop(state: &mut State, tx: &mut Tx) {
-    let Some(confirmation) = state.native_flows.confirmation.take() else {
+    let Some(confirmation) = state.ui.native_flows.confirmation.take() else {
         return;
     };
     match confirmation {
@@ -879,8 +907,8 @@ fn confirm_stop(state: &mut State, tx: &mut Tx) {
             for key in &close.keys {
                 let _ = request_download_cancel(state, key);
             }
-            state.native_flows.deferred_focus = None;
-            state.native_flows.defer_focus_once = false;
+            state.ui.native_flows.deferred_focus = None;
+            state.ui.native_flows.defer_focus_once = false;
             match &close.intent {
                 CloseIntent::Window => super::request_close_confirmed(state, tx),
                 CloseIntent::Tab(item) => super::close_tab_confirmed(state, item, tx),
@@ -1005,11 +1033,11 @@ fn download_status(snapshot: &DownloadSnapshot) -> String {
 }
 
 pub(super) fn panel(state: &State) -> El {
-    if state.review.is_some() || state.find.open || auth_flows::review_open(state) {
+    if state.ui.review.is_some() || state.ui.find.open || auth_flows::review_open(state) {
         return el().h(0.0);
     }
     let mut panel = col().key("rust-native-flows").w_full().gap(8.0);
-    if let Some(error) = &state.native_flows.download_error {
+    if let Some(error) = &state.ui.native_flows.download_error {
         panel = panel.child(
             text(format!(
                 "Downloads unavailable: {error}. Restart the preview to try again."
@@ -1020,10 +1048,11 @@ pub(super) fn panel(state: &State) -> El {
             .color(harbour::palette().secondary),
         );
     }
-    if let Some(confirmation) = state.native_flows.confirmation.as_ref() {
+    if let Some(confirmation) = state.ui.native_flows.confirmation.as_ref() {
         let (title, helper, keep_label, stop_label, stop_enabled) = match confirmation {
             Confirmation::Download { key, name, .. } => {
                 let current = state
+                    .ui
                     .native_flows
                     .downloads
                     .iter()
@@ -1054,6 +1083,7 @@ pub(super) fn panel(state: &State) -> El {
                     .iter()
                     .filter(|key| {
                         state
+                            .ui
                             .native_flows
                             .all_downloads
                             .iter()
@@ -1067,6 +1097,7 @@ pub(super) fn panel(state: &State) -> El {
                         .iter()
                         .filter_map(|key| {
                             state
+                                .ui
                                 .native_flows
                                 .all_downloads
                                 .iter()
@@ -1137,7 +1168,7 @@ pub(super) fn panel(state: &State) -> El {
                     .on_press_tx(|state: &mut State, tx| confirm_stop(state, tx)),
             );
     }
-    if let Some(review) = state.native_flows.review.as_ref() {
+    if let Some(review) = state.ui.native_flows.review.as_ref() {
         let request = &review.request;
         let id = request.id;
         let label = permission_kind_label(&request.kind);
@@ -1158,7 +1189,7 @@ pub(super) fn panel(state: &State) -> El {
                 .color(harbour::palette().secondary),
             );
         if request.kind != PermissionKind::Geolocation {
-            if state.native_flows.fake_media {
+            if state.ui.native_flows.fake_media {
                 panel = panel.child(
                     text("Simulated camera and microphone data in this preview.")
                         .wrap()
@@ -1182,9 +1213,9 @@ pub(super) fn panel(state: &State) -> El {
                     move |state, tx| resolve_permission(state, id, PermissionDecision::Dismiss, tx),
                 ),
             );
-    } else if let Some(candidate) = state.native_flows.permissions.first() {
+    } else if let Some(candidate) = state.ui.native_flows.permissions.first() {
         let id = candidate.id;
-        let count = state.native_flows.permissions.len();
+        let count = state.ui.native_flows.permissions.len();
         panel = panel
             .child(
                 text(if count == 1 {
@@ -1207,6 +1238,7 @@ pub(super) fn panel(state: &State) -> El {
     }
 
     let recent = state
+        .ui
         .native_flows
         .download_order
         .iter()
@@ -1214,6 +1246,7 @@ pub(super) fn panel(state: &State) -> El {
         .take(5)
         .filter_map(|key| {
             state
+                .ui
                 .native_flows
                 .downloads
                 .iter()

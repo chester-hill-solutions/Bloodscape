@@ -35,12 +35,13 @@ pub(super) struct TabMenu {
 }
 
 pub(super) fn is_renaming(state: &State) -> bool {
-    state.tab_menu.rename.is_some()
+    state.ui.tab_menu.rename.is_some()
 }
 
 /// The field to build into `item`'s row, while that tab is the one being renamed.
 pub(super) fn rename_edit<'a>(state: &'a State, item: &SidebarItemID) -> Option<&'a TextEdit> {
     state
+        .ui
         .tab_menu
         .rename
         .as_ref()
@@ -52,6 +53,7 @@ pub(super) fn rename_edit<'a>(state: &'a State, item: &SidebarItemID) -> Option<
 pub(super) fn edit(state: &mut State) -> &mut TextEdit {
     // The row only builds the field while a rename is open.
     &mut state
+        .ui
         .tab_menu
         .rename
         .as_mut()
@@ -63,10 +65,10 @@ pub(super) fn edit(state: &mut State) -> &mut TextEdit {
 pub(super) fn begin_rename(state: &mut State, item: SidebarItemID) {
     let Some(tab) = state
         .document
-        .tabs(&state.window, &state.space)
+        .tabs(&state.ui.window, &state.ui.space)
         .and_then(|tabs| tabs.into_iter().find(|tab| tab.id == item))
     else {
-        state.notice = "The selected tab is no longer available".into();
+        state.ui.notice = "The selected tab is no longer available".into();
         return;
     };
     let title = display_tab_title(state, &item, &tab.title);
@@ -76,16 +78,16 @@ pub(super) fn begin_rename(state: &mut State, item: SidebarItemID) {
     edit.anchor = 0;
     edit.focused = true;
     // Focus moves into the row, so no other chrome field may hold it.
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.dialog_prompt.focused = false;
-    state.find.query.focused = false;
-    state.chrome_focused = true;
-    state.tab_menu.open = None;
-    state.tab_menu.rename = Some(Rename {
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.dialog_prompt.focused = false;
+    state.ui.find.query.focused = false;
+    state.ui.chrome_focused = true;
+    state.ui.tab_menu.open = None;
+    state.ui.tab_menu.rename = Some(Rename {
         target: Target {
-            window: state.window.clone(),
-            space: state.space.clone(),
+            window: state.ui.window.clone(),
+            space: state.ui.space.clone(),
             item,
         },
         edit,
@@ -94,8 +96,8 @@ pub(super) fn begin_rename(state: &mut State, item: SidebarItemID) {
 }
 
 fn still_there(state: &State, target: &Target) -> bool {
-    state.window == target.window
-        && state.space == target.space
+    state.ui.window == target.window
+        && state.ui.space == target.space
         && state
             .document
             .tabs(&target.window, &target.space)
@@ -104,7 +106,7 @@ fn still_there(state: &State, target: &Target) -> bool {
 
 /// Keeps the typed name. A blank one clears the custom title, so the page's own shows.
 pub(super) fn commit_rename(state: &mut State, tx: &mut Tx) {
-    let Some(rename) = state.tab_menu.rename.take() else {
+    let Some(rename) = state.ui.tab_menu.rename.take() else {
         return;
     };
     let title = rename.edit.text.clone();
@@ -115,12 +117,12 @@ pub(super) fn commit_rename(state: &mut State, tx: &mut Tx) {
         Some(&title),
     ) {
         Ok(_) => tx.wake_after(Duration::from_millis(1)),
-        Err(error) => state.notice = error.to_string(),
+        Err(error) => state.ui.notice = error.to_string(),
     }
 }
 
 pub(super) fn cancel_rename(state: &mut State) {
-    state.tab_menu.rename = None;
+    state.ui.tab_menu.rename = None;
 }
 
 /// The person moved on — another tab, the address bar, the page. Anything they typed
@@ -129,38 +131,40 @@ pub(super) fn settle(state: &mut State, tx: &mut Tx) {
     if is_renaming(state) {
         commit_rename(state, tx);
     }
-    state.tab_menu.open = None;
+    state.ui.tab_menu.open = None;
     // A space or folder rename is not dialog-grade either: the move ends it.
     super::spaces::close_for_context_change(state);
 }
 
 pub(super) fn open_menu(state: &mut State, item: SidebarItemID, point: Option<(f32, f32)>) {
-    state.tab_menu.open = Some((item, point));
+    state.ui.tab_menu.open = Some((item, point));
 }
 
 pub(super) fn close_menu(state: &mut State) {
-    state.tab_menu.open = None;
+    state.ui.tab_menu.open = None;
 }
 
 /// Saves a rename once its field loses focus — a click on the page, or on anything else
 /// chrome that takes focus — and drops one whose tab left the space.
 pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
-    let Some((target, focused, composing, quiet)) = state.tab_menu.rename.as_ref().map(|rename| {
-        (
-            rename.target.clone(),
-            rename.edit.focused,
-            rename.edit.is_composing(),
-            rename.quiet,
-        )
-    }) else {
+    let Some((target, focused, composing, quiet)) =
+        state.ui.tab_menu.rename.as_ref().map(|rename| {
+            (
+                rename.target.clone(),
+                rename.edit.focused,
+                rename.edit.is_composing(),
+                rename.quiet,
+            )
+        })
+    else {
         return false;
     };
     if !still_there(state, &target) {
-        state.tab_menu.rename = None;
+        state.ui.tab_menu.rename = None;
         return true;
     }
     if focused || composing {
-        if let Some(rename) = state.tab_menu.rename.as_mut() {
+        if let Some(rename) = state.ui.tab_menu.rename.as_mut() {
             rename.quiet = 0;
         }
         return false;
@@ -168,7 +172,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     // Four frames of grace, so a rename begun from the row's closed menu still reaches
     // its field before an unfocused frame reads as a click away.
     if quiet < 4 {
-        if let Some(rename) = state.tab_menu.rename.as_mut() {
+        if let Some(rename) = state.ui.tab_menu.rename.as_mut() {
             rename.quiet += 1;
         }
         return false;
@@ -181,8 +185,8 @@ fn pinned(state: &State, item: &SidebarItemID) -> Option<bool> {
     let space = state
         .document
         .workspace()
-        .window(&state.window)?
-        .space(&state.space)?;
+        .window(&state.ui.window)?
+        .space(&state.ui.space)?;
     if space.pinned.iter().any(|tab| &tab.id == item) {
         Some(true)
     } else if space.unpinned.iter().any(|tab| &tab.id == item) {
@@ -194,10 +198,10 @@ fn pinned(state: &State, item: &SidebarItemID) -> Option<bool> {
 }
 
 fn other_spaces(state: &State) -> Vec<(SpaceID, String)> {
-    let Some(window) = state.document.workspace().window(&state.window) else {
+    let Some(window) = state.document.workspace().window(&state.ui.window) else {
         return Vec::new();
     };
-    let Some(space) = window.space(&state.space) else {
+    let Some(space) = window.space(&state.ui.space) else {
         return Vec::new();
     };
     let profile = space.profile_id.clone();
@@ -220,17 +224,17 @@ pub(super) fn toggle_pin(state: &mut State, item: SidebarItemID) {
 fn set_pinned(state: &mut State, item: SidebarItemID, pinned: bool) {
     match state
         .document
-        .set_tab_pinned(&state.window, &state.space, &item, pinned)
+        .set_tab_pinned(&state.ui.window, &state.ui.space, &item, pinned)
     {
         Ok(_) => {
             state.sync_browsers();
         }
-        Err(error) => state.notice = error.to_string(),
+        Err(error) => state.ui.notice = error.to_string(),
     }
 }
 
 fn close_item(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
-    if auth_flows::review_open(state) || !state.close_flow.idle() {
+    if auth_flows::review_open(state) || !state.ui.close_flow.idle() {
         return;
     }
     if native_flows::guard_close(state, native_flows::CloseIntent::Tab(item.clone()), tx) {
@@ -242,16 +246,16 @@ fn close_item(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
 fn move_to_space(state: &mut State, item: SidebarItemID, destination: SpaceID, tx: &mut Tx) {
     match state
         .document
-        .move_tab_to_space(&state.window, &state.space, &item, &destination)
+        .move_tab_to_space(&state.ui.window, &state.ui.space, &item, &destination)
     {
         Ok(_) => {
             if let Err(error) = profiles::select_space(state, destination, tx) {
-                state.notice = error;
+                state.ui.notice = error;
                 return;
             }
             select_tab(state, item, tx);
         }
-        Err(error) => state.notice = error.to_string(),
+        Err(error) => state.ui.notice = error.to_string(),
     }
 }
 
@@ -271,11 +275,13 @@ pub(super) fn row_menu(
     layer: &mut Vec<El>,
 ) -> El {
     let asking = state
+        .ui
         .tab_menu
         .open
         .as_ref()
         .is_some_and(|(open_item, _)| open_item == item);
     let point = state
+        .ui
         .tab_menu
         .open
         .as_ref()

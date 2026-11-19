@@ -67,73 +67,75 @@ impl Default for FindState {
 
 /// Open Find while recording which shell/page field should regain focus.
 pub(super) fn open(state: &mut State, tx: &mut Tx) {
-    if state.shutdown || state.close_flow.window_closing() || state.review.is_some() {
+    if state.shutdown || state.ui.close_flow.window_closing() || state.ui.review.is_some() {
         return;
     }
-    if !state.find.open {
-        state.find.return_focus = return_focus_for(state.draft.focused, state.address.focused);
+    if !state.ui.find.open {
+        state.ui.find.return_focus =
+            return_focus_for(state.ui.draft.focused, state.ui.address.focused);
     }
-    state.find.open = true;
-    state.find.status.clear();
-    state.find.query.focused = true;
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.dialog_prompt.focused = false;
-    state.chrome_focused = true;
-    if state.find.return_focus == ReturnFocus::Page && state.active_browser().is_some() {
+    state.ui.find.open = true;
+    state.ui.find.status.clear();
+    state.ui.find.query.focused = true;
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.dialog_prompt.focused = false;
+    state.ui.chrome_focused = true;
+    if state.ui.find.return_focus == ReturnFocus::Page && state.active_browser().is_some() {
         // Cmd-F can arrive inside the app poll, before Rune commits the Find
         // row. Reassert both physical and Rune focus on the following poll.
-        state.find.deferred_focus = Some(DeferredFocus::Find);
-        state.find.defer_focus_once = true;
+        state.ui.find.deferred_focus = Some(DeferredFocus::Find);
+        state.ui.find.defer_focus_once = true;
     } else if let Some(browser) = state.active_browser() {
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
             let _ = runtime.focus(browser, false);
         }
     } else {
-        state.find.status = "Find is unavailable for this page.".into();
+        state.ui.find.status = "Find is unavailable for this page.".into();
     }
     state
+        .ui
         .find
         .query
-        .set_selection(0, state.find.query.text.len());
+        .set_selection(0, state.ui.find.query.text.len());
     tx.focus(FIND_QUERY_KEY, true);
     tx.wake_after(Duration::from_millis(1));
 }
 
 /// Stop the current native search and restore the exact shell/page focus owner.
 pub(super) fn close(state: &mut State, tx: &mut Tx) {
-    state.find.deferred_focus = None;
-    state.find.defer_focus_once = false;
-    if let Some(target) = state.find.target.take() {
+    state.ui.find.deferred_focus = None;
+    state.ui.find.defer_focus_once = false;
+    if let Some(target) = state.ui.find.target.take() {
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
             let _ = runtime.stop_find(target.browser, true);
         }
     }
-    state.find.open = false;
-    state.find.query.focused = false;
+    state.ui.find.open = false;
+    state.ui.find.query.focused = false;
     clear_result(state);
-    state.find.status.clear();
+    state.ui.find.status.clear();
 
-    match state.find.return_focus {
+    match state.ui.find.return_focus {
         ReturnFocus::Draft => {
-            state.address.focused = false;
-            state.draft.focused = true;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = true;
+            state.ui.address.focused = false;
+            state.ui.draft.focused = true;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = true;
             focus_shell_field(state, "rust-draft", tx);
         }
         ReturnFocus::Address => {
-            state.address.focused = true;
-            state.draft.focused = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = true;
+            state.ui.address.focused = true;
+            state.ui.draft.focused = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = true;
             focus_shell_field(state, "rust-address", tx);
         }
         ReturnFocus::Page => {
-            state.address.focused = false;
-            state.draft.focused = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = false;
+            state.ui.address.focused = false;
+            state.ui.draft.focused = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = false;
             tx.blur();
             if let (Some(item), Some(browser)) = (state.active_id(), state.active_browser()) {
                 let document_version = state
@@ -143,12 +145,12 @@ pub(super) fn close(state: &mut State, tx: &mut Tx) {
                     .and_then(|runtime| runtime.browser_state(browser).ok())
                     .map(|snapshot| snapshot.document_version);
                 if let Some(document_version) = document_version {
-                    state.find.deferred_focus = Some(DeferredFocus::Page {
+                    state.ui.find.deferred_focus = Some(DeferredFocus::Page {
                         item,
                         browser,
                         document_version,
                     });
-                    state.find.defer_focus_once = true;
+                    state.ui.find.defer_focus_once = true;
                 }
             }
         }
@@ -160,8 +162,8 @@ pub(super) fn close(state: &mut State, tx: &mut Tx) {
 /// focus to the page underneath that overlay.
 pub(super) fn close_for_overlay(state: &mut State, tx: &mut Tx) {
     close(state, tx);
-    state.find.deferred_focus = None;
-    state.find.defer_focus_once = false;
+    state.ui.find.deferred_focus = None;
+    state.ui.find.defer_focus_once = false;
 }
 
 fn focus_shell_field(state: &mut State, key: &str, tx: &mut Tx) {
@@ -175,7 +177,7 @@ fn focus_shell_field(state: &mut State, key: &str, tx: &mut Tx) {
 
 /// Consume Find-specific shortcuts before the consumer's general key handler.
 pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if !state.find.open {
+    if !state.ui.find.open {
         return false;
     }
     if event.key == Key::Escape {
@@ -192,11 +194,11 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 /// Record a real page click while the Find overlay remains open. Escape should
 /// return to the newly selected page instead of a field that launched Find.
 pub(super) fn page_focused(state: &mut State) {
-    if state.find.open {
-        state.find.deferred_focus = None;
-        state.find.defer_focus_once = false;
-        state.find.query.focused = false;
-        state.find.return_focus = ReturnFocus::Page;
+    if state.ui.find.open {
+        state.ui.find.deferred_focus = None;
+        state.ui.find.defer_focus_once = false;
+        state.ui.find.query.focused = false;
+        state.ui.find.return_focus = ReturnFocus::Page;
     }
 }
 
@@ -207,20 +209,20 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = false;
-    if let Some(pending) = state.find.deferred_focus.clone() {
-        if state.find.defer_focus_once {
+    if let Some(pending) = state.ui.find.deferred_focus.clone() {
+        if state.ui.find.defer_focus_once {
             // open/close may run in the same application poll. Let Rune commit
             // the changed row before touching AppKit's first responder.
-            state.find.defer_focus_once = false;
+            state.ui.find.defer_focus_once = false;
             tx.wake_after(Duration::from_millis(1));
         } else {
             let accepted = match &pending {
                 DeferredFocus::Find => {
-                    state.find.query.focused = true;
-                    state.address.focused = false;
-                    state.draft.focused = false;
-                    state.dialog_prompt.focused = false;
-                    state.chrome_focused = true;
+                    state.ui.find.query.focused = true;
+                    state.ui.address.focused = false;
+                    state.ui.draft.focused = false;
+                    state.ui.dialog_prompt.focused = false;
+                    state.ui.chrome_focused = true;
                     tx.focus(FIND_QUERY_KEY, true);
                     state
                         .active_browser()
@@ -256,11 +258,11 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 }
             };
             eprintln!("rust-find-focus-handoff target={pending:?} accepted={accepted}");
-            state.find.deferred_focus = None;
+            state.ui.find.deferred_focus = None;
             changed = true;
         }
     }
-    if !state.find.open {
+    if !state.ui.find.open {
         return changed;
     }
     let active_item = state.active_id();
@@ -279,7 +281,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     let (results, active_version) = observations;
 
     let target_current = match (
-        &state.find.target,
+        &state.ui.find.target,
         &active_item,
         active_browser,
         active_version,
@@ -290,14 +292,14 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
         _ => false,
     };
     if !target_current
-        && !state.find.query.text.is_empty()
-        && (active_browser.is_some() || state.find.target.is_some())
+        && !state.ui.find.query.text.is_empty()
+        && (active_browser.is_some() || state.ui.find.target.is_some())
     {
         retarget_query(state);
         changed = true;
     }
 
-    if let Some(target) = state.find.target.as_ref() {
+    if let Some(target) = state.ui.find.target.as_ref() {
         for result in results {
             if !result_target_matches(
                 &target.request,
@@ -315,14 +317,14 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             }
             let count = i64::from(result.count);
             let ordinal = (result.active_ordinal > 0).then_some(i64::from(result.active_ordinal));
-            changed |= state.find.final_update != result.final_update
-                || state.find.match_count != Some(count)
-                || state.find.active_ordinal != ordinal;
-            state.find.final_update = result.final_update;
-            state.find.match_count = Some(count);
-            state.find.active_ordinal = ordinal;
+            changed |= state.ui.find.final_update != result.final_update
+                || state.ui.find.match_count != Some(count)
+                || state.ui.find.active_ordinal != ordinal;
+            state.ui.find.final_update = result.final_update;
+            state.ui.find.match_count = Some(count);
+            state.ui.find.active_ordinal = ordinal;
             if result.final_update {
-                state.find.status.clear();
+                state.ui.find.status.clear();
             }
         }
     }
@@ -330,21 +332,21 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn retarget_query(state: &mut State) {
-    if let Some(old) = state.find.target.take() {
+    if let Some(old) = state.ui.find.target.take() {
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
             let _ = runtime.stop_find(old.browser, true);
         }
     }
     clear_result(state);
-    if state.find.query.text.is_empty() {
-        state.find.status.clear();
+    if state.ui.find.query.text.is_empty() {
+        state.ui.find.status.clear();
         return;
     }
     start_query(state, true);
 }
 
 fn query_changed(state: &mut State) {
-    if !state.find.open {
+    if !state.ui.find.open {
         return;
     }
     retarget_query(state);
@@ -352,14 +354,14 @@ fn query_changed(state: &mut State) {
 
 fn start_query(state: &mut State, forward: bool) {
     let Some(item) = state.active_id() else {
-        state.find.status = "Find is unavailable for this page.".into();
+        state.ui.find.status = "Find is unavailable for this page.".into();
         return;
     };
     let Some(browser) = state.active_browser() else {
-        state.find.status = "Find is unavailable for this page.".into();
+        state.ui.find.status = "Find is unavailable for this page.".into();
         return;
     };
-    let query = state.find.query.text.clone();
+    let query = state.ui.find.query.text.clone();
     let outcome = (|| {
         let mut slot = state.engine.borrow_mut();
         let runtime = slot.as_mut().ok_or(())?;
@@ -374,30 +376,30 @@ fn start_query(state: &mut State, forward: bool) {
     })();
     match outcome {
         Ok((document_version, request)) => {
-            state.find.target = Some(SearchTarget {
+            state.ui.find.target = Some(SearchTarget {
                 item,
                 browser,
                 document_version,
                 request,
             });
-            state.find.status = "Searching…".into();
+            state.ui.find.status = "Searching…".into();
         }
-        Err(_) => state.find.status = "Find is unavailable for this page.".into(),
+        Err(_) => state.ui.find.status = "Find is unavailable for this page.".into(),
     }
 }
 
 fn find_next(state: &mut State, forward: bool) {
     clear_result(state);
-    if state.find.query.text.is_empty() {
+    if state.ui.find.query.text.is_empty() {
         retarget_query(state);
-        state.find.status = "Enter text to find in this page.".into();
+        state.ui.find.status = "Enter text to find in this page.".into();
         return;
     }
     let (Some(item), Some(browser)) = (state.active_id(), state.active_browser()) else {
-        state.find.status = "Find is unavailable for this page.".into();
+        state.ui.find.status = "Find is unavailable for this page.".into();
         return;
     };
-    let same_target = state.find.target.as_ref().is_some_and(|target| {
+    let same_target = state.ui.find.target.as_ref().is_some_and(|target| {
         target.item == item
             && target.browser == browser
             && state
@@ -407,7 +409,7 @@ fn find_next(state: &mut State, forward: bool) {
                 .and_then(|runtime| runtime.browser_state(browser).ok())
                 .is_some_and(|snapshot| target.document_version == snapshot.document_version)
     });
-    let query = state.find.query.text.clone();
+    let query = state.ui.find.query.text.clone();
     let version_and_target = (|| {
         let mut slot = state.engine.borrow_mut();
         let runtime = slot.as_mut().ok_or(())?;
@@ -429,23 +431,23 @@ fn find_next(state: &mut State, forward: bool) {
     })();
     match version_and_target {
         Ok((document_version, request)) => {
-            state.find.target = Some(SearchTarget {
+            state.ui.find.target = Some(SearchTarget {
                 item,
                 browser,
                 document_version,
                 request,
             });
             clear_result(state);
-            state.find.status = "Searching…".into();
+            state.ui.find.status = "Searching…".into();
         }
-        Err(_) => state.find.status = "Find is unavailable for this page.".into(),
+        Err(_) => state.ui.find.status = "Find is unavailable for this page.".into(),
     }
 }
 
 fn clear_result(state: &mut State) {
-    state.find.match_count = None;
-    state.find.active_ordinal = None;
-    state.find.final_update = false;
+    state.ui.find.match_count = None;
+    state.ui.find.active_ordinal = None;
+    state.ui.find.final_update = false;
 }
 
 fn result_target_matches<R: Eq, B: Eq, I: Eq>(
@@ -499,7 +501,7 @@ fn forward_for_shift(shift: bool) -> bool {
 
 /// Return the exact height reserved above the CEF child while Find is visible.
 pub(super) fn height(state: &State) -> f64 {
-    if state.find.open {
+    if state.ui.find.open {
         FIND_ROW_HEIGHT
     } else {
         0.0
@@ -508,19 +510,19 @@ pub(super) fn height(state: &State) -> f64 {
 
 /// Render Find inside the page column, above its native CEF viewport.
 pub(super) fn view(state: &State) -> El {
-    if !state.find.open {
+    if !state.ui.find.open {
         return el();
     }
     let p = harbour::palette();
-    let available = state.active_browser().is_some() && !state.close_flow.window_closing();
+    let available = state.active_browser().is_some() && !state.ui.close_flow.window_closing();
     let result = result_message(
-        state.find.final_update,
-        state.find.match_count,
-        state.find.active_ordinal,
+        state.ui.find.final_update,
+        state.ui.find.match_count,
+        state.ui.find.active_ordinal,
     )
-    .or_else(|| (!state.find.status.is_empty()).then(|| state.find.status.clone()))
+    .or_else(|| (!state.ui.find.status.is_empty()).then(|| state.ui.find.status.clone()))
     .unwrap_or_default();
-    let field = text_input(&state.find.query, type_::BODY)
+    let field = text_input(&state.ui.find.query, type_::BODY)
         .key(FIND_QUERY_KEY)
         .label("Find in page")
         .single_line()
@@ -532,7 +534,7 @@ pub(super) fn view(state: &State) -> El {
         .radius(5.0)
         .fill(p.page)
         .placeholder("Find in page", p.secondary)
-        .on_edit(|s: &mut State| &mut s.find.query)
+        .on_edit(|s: &mut State| &mut s.ui.find.query)
         .on_input_change(|s: &mut State, _| query_changed(s))
         .on_submit(|s: &mut State, _tx: &mut Tx| find_next(s, true))
         .on_input_key(key);

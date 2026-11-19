@@ -120,30 +120,30 @@ mod tests {
             "about:blank".into(),
         );
         let item = state.active_id().unwrap();
-        state.browsers.insert(item.clone(), BrowserId(7));
+        state.ui.browsers.insert(item.clone(), BrowserId(7));
         close_tab(&mut state, &mut Tx::default());
         assert_eq!(
             state
                 .document
-                .tabs(&state.window, &state.space)
+                .tabs(&state.ui.window, &state.ui.space)
                 .unwrap()
                 .len(),
             1
         );
-        assert_eq!(state.close_flow.pending(), Some(&item));
-        assert!(state.close_flow.cancel(&item));
+        assert_eq!(state.ui.close_flow.pending(), Some(&item));
+        assert!(state.ui.close_flow.cancel(&item));
         assert_eq!(state.active_id(), Some(item.clone()));
         close_tab(&mut state, &mut Tx::default());
         commit_closed_tab(&mut state, &item);
-        assert!(state.close_flow.idle());
+        assert!(state.ui.close_flow.idle());
         assert!(
             state
                 .document
-                .tabs(&state.window, &state.space)
+                .tabs(&state.ui.window, &state.ui.space)
                 .unwrap()
                 .is_empty()
         );
-        assert!(!state.browsers.contains_key(&item));
+        assert!(!state.ui.browsers.contains_key(&item));
     }
 
     #[test]
@@ -159,8 +159,8 @@ mod tests {
             state
                 .document
                 .open_tab(
-                    &state.window,
-                    &state.space,
+                    &state.ui.window,
+                    &state.ui.space,
                     PaneID::new("peer-pane"),
                     SidebarItemID::new("peer"),
                     Some("Peer".into()),
@@ -168,10 +168,10 @@ mod tests {
                     false,
                 )
                 .unwrap();
-            state.address.replace_text("https://first.invalid/");
-            state.address.focused = focused;
+            state.ui.address.replace_text("https://first.invalid/");
+            state.ui.address.focused = focused;
             commit_closed_tab(&mut state, &first);
-            assert_eq!(state.address.text, "https://peer.invalid/");
+            assert_eq!(state.ui.address.text, "https://peer.invalid/");
         }
         let mut state = State::new(
             Rc::new(RefCell::new(None)),
@@ -182,8 +182,8 @@ mod tests {
         state
             .document
             .open_tab(
-                &state.window,
-                &state.space,
+                &state.ui.window,
+                &state.ui.space,
                 PaneID::new("background-pane"),
                 background.clone(),
                 Some("Background".into()),
@@ -191,9 +191,9 @@ mod tests {
                 false,
             )
             .unwrap();
-        state.address.replace_text("an unsubmitted peer draft");
-        state.address.focused = true;
+        state.ui.address.replace_text("an unsubmitted peer draft");
+        state.ui.address.focused = true;
         commit_closed_tab(&mut state, &background);
-        assert_eq!(state.address.text, "an unsubmitted peer draft");
+        assert_eq!(state.ui.address.text, "an unsubmitted peer draft");
     }
 }

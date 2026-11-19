@@ -147,8 +147,8 @@ pub(super) fn attach(
     if let Some(document) = restored {
         profiles::validate_product_persisted_document(&document)?;
         let window = &document.workspace().windows[0];
-        state.window = window.id.clone();
-        state.space = window
+        state.ui.window = window.id.clone();
+        state.ui.space = window
             .active_space_id_for_selection()
             .cloned()
             .ok_or_else(|| {
@@ -162,7 +162,7 @@ pub(super) fn attach(
         state.document = profiles::restore_product_document(state, document)?;
         if state
             .document
-            .tabs(&state.window, &state.space)
+            .tabs(&state.ui.window, &state.ui.space)
             .unwrap_or_default()
             .is_empty()
         {
@@ -172,8 +172,8 @@ pub(super) fn attach(
             state
                 .document
                 .open_tab(
-                    &state.window,
-                    &state.space,
+                    &state.ui.window,
+                    &state.ui.space,
                     pane,
                     item,
                     Some("New tab".into()),
@@ -182,17 +182,17 @@ pub(super) fn attach(
                 )
                 .map_err(|e| e.to_string())?;
         }
-        state.address.replace_text(
+        state.ui.address.replace_text(
             state
                 .document
-                .current_url(&state.window)
+                .current_url(&state.ui.window)
                 .unwrap_or("about:blank"),
         );
         eprintln!(
             "RUST_WORKSPACE_RESTORED tabs={}",
             state
                 .document
-                .tabs(&state.window, &state.space)
+                .tabs(&state.ui.window, &state.ui.space)
                 .unwrap_or_default()
                 .len()
         );
@@ -294,7 +294,7 @@ pub(super) fn flush(state: &mut State) -> bool {
 pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
     // Closing removes native resources and transient in-memory tabs; the full
     // restore checkpoint was saved before asking any page to close.
-    if state.close_flow.window_closing() {
+    if state.ui.close_flow.window_closing() {
         return false;
     }
     let Ok(current) = state.document.to_json() else {
@@ -422,8 +422,8 @@ mod tests {
         state
             .document
             .open_tab(
-                &state.window,
-                &state.space,
+                &state.ui.window,
+                &state.ui.space,
                 PaneID::new("pane-next"),
                 SidebarItemID::new("tab-next"),
                 Some("Next".into()),
@@ -431,9 +431,13 @@ mod tests {
                 true,
             )
             .unwrap();
-        let items = state.document.tabs(&state.window, &state.space).unwrap();
+        let items = state
+            .document
+            .tabs(&state.ui.window, &state.ui.space)
+            .unwrap();
         for (index, tab) in items.iter().enumerate() {
             state
+                .ui
                 .browsers
                 .insert(tab.id.clone(), BrowserId(index as i32 + 1));
         }
@@ -447,12 +451,12 @@ mod tests {
                 .load()
                 .unwrap()
                 .unwrap()
-                .tabs(&state.window, &state.space)
+                .tabs(&state.ui.window, &state.ui.space)
                 .unwrap()
                 .len(),
             2
         );
-        let accepted = state.close_flow.pending().unwrap().clone();
+        let accepted = state.ui.close_flow.pending().unwrap().clone();
         commit_closed_tab(&mut state, &accepted);
         poll(&mut state, &mut Tx::default());
         // Accepted native closures do not destroy the pre-quit disk checkpoint.
@@ -465,14 +469,14 @@ mod tests {
                 .load()
                 .unwrap()
                 .unwrap()
-                .tabs(&state.window, &state.space)
+                .tabs(&state.ui.window, &state.ui.space)
                 .unwrap()
                 .len(),
             2
         );
         advance_close(&mut state);
-        let stayed = state.close_flow.pending().unwrap().clone();
-        assert!(state.close_flow.cancel(&stayed));
+        let stayed = state.ui.close_flow.pending().unwrap().clone();
+        assert!(state.ui.close_flow.cancel(&stayed));
         assert!(flush(&mut state));
         let restored = state
             .persistence
@@ -482,7 +486,7 @@ mod tests {
             .load()
             .unwrap()
             .unwrap();
-        let tabs = restored.tabs(&state.window, &state.space).unwrap();
+        let tabs = restored.tabs(&state.ui.window, &state.ui.space).unwrap();
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].id, stayed);
         drop(state);
@@ -508,7 +512,7 @@ mod tests {
         let mut tx = Tx::default();
         profiles::configure(&mut configured).unwrap();
         profiles::add_profile(&mut configured, "Work", &mut tx).unwrap();
-        let work_space = configured.space.as_str().to_owned();
+        let work_space = configured.ui.space.as_str().to_owned();
         let mut value = configured.document.to_value().unwrap();
         value["document"]["windows"][0]["activeSpaceID"] =
             serde_json::json!({"rawValue": work_space.clone()});
@@ -523,9 +527,9 @@ mod tests {
         );
         profiles::configure(&mut startup).unwrap();
         attach(&mut startup, store, Some(restored)).unwrap();
-        assert_eq!(startup.space.as_str(), work_space);
+        assert_eq!(startup.ui.space.as_str(), work_space);
         assert_eq!(
-            startup.document.current_url(&startup.window),
+            startup.document.current_url(&startup.ui.window),
             Some("https://example.test/")
         );
         drop(startup);
@@ -658,14 +662,14 @@ mod tests {
         let original_private_profile = original.profile_ui.private_profile_id.clone().unwrap();
         let original_private_tab = original
             .document
-            .tabs(&original.window, &private_space)
+            .tabs(&original.ui.window, &private_space)
             .unwrap()[0]
             .id
             .clone();
         original
             .document
             .open_tab(
-                &original.window,
+                &original.ui.window,
                 &SpaceID::new("sp_rust_personal"),
                 PaneID::new("00000000-0000-4000-8000-000000000011"),
                 SidebarItemID::new("00000000-0000-4000-8000-000000000012"),
@@ -674,7 +678,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        original.draft.replace_text("private draft secret");
+        original.ui.draft.replace_text("private draft secret");
         let mut document_value = original.document.to_value().unwrap();
         document_value["document"]["windows"][0]["activeSpaceID"] =
             serde_json::json!({"rawValue": private_space.as_str()});
@@ -725,15 +729,15 @@ mod tests {
         );
         profiles::configure_product(&mut startup, true, false).unwrap();
         attach(&mut startup, store, Some(restored)).unwrap();
-        assert_eq!(startup.space.as_str(), "sp_rust_personal");
-        assert!(startup.draft.text.is_empty());
+        assert_eq!(startup.ui.space.as_str(), "sp_rust_personal");
+        assert!(startup.ui.draft.text.is_empty());
         let fresh_private_space = startup.profile_ui.private_space_id.clone().unwrap();
         assert_ne!(fresh_private_space, private_space);
         let fresh_private_profile = startup.profile_ui.private_profile_id.as_deref().unwrap();
         assert_ne!(fresh_private_profile, original_private_profile);
         let private_tabs = startup
             .document
-            .tabs(&startup.window, &fresh_private_space)
+            .tabs(&startup.ui.window, &fresh_private_space)
             .unwrap();
         assert_eq!(private_tabs.len(), 1);
         assert_ne!(private_tabs[0].id, original_private_tab);
@@ -741,13 +745,13 @@ mod tests {
         assert_eq!(
             startup
                 .document
-                .tabs(&startup.window, &SpaceID::new("sp_rust_personal"))
+                .tabs(&startup.ui.window, &SpaceID::new("sp_rust_personal"))
                 .unwrap()
                 .len(),
             2
         );
         assert_eq!(status(&startup), "Saved locally");
-        startup.space = fresh_private_space;
+        startup.ui.space = fresh_private_space;
         assert_eq!(status(&startup), "Private · Session only");
         drop(startup);
         drop(original);
@@ -777,7 +781,7 @@ mod tests {
         let agent_profile = original.profile_ui.agent_profile_id.clone().unwrap();
         let retained_agent_item = original
             .document
-            .tabs(&original.window, &agent_space)
+            .tabs(&original.ui.window, &agent_space)
             .unwrap()[0]
             .id
             .clone();
@@ -797,8 +801,8 @@ mod tests {
         private["unpinned"][0]["content"]["value"]["url"] =
             serde_json::json!("https://private-secret.example/private");
         original.document = WorkspaceDocument::from_value(value).unwrap();
-        original.space = private_space.clone();
-        original.draft.replace_text("private draft secret");
+        original.ui.space = private_space.clone();
+        original.ui.draft.replace_text("private draft secret");
 
         let store = WorkspaceFileStore::acquire(&file).unwrap();
         store.save(&original.document).unwrap();
@@ -814,7 +818,7 @@ mod tests {
         assert_eq!(restored.workspace().profiles.len(), 2);
         assert_eq!(
             restored
-                .tabs(&original.window, &agent_space)
+                .tabs(&original.ui.window, &agent_space)
                 .unwrap()
                 .iter()
                 .map(|tab| tab.id.as_str())
@@ -836,8 +840,8 @@ mod tests {
         );
         profiles::configure_product(&mut startup, true, true).unwrap();
         attach(&mut startup, store, Some(restored)).unwrap();
-        assert_eq!(startup.space.as_str(), "sp_rust_personal");
-        assert!(startup.draft.text.is_empty());
+        assert_eq!(startup.ui.space.as_str(), "sp_rust_personal");
+        assert!(startup.ui.draft.text.is_empty());
         assert_eq!(
             startup.profile_ui.agent_profile_id.as_deref(),
             Some(agent_profile.as_str())
@@ -848,7 +852,7 @@ mod tests {
         );
         let agent_tabs = startup
             .document
-            .tabs(&startup.window, &agent_space)
+            .tabs(&startup.ui.window, &agent_space)
             .unwrap();
         assert_eq!(agent_tabs.len(), 2);
         assert!(agent_tabs.iter().any(|tab| tab.id == retained_agent_item));
@@ -859,7 +863,7 @@ mod tests {
         assert_ne!(fresh_private_space, private_space);
         let private_tabs = startup
             .document
-            .tabs(&startup.window, &fresh_private_space)
+            .tabs(&startup.ui.window, &fresh_private_space)
             .unwrap();
         assert_eq!(private_tabs.len(), 1);
         assert_eq!(private_tabs[0].url.as_deref(), Some("about:blank"));

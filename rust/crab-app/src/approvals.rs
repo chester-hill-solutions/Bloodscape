@@ -12,7 +12,7 @@ pub(super) fn resolve(state: &mut State, decision: ApprovalDecision) {
         return;
     };
     if !agent::resolve(state, id, decision) {
-        state.notice = "That approval request expired before it was answered.".into();
+        state.ui.notice = "That approval request expired before it was answered.".into();
     }
     state.approvals.retain(|request| request.id != id);
 }

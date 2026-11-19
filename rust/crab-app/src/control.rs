@@ -104,7 +104,7 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             let Some(url) = text("url") else {
                 return json!({"ok": false, "error": "url is required"});
             };
-            state.address.replace_text(url);
+            state.ui.address.replace_text(url);
             navigate(state, tx);
         }
         "new_tab" => new_tab(state, tx),
@@ -143,8 +143,8 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
                 return json!({"ok": false, "error": "position must be left, right, top, bottom or center"});
             };
             match state.document.move_pane_beside(
-                &state.window,
-                &state.space,
+                &state.ui.window,
+                &state.ui.space,
                 &SidebarItemID::new(source),
                 &SidebarItemID::new(target),
                 position,
@@ -163,10 +163,12 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             ) else {
                 return json!({"ok": false, "error": "split and fraction are required"});
             };
-            match state
-                .document
-                .resize_pane_split(&state.window, &state.space, &split, fraction)
-            {
+            match state.document.resize_pane_split(
+                &state.ui.window,
+                &state.ui.space,
+                &split,
+                fraction,
+            ) {
                 Ok(()) => {
                     state.sync_browsers();
                     tx.wake_after(Duration::from_millis(1));
@@ -178,7 +180,7 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             let Some(item) = text("item") else {
                 return json!({"ok": false, "error": "item is required"});
             };
-            let Some(browser) = state.browsers.get(&SidebarItemID::new(item)).copied() else {
+            let Some(browser) = state.ui.browsers.get(&SidebarItemID::new(item)).copied() else {
                 return json!({"ok": false, "error": "that tab has no browser yet"});
             };
             let mut slot = state.engine.borrow_mut();
@@ -208,7 +210,7 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             };
             match state
                 .document
-                .move_pane_by(&state.window, &state.space, &item, delta)
+                .move_pane_by(&state.ui.window, &state.ui.space, &item, delta)
             {
                 Ok(()) => {
                     state.sync_browsers();
@@ -222,14 +224,14 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
                 return json!({"ok": false, "error": "item is required"});
             };
             let item = SidebarItemID::new(item);
-            state.pane_menu = if state.pane_menu.as_ref() == Some(&item) {
+            state.ui.pane_menu = if state.ui.pane_menu.as_ref() == Some(&item) {
                 None
             } else {
                 Some(item)
             };
             tx.wake_after(Duration::from_millis(1));
         }
-        "toggle_sidebar" => state.context_collapsed = !state.context_collapsed,
+        "toggle_sidebar" => state.ui.context_collapsed = !state.ui.context_collapsed,
         "open_settings" => settings::open(state),
         "quit" => request_close(state, tx),
         other => return json!({"ok": false, "error": format!("unknown op {other}")}),
@@ -244,7 +246,7 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
 fn snapshot(state: &State) -> Value {
     let tabs = state
         .document
-        .tabs(&state.window, &state.space)
+        .tabs(&state.ui.window, &state.ui.space)
         .unwrap_or_default()
         .into_iter()
         .map(|tab| {
@@ -268,8 +270,8 @@ fn snapshot(state: &State) -> Value {
     let split = state
         .document
         .workspace()
-        .window(&state.window)
-        .and_then(|window| window.space(&state.space))
+        .window(&state.ui.window)
+        .and_then(|window| window.space(&state.ui.space))
         .and_then(|space| space.effective_pane_layout())
         .and_then(|layout| match layout {
             crab_state::PaneLayout::Split { id, .. } => Some(id),
@@ -280,20 +282,20 @@ fn snapshot(state: &State) -> Value {
         "active_pane": state
             .document
             .workspace()
-            .window(&state.window)
-            .and_then(|window| window.space(&state.space))
+            .window(&state.ui.window)
+            .and_then(|window| window.space(&state.ui.space))
             .and_then(|space| space.effective_active_pane_id())
             .map(|pane| pane.as_str().to_owned()),
-        "url": state.document.current_url(&state.window),
-        "address": state.address.text,
+        "url": state.document.current_url(&state.ui.window),
+        "address": state.ui.address.text,
         "tabs": tabs,
         "panes": panes,
         "split": split,
-        "notice": state.notice,
-        "sidebar_collapsed": state.context_collapsed,
+        "notice": state.ui.notice,
+        "sidebar_collapsed": state.ui.context_collapsed,
         "settings_open": settings::is_open(state),
         "library_open": library::is_open(state),
         "agent_connected": state.agent_clients > 0,
-        "components_open": state.components.open,
+        "components_open": state.ui.components.open,
     })
 }

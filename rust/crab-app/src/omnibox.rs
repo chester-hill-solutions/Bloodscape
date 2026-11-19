@@ -41,40 +41,40 @@ pub(super) fn open(state: &mut State) {
     if blocked(state) {
         return;
     }
-    state.omnibox.open = true;
-    state.omnibox.query.clone_from(&state.address.text);
-    state.omnibox.selected = Some(Target::Address(state.address.text.clone()));
+    state.ui.omnibox.open = true;
+    state.ui.omnibox.query.clone_from(&state.ui.address.text);
+    state.ui.omnibox.selected = Some(Target::Address(state.ui.address.text.clone()));
 }
 
 /// Hide the suggestions without replacing the in-progress address draft.
 pub(super) fn dismiss(state: &mut State, tx: &mut Tx) {
-    if !state.omnibox.open {
+    if !state.ui.omnibox.open {
         return;
     }
-    state.omnibox.open = false;
-    state.omnibox.selected = None;
+    state.ui.omnibox.open = false;
+    state.ui.omnibox.selected = None;
     tx.wake_after(Duration::from_millis(1));
 }
 
 /// Called from Rune's post-edit input callback so typing never changes tabs.
 pub(super) fn changed(state: &mut State, _tx: &mut Tx) {
-    if !state.address.focused || blocked(state) {
+    if !state.ui.address.focused || blocked(state) {
         return;
     }
-    state.omnibox.open = true;
-    if state.omnibox.query != state.address.text {
-        state.omnibox.query.clone_from(&state.address.text);
-        state.omnibox.selected = Some(Target::Address(state.address.text.clone()));
+    state.ui.omnibox.open = true;
+    if state.ui.omnibox.query != state.ui.address.text {
+        state.ui.omnibox.query.clone_from(&state.ui.address.text);
+        state.ui.omnibox.selected = Some(Target::Address(state.ui.address.text.clone()));
     }
 }
 
 pub(super) fn candidates(state: &State) -> Vec<Candidate> {
     candidates_for(
         &state.document,
-        &state.window,
-        &state.space,
-        &state.address.text,
-        &state.observed_titles,
+        &state.ui.window,
+        &state.ui.space,
+        &state.ui.address.text,
+        &state.ui.observed_titles,
         &state.history,
     )
 }
@@ -270,12 +270,12 @@ fn match_score(
 }
 
 pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if !state.omnibox.open {
+    if !state.ui.omnibox.open {
         return false;
     }
     // Let Rune finish/cancel the active IME composition before interpreting
     // Return, Escape, or arrow keys as picker commands.
-    if state.address.is_composing() {
+    if state.ui.address.is_composing() {
         return false;
     }
     if blocked(state) {
@@ -285,6 +285,7 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     changed(state, tx);
     let rows = candidates(state);
     let selected = state
+        .ui
         .omnibox
         .selected
         .as_ref()
@@ -293,12 +294,12 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     match &event.key {
         Key::Down if !rows.is_empty() => {
             let index = (selected + 1).min(rows.len() - 1);
-            state.omnibox.selected = Some(rows[index].target.clone());
+            state.ui.omnibox.selected = Some(rows[index].target.clone());
             true
         }
         Key::Up if !rows.is_empty() => {
             let index = selected.saturating_sub(1);
-            state.omnibox.selected = Some(rows[index].target.clone());
+            state.ui.omnibox.selected = Some(rows[index].target.clone());
             true
         }
         Key::Enter if !rows.is_empty() => {
@@ -315,10 +316,10 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn blocked(state: &State) -> bool {
-    state.close_flow.window_closing()
-        || state.review.is_some()
-        || !state.pending_dialogs.is_empty()
-        || state.find.open
+    state.ui.close_flow.window_closing()
+        || state.ui.review.is_some()
+        || !state.ui.pending_dialogs.is_empty()
+        || state.ui.find.open
         || native_flows::review_open(state)
         || auth_flows::review_open(state)
 }
@@ -404,14 +405,14 @@ fn activate(state: &mut State, target: Target, tx: &mut Tx) {
     }
     if !target_is_current(
         &state.document,
-        &state.window,
-        &state.space,
-        &state.address.text,
-        &state.observed_titles,
+        &state.ui.window,
+        &state.ui.space,
+        &state.ui.address.text,
+        &state.ui.observed_titles,
         &state.history,
         &target,
     ) {
-        state.notice = match target {
+        state.ui.notice = match target {
             Target::Address(_) => "The address changed before the suggestion was selected.".into(),
             Target::Tab { .. } => "That tab is no longer available in this space.".into(),
             Target::History { .. } => "That visit is no longer available in this profile.".into(),
@@ -421,19 +422,19 @@ fn activate(state: &mut State, target: Target, tx: &mut Tx) {
     }
     match target {
         Target::Address(_) => {
-            state.omnibox.open = false;
-            state.omnibox.selected = None;
+            state.ui.omnibox.open = false;
+            state.ui.omnibox.selected = None;
             super::navigate(state, tx);
         }
         Target::Tab { item, .. } => {
-            state.omnibox.open = false;
-            state.omnibox.selected = None;
+            state.ui.omnibox.open = false;
+            state.ui.omnibox.selected = None;
             super::select_tab(state, item, tx);
         }
         Target::History { url, .. } => {
-            state.omnibox.open = false;
-            state.omnibox.selected = None;
-            state.address.replace_text(&url);
+            state.ui.omnibox.open = false;
+            state.ui.omnibox.selected = None;
+            state.ui.address.replace_text(&url);
             super::navigate(state, tx);
         }
     }
@@ -441,12 +442,12 @@ fn activate(state: &mut State, target: Target, tx: &mut Tx) {
 
 pub(super) fn view(state: &State) -> El {
     let key = "rust-omnibox-suggestions";
-    if !state.omnibox.open || !state.address.focused || blocked(state) {
+    if !state.ui.omnibox.open || !state.ui.address.focused || blocked(state) {
         return el().key(key).h(0.0);
     }
     let rows = candidates(state);
     if rows.is_empty() {
-        let message = address_error(&state.address.text).unwrap_or("Type an address or search");
+        let message = address_error(&state.ui.address.text).unwrap_or("Type an address or search");
         return col()
             .key(key)
             .w_full()
@@ -456,6 +457,7 @@ pub(super) fn view(state: &State) -> El {
             .child(text(message).color(harbour::palette().secondary));
     }
     let selected = state
+        .ui
         .omnibox
         .selected
         .as_ref()

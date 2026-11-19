@@ -52,11 +52,12 @@ impl Default for AuthFlows {
 }
 
 pub(super) fn review_open(state: &State) -> bool {
-    state.auth_flows.review.is_some()
+    state.ui.auth_flows.review.is_some()
 }
 
 pub(super) fn needs_response(state: &State, browser: BrowserId) -> bool {
     state
+        .ui
         .auth_flows
         .pending
         .iter()
@@ -74,11 +75,12 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
         .as_mut()
         .and_then(|runtime| runtime.pending_auth_challenges().ok())
         .unwrap_or_default();
-    let changed = state.auth_flows.pending != pending;
-    state.auth_flows.pending = pending;
+    let changed = state.ui.auth_flows.pending != pending;
+    state.ui.auth_flows.pending = pending;
 
-    let stale_review = state.auth_flows.review.as_ref().is_some_and(|review| {
+    let stale_review = state.ui.auth_flows.review.as_ref().is_some_and(|review| {
         !state
+            .ui
             .auth_flows
             .pending
             .iter()
@@ -86,9 +88,9 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
     });
     let mut changed = changed;
     if stale_review {
-        let review = state.auth_flows.review.take().expect("review checked");
+        let review = state.ui.auth_flows.review.take().expect("review checked");
         clear_credentials(state);
-        state.auth_flows.notice = "Sign-in request ended".into();
+        state.ui.auth_flows.notice = "Sign-in request ended".into();
         let same_document = review.return_browser.is_some_and(|browser| {
             state.active_browser() == Some(browser)
                 && state
@@ -103,27 +105,27 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
         if same_document {
             restore_focus(state, review, tx);
         } else {
-            state.auth_flows.deferred_focus = None;
-            state.auth_flows.defer_focus_once = false;
-            state.address.focused = false;
-            state.draft.focused = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = false;
+            state.ui.auth_flows.deferred_focus = None;
+            state.ui.auth_flows.defer_focus_once = false;
+            state.ui.address.focused = false;
+            state.ui.draft.focused = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = false;
             state.sync_browsers();
             tx.blur();
         }
         changed = true;
     }
 
-    if let Some(review) = state.auth_flows.review.as_ref() {
+    if let Some(review) = state.ui.auth_flows.review.as_ref() {
         let key = controls(review.challenge.id)
             .iter()
             .any(|control| Some(control.key.as_str()) == tx.focused());
         if !key {
             let key = control_key(review.challenge.id, "cancel");
             tx.focus(key.clone(), true);
-            state.auth_flows.deferred_focus = Some(DeferredFocus::Rune(key));
-            state.auth_flows.defer_focus_once = true;
+            state.ui.auth_flows.deferred_focus = Some(DeferredFocus::Rune(key));
+            state.ui.auth_flows.defer_focus_once = true;
             changed = true;
         }
     }
@@ -132,10 +134,11 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn active_profile_challenges(state: &State) -> Vec<PendingAuthChallenge> {
-    let Some(profile) = profiles::spec_for_space(state, &state.space).ok() else {
+    let Some(profile) = profiles::spec_for_space(state, &state.ui.space).ok() else {
         return Vec::new();
     };
     state
+        .ui
         .auth_flows
         .pending
         .iter()
@@ -145,26 +148,27 @@ fn active_profile_challenges(state: &State) -> Vec<PendingAuthChallenge> {
 }
 
 fn return_focus(state: &State) -> dialogs::ReturnFocus {
-    if state.draft.focused {
+    if state.ui.draft.focused {
         dialogs::ReturnFocus::Draft
-    } else if state.address.focused {
+    } else if state.ui.address.focused {
         dialogs::ReturnFocus::Address
     } else {
-        state.last_chrome_edit
+        state.ui.last_chrome_edit
     }
 }
 
 fn begin_review(state: &mut State, id: AuthChallengeId, tx: &mut Tx) {
     if state.shutdown
-        || state.close_flow.window_closing()
-        || state.find.open
-        || state.review.is_some()
+        || state.ui.close_flow.window_closing()
+        || state.ui.find.open
+        || state.ui.review.is_some()
         || native_flows::review_open(state)
         || review_open(state)
     {
         return;
     }
     let Some(challenge) = state
+        .ui
         .auth_flows
         .pending
         .iter()
@@ -173,27 +177,28 @@ fn begin_review(state: &mut State, id: AuthChallengeId, tx: &mut Tx) {
     else {
         return;
     };
-    let Some(profile) = profiles::spec_for_space(state, &state.space).ok() else {
+    let Some(profile) = profiles::spec_for_space(state, &state.ui.space).ok() else {
         return;
     };
     if challenge.profile != profile {
         return;
     }
     let Some(item) = state
+        .ui
         .browsers
         .iter()
         .find_map(|(item, browser)| (*browser == challenge.browser_id).then(|| item.clone()))
     else {
-        state.auth_flows.notice = "Requesting page is unavailable".into();
+        state.ui.auth_flows.notice = "Requesting page is unavailable".into();
         return;
     };
     let prior_focus = return_focus(state);
     if state.active_id().as_ref() != Some(&item) {
         if let Err(error) = state
             .document
-            .select_item(&state.window, &state.space, &item)
+            .select_item(&state.ui.window, &state.ui.space, &item)
         {
-            state.auth_flows.notice = error.to_string();
+            state.ui.auth_flows.notice = error.to_string();
             return;
         }
         state.sync_browsers();
@@ -204,21 +209,21 @@ fn begin_review(state: &mut State, id: AuthChallengeId, tx: &mut Tx) {
         .as_ref()
         .and_then(|runtime| runtime.browser_state(challenge.browser_id).ok())
         .map(|snapshot| snapshot.document_version);
-    state.auth_flows.review = Some(AuthReview {
+    state.ui.auth_flows.review = Some(AuthReview {
         challenge,
         return_focus: prior_focus,
         return_item: state.active_id(),
         return_browser: state.active_browser(),
         return_document_version: document_version,
     });
-    state.auth_flows.notice.clear();
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.dialog_prompt.focused = false;
-    state.auth_flows.username.focused = false;
-    state.auth_flows.password.focused = false;
-    state.chrome_focused = true;
-    if let Some(window) = state.shell.borrow().as_ref() {
+    state.ui.auth_flows.notice.clear();
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.dialog_prompt.focused = false;
+    state.ui.auth_flows.username.focused = false;
+    state.ui.auth_flows.password.focused = false;
+    state.ui.chrome_focused = true;
+    if let Some(window) = state.ui.shell.borrow().as_ref() {
         window.open();
     }
     state.sync_browsers();
@@ -237,7 +242,7 @@ fn cancel_challenge(state: &mut State, id: AuthChallengeId) -> bool {
 }
 
 fn submit_credentials(state: &mut State, tx: &mut Tx) {
-    let Some(review) = state.auth_flows.review.clone() else {
+    let Some(review) = state.ui.auth_flows.review.clone() else {
         return;
     };
     let current = state
@@ -250,12 +255,12 @@ fn submit_credentials(state: &mut State, tx: &mut Tx) {
         });
     if !current {
         let _ = cancel_challenge(state, review.challenge.id);
-        state.auth_flows.notice = "Sign-in request ended".into();
+        state.ui.auth_flows.notice = "Sign-in request ended".into();
         restore_focus(state, review, tx);
         return;
     }
-    let username = state.auth_flows.username.text.clone();
-    let password = state.auth_flows.password.text.clone();
+    let username = state.ui.auth_flows.username.text.clone();
+    let password = state.ui.auth_flows.password.text.clone();
     clear_credentials(state);
     let result = state.engine.borrow_mut().as_mut().map(|runtime| {
         runtime.resolve_auth_challenge(
@@ -265,27 +270,27 @@ fn submit_credentials(state: &mut State, tx: &mut Tx) {
     });
     match result {
         Some(Ok(())) => {
-            state.auth_flows.review = None;
-            state.auth_flows.notice.clear();
+            state.ui.auth_flows.review = None;
+            state.ui.auth_flows.notice.clear();
             restore_focus(state, review, tx);
         }
         _ => {
-            state.auth_flows.notice =
+            state.ui.auth_flows.notice =
                 "Sign-in could not be completed. Enter credentials again.".into();
-            state.auth_flows.username.focused = true;
-            state.auth_flows.password.focused = false;
+            state.ui.auth_flows.username.focused = true;
+            state.ui.auth_flows.password.focused = false;
             tx.focus(control_key(review.challenge.id, "username"), true);
         }
     }
 }
 
 fn cancel_from_panel(state: &mut State, tx: &mut Tx) {
-    let Some(review) = state.auth_flows.review.clone() else {
+    let Some(review) = state.ui.auth_flows.review.clone() else {
         return;
     };
     let _ = cancel_challenge(state, review.challenge.id);
-    state.auth_flows.review = None;
-    state.auth_flows.notice.clear();
+    state.ui.auth_flows.review = None;
+    state.ui.auth_flows.notice.clear();
     clear_credentials(state);
     restore_focus(state, review, tx);
 }
@@ -293,16 +298,16 @@ fn cancel_from_panel(state: &mut State, tx: &mut Tx) {
 /// Cancel auth first when the app is quitting. The caller continues its normal
 /// close queue after this exact challenge has been answered.
 pub(super) fn cancel_review(state: &mut State, tx: &mut Tx) {
-    let Some(review) = state.auth_flows.review.take() else {
+    let Some(review) = state.ui.auth_flows.review.take() else {
         clear_credentials(state);
         return;
     };
     let _ = cancel_challenge(state, review.challenge.id);
     clear_credentials(state);
-    state.auth_flows.notice.clear();
-    state.auth_flows.deferred_focus = None;
-    state.auth_flows.defer_focus_once = false;
-    state.chrome_focused = false;
+    state.ui.auth_flows.notice.clear();
+    state.ui.auth_flows.deferred_focus = None;
+    state.ui.auth_flows.defer_focus_once = false;
+    state.ui.chrome_focused = false;
     state.sync_browsers();
     tx.blur();
 }
@@ -310,22 +315,22 @@ pub(super) fn cancel_review(state: &mut State, tx: &mut Tx) {
 /// A profile switch clears transient credentials and the active form while
 /// leaving CEF's outstanding challenge queued for its owning profile.
 pub(super) fn profile_changed(state: &mut State) {
-    state.auth_flows.review = None;
+    state.ui.auth_flows.review = None;
     clear_credentials(state);
-    state.auth_flows.deferred_focus = None;
-    state.auth_flows.defer_focus_once = false;
+    state.ui.auth_flows.deferred_focus = None;
+    state.ui.auth_flows.defer_focus_once = false;
 }
 
 fn restore_focus(state: &mut State, review: AuthReview, tx: &mut Tx) {
     clear_credentials(state);
-    state.auth_flows.review = None;
+    state.ui.auth_flows.review = None;
     state.sync_browsers();
     match review.return_focus {
         dialogs::ReturnFocus::Draft => {
-            state.address.focused = false;
-            state.draft.focused = true;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = true;
+            state.ui.address.focused = false;
+            state.ui.draft.focused = true;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = true;
             tx.focus("rust-draft", true);
             if let Some(browser) = state.active_browser() {
                 if let Some(runtime) = state.engine.borrow_mut().as_mut() {
@@ -335,10 +340,10 @@ fn restore_focus(state: &mut State, review: AuthReview, tx: &mut Tx) {
             queue_rune_focus(state, "rust-draft");
         }
         dialogs::ReturnFocus::Address => {
-            state.address.focused = true;
-            state.draft.focused = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = true;
+            state.ui.address.focused = true;
+            state.ui.draft.focused = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = true;
             tx.focus("rust-address", true);
             if let Some(browser) = state.active_browser() {
                 if let Some(runtime) = state.engine.borrow_mut().as_mut() {
@@ -348,22 +353,22 @@ fn restore_focus(state: &mut State, review: AuthReview, tx: &mut Tx) {
             queue_rune_focus(state, "rust-address");
         }
         dialogs::ReturnFocus::Page => {
-            state.address.focused = false;
-            state.draft.focused = false;
-            state.dialog_prompt.focused = false;
-            state.chrome_focused = false;
+            state.ui.address.focused = false;
+            state.ui.draft.focused = false;
+            state.ui.dialog_prompt.focused = false;
+            state.ui.chrome_focused = false;
             tx.blur();
             if let (Some(item), Some(browser), Some(document_version)) = (
                 review.return_item,
                 review.return_browser,
                 review.return_document_version,
             ) {
-                state.auth_flows.deferred_focus = Some(DeferredFocus::Page {
+                state.ui.auth_flows.deferred_focus = Some(DeferredFocus::Page {
                     item,
                     browser,
                     document_version,
                 });
-                state.auth_flows.defer_focus_once = true;
+                state.ui.auth_flows.defer_focus_once = true;
             }
         }
     }
@@ -371,20 +376,20 @@ fn restore_focus(state: &mut State, review: AuthReview, tx: &mut Tx) {
 }
 
 fn queue_rune_focus(state: &mut State, key: impl Into<String>) {
-    state.auth_flows.deferred_focus = Some(DeferredFocus::Rune(key.into()));
-    state.auth_flows.defer_focus_once = true;
+    state.ui.auth_flows.deferred_focus = Some(DeferredFocus::Rune(key.into()));
+    state.ui.auth_flows.defer_focus_once = true;
 }
 
 fn settle_deferred_focus(state: &mut State, tx: &mut Tx) -> bool {
-    let Some(focus) = state.auth_flows.deferred_focus.clone() else {
+    let Some(focus) = state.ui.auth_flows.deferred_focus.clone() else {
         return false;
     };
-    if state.auth_flows.defer_focus_once {
-        state.auth_flows.defer_focus_once = false;
+    if state.ui.auth_flows.defer_focus_once {
+        state.ui.auth_flows.defer_focus_once = false;
         tx.wake_after(Duration::from_millis(1));
         return false;
     }
-    state.auth_flows.deferred_focus = None;
+    state.ui.auth_flows.deferred_focus = None;
     match focus {
         DeferredFocus::Rune(key) if review_open(state) => {
             if let Some(browser) = state.active_browser() {
@@ -417,10 +422,10 @@ fn settle_deferred_focus(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn clear_credentials(state: &mut State) {
-    state.auth_flows.username = TextEdit::default();
+    state.ui.auth_flows.username = TextEdit::default();
     let mut password = TextEdit::default();
     password.set_secure(true);
-    state.auth_flows.password = password;
+    state.ui.auth_flows.password = password;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -462,7 +467,7 @@ fn control_key(id: AuthChallengeId, action: &str) -> String {
 }
 
 fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    let Some(review) = state.auth_flows.review.as_ref() else {
+    let Some(review) = state.ui.auth_flows.review.as_ref() else {
         return false;
     };
     if event.is_command('q') {
@@ -528,8 +533,8 @@ fn activate_space(state: &mut State, id: AuthChallengeId, tx: &mut Tx) -> bool {
 }
 
 fn focus_control(state: &mut State, key: &str, tx: &mut Tx) {
-    state.auth_flows.username.focused = key.ends_with("-username");
-    state.auth_flows.password.focused = key.ends_with("-password");
+    state.ui.auth_flows.username.focused = key.ends_with("-username");
+    state.ui.auth_flows.password.focused = key.ends_with("-password");
     tx.focus(key.to_owned(), true);
 }
 
@@ -539,10 +544,10 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub(super) fn panel(state: &State) -> El {
     let p = harbour::palette();
-    if native_flows::review_open(state) || state.review.is_some() || state.find.open {
+    if native_flows::review_open(state) || state.ui.review.is_some() || state.ui.find.open {
         return el().h(0.0);
     }
-    if let Some(review) = state.auth_flows.review.as_ref() {
+    if let Some(review) = state.ui.auth_flows.review.as_ref() {
         let challenge = &review.challenge;
         let origin = safe_metadata(&challenge.origin_url, 200);
         let host = safe_metadata(&challenge.host, 120);
@@ -586,9 +591,9 @@ pub(super) fn panel(state: &State) -> El {
                     .color(p.secondary),
             );
         }
-        if !state.auth_flows.notice.is_empty() {
+        if !state.ui.auth_flows.notice.is_empty() {
             content = content.child(
-                text(&state.auth_flows.notice)
+                text(&state.ui.auth_flows.notice)
                     .role("status")
                     .wrap()
                     .color(p.secondary),
@@ -603,7 +608,7 @@ pub(super) fn panel(state: &State) -> El {
         let submit = auth_button(submit_key, "Sign in");
         return content
             .child(
-                text_input(&state.auth_flows.username, type_::BODY)
+                text_input(&state.ui.auth_flows.username, type_::BODY)
                     .key(username_key)
                     .label("Username")
                     .w_full()
@@ -614,10 +619,10 @@ pub(super) fn panel(state: &State) -> El {
                     .fill(p.page)
                     .placeholder("Username", p.secondary)
                     .single_line()
-                    .on_edit(|state: &mut State| &mut state.auth_flows.username),
+                    .on_edit(|state: &mut State| &mut state.ui.auth_flows.username),
             )
             .child(
-                text_input(&state.auth_flows.password, type_::BODY)
+                text_input(&state.ui.auth_flows.password, type_::BODY)
                     .key(password_key)
                     .label("Password")
                     .w_full()
@@ -629,10 +634,11 @@ pub(super) fn panel(state: &State) -> El {
                     .placeholder("Password", p.secondary)
                     .single_line()
                     .secure()
-                    .on_edit(|state: &mut State| &mut state.auth_flows.password),
+                    .on_edit(|state: &mut State| &mut state.ui.auth_flows.password),
             )
             .child(cancel.on_press_tx(move |state: &mut State, tx| {
                 if state
+                    .ui
                     .auth_flows
                     .review
                     .as_ref()
@@ -643,6 +649,7 @@ pub(super) fn panel(state: &State) -> El {
             }))
             .child(submit.on_press_tx(move |state: &mut State, tx| {
                 if state
+                    .ui
                     .auth_flows
                     .review
                     .as_ref()
@@ -736,12 +743,12 @@ mod tests {
             Rc::new(RefCell::new(AttachmentState::Pending)),
             "about:blank".into(),
         );
-        state.auth_flows.username.replace_text("prior-user");
-        state.auth_flows.password.replace_text("prior-secret");
+        state.ui.auth_flows.username.replace_text("prior-user");
+        state.ui.auth_flows.password.replace_text("prior-secret");
         clear_credentials(&mut state);
-        assert!(state.auth_flows.username.text.is_empty());
-        assert!(state.auth_flows.password.text.is_empty());
-        assert!(state.auth_flows.password.is_secure());
+        assert!(state.ui.auth_flows.username.text.is_empty());
+        assert!(state.ui.auth_flows.password.text.is_empty());
+        assert!(state.ui.auth_flows.password.is_secure());
     }
 
     #[test]

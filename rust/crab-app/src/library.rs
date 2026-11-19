@@ -39,19 +39,19 @@ impl Default for LibraryState {
 
 /// Leave the Library when another context surface takes the column.
 pub(super) fn dismiss(state: &mut State) {
-    state.library.open = false;
-    state.library.query.focused = false;
-    state.library.focus_pending = false;
+    state.ui.library.open = false;
+    state.ui.library.query.focused = false;
+    state.ui.library.focus_pending = false;
 }
 
 pub(super) fn is_open(state: &State) -> bool {
-    state.library.open
+    state.ui.library.open
 }
 
 fn blocked(state: &State) -> bool {
-    state.close_flow.window_closing()
-        || state.review.is_some()
-        || state.find.open
+    state.ui.close_flow.window_closing()
+        || state.ui.review.is_some()
+        || state.ui.find.open
         || native_flows::review_open(state)
         || auth_flows::review_open(state)
 }
@@ -60,13 +60,13 @@ pub(super) fn open(state: &mut State, _tx: &mut Tx) {
     if blocked(state) {
         return;
     }
-    state.library.open = true;
-    state.library.confirm_clear = false;
-    state.library.focus_pending = true;
-    state.library.query.focused = true;
-    state.address.focused = false;
-    state.draft.focused = false;
-    state.chrome_focused = true;
+    state.ui.library.open = true;
+    state.ui.library.confirm_clear = false;
+    state.ui.library.focus_pending = true;
+    state.ui.library.query.focused = true;
+    state.ui.address.focused = false;
+    state.ui.draft.focused = false;
+    state.ui.chrome_focused = true;
     if let (Some(browser), Some(runtime)) =
         (state.active_browser(), state.engine.borrow_mut().as_mut())
     {
@@ -76,10 +76,10 @@ pub(super) fn open(state: &mut State, _tx: &mut Tx) {
 
 /// Which rail destination the Library is showing, as `[page, history, bookmarks, downloads]`.
 pub(super) fn rail_selection(state: &State) -> [bool; 4] {
-    if !state.library.open {
+    if !state.ui.library.open {
         return [true, false, false, false];
     }
-    match state.library.tab {
+    match state.ui.library.tab {
         Tab::History => [false, true, false, false],
         Tab::Bookmarks => [false, false, true, false],
         Tab::Downloads => [false, false, false, true],
@@ -87,8 +87,8 @@ pub(super) fn rail_selection(state: &State) -> [bool; 4] {
 }
 
 fn show_tab(state: &mut State, tab: Tab, tx: &mut Tx) {
-    state.library.tab = tab;
-    state.library.confirm_clear = false;
+    state.ui.library.tab = tab;
+    state.ui.library.confirm_clear = false;
     open(state, tx);
 }
 
@@ -105,14 +105,14 @@ pub(super) fn open_downloads(state: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn close(state: &mut State, tx: &mut Tx) {
-    if !state.library.open {
+    if !state.ui.library.open {
         return;
     }
-    state.library.open = false;
-    state.library.query.focused = false;
-    state.library.focus_pending = false;
-    state.library.confirm_clear = false;
-    state.chrome_focused = false;
+    state.ui.library.open = false;
+    state.ui.library.query.focused = false;
+    state.ui.library.focus_pending = false;
+    state.ui.library.confirm_clear = false;
+    state.ui.chrome_focused = false;
     if let Some(browser) = state.active_browser() {
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
             let _ = runtime.focus(browser, true);
@@ -124,16 +124,16 @@ pub(super) fn close(state: &mut State, tx: &mut Tx) {
 /// The panel is rendered one frame after opening, so focus is asserted from the
 /// following poll.
 pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
-    if !state.library.focus_pending {
+    if !state.ui.library.focus_pending {
         return false;
     }
-    state.library.focus_pending = false;
+    state.ui.library.focus_pending = false;
     tx.focus(QUERY_KEY, true);
     true
 }
 
 pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if !state.library.open || state.library.query.is_composing() {
+    if !state.ui.library.open || state.ui.library.query.is_composing() {
         return false;
     }
     if event.key == Key::Escape {
@@ -147,8 +147,8 @@ fn current_profile(state: &State) -> Option<EngineProfileID> {
     state
         .document
         .workspace()
-        .window(&state.window)?
-        .space(&state.space)
+        .window(&state.ui.window)?
+        .space(&state.ui.space)
         .map(|space| space.profile_id.clone())
 }
 
@@ -160,8 +160,8 @@ struct Row {
 }
 
 fn rows(state: &State, profile: &EngineProfileID) -> Vec<Row> {
-    let query = state.library.query.text.trim();
-    match state.library.tab {
+    let query = state.ui.library.query.text.trim();
+    match state.ui.library.tab {
         Tab::History => state
             .history
             .search_in_profile(profile, query, 50)
@@ -208,12 +208,12 @@ fn rows(state: &State, profile: &EngineProfileID) -> Vec<Row> {
 
 fn open_url(state: &mut State, url: String, tx: &mut Tx) {
     close(state, tx);
-    state.address.replace_text(&url);
+    state.ui.address.replace_text(&url);
     super::navigate(state, tx);
 }
 
 fn remove_row(state: &mut State, row: &Row) {
-    match state.library.tab {
+    match state.ui.library.tab {
         Tab::History => {
             state.history.remove_id(&row.id);
         }
@@ -281,17 +281,17 @@ pub(super) fn sidebar(state: &State) -> El {
         )
         .child(text(scope_note).color(p.secondary).w_full().wrap())
         .child(
-            rune_kit::TextInput::new(&state.library.query)
+            rune_kit::TextInput::new(&state.ui.library.query)
                 .label("Search library")
                 .placeholder("Search")
                 .width(None)
-                .on_edit(|state: &mut State| &mut state.library.query)
+                .on_edit(|state: &mut State| &mut state.ui.library.query)
                 .on_key(key)
                 .build(k)
                 .key(QUERY_KEY),
         );
 
-    let section_title = match state.library.tab {
+    let section_title = match state.ui.library.tab {
         Tab::History => "History",
         Tab::Bookmarks => "Bookmarks",
         Tab::Downloads => "Downloads",
@@ -299,7 +299,7 @@ pub(super) fn sidebar(state: &State) -> El {
     let mut entries_section = ui::SidebarSection::new(section_title).count(entries.len());
     if entries.is_empty() {
         entries_section = entries_section.row(
-            text(if state.library.query.text.trim().is_empty() {
+            text(if state.ui.library.query.text.trim().is_empty() {
                 "Nothing saved here yet."
             } else {
                 "No matches in this profile."
@@ -332,8 +332,8 @@ pub(super) fn sidebar(state: &State) -> El {
         }
     }
 
-    let clear = if state.library.tab == Tab::History {
-        let confirm = state.library.confirm_clear;
+    let clear = if state.ui.library.tab == Tab::History {
+        let confirm = state.ui.library.confirm_clear;
         ui::Button::new(if confirm {
             "Confirm clear"
         } else {
@@ -349,13 +349,13 @@ pub(super) fn sidebar(state: &State) -> El {
         .build()
         .key("rust-library-clear")
         .on_press_tx(|state: &mut State, _tx: &mut Tx| {
-            if state.library.confirm_clear {
+            if state.ui.library.confirm_clear {
                 if let Some(profile) = current_profile(state) {
                     state.history.remove_profile(&profile);
                 }
-                state.library.confirm_clear = false;
+                state.ui.library.confirm_clear = false;
             } else {
-                state.library.confirm_clear = true;
+                state.ui.library.confirm_clear = true;
             }
         })
     } else {
@@ -418,7 +418,7 @@ mod tests {
             .bookmarks
             .add("https://saved.example/", "Saved", Some(&profile), 1.0);
         open(&mut state, &mut Tx::default());
-        state.library.tab = Tab::Bookmarks;
+        state.ui.library.tab = Tab::Bookmarks;
         let rows = rows(&state, &profile);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "Saved");

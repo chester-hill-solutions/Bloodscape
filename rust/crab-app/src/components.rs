@@ -14,7 +14,7 @@ pub(super) const GRAB_PNG: &[u8] = include_bytes!("../assets/crab-mark.png");
 /// The grab at `size` points. Falls back to the line glyph on the first frames, before
 /// the image decode wakes the app.
 pub(super) fn grab(state: &State, size: f32) -> El {
-    match state.grab.as_ref().filter(|image| image.is_ready()) {
+    match state.ui.grab.as_ref().filter(|image| image.is_ready()) {
         Some(image) => el().w(size).h(size).pixels(image.pixels()),
         None => rune::icon(&icons::CRAB, size * 0.8).color(harbour::palette().brand),
     }
@@ -32,11 +32,11 @@ pub(super) struct ComponentsState {
 pub(super) fn open(state: &mut State) {
     settings::close(state);
     library::dismiss(state);
-    state.components.open = true;
+    state.ui.components.open = true;
 }
 
 pub(super) fn close(state: &mut State) {
-    state.components.open = false;
+    state.ui.components.open = false;
 }
 
 fn color(hex: &str) -> rune::Color {
@@ -394,24 +394,24 @@ fn inputs(state: &State) -> El {
         .w_full()
         .gap(12.0)
         .child(
-            ui::field(&state.components.field, "Field", "Type here")
-                .on_edit(|state: &mut State| &mut state.components.field)
+            ui::field(&state.ui.components.field, "Field", "Type here")
+                .on_edit(|state: &mut State| &mut state.ui.components.field)
                 .w(260.0)
                 .key("kit-field"),
         )
         .child(
-            ui::search_field(&state.components.search, "Search", "Search components")
-                .on_edit(|state: &mut State| &mut state.components.search)
+            ui::search_field(&state.ui.components.search, "Search", "Search components")
+                .on_edit(|state: &mut State| &mut state.ui.components.search)
                 .w(260.0)
                 .key("kit-search"),
         );
-    let note = rune_kit::TextArea::new(&state.components.note)
+    let note = rune_kit::TextArea::new(&state.ui.components.note)
         .label("Note")
         .width(Some(400.0))
         .placeholder("Write a note…")
         .rows(3)
         .max_height(120.0)
-        .on_edit(|state: &mut State| &mut state.components.note)
+        .on_edit(|state: &mut State| &mut state.ui.components.note)
         .build(harbour::kit())
         .key("kit-note");
     section(
@@ -646,13 +646,13 @@ fn agent(state: &State) -> El {
                         .build(),
                 ),
         );
-    let composer = rune_kit::TextArea::new(&state.components.composer)
+    let composer = rune_kit::TextArea::new(&state.ui.components.composer)
         .label("Message")
         .width(Some(330.0))
         .placeholder("Write a message…")
         .rows(3)
         .max_height(100.0)
-        .on_edit(|state: &mut State| &mut state.components.composer)
+        .on_edit(|state: &mut State| &mut state.ui.components.composer)
         .build(harbour::kit())
         .key("kit-composer");
     section(
