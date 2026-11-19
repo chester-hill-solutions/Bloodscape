@@ -337,6 +337,30 @@ fn open_select_update_and_projection_share_the_document_owner() {
 }
 
 #[test]
+fn updating_a_tab_url_reports_only_real_changes() {
+    let mut doc = empty_browser();
+    let space = SpaceID::new("sp_demo");
+    let item = SidebarItemID::new("si_demo");
+    assert!(doc
+        .update_tab_url(&item, Some("https://same.example/".into()))
+        .unwrap());
+    // A settled page reports the same URL on every poll.
+    assert!(!doc
+        .update_tab_url(&item, Some("https://same.example/".into()))
+        .unwrap());
+    assert!(doc
+        .update_tab_url(&item, Some("https://next.example/".into()))
+        .unwrap());
+    assert!(doc.update_tab_url(&item, None).unwrap());
+    assert!(!doc.update_tab_url(&item, None).unwrap());
+    assert_eq!(doc.tabs(&WindowID::new("ws_demo"), &space).unwrap()[0].url, None);
+    assert_eq!(
+        doc.update_tab_url(&SidebarItemID::new("si_missing"), None),
+        Err(SelectionError::UnknownItem)
+    );
+}
+
+#[test]
 fn close_active_tab_falls_back_and_archives_only_after_last_pane_closes() {
     let mut doc = empty_browser();
     let window = WindowID::new("ws_demo");

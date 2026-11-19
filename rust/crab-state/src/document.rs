@@ -664,6 +664,9 @@ impl WorkspaceDocument {
 
     /// Updates the stored URL on the typed tab item; no engine/browser state is
     /// created or retained by this model operation.
+    /// Records a tab's current URL. Returns whether the stored value changed:
+    /// a settled page reports the same URL on every poll, and a poll that
+    /// rewrote the document each time would redraw and re-persist for nothing.
     pub fn update_tab_url(
         &mut self,
         item_id: &SidebarItemID,
@@ -676,17 +679,23 @@ impl WorkspaceDocument {
                         return Err(SelectionError::ItemIsNotTab);
                     }
                     if let Some(url) = url {
-                        item.content
-                            .value
-                            .as_object_mut()
-                            .ok_or_else(|| {
-                                SelectionError::InvalidDocument("tab value is not an object".into())
-                            })?
-                            .insert("url".into(), Value::String(url));
-                    } else if let Some(value) = item.content.value.as_object_mut() {
-                        value.remove("url");
+                        let value = item.content.value.as_object_mut().ok_or_else(|| {
+                            SelectionError::InvalidDocument("tab value is not an object".into())
+                        })?;
+                        let next = Value::String(url);
+                        if value.get("url") == Some(&next) {
+                            return Ok(false);
+                        }
+                        value.insert("url".into(), next);
+                        return Ok(true);
                     }
-                    return Ok(true);
+                    let cleared = item
+                        .content
+                        .value
+                        .as_object_mut()
+                        .and_then(|value| value.remove("url"))
+                        .is_some();
+                    return Ok(cleared);
                 }
             }
         }
