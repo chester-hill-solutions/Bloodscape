@@ -1,5 +1,0 @@
-# Known no-ambush violations that cannot be fixed in the same change.
-#
-# Format: path:line
-# This file is EMPTY at landing. A stale entry fails the gate, so the ratchet only turns down.
-# Add an entry only with a linked row that removes it.

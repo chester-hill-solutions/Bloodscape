@@ -1,7 +1,5 @@
-# Build products and the vendored engine: several hundred megabytes, all reproducible.
-.build/
+# Build products and the pinned engine: several hundred megabytes, all reproducible.
 dist/
-.cef/
 /.cache/crab-rust/
 
 # A 75 MB binary slice of Arc.app. The part worth keeping is the report beside it

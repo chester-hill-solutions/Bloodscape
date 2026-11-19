@@ -309,10 +309,9 @@ mod tests {
 
     #[test]
     fn carries_the_current_tool_name_contract_verbatim() {
+        // The Swift twin this fixture was once checked against is retired with the
+        // Swift application; the copy here is the contract now.
         let names = fixture("tool-name-contract.txt");
-        let source_fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../Tests/AgentSurfaceTests/Fixtures/tool-name-contract.txt");
-        assert_eq!(fs::read(&source_fixture).unwrap(), names.as_bytes());
         assert_eq!(names.lines().count(), 69);
         assert_eq!(names.lines().next(), Some("answer_turn"));
         assert_eq!(names.lines().last(), Some("wait_for_selector"));

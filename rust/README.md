@@ -2,9 +2,9 @@
 
 `crab-app` is the primary application target and builds the `crabscape` executable.
 It composes Rune/Harbour, `crab-state`, `crab-cef`, `crab-agent` and `crab-protocol`
-under one workspace document and one file-store writer. The accepted consumer
-was moved here from the Rune spike; the spike compatibility target uses the
-same application source. [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole execution plan.
+under one workspace document and one file-store writer. The Rune spike that
+prototyped it is retired (history at `897c114e`); this workspace is the only build.
+[MASTER-PLAN.md](../MASTER-PLAN.md) is the sole execution plan.
 
 ## Build and package
 
@@ -79,10 +79,12 @@ agent tabs are omitted from saved workspaces unless explicitly retained;
 disconnect cancels pending work and leaves tabs live. Agent cookies are not
 described as private-session storage.
 
-The provider advertises all 69 descriptors and executes eleven tools:
-`capabilities`, six browser-state reads, `open_tab`, `navigate`,
-`wait_for_navigation` and `get_page_text`. Remaining tools, Send and Snip do
-not claim execution. Private identity/tabs/drafts are recreated on restart.
+The provider advertises all 69 descriptors and executes twenty of them: the
+browser-state reads, tab creation and navigation, page text and the page actions.
+`capabilities` reports the set a connection actually implements, and
+[AGENT-SURFACE.md](../AGENT-SURFACE.md) is the contract. Declared-but-unimplemented
+tools, Send and Snip do not claim execution. Private identity/tabs/drafts are
+recreated on restart.
 Use the same profile/agent launch flags when restoring that candidate’s support
 directory; unsupported topology is refused with the file preserved.
 
@@ -102,20 +104,19 @@ them; live Swift execution is not required for Rust checks.
 
 ## Recorded acceptance
 
-The current review preview is `dist/CrabScape-Library-P20.app` (display name
-"CrabScape Library", executable `crabscape-library`) with
-[dist receipt](../dist/CrabScape-Library-P20-validation.json). V29 remains the
-prior accepted Harbour preview for comparison.
+Preview bundles are development output, rebuilt with the packager above; the
+review previews named in earlier revisions (V29, Library P20) are not kept in the
+tree. Their receipts are in [`evidence/`](../evidence/README.md).
 
-[Profile-slice acceptance](../../evidence/profile-slice-validation.json) records
+[Profile-slice acceptance](../evidence/profile-slice-validation.json) records
 the person-profile surface: durable first-run identity, create, switch, rename,
 one session-only private space, the restart projection and a confirmed delete
 with the startup cache purge, the native Profile menu, per-profile history, bookmarks and downloads, the
 Library panel and the toolbar star, with 271 Rust tests
-and the packaged native journeys (`../evidence/verify-rust-profiles.py`). `.plan/profile-parity.md` is the design and
+and the packaged native journeys (the generator is in git history at `897c114e`). `.plan/profile-parity.md` is the design and
 parity record.
 
-[V29 Harbour acceptance](../../evidence/rust-harbour-validation.json) records
+[V29 Harbour acceptance](../evidence/rust-harbour-validation.json) records
 201 distinct Rust tests (146 core + 55 app), 13 SDK/packaging checks and the
 packaged native rename/pin/reorder, live-title, blank-tab and current-space
 address-picker journeys. Page inputs and chat drafts kept focus and values;
@@ -126,7 +127,7 @@ the saved workspace. Two audited exits left zero owned processes, an unlocked
 writer and no endpoint. V29 is open in a third review session. Superseded
 V26/V27/V28 generated previews were removed, with profiles and evidence retained.
 
-The earlier [V26 product acceptance](../../evidence/rust-product-validation.json)
+The earlier [V26 product acceptance](../evidence/rust-product-validation.json)
 records the R1/R2 promotion and a clean source-export build/package with identical
 browser/helper hashes. That clean-export result applies to V26. Use a separate
 Cargo target directory for source-export checks: test binaries may embed their
@@ -136,16 +137,16 @@ remain open; R3.2 next adds space/folder organization through the same Rust owne
 
 Historical receipts describe bounded capture-time acceptance, not the current
 process inventory or a distribution pass. The V25 [authentication/private
-receipt](../../evidence/rust-auth-private-validation.json) records 170 Rust
+receipt](../evidence/rust-auth-private-validation.json) records 170 Rust
 tests and 45 fixture tests, nine fixed-loopback Basic-auth challenges, private
 context retirement/restart and two clean exits. Earlier accepted slices cover
-[browsing](../../evidence/rust-native-browser-validation.json),
-[store/dialog lifecycle](../../evidence/rust-native-flows-validation.json),
-[agent reads](../../evidence/rust-agent-read-validation.json),
-[owned tabs/Find](../../evidence/rust-agent-journey-validation.json),
-[permissions/downloads](../../evidence/rust-native-services-validation.json),
-[keyboard](../../evidence/rust-keyboard-validation.json) and
-[persistent profiles](../../evidence/rust-profile-validation.json).
+[browsing](../evidence/rust-native-browser-validation.json),
+[store/dialog lifecycle](../evidence/rust-native-flows-validation.json),
+[agent reads](../evidence/rust-agent-read-validation.json),
+[owned tabs/Find](../evidence/rust-agent-journey-validation.json),
+[permissions/downloads](../evidence/rust-native-services-validation.json),
+[keyboard](../evidence/rust-keyboard-validation.json) and
+[persistent profiles](../evidence/rust-profile-validation.json).
 
 Real providers, keychain behavior, real-store migration, full accessibility,
 remaining native/tool families and complete Swift retirement remain open.

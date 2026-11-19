@@ -1026,7 +1026,8 @@ when unhealthy. It
 never opens the socket, so it is safe while a repl owns a slot, and it uses the same `0/1/2/3` exit
 codes as `doctor`. `doctor` remains the diagnostic report; `status` is the question asked first.
 When the app's tool digest differs from the catalogue this `crab` was built from — or the record
-predates the build block — both print a stale-bundle warning naming `./scripts/bundle.sh`. The
+predates the build block — both print a stale-bundle warning naming the current build
+(`python3 scripts/build-rust-app.py`). The
 running `.app` is named on its own `bundle:` line whenever the app reports it, and the warning
 repeats that path: several development bundles share one identifier, so opening a second one only
 activates the running app (`FIELD-NOTES-16.md` §8).

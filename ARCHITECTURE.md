@@ -1,6 +1,6 @@
 # crab-browser — architecture blueprint
 
-> **Architecture decision, 2026-11-15:** CrabScape’s application-owned implementation moves fully to Rust: Rune/Harbour UI, state and stores, CEF host/helpers/platform lifecycle, agent service and CLI. [MASTER-PLAN.md](MASTER-PLAN.md) owns current architecture, sequencing and acceptance. Retain CEF/Chromium and the engine/authority boundaries. Swift ownership diagrams, SwiftPM layering and implementation choices below are historical contract references; they do not prescribe a retained Swift owner, bridge or live fallback. Rust work is validated through Cargo and actual Rust behavior, without a Swift build/test prerequisite. Replaced Swift paths are retired as their Rust replacements are accepted.
+> **Architecture decision, 2026-11-15:** CrabScape’s application-owned implementation moves fully to Rust: Rune/Harbour UI, state and stores, CEF host/helpers/platform lifecycle, agent service and CLI. [MASTER-PLAN.md](MASTER-PLAN.md) owns current architecture, sequencing and acceptance. Retain CEF/Chromium and the engine/authority boundaries. Swift ownership diagrams, SwiftPM layering and implementation choices below are historical contract references; they do not prescribe a retained Swift owner, bridge or live fallback. Rust work is validated through Cargo and actual Rust behavior, without a Swift build/test prerequisite. Replaced Swift paths are retired as their Rust replacements are accepted; as of 2026-11-19 the Swift application is **removed from the tree** (git history at `897c114e`). Source paths named below are historical references to that implementation; the code that runs is `rust/`.
 
 This document records the architecture decisions for crab-browser: the engine, the state model,
 the domain model, and the build order. Each decision states the rationale that supports it here,
@@ -235,15 +235,8 @@ Two findings that will bite later, both worth designing around now:
    development; a real Team ID is required before the sandbox works, before keychain grants
    persist across rebuilds, and before distribution.
 
-Reproduce:
-
-```sh
-cd spike
-swift build
-swift package --allow-writing-to-package-directory --allow-network-connections all \
-      cef bundle --product CrabSpike
-open dist/CrabSpike.app
-```
+That spike ran as `swift build` + `swift package cef bundle --product CrabSpike`; the
+commands are in history with it (`897c114e`) and nothing in the current build runs them.
 
 ### M0 built: the seam is real, and it holds
 
