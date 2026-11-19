@@ -183,6 +183,44 @@ fn move_tab_reorders_only_inside_its_tier_and_edges_are_exact_noops() {
 }
 
 #[test]
+fn move_tab_to_drops_a_tab_above_or_below_the_one_under_the_pointer() {
+    let mut doc = document();
+    // si_c onto si_a's upper half: it takes si_a's place.
+    assert!(doc
+        .move_tab_to(&window(), &home(), &tab("si_c"), &tab("si_a"), false)
+        .unwrap());
+    assert_eq!(
+        tier_ids(&doc.to_value().unwrap(), "unpinned"),
+        ["si_c", "si_a", "si_b"]
+    );
+
+    // si_c onto si_b's lower half: below it.
+    assert!(doc
+        .move_tab_to(&window(), &home(), &tab("si_c"), &tab("si_b"), true)
+        .unwrap());
+    assert_eq!(
+        tier_ids(&doc.to_value().unwrap(), "unpinned"),
+        ["si_a", "si_b", "si_c"]
+    );
+
+    // A tab dropped on itself, or on the edge it already holds, is an exact no-op.
+    let edge = doc.clone();
+    assert!(!doc
+        .move_tab_to(&window(), &home(), &tab("si_c"), &tab("si_c"), true)
+        .unwrap());
+    assert_eq!(doc, edge);
+
+    // Pinned and unpinned are separate lists: a drop across them lands nowhere.
+    doc.set_tab_pinned(&window(), &home(), &tab("si_a"), true)
+        .unwrap();
+    let across = doc.clone();
+    assert!(!doc
+        .move_tab_to(&window(), &home(), &tab("si_a"), &tab("si_b"), true)
+        .unwrap());
+    assert_eq!(doc, across);
+}
+
+#[test]
 fn stale_foreign_and_unsupported_targets_refuse_without_mutation() {
     let mut input: Value = serde_json::from_str(V7).unwrap();
     let space = &mut input["document"]["windows"][0]["spaces"][0];

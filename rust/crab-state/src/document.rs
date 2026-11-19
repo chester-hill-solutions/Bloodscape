@@ -784,6 +784,52 @@ impl WorkspaceDocument {
         Ok(true)
     }
 
+    /// Moves a tab to the place another tab holds, within the pair's shared tier:
+    /// `after` puts it below the target instead of above it. This is the drop a
+    /// pointer drag makes, where [`Self::move_tab`] steps one place per call.
+    pub fn move_tab_to(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        item_id: &SidebarItemID,
+        target_id: &SidebarItemID,
+        after: bool,
+    ) -> Result<bool, SelectionError> {
+        let (window_index, space_index, tier, item_index, in_folder) =
+            self.organization_target(window_id, space_id, item_id)?;
+        if in_folder {
+            return Err(SelectionError::ItemIsInFolder);
+        }
+        let (target_window, target_space, target_tier, target_index, target_in_folder) =
+            self.organization_target(window_id, space_id, target_id)?;
+        // Pinned and unpinned are separate lists: a drop across them lands nowhere.
+        if (target_window, target_space, &target_tier) != (window_index, space_index, &tier) {
+            return Ok(false);
+        }
+        if target_in_folder {
+            return Err(SelectionError::ItemIsInFolder);
+        }
+        if item_id == target_id {
+            return Ok(false);
+        }
+        let items = match tier {
+            TabTier::Pinned => {
+                &mut self.envelope.document.windows[window_index].spaces[space_index].pinned
+            }
+            TabTier::Unpinned => {
+                &mut self.envelope.document.windows[window_index].spaces[space_index].unpinned
+            }
+        };
+        let Some(moved) = (item_index < items.len()).then(|| items.remove(item_index)) else {
+            return Err(SelectionError::UnknownItem);
+        };
+        // The target keeps its own index once the moved tab is out of the list.
+        let destination = target_index.saturating_sub(usize::from(item_index < target_index));
+        let insert = if after { destination + 1 } else { destination };
+        items.insert(insert.min(items.len()), moved);
+        Ok(true)
+    }
+
     /// Creates a space in an existing profile with one blank tab. The first tab
     /// is part of the space invariant; callers navigate it afterwards.
     #[allow(clippy::too_many_arguments)]

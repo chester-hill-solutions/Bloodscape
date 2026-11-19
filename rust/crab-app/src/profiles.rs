@@ -532,7 +532,7 @@ fn select_profile_space_internal(
     if state.space == space_id {
         return Ok(());
     }
-    organization::close_for_context_change(state);
+    tab_menu::settle(state, tx);
     omnibox::dismiss(state, tx);
     let Some(window) = state.document.workspace().window(&state.window) else {
         return Err("Profile window is missing".into());
@@ -589,11 +589,11 @@ fn switcher_blocked(state: &State) -> bool {
 
 /// Opens the switcher, clears its drafts and arms the new-profile field so
 /// "New Profile" is one keystroke away rather than two clicks.
-pub(super) fn open_switcher(state: &mut State, _tx: &mut Tx) {
+pub(super) fn open_switcher(state: &mut State, tx: &mut Tx) {
     if switcher_blocked(state) {
         return;
     }
-    organization::close_for_context_change(state);
+    tab_menu::settle(state, tx);
     let current_name = current_profile(state)
         .map(|profile| profile.name)
         .unwrap_or_default();

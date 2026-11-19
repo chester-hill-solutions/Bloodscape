@@ -147,8 +147,11 @@ def build_parser(legacy):
         parser.add_argument("--helper", type=Path, required=True)
         parser.add_argument("--framework", type=Path, required=True)
         parser.add_argument("--compile-receipt", type=Path)
-        parser.add_argument("--fixture", type=Path,
-                            default=ROOT / "spike/rune-cef/rust-browser-fixture.html")
+        parser.add_argument(
+            "--fixture",
+            type=Path,
+            help="loopback fixture page the legacy slice opens (or pass --start-url)",
+        )
         parser.add_argument("--reuse-framework-signature", action="store_true")
         parser.add_argument("--framework-source-receipt", type=Path)
         parser.add_argument("--disposable", action="store_true", default=True)
@@ -190,7 +193,6 @@ def main(legacy=False):
         executable_name = "CrabRustBrowser"
         bundle_name = "CrabRustBrowser"
         start_url = args.start_url
-        fixture_path = args.fixture.resolve(strict=True)
         if start_url:
             try:
                 parsed = urlsplit(start_url)
@@ -202,8 +204,10 @@ def main(legacy=False):
                     or parsed.username is not None or parsed.password is not None
                     or port == 0):
                 parser.error("--start-url must be a loopback HTTP(S) fixture without credentials")
+        elif args.fixture:
+            start_url = args.fixture.resolve(strict=True).as_uri()
         else:
-            start_url = fixture_path.as_uri()
+            parser.error("legacy packaging needs --fixture or --start-url")
         support_dir = None
         explicit_support_dir = None
         framework_source_receipt = args.framework_source_receipt

@@ -246,3 +246,36 @@ window views would fight over one "current space" and diverge on writes.
 The engine and profile contexts stay app-level: CEF runtimes hold the profile
 contexts, and `create_browser_in_profile` attaches the view to the requesting
 window's parent view.
+
+## Tab row controls (2026-11-19)
+
+The `Organize tab` panel is gone. Everything it held now lives on the tab's own row in
+the tab list, where the person already is:
+
+- **Rename** — the row's label becomes a field in place (`SidebarRow::renaming`, the
+  same control the space and folder rows use). Double-click the row, right-click it and
+  choose Rename, or use the row's `⋯`. Return or clicking anywhere else keeps what was
+  typed; Escape puts the old name back. A blank name clears the custom title so the
+  page's own shows. `tab_menu::poll` commits as soon as the field loses focus, which is
+  what makes "click out and it saves" true without a Save button. There is no pair of
+  `Earlier`/`Later` buttons, no `Save name`, and no `Cancel`.
+- **Pin** — a tack appears at the row's end while the pointer is over it, and pins or
+  unpins from there. Folder members do not offer it.
+- **Close** — the row's status slot carries `×`: always on the tab in front, and under
+  the pointer on the others (the kit swaps the `⋯` out for it).
+- **Reorder** — drag a row onto another row: above its middle drops before it, below
+  drops after (`WorkspaceDocument::move_tab_to`). Dragging onto a pane header still
+  moves the tab beside that pane, so one drag handler serves both.
+- **Menu** — right-click the row, or press its `⋯`. Rename, Pin/Unpin, Move to a
+  sibling space, Close tab.
+
+The context menu is a `rune_kit::Menu` at the press point, with the view wrapped in
+`rune_kit::root` so its layer mounts above the shell. It is kept to 164 points wide and
+right-aligned into the sidebar: the native page view paints above Rune content, so a
+menu that reached past the chrome would be half covered.
+
+The footer lost `Close tab`, `Organize tab`, `Split right`, `Split down` and
+`New folder`; it is `New tab` only. Splitting moved into the pane's own `⋯` panel,
+next to rotate, move, equalize and close. Folders still load and render in existing
+workspaces, but the chrome no longer creates them, so the `New folder` action is gone
+and `crab-state` keeps the folder operations for the model and its tests.

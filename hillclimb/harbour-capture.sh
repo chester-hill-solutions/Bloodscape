@@ -36,9 +36,8 @@ if lsof -nP -iTCP:8741 -sTCP:LISTEN >/dev/null 2>&1; then
     exit 1
 fi
 
-export CARGO_HOME="$REPO/spike/rune-cef/.cache/cargo"
-export RUSTUP_HOME="$REPO/spike/rune-cef/.cache/rustup"
-export PATH="$CARGO_HOME/bin:$PATH"
+# Use the toolchain the project's README installs (rustup 1.99.1); the spike's
+# project-local cargo home is gone with the spike.
 
 rm -rf "$WORK"
 mkdir -p "$WORK"

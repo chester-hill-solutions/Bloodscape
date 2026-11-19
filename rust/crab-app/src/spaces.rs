@@ -285,30 +285,6 @@ pub(super) fn new_space(state: &mut State, tx: &mut Tx) {
     }
 }
 
-pub(super) fn new_folder(state: &mut State, tx: &mut Tx) {
-    if blocked(state) || state.next_id > 999_999_999_998 {
-        return;
-    }
-    let Some(space) = active_space(state) else {
-        return;
-    };
-    let pinned = state
-        .active_id()
-        .is_some_and(|item| space.pinned.iter().any(|tab| tab.id == item));
-    let folder = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    match state
-        .document
-        .create_folder(&state.window, &state.space, &folder, "New folder", pinned)
-    {
-        Ok(()) => {
-            state.next_id += 1;
-            begin_rename_folder(state, folder);
-            tx.wake_after(Duration::from_millis(1));
-        }
-        Err(error) => state.notice = error.to_string(),
-    }
-}
-
 pub(super) fn begin_rename_space(state: &mut State, id: SpaceID) {
     let Some(title) = state
         .document
@@ -439,17 +415,21 @@ mod tests {
     }
 
     #[test]
-    fn new_folder_starts_a_rename_and_empty_folders_stay_visible() {
+    fn a_folder_rename_starts_and_empty_folders_stay_visible() {
         let mut state = configured();
-        let mut tx = Tx::default();
-        new_folder(&mut state, &mut tx);
+        // Folders are no longer created from the chrome; the model still holds them.
+        let folder = SidebarItemID::new("00000000-0000-4000-8000-000000009001");
+        state
+            .document
+            .create_folder(&state.window, &state.space, &folder, "New folder", false)
+            .unwrap();
+        begin_rename_folder(&mut state, folder.clone());
         assert!(state.notice.is_empty(), "{}", state.notice);
         let space = active_space(&state).expect("space");
         assert_eq!(space.folders.len(), 1);
         let title = folder_title(&space.folders[0]);
         assert_eq!(title, "New folder");
         assert!(state.spaces.rename.focused);
-        let folder = SidebarItemID::new(folder_id(&space.folders[0]).unwrap());
         assert_eq!(
             state.spaces.target,
             Some(RenameTarget::Folder(folder.clone()))
@@ -465,7 +445,12 @@ mod tests {
     fn folder_members_are_listed_under_the_folder_at_depth_one() {
         let mut state = configured();
         let mut tx = Tx::default();
-        new_folder(&mut state, &mut tx);
+        let created = SidebarItemID::new("00000000-0000-4000-8000-000000009002");
+        state
+            .document
+            .create_folder(&state.window, &state.space, &created, "New folder", false)
+            .unwrap();
+        begin_rename_folder(&mut state, created);
         cancel_rename(&mut state, &mut tx);
         let folder = active_space(&state)
             .and_then(|space| space.folders.first())

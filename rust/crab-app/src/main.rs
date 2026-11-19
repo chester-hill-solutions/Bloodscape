@@ -15,12 +15,12 @@ mod library;
 mod lifecycle;
 mod native_flows;
 mod omnibox;
-mod organization;
 mod page_surface;
 mod persistence;
 mod profiles;
 mod settings;
 mod spaces;
+mod tab_menu;
 mod ui;
 use lifecycle::CloseFlow;
 
@@ -98,6 +98,8 @@ struct State {
     /// The tab a pointer drag is carrying, and where it would land.
     drag_tab: Option<SidebarItemID>,
     drop_preview: Option<(SidebarItemID, crab_state::PaneDropPosition)>,
+    /// The tab row a pointer drag would drop onto, and whether it lands below it.
+    row_drop: Option<(SidebarItemID, bool)>,
     /// The size and window origin of the pane area, so pane geometry can be
     /// resolved in the view and overlays can be placed inside it.
     pane_area: (f32, f32),
@@ -109,7 +111,7 @@ struct State {
     journey_done: bool,
     /// Decodes the bundled Crab mark; the `Image` keeps its cache entry alive.
     grab: Option<rune::Image>,
-    organization: organization::OrganizationState,
+    tab_menu: tab_menu::TabMenu,
     spaces: spaces::SpacesUi,
     omnibox: omnibox::OmniboxState,
     observed_titles: BTreeMap<SidebarItemID, String>,
@@ -187,13 +189,14 @@ impl State {
             pane_menu: None,
             drag_tab: None,
             drop_preview: None,
+            row_drop: None,
             pane_area: (0.0, 0.0),
             pane_origin: (0.0, 0.0),
             context_collapsed: false,
             core_journey: false,
             journey_done: false,
             grab: None,
-            organization: organization::OrganizationState::default(),
+            tab_menu: tab_menu::TabMenu::default(),
             spaces: spaces::SpacesUi::default(),
             omnibox: omnibox::OmniboxState::default(),
             observed_titles: BTreeMap::new(),
@@ -455,7 +458,7 @@ fn chrome_owns_focus(state: &State) -> bool {
         || state.draft.focused
         || state.dialog_prompt.focused
         || state.find.query.focused
-        || organization::is_open(state)
+        || tab_menu::is_renaming(state)
         || library::is_open(state)
         || profiles::switcher_open(state)
         || native_flows::review_open(state)
@@ -525,7 +528,7 @@ fn window_has_tabs(state: &State) -> bool {
 }
 
 fn request_close(state: &mut State, tx: &mut Tx) {
-    organization::close_for_context_change(state);
+    tab_menu::settle(state, tx);
     omnibox::dismiss(state, tx);
     auth_flows::cancel_review(state, tx);
     if native_flows::guard_close(state, native_flows::CloseIntent::Window, tx) {
@@ -671,7 +674,7 @@ fn select_tab(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
     if state.close_flow.window_closing() {
         return;
     }
-    organization::close_for_context_change(state);
+    tab_menu::settle(state, tx);
     omnibox::dismiss(state, tx);
     match state
         .document
@@ -833,6 +836,34 @@ fn drop_target(
     None
 }
 
+/// The tab row a pointer drag is over, and whether the pointer is past its middle.
+/// Rows inside folders do not register, so a drop there lands nowhere.
+fn drop_target_tab(state: &State, point: (f32, f32)) -> Option<(SidebarItemID, bool)> {
+    for (item, rect) in &state.tab_row_rects {
+        let inside = point.0 >= rect[0]
+            && point.0 <= rect[0] + rect[2]
+            && point.1 >= rect[1]
+            && point.1 <= rect[1] + rect[3];
+        if inside {
+            return Some((item.clone(), point.1 > rect[1] + rect[3] / 2.0));
+        }
+    }
+    None
+}
+
+/// Close the tab a row or its menu names, through the same guards ⌘W uses.
+fn close_tab_item(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
+    if auth_flows::review_open(state) || !state.close_flow.idle() {
+        return;
+    }
+    tab_menu::settle(state, tx);
+    omnibox::dismiss(state, tx);
+    if native_flows::guard_close(state, native_flows::CloseIntent::Tab(item.clone()), tx) {
+        return;
+    }
+    close_tab_confirmed(state, &item, tx);
+}
+
 /// Swap the active tab's pane with its left (-1) or right (+1) neighbour.
 fn move_tab_sideways(state: &mut State, tx: &mut Tx, delta: isize) {
     if auth_flows::review_open(state) || state.close_flow.window_closing() {
@@ -896,21 +927,10 @@ fn rotate_panes(state: &mut State, tx: &mut Tx) {
 }
 
 fn close_tab(state: &mut State, tx: &mut Tx) {
-    if auth_flows::review_open(state) {
-        return;
-    }
-    if !state.close_flow.idle() {
-        return;
-    }
     let Some(item) = state.active_id() else {
         return;
     };
-    organization::close_for_context_change(state);
-    omnibox::dismiss(state, tx);
-    if native_flows::guard_close(state, native_flows::CloseIntent::Tab(item.clone()), tx) {
-        return;
-    }
-    close_tab_confirmed(state, &item, tx);
+    close_tab_item(state, item, tx);
 }
 
 fn close_tab_confirmed(state: &mut State, item: &SidebarItemID, tx: &mut Tx) {
@@ -1007,7 +1027,7 @@ fn focus_location(state: &mut State, tx: &mut Tx) {
     if auth_flows::review_open(state) {
         return;
     }
-    organization::close_for_context_change(state);
+    tab_menu::settle(state, tx);
     state.draft.focused = false;
     state.address.focused = true;
     state.address.set_selection(0, state.address.text.len());
@@ -1043,9 +1063,6 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if native_flows::key(state, event, tx) {
-        return true;
-    }
-    if organization::key(state, event, tx) {
         return true;
     }
     if library::key(state, event, tx) {
@@ -1244,7 +1261,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed |= find_ui::poll(state, tx);
     changed |= auth_flows::refresh(state, tx);
     changed |= native_flows::refresh(state, tx);
-    changed |= organization::poll(state, tx);
+    changed |= tab_menu::poll(state, tx);
     if state.close_flow.window_closing() && state.close_flow.drained() {
         agent::stop(state);
     }
@@ -1316,7 +1333,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             state.last_chrome_edit = dialogs::ReturnFocus::Page;
         }
         if native_page_focused && state.chrome_focused {
-            organization::close_for_context_change(state);
+            tab_menu::settle(state, tx);
             omnibox::dismiss(state, tx);
             state.address.focused = false;
             state.draft.focused = false;
@@ -1327,7 +1344,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         }
         let chrome_focused = state.address.focused
             || state.draft.focused
-            || organization::is_open(state)
+            || tab_menu::is_renaming(state)
             || profiles::switcher_open(state)
             || state.dialog_prompt.focused
             || state.find.query.focused
@@ -1518,6 +1535,8 @@ fn pane_items(state: &State) -> Vec<(PaneID, SidebarItemID)> {
 
 /// Rail and agent column are fixed; the page keeps at least this much room.
 const RAIL_WIDTH: f32 = 44.0;
+/// The tab column's width in logical points.
+const TAB_COLUMN_WIDTH: f32 = 168.0;
 const CHAT_WIDTH: f32 = 296.0;
 const PAGE_MIN_WIDTH: f32 = 600.0;
 
@@ -1732,6 +1751,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         page_surface::park(state);
         return components::page(state);
     }
+    // Menus and popovers mount here, above everything the window draws.
+    let mut layer: Vec<El> = Vec::new();
     let p = harbour::palette();
     let available = matches!(*state.attached.borrow(), AttachmentState::Ready)
         && state.active_browser().is_some()
@@ -1746,7 +1767,13 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         ui::RailItem::new(icon, label).selected(selected).build()
     };
     let switcher_open = profiles::switcher_open(state);
-    let context_width = if switcher_open { 300.0 } else { 154.0 };
+    // The tab column carries the row's own controls (pin, menu, close), so it is a
+    // little wider than the rail's other lists: the title has to read.
+    let context_width = if switcher_open {
+        300.0
+    } else {
+        TAB_COLUMN_WIDTH
+    };
     let show_context = context_visible(
         state.window_width,
         context_width,
@@ -1868,20 +1895,89 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     } else {
                         p.secondary
                     }));
+                // The pin shares the avatar's slot and appears under the pointer, so it
+                // costs the title nothing. The ellipsis is always there, and a secondary
+                // press anywhere on the row opens the same menu.
+                let pin_item = item.clone();
+                let pin = rune_kit::IconButton::new(&icons::PIN)
+                    .variant(rune_kit::IconButtonVariant::GhostMuted)
+                    .control_size(rune_kit::ControlSize::Mini)
+                    .label(if tab.is_pinned { "Unpin" } else { "Pin" })
+                    .build(harbour::kit())
+                    .key(format!("rust-tab-pin-{}", item.as_str()))
+                    .absolute(1.0, 1.0)
+                    .group_opacity(0.0, 1.0)
+                    .on_press_tx(move |state: &mut State, _tx: &mut Tx| {
+                        tab_menu::toggle_pin(state, pin_item.clone());
+                    });
+                // The avatar gives way to the pin under the pointer: one slot, so the
+                // title keeps its width.
+                let lead = el()
+                    .w(18.0)
+                    .h(18.0)
+                    .child(avatar.absolute(0.0, 0.0).group_opacity(1.0, 0.0))
+                    .child(pin);
+                let more = tab_menu::row_menu(
+                    state,
+                    &item,
+                    tab_menu::ellipsis(&item),
+                    RAIL_WIDTH + context_width,
+                    &mut layer,
+                );
+                let select_item = item.clone();
+                let rename_item = item.clone();
+                let close_item = item.clone();
+                let close_status_item = item.clone();
                 let drag_item = item.clone();
                 let drop_item = item.clone();
-                let row = ui::SidebarRow::new(title)
-                    .avatar(avatar)
+                let menu_item = item.clone();
+                let mut row = ui::SidebarRow::new(title)
+                    .avatar(lead)
                     .selected(active)
                     .depth(depth)
+                    .trailing(more)
                     .on_select(move |state: &mut State, tx: &mut Tx| {
-                        select_tab(state, item.clone(), tx)
+                        select_tab(state, select_item.clone(), tx)
                     })
+                    .on_double_click(move |state: &mut State, _tx: &mut Tx| {
+                        tab_menu::begin_rename(state, rename_item.clone());
+                    })
+                    .on_close(move |state: &mut State, tx: &mut Tx| {
+                        close_tab_item(state, close_item.clone(), tx)
+                    });
+                // Every row carries its close button, as a browser tab does, rather than
+                // hiding it in a footer corner.
+                let close = rune_kit::IconButton::new(&icons::CLOSE)
+                    .variant(rune_kit::IconButtonVariant::GhostMuted)
+                    .control_size(rune_kit::ControlSize::Mini)
+                    .label("Close tab")
+                    .build(harbour::kit())
+                    .key(format!("rust-tab-close-{}", item.as_str()))
+                    .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                        close_tab_item(state, close_status_item.clone(), tx)
+                    });
+                row = row.status(rune_kit::shell::RowStatus::Other(close));
+                if let Some(edit) = tab_menu::rename_edit(state, &item) {
+                    row = row.renaming(
+                        edit,
+                        tab_menu::edit,
+                        tab_menu::commit_rename,
+                        |state: &mut State, _tx: &mut Tx| tab_menu::cancel_rename(state),
+                    );
+                }
+                let highlight = state
+                    .row_drop
+                    .as_ref()
+                    .is_some_and(|(drop_item, _)| drop_item == &item);
+                let row = row
                     .build(harbour::kit())
                     .key(format!("rust-tab-{}", tab.id.as_str()))
                     .label(label)
                     .on_layout(move |state: &mut State, rect| {
                         state.tab_row_rects.insert(drop_item.clone(), rect);
+                    })
+                    .on_secondary_press(move |state: &mut State, press, _tx: &mut Tx| {
+                        tab_menu::open_menu(state, menu_item.clone(), Some((press.x, press.y)));
                     })
                     .on_drag(
                         move |state: &mut State, drag: &mut rune::Drag, tx: &mut Tx| {
@@ -1895,111 +1991,88 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                                 rune::Phase::Down => {
                                     state.drag_tab = Some(drag_item.clone());
                                     state.drop_preview = None;
+                                    state.row_drop = None;
                                 }
                                 rune::Phase::Move => {
                                     state.drop_preview = drop_target(state, point);
+                                    state.row_drop = if state.drop_preview.is_some() {
+                                        None
+                                    } else {
+                                        drop_target_tab(state, point)
+                                    };
                                 }
                                 rune::Phase::Up => {
                                     let source = state.drag_tab.take();
-                                    let preview = state.drop_preview.take();
+                                    let pane = state.drop_preview.take();
+                                    let target_row = state.row_drop.take();
                                     if drag.cancelled() {
                                         return;
                                     }
-                                    let (Some(source), Some((target, position))) =
-                                        (source, preview)
-                                    else {
+                                    let Some(source) = source else {
+                                        return;
+                                    };
+                                    if let Some((target, position)) = pane {
+                                        if source == target {
+                                            return;
+                                        }
+                                        match state.document.move_pane_beside(
+                                            &state.window,
+                                            &state.space,
+                                            &source,
+                                            &target,
+                                            position,
+                                        ) {
+                                            Ok(()) => {
+                                                state.sync_browsers();
+                                                tx.wake_after(Duration::from_millis(1));
+                                            }
+                                            Err(error) => state.notice = error.to_string(),
+                                        }
+                                        return;
+                                    }
+                                    let Some((target, after)) = target_row else {
                                         return;
                                     };
                                     if source == target {
                                         return;
                                     }
-                                    match state.document.move_pane_beside(
+                                    match state.document.move_tab_to(
                                         &state.window,
                                         &state.space,
                                         &source,
                                         &target,
-                                        position,
+                                        after,
                                     ) {
-                                        Ok(()) => {
-                                            state.sync_browsers();
-                                            tx.wake_after(Duration::from_millis(1));
-                                        }
+                                        Ok(true) => tx.wake_after(Duration::from_millis(1)),
+                                        Ok(false) => {}
                                         Err(error) => state.notice = error.to_string(),
                                     }
                                 }
                             }
                         },
                     );
-                Some(if active { row.fill(p.blue) } else { row })
+                Some(if highlight {
+                    row.fill(p.blue.alpha(0.22))
+                } else if active {
+                    row.fill(p.blue)
+                } else {
+                    row
+                })
             }
         })
         .collect::<Vec<_>>();
+    // One action under the tabs: everything a tab's own row carries (rename, pin,
+    // close, move) and every pane action lives where the thing it acts on lives.
     let mut new_tab_row = ui::SidebarRow::new("New tab").icon(&icons::PLUS);
     if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
         new_tab_row = new_tab_row.on_select(new_tab);
     }
-    let mut close_tab_row = ui::SidebarRow::new("Close tab").icon(&icons::CLOSE);
-    if state.close_flow.idle() && !auth_flows::review_open(state) {
-        close_tab_row = close_tab_row.on_select(close_tab);
-    }
-    let mut organize_row = ui::SidebarRow::new("Organize tab").icon(&icons::DOC);
-    if organization::can_open(state) {
-        organize_row = organize_row.on_select(organization::open);
-    }
-    let mut split_row = ui::SidebarRow::new("Split right").icon(&icons::PANEL);
-    if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
-        split_row = split_row.on_select(split_active_pane);
-    }
-    let mut split_down_row = ui::SidebarRow::new("Split down").icon(&icons::PANEL);
-    if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
-        split_down_row = split_down_row.on_select(|state: &mut State, tx: &mut Tx| {
-            split_active_pane_along(state, tx, crab_state::PaneArrangement::Column)
-        });
-    }
-    let mut new_folder_row = ui::SidebarRow::new("New folder").icon(&icons::PLUS);
-    if !state.close_flow.window_closing() && !auth_flows::review_open(state) {
-        new_folder_row = new_folder_row.on_select(spaces::new_folder);
-    }
-    let footer = col()
-        .w_full()
-        .items_start()
-        .gap(2.0)
-        .child(
-            new_tab_row
-                .build(harbour::kit())
-                .key("rust-new-tab")
-                .w_full(),
-        )
-        .child(
-            close_tab_row
-                .build(harbour::kit())
-                .key("rust-close-tab")
-                .w_full(),
-        )
-        .child(
-            organize_row
-                .build(harbour::kit())
-                .key("rust-organize-tab")
-                .w_full(),
-        )
-        .child(
-            split_row
-                .build(harbour::kit())
-                .key("rust-split-pane")
-                .w_full(),
-        )
-        .child(
-            split_down_row
-                .build(harbour::kit())
-                .key("rust-split-down")
-                .w_full(),
-        )
-        .child(
-            new_folder_row
-                .build(harbour::kit())
-                .key("rust-new-folder")
-                .w_full(),
-        );
+    let footer = col().w_full().items_start().gap(2.0).child(
+        new_tab_row
+            .build(harbour::kit())
+            .key("rust-new-tab")
+            .w_full(),
+    );
     let pane_actions = if let Some(item) = &state.pane_menu {
         let title = state
             .document
@@ -2009,6 +2082,18 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .unwrap_or_else(|| "Tab".into());
         Some(
             ui::SidebarSection::new(format!("Pane · {title}")).rows(vec![
+                ui::SidebarRow::new("Split right")
+                    .on_select(|state: &mut State, tx: &mut Tx| {
+                        state.pane_menu = None;
+                        split_active_pane(state, tx);
+                    })
+                    .build(harbour::kit()),
+                ui::SidebarRow::new("Split down")
+                    .on_select(|state: &mut State, tx: &mut Tx| {
+                        state.pane_menu = None;
+                        split_active_pane_along(state, tx, crab_state::PaneArrangement::Column);
+                    })
+                    .build(harbour::kit()),
                 ui::SidebarRow::new("Rotate group")
                     .on_select(|state: &mut State, tx: &mut Tx| {
                         rotate_panes(state, tx);
@@ -2051,8 +2136,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .inset(8.0)
             .header(profiles::bar(state))
             .section(spaces::space_section(state))
-            .section(ui::SidebarSection::new("Tabs").rows(tab_rows))
-            .child(organization::view(state));
+            .section(ui::SidebarSection::new("Tabs").rows(tab_rows));
         if let Some(section) = pane_actions {
             sidebar = sidebar.section(section);
         }
@@ -2060,8 +2144,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .footer(footer)
             .build(harbour::kit())
             .key("rust-context")
-            .w(154.0)
-            .min_w(154.0)
+            .w(TAB_COLUMN_WIDTH)
+            .min_w(TAB_COLUMN_WIDTH)
             .h_full()
             .fill(rune::Color::WHITE.alpha(0.045))
     };
@@ -2436,7 +2520,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .gradient(p.wall_top, p.wall_bottom);
-    col()
+    let base = col()
         .key("rust-harbour")
         .w_full()
         .h_full()
@@ -2457,7 +2541,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .child(if show_context { context } else { el().w(0.0) })
                 .child(page)
                 .child(chat),
-        )
+        );
+    rune_kit::root(base, layer)
 }
 
 fn redirect_log() {
@@ -2663,11 +2748,11 @@ mod tests {
 
     #[test]
     fn the_context_sidebar_yields_before_the_page_does() {
-        // 44 + 154 + 296 = 494 of chrome; 1,280 leaves 786 for the page.
-        assert!(context_visible(1_280.0, 154.0, false, false));
-        // The budget is 494 + 600 = 1,094, so the sidebar goes just under it.
-        assert!(context_visible(1_100.0, 154.0, false, false));
-        assert!(!context_visible(1_090.0, 154.0, false, false));
+        // 44 + 168 + 296 = 508 of chrome; 1,280 leaves 772 for the page.
+        assert!(context_visible(1_280.0, TAB_COLUMN_WIDTH, false, false));
+        // The budget is 508 + 600 = 1,108, so the sidebar goes just under it.
+        assert!(context_visible(1_120.0, TAB_COLUMN_WIDTH, false, false));
+        assert!(!context_visible(1_100.0, TAB_COLUMN_WIDTH, false, false));
         // The profile switcher is wider, so it needs more room.
         assert!(!context_visible(1_200.0, 300.0, false, false));
         assert!(context_visible(1_400.0, 300.0, false, false));
@@ -2675,9 +2760,9 @@ mod tests {
 
     #[test]
     fn a_person_collapse_wins_but_a_sidebar_surface_reveals_it() {
-        assert!(!context_visible(1_600.0, 154.0, true, false));
-        assert!(context_visible(1_600.0, 154.0, true, true));
-        assert!(context_visible(900.0, 154.0, false, true));
+        assert!(!context_visible(1_600.0, TAB_COLUMN_WIDTH, true, false));
+        assert!(context_visible(1_600.0, TAB_COLUMN_WIDTH, true, true));
+        assert!(context_visible(900.0, TAB_COLUMN_WIDTH, false, true));
     }
 
     #[test]
