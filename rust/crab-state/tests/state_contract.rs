@@ -353,7 +353,10 @@ fn updating_a_tab_url_reports_only_real_changes() {
         .unwrap());
     assert!(doc.update_tab_url(&item, None).unwrap());
     assert!(!doc.update_tab_url(&item, None).unwrap());
-    assert_eq!(doc.tabs(&WindowID::new("ws_demo"), &space).unwrap()[0].url, None);
+    assert_eq!(
+        doc.tabs(&WindowID::new("ws_demo"), &space).unwrap()[0].url,
+        None
+    );
     assert_eq!(
         doc.update_tab_url(&SidebarItemID::new("si_missing"), None),
         Err(SelectionError::UnknownItem)
