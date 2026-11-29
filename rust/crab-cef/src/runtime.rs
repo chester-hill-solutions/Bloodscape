@@ -4,7 +4,7 @@
 //! come from the checked-in bindings generated from the pinned CEF 150.0.9
 //! headers in `cef150.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::cef150;
+use crate::console::{ConsoleBuffer, ConsoleSnapshot};
+use crate::osr::{OsrFrame, OsrViewport};
 pub use crate::page_interaction::{
     ElementHandle, ElementHandlesRequest, ElementHandlesRequestId, ElementHandlesResult,
     PageAction, PageActionDiff, PageActionDiffEntry, PageActionRequest, PageActionRequestId,
@@ -91,6 +93,12 @@ impl ProfileSpec {
     }
 }
 
+impl Default for ProfileSpec {
+    fn default() -> Self {
+        Self::default_profile()
+    }
+}
+
 /// Filesystem locations for one isolated CEF runtime.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CefPaths {
@@ -136,6 +144,15 @@ impl Rect {
 /// Stable ID assigned to a native CEF browser for the runtime lifetime.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BrowserId(pub i32);
+
+/// Stable identity for one native window that hosts CEF browsers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HostWindowId(pub u64);
+
+impl HostWindowId {
+    /// The original single-window attachment used by compatibility APIs.
+    pub const PRIMARY: Self = Self(0);
+}
 
 /// Stable identifier for one outstanding page dialog. IDs are never reused
 /// during this process lifetime, so stale UI actions cannot resolve a new dialog.
@@ -247,6 +264,64 @@ pub struct BrowserSnapshot {
     pub document_version: u64,
     pub error: Option<String>,
     pub closed: bool,
+}
+
+/// CEF metadata for one frame in a browser's current frame tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrameInfo {
+    pub frame_id: String,
+    pub parent_frame_id: Option<String>,
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub is_main: bool,
+}
+
+/// Bounded frame listing for one browser.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FrameSnapshot {
+    pub frames: Vec<FrameInfo>,
+    pub truncated: bool,
+}
+
+/// Maximum nodes summarized per `OnAccessibilityTreeChange` payload.
+pub const MAX_AX_SUMMARY_NODES: usize = 20;
+/// Maximum bytes kept from one accessibility node name.
+pub const MAX_AX_NAME_BYTES: usize = 128;
+/// Maximum retained payload summaries between take calls.
+pub const MAX_AX_CHANGES: usize = 8;
+
+/// One bounded summary of a CEF `OnAccessibilityTreeChange` payload.
+///
+/// CEF serializes Chromium's accessibility tree update as a value dictionary;
+/// this mirrors the parts a host needs for a first look, without page content
+/// beyond element roles, generated names and child counts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AxTreeChange {
+    /// CEF's tree identifier for the renderer that produced the update.
+    pub ax_tree_id: String,
+    /// Number of `AXTreeUpdate` entries in the payload.
+    pub update_count: usize,
+    /// Number of `AXEvent` entries in the payload.
+    pub event_count: usize,
+    /// Root node id of the first update, when the payload declares one.
+    pub root_id: Option<i32>,
+    /// Total node count across every update in the payload.
+    pub node_count: usize,
+    /// The first few nodes, bounded by [`MAX_AX_SUMMARY_NODES`].
+    pub nodes: Vec<AxNode>,
+    /// True when `nodes` omits nodes from the payload.
+    pub truncated: bool,
+}
+
+/// One accessibility node from a [`AxTreeChange`] summary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AxNode {
+    pub id: i32,
+    /// Chromium's role name, for example `"heading"` or `"button"`.
+    pub role: String,
+    /// The node's `name` attribute, truncated to [`MAX_AX_NAME_BYTES`].
+    pub name: String,
+    pub child_count: usize,
 }
 
 /// Stable ID assigned to one host-visible find operation.
@@ -562,6 +637,8 @@ pub enum CefError {
     InvalidRect,
     ParentViewNotAttached,
     ParentViewUnavailable,
+    HostWindowHasBrowsers(HostWindowId),
+    InvalidConsoleLevel(String),
     ContextNotReady,
     Framework(crate::ProbeError),
     MissingSymbol(&'static str),
@@ -674,6 +751,15 @@ impl std::fmt::Display for CefError {
                 f.write_str("attach the Rune root NSView before creating a browser")
             }
             Self::ParentViewUnavailable => f.write_str("Rune root NSView could not be retained"),
+            Self::HostWindowHasBrowsers(window) => write!(
+                f,
+                "cannot detach host window {} while it still owns CEF browsers",
+                window.0
+            ),
+            Self::InvalidConsoleLevel(level) => write!(
+                f,
+                "invalid console level {level:?}; expected debug, info, warning, or error"
+            ),
             Self::ContextNotReady => f.write_str("CEF browser context is not initialized yet"),
             Self::Framework(error) => write!(f, "CEF framework error: {error}"),
             Self::MissingSymbol(name) => write!(f, "CEF framework is missing {name}"),
@@ -865,6 +951,14 @@ impl From<crate::ProbeError> for CefError {
     }
 }
 
+impl From<crate::osr::OsrError> for CefError {
+    fn from(value: crate::osr::OsrError) -> Self {
+        // The enum is mirrored across crates that match on `CefError`, so the
+        // off-screen layout failure stays inside the existing `Native` arm.
+        Self::Native(format!("off-screen rendering: {value}"))
+    }
+}
+
 type CefExecuteProcessFn = unsafe extern "C" fn(
     *const cef150::cef_main_args_t,
     *mut cef150::cef_app_t,
@@ -891,6 +985,11 @@ type CefCreateRequestContextFn = unsafe extern "C" fn(
     *mut cef150::_cef_request_context_handler_t,
 ) -> *mut cef150::_cef_request_context_t;
 type CefStringUserFreeFn = unsafe extern "C" fn(cef150::cef_string_userfree_t);
+type CefStringListAllocFn = unsafe extern "C" fn() -> cef150::cef_string_list_t;
+type CefStringListSizeFn = unsafe extern "C" fn(cef150::cef_string_list_t) -> usize;
+type CefStringListValueFn =
+    unsafe extern "C" fn(cef150::cef_string_list_t, usize, *mut cef150::cef_string_t) -> i32;
+type CefStringListFreeFn = unsafe extern "C" fn(cef150::cef_string_list_t);
 
 #[derive(Clone, Copy)]
 struct CefApi {
@@ -900,10 +999,15 @@ struct CefApi {
     create_browser_sync: CefCreateBrowserSyncFn,
     create_request_context: CefCreateRequestContextFn,
     free_userfree_string: CefStringUserFreeFn,
+    string_list_alloc: CefStringListAllocFn,
+    string_list_size: CefStringListSizeFn,
+    string_list_value: CefStringListValueFn,
+    string_list_free: CefStringListFreeFn,
 }
 
 struct RuntimeShared {
     snapshots: Mutex<std::collections::HashMap<BrowserId, BrowserSnapshot>>,
+    console_buffers: Arc<Mutex<HashMap<BrowserId, ConsoleBuffer>>>,
     embedded_views: Mutex<std::collections::HashSet<BrowserId>>,
     hidden_browsers: Mutex<std::collections::HashSet<BrowserId>>,
     creating_hidden_browser: AtomicBool,
@@ -932,12 +1036,22 @@ struct RuntimeShared {
     waker: Mutex<Option<Waker>>,
     free_userfree_string: CefStringUserFreeFn,
     context_ready: AtomicBool,
+    /// Viewports for windowless browsers, plus the in-flight creation value.
+    osr_viewports: Mutex<HashMap<BrowserId, crate::osr::OsrViewport>>,
+    osr_pending_viewport: Mutex<Option<crate::osr::OsrViewport>>,
+    osr_browsers: Mutex<std::collections::HashSet<BrowserId>>,
+    osr_frames: Mutex<HashMap<BrowserId, crate::osr::OsrFrame>>,
+    /// Opt-in accessibility capture. Off by default so CEF keeps its default
+    /// platform accessibility implementation unless a caller asks for payloads.
+    ax_capture: AtomicBool,
+    ax_changes: Mutex<std::collections::VecDeque<AxTreeChange>>,
 }
 
 impl RuntimeShared {
     fn new(free_userfree_string: CefStringUserFreeFn, initial_work: Option<Instant>) -> Self {
         Self {
             snapshots: Mutex::new(std::collections::HashMap::new()),
+            console_buffers: Arc::new(Mutex::new(HashMap::new())),
             embedded_views: Mutex::new(std::collections::HashSet::new()),
             hidden_browsers: Mutex::new(std::collections::HashSet::new()),
             creating_hidden_browser: AtomicBool::new(false),
@@ -964,6 +1078,12 @@ impl RuntimeShared {
             waker: Mutex::new(None),
             free_userfree_string,
             context_ready: AtomicBool::new(false),
+            osr_viewports: Mutex::new(HashMap::new()),
+            osr_pending_viewport: Mutex::new(None),
+            osr_browsers: Mutex::new(std::collections::HashSet::new()),
+            osr_frames: Mutex::new(HashMap::new()),
+            ax_capture: AtomicBool::new(false),
+            ax_changes: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -972,6 +1092,120 @@ impl RuntimeShared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id);
+    }
+
+    /// Hold the viewport for a windowless browser that is still being created.
+    /// `GetViewRect` can run inside `create_browser_sync`, before the browser ID
+    /// is known, so the newest pending viewport answers for any unknown ID.
+    fn set_pending_osr_viewport(&self, viewport: Option<crate::osr::OsrViewport>) {
+        *self
+            .osr_pending_viewport
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = viewport;
+    }
+
+    fn register_osr_browser(&self, id: BrowserId, viewport: crate::osr::OsrViewport) {
+        self.osr_viewports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, viewport);
+        self.osr_browsers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id);
+        self.set_pending_osr_viewport(None);
+    }
+
+    fn osr_viewport(&self, id: BrowserId) -> Option<crate::osr::OsrViewport> {
+        let viewport = self
+            .osr_viewports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .copied();
+        viewport.or_else(|| {
+            *self
+                .osr_pending_viewport
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        })
+    }
+
+    fn is_osr_browser(&self, id: BrowserId) -> bool {
+        self.osr_browsers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&id)
+    }
+
+    /// Reuse the browser's frame buffer when its size has not changed and
+    /// allocate a new one otherwise. Latest paint wins; there is no queue.
+    fn store_osr_frame(&self, id: BrowserId, width: i32, height: i32, source: &[u8]) {
+        if !self.is_osr_browser(id) {
+            return;
+        }
+        let Ok(expected) = crate::osr::frame_bytes(width, height) else {
+            return;
+        };
+        if source.len() != expected {
+            return;
+        }
+        let mut frames = self
+            .osr_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(frame) = frames
+            .get_mut(&id)
+            .filter(|frame| frame.has_size(width, height))
+        {
+            let _ = frame.copy_from_bgra(source);
+            return;
+        }
+        if let Ok(frame) = crate::osr::OsrFrame::from_bgra(width, height, source) {
+            frames.insert(id, frame);
+        }
+    }
+
+    fn take_osr_frame(&self, id: BrowserId) -> Option<crate::osr::OsrFrame> {
+        self.osr_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id)
+    }
+
+    fn clear_osr_browser(&self, id: BrowserId) {
+        self.osr_viewports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.osr_browsers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+        self.osr_frames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id);
+    }
+
+    /// Keep the newest summaries; older payloads fall off the front.
+    fn push_ax_change(&self, change: AxTreeChange) {
+        let mut changes = self
+            .ax_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while changes.len() >= MAX_AX_CHANGES {
+            changes.pop_front();
+        }
+        changes.push_back(change);
+    }
+
+    fn take_ax_changes(&self) -> Vec<AxTreeChange> {
+        self.ax_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect()
     }
 
     fn set_browser_hidden(&self, id: BrowserId, hidden: bool) {
@@ -1003,12 +1237,12 @@ impl RuntimeShared {
     }
 
     fn mark_close_ready(&self, id: BrowserId) -> bool {
-        if !self
+        let embedded = self
             .embedded_views
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&id)
-        {
+            .contains(&id);
+        if !embedded && !self.is_osr_browser(id) {
             return false;
         }
         self.close_ready
@@ -1142,6 +1376,7 @@ impl RuntimeShared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
+        self.clear_osr_browser(id);
     }
 
     fn wake(&self) {
@@ -1192,6 +1427,7 @@ struct ClientObject {
     js_dialog: *mut JsDialogObject,
     permission: *mut PermissionObject,
     download: *mut DownloadObject,
+    render: *mut RenderObject,
 }
 
 #[repr(C)]
@@ -1253,6 +1489,26 @@ struct PermissionObject {
 #[repr(C)]
 struct DownloadObject {
     interface: cef150::_cef_download_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+}
+
+/// Render handler shared by every browser; it only acts on windowless browsers
+/// registered as off-screen in [`RuntimeShared`].
+#[repr(C)]
+struct RenderObject {
+    interface: cef150::_cef_render_handler_t,
+    refs: std::sync::atomic::AtomicUsize,
+    shared: Arc<RuntimeShared>,
+    accessibility: *mut AccessibilityObject,
+}
+
+/// Accessibility handler for one client. It is only exposed to CEF while
+/// [`RuntimeShared::ax_capture`] is on, so the default platform implementation
+/// keeps serving every caller that has not opted into capture.
+#[repr(C)]
+struct AccessibilityObject {
+    interface: cef150::_cef_accessibility_handler_t,
     refs: std::sync::atomic::AtomicUsize,
     shared: Arc<RuntimeShared>,
 }
@@ -1340,6 +1596,24 @@ ref_count_callbacks!(
     cef150::_cef_download_handler_t,
     DownloadObject,
     cleanup_download
+);
+ref_count_callbacks!(
+    render_add_ref,
+    render_release,
+    render_has_one_ref,
+    render_has_at_least_one_ref,
+    cef150::_cef_render_handler_t,
+    RenderObject,
+    cleanup_render
+);
+ref_count_callbacks!(
+    accessibility_add_ref,
+    accessibility_release,
+    accessibility_has_one_ref,
+    accessibility_has_at_least_one_ref,
+    cef150::_cef_accessibility_handler_t,
+    AccessibilityObject,
+    cleanup_accessibility
 );
 ref_count_callbacks!(
     profile_context_add_ref,
@@ -1447,6 +1721,7 @@ unsafe fn cleanup_client(owner: Box<ClientObject>) {
         release_base(&mut (*owner.js_dialog).interface.base);
         release_base(&mut (*owner.permission).interface.base);
         release_base(&mut (*owner.download).interface.base);
+        release_base(&mut (*owner.render).interface.base);
     }
 }
 unsafe fn cleanup_request(_owner: Box<RequestObject>) {}
@@ -1458,6 +1733,10 @@ unsafe fn cleanup_find(_owner: Box<FindObject>) {}
 unsafe fn cleanup_js_dialog(_owner: Box<JsDialogObject>) {}
 unsafe fn cleanup_permission(_owner: Box<PermissionObject>) {}
 unsafe fn cleanup_download(_owner: Box<DownloadObject>) {}
+unsafe fn cleanup_render(owner: Box<RenderObject>) {
+    unsafe { release_base(&mut (*owner.accessibility).interface.base) };
+}
+unsafe fn cleanup_accessibility(_owner: Box<AccessibilityObject>) {}
 unsafe fn cleanup_profile_context_handler(_owner: Box<ProfileContextHandlerObject>) {}
 
 fn new_profile_context_handler(
@@ -1739,6 +2018,48 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     permission.interface.on_show_permission_prompt = Some(on_show_permission_prompt);
     permission.interface.on_dismiss_permission_prompt = Some(on_dismiss_permission_prompt);
 
+    let mut accessibility = Box::new(AccessibilityObject {
+        interface: cef150::_cef_accessibility_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+    });
+    unsafe {
+        setup_ref_base(
+            &mut accessibility.interface.base,
+            core::mem::size_of::<cef150::_cef_accessibility_handler_t>(),
+            accessibility_add_ref,
+            accessibility_release,
+            accessibility_has_one_ref,
+            accessibility_has_at_least_one_ref,
+        );
+    }
+    accessibility.interface.on_accessibility_tree_change = Some(on_accessibility_tree_change);
+    accessibility.interface.on_accessibility_location_change =
+        Some(on_accessibility_location_change);
+    let accessibility = Box::into_raw(accessibility);
+
+    let mut render = Box::new(RenderObject {
+        interface: cef150::_cef_render_handler_t::default(),
+        refs: std::sync::atomic::AtomicUsize::new(1),
+        shared: shared.clone(),
+        accessibility,
+    });
+    unsafe {
+        setup_ref_base(
+            &mut render.interface.base,
+            core::mem::size_of::<cef150::_cef_render_handler_t>(),
+            render_add_ref,
+            render_release,
+            render_has_one_ref,
+            render_has_at_least_one_ref,
+        );
+    }
+    // Software off-screen paint: no shared-texture or accelerated path.
+    render.interface.get_view_rect = Some(on_get_view_rect);
+    render.interface.get_screen_info = Some(on_get_screen_info);
+    render.interface.on_paint = Some(on_paint);
+    render.interface.get_accessibility_handler = Some(get_accessibility_handler);
+
     let mut download = Box::new(DownloadObject {
         interface: cef150::_cef_download_handler_t::default(),
         refs: std::sync::atomic::AtomicUsize::new(1),
@@ -1766,6 +2087,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     let js_dialog = Box::into_raw(js_dialog);
     let permission = Box::into_raw(permission);
     let download = Box::into_raw(download);
+    let render = Box::into_raw(render);
     let mut client = Box::new(ClientObject {
         interface: cef150::cef_client_t::default(),
         refs: std::sync::atomic::AtomicUsize::new(1),
@@ -1778,6 +2100,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
         js_dialog,
         permission,
         download,
+        render,
     });
     unsafe {
         setup_ref_base(
@@ -1798,6 +2121,7 @@ fn new_client(shared: Arc<RuntimeShared>) -> *mut cef150::cef_client_t {
     client.interface.get_jsdialog_handler = Some(get_js_dialog_handler);
     client.interface.get_permission_handler = Some(get_permission_handler);
     client.interface.get_download_handler = Some(get_download_handler);
+    client.interface.get_render_handler = Some(get_render_handler);
     Box::into_raw(client).cast::<cef150::cef_client_t>()
 }
 
@@ -2023,6 +2347,314 @@ unsafe extern "C" fn get_download_handler(
     };
     unsafe { app_add_child_ref(&mut (*client.download).interface.base) };
     client.download.cast::<cef150::_cef_download_handler_t>()
+}
+
+unsafe extern "C" fn get_render_handler(
+    self_: *mut cef150::cef_client_t,
+) -> *mut cef150::_cef_render_handler_t {
+    let Some(client) = (unsafe { self_.cast::<ClientObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { app_add_child_ref(&mut (*client.render).interface.base) };
+    client.render.cast::<cef150::_cef_render_handler_t>()
+}
+
+/// Answer `GetViewRect` in view DIP coordinates for the windowless browser.
+unsafe extern "C" fn on_get_view_rect(
+    self_: *mut cef150::_cef_render_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    rect_ptr: *mut cef150::cef_rect_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
+        return;
+    };
+    if rect_ptr.is_null() {
+        return;
+    }
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    // CEF requires a non-empty rect on every call. A 1x1 fallback is only
+    // reachable for a stale callback arriving after close cleared the viewport.
+    let (x, y, width, height) = owner
+        .shared
+        .osr_viewport(id)
+        .map_or((0, 0, 1, 1), |viewport| viewport.view_rect());
+    unsafe {
+        *rect_ptr = cef150::cef_rect_t {
+            x,
+            y,
+            width,
+            height,
+        }
+    };
+}
+
+/// Report the windowless browser's device scale so `OnPaint` sizes its buffer.
+unsafe extern "C" fn on_get_screen_info(
+    self_: *mut cef150::_cef_render_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    screen_info_ptr: *mut cef150::cef_screen_info_t,
+) -> i32 {
+    let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
+        return 0;
+    };
+    if screen_info_ptr.is_null() {
+        return 0;
+    }
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return 0;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return 0;
+    };
+    let Some(viewport) = owner.shared.osr_viewport(id) else {
+        return 0;
+    };
+    let (x, y, width, height) = viewport.view_rect();
+    let rect = cef150::cef_rect_t {
+        x,
+        y,
+        width,
+        height,
+    };
+    unsafe {
+        let screen_info = &mut *screen_info_ptr;
+        screen_info.size = core::mem::size_of::<cef150::cef_screen_info_t>();
+        screen_info.device_scale_factor = viewport.device_scale as f32;
+        screen_info.depth = 32;
+        screen_info.depth_per_component = 8;
+        screen_info.is_monochrome = 0;
+        screen_info.rect = rect;
+        screen_info.available_rect = rect;
+    }
+    1
+}
+
+/// Copy one software BGRA paint of the view into the browser's frame slot.
+///
+/// Popup paints are ignored; OSR-6 owns popup composition. CEF only calls this
+/// when `shared_texture_enabled` is 0, which is how every windowless browser is
+/// created here.
+unsafe extern "C" fn on_paint(
+    self_: *mut cef150::_cef_render_handler_t,
+    browser_ptr: *mut cef150::cef_browser_t,
+    paint_element: cef150::cef_paint_element_type_t,
+    _dirty_rects_count: usize,
+    _dirty_rects: *const cef150::cef_rect_t,
+    buffer: *const c_void,
+    width: i32,
+    height: i32,
+) {
+    let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
+        return;
+    };
+    if paint_element != cef150::cef_paint_element_type_t_PET_VIEW {
+        return;
+    }
+    if buffer.is_null() {
+        return;
+    }
+    let Ok(byte_len) = crate::osr::frame_bytes(width, height) else {
+        return;
+    };
+    let Some(browser) = OwnedCef::new(browser_ptr) else {
+        return;
+    };
+    let Some(id) = browser_id(browser.as_ptr()) else {
+        return;
+    };
+    // SAFETY: for `PET_VIEW`, CEF guarantees |buffer| points at exactly
+    // width*height*4 bytes of BGRA for the duration of this callback.
+    let source = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), byte_len) };
+    owner.shared.store_osr_frame(id, width, height, source);
+}
+
+/// Expose the accessibility handler only to callers that opted into capture.
+///
+/// `cef_render_handler.h`: "If no handler is provided the default
+/// implementation will be used." Windowed browsers rely on that default, so an
+/// untouched runtime keeps returning null here.
+unsafe extern "C" fn get_accessibility_handler(
+    self_: *mut cef150::_cef_render_handler_t,
+) -> *mut cef150::_cef_accessibility_handler_t {
+    let Some(owner) = (unsafe { self_.cast::<RenderObject>().as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    if !owner.shared.ax_capture.load(Ordering::Acquire) {
+        return std::ptr::null_mut();
+    }
+    unsafe { app_add_child_ref(&mut (*owner.accessibility).interface.base) };
+    owner
+        .accessibility
+        .cast::<cef150::_cef_accessibility_handler_t>()
+}
+
+/// Record one bounded summary of `OnAccessibilityTreeChange`.
+///
+/// The `value` argument is borrowed: CEF owns the `CefValue` for the duration
+/// of the call, so it must not be released here. Objects obtained from its
+/// getters are owned and released through [`OwnedCef`].
+unsafe extern "C" fn on_accessibility_tree_change(
+    self_: *mut cef150::_cef_accessibility_handler_t,
+    value: *mut cef150::_cef_value_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<AccessibilityObject>().as_ref() }) else {
+        return;
+    };
+    if !owner.shared.ax_capture.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(change) = unsafe { ax_tree_change(&owner.shared, value) } {
+        owner.shared.push_ax_change(change);
+    }
+}
+
+unsafe extern "C" fn on_accessibility_location_change(
+    self_: *mut cef150::_cef_accessibility_handler_t,
+    _value: *mut cef150::_cef_value_t,
+) {
+    let Some(owner) = (unsafe { self_.cast::<AccessibilityObject>().as_ref() }) else {
+        return;
+    };
+    if !owner.shared.ax_capture.load(Ordering::Acquire) {
+        return;
+    }
+}
+
+/// Summarize the payload CEF builds in `osr_accessibility_util.cc`:
+/// `{ "ax_tree_id", "updates": [{ "root_id", "nodes": [...] }], "events": [...] }`.
+unsafe fn ax_tree_change(
+    shared: &RuntimeShared,
+    value: *mut cef150::_cef_value_t,
+) -> Option<AxTreeChange> {
+    let value_ref = unsafe { value.as_ref() }?;
+    let get_dictionary = value_ref.get_dictionary?;
+    let dictionary = OwnedCef::new(unsafe { get_dictionary(value) })?;
+    let dictionary_ptr = dictionary.as_ptr();
+    let mut change = AxTreeChange {
+        ax_tree_id: unsafe { ax_dictionary_string(shared, dictionary_ptr, "ax_tree_id") }
+            .unwrap_or_default(),
+        event_count: unsafe { ax_dictionary_list(dictionary_ptr, "events") }
+            .map(|events| unsafe { ax_list_size(events.as_ptr()) })
+            .unwrap_or(0),
+        ..Default::default()
+    };
+    let Some(updates) = (unsafe { ax_dictionary_list(dictionary_ptr, "updates") }) else {
+        return Some(change);
+    };
+    change.update_count = unsafe { ax_list_size(updates.as_ptr()) };
+    for update_index in 0..change.update_count {
+        let Some(update) = (unsafe { ax_list_dictionary(updates.as_ptr(), update_index) }) else {
+            continue;
+        };
+        let root_id = unsafe { ax_dictionary_int(update.as_ptr(), "root_id") };
+        if change.root_id.is_none() && root_id != 0 {
+            change.root_id = Some(root_id);
+        }
+        let Some(nodes) = (unsafe { ax_dictionary_list(update.as_ptr(), "nodes") }) else {
+            continue;
+        };
+        let node_count = unsafe { ax_list_size(nodes.as_ptr()) };
+        change.node_count = change.node_count.saturating_add(node_count);
+        for node_index in 0..node_count {
+            if change.nodes.len() >= MAX_AX_SUMMARY_NODES {
+                change.truncated = true;
+                continue;
+            }
+            let Some(node) = (unsafe { ax_list_dictionary(nodes.as_ptr(), node_index) }) else {
+                continue;
+            };
+            change.nodes.push(unsafe { ax_node(shared, node.as_ptr()) });
+        }
+    }
+    Some(change)
+}
+
+unsafe fn ax_node(shared: &RuntimeShared, node: *mut cef150::_cef_dictionary_value_t) -> AxNode {
+    let name = unsafe { ax_dictionary_dictionary(node, "attributes") }
+        .and_then(|attributes| unsafe { ax_dictionary_string(shared, attributes.as_ptr(), "name") })
+        .unwrap_or_default();
+    AxNode {
+        id: unsafe { ax_dictionary_int(node, "id") },
+        role: unsafe { ax_dictionary_string(shared, node, "role") }.unwrap_or_default(),
+        name: crate::console::cap_utf8(&name, MAX_AX_NAME_BYTES),
+        child_count: unsafe { ax_dictionary_list(node, "child_ids") }
+            .map(|children| unsafe { ax_list_size(children.as_ptr()) })
+            .unwrap_or(0),
+    }
+}
+
+unsafe fn ax_dictionary_string(
+    shared: &RuntimeShared,
+    dictionary: *mut cef150::_cef_dictionary_value_t,
+    key: &str,
+) -> Option<String> {
+    let dictionary_ref = unsafe { dictionary.as_ref() }?;
+    let get_string = dictionary_ref.get_string?;
+    let mut key = Utf16::new(key);
+    let raw = key.raw();
+    let value = unsafe { get_string(dictionary, &raw) };
+    if value.is_null() {
+        return None;
+    }
+    Some(unsafe { read_userfree_string(shared.free_userfree_string, value) })
+}
+
+unsafe fn ax_dictionary_int(dictionary: *mut cef150::_cef_dictionary_value_t, key: &str) -> i32 {
+    let Some(dictionary_ref) = (unsafe { dictionary.as_ref() }) else {
+        return 0;
+    };
+    let Some(get_int) = dictionary_ref.get_int else {
+        return 0;
+    };
+    let mut key = Utf16::new(key);
+    let raw = key.raw();
+    unsafe { get_int(dictionary, &raw) }
+}
+
+unsafe fn ax_dictionary_list(
+    dictionary: *mut cef150::_cef_dictionary_value_t,
+    key: &str,
+) -> Option<OwnedCef<cef150::_cef_list_value_t>> {
+    let dictionary_ref = unsafe { dictionary.as_ref() }?;
+    let get_list = dictionary_ref.get_list?;
+    let mut key = Utf16::new(key);
+    let raw = key.raw();
+    OwnedCef::new(unsafe { get_list(dictionary, &raw) })
+}
+
+unsafe fn ax_dictionary_dictionary(
+    dictionary: *mut cef150::_cef_dictionary_value_t,
+    key: &str,
+) -> Option<OwnedCef<cef150::_cef_dictionary_value_t>> {
+    let dictionary_ref = unsafe { dictionary.as_ref() }?;
+    let get_dictionary = dictionary_ref.get_dictionary?;
+    let mut key = Utf16::new(key);
+    let raw = key.raw();
+    OwnedCef::new(unsafe { get_dictionary(dictionary, &raw) })
+}
+
+unsafe fn ax_list_dictionary(
+    list: *mut cef150::_cef_list_value_t,
+    index: usize,
+) -> Option<OwnedCef<cef150::_cef_dictionary_value_t>> {
+    let list_ref = unsafe { list.as_ref() }?;
+    let get_dictionary = list_ref.get_dictionary?;
+    OwnedCef::new(unsafe { get_dictionary(list, index) })
+}
+
+unsafe fn ax_list_size(list: *mut cef150::_cef_list_value_t) -> usize {
+    let Some(list_ref) = (unsafe { list.as_ref() }) else {
+        return 0;
+    };
+    let Some(get_size) = list_ref.get_size else {
+        return 0;
+    };
+    unsafe { get_size(list) }
 }
 
 const CEF_PERMISSION_TYPE_GEOLOCATION: u32 = 1 << 8;
@@ -2670,6 +3302,31 @@ fn browser_id(browser_ptr: *mut cef150::cef_browser_t) -> Option<BrowserId> {
     Some(BrowserId(id))
 }
 
+/// Record the per-browser identity that every handler and accessor relies on.
+/// Both the windowed and windowless creation paths register identically. The
+/// fields are passed separately so the windowed path can keep its borrow of
+/// `host_windows` alive across the call.
+fn register_browser_profile(
+    shared: &RuntimeShared,
+    console_buffers: &Mutex<HashMap<BrowserId, ConsoleBuffer>>,
+    browser_profiles: &mut HashMap<BrowserId, ProfileSpec>,
+    id: BrowserId,
+    profile: &ProfileSpec,
+) {
+    shared.auth_challenges.register_browser(id, 0);
+    console_buffers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(id)
+        .or_default();
+    browser_profiles.insert(id, profile.clone());
+    shared
+        .auth_profiles
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id, profile.clone());
+}
+
 unsafe extern "C" fn on_set_focus(
     self_: *mut cef150::_cef_focus_handler_t,
     browser_ptr: *mut cef150::cef_browser_t,
@@ -2752,6 +3409,41 @@ fn update_browser_snapshot(
     update(snapshots.entry(id).or_default());
     drop(snapshots);
     shared.wake();
+}
+
+fn clear_console_buffer(buffers: &Mutex<HashMap<BrowserId, ConsoleBuffer>>, browser: BrowserId) {
+    if let Some(buffer) = buffers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(&browser)
+    {
+        buffer.clear();
+    }
+}
+
+fn remove_console_buffer(buffers: &Mutex<HashMap<BrowserId, ConsoleBuffer>>, browser: BrowserId) {
+    buffers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&browser);
+}
+
+fn console_snapshot_from_buffers(
+    buffers: &Mutex<HashMap<BrowserId, ConsoleBuffer>>,
+    browser: BrowserId,
+    level: Option<&str>,
+    limit: Option<usize>,
+) -> Result<ConsoleSnapshot, CefError> {
+    if level.is_some_and(|level| !crate::console::is_valid_level(level)) {
+        return Err(CefError::InvalidConsoleLevel(level.unwrap().to_owned()));
+    }
+    let buffers = buffers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    buffers
+        .get(&browser)
+        .map(|buffer| buffer.snapshot(level, limit))
+        .ok_or(CefError::UnknownBrowser(browser))
 }
 
 fn cancel_page_text_for_browser(
@@ -2862,6 +3554,7 @@ fn begin_document_navigation(shared: &RuntimeShared, browser_id: BrowserId) {
     runtime_interaction::cancel_browser(shared, browser_id, true);
     dismiss_permission_records(shared.permissions.cancel_browser(browser_id));
     clear_find_for_browser(shared, browser_id);
+    clear_console_buffer(&shared.console_buffers, browser_id);
 }
 
 fn dismiss_permission_records(records: Vec<PendingPermissionRecord>) {
@@ -3060,6 +3753,7 @@ unsafe extern "C" fn on_before_close(
             state.loading = false;
             state.closed = true;
         });
+        remove_console_buffer(&owner.shared.console_buffers, id);
         owner.shared.finish_close(id);
     }
 }
@@ -3079,6 +3773,15 @@ unsafe extern "C" fn on_do_close(
     };
     if !owner.shared.mark_close_ready(id) {
         eprintln!("crab-cef: do-close untracked browser id={}", id.0);
+        return 0;
+    }
+    // cef_life_span_handler.h: with windowed rendering disabled there is no
+    // host view to tear down, and returning false lets CEF destroy the browser
+    // immediately (which delivers `on_before_close`). Windowed browsers keep
+    // returning true because the host window close path drives their teardown.
+    if owner.shared.is_osr_browser(id) {
+        eprintln!("crab-cef: do-close windowless browser_id={}", id.0);
+        owner.shared.schedule_work(0);
         return 0;
     }
     eprintln!("crab-cef: do-close accepted browser_id={}", id.0);
@@ -3164,10 +3867,10 @@ unsafe extern "C" fn on_loading_progress_change(
 unsafe extern "C" fn on_console_message(
     self_: *mut cef150::_cef_display_handler_t,
     browser_ptr: *mut cef150::_cef_browser_t,
-    _level: cef150::cef_log_severity_t,
+    level: cef150::cef_log_severity_t,
     message_ptr: *const cef150::cef_string_t,
-    _source: *const cef150::cef_string_t,
-    _line: i32,
+    source_ptr: *const cef150::cef_string_t,
+    line: i32,
 ) -> i32 {
     let Some(owner) = (unsafe { self_.cast::<DisplayObject>().as_ref() }) else {
         return 0;
@@ -3178,11 +3881,27 @@ unsafe extern "C" fn on_console_message(
     let Some(id) = browser_id(browser.as_ptr()) else {
         return 0;
     };
-    if runtime_interaction::on_console_message(&owner.shared, browser.as_ptr(), id, message_ptr) {
-        return 1;
-    }
-    if !page_text::has_report_sentinel_utf16(message_ptr) {
-        return 0;
+    match classify_console_message(&owner.shared, browser.as_ptr(), id, message_ptr) {
+        ConsoleMessageKind::InteractionSentinel => return 1,
+        ConsoleMessageKind::Page => {
+            let message = utf16_from_cef(message_ptr);
+            let source = utf16_from_cef(source_ptr);
+            let source = (!source.is_empty()).then_some(source.as_str());
+            let line_number = (line > 0).then_some(line as u32);
+            let mut buffers = owner
+                .shared
+                .console_buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            buffers.entry(id).or_default().push(
+                crate::console::level_from_cef(level),
+                &message,
+                source,
+                line_number,
+            );
+            return 0;
+        }
+        ConsoleMessageKind::PageTextSentinel => {}
     }
     let Some(nonce) = page_text::report_nonce_utf16(message_ptr) else {
         return 1;
@@ -3243,6 +3962,28 @@ unsafe extern "C" fn on_console_message(
         .ok_or(CefError::MalformedPageTextReport(request_id));
     finish_page_text_nonce(&owner.shared, id, &nonce, parsed);
     1
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConsoleMessageKind {
+    Page,
+    InteractionSentinel,
+    PageTextSentinel,
+}
+
+fn classify_console_message(
+    shared: &RuntimeShared,
+    browser_ptr: *mut cef150::_cef_browser_t,
+    browser: BrowserId,
+    message: *const cef150::cef_string_t,
+) -> ConsoleMessageKind {
+    if runtime_interaction::on_console_message(shared, browser_ptr, browser, message) {
+        ConsoleMessageKind::InteractionSentinel
+    } else if page_text::has_report_sentinel_utf16(message) {
+        ConsoleMessageKind::PageTextSentinel
+    } else {
+        ConsoleMessageKind::Page
+    }
 }
 
 unsafe extern "C" fn on_find_result(
@@ -3883,15 +4624,22 @@ struct RuntimeCore {
     shared: Arc<RuntimeShared>,
     application: NonNull<cef150::cef_app_t>,
     client: NonNull<cef150::cef_client_t>,
-    parent_view: Option<Retained<NSView>>,
-    accessibility_bridge: Option<crate::macos_accessibility::AccessibilityBridge>,
-    native_window_close_guard: Option<crate::macos_application::NativeWindowCloseGuard>,
-    browsers: std::collections::HashMap<BrowserId, BrowserNative>,
+    console_buffers: Arc<Mutex<HashMap<BrowserId, ConsoleBuffer>>>,
+    host_windows: HashMap<HostWindowId, HostWindowAttachment>,
+    browsers: HashMap<BrowserId, BrowserNative>,
+    browser_host_windows: HashMap<BrowserId, HostWindowId>,
     profile_contexts: BTreeMap<ProfileId, ProfileContext>,
     profile_storage_modes: BTreeMap<ProfileId, ProfileStorage>,
-    browser_profiles: std::collections::HashMap<BrowserId, ProfileSpec>,
+    browser_profiles: HashMap<BrowserId, ProfileSpec>,
     profile_cache_root: PathBuf,
     initialized: bool,
+}
+
+struct HostWindowAttachment {
+    parent_view: Retained<NSView>,
+    accessibility_bridge: crate::macos_accessibility::AccessibilityBridge,
+    native_window_close_guard: crate::macos_application::NativeWindowCloseGuard,
+    host_window_number: isize,
 }
 
 struct ProfileContext {
@@ -4020,6 +4768,23 @@ fn apply_fake_media_policy(args: &[std::ffi::OsString], enabled: bool) -> Vec<st
         result.push("--use-fake-device-for-media-stream".into());
     }
     result
+}
+
+/// Application-level CEF off-screen capability switch, read once at initialize.
+///
+/// Only `1` and `true` (case-insensitive, surrounding whitespace ignored) enable
+/// it. This is capability, not browser selection: a browser still opts in
+/// through [`CefRuntime::create_windowless_browser`].
+fn windowless_rendering_requested() -> bool {
+    let value = std::env::var_os("CRAB_CEF_OSR").map(|value| value.to_string_lossy().into_owned());
+    env_flag_enabled(value.as_deref())
+}
+
+fn env_flag_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
+    })
 }
 
 struct Utf16(Vec<u16>);
@@ -4163,6 +4928,26 @@ unsafe fn resolve_api(framework: &crate::LoadedFramework) -> Result<CefApi, CefE
                 "cef_string_userfree_utf16_free",
             )?
         },
+        string_list_alloc: unsafe {
+            resolve(
+                framework,
+                b"cef_string_list_alloc\0",
+                "cef_string_list_alloc",
+            )?
+        },
+        string_list_size: unsafe {
+            resolve(framework, b"cef_string_list_size\0", "cef_string_list_size")?
+        },
+        string_list_value: unsafe {
+            resolve(
+                framework,
+                b"cef_string_list_value\0",
+                "cef_string_list_value",
+            )?
+        },
+        string_list_free: unsafe {
+            resolve(framework, b"cef_string_list_free\0", "cef_string_list_free")?
+        },
     })
 }
 
@@ -4243,8 +5028,26 @@ fn release_closed_browsers(core: &mut RuntimeCore) {
         .collect::<Vec<_>>();
     for id in closed {
         core.browsers.remove(&id);
+        core.browser_host_windows.remove(&id);
     }
     retire_unused_in_memory_profiles(core);
+}
+
+fn host_window_has_browsers(
+    browser_host_windows: &HashMap<BrowserId, HostWindowId>,
+    window: HostWindowId,
+) -> bool {
+    browser_host_windows.values().any(|owner| *owner == window)
+}
+
+fn browser_host_window(
+    browser_host_windows: &HashMap<BrowserId, HostWindowId>,
+    browser: BrowserId,
+) -> Result<HostWindowId, CefError> {
+    browser_host_windows
+        .get(&browser)
+        .copied()
+        .ok_or(CefError::UnknownBrowser(browser))
 }
 
 fn retire_unused_in_memory_profiles(core: &mut RuntimeCore) {
@@ -4483,6 +5286,35 @@ fn expected_detached_view(shared: &RuntimeShared, id: BrowserId, view_present: b
     !view_present && shared.is_close_ready(id)
 }
 
+fn remove_host_window_attachment(
+    window: HostWindowId,
+    attachment: HostWindowAttachment,
+) -> Result<(), CefError> {
+    let HostWindowAttachment {
+        parent_view,
+        accessibility_bridge,
+        native_window_close_guard,
+        host_window_number,
+    } = attachment;
+
+    // Restore the window delegate before removing the root accessibility bridge.
+    let close_result = native_window_close_guard
+        .remove()
+        .map_err(|error| CefError::Native(format!("remove native window close guard: {error}")));
+    let accessibility_result = accessibility_bridge
+        .remove()
+        .map_err(|error| CefError::Native(format!("remove native accessibility bridge: {error}")));
+    crate::macos_application::unregister_host_window_number(host_window_number);
+    drop(parent_view);
+
+    // Complete every cleanup step even when restoration detects an external
+    // class/delegate change; report the first failure afterwards.
+    close_result?;
+    accessibility_result?;
+    eprintln!("crab-cef: host window detached window_id={}", window.0);
+    Ok(())
+}
+
 fn responder_is_within(view: &NSView, responder: &objc2::runtime::AnyObject) -> bool {
     let Some(responder_view) = responder.downcast_ref::<NSView>() else {
         return false;
@@ -4496,8 +5328,19 @@ fn responder_is_within(view: &NSView, responder: &objc2::runtime::AnyObject) -> 
 /// `on_before_close`.
 fn detach_ready_browser_views(core: &mut RuntimeCore) {
     let ids = core.shared.close_ready_ids();
-    let parent = core.parent_view.clone();
     for id in ids {
+        // Windowless browsers own no AppKit view, so close readiness needs no
+        // view detachment and must not report a missing view.
+        if core.shared.is_osr_browser(id) {
+            continue;
+        }
+        let host_window = core.browser_host_windows.get(&id).copied();
+        let parent = host_window
+            .and_then(|window| core.host_windows.get(&window))
+            .map(|attachment| attachment.parent_view.clone());
+        let bridge = host_window
+            .and_then(|window| core.host_windows.get_mut(&window))
+            .map(|attachment| &mut attachment.accessibility_bridge);
         let Some(browser) = core.browsers.get_mut(&id) else {
             continue;
         };
@@ -4518,7 +5361,7 @@ fn detach_ready_browser_views(core: &mut RuntimeCore) {
                 }
             }
         }
-        if let Some(bridge) = core.accessibility_bridge.as_mut() {
+        if let Some(bridge) = bridge {
             if let Err(error) = bridge.unregister_host(&view) {
                 eprintln!(
                     "crab-cef: accessibility host unregister failed browser_id={} error={error}",
@@ -4581,6 +5424,13 @@ pub unsafe fn run_helper_process(
 }
 
 impl CefRuntime {
+    /// Initialize CEF for this process. Must run on the main thread.
+    ///
+    /// `CRAB_CEF_OSR=1` (or `true`, case-insensitive) enables CEF's
+    /// application-level windowless rendering capability; unset or any other
+    /// value keeps the current windowed default. The switch does not change how
+    /// existing browsers are created — a browser still opts in per browser via
+    /// [`Self::create_windowless_browser`].
     pub fn initialize(paths: CefPaths) -> Result<Self, CefError> {
         let mtm = main_thread()?;
         validate_paths(&paths)?;
@@ -4621,6 +5471,7 @@ impl CefRuntime {
             api.free_userfree_string,
             Some(Instant::now()),
         ));
+        let console_buffers = shared.console_buffers.clone();
         let download_root = paths
             .cache
             .parent()
@@ -4678,7 +5529,12 @@ impl CefRuntime {
         settings.locales_dir_path = raw_strings[6];
         settings.multi_threaded_message_loop = 0;
         settings.external_message_pump = 1;
-        settings.windowless_rendering_enabled = 0;
+        let windowless_rendering_enabled = windowless_rendering_requested();
+        eprintln!(
+            "crab-cef: windowless_rendering_enabled={}",
+            i32::from(windowless_rendering_enabled)
+        );
+        settings.windowless_rendering_enabled = i32::from(windowless_rendering_enabled);
 
         // The C API consumes one transferred reference even when initialization
         // fails. Keep our original +1 for runtime teardown.
@@ -4711,13 +5567,13 @@ impl CefRuntime {
                 shared,
                 application,
                 client,
-                parent_view: None,
-                accessibility_bridge: None,
-                native_window_close_guard: None,
-                browsers: std::collections::HashMap::new(),
+                console_buffers,
+                host_windows: HashMap::new(),
+                browsers: HashMap::new(),
+                browser_host_windows: HashMap::new(),
                 profile_contexts: BTreeMap::new(),
                 profile_storage_modes: BTreeMap::new(),
-                browser_profiles: std::collections::HashMap::new(),
+                browser_profiles: HashMap::new(),
                 profile_cache_root: paths.cache.clone(),
                 initialized: true,
             }),
@@ -4728,32 +5584,76 @@ impl CefRuntime {
     /// Retain the Rune root view. The pointer must be a live AppKit `NSView` on
     /// the main thread; this runtime keeps its own Objective-C retain.
     pub unsafe fn attach_parent(&mut self, view: NonNull<c_void>) -> Result<(), CefError> {
+        unsafe { self.attach_parent_for(HostWindowId::PRIMARY, view) }
+    }
+
+    /// Retain and register one Rune root view for a native host window.
+    ///
+    /// # Safety
+    /// `view` must point to a live AppKit `NSView` on the main thread.
+    pub unsafe fn attach_parent_for(
+        &mut self,
+        window: HostWindowId,
+        view: NonNull<c_void>,
+    ) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
-        if core.parent_view.is_some() {
-            return Err(CefError::Native(
-                "Rune root NSView is already attached".into(),
-            ));
+        if core.host_windows.contains_key(&window) {
+            return Err(CefError::Native(format!(
+                "Rune root NSView for host window {} is already attached",
+                window.0
+            )));
         }
         // SAFETY: caller guarantees this is a live AppKit NSView. Retain it so
         // CEF child views can outlive temporary winit borrows.
         let retained = unsafe { Retained::<NSView>::retain(view.as_ptr().cast()) }
             .ok_or(CefError::ParentViewUnavailable)?;
         let host_window = retained.window().ok_or(CefError::ParentViewUnavailable)?;
-        let close_guard = crate::macos_application::NativeWindowCloseGuard::install(&host_window)
-            .map_err(|error| {
-            CefError::Native(format!("install native window close guard: {error}"))
-        })?;
+        let close_guard = crate::macos_application::NativeWindowCloseGuard::install_for_host(
+            &host_window,
+            window,
+        )
+        .map_err(|error| CefError::Native(format!("install native window close guard: {error}")))?;
         let accessibility_bridge =
             crate::macos_accessibility::AccessibilityBridge::install(&retained).map_err(
                 |error| CefError::Native(format!("install native accessibility bridge: {error}")),
             )?;
         let host_window_number = host_window.windowNumber() as isize;
-        crate::macos_application::set_host_window_number(Some(host_window_number));
-        core.parent_view = Some(retained);
-        core.accessibility_bridge = Some(accessibility_bridge);
-        core.native_window_close_guard = Some(close_guard);
+        crate::macos_application::register_host_window(window, host_window_number);
+        core.host_windows.insert(
+            window,
+            HostWindowAttachment {
+                parent_view: retained,
+                accessibility_bridge,
+                native_window_close_guard: close_guard,
+                host_window_number,
+            },
+        );
         Ok(())
+    }
+
+    /// Detach one host window. Returns `ParentViewNotAttached` for an unknown
+    /// ID and `HostWindowHasBrowsers` while any browser owned by it remains.
+    ///
+    /// After the last browser closes, cleanup restores the native close guard,
+    /// removes the accessibility bridge, unregisters the AppKit window number,
+    /// then releases the retained root `NSView`. All cleanup steps are attempted
+    /// even if restoring an AppKit class/delegate reports an error; the
+    /// attachment is removed regardless, and the first cleanup error is returned.
+    pub fn detach_parent_for(&mut self, window: HostWindowId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if !core.host_windows.contains_key(&window) {
+            return Err(CefError::ParentViewNotAttached);
+        }
+        if host_window_has_browsers(&core.browser_host_windows, window) {
+            return Err(CefError::HostWindowHasBrowsers(window));
+        }
+        let attachment = core
+            .host_windows
+            .remove(&window)
+            .expect("host window was checked above");
+        remove_host_window_attachment(window, attachment)
     }
 
     pub fn create_browser(&mut self, bounds: Rect, url: &str) -> Result<BrowserId, CefError> {
@@ -4762,6 +5662,17 @@ impl CefRuntime {
 
     pub fn create_browser_in_profile(
         &mut self,
+        profile: &ProfileSpec,
+        bounds: Rect,
+        url: &str,
+    ) -> Result<BrowserId, CefError> {
+        self.create_browser_in_window(HostWindowId::PRIMARY, profile, bounds, url)
+    }
+
+    /// Create a browser attached to the selected native host window.
+    pub fn create_browser_in_window(
+        &mut self,
+        window: HostWindowId,
         profile: &ProfileSpec,
         bounds: Rect,
         url: &str,
@@ -4780,8 +5691,9 @@ impl CefRuntime {
             .expect("profile context was just ensured")
             .active_browser_seen = true;
         let parent = core
-            .parent_view
-            .as_ref()
+            .host_windows
+            .get(&window)
+            .map(|attachment| &attachment.parent_view)
             .ok_or(CefError::ParentViewNotAttached)?;
         let mut window_info = cef150::cef_window_info_t::default();
         window_info.size = core::mem::size_of::<cef150::cef_window_info_t>();
@@ -4812,13 +5724,14 @@ impl CefRuntime {
         };
         let browser = OwnedCef::new(raw_browser).ok_or(CefError::BrowserCreationFailed)?;
         let id = browser_id(browser.as_ptr()).ok_or(CefError::BrowserCreationFailed)?;
-        core.shared.auth_challenges.register_browser(id, 0);
-        core.browser_profiles.insert(id, profile.clone());
-        core.shared
-            .auth_profiles
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, profile.clone());
+        register_browser_profile(
+            &core.shared,
+            &core.console_buffers,
+            &mut core.browser_profiles,
+            id,
+            profile,
+        );
+        core.browser_host_windows.insert(id, window);
         if core.shared.creating_hidden_browser.load(Ordering::Acquire) {
             core.shared.set_browser_hidden(id, true);
         }
@@ -4917,16 +5830,23 @@ impl CefRuntime {
         };
         unsafe { set_accessibility_state(host.as_ptr(), cef150::cef_state_t_STATE_ENABLED) };
         let register_result = core
-            .accessibility_bridge
-            .as_mut()
-            .ok_or_else(|| CefError::Native("native accessibility bridge is not installed".into()))
+            .host_windows
+            .get_mut(&window)
+            .map(|attachment| &mut attachment.accessibility_bridge)
+            .ok_or_else(|| {
+                CefError::Native("native host window was detached during creation".into())
+            })
             .and_then(|bridge| {
                 bridge.register_host(&native_view).map_err(|error| {
                     CefError::Native(format!("register CEF accessibility host: {error}"))
                 })
             });
         if let Err(error) = register_result {
-            if let Some(bridge) = core.accessibility_bridge.as_mut() {
+            if let Some(bridge) = core
+                .host_windows
+                .get_mut(&window)
+                .map(|attachment| &mut attachment.accessibility_bridge)
+            {
                 let _ = bridge.unregister_host(&native_view);
             }
             core.shared.register_embedded_view(id);
@@ -4963,6 +5883,211 @@ impl CefRuntime {
         Ok(id)
     }
 
+    /// Create a windowless (off-screen) browser that paints into a frame slot
+    /// instead of a native view.
+    ///
+    /// Unlike [`Self::create_browser_in_window`] this needs no [`HostWindowId`]
+    /// and embeds nothing in AppKit, so the windowed path and its accessibility
+    /// bridge are untouched. `viewport` supplies the logical size answered by
+    /// `GetViewRect` and the device scale reported through `GetScreenInfo`;
+    /// resulting BGRA frames are collected with [`Self::take_frame`].
+    ///
+    /// CEF must have been initialized with
+    /// `cef_settings_t::windowless_rendering_enabled` set to 1. [`Self::initialize`]
+    /// does that when the process environment has `CRAB_CEF_OSR=1` (or `true`,
+    /// case-insensitive); otherwise the switch stays off and this method's
+    /// browsers will not paint. This method only marks the browser as windowless
+    /// and does not change global settings.
+    pub fn create_windowless_browser(
+        &mut self,
+        profile: &ProfileSpec,
+        viewport: OsrViewport,
+        url: &str,
+    ) -> Result<BrowserId, CefError> {
+        let _mtm = main_thread()?;
+        viewport.validate()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        if !core.shared.context_ready.load(Ordering::Acquire) {
+            return Err(CefError::ContextNotReady);
+        }
+        let request_context = ensure_profile_context(core, profile)?.context.as_ptr();
+        core.profile_contexts
+            .get_mut(&profile.id)
+            .expect("profile context was just ensured")
+            .active_browser_seen = true;
+        let mut window_info = cef150::cef_window_info_t::default();
+        window_info.size = core::mem::size_of::<cef150::cef_window_info_t>();
+        let (x, y, width, height) = viewport.view_rect();
+        window_info.bounds = cef150::cef_rect_t {
+            x,
+            y,
+            width,
+            height,
+        };
+        window_info.parent_view = std::ptr::null_mut();
+        window_info.windowless_rendering_enabled = 1;
+        window_info.hidden = 0;
+        window_info.runtime_style = cef150::cef_runtime_style_t_CEF_RUNTIME_STYLE_ALLOY;
+        let mut browser_settings = cef150::cef_browser_settings_t::default();
+        browser_settings.size = core::mem::size_of::<cef150::cef_browser_settings_t>();
+        browser_settings.windowless_frame_rate = 30;
+        // Off-screen pages paint with a transparent canvas unless asked
+        // otherwise. CEF only accepts an alpha of 0x0 or 0xFF; use opaque white
+        // so a host that composites the frame gets the same page background a
+        // windowed browser would show.
+        browser_settings.background_color = 0xFFFF_FFFF;
+        // `GetViewRect` may run inside `create_browser_sync`, before the browser
+        // ID is known, so publish the viewport for unknown IDs first.
+        core.shared.set_pending_osr_viewport(Some(viewport));
+        let mut url = Utf16::new(url);
+        let cef_url = url.raw();
+        // The C API takes ownership of one client reference for each browser
+        // request (including a rejected request). RuntimeCore keeps its own +1.
+        unsafe { app_add_child_ref(&mut (*core.client.as_ptr()).base) };
+        // The C API owns this extra context reference for the browser request;
+        // RuntimeCore keeps the profile's original +1 until shutdown.
+        unsafe { app_add_child_ref(&mut (*request_context).base.base) };
+        let raw_browser = unsafe {
+            (core.api.create_browser_sync)(
+                &window_info,
+                core.client.as_ptr(),
+                &cef_url,
+                &browser_settings,
+                std::ptr::null_mut(),
+                request_context.cast(),
+            )
+        };
+        let Some(browser) = OwnedCef::new(raw_browser) else {
+            core.shared.set_pending_osr_viewport(None);
+            return Err(CefError::BrowserCreationFailed);
+        };
+        let Some(id) = browser_id(browser.as_ptr()) else {
+            core.shared.set_pending_osr_viewport(None);
+            return Err(CefError::BrowserCreationFailed);
+        };
+        core.browsers.insert(
+            id,
+            BrowserNative {
+                cef_browser: browser,
+                view: None,
+            },
+        );
+        register_browser_profile(
+            &core.shared,
+            &core.console_buffers,
+            &mut core.browser_profiles,
+            id,
+            profile,
+        );
+        core.shared.register_osr_browser(id, viewport);
+        let host = {
+            let browser = core.browsers.get(&id).expect("browser just inserted");
+            browser
+                .cef_browser
+                .as_ref()
+                .get_host
+                .map(|get_host| unsafe { get_host(browser.cef_browser.as_ptr()) })
+                .and_then(OwnedCef::new)
+        };
+        let Some(host) = host else {
+            let browser = core.browsers.get(&id).expect("browser just inserted");
+            let _ = request_close(&core.shared, id, browser);
+            return Err(CefError::BrowserCreationFailed);
+        };
+        let actual_context = host
+            .as_ref()
+            .get_request_context
+            .map(|get_context| unsafe { get_context(host.as_ptr()) })
+            .and_then(OwnedCef::new);
+        let context_matches = actual_context
+            .as_ref()
+            .is_some_and(|actual| request_contexts_match(actual, request_context));
+        drop(actual_context);
+        if !context_matches {
+            drop(host);
+            let browser = core.browsers.get(&id).expect("browser just inserted");
+            let _ = request_close(&core.shared, id, browser);
+            return Err(CefError::BrowserProfileMismatch(profile.id.clone()));
+        }
+        drop(host);
+        eprintln!(
+            "crab-cef: windowless browser created id={} profile_id={} viewport={}x{}@{}",
+            id.0,
+            profile.id.as_str(),
+            viewport.width,
+            viewport.height,
+            viewport.device_scale
+        );
+        let url = {
+            let browser = core.browsers.get(&id).expect("browser just inserted");
+            unsafe { browser_url_from_shared(&core.shared, browser.cef_browser.as_ptr()) }
+        };
+        update_browser_snapshot(&core.shared, id, |state| {
+            state.url = url;
+            state.closed = false;
+        });
+        core.shared.schedule_work(0);
+        Ok(id)
+    }
+
+    /// Take the newest off-screen frame for `browser`, leaving the slot empty.
+    ///
+    /// Returns `None` before the first paint, for windowed browsers, and after
+    /// a previous call took the frame. A stale frame is never queued behind a
+    /// newer one: `OnPaint` overwrites the slot in place.
+    pub fn take_frame(&mut self, browser: BrowserId) -> Option<OsrFrame> {
+        self.core.as_ref()?.shared.take_osr_frame(browser)
+    }
+
+    /// Enable CEF accessibility for one browser and start capturing bounded
+    /// tree-change summaries.
+    ///
+    /// Windowless browsers switch to CEF's TreeOnly mode: renderer
+    /// accessibility is computed, `CefAccessibilityHandler` receives the tree,
+    /// and no platform accessibility objects are created. Capture stays off
+    /// until this is called, so an untouched runtime keeps CEF's default
+    /// platform accessibility implementation.
+    pub fn enable_accessibility(&mut self, browser: BrowserId) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let host = {
+            let browser = core
+                .browsers
+                .get(&browser)
+                .ok_or(CefError::UnknownBrowser(browser))?;
+            browser
+                .cef_browser
+                .as_ref()
+                .get_host
+                .map(|get_host| unsafe { get_host(browser.cef_browser.as_ptr()) })
+                .and_then(OwnedCef::new)
+        }
+        .ok_or_else(|| CefError::Native("CEF browser host is unavailable".into()))?;
+        let Some(set_accessibility_state) = host.as_ref().set_accessibility_state else {
+            return Err(CefError::Native(
+                "CEF browser host accessibility API is unavailable".into(),
+            ));
+        };
+        // Capture before enabling so the initial full tree update is recorded.
+        core.shared.ax_capture.store(true, Ordering::Release);
+        unsafe {
+            set_accessibility_state(host.as_ptr(), cef150::cef_state_t_STATE_ENABLED);
+        }
+        Ok(())
+    }
+
+    /// Take the bounded accessibility summaries captured since the last call.
+    ///
+    /// Empty unless [`Self::enable_accessibility`] was called. Payloads are
+    /// capped at [`MAX_AX_CHANGES`] retained summaries, 20 nodes each, with
+    /// names truncated to [`MAX_AX_NAME_BYTES`].
+    pub fn take_accessibility_changes(&mut self) -> Vec<AxTreeChange> {
+        self.core
+            .as_ref()
+            .map(|core| core.shared.take_ax_changes())
+            .unwrap_or_default()
+    }
+
     /// Create an inactive browser without changing the host window's current
     /// first responder. The returned browser starts hidden for tab creation.
     pub fn create_background_browser(
@@ -4983,8 +6108,9 @@ impl CefRuntime {
         let (window, first_responder) = {
             let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
             let parent = core
-                .parent_view
-                .as_ref()
+                .host_windows
+                .get(&HostWindowId::PRIMARY)
+                .map(|attachment| &attachment.parent_view)
                 .ok_or(CefError::ParentViewNotAttached)?;
             let window = parent.window().ok_or_else(|| {
                 CefError::Native("Rune root NSView is not attached to an AppKit window".into())
@@ -5001,7 +6127,7 @@ impl CefRuntime {
         // CEF may request focus synchronously during creation; veto all such
         // requests until the new browser ID is recorded as hidden.
         let hidden_creation = HiddenBrowserCreation::begin(shared.clone());
-        let created = self.create_browser_in_profile(profile, bounds, url);
+        let created = self.create_browser_in_window(HostWindowId::PRIMARY, profile, bounds, url);
         let result = match created {
             Ok(id) => {
                 shared.set_browser_hidden(id, true);
@@ -5031,6 +6157,127 @@ impl CefRuntime {
             .get(&id)
             .cloned()
             .ok_or(CefError::UnknownProfile(id))
+    }
+
+    /// Read one browser's oldest-first, bounded page console history.
+    ///
+    /// `level` accepts only `debug`, `info`, `warning`, or `error`. `limit`
+    /// bounds the returned matching entries; a removed/closed browser returns
+    /// `UnknownBrowser`.
+    pub fn console_messages(
+        &self,
+        browser: BrowserId,
+        level: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ConsoleSnapshot, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        if !core.browsers.contains_key(&browser) {
+            return Err(CefError::UnknownBrowser(browser));
+        }
+        console_snapshot_from_buffers(&core.console_buffers, browser, level, limit)
+    }
+
+    /// List the browser's current CEF frames, bounded to at most 128 entries.
+    pub fn frames(&self, browser: BrowserId, limit: usize) -> Result<FrameSnapshot, CefError> {
+        let _mtm = main_thread()?;
+        let core = self.core.as_ref().ok_or(CefError::NotInitialized)?;
+        let native = core
+            .browsers
+            .get(&browser)
+            .ok_or(CefError::UnknownBrowser(browser))?;
+        let browser_ptr = native.cef_browser.as_ptr();
+        let browser_ref = native.cef_browser.as_ref();
+        let Some(get_identifiers) = browser_ref.get_frame_identifiers else {
+            return Err(CefError::Native(
+                "CEF browser get_frame_identifiers is unavailable".into(),
+            ));
+        };
+        let Some(get_frame) = browser_ref.get_frame_by_identifier else {
+            return Err(CefError::Native(
+                "CEF browser get_frame_by_identifier is unavailable".into(),
+            ));
+        };
+        let Some(get_size) = browser_ref.get_frame_count else {
+            return Err(CefError::Native(
+                "CEF browser get_frame_count is unavailable".into(),
+            ));
+        };
+        let max = limit.clamp(1, 128);
+        let identifiers = unsafe { (core.api.string_list_alloc)() };
+        if identifiers.is_null() {
+            return Err(CefError::Native(
+                "CEF could not allocate a frame identifier list".into(),
+            ));
+        }
+        unsafe { get_identifiers(browser_ptr, identifiers) };
+        let count = unsafe { (core.api.string_list_size)(identifiers) };
+        let expected_count = unsafe { get_size(browser_ptr) };
+        let mut frames = Vec::with_capacity(count.min(max));
+        let result = (|| {
+            for index in 0..count.min(max) {
+                let mut raw_id = cef150::cef_string_t::default();
+                if unsafe { (core.api.string_list_value)(identifiers, index, &mut raw_id) } == 0 {
+                    continue;
+                }
+                let frame_id = bounded_cef_string(&raw_id, 512);
+                if let Some(dtor) = raw_id.dtor {
+                    unsafe { dtor(raw_id.str_) };
+                }
+                if frame_id.is_empty() {
+                    continue;
+                }
+                let mut native_id = Utf16::new(&frame_id);
+                let native_id = native_id.raw();
+                let Some(frame) = OwnedCef::new(unsafe { get_frame(browser_ptr, &native_id) })
+                else {
+                    continue;
+                };
+                let frame_ref = frame.as_ref();
+                let get_url = frame_ref.get_url;
+                let url = get_url.map(|get| unsafe {
+                    read_userfree_string(core.shared.free_userfree_string, get(frame.as_ptr()))
+                });
+                let get_name = frame_ref.get_name;
+                let name = get_name
+                    .map(|get| unsafe {
+                        read_userfree_string(core.shared.free_userfree_string, get(frame.as_ptr()))
+                    })
+                    .filter(|name| !name.is_empty());
+                let parent = frame_ref
+                    .get_parent
+                    .and_then(|get| OwnedCef::new(unsafe { get(frame.as_ptr()) }));
+                let parent_frame_id = parent.and_then(|parent| {
+                    parent
+                        .as_ref()
+                        .get_identifier
+                        .map(|get| unsafe {
+                            read_userfree_string(
+                                core.shared.free_userfree_string,
+                                get(parent.as_ptr()),
+                            )
+                        })
+                        .filter(|id| !id.is_empty())
+                });
+                let is_main = frame_ref
+                    .is_main
+                    .map(|is_main| unsafe { is_main(frame.as_ptr()) != 0 })
+                    .unwrap_or(parent_frame_id.is_none());
+                frames.push(FrameInfo {
+                    frame_id,
+                    parent_frame_id,
+                    name,
+                    url: url.filter(|url| !url.is_empty()),
+                    is_main,
+                });
+            }
+            Ok::<_, CefError>(FrameSnapshot {
+                frames,
+                truncated: expected_count > max,
+            })
+        })();
+        unsafe { (core.api.string_list_free)(identifiers) };
+        result
     }
 
     pub fn load_url(&mut self, id: BrowserId, url: &str) -> Result<(), CefError> {
@@ -5099,6 +6346,12 @@ impl CefRuntime {
             return Err(CefError::InvalidRect);
         }
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let host_window = browser_host_window(&core.browser_host_windows, id)?;
+        let parent = core
+            .host_windows
+            .get(&host_window)
+            .map(|attachment| &attachment.parent_view)
+            .ok_or(CefError::ParentViewNotAttached)?;
         let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
         if expected_detached_view(&core.shared, id, browser.view.is_some()) {
             return Ok(());
@@ -5107,10 +6360,6 @@ impl CefRuntime {
             .view
             .as_ref()
             .ok_or(CefError::BrowserCreationFailed)?;
-        let parent = core
-            .parent_view
-            .as_ref()
-            .ok_or(CefError::ParentViewNotAttached)?;
         view.setFrame(native_frame(parent, bounds));
         Ok(())
     }
@@ -5118,6 +6367,7 @@ impl CefRuntime {
     pub fn set_visible(&mut self, id: BrowserId, visible: bool) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let host_window = browser_host_window(&core.browser_host_windows, id)?;
         let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
         if expected_detached_view(&core.shared, id, browser.view.is_some()) {
             return Ok(());
@@ -5126,8 +6376,9 @@ impl CefRuntime {
             .view
             .as_ref()
             .ok_or(CefError::BrowserCreationFailed)?;
-        core.accessibility_bridge
-            .as_mut()
+        core.host_windows
+            .get_mut(&host_window)
+            .map(|attachment| &mut attachment.accessibility_bridge)
             .ok_or_else(|| CefError::Native("native accessibility bridge is not installed".into()))?
             .set_host_visible(view, visible)
             .map_err(|error| {
@@ -5137,9 +6388,38 @@ impl CefRuntime {
         Ok(())
     }
 
+    /// Set a browser's page zoom as a multiplicative factor (1.0 is 100%).
+    pub fn set_zoom_factor(&mut self, id: BrowserId, factor: f64) -> Result<(), CefError> {
+        let _mtm = main_thread()?;
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(CefError::Native(
+                "browser zoom factor must be finite and positive".into(),
+            ));
+        }
+        let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
+        let host = browser
+            .cef_browser
+            .as_ref()
+            .get_host
+            .map(|get_host| unsafe { get_host(browser.cef_browser.as_ptr()) })
+            .and_then(NonNull::new)
+            .ok_or(CefError::UnknownBrowser(id))?;
+        let host_ref = unsafe { host.as_ref() };
+        let Some(set_zoom_level) = host_ref.set_zoom_level else {
+            unsafe { release_base(&mut (*host.as_ptr()).base) };
+            return Err(CefError::Native("CEF zoom control is unavailable".into()));
+        };
+        let level = factor.ln() / 1.2_f64.ln();
+        unsafe { set_zoom_level(host.as_ptr(), level) };
+        unsafe { release_base(&mut (*host.as_ptr()).base) };
+        Ok(())
+    }
+
     pub fn focus(&mut self, id: BrowserId, focused: bool) -> Result<(), CefError> {
         let _mtm = main_thread()?;
         let core = self.core.as_mut().ok_or(CefError::NotInitialized)?;
+        let host_window = browser_host_window(&core.browser_host_windows, id)?;
         let browser = core.browsers.get(&id).ok_or(CefError::UnknownBrowser(id))?;
         let browser_ref = browser.cef_browser.as_ref();
         let host = browser_ref
@@ -5170,8 +6450,9 @@ impl CefRuntime {
             );
         } else {
             let parent = core
-                .parent_view
-                .as_ref()
+                .host_windows
+                .get(&host_window)
+                .map(|attachment| &attachment.parent_view)
                 .ok_or(CefError::ParentViewNotAttached)?;
             let window = parent.window().ok_or_else(|| {
                 CefError::Native("Rune root NSView is not attached to an AppKit window".into())
@@ -6266,15 +7547,15 @@ impl CefRuntime {
         if !core.browsers.is_empty() {
             return Ok(false);
         }
-        if let Some(guard) = core.native_window_close_guard.take() {
-            guard.remove().map_err(|error| {
-                CefError::Native(format!("remove native window close guard: {error}"))
-            })?;
+        let host_windows = std::mem::take(&mut core.host_windows);
+        let mut host_window_cleanup_error = None;
+        for (window, attachment) in host_windows {
+            if let Err(error) = remove_host_window_attachment(window, attachment) {
+                host_window_cleanup_error.get_or_insert(error);
+            }
         }
-        if let Some(bridge) = core.accessibility_bridge.take() {
-            bridge.remove().map_err(|error| {
-                CefError::Native(format!("remove native accessibility bridge: {error}"))
-            })?;
+        if let Some(error) = host_window_cleanup_error {
+            return Err(error);
         }
         // Contexts own profile handlers and CEF cache state. Release them only
         // after every browser has completed on_before_close, and before CEF
@@ -6349,6 +7630,7 @@ impl Drop for CefRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     struct AuthCallbackCounters {
         references: AtomicUsize,
@@ -6370,6 +7652,140 @@ mod tests {
 
     static AUTH_COUNTERS: AuthCallbackCounters = AuthCallbackCounters::new();
     static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    unsafe extern "C" fn unused_console_string_free(_: cef150::cef_string_userfree_t) {}
+
+    fn console_message(value: &str) -> (Vec<u16>, cef150::cef_string_t) {
+        let mut units = value.encode_utf16().collect::<Vec<_>>();
+        let raw = cef150::cef_string_t {
+            str_: units.as_mut_ptr(),
+            length: units.len(),
+            dtor: None,
+        };
+        (units, raw)
+    }
+
+    #[test]
+    fn navigation_clears_only_the_selected_browser_console_history() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let first = BrowserId(811);
+        let second = BrowserId(812);
+        {
+            let mut buffers = shared.console_buffers.lock().unwrap();
+            buffers
+                .entry(first)
+                .or_default()
+                .push("info", "old", None, None);
+            buffers
+                .entry(second)
+                .or_default()
+                .push("warning", "other-tab", None, None);
+        }
+
+        begin_document_navigation(&shared, first);
+        let first_snapshot =
+            console_snapshot_from_buffers(&shared.console_buffers, first, None, None).unwrap();
+        let second_snapshot =
+            console_snapshot_from_buffers(&shared.console_buffers, second, None, None).unwrap();
+        assert!(first_snapshot.entries.is_empty());
+        assert_eq!(second_snapshot.entries[0].message, "other-tab");
+    }
+
+    #[test]
+    fn close_removes_the_buffer_and_other_browser_ids_cannot_read_it() {
+        let buffers = Mutex::new(HashMap::<BrowserId, ConsoleBuffer>::new());
+        let first = BrowserId(821);
+        let second = BrowserId(822);
+        {
+            let mut buffers = buffers.lock().unwrap();
+            buffers
+                .entry(first)
+                .or_default()
+                .push("info", "first-only", None, None);
+            buffers
+                .entry(second)
+                .or_default()
+                .push("error", "second-only", None, None);
+        }
+        assert_eq!(
+            console_snapshot_from_buffers(&buffers, second, None, None)
+                .unwrap()
+                .entries[0]
+                .message,
+            "second-only"
+        );
+
+        remove_console_buffer(&buffers, first);
+        assert_eq!(
+            console_snapshot_from_buffers(&buffers, first, None, None),
+            Err(CefError::UnknownBrowser(first))
+        );
+        assert_eq!(
+            console_snapshot_from_buffers(&buffers, second, None, None)
+                .unwrap()
+                .entries[0]
+                .message,
+            "second-only"
+        );
+    }
+
+    #[test]
+    fn page_text_and_interaction_sentinels_are_not_page_console_messages() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        for (message, expected) in [
+            (
+                "__crab_page_text__nonce:{\"text\":\"private report\"}",
+                ConsoleMessageKind::PageTextSentinel,
+            ),
+            (
+                "__crab_page_diff__nonce:{\"elements\":[]}",
+                ConsoleMessageKind::InteractionSentinel,
+            ),
+            ("page-authored console.log()", ConsoleMessageKind::Page),
+        ] {
+            let (_units, raw) = console_message(message);
+            assert_eq!(
+                classify_console_message(&shared, std::ptr::null_mut(), BrowserId(831), &raw,),
+                expected,
+                "message: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_window_primary_is_stable_and_ids_are_hashable() {
+        let primary = HostWindowId::PRIMARY;
+        let secondary = HostWindowId(7);
+        let mut windows = HashSet::new();
+        windows.insert(primary);
+        windows.insert(secondary);
+
+        assert_eq!(primary, HostWindowId(0));
+        assert!(windows.contains(&HostWindowId::PRIMARY));
+        assert!(windows.contains(&HostWindowId(7)));
+        assert_eq!(windows.len(), 2);
+    }
+
+    #[test]
+    fn browser_host_ownership_is_independent_of_cef_initialization() {
+        let primary = HostWindowId::PRIMARY;
+        let secondary = HostWindowId(1);
+        let first = BrowserId(101);
+        let second = BrowserId(202);
+        let mut owners = HashMap::from([(first, primary), (second, secondary)]);
+
+        assert!(host_window_has_browsers(&owners, primary));
+        assert!(host_window_has_browsers(&owners, secondary));
+        assert_eq!(browser_host_window(&owners, first), Ok(primary));
+
+        owners.remove(&first);
+        assert!(!host_window_has_browsers(&owners, primary));
+        assert!(host_window_has_browsers(&owners, secondary));
+        assert_eq!(
+            browser_host_window(&owners, first),
+            Err(CefError::UnknownBrowser(first))
+        );
+    }
 
     #[repr(C)]
     struct FakeAuthCallback {
@@ -7327,35 +8743,7 @@ mod tests {
         CALLBACKS.released.store(0, Ordering::SeqCst);
         CALLBACKS.continued.store(0, Ordering::SeqCst);
         CALLBACKS.last_success.store(false, Ordering::SeqCst);
-        let shared = RuntimeShared {
-            interaction: Default::default(),
-            snapshots: Mutex::new(std::collections::HashMap::new()),
-            embedded_views: Mutex::new(std::collections::HashSet::new()),
-            hidden_browsers: Mutex::new(std::collections::HashSet::new()),
-            creating_hidden_browser: AtomicBool::new(false),
-            close_requested: Mutex::new(std::collections::HashSet::new()),
-            cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
-            close_ready: Mutex::new(std::collections::HashSet::new()),
-            dialogs: PendingDialogStore::default(),
-            permissions: PendingPermissionStore::default(),
-            auth_challenges: PendingAuthStore::default(),
-            auth_profiles: Mutex::new(std::collections::HashMap::new()),
-            downloads: Mutex::new(None),
-            download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
-            download_errors: Mutex::new(std::collections::BTreeMap::new()),
-            page_text_pending: Mutex::new(std::collections::HashMap::new()),
-            page_text_ids: Mutex::new(std::collections::HashMap::new()),
-            page_text_results: Mutex::new(std::collections::HashMap::new()),
-            next_page_text_id: AtomicU64::new(1),
-            finds: Mutex::new(std::collections::HashMap::new()),
-            last_find_identifier: Mutex::new(std::collections::HashMap::new()),
-            find_results: Mutex::new(std::collections::VecDeque::new()),
-            next_find_id: AtomicU64::new(1),
-            scheduled_work: Mutex::new(None),
-            waker: Mutex::new(None),
-            free_userfree_string: unused_free,
-            context_ready: AtomicBool::new(false),
-        };
+        let shared = RuntimeShared::new(unused_free, None);
         let browser = BrowserId(91);
         assert!(shared.begin_close_request(browser));
         let record = fake_pending_dialog(
@@ -7451,35 +8839,7 @@ mod tests {
     #[test]
     fn transferred_ref_does_not_consume_runtime_owned_root() {
         unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
-        let shared = Arc::new(RuntimeShared {
-            interaction: Default::default(),
-            snapshots: Mutex::new(std::collections::HashMap::new()),
-            embedded_views: Mutex::new(std::collections::HashSet::new()),
-            hidden_browsers: Mutex::new(std::collections::HashSet::new()),
-            creating_hidden_browser: AtomicBool::new(false),
-            close_requested: Mutex::new(std::collections::HashSet::new()),
-            cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
-            close_ready: Mutex::new(std::collections::HashSet::new()),
-            dialogs: PendingDialogStore::default(),
-            permissions: PendingPermissionStore::default(),
-            auth_challenges: PendingAuthStore::default(),
-            auth_profiles: Mutex::new(std::collections::HashMap::new()),
-            downloads: Mutex::new(None),
-            download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
-            download_errors: Mutex::new(std::collections::BTreeMap::new()),
-            page_text_pending: Mutex::new(std::collections::HashMap::new()),
-            page_text_ids: Mutex::new(std::collections::HashMap::new()),
-            page_text_results: Mutex::new(std::collections::HashMap::new()),
-            next_page_text_id: AtomicU64::new(1),
-            finds: Mutex::new(std::collections::HashMap::new()),
-            last_find_identifier: Mutex::new(std::collections::HashMap::new()),
-            find_results: Mutex::new(std::collections::VecDeque::new()),
-            next_find_id: AtomicU64::new(1),
-            scheduled_work: Mutex::new(None),
-            waker: Mutex::new(None),
-            free_userfree_string: unused_free,
-            context_ready: AtomicBool::new(false),
-        });
+        let shared = Arc::new(RuntimeShared::new(unused_free, None));
         let process = new_browser_process(shared);
         let base = unsafe { &mut (*process).interface.base };
         unsafe { process_add_ref(base) }; // CEF argument transfer +1
@@ -7489,37 +8849,83 @@ mod tests {
     }
 
     #[test]
+    fn osr_environment_switch_accepts_only_explicit_truthy_values() {
+        for value in ["1", "true", "TRUE", "True", " 1 ", " true "] {
+            assert!(env_flag_enabled(Some(value)), "{value:?} should enable OSR");
+        }
+        for value in ["", "0", "false", "yes", "on", "tru", "2", "no", "true!"] {
+            assert!(
+                !env_flag_enabled(Some(value)),
+                "{value:?} must not enable OSR"
+            );
+        }
+        assert!(!env_flag_enabled(None));
+    }
+
+    #[test]
+    fn osr_frame_slot_is_latest_wins_and_is_cleared_on_take_and_close() {
+        use crate::osr::frame_size;
+
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let viewport = OsrViewport::new(4, 2, 2.0).unwrap();
+        let browser = BrowserId(77);
+
+        // A paint for a browser that is not windowless is ignored.
+        shared.store_osr_frame(browser, 8, 4, &[1; 128]);
+        assert!(shared.take_osr_frame(browser).is_none());
+
+        shared.register_osr_browser(browser, viewport);
+        assert_eq!(shared.osr_viewport(browser), Some(viewport));
+        assert_eq!(frame_size(viewport), Ok(128));
+        shared.store_osr_frame(browser, 8, 4, &[1; 128]);
+        shared.store_osr_frame(browser, 8, 4, &[2; 128]);
+        let frame = shared.take_osr_frame(browser).expect("painted frame");
+        assert_eq!(frame.width, 8);
+        assert_eq!(frame.height, 4);
+        assert_eq!(frame.stride, 32);
+        assert!(frame.bgra.iter().all(|byte| *byte == 2));
+        assert!(shared.take_osr_frame(browser).is_none());
+
+        // A paint of the wrong length, or for a bad size, is dropped.
+        shared.store_osr_frame(browser, 8, 4, &[3; 127]);
+        shared.store_osr_frame(browser, 0, 4, &[3; 128]);
+        assert!(shared.take_osr_frame(browser).is_none());
+
+        // Closing drops the slot, the viewport and the windowless marker.
+        shared.store_osr_frame(browser, 8, 4, &[4; 128]);
+        shared.finish_close(browser);
+        assert!(shared.take_osr_frame(browser).is_none());
+        assert_eq!(shared.osr_viewport(browser), None);
+        assert!(!shared.is_osr_browser(browser));
+    }
+
+    #[test]
+    fn osr_pending_viewport_answers_before_the_browser_id_is_known() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let viewport = OsrViewport::new(640, 480, 1.0).unwrap();
+
+        shared.set_pending_osr_viewport(Some(viewport));
+        assert_eq!(shared.osr_viewport(BrowserId(5)), Some(viewport));
+        shared.register_osr_browser(BrowserId(5), viewport);
+        assert_eq!(shared.osr_viewport(BrowserId(5)), Some(viewport));
+        // Registering consumed the pending value: unknown browsers get nothing.
+        assert_eq!(shared.osr_viewport(BrowserId(6)), None);
+    }
+
+    #[test]
+    fn osr_browser_completes_close_without_an_embedded_view() {
+        let shared = RuntimeShared::new(unused_console_string_free, None);
+        let browser = BrowserId(78);
+        assert!(!shared.mark_close_ready(browser));
+        shared.register_osr_browser(browser, OsrViewport::new(8, 8, 1.0).unwrap());
+        assert!(shared.mark_close_ready(browser));
+        assert!(shared.is_close_ready(browser));
+    }
+
+    #[test]
     fn do_close_readiness_persists_until_before_close_and_deduplicates_views() {
         unsafe extern "C" fn unused_free(_: cef150::cef_string_userfree_t) {}
-        let shared = RuntimeShared {
-            interaction: Default::default(),
-            snapshots: Mutex::new(std::collections::HashMap::new()),
-            embedded_views: Mutex::new(std::collections::HashSet::new()),
-            hidden_browsers: Mutex::new(std::collections::HashSet::new()),
-            creating_hidden_browser: AtomicBool::new(false),
-            close_requested: Mutex::new(std::collections::HashSet::new()),
-            cancelled_close_requests: Mutex::new(std::collections::HashSet::new()),
-            close_ready: Mutex::new(std::collections::HashSet::new()),
-            dialogs: PendingDialogStore::default(),
-            permissions: PendingPermissionStore::default(),
-            auth_challenges: PendingAuthStore::default(),
-            auth_profiles: Mutex::new(std::collections::HashMap::new()),
-            downloads: Mutex::new(None),
-            download_callbacks: Mutex::new(std::collections::BTreeMap::new()),
-            download_errors: Mutex::new(std::collections::BTreeMap::new()),
-            page_text_pending: Mutex::new(std::collections::HashMap::new()),
-            page_text_ids: Mutex::new(std::collections::HashMap::new()),
-            page_text_results: Mutex::new(std::collections::HashMap::new()),
-            next_page_text_id: AtomicU64::new(1),
-            finds: Mutex::new(std::collections::HashMap::new()),
-            last_find_identifier: Mutex::new(std::collections::HashMap::new()),
-            find_results: Mutex::new(std::collections::VecDeque::new()),
-            next_find_id: AtomicU64::new(1),
-            scheduled_work: Mutex::new(None),
-            waker: Mutex::new(None),
-            free_userfree_string: unused_free,
-            context_ready: AtomicBool::new(false),
-        };
+        let shared = RuntimeShared::new(unused_free, None);
         let first = BrowserId(3);
         let second = BrowserId(8);
         assert!(shared.begin_close_request(first));

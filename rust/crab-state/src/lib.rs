@@ -12,6 +12,7 @@ mod model;
 mod omnibox;
 mod pane;
 mod profile;
+mod settings;
 mod store;
 
 pub use bookmarks::{
@@ -19,7 +20,8 @@ pub use bookmarks::{
     DEFAULT_BOOKMARK_LIMIT,
 };
 pub use document::{
-    SelectionError, TabMove, TabProjection, WorkspaceDocument, WORKSPACE_SCHEMA_VERSION,
+    CloseWindowOutcome, SelectionError, StateError, TabMove, TabProjection, WorkspaceDocument,
+    WORKSPACE_SCHEMA_VERSION,
 };
 pub use downloads::{
     Download, DownloadError, DownloadState, DownloadStoreError, Downloads, DownloadsFileStore,
@@ -39,4 +41,5 @@ pub use pane::{
     MAXIMUM_DEPTH, MAXIMUM_NODES, MINIMUM_PANE_LENGTH,
 };
 pub use profile::{Profile, ProfileError, MAX_PROFILE_NAME_LEN};
+pub use settings::{Settings, SettingsError, SettingsFileStore};
 pub use store::{LoadOutcome, StoreError, WorkspaceFileStore};

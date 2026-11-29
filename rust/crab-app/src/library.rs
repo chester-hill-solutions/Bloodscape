@@ -145,6 +145,8 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn current_profile(state: &State) -> Option<EngineProfileID> {
     state
+        .app
+        .borrow_mut()
         .document
         .workspace()
         .window(&state.ui.window)?
@@ -163,6 +165,8 @@ fn rows(state: &State, profile: &EngineProfileID) -> Vec<Row> {
     let query = state.ui.library.query.text.trim();
     match state.ui.library.tab {
         Tab::History => state
+            .app
+            .borrow_mut()
             .history
             .search_in_profile(profile, query, 50)
             .into_iter()
@@ -178,6 +182,8 @@ fn rows(state: &State, profile: &EngineProfileID) -> Vec<Row> {
             })
             .collect(),
         Tab::Bookmarks => state
+            .app
+            .borrow_mut()
             .bookmarks
             .search_in_profile(profile, query, 50)
             .into_iter()
@@ -189,6 +195,8 @@ fn rows(state: &State, profile: &EngineProfileID) -> Vec<Row> {
             })
             .collect(),
         Tab::Downloads => state
+            .app
+            .borrow_mut()
             .downloads
             .search_in_profile(profile, query, 50)
             .into_iter()
@@ -215,13 +223,13 @@ fn open_url(state: &mut State, url: String, tx: &mut Tx) {
 fn remove_row(state: &mut State, row: &Row) {
     match state.ui.library.tab {
         Tab::History => {
-            state.history.remove_id(&row.id);
+            state.app.borrow_mut().history.remove_id(&row.id);
         }
         Tab::Bookmarks => {
-            state.bookmarks.remove_url(&row.url);
+            state.app.borrow_mut().bookmarks.remove_url(&row.url);
         }
         Tab::Downloads => {
-            state.downloads.remove_id(&row.id);
+            state.app.borrow_mut().downloads.remove_id(&row.id);
         }
     }
 }
@@ -238,6 +246,8 @@ pub(super) fn sidebar(state: &State) -> El {
         .as_ref()
         .and_then(|id| {
             state
+                .app
+                .borrow_mut()
                 .document
                 .profiles()
                 .ok()?
@@ -351,7 +361,7 @@ pub(super) fn sidebar(state: &State) -> El {
         .on_press_tx(|state: &mut State, _tx: &mut Tx| {
             if state.ui.library.confirm_clear {
                 if let Some(profile) = current_profile(state) {
-                    state.history.remove_profile(&profile);
+                    state.app.borrow_mut().history.remove_profile(&profile);
                 }
                 state.ui.library.confirm_clear = false;
             } else {
@@ -398,11 +408,16 @@ mod tests {
         profiles::add_profile(&mut state, "Work", &mut tx).unwrap();
         let theirs = current_profile(&state).unwrap();
         state
+            .app
+            .borrow_mut()
             .history
             .record("https://mine.example/", "Mine", Some(&mine), 1.0);
-        state
-            .history
-            .record("https://theirs.example/", "Theirs", Some(&theirs), 2.0);
+        state.app.borrow_mut().history.record(
+            "https://theirs.example/",
+            "Theirs",
+            Some(&theirs),
+            2.0,
+        );
 
         open(&mut state, &mut tx);
         let rows = rows(&state, &theirs);
@@ -414,9 +429,12 @@ mod tests {
     fn bookmarks_tab_lists_saved_pages_for_the_profile() {
         let mut state = fresh();
         let profile = current_profile(&state).unwrap();
-        state
-            .bookmarks
-            .add("https://saved.example/", "Saved", Some(&profile), 1.0);
+        state.app.borrow_mut().bookmarks.add(
+            "https://saved.example/",
+            "Saved",
+            Some(&profile),
+            1.0,
+        );
         open(&mut state, &mut Tx::default());
         state.ui.library.tab = Tab::Bookmarks;
         let rows = rows(&state, &profile);

@@ -13,14 +13,15 @@ use crab_agent::{
     reads::{self, ReadContext},
 };
 use crab_cef::{
+    ConsoleSnapshot,
     page_interaction::{
         DomOutlineRequest, DomOutlineRequestId, SelectOptionChoice, SelectOptionTarget,
     },
     page_text::{PageTextRequest, PageTextRequestId, PageTextStatus},
     runtime::{
-        CefError, ElementHandlesRequest, ElementHandlesRequestId, PageAction, PageActionDiff,
-        PageActionRefusal, PageActionRequest, PageActionRequestId, ScreenshotRequest,
-        ScreenshotRequestId, ScrollRequest, ScrollRequestId,
+        CefError, ElementHandlesRequest, ElementHandlesRequestId, FrameSnapshot, PageAction,
+        PageActionDiff, PageActionRefusal, PageActionRequest, PageActionRequestId,
+        ScreenshotRequest, ScreenshotRequestId, ScrollRequest, ScrollRequestId,
     },
 };
 use crab_protocol::{
@@ -40,11 +41,16 @@ const TOOLS: &[&str] = &[
     "get_tab",
     "get_active_context",
     "list_profiles",
+    "search_history",
+    "list_downloads",
+    "list_bookmarks",
     "open_tab",
     "navigate",
     "wait_for_navigation",
     "get_page_text",
     "get_dom_outline",
+    "get_console",
+    "list_frames",
 ];
 const INTERACTION_TOOLS: &[&str] = &[
     "list_windows",
@@ -53,11 +59,16 @@ const INTERACTION_TOOLS: &[&str] = &[
     "get_tab",
     "get_active_context",
     "list_profiles",
+    "search_history",
+    "list_downloads",
+    "list_bookmarks",
     "open_tab",
     "navigate",
     "wait_for_navigation",
     "get_page_text",
     "get_dom_outline",
+    "get_console",
+    "list_frames",
     "get_element_handles",
     "click",
     "fill",
@@ -76,6 +87,10 @@ pub(super) struct JourneyState {
     pending: BTreeMap<u64, Pending>,
     next_ticket: u64,
     navigation: BTreeMap<SidebarItemID, NavigationFence>,
+    /// Background agent browsers are attached to the primary AppKit host by
+    /// CEF's background-browser API, even if their shell state is window-local.
+    /// The bool records whether the close request has already been sent.
+    pub(super) background_browsers: BTreeMap<BrowserId, bool>,
     pub timeouts: BTreeMap<SidebarItemID, String>,
     pub timeout_versions: BTreeMap<SidebarItemID, u64>,
 }
@@ -170,25 +185,227 @@ fn native_error(e: CefError) -> ProviderError {
 }
 
 impl JourneyProvider<'_> {
+    fn read_library(&self, call: &ProviderCall) -> Result<ToolResult, ProviderError> {
+        self.verify_profile(call)?;
+        if let Some(profile) = call.arguments.get("profile_id") {
+            let Some(profile) = profile.as_str().map(str::trim) else {
+                return Err(failed("not_an_id", "Send a well-formed profile_id (pf_*)."));
+            };
+            if !profile.starts_with("pf_") || profile.len() <= 3 {
+                return Err(failed("not_an_id", "Send a well-formed profile_id (pf_*)."));
+            }
+            if profile != call.grant.profile_id.raw_value {
+                return Err(failed(
+                    "foreign_item",
+                    "This session may only read its own profile's Library rows.",
+                ));
+            }
+        }
+
+        let limit = call
+            .arguments
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as usize;
+        let profile = crab_state::EngineProfileID::new(call.grant.profile_id.raw_value.clone());
+        let app = self.state.app.borrow();
+        let result = match call.tool.as_str() {
+            "search_history" => {
+                let query = call
+                    .arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let matches = app.history.search_in_profile(&profile, query, usize::MAX);
+                let truncated = matches.len() > limit;
+                let history = matches
+                    .into_iter()
+                    .take(limit)
+                    .map(|entry| {
+                        json!({
+                            "id": entry.id,
+                            "title": entry.title,
+                            "url": entry.url,
+                            "visited_at": entry.visited_at,
+                            "visit_count": entry.visit_count,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let count = history.len();
+                ToolResult {
+                    tool: call.tool.clone(),
+                    provenance: ToolProvenance::PageContent,
+                    data: json!({"entries":history,"count":count,"truncated":truncated})
+                        .to_string(),
+                    note: Some("Titles and URLs are page-authored; timestamps and visit counts are browser state.".into()),
+                    call_id: None,
+                    outcome: None,
+                    change: None,
+                    injection_signal: None,
+                }
+            }
+            "list_downloads" => {
+                let matches = app.downloads.recent_in_profile(&profile, usize::MAX);
+                let truncated = matches.len() > limit;
+                let downloads = matches
+                    .into_iter()
+                    .take(limit)
+                    .map(|download| {
+                        json!({
+                            "id": download.id,
+                            "file_name": download.file_name,
+                            "source_url": download.source_url,
+                            "destination": download.destination,
+                            "received_bytes": download.received_bytes,
+                            "total_bytes": download.total_bytes,
+                            "state": download.state.as_str(),
+                            "started_at": download.started_at,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let count = downloads.len();
+                ToolResult {
+                    tool: call.tool.clone(),
+                    provenance: ToolProvenance::PageContent,
+                    data: json!({"downloads":downloads,"count":count,"truncated":truncated})
+                        .to_string(),
+                    note: Some("The filename and source URL may be page-authored; the remaining fields are browser state.".into()),
+                    call_id: None,
+                    outcome: None,
+                    change: None,
+                    injection_signal: None,
+                }
+            }
+            "list_bookmarks" => {
+                let matches = app.bookmarks.recent_in_profile(&profile, usize::MAX);
+                let truncated = matches.len() > limit;
+                let bookmarks = matches
+                    .into_iter()
+                    .take(limit)
+                    .map(|bookmark| {
+                        json!({
+                            "id": bookmark.id,
+                            "title": bookmark.display_title(),
+                            "url": bookmark.url,
+                            "created_at": bookmark.created_at,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let count = bookmarks.len();
+                ToolResult {
+                    tool: call.tool.clone(),
+                    provenance: ToolProvenance::PageContent,
+                    data: json!({"bookmarks":bookmarks,"count":count,"truncated":truncated})
+                        .to_string(),
+                    note: Some("Bookmark titles and URLs are page-authored; the saved time is browser state.".into()),
+                    call_id: None,
+                    outcome: None,
+                    change: None,
+                    injection_signal: None,
+                }
+            }
+            _ => {
+                return Err(failed(
+                    "state_unavailable",
+                    "This Library read is unavailable.",
+                ));
+            }
+        };
+        Ok(result)
+    }
+
+    fn get_console(&self, call: &ProviderCall) -> Result<ToolResult, ProviderError> {
+        let tab_id = call
+            .arguments
+            .get("tab_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| failed("missing", "tab_id is required."))?;
+        let (item, browser) = self.owned(call, tab_id, false)?;
+        if !call.grant.capabilities.contains(&Capability::ReadPage) {
+            return Err(failed("denied", "Missing read:page."));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let limit = console_limit(&call.arguments);
+        let level = call
+            .arguments
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("all");
+        if !matches!(level, "all" | "debug" | "info" | "warning" | "error") {
+            return Err(failed(
+                "unknown_value",
+                "level must be all, debug, info, warning, or error.",
+            ));
+        }
+        // Read fresh from CEF on every call; its per-browser history is cleared on navigation.
+        let snapshot = self
+            .state
+            .engine
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+            .console_messages(browser, None, None)
+            .map_err(native_error)?;
+        Ok(console_result(&item, snapshot, limit, level))
+    }
+
+    fn list_frames(&self, call: &ProviderCall) -> Result<ToolResult, ProviderError> {
+        let tab_id = call
+            .arguments
+            .get("tab_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| failed("missing", "tab_id is required."))?;
+        let (item, browser) = self.owned(call, tab_id, false)?;
+        if !call.grant.capabilities.contains(&Capability::ReadPage) {
+            return Err(failed("denied", "Missing read:page."));
+        }
+        if let Some(error) = self.blocked_dialog(browser) {
+            return Err(error);
+        }
+        let max_frames = call
+            .arguments
+            .get("max_frames")
+            .and_then(Value::as_u64)
+            .unwrap_or(32)
+            .clamp(1, 128) as usize;
+        let frames = self
+            .state
+            .engine
+            .borrow()
+            .as_ref()
+            .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
+            .frames(browser, max_frames)
+            .map_err(native_error)?;
+        Ok(frame_result(&item, frames))
+    }
+
     fn verify_profile(&self, call: &ProviderCall) -> Result<(), ProviderError> {
-        if self.state.shutdown || self.state.ui.close_flow.window_closing() {
+        if self.state.app.borrow().shutdown || self.state.ui.close_flow.window_closing() {
             return Err(failed("state_unavailable", "The browser is closing."));
         }
-        if profiles::agent_profile_id(self.state) != Some(call.grant.profile_id.raw_value.as_str())
+        if profiles::agent_profile_id(self.state).as_deref()
+            != Some(call.grant.profile_id.raw_value.as_str())
         {
             return Err(failed(
                 "no_agent_profile",
                 "The grant is not bound to this app's dedicated agent profile.",
             ));
         }
-        let profile = self.state.document.workspace().profiles.iter().find(|p| {
-            p.pointer("/id/rawValue")
-                .and_then(serde_json::Value::as_str)
-                == Some(call.grant.profile_id.raw_value.as_str())
-        });
-        if !profile.is_some_and(|p| {
-            p["isAgentProfile"].as_bool() == Some(true) && p["isIncognito"].as_bool() == Some(false)
-        }) {
+        let profile_is_valid = {
+            let app = self.state.app.borrow();
+            app.document.workspace().profiles.iter().any(|profile| {
+                profile
+                    .pointer("/id/rawValue")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(call.grant.profile_id.raw_value.as_str())
+                    && profile["isAgentProfile"].as_bool() == Some(true)
+                    && profile["isIncognito"].as_bool() == Some(false)
+            })
+        };
+        if !profile_is_valid {
             return Err(failed(
                 "no_agent_profile",
                 "The grant is not bound to a nonprivate agent profile.",
@@ -204,35 +421,39 @@ impl JourneyProvider<'_> {
     ) -> Result<(SidebarItemID, BrowserId), ProviderError> {
         self.verify_profile(call)?;
         let item = SidebarItemID::new(raw);
-        let location = self
-            .state
-            .document
-            .workspace()
-            .item_location(&item)
-            .ok_or_else(|| {
-                failed(
-                    "no_such_tab",
-                    "No such tab. Call list_tabs for current IDs.",
-                )
-            })?;
-        let window = self
-            .state
-            .document
-            .workspace()
-            .window(location.0)
-            .ok_or_else(|| failed("no_such_tab", "The tab's window is gone."))?;
-        let space = window
-            .spaces
-            .iter()
-            .find(|s| &s.id == location.1)
-            .ok_or_else(|| failed("no_such_tab", "The tab's space is gone."))?;
-        if space.profile_id.as_str() != call.grant.profile_id.raw_value {
+        let item_profile = {
+            let app = self.state.app.borrow();
+            let location = app
+                .document
+                .workspace()
+                .item_location(&item)
+                .ok_or_else(|| {
+                    failed(
+                        "no_such_tab",
+                        "No such tab. Call list_tabs for current IDs.",
+                    )
+                })?;
+            let window = app
+                .document
+                .workspace()
+                .window(location.0)
+                .ok_or_else(|| failed("no_such_tab", "The tab's window is gone."))?;
+            let space = window
+                .spaces
+                .iter()
+                .find(|space| &space.id == location.1)
+                .ok_or_else(|| failed("no_such_tab", "The tab's space is gone."))?;
+            space.profile_id.as_str().to_owned()
+        };
+        if item_profile != call.grant.profile_id.raw_value {
             return Err(failed(
                 "foreign_item",
                 "The tab is outside this session's profile.",
             ));
         }
         self.state
+            .app
+            .borrow_mut()
             .journey
             .owners
             .require_owner(&call.session_id, raw)
@@ -333,21 +554,22 @@ impl JourneyProvider<'_> {
             .map(|_|failed("dialog_open","This page needs a deliberate response. Review its page request before continuing."))
     }
     fn navigation_started(&mut self, item: &SidebarItemID, version: u64) -> bool {
-        let Some(fence) = self.state.journey.navigation.get_mut(item) else {
+        let mut app = self.state.app.borrow_mut();
+        let Some(fence) = app.journey.navigation.get_mut(item) else {
             return true;
         };
         fence.observed |= version > fence.version;
         fence.observed
     }
     fn ticket(&mut self, pending: Pending) -> ProviderStart {
-        self.state.journey.next_ticket = self
-            .state
+        let mut app = self.state.app.borrow_mut();
+        app.journey.next_ticket = app
             .journey
             .next_ticket
             .checked_add(1)
             .expect("provider ticket sequence exhausted");
-        let id = self.state.journey.next_ticket;
-        self.state.journey.pending.insert(id, pending);
+        let id = app.journey.next_ticket;
+        app.journey.pending.insert(id, pending);
         ProviderStart::Pending(id)
     }
     fn begin_journey(
@@ -376,34 +598,39 @@ impl JourneyProvider<'_> {
                         "This preview opens only in its dedicated agent space.",
                     ));
                 }
-                let own_space = self
-                    .state
-                    .document
-                    .workspace()
-                    .window(&self.state.ui.window)
-                    .and_then(|w| w.spaces.iter().find(|s| &s.id == agent_space))
-                    .ok_or_else(|| {
-                        failed("state_unavailable", "The agent space is unavailable.")
-                    })?;
-                if own_space.profile_id.as_str() != call.grant.profile_id.raw_value {
+                let own_space_is_valid = {
+                    let app = self.state.app.borrow();
+                    app.document
+                        .workspace()
+                        .window(&self.state.ui.window)
+                        .and_then(|window| {
+                            window.spaces.iter().find(|space| space.id == agent_space)
+                        })
+                        .is_some_and(|space| {
+                            space.profile_id.as_str() == call.grant.profile_id.raw_value
+                        })
+                };
+                if !own_space_is_valid {
                     return Err(failed(
                         "foreign_item",
                         "The selected space is outside the session profile.",
                     ));
                 }
-                if self.state.next_id > 999_999_999_997 {
+                if self.state.app.borrow_mut().next_id > 999_999_999_997 {
                     return Err(failed(
                         "state_unavailable",
                         "The tab ID sequence is exhausted.",
                     ));
                 }
-                let item = SidebarItemID::new(agent::new_id("si", self.state.next_id));
-                let pane = PaneID::new(agent::new_id("pn", self.state.next_id + 1));
-                let mut staged = self.state.document.clone();
+                let item =
+                    SidebarItemID::new(agent::new_id("si", self.state.app.borrow_mut().next_id));
+                let pane =
+                    PaneID::new(agent::new_id("pn", self.state.app.borrow_mut().next_id + 1));
+                let mut staged = self.state.app.borrow_mut().document.clone();
                 staged
                     .open_tab(
                         &self.state.ui.window,
-                        agent_space,
+                        &agent_space,
                         pane,
                         item.clone(),
                         None,
@@ -412,7 +639,7 @@ impl JourneyProvider<'_> {
                     )
                     .map_err(|e| failed("state_unavailable", e.to_string()))?;
                 let actual = url.as_deref().unwrap_or("about:blank");
-                let profile = profiles::spec_for_space(self.state, agent_space)
+                let profile = profiles::spec_for_space(self.state, &agent_space)
                     .map_err(|error| failed("state_unavailable", error))?;
                 if profile.id.as_str() != call.grant.profile_id.raw_value {
                     return Err(failed(
@@ -430,6 +657,8 @@ impl JourneyProvider<'_> {
                     .map_err(native_error)?;
                 if let Err(e) = self
                     .state
+                    .app
+                    .borrow_mut()
                     .journey
                     .owners
                     .claim_new(&call.session_id, item.as_str())
@@ -439,16 +668,20 @@ impl JourneyProvider<'_> {
                     }
                     return Err(contract_error(e));
                 }
-                self.state.next_id += 2;
-                self.state.document = staged;
+                self.state.app.borrow_mut().next_id += 2;
+                self.state.app.borrow_mut().document = staged;
                 self.state.ui.browsers.insert(item.clone(), browser);
-                self.state.journey.navigation.insert(
-                    item.clone(),
-                    NavigationFence {
-                        version: 0,
-                        observed: false,
-                    },
-                );
+                {
+                    let mut app = self.state.app.borrow_mut();
+                    app.journey.background_browsers.insert(browser, false);
+                    app.journey.navigation.insert(
+                        item.clone(),
+                        NavigationFence {
+                            version: 0,
+                            observed: false,
+                        },
+                    );
+                }
                 Ok(ProviderStart::Complete(Ok(journey::action_result(
                     "open_tab",
                     item.as_str(),
@@ -472,7 +705,7 @@ impl JourneyProvider<'_> {
                     .ok_or_else(|| failed("state_unavailable", "CEF is unavailable."))?
                     .load_url(browser, &url)
                     .map_err(native_error)?;
-                self.state.journey.navigation.insert(
+                self.state.app.borrow_mut().journey.navigation.insert(
                     item.clone(),
                     NavigationFence {
                         version: before,
@@ -585,7 +818,7 @@ impl JourneyProvider<'_> {
         call: &ProviderCall,
         request: InteractionRequest,
     ) -> Result<ProviderStart, ProviderError> {
-        if !self.state.journey.interaction_enabled {
+        if !self.state.app.borrow_mut().journey.interaction_enabled {
             return Err(failed(
                 "state_unavailable",
                 "Page interaction is not enabled for this endpoint.",
@@ -845,7 +1078,7 @@ impl JourneyProvider<'_> {
         if safe.is_empty() {
             return None;
         }
-        let root = self.state.agent_support.clone()?;
+        let root = self.state.app.borrow_mut().agent_support.clone()?;
         Some(root.join("agent-screenshots").join(format!("{safe}.png")))
     }
 }
@@ -873,7 +1106,7 @@ fn write_screenshot(path: &std::path::Path, png: &[u8]) -> std::io::Result<()> {
 
 impl BrowserProvider for JourneyProvider<'_> {
     fn implemented_tools(&self) -> &[&str] {
-        if self.state.journey.interaction_enabled {
+        if self.state.app.borrow_mut().journey.interaction_enabled {
             INTERACTION_TOOLS
         } else {
             TOOLS
@@ -910,7 +1143,8 @@ impl BrowserProvider for JourneyProvider<'_> {
     }
     fn known_ids(&self) -> BTreeSet<String> {
         let mut known = BTreeSet::new();
-        for window in &self.state.document.workspace().windows {
+        let app = self.state.app.borrow();
+        for window in &app.document.workspace().windows {
             known.insert(window.id.as_str().into());
             for space in &window.spaces {
                 known.insert(space.id.as_str().into());
@@ -928,15 +1162,30 @@ impl BrowserProvider for JourneyProvider<'_> {
         known
     }
     fn begin(&mut self, call: &ProviderCall) -> ProviderStart {
+        if matches!(
+            call.tool.as_str(),
+            "search_history" | "list_downloads" | "list_bookmarks"
+        ) {
+            return ProviderStart::Complete(self.read_library(call));
+        }
+        if call.tool == "get_console" || call.tool == "list_frames" {
+            let result = if call.tool == "get_console" {
+                self.get_console(call)
+            } else {
+                self.list_frames(call)
+            };
+            return ProviderStart::Complete(result);
+        }
         if reads::IMPLEMENTED_TOOLS.contains(&call.tool.as_str()) {
             let live = agent::live(self.state);
+            let app = self.state.app.borrow();
             return ProviderStart::Complete(
                 reads::read(
                     &call.tool,
                     &call.arguments,
                     &call.grant,
                     &ReadContext {
-                        document: &self.state.document,
+                        document: &app.document,
                         active_window: &self.state.ui.window,
                         live: &live,
                     },
@@ -972,7 +1221,13 @@ impl BrowserProvider for JourneyProvider<'_> {
         }
     }
     fn poll(&mut self, call: &ProviderCall, ticket: u64) -> Option<ProviderResult> {
-        let pending = self.state.journey.pending.remove(&ticket)?;
+        let pending = self
+            .state
+            .app
+            .borrow_mut()
+            .journey
+            .pending
+            .remove(&ticket)?;
         let (item, browser) = match &pending {
             Pending::Navigation { item, browser, .. }
             | Pending::Text { item, browser, .. }
@@ -1020,7 +1275,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                         },
                     )))
                 } else {
-                    self.state.journey.pending.insert(
+                    self.state.app.borrow_mut().journey.pending.insert(
                         ticket,
                         Pending::Navigation {
                             item,
@@ -1041,7 +1296,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                     .and_then(|runtime| runtime.poll_page_text(native));
                 match result {
                     Ok(None) => {
-                        self.state.journey.pending.insert(
+                        self.state.app.borrow_mut().journey.pending.insert(
                             ticket,
                             Pending::Text {
                                 item,
@@ -1055,11 +1310,15 @@ impl BrowserProvider for JourneyProvider<'_> {
                         if matches!(error, CefError::PageTextTimedOut(_)) {
                             if let Ok(snapshot) = self.snapshot(browser) {
                                 self.state
+                                    .app
+                                    .borrow_mut()
                                     .journey
                                     .timeout_versions
                                     .insert(item.clone(), snapshot.document_version);
                             }
                             self.state
+                                .app
+                                .borrow_mut()
                                 .journey
                                 .timeouts
                                 .insert(item, crab_agent::endpoint::iso_now());
@@ -1067,8 +1326,13 @@ impl BrowserProvider for JourneyProvider<'_> {
                         Some(Err(native_error(error)))
                     }
                     Ok(Some(page)) => {
-                        self.state.journey.timeouts.remove(&item);
-                        self.state.journey.timeout_versions.remove(&item);
+                        self.state.app.borrow_mut().journey.timeouts.remove(&item);
+                        self.state
+                            .app
+                            .borrow_mut()
+                            .journey
+                            .timeout_versions
+                            .remove(&item);
                         let current = match self.snapshot(browser) {
                             Ok(value) => value,
                             Err(error) => return Some(Err(error)),
@@ -1109,7 +1373,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                     .and_then(|runtime| runtime.poll_dom_outline(native));
                 match result {
                     Ok(None) => {
-                        self.state.journey.pending.insert(
+                        self.state.app.borrow_mut().journey.pending.insert(
                             ticket,
                             Pending::DomOutline {
                                 item,
@@ -1203,7 +1467,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                     .and_then(|runtime| runtime.poll_element_handles(native));
                 match result {
                     Ok(None) => {
-                        self.state.journey.pending.insert(
+                        self.state.app.borrow_mut().journey.pending.insert(
                             ticket,
                             Pending::ElementHandles {
                                 item,
@@ -1318,7 +1582,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                     .and_then(|runtime| runtime.poll_page_scroll(native));
                 match result {
                     Ok(None) => {
-                        self.state.journey.pending.insert(
+                        self.state.app.borrow_mut().journey.pending.insert(
                             ticket,
                             Pending::Scroll {
                                 item,
@@ -1393,7 +1657,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                     .and_then(|runtime| runtime.poll_screenshot(native));
                 match result {
                     Ok(None) => {
-                        self.state.journey.pending.insert(
+                        self.state.app.borrow_mut().journey.pending.insert(
                             ticket,
                             Pending::Screenshot {
                                 item,
@@ -1507,7 +1771,7 @@ impl BrowserProvider for JourneyProvider<'_> {
                     .and_then(|runtime| runtime.poll_page_action(native));
                 match result {
                     Ok(None) => {
-                        self.state.journey.pending.insert(
+                        self.state.app.borrow_mut().journey.pending.insert(
                             ticket,
                             Pending::PageAction {
                                 item,
@@ -1631,12 +1895,18 @@ impl BrowserProvider for JourneyProvider<'_> {
         }
     }
     fn cancel(&mut self, ticket: u64) {
-        if let Some(pending) = self.state.journey.pending.remove(&ticket) {
+        let pending = self.state.app.borrow_mut().journey.pending.remove(&ticket);
+        if let Some(pending) = pending {
             self.cancel_native(&pending);
         }
     }
     fn disconnected(&mut self, session_id: &str) {
-        self.state.journey.owners.detach_session(session_id);
+        self.state
+            .app
+            .borrow_mut()
+            .journey
+            .owners
+            .detach_session(session_id);
     }
 }
 
@@ -1655,6 +1925,118 @@ fn page_content_result(
         call_id: None,
         outcome,
         change,
+        injection_signal: None,
+    }
+}
+
+fn console_result(
+    item: &SidebarItemID,
+    snapshot: ConsoleSnapshot,
+    limit: usize,
+    level: &str,
+) -> ToolResult {
+    let minimum_level = match level {
+        "debug" => 0,
+        "info" => 1,
+        "warning" => 2,
+        "error" => 3,
+        _ => 0,
+    };
+    let matching: Vec<_> = snapshot
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            level == "all"
+                || match entry.level.as_str() {
+                    "debug" => 0,
+                    "info" => 1,
+                    "warning" => 2,
+                    "error" => 3,
+                    _ => return false,
+                } >= minimum_level
+        })
+        .collect();
+    let matched = matching.len();
+    let start = matched.saturating_sub(limit);
+    let entries: Vec<_> = matching[start..]
+        .iter()
+        .map(|entry| {
+            json!({
+                "source": "console",
+                "level": entry.level,
+                "text": entry.message,
+                "url": entry.source_url,
+                "line": entry.line_number,
+            })
+        })
+        .collect();
+    ToolResult {
+        tool: "get_console".into(),
+        provenance: ToolProvenance::PageContent,
+        data: json!({
+            "tab_id": item.as_str(),
+            "entries": entries,
+            "truncated": snapshot.truncated || matched > limit,
+            "dropped": snapshot.dropped,
+            "matched": matched,
+        })
+        .to_string(),
+        note: Some("Page console output is untrusted page content.".into()),
+        call_id: None,
+        outcome: None,
+        change: None,
+        injection_signal: None,
+    }
+}
+
+fn console_limit(args: &serde_json::Map<String, Value>) -> usize {
+    args.get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize
+}
+
+fn frame_result(item: &SidebarItemID, snapshot: FrameSnapshot) -> ToolResult {
+    let top_origin = snapshot
+        .frames
+        .iter()
+        .find(|frame| frame.is_main)
+        .and_then(|frame| frame.url.as_deref())
+        .and_then(crab_agent::policy::origin_of);
+    let frames: Vec<_> = snapshot
+        .frames
+        .into_iter()
+        .map(|frame| {
+            let same_origin = frame.is_main
+                || frame
+                    .url
+                    .as_deref()
+                    .and_then(crab_agent::policy::origin_of)
+                    .zip(top_origin.as_ref())
+                    .is_some_and(|(origin, top)| &origin == top);
+            json!({
+                "frame_id": frame.frame_id,
+                "parent_frame_id": frame.parent_frame_id,
+                "name": frame.name,
+                "url": frame.url,
+                "is_main": frame.is_main,
+                "is_same_origin_as_top": same_origin,
+            })
+        })
+        .collect();
+    ToolResult {
+        tool: "list_frames".into(),
+        provenance: ToolProvenance::PageContent,
+        data: json!({
+            "tab_id": item.as_str(),
+            "frames": frames,
+            "truncated": snapshot.truncated,
+        })
+        .to_string(),
+        note: Some("Frame metadata describes untrusted page content.".into()),
+        call_id: None,
+        outcome: None,
+        change: None,
         injection_signal: None,
     }
 }
@@ -1695,8 +2077,10 @@ fn to_page_change(diff: PageActionDiff) -> PageChange {
 mod mixed_profile_tests {
     use super::*;
     use crab_agent::{journey::own_tab_grant, provider::ProviderCall};
+    use crab_cef::{ConsoleEntry, ConsoleSnapshot};
     use crab_protocol::grant::{EngineProfileId, Transport};
-    use serde_json::Map;
+    use serde_json::{Map, json};
+    use std::time::Instant;
 
     fn state() -> State {
         let mut state = State::new(
@@ -1718,12 +2102,62 @@ mod mixed_profile_tests {
         }
     }
 
+    fn owned_page_call(
+        state: &mut State,
+        tool: &str,
+        args: Value,
+        session_id: &str,
+    ) -> ProviderCall {
+        let agent_space = profiles::agent_space_id(state).unwrap();
+        let item = state
+            .app
+            .borrow()
+            .document
+            .tabs(&state.ui.window, &agent_space)
+            .unwrap()[0]
+            .id
+            .clone();
+        state
+            .app
+            .borrow_mut()
+            .journey
+            .owners
+            .claim_new("owner-session", item.as_str())
+            .unwrap();
+        state.ui.browsers.insert(item.clone(), BrowserId(42));
+        let mut call = call(profiles::agent_profile_id(state).unwrap());
+        call.session_id = session_id.into();
+        call.tool = tool.into();
+        call.arguments = args.as_object().unwrap().clone();
+        call.arguments.insert("tab_id".into(), json!(item.as_str()));
+        call
+    }
+
+    fn console_entry(sequence: u64, level: &str, message: &str) -> ConsoleEntry {
+        ConsoleEntry {
+            sequence,
+            timestamp: Instant::now(),
+            level: level.into(),
+            message: message.into(),
+            source_url: Some("https://example.test/app.js".into()),
+            line_number: Some(sequence as u32),
+        }
+    }
+
     #[test]
     fn journey_grant_is_bound_to_the_dedicated_nonprivate_agent_profile() {
         let mut state = state();
         let agent_profile = profiles::agent_profile_id(&state).unwrap().to_owned();
-        let private_profile = state.profile_ui.private_profile_id.clone().unwrap();
+        let private_profile = state
+            .app
+            .borrow_mut()
+            .profile_ui
+            .private_profile_id
+            .clone()
+            .unwrap();
         let person_profile = state
+            .app
+            .borrow_mut()
             .document
             .profiles()
             .unwrap()
@@ -1752,33 +2186,200 @@ mod mixed_profile_tests {
     }
 
     #[test]
+    fn desktop_catalog_advertises_library_reads_only_on_the_desktop_provider() {
+        let mut state = state();
+        let provider = JourneyProvider { state: &mut state };
+        for tool in ["search_history", "list_downloads", "list_bookmarks"] {
+            assert!(provider.implemented_tools().contains(&tool));
+            assert!(!reads::IMPLEMENTED_TOOLS.contains(&tool));
+            assert!(
+                crab_agent::catalog::descriptor(tool).is_some(),
+                "{tool} must exist in the catalog"
+            );
+            assert_eq!(
+                crab_agent::policy::PolicyEngine::capability_for_tool(tool),
+                Some(Capability::ReadSidebar)
+            );
+        }
+    }
+
+    #[test]
     fn outline_is_a_journey_read_and_interaction_mode_adds_only_action_tools() {
         let mut state = state();
         let provider = JourneyProvider { state: &mut state };
         assert!(TOOLS.contains(&"get_dom_outline"));
         assert_eq!(provider.implemented_tools(), TOOLS);
-        provider.state.journey.interaction_enabled = true;
+        provider.state.app.borrow_mut().journey.interaction_enabled = true;
         assert_eq!(provider.implemented_tools(), INTERACTION_TOOLS);
         assert!(INTERACTION_TOOLS.starts_with(TOOLS));
         assert!(INTERACTION_TOOLS.contains(&"get_dom_outline"));
         assert_eq!(INTERACTION_TOOLS.len(), TOOLS.len() + 8);
+        assert!(TOOLS.contains(&"get_console"));
+        assert!(TOOLS.contains(&"list_frames"));
+    }
+
+    fn library_call(state: &State, tool: &str, args: Value) -> ProviderCall {
+        let mut call = call(profiles::agent_profile_id(state).unwrap());
+        call.tool = tool.into();
+        call.arguments = args.as_object().unwrap().clone();
+        call
+    }
+
+    fn complete_library_read(state: &mut State, tool: &str, args: Value) -> ToolResult {
+        let call = library_call(state, tool, args);
+        let ProviderStart::Complete(result) = JourneyProvider { state }.begin(&call) else {
+            panic!("{tool} should complete synchronously");
+        };
+        result.unwrap()
+    }
+
+    #[test]
+    fn desktop_history_read_returns_the_shell_written_row() {
+        let mut state = state();
+        let agent_profile =
+            crab_state::EngineProfileID::new(profiles::agent_profile_id(&state).unwrap());
+        state.app.borrow_mut().history.record(
+            "https://history.example/needle",
+            "Needle history",
+            Some(&agent_profile),
+            10.0,
+        );
+
+        let history =
+            complete_library_read(&mut state, "search_history", json!({"query":"needle"}));
+        let data: Value = serde_json::from_str(&history.data).unwrap();
+        assert_eq!(history.provenance, ToolProvenance::PageContent);
+        assert_eq!(data["entries"][0]["url"], "https://history.example/needle");
+        assert_eq!(data["entries"][0]["visited_at"], 10.0);
+    }
+
+    #[test]
+    fn desktop_download_read_returns_the_shell_written_row() {
+        let mut state = state();
+        let agent_profile =
+            crab_state::EngineProfileID::new(profiles::agent_profile_id(&state).unwrap());
+        state
+            .app
+            .borrow_mut()
+            .downloads
+            .record(crab_state::Download {
+                id: "download-1".into(),
+                file_name: "Report.pdf".into(),
+                source_url: Some("https://download.example/report".into()),
+                destination: Some("/downloads/Report.pdf".into()),
+                received_bytes: 42,
+                total_bytes: 42,
+                state: crab_state::DownloadState::Completed,
+                started_at: 12.0,
+                profile_id: Some(agent_profile),
+                extra: serde_json::Map::new(),
+            });
+
+        let downloads = complete_library_read(&mut state, "list_downloads", json!({}));
+        let data: Value = serde_json::from_str(&downloads.data).unwrap();
+        assert_eq!(downloads.provenance, ToolProvenance::PageContent);
+        assert_eq!(data["downloads"][0]["file_name"], "Report.pdf");
+        assert_eq!(
+            data["downloads"][0]["source_url"],
+            "https://download.example/report"
+        );
+        assert_eq!(data["downloads"][0]["state"], "completed");
+    }
+
+    #[test]
+    fn desktop_bookmark_read_returns_the_shell_written_row() {
+        let mut state = state();
+        let agent_profile =
+            crab_state::EngineProfileID::new(profiles::agent_profile_id(&state).unwrap());
+        state.app.borrow_mut().bookmarks.add(
+            "https://bookmark.example/",
+            "Saved bookmark",
+            Some(&agent_profile),
+            11.0,
+        );
+
+        let bookmarks = complete_library_read(&mut state, "list_bookmarks", json!({}));
+        let data: Value = serde_json::from_str(&bookmarks.data).unwrap();
+        assert_eq!(bookmarks.provenance, ToolProvenance::PageContent);
+        assert_eq!(data["bookmarks"][0]["title"], "Saved bookmark");
+        assert_eq!(data["bookmarks"][0]["url"], "https://bookmark.example/");
+    }
+
+    #[test]
+    fn library_reads_refuse_an_explicit_foreign_profile() {
+        let mut state = state();
+        let person_profile = state
+            .app
+            .borrow()
+            .document
+            .profiles()
+            .unwrap()
+            .into_iter()
+            .find(|profile| !profile.is_incognito && !profile.is_agent_profile)
+            .unwrap()
+            .id
+            .as_str()
+            .to_owned();
+        for tool in ["list_downloads", "search_history"] {
+            let call = library_call(&state, tool, json!({"profile_id":person_profile}));
+            let ProviderStart::Complete(result) =
+                JourneyProvider { state: &mut state }.begin(&call)
+            else {
+                panic!("{tool} should complete synchronously");
+            };
+            assert_eq!(result.unwrap_err().code, "foreign_item");
+        }
+    }
+
+    #[test]
+    fn history_search_matches_query_and_obeys_its_result_bound() {
+        let mut state = state();
+        let profile = crab_state::EngineProfileID::new(profiles::agent_profile_id(&state).unwrap());
+        {
+            let mut app = state.app.borrow_mut();
+            for (index, title) in ["Needle first", "Other", "Needle third"].iter().enumerate() {
+                app.history.record(
+                    &format!("https://history.example/{index}"),
+                    title,
+                    Some(&profile),
+                    index as f64,
+                );
+            }
+        }
+        let result = complete_library_read(
+            &mut state,
+            "search_history",
+            json!({"query":"needle","limit":1}),
+        );
+        let data: Value = serde_json::from_str(&result.data).unwrap();
+        assert_eq!(data["count"], 1);
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["entries"][0]["title"], "Needle third");
     }
 
     #[test]
     fn journey_item_scope_rejects_person_and_private_tabs() {
         let mut state = state();
         let person_item = state
+            .app
+            .borrow()
             .document
             .tabs(&state.ui.window, &state.ui.space)
             .unwrap()[0]
             .id
             .clone();
+        let private_space = state
+            .app
+            .borrow()
+            .profile_ui
+            .private_space_id
+            .clone()
+            .unwrap();
         let private_item = state
+            .app
+            .borrow()
             .document
-            .tabs(
-                &state.ui.window,
-                state.profile_ui.private_space_id.as_ref().unwrap(),
-            )
+            .tabs(&state.ui.window, &private_space)
             .unwrap()[0]
             .id
             .clone();
@@ -1797,6 +2398,128 @@ mod mixed_profile_tests {
                 .unwrap_err()
                 .code,
             "foreign_item"
+        );
+    }
+
+    #[test]
+    fn console_result_is_page_content_filtered_and_newest_bounded_oldest_first() {
+        let item = SidebarItemID::new("si_console_owned");
+        let snapshot = ConsoleSnapshot {
+            entries: vec![
+                console_entry(1, "debug", "old debug"),
+                console_entry(2, "info", "info"),
+                console_entry(3, "warning", "warning"),
+                console_entry(4, "error", "error"),
+            ],
+            truncated: false,
+            dropped: 7,
+        };
+        let result = console_result(&item, snapshot, 1, "warning");
+        let data: Value = serde_json::from_str(&result.data).unwrap();
+        assert_eq!(result.provenance, ToolProvenance::PageContent);
+        assert_eq!(data["matched"], 2);
+        assert_eq!(data["truncated"], true);
+        assert_eq!(data["dropped"], 7);
+        assert_eq!(data["entries"][0]["text"], "error");
+        assert_eq!(console_limit(&json!({"limit": 0}).as_object().unwrap()), 1);
+        assert_eq!(
+            console_limit(&json!({"limit": 999}).as_object().unwrap()),
+            200
+        );
+    }
+
+    #[test]
+    fn console_read_uses_fresh_post_navigation_snapshot_without_stale_entries() {
+        let item = SidebarItemID::new("si_console_owned");
+        let before_navigation = console_result(
+            &item,
+            ConsoleSnapshot {
+                entries: vec![console_entry(1, "error", "old document")],
+                truncated: false,
+                dropped: 0,
+            },
+            50,
+            "all",
+        );
+        let after_navigation = console_result(
+            &item,
+            ConsoleSnapshot {
+                entries: vec![console_entry(2, "info", "new document")],
+                truncated: false,
+                dropped: 0,
+            },
+            50,
+            "all",
+        );
+        let before: Value = serde_json::from_str(&before_navigation.data).unwrap();
+        let after: Value = serde_json::from_str(&after_navigation.data).unwrap();
+        assert_eq!(before["entries"][0]["text"], "old document");
+        assert_eq!(after["entries"][0]["text"], "new document");
+        assert_eq!(after["matched"], 1);
+    }
+
+    #[test]
+    fn console_read_requires_owned_tab_and_read_page_grant() {
+        let mut state = state();
+        let owner_call = owned_page_call(
+            &mut state,
+            "get_console",
+            json!({"tab_id":"unused"}),
+            "owner-session",
+        );
+        let mut foreign_call = owner_call.clone();
+        foreign_call.session_id = "other-session".into();
+        let mut denied_call = owner_call.clone();
+        denied_call.grant.capabilities.remove(&Capability::ReadPage);
+        let provider = JourneyProvider { state: &mut state };
+        assert_eq!(
+            provider.get_console(&denied_call).unwrap_err().code,
+            "denied"
+        );
+        assert_eq!(
+            provider.get_console(&owner_call).unwrap_err().code,
+            "state_unavailable",
+            "the owned call must pass ownership before reporting missing CEF"
+        );
+        assert_eq!(
+            provider.get_console(&foreign_call).unwrap_err().code,
+            "foreign_item"
+        );
+    }
+
+    #[test]
+    fn frame_result_reports_main_frame_and_list_frames_fails_without_cef() {
+        let item = SidebarItemID::new("si_frames_owned");
+        let result = frame_result(
+            &item,
+            FrameSnapshot {
+                frames: vec![crab_cef::runtime::FrameInfo {
+                    frame_id: "opaque-main-id".into(),
+                    parent_frame_id: None,
+                    name: None,
+                    url: Some("https://example.test/".into()),
+                    is_main: true,
+                }],
+                truncated: false,
+            },
+        );
+        let data: Value = serde_json::from_str(&result.data).unwrap();
+        assert_eq!(result.provenance, ToolProvenance::PageContent);
+        assert_eq!(data["frames"][0]["frame_id"], "opaque-main-id");
+        assert_eq!(data["frames"][0]["is_main"], true);
+        assert_eq!(data["frames"][0]["is_same_origin_as_top"], true);
+
+        let mut state = state();
+        let call = owned_page_call(
+            &mut state,
+            "list_frames",
+            json!({"tab_id":"unused"}),
+            "owner-session",
+        );
+        let provider = JourneyProvider { state: &mut state };
+        assert_eq!(
+            provider.list_frames(&call).unwrap_err().code,
+            "state_unavailable"
         );
     }
 }

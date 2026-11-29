@@ -27,6 +27,8 @@ const TOOLS: &[&str] = &[
     "navigate",
     "wait_for_navigation",
     "get_page_text",
+    "get_console",
+    "list_frames",
     "list_tabs",
 ];
 
@@ -273,7 +275,7 @@ fn journey_endpoint_is_separate_and_exposes_only_provider_implemented_tools() {
     // actual revision-specific wire value here without pushing its >60 KiB
     // catalog response through the local socket framing helper.
     let list = crab_agent::wire::tools_list("2025-11-25");
-    assert_eq!(list["tools"].as_array().unwrap().len(), 69);
+    assert_eq!(list["tools"].as_array().unwrap().len(), 70);
     let caps = exchange(
         &mut endpoint,
         &mut provider,
@@ -301,6 +303,8 @@ fn journey_endpoint_is_separate_and_exposes_only_provider_implemented_tools() {
             "navigate",
             "wait_for_navigation",
             "get_page_text",
+            "get_console",
+            "list_frames",
             "list_tabs"
         ])
     );

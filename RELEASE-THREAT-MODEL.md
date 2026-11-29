@@ -1,5 +1,13 @@
 # Release threat-model review
 
+> **Reconciliation status (2026-11-23):** Last reviewed **2026-11-07** against the retired
+> Swift application (`d790af88`). The shell ratchet scripts named below
+> (`scripts/release-threat-review.sh`, `scripts/release-boundary-smoke.sh`) were retired with
+> Swift. This document still governs what must be proven before release
+> ([MASTER-PLAN.md](MASTER-PLAN.md) §9), and must be updated for the live Rust surfaces
+> (`shell-control.sock`, `crab-headless` + `--tcp` loopback bridge, `rust-agent-audit.jsonl`,
+> Rust CEF helper entitlements) with a Rust ratchet check before R6 cutover.
+
 This is the F5 release gate. `scripts/release-threat-review.sh` fails when the shipped surface
 changes and this record is not updated. It is a review record, not a proof: it makes a new endpoint,
 entitlement, network call or persisted field a deliberate act rather than an accident.
@@ -113,7 +121,7 @@ contain). It reads the current mode from the workspace and applies the next thro
 `agentSetPaneWidth` action as the explicit verb; it adds no endpoint, file or authority beyond
 `act:tabs(own)`.
 
-<`scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
+`scroll_into_view` asks the document that owns an element handle to run `scrollIntoView`, then
 reports the element's re-derived box, whether its centre is in the tab viewport, and that document's
 own scroll offsets. It is the same reach as `scroll` — `act:page` — and adds no endpoint, file,
 entitlement or authority; the re-derivation writes no node and returns only what the page already

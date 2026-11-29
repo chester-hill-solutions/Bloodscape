@@ -124,6 +124,8 @@ mod tests {
         close_tab(&mut state, &mut Tx::default());
         assert_eq!(
             state
+                .app
+                .borrow_mut()
                 .document
                 .tabs(&state.ui.window, &state.ui.space)
                 .unwrap()
@@ -138,6 +140,8 @@ mod tests {
         assert!(state.ui.close_flow.idle());
         assert!(
             state
+                .app
+                .borrow_mut()
                 .document
                 .tabs(&state.ui.window, &state.ui.space)
                 .unwrap()
@@ -157,6 +161,8 @@ mod tests {
             );
             let first = state.active_id().unwrap();
             state
+                .app
+                .borrow_mut()
                 .document
                 .open_tab(
                     &state.ui.window,
@@ -180,6 +186,8 @@ mod tests {
         );
         let background = SidebarItemID::new("background");
         state
+            .app
+            .borrow_mut()
             .document
             .open_tab(
                 &state.ui.window,

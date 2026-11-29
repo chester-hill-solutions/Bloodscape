@@ -69,13 +69,15 @@ pub(super) fn changed(state: &mut State, _tx: &mut Tx) {
 }
 
 pub(super) fn candidates(state: &State) -> Vec<Candidate> {
-    candidates_for(
-        &state.document,
+    let app = state.app.borrow();
+    candidates_for_template(
+        &app.document,
         &state.ui.window,
         &state.ui.space,
         &state.ui.address.text,
         &state.ui.observed_titles,
-        &state.history,
+        &app.history,
+        &app.settings.search_template,
     )
 }
 
@@ -87,13 +89,33 @@ fn candidates_for(
     observed_titles: &BTreeMap<SidebarItemID, String>,
     history: &History,
 ) -> Vec<Candidate> {
+    candidates_for_template(
+        document,
+        window_id,
+        space_id,
+        query,
+        observed_titles,
+        history,
+        "https://duckduckgo.com/?q=%s",
+    )
+}
+
+fn candidates_for_template(
+    document: &WorkspaceDocument,
+    window_id: &WindowID,
+    space_id: &SpaceID,
+    query: &str,
+    observed_titles: &BTreeMap<SidebarItemID, String>,
+    history: &History,
+    search_template: &str,
+) -> Vec<Candidate> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
 
     let mut rows = Vec::with_capacity(MAX_CANDIDATES);
-    if let Some(resolved) = resolve_address(trimmed) {
+    if let Some(resolved) = super::resolve_address_with_template(trimmed, search_template) {
         if address_allowed(&resolved.url) {
             let (primary, detail) = match resolved.kind {
                 AddressKind::Search => {
@@ -403,15 +425,19 @@ fn activate(state: &mut State, target: Target, tx: &mut Tx) {
         dismiss(state, tx);
         return;
     }
-    if !target_is_current(
-        &state.document,
-        &state.ui.window,
-        &state.ui.space,
-        &state.ui.address.text,
-        &state.ui.observed_titles,
-        &state.history,
-        &target,
-    ) {
+    let target_is_current = {
+        let app = state.app.borrow();
+        target_is_current(
+            &app.document,
+            &state.ui.window,
+            &state.ui.space,
+            &state.ui.address.text,
+            &state.ui.observed_titles,
+            &app.history,
+            &target,
+        )
+    };
+    if !target_is_current {
         state.ui.notice = match target {
             Target::Address(_) => "The address changed before the suggestion was selected.".into(),
             Target::Tab { .. } => "That tab is no longer available in this space.".into(),

@@ -21,7 +21,7 @@ use crab_cef::page_interaction::{
     ElementHandlesRequest, PageAction, PageActionRequest, ScreenshotRequest,
 };
 use crab_cef::page_text::PageTextRequest;
-use crab_cef::runtime::{BrowserId, CefError, CefRuntime, Rect};
+use crab_cef::runtime::{BrowserId, CefError, CefRuntime, HostWindowId, ProfileSpec, Rect};
 use serde_json::{json, Value};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,6 +36,7 @@ enum HistoryStep {
 /// One CEF engine as `BrowserCore` sees it.
 pub struct CefBrowser<'a> {
     runtime: &'a mut CefRuntime,
+    host_window: HostWindowId,
     bounds: Rect,
     tabs: BTreeMap<String, BrowserId>,
     versions: BTreeMap<String, u64>,
@@ -47,8 +48,18 @@ pub struct CefBrowser<'a> {
 impl<'a> CefBrowser<'a> {
     /// An engine that creates its own tabs inside `bounds`.
     pub fn new(runtime: &'a mut CefRuntime, bounds: Rect) -> Self {
+        Self::new_in_window(runtime, HostWindowId::PRIMARY, bounds)
+    }
+
+    /// An engine that creates its tabs inside one selected native host window.
+    pub fn new_in_window(
+        runtime: &'a mut CefRuntime,
+        host_window: HostWindowId,
+        bounds: Rect,
+    ) -> Self {
         Self {
             runtime,
+            host_window,
             bounds,
             tabs: BTreeMap::new(),
             versions: BTreeMap::new(),
@@ -162,7 +173,7 @@ impl<'a> CefBrowser<'a> {
     fn open_tab(&mut self, url: &str) -> CoreResult<Value> {
         let browser = self
             .runtime
-            .create_browser(self.bounds, url)
+            .create_browser_in_window(self.host_window, &ProfileSpec::default(), self.bounds, url)
             .map_err(map_error)?;
         self.wait_loaded(browser)?;
         let tab = format!("cef_tab_{}", self.next_id);

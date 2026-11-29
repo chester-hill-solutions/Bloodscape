@@ -23,10 +23,13 @@ crab-headless --agent --support-dir ./agent-data --url about:blank
 
 The service writes `rust-agent-headless.json` beside the support directory and
 a `0600` Unix socket under `<support>/run-<pid>/read.sock`. Point an MCP client
-at the discovery file. Implemented tools are the read sidebar tools plus
-`open_tab`, `navigate`, `wait_for_navigation`, `get_page_text` and `screenshot`.
-Desktop interaction verbs are not implemented here and return a typed
-`state_unavailable`.
+at the discovery file. `capabilities` reports **28 executable tools** (27
+implemented tools plus `capabilities`: sidebar reads, tab lifecycle, navigation
+and non-blocking waits, page text, DOM outline, console/dialog ring, element
+handles, frame discovery and frame-scoped reads/actions, click/click_at/fill/
+press_key/select_option/scroll/scroll_into_view, viewport/full-page screenshots,
+`list_downloads` and bounded `upload_file`). Remaining desktop-only catalogue
+verbs are not implemented here and return a typed `state_unavailable`.
 
 One-shot smoke (navigate, read text, write a PNG):
 

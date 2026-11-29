@@ -34,7 +34,7 @@ fn rename_edit(state: &mut State) -> &mut TextEdit {
 }
 
 fn blocked(state: &State) -> bool {
-    state.shutdown
+    state.app.borrow().shutdown
         || state.ui.close_flow.window_closing()
         || state.ui.review.is_some()
         || state.ui.find.open
@@ -42,12 +42,15 @@ fn blocked(state: &State) -> bool {
         || auth_flows::review_open(state)
 }
 
-fn active_space(state: &State) -> Option<&Space> {
+fn active_space(state: &State) -> Option<Space> {
     state
+        .app
+        .borrow()
         .document
         .workspace()
         .window(&state.ui.window)
         .and_then(|window| window.space(&state.ui.space))
+        .cloned()
 }
 
 fn folder_id(folder: &serde_json::Value) -> Option<&str> {
@@ -137,19 +140,25 @@ pub(super) fn entries(state: &State) -> Vec<SpaceEntry> {
 }
 
 pub(super) fn space_section(state: &State) -> ui::SidebarSection {
-    let Some(window) = state.document.workspace().window(&state.ui.window) else {
-        return ui::SidebarSection::new("Spaces");
+    let (spaces, agent_profiles) = {
+        let app = state.app.borrow();
+        let Some(window) = app.document.workspace().window(&state.ui.window) else {
+            return ui::SidebarSection::new("Spaces");
+        };
+        let agent_profiles = app
+            .document
+            .profiles()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|profile| profile.is_agent_profile)
+            .map(|profile| profile.id.as_str().to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        (window.spaces.clone(), agent_profiles)
     };
-    let agent_profiles = state
-        .document
-        .profiles()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|profile| profile.is_agent_profile)
-        .map(|profile| profile.id.as_str().to_owned())
-        .collect::<std::collections::BTreeSet<_>>();
-    let rows = window
-        .spaces
+    if spaces.is_empty() {
+        return ui::SidebarSection::new("Spaces");
+    }
+    let rows = spaces
         .iter()
         .filter(|space| !agent_profiles.contains(space.profile_id.as_str()))
         .map(|space| {
@@ -240,7 +249,7 @@ pub(super) fn folder_row(state: &State, id: &SidebarItemID, title: &str, count: 
 }
 
 pub(super) fn new_space(state: &mut State, tx: &mut Tx) {
-    if blocked(state) || state.next_id > 999_999_999_994 {
+    if blocked(state) || state.app.borrow_mut().next_id > 999_999_999_994 {
         return;
     }
     let Some(space) = active_space(state) else {
@@ -248,6 +257,8 @@ pub(super) fn new_space(state: &mut State, tx: &mut Tx) {
     };
     let profile = space.profile_id.clone();
     let person_profile = state
+        .app
+        .borrow_mut()
         .document
         .profiles()
         .unwrap_or_default()
@@ -258,13 +269,22 @@ pub(super) fn new_space(state: &mut State, tx: &mut Tx) {
         state.ui.notice = "New spaces are limited to person profiles".into();
         return;
     }
-    let space_id = SpaceID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    match state.document.create_space(
+    let space_id = SpaceID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let pane = PaneID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let item = SidebarItemID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let created = state.app.borrow_mut().document.create_space(
         &state.ui.window,
         &profile,
         space_id.clone(),
@@ -272,7 +292,8 @@ pub(super) fn new_space(state: &mut State, tx: &mut Tx) {
         item,
         "New space",
         true,
-    ) {
+    );
+    match created {
         Ok(()) => {
             if let Err(error) = profiles::select_space(state, space_id.clone(), tx) {
                 state.ui.notice = error;
@@ -287,6 +308,8 @@ pub(super) fn new_space(state: &mut State, tx: &mut Tx) {
 
 pub(super) fn begin_rename_space(state: &mut State, id: SpaceID) {
     let Some(title) = state
+        .app
+        .borrow_mut()
         .document
         .workspace()
         .window(&state.ui.window)
@@ -301,15 +324,13 @@ pub(super) fn begin_rename_space(state: &mut State, id: SpaceID) {
 }
 
 pub(super) fn begin_rename_folder(state: &mut State, id: SidebarItemID) {
-    let Some(title) = active_space(state)
-        .and_then(|space| {
-            space
-                .folders
-                .iter()
-                .find(|folder| folder_id(folder) == Some(id.as_str()))
-        })
-        .map(|folder| folder_title(folder).to_owned())
-    else {
+    let Some(title) = active_space(state).and_then(|space| {
+        space
+            .folders
+            .iter()
+            .find(|folder| folder_id(folder) == Some(id.as_str()))
+            .map(|folder| folder_title(folder).to_owned())
+    }) else {
         return;
     };
     state.ui.spaces.rename.replace_text(title);
@@ -324,10 +345,14 @@ pub(super) fn commit_rename(state: &mut State, tx: &mut Tx) {
     let title = state.ui.spaces.rename.text.clone();
     let result = match target {
         RenameTarget::Space(id) => state
+            .app
+            .borrow_mut()
             .document
             .rename_space(&state.ui.window, &id, &title)
             .map(|_| ()),
         RenameTarget::Folder(id) => state
+            .app
+            .borrow_mut()
             .document
             .rename_folder(&state.ui.window, &state.ui.space, &id, &title)
             .map(|_| ()),
@@ -369,7 +394,7 @@ mod tests {
         let mut state = crate::initial_state();
         profiles::configure(&mut state).unwrap();
         // Production restores next_id from the document; tests construct it directly.
-        state.next_id = 1_000;
+        state.app.borrow_mut().next_id = 1_000;
         state
     }
 
@@ -377,15 +402,19 @@ mod tests {
     fn new_space_selects_it_and_starts_a_rename() {
         let mut state = configured();
         let mut tx = Tx::default();
-        let before = state.document.workspace().windows[0].spaces.len();
+        let before = state.app.borrow_mut().document.workspace().windows[0]
+            .spaces
+            .len();
         new_space(&mut state, &mut tx);
         assert_eq!(
-            state.document.workspace().windows[0].spaces.len(),
+            state.app.borrow_mut().document.workspace().windows[0]
+                .spaces
+                .len(),
             before + 1
         );
         let selected = state.ui.space.clone();
         assert_eq!(
-            state.document.workspace().windows[0].active_space_id,
+            state.app.borrow_mut().document.workspace().windows[0].active_space_id,
             Some(selected.clone())
         );
         assert!(state.ui.spaces.rename.focused);
@@ -397,7 +426,7 @@ mod tests {
         state.ui.spaces.rename.replace_text("  Focus  ");
         commit_rename(&mut state, &mut tx);
         assert_eq!(
-            state.document.workspace().windows[0]
+            state.app.borrow_mut().document.workspace().windows[0]
                 .space(&selected)
                 .unwrap()
                 .title,
@@ -420,6 +449,8 @@ mod tests {
         // Folders are no longer created from the chrome; the model still holds them.
         let folder = SidebarItemID::new("00000000-0000-4000-8000-000000009001");
         state
+            .app
+            .borrow_mut()
             .document
             .create_folder(
                 &state.ui.window,
@@ -453,6 +484,8 @@ mod tests {
         let mut tx = Tx::default();
         let created = SidebarItemID::new("00000000-0000-4000-8000-000000009002");
         state
+            .app
+            .borrow_mut()
             .document
             .create_folder(
                 &state.ui.window,
@@ -465,12 +498,13 @@ mod tests {
         begin_rename_folder(&mut state, created);
         cancel_rename(&mut state, &mut tx);
         let folder = active_space(&state)
-            .and_then(|space| space.folders.first())
-            .and_then(folder_id)
+            .and_then(|space| space.folders.first().and_then(folder_id).map(str::to_owned))
             .map(SidebarItemID::new)
             .expect("folder");
         let item = state.active_id().expect("active tab");
         state
+            .app
+            .borrow_mut()
             .document
             .move_tab_into_folder(&state.ui.window, &state.ui.space, &item, &folder)
             .unwrap();
@@ -490,10 +524,10 @@ mod tests {
         let mut state = configured();
         let mut tx = Tx::default();
         new_space(&mut state, &mut tx);
-        let document = state.document.clone();
+        let document = state.app.borrow_mut().document.clone();
         state.ui.spaces.rename.replace_text("unsaved");
         cancel_rename(&mut state, &mut tx);
-        assert_eq!(state.document, document);
+        assert_eq!(state.app.borrow_mut().document, document);
         assert!(state.ui.spaces.target.is_none());
     }
 }

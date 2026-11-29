@@ -1,5 +1,6 @@
 use crab_state::{
-    EngineProfileID, PaneID, SelectionError, SidebarItemID, SpaceID, WindowID, WorkspaceDocument,
+    CloseWindowOutcome, EngineProfileID, PaneID, SelectionError, SidebarItemID, SpaceID, WindowID,
+    WorkspaceDocument,
 };
 use serde_json::Value;
 
@@ -305,6 +306,180 @@ fn bootstrap_is_a_swift_shaped_v7_single_tab_document() {
 }
 
 #[test]
+fn open_window_adds_a_second_window_for_an_existing_profile() {
+    let mut doc = empty_browser();
+    doc.open_window(
+        WindowID::new("ws_second"),
+        SpaceID::new("sp_second"),
+        EngineProfileID::new("pf_demo"),
+        PaneID::new("pn_second"),
+        SidebarItemID::new("si_second"),
+        "Second tab",
+        Some("https://second.example/".into()),
+    )
+    .unwrap();
+
+    let windows = &doc.workspace().windows;
+    assert_eq!(windows.len(), 2);
+    let second = &windows[1];
+    assert_eq!(second.mode, crab_state::WindowMode::Normal);
+    assert_eq!(
+        second.active_space_id.as_ref().unwrap().as_str(),
+        "sp_second"
+    );
+    assert_eq!(second.spaces.len(), 1);
+    assert_eq!(second.spaces[0].profile_id.as_str(), "pf_demo");
+    assert_eq!(
+        second.spaces[0].active_pane_id.as_ref().unwrap().as_str(),
+        "pn_second"
+    );
+    assert_eq!(second.spaces[0].unpinned[0].id.as_str(), "si_second");
+    assert_eq!(second.spaces[0].unpinned[0].title(), "Second tab");
+    assert_eq!(
+        second.spaces[0].unpinned[0].url(),
+        Some("https://second.example/")
+    );
+}
+
+#[test]
+fn open_window_refuses_duplicate_ids_and_unknown_profiles_transactionally() {
+    let mut doc = empty_browser();
+    let original = doc.clone();
+
+    assert_eq!(
+        doc.open_window(
+            WindowID::new("ws_demo"),
+            SpaceID::new("sp_second"),
+            EngineProfileID::new("pf_demo"),
+            PaneID::new("pn_second"),
+            SidebarItemID::new("si_second"),
+            "Second tab",
+            None,
+        ),
+        Err(SelectionError::DuplicateID)
+    );
+    assert_eq!(doc, original);
+
+    assert_eq!(
+        doc.open_window(
+            WindowID::new("ws_second"),
+            SpaceID::new("sp_second"),
+            EngineProfileID::new("pf_missing"),
+            PaneID::new("pn_second"),
+            SidebarItemID::new("si_second"),
+            "Second tab",
+            None,
+        ),
+        Err(SelectionError::UnknownProfile)
+    );
+    assert_eq!(doc, original);
+
+    for (space_id, pane_id, item_id) in [
+        ("sp_demo", "pn_second", "si_second"),
+        ("sp_second", "pn_demo", "si_second"),
+        ("sp_second", "pn_second", "si_demo"),
+    ] {
+        assert_eq!(
+            doc.open_window(
+                WindowID::new("ws_second"),
+                SpaceID::new(space_id),
+                EngineProfileID::new("pf_demo"),
+                PaneID::new(pane_id),
+                SidebarItemID::new(item_id),
+                "Duplicate stable ID",
+                None,
+            ),
+            Err(SelectionError::DuplicateID)
+        );
+        assert_eq!(doc, original);
+    }
+}
+
+#[test]
+fn open_window_does_not_reuse_an_archived_item_id() {
+    let mut doc = empty_browser();
+    let window = WindowID::new("ws_demo");
+    let space = SpaceID::new("sp_demo");
+    let item = SidebarItemID::new("si_demo");
+    doc.close_tab(&window, &space, &item, true, 1.0).unwrap();
+    let original = doc.clone();
+
+    assert_eq!(
+        doc.open_window(
+            WindowID::new("ws_second"),
+            SpaceID::new("sp_second"),
+            EngineProfileID::new("pf_demo"),
+            PaneID::new("pn_second"),
+            item,
+            "Duplicate archived or live item",
+            None,
+        ),
+        Err(SelectionError::DuplicateID)
+    );
+    assert_eq!(doc, original);
+}
+
+#[test]
+fn close_window_removes_non_last_window_and_preserves_last_window() {
+    let mut doc = empty_browser();
+    doc.open_window(
+        WindowID::new("ws_second"),
+        SpaceID::new("sp_second"),
+        EngineProfileID::new("pf_demo"),
+        PaneID::new("pn_second"),
+        SidebarItemID::new("si_second"),
+        "Second tab",
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        doc.close_window(&WindowID::new("ws_second")),
+        Ok(CloseWindowOutcome::Closed)
+    );
+    assert_eq!(doc.workspace().windows.len(), 1);
+
+    let last_window = doc.workspace().windows[0].id.clone();
+    let before = doc.clone();
+    assert_eq!(
+        doc.close_window(&last_window),
+        Ok(CloseWindowOutcome::LastWindow)
+    );
+    assert_eq!(doc, before);
+    assert_eq!(
+        doc.close_window(&WindowID::new("ws_missing")),
+        Err(SelectionError::UnknownWindow)
+    );
+    assert_eq!(doc, before);
+}
+
+#[test]
+fn two_windows_round_trip_in_the_v7_json_schema() {
+    let mut doc = empty_browser();
+    doc.open_window(
+        WindowID::new("ws_second"),
+        SpaceID::new("sp_second"),
+        EngineProfileID::new("pf_demo"),
+        PaneID::new("pn_second"),
+        SidebarItemID::new("si_second"),
+        "Second tab",
+        Some("https://second.example/".into()),
+    )
+    .unwrap();
+
+    let value = doc.to_value().unwrap();
+    assert_eq!(value["schemaVersion"], 7);
+    assert_eq!(value["document"]["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        WorkspaceDocument::from_value(value.clone())
+            .unwrap()
+            .to_value()
+            .unwrap(),
+        value
+    );
+}
+
+#[test]
 fn open_select_update_and_projection_share_the_document_owner() {
     let mut doc = empty_browser();
     let window = WindowID::new("ws_demo");
@@ -396,6 +571,131 @@ fn close_active_tab_falls_back_and_archives_only_after_last_pane_closes() {
     assert_eq!(doc.workspace().windows[0].spaces[0].active_pane_id, None);
     assert_eq!(doc.workspace().archive.len(), 1);
     assert_eq!(doc.active_item(&window), None);
+}
+
+#[test]
+fn restore_last_closed_tab_preserves_its_id_url_and_title() {
+    let mut doc = empty_browser();
+    let window = WindowID::new("ws_demo");
+    let space = SpaceID::new("sp_demo");
+    let item = SidebarItemID::new("si_restore");
+    doc.open_tab(
+        &window,
+        &space,
+        PaneID::new("pn_restore"),
+        item.clone(),
+        Some("Restored page".into()),
+        Some("https://restore.example/path".into()),
+        true,
+    )
+    .unwrap();
+    doc.close_tab(&window, &space, &item, true, 12.0).unwrap();
+    assert_eq!(doc.workspace().archive.len(), 1);
+
+    let restored = doc
+        .restore_last_closed_tab(&window, &space, PaneID::new("pn_restored"))
+        .unwrap();
+    assert_eq!(restored, item);
+    assert!(doc.workspace().archive.is_empty());
+    let restored_item = doc.workspace().windows[0].spaces[0]
+        .item(&restored)
+        .unwrap();
+    assert_eq!(restored_item.url(), Some("https://restore.example/path"));
+    assert_eq!(restored_item.title(), "Restored page");
+    assert!(doc.workspace().windows[0].spaces[0]
+        .content
+        .iter()
+        .any(|pane| pane.id.as_str() == "pn_restored" && pane.item_id == restored));
+    assert_eq!(
+        doc.workspace().windows[0].spaces[0]
+            .active_pane_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "pn_restored"
+    );
+}
+
+#[test]
+fn restoring_with_an_empty_archive_fails_without_mutation() {
+    let mut doc = empty_browser();
+    let original = doc.clone();
+    assert_eq!(
+        doc.restore_last_closed_tab(
+            &WindowID::new("ws_demo"),
+            &SpaceID::new("sp_demo"),
+            PaneID::new("pn_restore"),
+        ),
+        Err(SelectionError::EmptyArchive)
+    );
+    assert_eq!(doc, original);
+}
+
+#[test]
+fn restore_refuses_missing_window_or_space_without_mutating_archive() {
+    let mut doc = empty_browser();
+    let window = WindowID::new("ws_demo");
+    let space = SpaceID::new("sp_demo");
+    let item = SidebarItemID::new("si_restore");
+    doc.open_tab(
+        &window,
+        &space,
+        PaneID::new("pn_restore"),
+        item.clone(),
+        Some("Restored page".into()),
+        Some("https://restore.example/path".into()),
+        true,
+    )
+    .unwrap();
+    doc.close_tab(&window, &space, &item, true, 12.0).unwrap();
+    let original = doc.clone();
+
+    assert_eq!(
+        doc.restore_last_closed_tab(
+            &WindowID::new("ws_missing"),
+            &space,
+            PaneID::new("pn_restored"),
+        ),
+        Err(SelectionError::UnknownWindow)
+    );
+    assert_eq!(doc, original);
+    assert_eq!(
+        doc.restore_last_closed_tab(
+            &window,
+            &SpaceID::new("sp_missing"),
+            PaneID::new("pn_restored"),
+        ),
+        Err(SelectionError::UnknownSpace)
+    );
+    assert_eq!(doc, original);
+}
+
+#[test]
+fn malformed_last_archive_entry_is_not_removed_or_restored() {
+    let mut doc = empty_browser();
+    let window = WindowID::new("ws_demo");
+    let space = SpaceID::new("sp_demo");
+    let item = SidebarItemID::new("si_restore");
+    doc.open_tab(
+        &window,
+        &space,
+        PaneID::new("pn_restore"),
+        item.clone(),
+        Some("Restored page".into()),
+        Some("https://restore.example/path".into()),
+        true,
+    )
+    .unwrap();
+    doc.close_tab(&window, &space, &item, true, 12.0).unwrap();
+    let mut value = doc.to_value().unwrap();
+    value["document"]["archive"][0]["item"] = Value::Null;
+    let mut doc = WorkspaceDocument::from_value(value).unwrap();
+    let original = doc.clone();
+    assert!(matches!(
+        doc.restore_last_closed_tab(&window, &space, PaneID::new("pn_restored")),
+        Err(SelectionError::InvalidDocument(_))
+    ));
+    assert_eq!(doc, original);
 }
 
 #[test]

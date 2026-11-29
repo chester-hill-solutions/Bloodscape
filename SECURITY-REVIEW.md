@@ -1,5 +1,12 @@
 # crab-browser — independent security review of the agent boundary
 
+> **Reconciliation status (2026-11-23):** Historical AI-conducted review (**2026-10-23**) of
+> the retired Swift agent boundary (`Sources/AgentSurface`, `d790af88`). A matching review of
+> the live Rust boundary (`rust/crab-agent`, `rust/crab-cef`, `rust/crab-headless`,
+> `shell-control.sock`, plus the `data:text/html,<script>` finding from `.plan/kitesurf.md`)
+> and an independent human security review are tracked in [MASTER-PLAN.md](MASTER-PLAN.md) §3
+> R5/R6 and §9.
+
 **Scope:** the tier-1 (Unix-socket) and tier-2 (loopback HTTP) agent surface — the authorization
 boundary (L0 policy, session grants), the transport's four non-negotiables, the audit log (L4), and
 the one page-content verb (`get_page_text`).

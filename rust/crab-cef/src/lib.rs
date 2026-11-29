@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod auth;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
+mod console;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
+pub use console::{ConsoleEntry, ConsoleSnapshot};
+#[cfg(all(target_os = "macos", feature = "native-host"))]
 mod cef150;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod downloads;
@@ -13,6 +17,10 @@ pub mod macos_accessibility;
 #[cfg(target_os = "macos")]
 pub mod macos_application;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
+pub mod osr;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
+pub use osr::{OsrError, OsrFrame, OsrViewport};
+#[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod page_interaction;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod page_text;
@@ -20,6 +28,8 @@ pub mod page_text;
 pub mod profiles;
 #[cfg(all(target_os = "macos", feature = "native-host"))]
 pub mod runtime;
+#[cfg(all(target_os = "macos", feature = "native-host"))]
+pub use runtime::HostWindowId;
 
 pub const STABLE_API_VERSION: i32 = 14_800;
 // Locked to the passed CEF 150 framework receipt in

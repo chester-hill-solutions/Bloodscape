@@ -312,7 +312,7 @@ mod tests {
         // The Swift twin this fixture was once checked against is retired with the
         // Swift application; the copy here is the contract now.
         let names = fixture("tool-name-contract.txt");
-        assert_eq!(names.lines().count(), 69);
+        assert_eq!(names.lines().count(), 70);
         assert_eq!(names.lines().next(), Some("answer_turn"));
         assert_eq!(names.lines().last(), Some("wait_for_selector"));
     }

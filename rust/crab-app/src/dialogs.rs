@@ -87,10 +87,11 @@ fn begin_review(state: &mut State, id: PendingDialogId, tx: &mut Tx) {
                     return;
                 }
             }
-            if let Err(error) = state
-                .document
-                .select_item(&state.ui.window, &state.ui.space, &item)
-            {
+            if let Err(error) = state.app.borrow_mut().document.select_item(
+                &state.ui.window,
+                &state.ui.space,
+                &item,
+            ) {
                 state.ui.notice = error.to_string();
                 return;
             }

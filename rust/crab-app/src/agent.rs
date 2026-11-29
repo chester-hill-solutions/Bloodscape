@@ -16,16 +16,16 @@ pub(super) fn configure(
     support: &Path,
     mode: AgentMode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    state.agent_support = Some(support.to_path_buf());
-    state.agent_mode = Some(mode);
+    state.app.borrow_mut().agent_support = Some(support.to_path_buf());
+    state.app.borrow_mut().agent_mode = Some(mode);
     let profile =
         profiles::agent_profile_id(state).ok_or("The dedicated agent profile is not configured")?;
     let profile = EngineProfileId {
         raw_value: profile.into(),
     };
-    state.journey.enabled = mode != AgentMode::ReadOnly;
-    state.journey.interaction_enabled = mode == AgentMode::Interaction;
-    state.agent = Some(match mode {
+    state.app.borrow_mut().journey.enabled = mode != AgentMode::ReadOnly;
+    state.app.borrow_mut().journey.interaction_enabled = mode == AgentMode::Interaction;
+    state.app.borrow_mut().agent = Some(match mode {
         AgentMode::ReadOnly => {
             ReadEndpoint::start(support, read_only_grant(profile, Transport::Stdio))?
         }
@@ -37,9 +37,12 @@ pub(super) fn configure(
             ReadEndpoint::start_interaction(support, interaction_grant(profile, Transport::Stdio))?
         }
     });
+    let (journey_enabled, interaction_enabled) = {
+        let app = state.app.borrow();
+        (app.journey.enabled, app.journey.interaction_enabled)
+    };
     eprintln!(
-        "RUST_AGENT_PROVIDER_READY journey={} interaction={}",
-        state.journey.enabled, state.journey.interaction_enabled
+        "RUST_AGENT_PROVIDER_READY journey={journey_enabled} interaction={interaction_enabled}"
     );
     Ok(())
 }
@@ -53,6 +56,7 @@ pub(super) fn new_id(kind: &str, counter: u64) -> String {
 }
 
 pub(super) fn live(state: &State) -> BTreeMap<String, LiveTab> {
+    let timeouts = state.app.borrow().journey.timeouts.clone();
     let slot = state.engine.borrow();
     let Some(runtime) = slot.as_ref() else {
         return BTreeMap::new();
@@ -83,7 +87,7 @@ pub(super) fn live(state: &State) -> BTreeMap<String, LiveTab> {
                         message: v.message,
                         url: v.url,
                     }),
-                    last_page_read_timed_out_at: state.journey.timeouts.get(item).cloned(),
+                    last_page_read_timed_out_at: timeouts.get(item).cloned(),
                 },
             ))
         })
@@ -91,14 +95,22 @@ pub(super) fn live(state: &State) -> BTreeMap<String, LiveTab> {
 }
 
 pub(super) fn poll(state: &mut State) -> bool {
-    let Some(mut endpoint) = state.agent.take() else {
+    let Some(mut endpoint) = state.app.borrow_mut().agent.take() else {
         return false;
+    };
+    let (before, before_document, journey_enabled, timeouts, timeout_versions) = {
+        let app = state.app.borrow();
+        (
+            app.agent_clients,
+            app.document.clone(),
+            app.journey.enabled,
+            app.journey.timeouts.clone(),
+            app.journey.timeout_versions.clone(),
+        )
     };
     let recovered = {
         let slot = state.engine.borrow();
-        state
-            .journey
-            .timeouts
+        timeouts
             .keys()
             .filter(|item| {
                 let snapshot = state.ui.browsers.get(*item).and_then(|id| {
@@ -106,41 +118,47 @@ pub(super) fn poll(state: &mut State) -> bool {
                         .and_then(|runtime| runtime.browser_state(*id).ok())
                 });
                 snapshot.is_none_or(|s| {
-                    s.closed
-                        || state.journey.timeout_versions.get(*item) != Some(&s.document_version)
+                    s.closed || timeout_versions.get(*item) != Some(&s.document_version)
                 })
             })
             .cloned()
             .collect::<Vec<_>>()
     };
-    for item in recovered {
-        state.journey.timeouts.remove(&item);
-        state.journey.timeout_versions.remove(&item);
+    if !recovered.is_empty() {
+        let mut app = state.app.borrow_mut();
+        for item in recovered {
+            app.journey.timeouts.remove(&item);
+            app.journey.timeout_versions.remove(&item);
+        }
     }
-    let before = state.agent_clients;
-    let before_document = state.document.clone();
-    if state.journey.enabled {
+    if journey_enabled {
         endpoint.poll_provider(&mut super::agent_journey::JourneyProvider { state });
     } else {
         let live = live(state);
+        let document = state.app.borrow().document.clone();
         endpoint.poll(&ReadContext {
-            document: &state.document,
+            document: &document,
             active_window: &state.ui.window,
             live: &live,
         });
     }
-    state.agent_clients = endpoint.connection_count();
-    state.agent_activity = endpoint.activity();
+    let connection_count = endpoint.connection_count();
+    let activity = endpoint.activity();
     let requested = endpoint.take_approval_requests();
-    if !requested.is_empty() {
-        state.approvals.extend(requested);
-    }
     let active = endpoint.pending_approval_ids();
+    let (clients_changed, document_changed) = {
+        let mut app = state.app.borrow_mut();
+        app.agent_clients = connection_count;
+        app.agent_activity = activity;
+        app.agent = Some(endpoint);
+        (app.agent_clients != before, app.document != before_document)
+    };
+    state.ui.approvals.extend(requested);
     state
+        .ui
         .approvals
         .retain(|request| active.contains(&request.id));
-    state.agent = Some(endpoint);
-    state.agent_clients != before || state.document != before_document
+    clients_changed || document_changed
 }
 
 /// Stop the endpoint and disconnect every agent. The launch grant is retained so
@@ -154,12 +172,12 @@ pub(super) fn resolve(
     id: u64,
     decision: crab_agent::endpoint::ApprovalDecision,
 ) -> bool {
-    let Some(mut endpoint) = state.agent.take() else {
+    let Some(mut endpoint) = state.app.borrow_mut().agent.take() else {
         return false;
     };
     let mut provider = super::agent_journey::JourneyProvider { state };
     let resolved = endpoint.resolve_approval(id, decision, &mut provider);
-    state.agent = Some(endpoint);
+    state.app.borrow_mut().agent = Some(endpoint);
     resolved
 }
 
@@ -167,15 +185,19 @@ pub(super) fn resolve(
 /// the app must be relaunched with an explicit agent flag.
 pub(super) fn end_session(state: &mut State) {
     stop(state);
-    state.agent_support = None;
-    state.agent_mode = None;
+    state.app.borrow_mut().agent_support = None;
+    state.app.borrow_mut().agent_mode = None;
 }
 
 pub(super) fn resume(state: &mut State) {
-    if state.agent.is_some() {
+    if state.app.borrow().agent.is_some() {
         return;
     }
-    let (Some(support), Some(mode)) = (state.agent_support.clone(), state.agent_mode) else {
+    let (support, mode) = {
+        let app = state.app.borrow();
+        (app.agent_support.clone(), app.agent_mode)
+    };
+    let (Some(support), Some(mode)) = (support, mode) else {
         return;
     };
     if let Err(error) = configure(state, &support, mode) {
@@ -184,19 +206,21 @@ pub(super) fn resume(state: &mut State) {
 }
 
 pub(super) fn stop(state: &mut State) {
-    if let Some(mut endpoint) = state.agent.take() {
+    let endpoint = state.app.borrow_mut().agent.take();
+    if let Some(mut endpoint) = endpoint {
         endpoint.stop_provider(&mut super::agent_journey::JourneyProvider { state });
     }
-    state.agent_clients = 0;
-    state.agent_activity.clear();
-    state.approvals.clear();
+    state.app.borrow_mut().agent_clients = 0;
+    state.app.borrow_mut().agent_activity.clear();
+    state.ui.approvals.clear();
 }
 
 pub(super) fn status(state: &State) -> String {
-    match state.agent.as_ref().map(|_| state.agent_clients) {
+    let app = state.app.borrow();
+    match app.agent.as_ref().map(|_| app.agent_clients) {
         None => "No agent connected".into(),
         Some(0) => {
-            if state.journey.enabled {
+            if app.journey.enabled {
                 "Own-tab agent ready · no clients".into()
             } else {
                 "Read endpoint ready · no clients".into()
@@ -204,7 +228,7 @@ pub(super) fn status(state: &State) -> String {
         }
         Some(n) => format!(
             "{n} {} client{}",
-            if state.journey.enabled {
+            if app.journey.enabled {
                 "own-tab agent"
             } else {
                 "read-only"

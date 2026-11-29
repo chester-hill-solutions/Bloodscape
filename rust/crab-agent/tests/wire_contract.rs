@@ -31,12 +31,12 @@ fn revision_negotiation_matches_swift_date_fallbacks() {
 #[test]
 fn tools_list_has_all_source_descriptors_and_revision_gates() {
     let descriptors = catalog::descriptors();
-    assert_eq!(descriptors.len(), 69);
+    assert_eq!(descriptors.len(), 70);
     let floor = wire::tools_list("2024-11-05");
     let march = wire::tools_list("2025-03-26");
     let modern = wire::tools_list("2025-11-25");
     for list in [&floor, &march, &modern] {
-        assert_eq!(list["tools"].as_array().unwrap().len(), 69);
+        assert_eq!(list["tools"].as_array().unwrap().len(), 70);
     }
 
     for (index, descriptor) in descriptors.iter().enumerate() {

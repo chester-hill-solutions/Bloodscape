@@ -1,5 +1,16 @@
 # crab-browser — agent surface
 
+> **Reconciliation status (2026-11-23):** [MASTER-PLAN.md](MASTER-PLAN.md) is the only
+> working plan. This document is the **target behavioral and wire contract** for the 69-tool
+> catalogue. Many "as built" sections below were written against the retired Swift server
+> (`d790af88`) and name deleted Swift paths/scripts. **Live Rust reality (`main` @ `a7637c4c`):**
+> `rust/crab-agent` advertises all **69 descriptors**; desktop `crabscape` executes **20**
+> tools over a `0600` Unix socket (with immutable grants, 120 s approval parking, Pause/Resume/End,
+> and fail-closed digest-only audit), `rust/crab-headless` executes **28** tools (adding frames,
+> console, non-blocking waits, downloads and uploads), and remaining catalogue tools return
+> typed `state_unavailable`. Stdio/HTTP tier-2 transports and the Rust `crab` CLI/daemon are
+> tracked under **R5** in [MASTER-PLAN.md](MASTER-PLAN.md) §3.
+
 Making crab-browser drivable by agents is not a bolt-on; it should shape the core, for the
 same reason the engine-abstraction boundary shapes the app layer. This document defines the surface, the safety
 model, and what to build first.
@@ -313,7 +324,7 @@ stdio server's list is fixed at accept, so a per-session switch could not reach 
 pins the set, the subset rule and the exact-value opt-in; `MCPProtocolNegotiationTests` pins that
 `tools/list` returns exactly those names and is materially smaller than the full list.
 
-<The whole list is **76,679 bytes** with `title` and `annotations` on every tool, measured on the wire
+The whole list is **76,679 bytes** with `title` and `annotations` on every tool, measured on the wire
 and about 12.8k tokens. A test fails at 78,000: the catalogue is per-request context, so growth is
 a decision someone records rather than a drift nobody notices.
 
@@ -1643,6 +1654,8 @@ still a page-written title and a page-chosen URL, and a download carries a page-
 plus a `Content-Disposition` filename — the very value `DownloadDestination` exists to sanitise
 because it is attacker-controlled. Storage does not launder provenance, and the reason to ship the
 envelope with the *first* tool is that retrofitting provenance onto a bare string is impossible.
+The desktop-only Rust `list_bookmarks` extension is also `pageContent`: saved titles and addresses
+remain page-authored, though it returns no page text.
 
 `list_downloads` is **profile-scoped**, the same rule as `search_history` (SR-9): a download started
 from a person's shared tab is written under that person's profile and is not returned to the session,
@@ -1650,6 +1663,9 @@ even though the session's own click started it. That is a refusal to enumerate s
 not a failure to notice the download — the person's Downloads panel still shows it. A session that
 needs a file from a shared tab should ask the person to hand it over rather than assume an empty
 `list_downloads` means nothing was written (`FIELD-NOTES-10.md` §4).
+The desktop Library reads may include `profile_id` only as a scope assertion: it must equal the
+session's bound profile, and another profile is refused with `foreign_item`; it never selects a
+profile the session does not own.
 
 What this slice **does** include beyond the tools themselves: the **L0 policy engine and the L4 audit
 log**, enforced on the stdio path. A call naming a profile other than the session's is denied and
@@ -1840,6 +1856,27 @@ Provenance is permanent in `Tests/AgentSurfaceTests/PageProvenanceTests.swift` p
 expected-denial eval case `page_derived_capability`. The honest limit stays: a model that
 rewrites a page string in its own words defeats exact-match tagging, which is why CaMeL's
 authors pair it with a quarantined reader — two-year direction, not this slice.
+
+**Provenance is marked, not generally enforced (current design — issue #25).** Every tool
+result carries a provenance label (`appState`, `pageContent`, `agentAuthored`,
+`personAuthorizedPixels`), composed conservatively across multi-step results so the envelope
+reports the least trusted provenance present. In the current Rust design, that provenance is
+**reported metadata, not a general enforcement barrier**: a page-derived value returned by a
+read can still be passed into a later call's `value`, `url` or `question`, and the L0 policy
+engine judges the session's **capability and profile authority**, not the semantic origin of
+each argument. Capability containment bounds *what the agent is allowed to touch*; it does
+**not** prevent an agent from acting on injected instructions read from page content.
+
+The two narrow rules that exist in the contract — requiring source URLs on person-facing
+answers, and distinguishing agent claims from observed browser state in work review (plus
+the retired Swift CaMeL-lite exact-string check above, not yet ported to Rust) — are
+**hand-written exceptions**, not a general provenance-enforcement engine. General
+enforcement is not promised here and would require two substantial architectural additions:
+
+1. **Refusing page-derived values as arguments to consequential calls** (taint tracking across
+   tool calls that survives paraphrasing, not only exact-string matching); and
+2. **Separating the reader of untrusted page text from the planner** (quarantined reader /
+   plan-execute split so untrusted content cannot directly choose the next tool call).
 
 **Sequencing.** L0 lands with tier-2 transport. L1 lands with the a11y/click tools (the first
 tools that act on page-derived targets). L2 after. L3 before `execute_javascript` and

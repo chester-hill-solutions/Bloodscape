@@ -1,9 +1,12 @@
 # `.plan/` — designs, contracts and records
 
-[MASTER-PLAN.md](../MASTER-PLAN.md) is the **only plan**. It schedules the work, orders the
-milestones and names their exits. Nothing in this folder is a queue: a document here either
-specifies *how* something must behave, records *what was done and why*, or researches what the
-field does. If one of them says "next", that sentence is history — the plan's §3 is the answer.
+[MASTER-PLAN.md](../MASTER-PLAN.md) is the **only working plan**. It reconciles the live
+Rust browser (`rust/`), all open GitHub issues, known defects, workspace hygiene, and active
+design specs onto one document; it schedules work, orders the milestones and names their
+exits. Nothing in this folder is a queue: a document here either specifies *how* something
+must behave, records *what was done and why*, or researches what the field does. If one of
+them says "next", that sentence is history — [MASTER-PLAN.md](../MASTER-PLAN.md) §3 is the
+answer.
 
 Files are dated where the date matters. Where a file's own header says it was superseded, believe
 the header.
@@ -20,6 +23,7 @@ the header.
 | [agent-mode-ux.md](agent-mode-ux.md) | The agent column and approval surface. |
 | [mcp-events-integration.md](mcp-events-integration.md) | MCE-01…06: assigned-agent messages and explicit handoffs. |
 | [basic-browser-validation.md](basic-browser-validation.md) | The 75 required cases behind the gate ledger. |
+| [rune-cef-osr.md](rune-cef-osr.md) | R10: Rune as the only shell, CEF windowless rendering, and the removal of CDP from the product path (OSR-1…10, M0–M6). |
 
 ## Contracts and specs still binding on behavior
 

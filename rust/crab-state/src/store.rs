@@ -1024,9 +1024,17 @@ mod quarantine_tests {
     use super::*;
     use std::fs;
 
+    fn test_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "crab-quarantine-{label}-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
     #[test]
     fn a_corrupt_primary_is_preserved_and_the_next_load_starts_fresh() {
-        let root = std::env::temp_dir().join(format!("crab-quarantine-{}", std::process::id()));
+        let root = test_dir("corrupt");
         fs::create_dir_all(&root).unwrap();
         let store_path = root.join("workspace-v7.json");
         fs::write(&store_path, "{\"document\": {\"broken\": tru").unwrap();
@@ -1045,8 +1053,7 @@ mod quarantine_tests {
 
     #[test]
     fn a_missing_primary_has_nothing_to_quarantine() {
-        let root =
-            std::env::temp_dir().join(format!("crab-quarantine-none-{}", std::process::id()));
+        let root = test_dir("none");
         fs::create_dir_all(&root).unwrap();
         let store_path = root.join("workspace-v7.json");
         let mut store = WorkspaceFileStore::acquire(&store_path).unwrap();
@@ -1057,8 +1064,7 @@ mod quarantine_tests {
 
     #[test]
     fn an_unsafe_path_is_never_quarantined() {
-        let root =
-            std::env::temp_dir().join(format!("crab-quarantine-link-{}", std::process::id()));
+        let root = test_dir("link");
         fs::create_dir_all(&root).unwrap();
         let store_path = root.join("workspace-v7.json");
         let target = root.join("elsewhere.json");

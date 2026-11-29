@@ -1,4 +1,4 @@
-//! Checked descriptor surface mirrored from Swift `ToolCatalog.all`.
+//! Checked Swift descriptor surface plus the Rust desktop-only bookmark extension.
 
 use crab_protocol::tool::ToolDescriptor;
 use serde::Deserialize;
@@ -23,12 +23,12 @@ fn all() -> &'static [ToolDescriptor] {
             fixture.tools.len(),
             "ToolCatalog fixture count"
         );
-        assert_eq!(fixture.count, 69, "ToolCatalog all-tool contract");
+        assert_eq!(fixture.count, 70, "ToolCatalog all-tool contract");
         fixture.tools
     })
 }
 
-/// The complete source-ordered Swift catalogue, including tools not implemented by this backend.
+/// The source-ordered catalog, including tools not implemented by every backend.
 pub fn descriptors() -> Vec<ToolDescriptor> {
     all().to_vec()
 }

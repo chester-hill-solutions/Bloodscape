@@ -33,7 +33,7 @@ fn temp_path(label: &str) -> PathBuf {
 fn complete_swift_policy_table_is_implemented() {
     let expected = fixture("capability fixture");
     let object = expected.as_object().unwrap();
-    assert_eq!(object.len(), 69);
+    assert_eq!(object.len(), 70);
     for (tool, capability) in object {
         let actual = PolicyEngine::capability_for_tool(tool).expect(tool);
         let wire = serde_json::to_value(actual).unwrap();

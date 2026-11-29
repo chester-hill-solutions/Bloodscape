@@ -22,17 +22,17 @@ Chat is *later* and optional: an in-app composer only makes sense once a model b
 current "Codex" column is a placeholder; it should read as a session surface, not as a chat app that
 silently does nothing.
 
-## What exists today
+## What exists today (reconciled 2026-11-23)
 
 | Piece | State |
 |---|---|
 | Grant and capability check | explicit at launch (`--agent-read`, `--agent-journey`, `--agent-interaction`); `PolicyEngine` denies anything outside the grant |
 | Tab authority | connection-owned tabs only; foreign profile/space/tab refused |
-| Page interaction | click, fill, press_key, select_option, scroll, handles, DOM outline |
+| Page interaction | 20 executable tools in `crabscape` (6 sidebar reads + `capabilities`, tab open/navigate/wait, page text, DOM outline, handles, click, fill, scroll, scroll_into_view, screenshot, select_option, press_key) |
 | Audit | per call: tool, target ids, outcome, argument digest; values never logged |
-| UI | connection count in the chat header; empty thread; draft composer is disabled |
-| Approvals | none in the app; `ask_user` / `request_permission` / L3 confirmation are catalogue-only and are refused by the endpoint |
-| Pause / stop | only by quitting the app |
+| UI | connection count, Pause/Resume, End session, live 20-row content-free activity feed; draft composer and `Send` remain disabled until a model backend exists |
+| Approvals | built (`crab-app/src/approvals.rs` + `crab-agent/src/endpoint.rs`): 120 s approval queue with Allow once / Allow for session / Deny + static 23-host sensitive-site gate (native UI pixel/AX capture still open); `ask_user` / `request_permission` remain catalogue-only |
+| Pause / stop | Pause/Resume stops and republishes the endpoint without quitting; End session revokes launch authority |
 
 ## The surfaces
 

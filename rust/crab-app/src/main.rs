@@ -25,10 +25,12 @@ mod ui;
 use lifecycle::CloseFlow;
 
 use crab_browser_core::BrowserCore;
-use crab_cef::runtime::{BrowserId, CefPaths, CefRuntime, PendingPageDialog, ProfileId, Rect};
+use crab_cef::runtime::{
+    BrowserId, CefPaths, CefRuntime, HostWindowId, PendingPageDialog, ProfileId, Rect,
+};
 use crab_state::{
     Bookmarks, BookmarksFileStore, Downloads, DownloadsFileStore, EngineProfileID, History,
-    HistoryFileStore, PaneID, SidebarItemID, SpaceID, WindowID, WorkspaceDocument,
+    HistoryFileStore, PaneID, Settings, SidebarItemID, SpaceID, WindowID, WorkspaceDocument,
 };
 use rune::tok::type_;
 use rune::{
@@ -68,6 +70,27 @@ impl AddressValidationError {
     }
 }
 
+fn resolve_address_with_template(
+    input: &str,
+    search_template: &str,
+) -> Option<crab_state::ResolvedAddress> {
+    let mut resolved = crab_state::resolve_address(input)?;
+    if resolved.kind == crab_state::AddressKind::Search {
+        let query = input.trim();
+        let mut encoded = String::with_capacity(query.len());
+        for byte in query.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(byte as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+        resolved.url = search_template.replace("%s", &encoded);
+    }
+    Some(resolved)
+}
+
 /// Everything the shell owns for exactly one window.
 ///
 /// Two layers live in this process. The window layer is what changes when a
@@ -79,8 +102,11 @@ impl AddressValidationError {
 ///
 /// Rune starts a separate state value per window, so a second window needs a
 /// second `WindowUI` and a shared app half; this type is the unit that makes
-/// that possible without re-reading a thousand call sites.
+/// that possible while [`AppState`] remains shared across Rune's window states.
 struct WindowUI {
+    host_window: HostWindowId,
+    attached: Attachment,
+    allow_close: bool,
     /// The document window and space this shell window is showing.
     window: WindowID,
     space: SpaceID,
@@ -137,18 +163,30 @@ struct WindowUI {
     spaces: spaces::SpacesUi,
     omnibox: omnibox::OmniboxState,
     find: find_ui::FindState,
+    approvals: Vec<crab_agent::endpoint::ApprovalRequest>,
+    pending_response_profiles: std::collections::BTreeSet<String>,
     native_flows: native_flows::NativeFlows,
     auth_flows: auth_flows::AuthFlows,
     library: library::LibraryState,
     settings: settings::SettingsState,
     components: components::ComponentsState,
+    profile_switcher: profiles::Switcher,
 }
 
 impl WindowUI {
-    fn new(window: WindowID, space: SpaceID, url: &str) -> Self {
+    fn new(
+        window: WindowID,
+        space: SpaceID,
+        url: &str,
+        host_window: HostWindowId,
+        attached: Attachment,
+    ) -> Self {
         let mut address = TextEdit::default();
         address.replace_text(url.to_owned());
         Self {
+            host_window,
+            attached,
+            allow_close: false,
             window,
             space,
             browsers: BTreeMap::new(),
@@ -191,31 +229,28 @@ impl WindowUI {
             spaces: spaces::SpacesUi::default(),
             omnibox: omnibox::OmniboxState::default(),
             find: find_ui::FindState::default(),
+            approvals: Vec::new(),
+            pending_response_profiles: Default::default(),
             native_flows: native_flows::NativeFlows::default(),
             auth_flows: auth_flows::AuthFlows::default(),
             library: library::LibraryState::default(),
             settings: settings::SettingsState::default(),
             components: components::ComponentsState::default(),
+            profile_switcher: profiles::Switcher::default(),
         }
     }
 }
 
-/// The app half of the shell, plus the one window this state value belongs to.
-///
-/// The split is in the field paths, not just the type: a window-level field is
-/// `state.ui.address`, an app-level one `state.document`. That keeps the two
-/// layers honest at every call site, and keeps Rust's field-level borrows —
-/// `&state.ui.browsers` and `&mut state.ui.observed_titles` are still disjoint
-/// places, so a poll does not have to clone the map it is iterating.
-struct State {
+/// State shared by every Rune window.
+struct AppState {
     document: WorkspaceDocument,
     persistence: Option<persistence::Persistence>,
+    settings: Settings,
     agent: Option<crab_agent::endpoint::ReadEndpoint>,
     agent_clients: usize,
     agent_activity: Vec<crab_agent::endpoint::AgentActivity>,
     agent_support: Option<PathBuf>,
     agent_mode: Option<config::AgentMode>,
-    approvals: Vec<crab_agent::endpoint::ApprovalRequest>,
     journey: agent::JourneyState,
     profile_ui: profiles::ProfileUi,
     /// The person's visit log, with per-profile attribution. A tab records one
@@ -223,17 +258,22 @@ struct State {
     history: History,
     bookmarks: Bookmarks,
     downloads: Downloads,
-    /// The window this state value shows. App-level and window-level fields are
-    /// one type here; W2 gives each window its own `WindowUI`.
-    ui: WindowUI,
     next_id: u64,
-    engine: Engine,
-    attached: Attachment,
+    next_host_window_id: u64,
+    open_windows: usize,
+    restored_windows_opened: bool,
     initial_url: String,
     /// `--core-journey`: run the shared journey once, print the receipt, close.
     core_journey: bool,
     journey_done: bool,
     shutdown: bool,
+}
+
+/// One Rune window's view of the shared app and its native resources.
+struct State {
+    app: Rc<RefCell<AppState>>,
+    engine: Engine,
+    ui: WindowUI,
 }
 
 impl State {
@@ -251,35 +291,57 @@ impl State {
             "Tab 1",
             Some(url.clone()),
         );
-        Self {
+        let app = AppState {
             document,
             persistence: None,
+            settings: Settings::default(),
             agent: None,
             agent_clients: 0,
             agent_activity: Vec::new(),
             agent_support: None,
             agent_mode: None,
-            approvals: Vec::new(),
             journey: agent::JourneyState::default(),
             profile_ui: profiles::ProfileUi::default(),
             history: History::default(),
             bookmarks: Bookmarks::default(),
             downloads: Downloads::default(),
-            ui: WindowUI::new(window, space, &url),
             next_id: 6,
-            engine,
-            attached,
-            initial_url: url,
+            next_host_window_id: 1,
+            open_windows: 1,
+            restored_windows_opened: false,
+            initial_url: url.clone(),
             core_journey: false,
             journey_done: false,
             shutdown: false,
+        };
+        Self {
+            app: Rc::new(RefCell::new(app)),
+            engine,
+            ui: WindowUI::new(window, space, &url, HostWindowId::PRIMARY, attached),
         }
     }
 
     fn active_id(&self) -> Option<SidebarItemID> {
-        self.document
+        self.app
+            .borrow()
+            .document
             .active_item(&self.ui.window)
             .map(|item| item.id.clone())
+    }
+
+    fn sibling_window(
+        &self,
+        window: WindowID,
+        space: SpaceID,
+        url: String,
+        host_window: HostWindowId,
+        attached: Attachment,
+    ) -> Self {
+        Self {
+            app: self.app.clone(),
+            engine: self.engine.clone(),
+            ui: WindowUI::new(window, space, &url, host_window, attached),
+        }
     }
 
     fn active_browser(&self) -> Option<BrowserId> {
@@ -288,12 +350,14 @@ impl State {
     }
 
     fn sync_browsers(&mut self) -> bool {
-        if !matches!(*self.attached.borrow(), AttachmentState::Ready)
+        if !matches!(*self.ui.attached.borrow(), AttachmentState::Ready)
             || self.ui.close_flow.window_closing()
         {
             return false;
         }
         let tabs = self
+            .app
+            .borrow()
             .document
             .tabs(&self.ui.window, &self.ui.space)
             .unwrap_or_default();
@@ -334,7 +398,9 @@ impl State {
                 }
                 *id
             } else {
-                match runtime.create_browser_in_profile(
+                let default_zoom = self.app.borrow().settings.default_zoom;
+                match runtime.create_browser_in_window(
+                    self.ui.host_window,
                     &profile,
                     self.ui.viewport,
                     tab.url.as_deref().unwrap_or("about:blank"),
@@ -345,11 +411,16 @@ impl State {
                             tab.id.as_str(),
                             profile.id.as_str()
                         );
+                        if let Err(error) = runtime.set_zoom_factor(id, default_zoom) {
+                            self.ui.notice = error.to_string();
+                        }
                         self.ui.browsers.insert(tab.id.clone(), id);
                         if tab.is_active && chrome_owns_focus(self) {
                             let _ = runtime.focus(id, false);
                         }
-                        self.ui.notice.clear();
+                        if self.ui.notice.is_empty() || self.ui.notice == "Opening profile…" {
+                            self.ui.notice.clear();
+                        }
                         changed = true;
                         id
                     }
@@ -407,22 +478,31 @@ fn record_settled_visit(state: &mut State, url: &str) {
     {
         return;
     }
-    let workspace = state.document.workspace();
-    let Some((_, space_id)) = workspace.item_location(&item) else {
-        return;
+    let profile_id = {
+        let app = state.app.borrow();
+        let workspace = app.document.workspace();
+        let Some((_, space_id)) = workspace.item_location(&item) else {
+            return;
+        };
+        let Some(space) = workspace
+            .window(&state.ui.window)
+            .and_then(|window| window.space(space_id))
+        else {
+            return;
+        };
+        space.profile_id.clone()
     };
-    let Some(space) = workspace
-        .window(&state.ui.window)
-        .and_then(|window| window.space(space_id))
-    else {
-        return;
-    };
-    let profile_id = space.profile_id.clone();
-    let Some(profile) = workspace
-        .profiles
-        .iter()
-        .filter_map(|value| crab_state::Profile::from_value(value).ok())
-        .find(|profile| profile.id == profile_id)
+    let Some(profile) = state
+        .app
+        .borrow()
+        .document
+        .profiles()
+        .ok()
+        .and_then(|profiles| {
+            profiles
+                .into_iter()
+                .find(|profile| profile.id == profile_id)
+        })
     else {
         return;
     };
@@ -436,6 +516,8 @@ fn record_settled_visit(state: &mut State, url: &str) {
         .cloned()
         .unwrap_or_default();
     if state
+        .app
+        .borrow_mut()
         .history
         .record(url, &title, Some(&profile_id), seconds_since_2001())
     {
@@ -451,6 +533,8 @@ fn toggle_bookmark(state: &mut State) {
         return;
     };
     let Some(url) = state
+        .app
+        .borrow()
         .document
         .current_url(&state.ui.window)
         .map(str::to_owned)
@@ -462,16 +546,20 @@ fn toggle_bookmark(state: &mut State) {
         state.ui.notice = "This page cannot be bookmarked.".into();
         return;
     }
-    if state.bookmarks.contains(&url) {
-        state.bookmarks.remove_url(&url);
+    let already_bookmarked = state.app.borrow().bookmarks.contains(&url);
+    if already_bookmarked {
+        state.app.borrow_mut().bookmarks.remove_url(&url);
         state.ui.notice = "Bookmark removed".into();
         return;
     }
-    let workspace = state.document.workspace();
-    let profile_id = workspace
-        .item_location(&item)
-        .and_then(|(_, space)| workspace.window(&state.ui.window)?.space(space))
-        .map(|space| space.profile_id.clone());
+    let profile_id = {
+        let app = state.app.borrow();
+        let workspace = app.document.workspace();
+        workspace
+            .item_location(&item)
+            .and_then(|(_, space)| workspace.window(&state.ui.window)?.space(space))
+            .map(|space| space.profile_id.clone())
+    };
     let Some(profile_id) = profile_id else {
         state.ui.notice = "This page cannot be bookmarked.".into();
         return;
@@ -483,6 +571,8 @@ fn toggle_bookmark(state: &mut State) {
         .cloned()
         .unwrap_or_default();
     if state
+        .app
+        .borrow_mut()
         .bookmarks
         .add(&url, &title, Some(&profile_id), seconds_since_2001())
     {
@@ -536,20 +626,23 @@ fn resolve_tab_title(
 
 fn display_tab_title(state: &State, item: &SidebarItemID, fallback: &str) -> String {
     let custom = state
+        .app
+        .borrow()
         .document
         .workspace()
         .window(&state.ui.window)
         .and_then(|window| window.space(&state.ui.space))
         .and_then(|space| space.item(item))
         .and_then(|item| item.custom_title.as_deref())
-        .filter(|title| !title.trim().is_empty());
+        .filter(|title| !title.trim().is_empty())
+        .map(str::to_owned);
     let observed = state
         .ui
         .observed_titles
         .get(item)
         .map(String::as_str)
         .filter(|title| !title.trim().is_empty());
-    resolve_tab_title(custom, observed, fallback)
+    resolve_tab_title(custom.as_deref(), observed, fallback)
 }
 
 fn clear_address_validation_error(state: &mut State) {
@@ -561,21 +654,33 @@ fn clear_address_validation_error(state: &mut State) {
 }
 
 fn window_has_tabs(state: &State) -> bool {
-    state
-        .document
+    window_tab_count(state) > 0
+}
+
+fn window_tab_count(state: &State) -> usize {
+    let app = state.app.borrow();
+    app.document
         .workspace()
         .window(&state.ui.window)
-        .is_some_and(|window| {
-            window.spaces.iter().any(|space| {
-                state
-                    .document
-                    .tabs(&state.ui.window, &space.id)
-                    .is_some_and(|tabs| !tabs.is_empty())
-            })
+        .map(|window| {
+            window
+                .spaces
+                .iter()
+                .map(|space| {
+                    app.document
+                        .tabs(&state.ui.window, &space.id)
+                        .map_or(0, |tabs| tabs.len())
+                })
+                .sum()
         })
+        .unwrap_or_default()
 }
 
 fn request_close(state: &mut State, tx: &mut Tx) {
+    let is_last_window = state.app.borrow().open_windows <= 1;
+    if is_last_window {
+        state.app.borrow_mut().shutdown = true;
+    }
     tab_menu::settle(state, tx);
     omnibox::dismiss(state, tx);
     auth_flows::cancel_review(state, tx);
@@ -585,6 +690,18 @@ fn request_close(state: &mut State, tx: &mut Tx) {
     request_close_confirmed(state, tx);
 }
 
+fn request_app_quit(state: &mut State, tx: &mut Tx) {
+    state.app.borrow_mut().shutdown = true;
+    request_close(state, tx);
+}
+
+fn note_window_close(app: &mut AppState, outcome: crab_state::CloseWindowOutcome) -> bool {
+    if outcome == crab_state::CloseWindowOutcome::LastWindow {
+        app.shutdown = true;
+    }
+    app.shutdown
+}
+
 fn request_close_confirmed(state: &mut State, tx: &mut Tx) {
     if !state.ui.close_flow.window_closing() {
         if !persistence::flush(state) {
@@ -592,23 +709,24 @@ fn request_close_confirmed(state: &mut State, tx: &mut Tx) {
             return;
         }
         let active = state.active_id();
-        let mut items = state
-            .document
-            .workspace()
-            .window(&state.ui.window)
-            .map(|window| {
-                window
-                    .spaces
-                    .iter()
-                    .flat_map(|space| {
-                        state
-                            .document
-                            .tabs(&state.ui.window, &space.id)
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let mut items = {
+            let app = state.app.borrow();
+            app.document
+                .workspace()
+                .window(&state.ui.window)
+                .map(|window| {
+                    window
+                        .spaces
+                        .iter()
+                        .flat_map(|space| {
+                            app.document
+                                .tabs(&state.ui.window, &space.id)
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
         // The whole window closes, including concealed profile spaces.
         items.sort_by_key(|tab| Some(&tab.id) != active.as_ref());
         state
@@ -622,8 +740,13 @@ fn request_close_confirmed(state: &mut State, tx: &mut Tx) {
 }
 
 fn native_close(state: &mut State, tx: &mut Tx) {
-    if state.shutdown {
+    if state.ui.allow_close {
+        state.ui.allow_close = false;
         return;
+    }
+    let is_last_window = state.app.borrow().open_windows <= 1;
+    if is_last_window {
+        state.app.borrow_mut().shutdown = true;
     }
     request_close(state, tx);
     // Rune hides ordinary windows before on_close. Keep this retained host
@@ -633,25 +756,152 @@ fn native_close(state: &mut State, tx: &mut Tx) {
     }
 }
 
+fn detach_window_parent(state: &mut State) -> bool {
+    if !matches!(*state.ui.attached.borrow(), AttachmentState::Ready) {
+        return true;
+    }
+    let result = state
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .map(|runtime| runtime.detach_parent_for(state.ui.host_window))
+        .ok_or_else(|| "CEF runtime is not available".to_owned())
+        .and_then(|result| result.map_err(|error| error.to_string()));
+    if let Err(error) = result {
+        eprintln!(
+            "RUST_BROWSER_DETACH_FAILED host={} error={error}",
+            state.ui.host_window.0
+        );
+        state.ui.notice = error;
+        return false;
+    }
+    *state.ui.attached.borrow_mut() = AttachmentState::Pending;
+    true
+}
+
+fn attach_window_parent(state: &mut State) -> bool {
+    if matches!(*state.ui.attached.borrow(), AttachmentState::Ready) {
+        return true;
+    }
+    let Some(window) = state.ui.shell.borrow().as_ref().cloned() else {
+        return false;
+    };
+    let result = window
+        .with_raw_handle(|handle| {
+            let raw_window_handle::RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                return Err("expected an AppKit Rune window".to_owned());
+            };
+            let mut slot = state.engine.borrow_mut();
+            let Some(runtime) = slot.as_mut() else {
+                return Err("CEF runtime is not available".to_owned());
+            };
+            // The retained Rune host remains alive while keep_running hides it.
+            unsafe { runtime.attach_parent_for(state.ui.host_window, handle.ns_view) }
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
+    match result {
+        Ok(()) => {
+            *state.ui.attached.borrow_mut() = AttachmentState::Ready;
+            true
+        }
+        Err(error) => {
+            state.ui.notice = error;
+            false
+        }
+    }
+}
+
+fn drain_primary_agent_browsers(state: &mut State) -> bool {
+    if state.ui.host_window != HostWindowId::PRIMARY {
+        return true;
+    }
+    let tracked = state.app.borrow().journey.background_browsers.clone();
+    if tracked.is_empty() {
+        return true;
+    }
+    let (closed, close_requested) = {
+        let mut slot = state.engine.borrow_mut();
+        let Some(runtime) = slot.as_mut() else {
+            return false;
+        };
+        let mut closed = Vec::new();
+        let mut close_requested = Vec::new();
+        for (browser, already_requested) in tracked {
+            match runtime.browser_state(browser) {
+                Ok(snapshot) if snapshot.closed => closed.push(browser),
+                Err(_) => closed.push(browser),
+                Ok(_) => {
+                    if !already_requested && runtime.close(browser).is_ok() {
+                        close_requested.push(browser);
+                    }
+                }
+            }
+        }
+        (closed, close_requested)
+    };
+    {
+        let mut app = state.app.borrow_mut();
+        for browser in &closed {
+            app.journey.background_browsers.remove(browser);
+        }
+        for browser in close_requested {
+            app.journey.background_browsers.insert(browser, true);
+        }
+    }
+    let completed_items = state
+        .ui
+        .browsers
+        .iter()
+        .filter_map(|(item, browser)| closed.contains(browser).then(|| item.clone()))
+        .collect::<Vec<_>>();
+    for item in completed_items {
+        commit_closed_tab(state, &item);
+    }
+    state.app.borrow().journey.background_browsers.is_empty()
+}
+
 fn commit_closed_tab(state: &mut State, item: &SidebarItemID) {
     let active_closed = state.active_id().as_ref() == Some(item);
-    state.ui.browsers.remove(item);
+    if let Some(browser) = state.ui.browsers.remove(item) {
+        state
+            .app
+            .borrow_mut()
+            .journey
+            .background_browsers
+            .remove(&browser);
+    }
     state.ui.observed_titles.remove(item);
     state.ui.recorded_visits.remove(item);
     state.ui.close_flow.closed(item);
-    if let Some((window, space)) = state
-        .document
-        .workspace()
-        .item_location(item)
-        .map(|(window, space)| (window.clone(), space.clone()))
-    {
-        if let Err(error) = state.document.close_tab(&window, &space, item, false, 0.0) {
+    let location = {
+        let app = state.app.borrow();
+        app.document
+            .workspace()
+            .item_location(item)
+            .map(|(window, space)| (window.clone(), space.clone()))
+    };
+    if let Some((window, space)) = location {
+        let closed = state.app.borrow_mut().document.close_tab(
+            &window,
+            &space,
+            item,
+            true,
+            seconds_since_2001(),
+        );
+        if let Err(error) = closed {
             state.ui.notice = error.to_string();
         }
+    }
+    if !state.ui.close_flow.window_closing() {
+        persistence::flush(state);
     }
     // The close queue can move to a peer while navigation is disabled. Keep
     // its address truthful without replacing an in-progress address draft.
     let current = state
+        .app
+        .borrow_mut()
         .document
         .current_url(&state.ui.window)
         .unwrap_or("about:blank")
@@ -726,18 +976,23 @@ fn select_tab(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
     }
     tab_menu::settle(state, tx);
     omnibox::dismiss(state, tx);
-    match state
-        .document
-        .select_item(&state.ui.window, &state.ui.space, &item)
-    {
+    let selected =
+        state
+            .app
+            .borrow_mut()
+            .document
+            .select_item(&state.ui.window, &state.ui.space, &item);
+    match selected {
         Ok(_) => {
             clear_address_validation_error(state);
-            state.ui.address.replace_text(
-                state
-                    .document
-                    .current_url(&state.ui.window)
-                    .unwrap_or("about:blank"),
-            );
+            let current_url = state
+                .app
+                .borrow()
+                .document
+                .current_url(&state.ui.window)
+                .unwrap_or("about:blank")
+                .to_owned();
+            state.ui.address.replace_text(current_url);
             state.ui.address.focused = false;
             state.ui.draft.focused = false;
             state.ui.chrome_focused = false;
@@ -761,15 +1016,21 @@ fn new_tab(state: &mut State, tx: &mut Tx) {
     if state.ui.close_flow.window_closing() {
         return;
     }
-    if state.next_id > 999_999_999_997 {
+    if state.app.borrow_mut().next_id > 999_999_999_997 {
         state.ui.notice = "Workspace ID sequence is exhausted".into();
         return;
     }
-    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    match state.document.open_tab(
+    let item = SidebarItemID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let pane = PaneID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let opened = state.app.borrow_mut().document.open_tab(
         &state.ui.window,
         &state.ui.space,
         pane,
@@ -777,7 +1038,8 @@ fn new_tab(state: &mut State, tx: &mut Tx) {
         None,
         Some("about:blank".into()),
         true,
-    ) {
+    );
+    match opened {
         Ok(()) => {
             select_tab(state, item, tx);
             focus_location(state, tx);
@@ -797,6 +1059,8 @@ fn split_active_pane_along(state: &mut State, tx: &mut Tx, axis: crab_state::Pan
         return;
     }
     let Some(source) = state
+        .app
+        .borrow_mut()
         .document
         .workspace()
         .window(&state.ui.window)
@@ -807,15 +1071,21 @@ fn split_active_pane_along(state: &mut State, tx: &mut Tx, axis: crab_state::Pan
         state.ui.notice = "There is no pane to split".into();
         return;
     };
-    if state.next_id > 999_999_999_997 {
+    if state.app.borrow_mut().next_id > 999_999_999_997 {
         state.ui.notice = "Workspace ID sequence is exhausted".into();
         return;
     }
-    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    match state.document.split_pane(
+    let item = SidebarItemID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let pane = PaneID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let split = state.app.borrow_mut().document.split_pane(
         &state.ui.window,
         &state.ui.space,
         &source,
@@ -825,7 +1095,8 @@ fn split_active_pane_along(state: &mut State, tx: &mut Tx, axis: crab_state::Pan
         Some("about:blank".into()),
         axis,
         false,
-    ) {
+    );
+    match split {
         Ok(()) => {
             select_tab(state, item, tx);
             focus_location(state, tx);
@@ -860,6 +1131,8 @@ fn drop_target(
     point: (f32, f32),
 ) -> Option<(SidebarItemID, crab_state::PaneDropPosition)> {
     let layout = state
+        .app
+        .borrow_mut()
         .document
         .workspace()
         .window(&state.ui.window)
@@ -874,6 +1147,8 @@ fn drop_target(
             continue;
         }
         let pane = state
+            .app
+            .borrow_mut()
             .document
             .workspace()
             .window(&state.ui.window)
@@ -922,10 +1197,13 @@ fn move_tab_sideways(state: &mut State, tx: &mut Tx, delta: isize) {
     let Some(item) = state.active_id() else {
         return;
     };
-    match state
-        .document
-        .move_pane_by(&state.ui.window, &state.ui.space, &item, delta)
-    {
+    let moved = state.app.borrow_mut().document.move_pane_by(
+        &state.ui.window,
+        &state.ui.space,
+        &item,
+        delta,
+    );
+    match moved {
         Ok(()) => {
             state.sync_browsers();
             tx.wake_after(Duration::from_millis(1));
@@ -939,10 +1217,12 @@ fn equalize_panes(state: &mut State, tx: &mut Tx) {
     if auth_flows::review_open(state) || state.ui.close_flow.window_closing() {
         return;
     }
-    match state
+    let equalized = state
+        .app
+        .borrow_mut()
         .document
-        .equalize_panes(&state.ui.window, &state.ui.space)
-    {
+        .equalize_panes(&state.ui.window, &state.ui.space);
+    match equalized {
         Ok(()) => {
             state.sync_browsers();
             tx.wake_after(Duration::from_millis(1));
@@ -957,6 +1237,8 @@ fn rotate_panes(state: &mut State, tx: &mut Tx) {
         return;
     }
     let Some(pane) = state
+        .app
+        .borrow_mut()
         .document
         .workspace()
         .window(&state.ui.window)
@@ -967,10 +1249,12 @@ fn rotate_panes(state: &mut State, tx: &mut Tx) {
         state.ui.notice = "There is no pane to rotate".into();
         return;
     };
-    match state
-        .document
-        .toggle_pane_orientation(&state.ui.window, &state.ui.space, &pane)
-    {
+    let toggled = state.app.borrow_mut().document.toggle_pane_orientation(
+        &state.ui.window,
+        &state.ui.space,
+        &pane,
+    );
+    match toggled {
         Ok(()) => {
             state.sync_browsers();
             tx.wake_after(std::time::Duration::from_millis(1));
@@ -984,6 +1268,14 @@ fn close_tab(state: &mut State, tx: &mut Tx) {
         return;
     };
     close_tab_item(state, item, tx);
+}
+
+fn close_active_tab_shortcut(state: &mut State, tx: &mut Tx) {
+    if window_tab_count(state) <= 1 {
+        request_close(state, tx);
+    } else {
+        close_tab(state, tx);
+    }
 }
 
 fn close_tab_confirmed(state: &mut State, item: &SidebarItemID, tx: &mut Tx) {
@@ -1007,12 +1299,153 @@ fn close_tab_confirmed(state: &mut State, item: &SidebarItemID, tx: &mut Tx) {
     tx.wake_after(Duration::from_millis(1));
 }
 
-fn submitted_url(input: &str) -> Result<String, AddressValidationError> {
+fn restore_last_closed_tab(state: &mut State, tx: &mut Tx) {
+    if auth_flows::review_open(state) || state.ui.close_flow.window_closing() {
+        return;
+    }
+    let destination = {
+        let app = state.app.borrow();
+        let archive = match app.document.to_value() {
+            Ok(value) => value,
+            Err(error) => {
+                state.ui.notice = error.to_string();
+                return;
+            }
+        };
+        let Some(entry) = archive
+            .get("document")
+            .and_then(|document| document.get("archive"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|archive| archive.last())
+        else {
+            state.ui.notice = "No recently closed tabs.".into();
+            return;
+        };
+        let Some(profile_id) = entry
+            .get("profileID")
+            .and_then(|profile| profile.get("rawValue"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            state.ui.notice = "The closed tab's profile attribution is invalid.".into();
+            return;
+        };
+        let workspace = app.document.workspace();
+        let origin = entry
+            .get("windowID")
+            .and_then(|id| id.get("rawValue"))
+            .and_then(serde_json::Value::as_str)
+            .zip(
+                entry
+                    .get("spaceID")
+                    .and_then(|id| id.get("rawValue"))
+                    .and_then(serde_json::Value::as_str),
+            )
+            .and_then(|(window_id, space_id)| {
+                let window = workspace
+                    .windows
+                    .iter()
+                    .find(|window| window.id.as_str() == window_id)?;
+                let space = window
+                    .spaces
+                    .iter()
+                    .find(|space| space.id.as_str() == space_id)?;
+                (space.profile_id.as_str() == profile_id)
+                    .then(|| (window.id.clone(), space.id.clone()))
+            });
+        let matches = workspace
+            .windows
+            .iter()
+            .flat_map(|window| {
+                window.spaces.iter().filter_map(move |space| {
+                    (space.profile_id.as_str() == profile_id)
+                        .then(|| (window.id.clone(), space.id.clone()))
+                })
+            })
+            .collect::<Vec<_>>();
+        let target = origin.or_else(|| {
+            matches
+                .iter()
+                .find(|(window, space)| window == &state.ui.window && space == &state.ui.space)
+                .or_else(|| {
+                    matches
+                        .iter()
+                        .find(|(window, _)| window == &state.ui.window)
+                })
+                .or_else(|| matches.first())
+                .cloned()
+        });
+        target.map(|(window, space)| {
+            let pane = entry
+                .get("paneID")
+                .and_then(|id| id.get("rawValue"))
+                .and_then(serde_json::Value::as_str)
+                .map(PaneID::new);
+            (window, space, pane)
+        })
+    };
+    let Some((window, space, archived_pane)) = destination else {
+        state.ui.notice = "The closed tab's profile is no longer available.".into();
+        return;
+    };
+    let restored = {
+        let mut app = state.app.borrow_mut();
+        let pane_id = match archived_pane.clone() {
+            Some(pane_id) => pane_id,
+            None => match fresh_document_id(&mut app) {
+                Ok(id) => PaneID::new(id),
+                Err(error) => {
+                    state.ui.notice = error;
+                    return;
+                }
+            },
+        };
+        let restored = app
+            .document
+            .restore_last_closed_tab(&window, &space, pane_id);
+        let restored = match restored {
+            Err(crab_state::StateError::DuplicateID) if archived_pane.is_some() => {
+                let pane_id = match fresh_document_id(&mut app) {
+                    Ok(id) => PaneID::new(id),
+                    Err(error) => {
+                        state.ui.notice = error;
+                        return;
+                    }
+                };
+                app.document
+                    .restore_last_closed_tab(&window, &space, pane_id)
+            }
+            result => result,
+        };
+        restored.and_then(|item| {
+            app.document.select_space(&window, &space)?;
+            Ok(item)
+        })
+    };
+    match restored {
+        Ok(item) => {
+            if window == state.ui.window {
+                state.ui.space = space;
+                select_tab(state, item, tx);
+            } else {
+                state.ui.notice = "Tab restored in its profile's window.".into();
+            }
+            persistence::flush(state);
+            tx.wake_after(Duration::from_millis(1));
+        }
+        Err(crab_state::StateError::EmptyArchive) => {
+            state.ui.notice = "No recently closed tabs.".into();
+        }
+        Err(error) => state.ui.notice = error.to_string(),
+    }
+}
+
+fn submitted_url(input: &str, search_template: &str) -> Result<String, AddressValidationError> {
     let input = input.trim();
     if input.is_empty() {
         return Err(AddressValidationError::Empty);
     }
-    let resolved = crab_state::resolve_address(input).ok_or(AddressValidationError::Invalid)?;
+    let resolved = resolve_address_with_template(input, search_template)
+        .ok_or(AddressValidationError::Invalid)?;
     let scheme = resolved.url.split(':').next().unwrap_or("");
     if matches!(scheme, "http" | "https" | "file") || resolved.url == "about:blank" {
         Ok(resolved.url)
@@ -1033,7 +1466,8 @@ fn navigate(state: &mut State, tx: &mut Tx) {
     if auth_flows::review_open(state) {
         return;
     }
-    let url = match submitted_url(&state.ui.address.text) {
+    let search_template = state.app.borrow().settings.search_template.clone();
+    let url = match submitted_url(&state.ui.address.text, &search_template) {
         Ok(url) => {
             clear_address_validation_error(state);
             url
@@ -1099,7 +1533,7 @@ fn focus_location(state: &mut State, tx: &mut Tx) {
 fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.ui.components.open {
         if event.is_command('q') {
-            request_close(state, tx);
+            request_app_quit(state, tx);
             return true;
         }
         if event.key == Key::Escape {
@@ -1113,7 +1547,7 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if auth_flows::review_open(state) {
         if event.is_command('q') {
-            request_close(state, tx);
+            request_app_quit(state, tx);
             return true;
         }
         return false;
@@ -1136,7 +1570,7 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if event.is_command('q') {
-        request_close(state, tx);
+        request_app_quit(state, tx);
         return true;
     }
     if state.ui.close_flow.window_closing() {
@@ -1165,12 +1599,24 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         focus_location(state, tx);
         return true;
     }
-    if event.is_command('t') {
+    if event.is_command('t') && event.mods.shift {
+        restore_last_closed_tab(state, tx);
+        return true;
+    }
+    if event.is_command('t') && !event.mods.shift {
         new_tab(state, tx);
         return true;
     }
-    if event.is_command('w') {
-        close_tab(state, tx);
+    if event.is_command('n') {
+        open_new_window(state);
+        return true;
+    }
+    if event.is_command('w') && event.mods.shift {
+        request_close(state, tx);
+        return true;
+    }
+    if event.is_command('w') && !event.mods.shift {
+        close_active_tab_shortcut(state, tx);
         return true;
     }
     if event.is_command('d') {
@@ -1184,6 +1630,8 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == Key::Escape && state.ui.address.focused {
         state.ui.address.replace_text(
             state
+                .app
+                .borrow_mut()
                 .document
                 .current_url(&state.ui.window)
                 .unwrap_or("about:blank"),
@@ -1202,50 +1650,108 @@ fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
-    if state.shutdown {
-        return false;
+fn handle_application_command(
+    state: &mut State,
+    command: crab_cef::macos_application::ApplicationCommand,
+    tx: &mut Tx,
+) {
+    use crab_cef::macos_application::ApplicationCommand;
+    match command {
+        ApplicationCommand::FocusLocation => focus_location(state, tx),
+        ApplicationCommand::FocusFind => {
+            if !native_flows::review_open(state) && !auth_flows::review_open(state) {
+                find_ui::open(state, tx);
+            }
+        }
+        ApplicationCommand::NewTab => new_tab(state, tx),
+        ApplicationCommand::CloseTab => close_active_tab_shortcut(state, tx),
+        ApplicationCommand::RestoreLastClosedTab => restore_last_closed_tab(state, tx),
+        ApplicationCommand::CloseWindow => request_close(state, tx),
+        ApplicationCommand::NewWindow => open_new_window(state),
+        ApplicationCommand::ToggleBookmark => toggle_bookmark(state),
+        ApplicationCommand::OpenLibrary => library::open(state, tx),
+        ApplicationCommand::Quit => request_app_quit(state, tx),
+        ApplicationCommand::ChangeProfile | ApplicationCommand::NewProfile => {
+            profiles::open_switcher(state, tx);
+        }
+        ApplicationCommand::Reload => {
+            if let (Some(id), Some(runtime)) =
+                (state.active_browser(), state.engine.borrow_mut().as_mut())
+            {
+                if let Err(error) = runtime.reload(id) {
+                    state.ui.notice = error.to_string();
+                }
+            }
+        }
     }
-    if state.core_journey && !state.journey_done {
-        core_journey(state, tx);
-    }
-    use crab_cef::macos_application::{ApplicationCommand, take_application_command};
+}
+
+fn poll_application_commands(state: &mut State, tx: &mut Tx) -> bool {
+    use crab_cef::macos_application::ApplicationCommand;
     let mut changed = false;
-    if crab_cef::macos_application::take_quit_request() {
-        request_close(state, tx);
-    }
-    while let Some(command) = take_application_command() {
+    while let Some(command) =
+        crab_cef::macos_application::take_application_command_for_window(state.ui.host_window)
+    {
         if state.ui.close_flow.window_closing() {
             continue;
         }
-        if auth_flows::review_open(state) && !matches!(command, ApplicationCommand::Quit) {
+        if auth_flows::review_open(state)
+            && !matches!(
+                command,
+                ApplicationCommand::Quit | ApplicationCommand::CloseWindow
+            )
+        {
             continue;
         }
-        match command {
-            ApplicationCommand::FocusLocation => focus_location(state, tx),
-            ApplicationCommand::FocusFind => {
-                if !native_flows::review_open(state) && !auth_flows::review_open(state) {
-                    find_ui::open(state, tx);
-                }
-            }
-            ApplicationCommand::NewTab => new_tab(state, tx),
-            ApplicationCommand::CloseTab => close_tab(state, tx),
-            ApplicationCommand::Quit => request_close(state, tx),
-            ApplicationCommand::ChangeProfile | ApplicationCommand::NewProfile => {
-                profiles::open_switcher(state, tx);
-            }
-            ApplicationCommand::Reload => {
-                if let (Some(id), Some(runtime)) =
-                    (state.active_browser(), state.engine.borrow_mut().as_mut())
-                {
-                    if let Err(error) = runtime.reload(id) {
-                        state.ui.notice = error.to_string();
-                    }
-                }
-            }
-        }
+        handle_application_command(state, command, tx);
         changed = true;
     }
+    changed
+}
+
+fn sync_selected_space(state: &mut State) -> bool {
+    let selected = state
+        .app
+        .borrow()
+        .document
+        .workspace()
+        .window(&state.ui.window)
+        .and_then(|window| window.active_space_id_for_selection())
+        .cloned();
+    let Some(selected) = selected.filter(|selected| selected != &state.ui.space) else {
+        return false;
+    };
+    state.ui.space = selected;
+    if !state.ui.address.focused {
+        let current = state
+            .app
+            .borrow()
+            .document
+            .current_url(&state.ui.window)
+            .unwrap_or("about:blank")
+            .to_owned();
+        clear_address_validation_error(state);
+        state.ui.address.replace_text(current);
+    }
+    true
+}
+
+fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
+    if state.app.borrow().shutdown && !state.ui.close_flow.window_closing() {
+        request_close(state, tx);
+    }
+    let run_core_journey = {
+        let app = state.app.borrow();
+        !app.shutdown && app.core_journey && !app.journey_done
+    };
+    if run_core_journey {
+        core_journey(state, tx);
+    }
+    let mut changed = sync_selected_space(state);
+    if crab_cef::macos_application::take_quit_request() {
+        request_app_quit(state, tx);
+    }
+    changed |= poll_application_commands(state, tx);
     if state.ui.draft.focused {
         state.ui.last_chrome_edit = dialogs::ReturnFocus::Draft;
     } else if state.ui.address.focused {
@@ -1324,21 +1830,78 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed |= native_flows::refresh(state, tx);
     changed |= tab_menu::poll(state, tx);
     if state.ui.close_flow.window_closing() && state.ui.close_flow.drained() {
+        if !drain_primary_agent_browsers(state) {
+            tx.wake_after(Duration::from_millis(50));
+            return changed;
+        }
+        if !state.ui.browsers.is_empty() {
+            tx.wake_after(Duration::from_millis(50));
+            return changed;
+        }
+        let shutdown = state.app.borrow().shutdown;
+        let mut parent_detached = false;
+        if !shutdown {
+            if !detach_window_parent(state) {
+                tx.wake_after(Duration::from_millis(50));
+                return changed;
+            }
+            parent_detached = true;
+            let outcome = state
+                .app
+                .borrow_mut()
+                .document
+                .close_window(&state.ui.window);
+            match outcome {
+                Ok(crab_state::CloseWindowOutcome::Closed) => {
+                    {
+                        let mut app = state.app.borrow_mut();
+                        app.open_windows = app.open_windows.saturating_sub(1);
+                    }
+                    let _ = persistence::flush(state);
+                    state.ui.allow_close = true;
+                    tx.close_window();
+                    return true;
+                }
+                Ok(crab_state::CloseWindowOutcome::LastWindow) => {
+                    note_window_close(
+                        &mut state.app.borrow_mut(),
+                        crab_state::CloseWindowOutcome::LastWindow,
+                    );
+                }
+                Err(error) => {
+                    state.ui.notice = error.to_string();
+                    return true;
+                }
+            }
+        }
+        let open_windows = state.app.borrow().open_windows;
+        if !parent_detached && !detach_window_parent(state) {
+            tx.wake_after(Duration::from_millis(50));
+            return changed;
+        }
+        if open_windows > 1 {
+            let mut app = state.app.borrow_mut();
+            app.open_windows = app.open_windows.saturating_sub(1);
+            drop(app);
+            state.ui.allow_close = true;
+            tx.close_window();
+            return true;
+        }
         agent::stop(state);
     }
     let mut slot = engine.borrow_mut();
     let Some(runtime) = slot.as_mut() else {
         return false;
     };
-    if state.ui.close_flow.window_closing() {
+    if state.app.borrow().shutdown && state.ui.close_flow.window_closing() {
         if !state.ui.close_flow.drained() {
             tx.wake_after(runtime.next_work_delay().min(Duration::from_millis(50)));
             return changed;
         }
         match runtime.try_shutdown() {
             Ok(true) => {
-                state.agent.take();
-                state.shutdown = true;
+                state.app.borrow_mut().agent.take();
+                state.app.borrow_mut().shutdown = true;
                 eprintln!("RUST_BROWSER_QUIT_AUDIT initialized=0 owned_browsers=0");
                 tx.quit();
             }
@@ -1360,6 +1923,8 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
             }
             if !snapshot.url.is_empty() {
                 changed |= state
+                    .app
+                    .borrow_mut()
                     .document
                     .update_tab_url(item, Some(snapshot.url.clone()))
                     .unwrap_or(false);
@@ -1418,6 +1983,8 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
         state.ui.chrome_focused = chrome_focused;
     }
     let url = state
+        .app
+        .borrow_mut()
         .document
         .current_url(&state.ui.window)
         .unwrap_or("about:blank")
@@ -1434,7 +2001,7 @@ fn poll(state: &mut State, _: f64, tx: &mut Tx) -> bool {
 }
 
 fn purge_unused_profile_caches(state: &State) {
-    let Ok(profiles) = state.document.profiles() else {
+    let Ok(profiles) = state.app.borrow().document.profiles() else {
         return;
     };
     let live = profiles
@@ -1460,13 +2027,13 @@ fn purge_unused_profile_caches(state: &State) {
 /// instead of opening one; everything after that is the same script the
 /// headless engine runs.
 fn core_journey(state: &mut State, tx: &mut Tx) {
-    if !matches!(*state.attached.borrow(), AttachmentState::Ready) {
+    if !matches!(*state.ui.attached.borrow(), AttachmentState::Ready) {
         return;
     }
     let Some(browser) = state.active_browser() else {
         return;
     };
-    state.journey_done = true;
+    state.app.borrow_mut().journey_done = true;
     let url = crab_browser_core::journey::fixture_url();
     let bounds = state.ui.viewport;
     let engine = state.engine.clone();
@@ -1495,11 +2062,14 @@ fn setup(state: &mut State, waker: rune::Waker) {
         runtime.set_waker(waker.clone());
     }
     state.ui.grab = Some(rune::ImageCache::new(waker).load(components::GRAB_PNG));
+    open_restored_windows(state);
 }
 
 /// The split with `split_id` for the active space, plus the fraction it holds now.
 fn pane_split(state: &State, split_id: &str) -> Option<(f64, crab_state::PaneSplitGeometry)> {
     let layout = state
+        .app
+        .borrow_mut()
         .document
         .workspace()
         .window(&state.ui.window)
@@ -1561,6 +2131,8 @@ fn sync_page_focus(state: &mut State) -> bool {
         return false;
     };
     if state
+        .app
+        .borrow_mut()
         .document
         .select_item(&state.ui.window, &state.ui.space, &item)
         .is_err()
@@ -1569,6 +2141,8 @@ fn sync_page_focus(state: &mut State) -> bool {
     }
     state.ui.address.replace_text(
         state
+            .app
+            .borrow_mut()
             .document
             .current_url(&state.ui.window)
             .unwrap_or("about:blank"),
@@ -1580,7 +2154,8 @@ fn sync_page_focus(state: &mut State) -> bool {
 
 /// The active space's panes and the tabs they show, in tree order.
 fn pane_items(state: &State) -> Vec<(PaneID, SidebarItemID)> {
-    let Some(space) = state
+    let app = state.app.borrow();
+    let Some(space) = app
         .document
         .workspace()
         .window(&state.ui.window)
@@ -1618,14 +2193,22 @@ fn context_visible(width: f32, context_width: f32, collapsed: bool, forced: bool
 /// A split pane's own header: its title, a way to focus it, and a close action.
 ///
 /// Only split layouts show this; a single pane keeps the top toolbar instead.
+fn pane_menu_title(state: &State, item: &SidebarItemID) -> String {
+    let tabs = {
+        let app = state.app.borrow();
+        app.document
+            .tabs(&state.ui.window, &state.ui.space)
+            .unwrap_or_default()
+    };
+    tabs.into_iter()
+        .find(|tab| &tab.id == item)
+        .map(|tab| display_tab_title(state, item, &tab.title))
+        .unwrap_or_else(|| "Tab".into())
+}
+
 fn pane_header(state: &State, item: &SidebarItemID, focused: bool) -> El {
     let p = harbour::palette();
-    let title = state
-        .document
-        .tabs(&state.ui.window, &state.ui.space)
-        .and_then(|tabs| tabs.into_iter().find(|tab| &tab.id == item))
-        .map(|tab| display_tab_title(state, item, &tab.title))
-        .unwrap_or_else(|| "Tab".into());
+    let title = pane_menu_title(state, item);
     let select = item.clone();
     let close = item.clone();
     let menu = item.clone();
@@ -1706,6 +2289,8 @@ fn pane_area(state: &State) -> El {
         };
     }
     let layout = state
+        .app
+        .borrow_mut()
         .document
         .workspace()
         .window(&state.ui.window)
@@ -1793,6 +2378,8 @@ fn pane_area(state: &State) -> El {
                                     return;
                                 };
                                 if state
+                                    .app
+                                    .borrow_mut()
                                     .document
                                     .resize_pane_split(
                                         &state.ui.window,
@@ -1822,7 +2409,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     // Menus and popovers mount here, above everything the window draws.
     let mut layer: Vec<El> = Vec::new();
     let p = harbour::palette();
-    let available = matches!(*state.attached.borrow(), AttachmentState::Ready)
+    let available = matches!(*state.ui.attached.borrow(), AttachmentState::Ready)
         && state.active_browser().is_some()
         && !state.ui.close_flow.window_closing()
         && !auth_flows::review_open(state);
@@ -1914,6 +2501,8 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         )
         .child(el().h(6.0));
     let tabs = state
+        .app
+        .borrow_mut()
         .document
         .tabs(&state.ui.window, &state.ui.space)
         .unwrap_or_default();
@@ -2086,13 +2675,15 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                                         if source == target {
                                             return;
                                         }
-                                        match state.document.move_pane_beside(
-                                            &state.ui.window,
-                                            &state.ui.space,
-                                            &source,
-                                            &target,
-                                            position,
-                                        ) {
+                                        let moved =
+                                            state.app.borrow_mut().document.move_pane_beside(
+                                                &state.ui.window,
+                                                &state.ui.space,
+                                                &source,
+                                                &target,
+                                                position,
+                                            );
+                                        match moved {
                                             Ok(()) => {
                                                 state.sync_browsers();
                                                 tx.wake_after(Duration::from_millis(1));
@@ -2107,7 +2698,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                                     if source == target {
                                         return;
                                     }
-                                    match state.document.move_tab_to(
+                                    match state.app.borrow_mut().document.move_tab_to(
                                         &state.ui.window,
                                         &state.ui.space,
                                         &source,
@@ -2145,12 +2736,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
             .w_full(),
     );
     let pane_actions = if let Some(item) = &state.ui.pane_menu {
-        let title = state
-            .document
-            .tabs(&state.ui.window, &state.ui.space)
-            .and_then(|tabs| tabs.into_iter().find(|tab| &tab.id == item))
-            .map(|tab| display_tab_title(state, item, &tab.title))
-            .unwrap_or_else(|| "Tab".into());
+        let title = pane_menu_title(state, item);
         Some(
             ui::SidebarSection::new(format!("Pane · {title}")).rows(vec![
                 ui::SidebarRow::new("Split right")
@@ -2311,9 +2897,16 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         )
         .child(address)
         .child({
-            let page = state.document.current_url(&state.ui.window);
-            let bookmarked = page.is_some_and(|url| state.bookmarks.contains(url));
-            let bookmarkable = page.is_some_and(Bookmarks::is_bookmarkable);
+            let page = state
+                .app
+                .borrow()
+                .document
+                .current_url(&state.ui.window)
+                .map(str::to_owned);
+            let bookmarked = page
+                .as_deref()
+                .is_some_and(|url| state.app.borrow().bookmarks.contains(url));
+            let bookmarkable = page.as_deref().is_some_and(Bookmarks::is_bookmarkable);
             rune_kit::IconButton::new(&icons::STAR)
                 .variant(rune_kit::IconButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Regular)
@@ -2350,7 +2943,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         "Review sign-in".to_owned()
     } else if approvals::pending(state) {
         "Agent approval required".to_owned()
-    } else if let AttachmentState::Failed(error) = &*state.attached.borrow() {
+    } else if let AttachmentState::Failed(error) = &*state.ui.attached.borrow() {
         format!("Browser unavailable · {error}")
     } else if !state.ui.notice.is_empty() {
         state.ui.notice.clone()
@@ -2365,7 +2958,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
     };
     let status_error = state.ui.page_error.is_some()
         || approvals::pending(state)
-        || matches!(*state.attached.borrow(), AttachmentState::Failed(_))
+        || matches!(*state.ui.attached.borrow(), AttachmentState::Failed(_))
         || status.starts_with("ERR_");
     let page = col()
         .key("rust-page")
@@ -2417,10 +3010,18 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
         .build(harbour::kit())
         .key("rust-draft")
         .h(104.0);
-    let connected = state.agent_clients > 0;
+    let (connected, agent_ready, agent_available) = {
+        let app = state.app.borrow();
+        (
+            app.agent_clients > 0,
+            app.agent.is_some(),
+            app.agent_support.is_some(),
+        )
+    };
+    let agent_activity = state.app.borrow().agent_activity.clone();
     let chat_label = if connected {
         "Connected"
-    } else if state.agent.is_some() {
+    } else if agent_ready {
         "Ready"
     } else {
         "No agent"
@@ -2457,31 +3058,27 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                         .min_w(0.0),
                 )
                 .child(
-                    ui::Button::new(if state.agent.is_some() {
-                        "Pause"
-                    } else {
-                        "Resume"
-                    })
-                    .variant(ui::ButtonVariant::Ghost)
-                    .size(ui::ButtonSize::Xs)
-                    .width(56.0)
-                    .enabled(state.agent_support.is_some())
-                    .build()
-                    .key("rust-agent-toggle")
-                    .label(if state.agent.is_some() {
-                        "Pause the connected agent"
-                    } else {
-                        "Resume the agent endpoint"
-                    })
-                    .on_press_tx(|state: &mut State, _tx: &mut Tx| {
-                        if state.agent.is_some() {
-                            agent::pause(state);
+                    ui::Button::new(if agent_ready { "Pause" } else { "Resume" })
+                        .variant(ui::ButtonVariant::Ghost)
+                        .size(ui::ButtonSize::Xs)
+                        .width(56.0)
+                        .enabled(agent_available)
+                        .build()
+                        .key("rust-agent-toggle")
+                        .label(if agent_ready {
+                            "Pause the connected agent"
                         } else {
-                            agent::resume(state);
-                        }
-                    }),
+                            "Resume the agent endpoint"
+                        })
+                        .on_press_tx(|state: &mut State, _tx: &mut Tx| {
+                            if state.app.borrow().agent.is_some() {
+                                agent::pause(state);
+                            } else {
+                                agent::resume(state);
+                            }
+                        }),
                 )
-                .child(if state.agent.is_some() {
+                .child(if agent_ready {
                     ui::Button::new("End")
                         .variant(ui::ButtonVariant::Ghost)
                         .size(ui::ButtonSize::Xs)
@@ -2509,7 +3106,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(if state.agent_activity.is_empty() {
+                .child(if agent_activity.is_empty() {
                     ui::Empty::new(if connected {
                         "No activity yet"
                     } else {
@@ -2523,8 +3120,11 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                     .build()
                 } else {
                     col().w_full().gap(6.0).children(
-                        state.agent_activity.iter().take(20).enumerate().map(
-                            |(index, activity)| {
+                        agent_activity
+                            .iter()
+                            .take(20)
+                            .enumerate()
+                            .map(|(index, activity)| {
                                 let clock = activity.at.get(11..16).unwrap_or("--:--").to_owned();
                                 let (tone, label) = match activity.outcome {
                                     "allowed" => (ui::StatusTone::Ok, "allowed"),
@@ -2548,8 +3148,7 @@ fn view(state: &State, _: &mut Cx<State>) -> El {
                                             .single_line()
                                             .truncate(),
                                     )
-                            },
-                        ),
+                            }),
                     )
                 }),
         )
@@ -2636,6 +3235,409 @@ fn redirect_log() {
     }
 }
 
+fn window_app(state: State) -> App<State> {
+    let mut spec = AppSpec::new("CrabScape", (1280.0, 860.0), initial_state, view);
+    spec.min_size = Some((960.0, 640.0));
+    spec.poll = Some(poll);
+    spec.setup = Some(setup);
+    spec.on_key = Some(key);
+
+    let engine = state.engine.clone();
+    let host_window = state.ui.host_window;
+    let attached = state.ui.attached.clone();
+    let app_state = state.app.clone();
+    let shell = state.ui.shell.clone();
+    let init_shell = shell.clone();
+    let app = App::new(spec)
+        .init(move || {
+            let mut state = state;
+            state.ui.shell = init_shell;
+            state
+        })
+        .on_window(move |window| {
+            *shell.borrow_mut() = Some(window.clone());
+            match crab_cef::macos_application::install_cef_application() {
+                Ok(contract) => eprintln!(
+                    "RUST_BROWSER_RUNE_APPLICATION class={} cef_protocol={}",
+                    contract.class_name, contract.conforms_to_cef_app_protocol
+                ),
+                Err(error) => {
+                    *attached.borrow_mut() = AttachmentState::Failed(error.to_string());
+                    return;
+                }
+            }
+            let profile_menu_installed = crab_cef::macos_application::install_profile_menu();
+            let application_menu_installed =
+                crab_cef::macos_application::install_application_menu();
+            if !profile_menu_installed || !application_menu_installed {
+                eprintln!("RUST_NATIVE_MENU_UNAVAILABLE");
+            }
+            let result = window.with_raw_handle(|handle| {
+                let raw_window_handle::RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                    panic!("expected AppKit view");
+                };
+                let mut slot = engine.borrow_mut();
+                let runtime = slot.as_mut().expect("runtime initialized before Rune");
+                // CEF retains the root synchronously; no borrowed pointer escapes this callback.
+                unsafe { runtime.attach_parent_for(host_window, handle.ns_view) }
+            });
+            match result {
+                Ok(Ok(())) => {
+                    *attached.borrow_mut() = AttachmentState::Ready;
+                    if host_window != HostWindowId::PRIMARY {
+                        app_state.borrow_mut().open_windows += 1;
+                    }
+                }
+                other => {
+                    let error = format!("{other:?}");
+                    eprintln!("RUST_BROWSER_ATTACH_FAILED {error}");
+                    *attached.borrow_mut() = AttachmentState::Failed(error);
+                }
+            }
+        })
+        .chrome(Chrome {
+            full_size_content: false,
+            ..Chrome::DEFAULT
+        })
+        .on_close(native_close)
+        .on_reopen(on_reopen)
+        .keep_running();
+    app
+}
+
+fn fresh_document_id(app: &mut AppState) -> Result<String, String> {
+    if app.next_id > 999_999_999_997 {
+        return Err("Workspace ID sequence is exhausted".into());
+    }
+    let id = format!("00000000-0000-4000-8000-{:012}", app.next_id);
+    app.next_id += 1;
+    Ok(id)
+}
+
+fn open_new_window(state: &mut State) {
+    if state.app.borrow().shutdown {
+        return;
+    }
+    let (profile_id, url) = {
+        let app = state.app.borrow();
+        let workspace = app.document.workspace();
+        let current_profile_id = workspace
+            .window(&state.ui.window)
+            .and_then(|window| window.space(&state.ui.space))
+            .map(|space| space.profile_id.clone());
+        let profiles = app.document.profiles().unwrap_or_default();
+        let profile = current_profile_id
+            .and_then(|id| profiles.iter().find(|profile| profile.id == id))
+            .filter(|profile| profile.is_switchable())
+            .or_else(|| profiles.iter().find(|profile| profile.is_switchable()));
+        let Some(profile) = profile else {
+            state.ui.notice = "No person profile is available for a new window.".into();
+            return;
+        };
+        (
+            profile.id.clone(),
+            app.document
+                .current_url(&state.ui.window)
+                .unwrap_or(&app.initial_url)
+                .to_owned(),
+        )
+    };
+    let (window_id, space_id, host_window) = {
+        let mut app = state.app.borrow_mut();
+        let ids = (
+            fresh_document_id(&mut app).map(WindowID::new),
+            fresh_document_id(&mut app).map(SpaceID::new),
+            fresh_document_id(&mut app).map(PaneID::new),
+            fresh_document_id(&mut app).map(SidebarItemID::new),
+        );
+        let (Ok(window_id), Ok(space_id), Ok(pane_id), Ok(item_id)) = ids else {
+            state.ui.notice = "Workspace ID sequence is exhausted".into();
+            return;
+        };
+        let host_window = HostWindowId(app.next_host_window_id);
+        let Some(next_host) = app.next_host_window_id.checked_add(1) else {
+            state.ui.notice = "Native window ID sequence is exhausted".into();
+            return;
+        };
+        app.next_host_window_id = next_host;
+        if let Err(error) = app.document.open_window(
+            window_id.clone(),
+            space_id.clone(),
+            profile_id.clone(),
+            pane_id.clone(),
+            item_id.clone(),
+            "New Window",
+            Some(url.clone()),
+        ) {
+            state.ui.notice = error.to_string();
+            return;
+        }
+        (window_id, space_id, host_window)
+    };
+    if !persistence::flush(state) {
+        state.ui.notice = "The new window could not be saved yet.".into();
+    }
+    let attached = Rc::new(RefCell::new(AttachmentState::Pending));
+    let child = state.sibling_window(window_id.clone(), space_id, url, host_window, attached);
+    let key = format!("CrabScape-{}", window_id.as_str());
+    let _ = rune::open_window(rune::WindowSpec::from_app(key, window_app(child)));
+}
+
+fn open_restored_windows(state: &mut State) {
+    let windows = {
+        let mut app = state.app.borrow_mut();
+        if app.restored_windows_opened {
+            return;
+        }
+        app.restored_windows_opened = true;
+        let targets = app
+            .document
+            .workspace()
+            .windows
+            .iter()
+            .skip(1)
+            .filter_map(|window| {
+                let space = window.active_space_id_for_selection()?.clone();
+                let url = app
+                    .document
+                    .current_url(&window.id)
+                    .unwrap_or(&app.initial_url)
+                    .to_owned();
+                Some((window.id.clone(), space, url))
+            })
+            .collect::<Vec<_>>();
+        let mut windows = Vec::with_capacity(targets.len());
+        for (window, space, url) in targets {
+            let host_window = HostWindowId(app.next_host_window_id);
+            let Some(next_host_window_id) = app.next_host_window_id.checked_add(1) else {
+                break;
+            };
+            app.next_host_window_id = next_host_window_id;
+            windows.push((window, space, url, host_window));
+        }
+        windows
+    };
+    for (window, space, url, host_window) in windows {
+        let attached = Rc::new(RefCell::new(AttachmentState::Pending));
+        let child = state.sibling_window(window.clone(), space, url, host_window, attached);
+        let key = format!("CrabScape-{}", window.as_str());
+        let _ = rune::open_window(rune::WindowSpec::from_app(key, window_app(child)));
+    }
+}
+
+fn archive_field<'a>(entry: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+    entry
+        .get(field)
+        .and_then(|value| value.get("rawValue"))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Rebuilds the most recently closed document window from its contiguous archive
+/// rows. The hidden Rune host is reused, so its restored UI stays paired with
+/// the native host and CEF parent that Rune will show after this hook returns.
+fn restore_archived_window(state: &mut State) -> Result<(), String> {
+    let rows = {
+        let app = state.app.borrow();
+        let value = app.document.to_value().map_err(|error| error.to_string())?;
+        let archive = value
+            .get("document")
+            .and_then(|document| document.get("archive"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "The closed window archive is unavailable.".to_owned())?;
+        let last = archive
+            .last()
+            .ok_or_else(|| "No recently closed window is available.".to_owned())?;
+        let window_id = archive_field(last, "windowID")
+            .ok_or_else(|| "The closed window attribution is invalid.".to_owned())?;
+        let rows = archive
+            .iter()
+            .rev()
+            .take_while(|entry| archive_field(entry, "windowID") == Some(window_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if archive_field(last, "windowID") != Some(state.ui.window.as_str()) {
+            return Err("The most recently closed window is no longer available.".into());
+        }
+        rows
+    };
+    let original_first = rows
+        .last()
+        .ok_or_else(|| "No tabs were archived for the closed window.".to_owned())?;
+    let window_id = WindowID::new(
+        archive_field(original_first, "windowID")
+            .ok_or_else(|| "The closed window attribution is invalid.".to_owned())?,
+    );
+    let selected_space = SpaceID::new(
+        archive_field(original_first, "spaceID")
+            .ok_or_else(|| "The closed space attribution is invalid.".to_owned())?,
+    );
+
+    let mut spaces = Vec::<(SpaceID, EngineProfileID)>::new();
+    for entry in rows.iter().rev() {
+        let space = SpaceID::new(
+            archive_field(entry, "spaceID")
+                .ok_or_else(|| "The closed space attribution is invalid.".to_owned())?,
+        );
+        let profile = EngineProfileID::new(
+            archive_field(entry, "profileID")
+                .ok_or_else(|| "The closed tab profile attribution is invalid.".to_owned())?,
+        );
+        if !spaces.iter().any(|(known, _)| known == &space) {
+            spaces.push((space, profile));
+        }
+    }
+    let (first_space, first_profile) = spaces
+        .first()
+        .cloned()
+        .ok_or_else(|| "No spaces were archived for the closed window.".to_owned())?;
+    let window_exists = state
+        .app
+        .borrow()
+        .document
+        .workspace()
+        .window(&window_id)
+        .is_some();
+
+    {
+        let mut app = state.app.borrow_mut();
+        let mut placeholders = Vec::new();
+        if !window_exists {
+            let first_pane = PaneID::new(fresh_document_id(&mut app)?);
+            let first_item = SidebarItemID::new(fresh_document_id(&mut app)?);
+            app.document
+                .open_window(
+                    window_id.clone(),
+                    first_space.clone(),
+                    first_profile,
+                    first_pane,
+                    first_item.clone(),
+                    "Restored Window",
+                    Some("about:blank".into()),
+                )
+                .map_err(|error| error.to_string())?;
+            placeholders.push((first_space.clone(), first_item));
+        }
+        for (space, profile) in &spaces {
+            let existing_profile = app
+                .document
+                .workspace()
+                .window(&window_id)
+                .and_then(|window| window.space(space))
+                .map(|space| &space.profile_id);
+            if existing_profile == Some(profile) {
+                continue;
+            }
+            if existing_profile.is_some() {
+                return Err("The closed space belongs to another profile.".into());
+            }
+            let pane = PaneID::new(fresh_document_id(&mut app)?);
+            let item = SidebarItemID::new(fresh_document_id(&mut app)?);
+            app.document
+                .create_space(
+                    &window_id,
+                    profile,
+                    space.clone(),
+                    pane,
+                    item.clone(),
+                    "Restored",
+                    false,
+                )
+                .map_err(|error| error.to_string())?;
+            placeholders.push((space.clone(), item));
+        }
+        for entry in &rows {
+            let space = SpaceID::new(
+                archive_field(entry, "spaceID")
+                    .ok_or_else(|| "The closed space attribution is invalid.".to_owned())?,
+            );
+            let pane = PaneID::new(fresh_document_id(&mut app)?);
+            app.document
+                .restore_last_closed_tab(&window_id, &space, pane)
+                .map_err(|error| error.to_string())?;
+        }
+        app.document
+            .select_space(&window_id, &selected_space)
+            .map_err(|error| error.to_string())?;
+        for (space, item) in &placeholders {
+            app.document
+                .close_tab(&window_id, space, item, false, 0.0)
+                .map_err(|error| error.to_string())?;
+        }
+        app.open_windows = if window_exists {
+            app.open_windows.max(1)
+        } else {
+            app.open_windows.saturating_add(1)
+        };
+        app.shutdown = false;
+    }
+    let url = state
+        .app
+        .borrow()
+        .document
+        .current_url(&window_id)
+        .unwrap_or("about:blank")
+        .to_owned();
+    let host = state.ui.host_window;
+    let attached = state.ui.attached.clone();
+    let shell = state.ui.shell.clone();
+    state.ui = WindowUI::new(window_id, selected_space, &url, host, attached);
+    state.ui.shell = shell;
+    if !persistence::flush(state) {
+        state.ui.notice = "The restored window could not be saved yet.".into();
+    }
+    Ok(())
+}
+
+fn handle_reopen(state: &mut State, has_visible_windows: bool) {
+    if has_visible_windows {
+        return;
+    }
+    let window_still_open = state
+        .app
+        .borrow()
+        .document
+        .workspace()
+        .window(&state.ui.window)
+        .is_some();
+    if window_still_open {
+        if window_has_tabs(state) {
+            let mut app = state.app.borrow_mut();
+            app.shutdown = false;
+            app.open_windows = app.open_windows.max(1);
+            drop(app);
+            let _ = attach_window_parent(state);
+            return;
+        }
+        match restore_archived_window(state) {
+            Ok(()) => {
+                let _ = attach_window_parent(state);
+            }
+            Err(error) if !error.starts_with("The most recently closed window") => {
+                state.ui.notice = error;
+            }
+            Err(_) => {}
+        }
+        return;
+    }
+    match restore_archived_window(state) {
+        Ok(()) => {
+            let _ = attach_window_parent(state);
+        }
+        Err(error) => {
+            if !error.starts_with("The most recently closed window") {
+                state.ui.notice = error;
+            }
+        }
+    }
+}
+
+fn on_reopen(state: &mut State, has_visible_windows: bool, _tx: &mut Tx) -> bool {
+    handle_reopen(state, has_visible_windows);
+    // A false result lets Rune show and activate this retained host. Its WindowUI
+    // has been rebound above when its document window had already been archived.
+    false
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     redirect_log();
     let config = match config::Command::parse_from(std::env::args_os())? {
@@ -2691,6 +3693,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(error.to_string().into()),
     };
     persistence::attach(&mut startup_state, store, restored)?;
+    match crab_state::SettingsFileStore::acquire(support.join("settings.json")) {
+        Ok(settings_store) => persistence::attach_settings(&mut startup_state, settings_store),
+        Err(error) => {
+            eprintln!("RUST_SETTINGS_STORE_UNAVAILABLE {error}");
+            startup_state.app.borrow_mut().settings = Settings::default();
+        }
+    }
     let history_store = HistoryFileStore::acquire(support.join("history.json"))
         .map_err(|error| error.to_string())?;
     persistence::attach_history(&mut startup_state, history_store)?;
@@ -2701,7 +3710,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| error.to_string())?;
     persistence::attach_downloads(&mut startup_state, downloads_store)?;
     startup_state.ui.components.open = config.components;
-    startup_state.core_journey = config.core_journey;
+    startup_state.app.borrow_mut().core_journey = config.core_journey;
     if let Some(agent_mode) = config.agent_mode {
         agent::configure(&mut startup_state, &support, agent_mode)?;
     }
@@ -2722,61 +3731,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // unreachable data from a deleted or replaced profile. This is the reliable
     // point to reclaim it: the previous run's Chromium has closed its files.
     purge_unused_profile_caches(&startup_state);
-    let mut spec = AppSpec::new("CrabScape", (1280.0, 860.0), initial_state, view);
-    spec.min_size = Some((960.0, 640.0));
-    spec.poll = Some(poll);
-    spec.setup = Some(setup);
-    spec.on_key = Some(key);
-    let window_engine = engine.clone();
-    let shell = Rc::new(RefCell::new(None));
-    let init_shell = shell.clone();
-    let app = App::new(spec)
-        .init(move || {
-            startup_state.ui.shell = init_shell;
-            startup_state
-        })
-        .on_window(move |window| {
-            *shell.borrow_mut() = Some(window.clone());
-            match crab_cef::macos_application::install_cef_application() {
-                Ok(contract) => {
-                    eprintln!(
-                        "RUST_BROWSER_RUNE_APPLICATION class={} cef_protocol={}",
-                        contract.class_name, contract.conforms_to_cef_app_protocol
-                    );
-                    if !crab_cef::macos_application::install_profile_menu() {
-                        eprintln!("RUST_PROFILE_MENU_UNAVAILABLE");
-                    }
-                }
-                Err(error) => {
-                    *attached.borrow_mut() = AttachmentState::Failed(error.to_string());
-                    return;
-                }
-            }
-            let result = window.with_raw_handle(|handle| {
-                let raw_window_handle::RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                    panic!("expected AppKit view");
-                };
-                let mut slot = window_engine.borrow_mut();
-                let runtime = slot.as_mut().expect("runtime initialized before Rune");
-                // attach_parent synchronously retains the Objective-C view before
-                // Rune's raw-handle borrow ends; no borrowed pointer is stored.
-                unsafe { runtime.attach_parent(handle.ns_view) }
-            });
-            match result {
-                Ok(Ok(())) => *attached.borrow_mut() = AttachmentState::Ready,
-                other => {
-                    let error = format!("{other:?}");
-                    eprintln!("RUST_BROWSER_ATTACH_FAILED {error}");
-                    *attached.borrow_mut() = AttachmentState::Failed(error);
-                }
-            }
-        })
-        .chrome(Chrome {
-            full_size_content: false,
-            ..Chrome::DEFAULT
-        })
-        .on_close(native_close)
-        .keep_running();
+    let app = window_app(startup_state);
     if config.agent_ui {
         match control::start(&support, app.handle()) {
             Ok(path) => eprintln!("RUST_BROWSER_AGENT_UI socket={}", path.display()),
@@ -2818,6 +3773,829 @@ mod tests {
     }
 
     #[test]
+    fn pane_header_and_pane_menu_titles_build_for_split_panes() {
+        let mut state = initial_state();
+        split_active_pane_along(
+            &mut state,
+            &mut Tx::default(),
+            crab_state::PaneArrangement::Row,
+        );
+        let item = state.active_id().expect("split tab");
+        state.ui.pane_menu = Some(item.clone());
+
+        let _header = pane_header(&state, &item, true);
+        assert_ne!(pane_menu_title(&state, &item), "Tab");
+    }
+
+    #[test]
+    fn windows_share_app_document_but_keep_window_ui_independent() {
+        let mut first = initial_state();
+        let second_window = WindowID::new("00000000-0000-4000-8000-000000000101");
+        let second_space = SpaceID::new("00000000-0000-4000-8000-000000000102");
+        let second = first.sibling_window(
+            second_window.clone(),
+            second_space.clone(),
+            "https://second.example/".into(),
+            HostWindowId(1),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+        );
+        assert!(Rc::ptr_eq(&first.app, &second.app));
+
+        let profile = first.app.borrow().document.profiles().unwrap()[0]
+            .id
+            .clone();
+        first
+            .app
+            .borrow_mut()
+            .document
+            .open_window(
+                second_window.clone(),
+                second_space.clone(),
+                profile,
+                PaneID::new("00000000-0000-4000-8000-000000000103"),
+                SidebarItemID::new("00000000-0000-4000-8000-000000000104"),
+                "Second",
+                Some("https://second.example/".into()),
+            )
+            .unwrap();
+        assert_eq!(second.app.borrow().document.workspace().windows.len(), 2);
+
+        first.ui.address.replace_text("https://first.example/");
+        first.ui.space = SpaceID::new("first-ui-only");
+        first.ui.viewport = Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 300.0,
+            height: 400.0,
+        };
+        first
+            .ui
+            .browsers
+            .insert(SidebarItemID::new("first-tab"), BrowserId(9));
+        assert_eq!(second.ui.address.text, "https://second.example/");
+        assert_eq!(second.ui.space, second_space);
+        assert_ne!(first.ui.viewport, second.ui.viewport);
+        assert!(second.ui.browsers.is_empty());
+        assert_eq!(first.ui.host_window, HostWindowId::PRIMARY);
+        assert_eq!(second.ui.host_window, HostWindowId(1));
+    }
+
+    #[test]
+    fn window_chrome_and_pane_geometry_are_independent_in_both_directions() {
+        let mut first = initial_state();
+        let second_window = WindowID::new("00000000-0000-4000-8000-000000000111");
+        let second_space = SpaceID::new("00000000-0000-4000-8000-000000000112");
+        let second_item = SidebarItemID::new("00000000-0000-4000-8000-000000000114");
+        let second = first.sibling_window(
+            second_window.clone(),
+            second_space.clone(),
+            "https://second.example/".into(),
+            HostWindowId(1),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+        );
+        let profile = first.app.borrow().document.profiles().unwrap()[0]
+            .id
+            .clone();
+        first
+            .app
+            .borrow_mut()
+            .document
+            .open_window(
+                second_window,
+                second_space.clone(),
+                profile,
+                PaneID::new("00000000-0000-4000-8000-000000000113"),
+                second_item.clone(),
+                "Second",
+                Some("https://second.example/".into()),
+            )
+            .unwrap();
+        let mut second = second;
+
+        let second_initial_address = second.ui.address.text.clone();
+        first.ui.address.replace_text("first query");
+        first.ui.address.focused = true;
+        omnibox::open(&mut first);
+        assert_eq!(second.ui.address.text, second_initial_address);
+        second.ui.address.replace_text("second query");
+        second.ui.address.focused = true;
+        omnibox::open(&mut second);
+        assert_eq!(first.ui.address.text, "first query");
+        assert_eq!(second.ui.address.text, "second query");
+        assert_ne!(
+            omnibox::candidates(&first)[0].primary,
+            omnibox::candidates(&second)[0].primary
+        );
+
+        first.ui.context_collapsed = true;
+        first.ui.notice = "first-only notice".into();
+        find_ui::open(&mut first, &mut Tx::default());
+        assert!(first.ui.find.open);
+        assert!(!second.ui.find.open);
+        find_ui::close(&mut first, &mut Tx::default());
+        library::open(&mut first, &mut Tx::default());
+        assert!(library::is_open(&first));
+        assert!(!library::is_open(&second));
+        library::dismiss(&mut first);
+        library::open(&mut second, &mut Tx::default());
+        assert!(!library::is_open(&first) && library::is_open(&second));
+        library::open(&mut first, &mut Tx::default());
+        assert!(library::is_open(&first) && library::is_open(&second));
+        settings::open(&mut first);
+        assert!(settings::is_open(&first));
+        assert!(!settings::is_open(&second));
+        settings::close(&mut first);
+        settings::open(&mut second);
+        assert!(!settings::is_open(&first) && settings::is_open(&second));
+        settings::open(&mut first);
+        assert!(settings::is_open(&first) && settings::is_open(&second));
+        components::open(&mut first);
+        assert!(first.ui.components.open);
+        assert!(!second.ui.components.open);
+        components::close(&mut first);
+        components::open(&mut second);
+        assert!(!first.ui.components.open && second.ui.components.open);
+        components::open(&mut first);
+        assert!(first.ui.context_collapsed);
+        assert!(!second.ui.context_collapsed);
+        assert_eq!(first.ui.notice, "first-only notice");
+        assert!(!settings::is_open(&first));
+        assert!(!settings::is_open(&second));
+        assert!(first.ui.components.open);
+        assert!(second.ui.components.open);
+
+        first.ui.context_collapsed = false;
+        second.ui.context_collapsed = true;
+        second.ui.notice = "second-only notice".into();
+        find_ui::open(&mut second, &mut Tx::default());
+        assert!(second.ui.find.open);
+        assert!(!first.ui.find.open);
+        find_ui::close(&mut second, &mut Tx::default());
+        library::open(&mut second, &mut Tx::default());
+        assert!(library::is_open(&second));
+        assert!(!library::is_open(&first));
+        settings::open(&mut second);
+        assert!(settings::is_open(&second));
+        assert!(!settings::is_open(&first));
+        components::open(&mut second);
+        assert!(!first.ui.context_collapsed && second.ui.context_collapsed);
+        assert_eq!(first.ui.notice, "first-only notice");
+        assert_eq!(second.ui.notice, "second-only notice");
+        assert!(first.ui.components.open && second.ui.components.open);
+
+        split_active_pane_along(
+            &mut first,
+            &mut Tx::default(),
+            crab_state::PaneArrangement::Row,
+        );
+        split_active_pane_along(
+            &mut second,
+            &mut Tx::default(),
+            crab_state::PaneArrangement::Row,
+        );
+        for (state, fraction) in [(&mut first, 0.3), (&mut second, 0.7)] {
+            let split_id = match state
+                .app
+                .borrow()
+                .document
+                .workspace()
+                .window(&state.ui.window)
+                .unwrap()
+                .space(&state.ui.space)
+                .unwrap()
+                .effective_pane_layout()
+                .unwrap()
+            {
+                crab_state::PaneLayout::Split { id, .. } => id,
+                crab_state::PaneLayout::Pane { .. } => panic!("expected split"),
+            };
+            state
+                .app
+                .borrow_mut()
+                .document
+                .resize_pane_split(&state.ui.window, &state.ui.space, &split_id, fraction)
+                .unwrap();
+        }
+        let pane_layout = |state: &State| {
+            state
+                .app
+                .borrow()
+                .document
+                .workspace()
+                .window(&state.ui.window)
+                .unwrap()
+                .space(&state.ui.space)
+                .unwrap()
+                .effective_pane_layout()
+                .unwrap()
+        };
+        let first_layout = pane_layout(&first);
+        let second_layout = pane_layout(&second);
+        let fraction = |layout: &crab_state::PaneLayout| match layout {
+            crab_state::PaneLayout::Split { fraction, .. } => *fraction,
+            crab_state::PaneLayout::Pane { .. } => panic!("expected split"),
+        };
+        assert_eq!(fraction(&first_layout), 0.3);
+        assert_eq!(fraction(&second_layout), 0.7);
+        let active_pane = |state: &State| {
+            state
+                .app
+                .borrow()
+                .document
+                .workspace()
+                .window(&state.ui.window)
+                .unwrap()
+                .space(&state.ui.space)
+                .unwrap()
+                .effective_active_pane_id()
+                .cloned()
+        };
+        assert_ne!(active_pane(&first), active_pane(&second));
+        assert_ne!(first.active_id(), Some(second_item));
+        assert_ne!(second.active_id(), first.active_id());
+    }
+
+    #[test]
+    fn closing_nonlast_window_does_not_request_app_shutdown_but_last_does() {
+        let state = initial_state();
+        let second_window = WindowID::new("00000000-0000-4000-8000-000000000201");
+        let second_space = SpaceID::new("00000000-0000-4000-8000-000000000202");
+        let (profile, first_window, second_window) = {
+            let app = state.app.borrow();
+            (
+                app.document.profiles().unwrap()[0].id.clone(),
+                app.document.workspace().windows[0].id.clone(),
+                second_window,
+            )
+        };
+        state
+            .app
+            .borrow_mut()
+            .document
+            .open_window(
+                second_window.clone(),
+                second_space,
+                profile,
+                PaneID::new("00000000-0000-4000-8000-000000000203"),
+                SidebarItemID::new("00000000-0000-4000-8000-000000000204"),
+                "Second",
+                None,
+            )
+            .unwrap();
+        state.app.borrow_mut().open_windows = 2;
+        let closed = state
+            .app
+            .borrow_mut()
+            .document
+            .close_window(&first_window)
+            .unwrap();
+        assert_eq!(closed, crab_state::CloseWindowOutcome::Closed);
+        assert!(!note_window_close(&mut state.app.borrow_mut(), closed));
+        assert!(!state.app.borrow().shutdown);
+
+        state.app.borrow_mut().open_windows = 1;
+        let last = state
+            .app
+            .borrow_mut()
+            .document
+            .close_window(&second_window)
+            .unwrap();
+        assert_eq!(last, crab_state::CloseWindowOutcome::LastWindow);
+        assert!(note_window_close(&mut state.app.borrow_mut(), last));
+        assert!(state.app.borrow().shutdown);
+    }
+
+    #[test]
+    fn application_quit_shuts_down_every_window() {
+        let mut state = initial_state();
+        state.app.borrow_mut().open_windows = 2;
+        handle_application_command(
+            &mut state,
+            crab_cef::macos_application::ApplicationCommand::Quit,
+            &mut Tx::default(),
+        );
+        assert!(state.app.borrow().shutdown);
+    }
+
+    fn archive_len(state: &State) -> usize {
+        state
+            .app
+            .borrow()
+            .document
+            .to_value()
+            .unwrap()
+            .get("document")
+            .and_then(|document| document.get("archive"))
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len)
+    }
+
+    fn key_event(key: char, shift: bool) -> KeyEvent {
+        KeyEvent {
+            key: Key::Command(key),
+            mods: rune::Mods {
+                cmd: true,
+                shift,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn close_one_archived_tab(state: &mut State) -> SidebarItemID {
+        let existing = state.active_id().unwrap();
+        let restored = SidebarItemID::new("00000000-0000-4000-8000-000000000401");
+        state
+            .app
+            .borrow_mut()
+            .document
+            .open_tab(
+                &state.ui.window,
+                &state.ui.space,
+                PaneID::new("00000000-0000-4000-8000-000000000402"),
+                restored.clone(),
+                Some("Archived".into()),
+                Some("https://archived.example/".into()),
+                true,
+            )
+            .unwrap();
+        state
+            .app
+            .borrow_mut()
+            .document
+            .close_tab(
+                &state.ui.window,
+                &state.ui.space,
+                &restored,
+                true,
+                seconds_since_2001(),
+            )
+            .unwrap();
+        assert_eq!(state.active_id(), Some(existing));
+        restored
+    }
+
+    #[test]
+    fn command_t_and_command_shift_t_are_disjoint_on_key_and_menu_routes() {
+        let mut key_new = initial_state();
+        close_one_archived_tab(&mut key_new);
+        let before = key_new
+            .app
+            .borrow()
+            .document
+            .tabs(&key_new.ui.window, &key_new.ui.space)
+            .unwrap()
+            .len();
+        let archived_before = archive_len(&key_new);
+        assert!(key(
+            &mut key_new,
+            &key_event('t', false),
+            &mut Tx::default()
+        ));
+        assert_eq!(
+            key_new
+                .app
+                .borrow()
+                .document
+                .tabs(&key_new.ui.window, &key_new.ui.space)
+                .unwrap()
+                .len(),
+            before + 1
+        );
+        assert_eq!(
+            archive_len(&key_new),
+            archived_before,
+            "⌘T must not restore"
+        );
+
+        let mut key_restore = initial_state();
+        close_one_archived_tab(&mut key_restore);
+        let before = key_restore
+            .app
+            .borrow()
+            .document
+            .tabs(&key_restore.ui.window, &key_restore.ui.space)
+            .unwrap()
+            .len();
+        assert!(key(
+            &mut key_restore,
+            &key_event('t', true),
+            &mut Tx::default()
+        ));
+        assert_eq!(
+            key_restore
+                .app
+                .borrow()
+                .document
+                .tabs(&key_restore.ui.window, &key_restore.ui.space)
+                .unwrap()
+                .len(),
+            before + 1
+        );
+        assert_eq!(archive_len(&key_restore), 0, "⌘⇧T must restore");
+
+        let mut menu_new = initial_state();
+        close_one_archived_tab(&mut menu_new);
+        let before = menu_new
+            .app
+            .borrow()
+            .document
+            .tabs(&menu_new.ui.window, &menu_new.ui.space)
+            .unwrap()
+            .len();
+        let archived_before = archive_len(&menu_new);
+        menu_new.ui.host_window = HostWindowId(81);
+        crab_cef::macos_application::queue_application_command_for_window(
+            menu_new.ui.host_window,
+            crab_cef::macos_application::ApplicationCommand::NewTab,
+        );
+        assert!(poll_application_commands(&mut menu_new, &mut Tx::default()));
+        assert_eq!(
+            menu_new
+                .app
+                .borrow()
+                .document
+                .tabs(&menu_new.ui.window, &menu_new.ui.space)
+                .unwrap()
+                .len(),
+            before + 1
+        );
+        assert_eq!(
+            archive_len(&menu_new),
+            archived_before,
+            "menu ⌘T must not restore"
+        );
+
+        let mut menu_restore = initial_state();
+        close_one_archived_tab(&mut menu_restore);
+        let before = menu_restore
+            .app
+            .borrow()
+            .document
+            .tabs(&menu_restore.ui.window, &menu_restore.ui.space)
+            .unwrap()
+            .len();
+        menu_restore.ui.host_window = HostWindowId(82);
+        crab_cef::macos_application::queue_application_command_for_window(
+            menu_restore.ui.host_window,
+            crab_cef::macos_application::ApplicationCommand::RestoreLastClosedTab,
+        );
+        assert!(poll_application_commands(
+            &mut menu_restore,
+            &mut Tx::default()
+        ));
+        assert_eq!(
+            menu_restore
+                .app
+                .borrow()
+                .document
+                .tabs(&menu_restore.ui.window, &menu_restore.ui.space)
+                .unwrap()
+                .len(),
+            before + 1
+        );
+        assert_eq!(archive_len(&menu_restore), 0, "menu ⌘⇧T must restore");
+    }
+
+    #[test]
+    fn targeted_command_from_secondary_window_mutates_only_its_document_and_ui() {
+        let mut first = initial_state();
+        let first_window = first.ui.window.clone();
+        let first_space = first.ui.space.clone();
+        let first_tabs = first
+            .app
+            .borrow()
+            .document
+            .tabs(&first_window, &first_space)
+            .unwrap()
+            .len();
+        let second_window = WindowID::new("00000000-0000-4000-8000-000000000411");
+        let second_space = SpaceID::new("00000000-0000-4000-8000-000000000412");
+        let profile = first.app.borrow().document.profiles().unwrap()[0]
+            .id
+            .clone();
+        first
+            .app
+            .borrow_mut()
+            .document
+            .open_window(
+                second_window.clone(),
+                second_space.clone(),
+                profile,
+                PaneID::new("00000000-0000-4000-8000-000000000413"),
+                SidebarItemID::new("00000000-0000-4000-8000-000000000414"),
+                "Second",
+                Some("https://second.example/".into()),
+            )
+            .unwrap();
+        first.app.borrow_mut().open_windows = 2;
+        let mut second = first.sibling_window(
+            second_window.clone(),
+            second_space.clone(),
+            "https://second.example/".into(),
+            HostWindowId(1),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+        );
+        let second_tabs = second
+            .app
+            .borrow()
+            .document
+            .tabs(&second_window, &second_space)
+            .unwrap()
+            .len();
+        assert!(!first.ui.address.focused);
+        assert!(!second.ui.address.focused);
+
+        crab_cef::macos_application::queue_application_command_for_window(
+            HostWindowId(1),
+            crab_cef::macos_application::ApplicationCommand::NewTab,
+        );
+        assert!(!poll_application_commands(&mut first, &mut Tx::default()));
+        assert_eq!(
+            first
+                .app
+                .borrow()
+                .document
+                .tabs(&first_window, &first_space)
+                .unwrap()
+                .len(),
+            first_tabs
+        );
+        assert!(!first.ui.address.focused);
+
+        assert!(poll_application_commands(&mut second, &mut Tx::default()));
+        assert_eq!(
+            first
+                .app
+                .borrow()
+                .document
+                .tabs(&first_window, &first_space)
+                .unwrap()
+                .len(),
+            first_tabs
+        );
+        assert_eq!(
+            second
+                .app
+                .borrow()
+                .document
+                .tabs(&second_window, &second_space)
+                .unwrap()
+                .len(),
+            second_tabs + 1
+        );
+        assert!(second.ui.address.focused);
+        assert!(!first.ui.address.focused);
+    }
+
+    #[test]
+    fn command_w_closes_a_tab_then_uses_window_close_for_the_last_tab() {
+        let mut state = initial_state();
+        let second = SidebarItemID::new("00000000-0000-4000-8000-000000000421");
+        state
+            .app
+            .borrow_mut()
+            .document
+            .open_tab(
+                &state.ui.window,
+                &state.ui.space,
+                PaneID::new("00000000-0000-4000-8000-000000000422"),
+                second,
+                Some("Second".into()),
+                Some("https://second.example/".into()),
+                true,
+            )
+            .unwrap();
+        let mut tx = Tx::default();
+        assert!(key(&mut state, &key_event('w', false), &mut tx));
+        assert_eq!(
+            state
+                .app
+                .borrow()
+                .document
+                .tabs(&state.ui.window, &state.ui.space)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(archive_len(&state), 1);
+        assert!(!state.ui.close_flow.window_closing());
+
+        let mut last = initial_state();
+        assert!(key(&mut last, &key_event('w', false), &mut Tx::default()));
+        assert!(
+            last.ui.close_flow.window_closing(),
+            "last-tab ⌘W must use request_close"
+        );
+        assert!(last.app.borrow().shutdown);
+
+        let mut shifted_close = initial_state();
+        assert!(key(
+            &mut shifted_close,
+            &key_event('w', true),
+            &mut Tx::default()
+        ));
+        assert!(
+            shifted_close.ui.close_flow.window_closing(),
+            "⌘⇧W must close the window"
+        );
+
+        let mut menu_close = initial_state();
+        let menu_second = SidebarItemID::new("00000000-0000-4000-8000-000000000423");
+        menu_close.ui.host_window = HostWindowId(83);
+        menu_close
+            .app
+            .borrow_mut()
+            .document
+            .open_tab(
+                &menu_close.ui.window,
+                &menu_close.ui.space,
+                PaneID::new("00000000-0000-4000-8000-000000000424"),
+                menu_second,
+                Some("Second".into()),
+                Some("https://second.example/".into()),
+                true,
+            )
+            .unwrap();
+        crab_cef::macos_application::queue_application_command_for_window(
+            menu_close.ui.host_window,
+            crab_cef::macos_application::ApplicationCommand::CloseTab,
+        );
+        assert!(poll_application_commands(
+            &mut menu_close,
+            &mut Tx::default()
+        ));
+        assert_eq!(
+            menu_close
+                .app
+                .borrow()
+                .document
+                .tabs(&menu_close.ui.window, &menu_close.ui.space)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(archive_len(&menu_close), 1);
+    }
+
+    #[test]
+    fn command_n_opens_a_window_on_the_first_shortcut_event() {
+        let mut state = initial_state();
+        let command_n = key_event('n', false);
+        assert!(key(&mut state, &command_n, &mut Tx::default()));
+        assert_eq!(state.app.borrow().document.workspace().windows.len(), 2);
+
+        let before = state.app.borrow().document.workspace().windows.len();
+        state.ui.host_window = HostWindowId(84);
+        crab_cef::macos_application::queue_application_command_for_window(
+            state.ui.host_window,
+            crab_cef::macos_application::ApplicationCommand::NewWindow,
+        );
+        assert!(poll_application_commands(&mut state, &mut Tx::default()));
+        assert_eq!(
+            state.app.borrow().document.workspace().windows.len(),
+            before + 1,
+            "the native File menu equivalent must use the same new-window action"
+        );
+    }
+
+    #[test]
+    fn reopen_at_zero_open_windows_restores_the_last_closed_window_and_tabs() {
+        let first = initial_state();
+        let window = WindowID::new("00000000-0000-4000-8000-000000000131");
+        let space = SpaceID::new("00000000-0000-4000-8000-000000000132");
+        let item = SidebarItemID::new("00000000-0000-4000-8000-000000000134");
+        let active_item = SidebarItemID::new("00000000-0000-4000-8000-000000000135");
+        let second = first.sibling_window(
+            window.clone(),
+            space.clone(),
+            "https://closed.example/".into(),
+            HostWindowId(1),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+        );
+        let mut second = second;
+        let profile = first.app.borrow().document.profiles().unwrap()[0]
+            .id
+            .clone();
+        first
+            .app
+            .borrow_mut()
+            .document
+            .open_window(
+                window.clone(),
+                space.clone(),
+                profile,
+                PaneID::new("00000000-0000-4000-8000-000000000133"),
+                item.clone(),
+                "Closed Window",
+                Some("https://closed.example/page".into()),
+            )
+            .unwrap();
+        first
+            .app
+            .borrow_mut()
+            .document
+            .open_tab(
+                &window,
+                &space,
+                PaneID::new("00000000-0000-4000-8000-000000000136"),
+                active_item.clone(),
+                Some("Active".into()),
+                Some("https://closed.example/active".into()),
+                true,
+            )
+            .unwrap();
+        first.app.borrow_mut().open_windows = 2;
+        first
+            .app
+            .borrow_mut()
+            .document
+            .close_tab(&window, &space, &active_item, true, 0.0)
+            .unwrap();
+        first
+            .app
+            .borrow_mut()
+            .document
+            .close_tab(&window, &space, &item, true, 0.0)
+            .unwrap();
+        assert_eq!(
+            first
+                .app
+                .borrow_mut()
+                .document
+                .close_window(&window)
+                .unwrap(),
+            crab_state::CloseWindowOutcome::Closed
+        );
+        first.app.borrow_mut().open_windows = 0;
+
+        handle_reopen(&mut second, false);
+        assert_eq!(second.ui.window, window);
+        assert_eq!(second.ui.space, space);
+        assert_eq!(
+            second
+                .app
+                .borrow()
+                .document
+                .active_item(&window)
+                .unwrap()
+                .id,
+            active_item
+        );
+        assert_eq!(
+            second
+                .app
+                .borrow()
+                .document
+                .tabs(&window, &space)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            second.app.borrow().document.current_url(&window),
+            Some("https://closed.example/active")
+        );
+        assert_eq!(second.app.borrow().open_windows, 1);
+        assert!(!second.app.borrow().shutdown);
+    }
+
+    #[test]
+    fn reopen_restores_archived_tabs_into_the_retained_last_window() {
+        let mut state = initial_state();
+        let window = state.ui.window.clone();
+        let space = state.ui.space.clone();
+        let item = state.active_id().unwrap();
+        state
+            .app
+            .borrow_mut()
+            .document
+            .close_tab(&window, &space, &item, true, 0.0)
+            .unwrap();
+        assert!(!window_has_tabs(&state));
+        state.app.borrow_mut().open_windows = 0;
+
+        handle_reopen(&mut state, false);
+
+        assert_eq!(state.ui.window, window);
+        assert_eq!(state.ui.space, space);
+        assert_eq!(
+            state.app.borrow().document.active_item(&window).unwrap().id,
+            item
+        );
+        assert_eq!(
+            state
+                .app
+                .borrow()
+                .document
+                .tabs(&window, &space)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(state.app.borrow().open_windows, 1);
+    }
+
+    #[test]
     fn the_context_sidebar_yields_before_the_page_does() {
         // 44 + 168 + 296 = 508 of chrome; 1,280 leaves 772 for the page.
         assert!(context_visible(1_280.0, TAB_COLUMN_WIDTH, false, false));
@@ -2839,19 +4617,79 @@ mod tests {
     #[test]
     fn resolving_an_expired_approval_drops_it_and_explains_why() {
         let mut state = initial_state();
-        state.approvals.push(crab_agent::endpoint::ApprovalRequest {
-            id: 7,
+        state
+            .ui
+            .approvals
+            .push(crab_agent::endpoint::ApprovalRequest {
+                id: 7,
+                tool: "click".into(),
+                capability: "act:page".into(),
+                origin: Some("https://bank.example".into()),
+                title: None,
+                reason: "Sensitive site.".into(),
+                created_at: "2026-11-18T00:00:00Z".into(),
+                expires_in_seconds: 120,
+            });
+        approvals::resolve(&mut state, crab_agent::endpoint::ApprovalDecision::Deny);
+        assert!(state.ui.approvals.is_empty());
+        assert!(state.ui.notice.contains("expired"), "{}", state.ui.notice);
+    }
+
+    #[test]
+    fn approvals_are_visible_and_resolved_only_in_their_own_window() {
+        let mut first = initial_state();
+        profiles::configure_product(&mut first, false, true).unwrap();
+        let second_window = WindowID::new("00000000-0000-4000-8000-000000000121");
+        let second_space = SpaceID::new("00000000-0000-4000-8000-000000000122");
+        let second = first.sibling_window(
+            second_window,
+            second_space,
+            "https://second.example/".into(),
+            HostWindowId(1),
+            Rc::new(RefCell::new(AttachmentState::Pending)),
+        );
+        let mut second = second;
+        let support = std::env::temp_dir().join(format!(
+            "crab-approval-isolation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&support).unwrap();
+        agent::configure(&mut first, &support, config::AgentMode::ReadOnly).unwrap();
+
+        let request = |id| crab_agent::endpoint::ApprovalRequest {
+            id,
             tool: "click".into(),
             capability: "act:page".into(),
-            origin: Some("https://bank.example".into()),
+            origin: Some("https://example.test".into()),
             title: None,
-            reason: "Sensitive site.".into(),
+            reason: "Confirm this action.".into(),
             created_at: "2026-11-18T00:00:00Z".into(),
             expires_in_seconds: 120,
-        });
-        approvals::resolve(&mut state, crab_agent::endpoint::ApprovalDecision::Deny);
-        assert!(state.approvals.is_empty());
-        assert!(state.ui.notice.contains("expired"), "{}", state.ui.notice);
+        };
+        first.ui.approvals.push(request(71));
+        assert!(approvals::pending(&first));
+        assert!(!approvals::pending(&second));
+
+        second.ui.approvals.push(request(72));
+        approvals::resolve(&mut first, crab_agent::endpoint::ApprovalDecision::Deny);
+        assert!(!first.ui.approvals.iter().any(|approval| approval.id == 71));
+        assert!(second.ui.approvals.iter().any(|approval| approval.id == 72));
+
+        first.ui.approvals.push(request(73));
+        approvals::resolve(
+            &mut first,
+            crab_agent::endpoint::ApprovalDecision::AllowOnce,
+        );
+        assert!(!first.ui.approvals.iter().any(|approval| approval.id == 73));
+        assert!(second.ui.approvals.iter().any(|approval| approval.id == 72));
+        assert!(approvals::pending(&second));
+
+        agent::stop(&mut first);
+        std::fs::remove_dir_all(support).unwrap();
     }
 
     #[test]
@@ -2870,17 +4708,20 @@ mod tests {
         agent::configure(&mut state, &root, config::AgentMode::ReadOnly).unwrap();
         assert!(root.join("rust-agent-read.json").exists());
         agent::pause(&mut state);
-        assert!(state.agent.is_none());
+        assert!(state.app.borrow_mut().agent.is_none());
         assert!(!root.join("rust-agent-read.json").exists());
         agent::resume(&mut state);
-        assert!(state.agent.is_some());
+        assert!(state.app.borrow_mut().agent.is_some());
         assert!(root.join("rust-agent-read.json").exists());
         agent::end_session(&mut state);
-        assert!(state.agent.is_none());
-        assert!(state.agent_mode.is_none());
+        assert!(state.app.borrow_mut().agent.is_none());
+        assert!(state.app.borrow_mut().agent_mode.is_none());
         assert!(!root.join("rust-agent-read.json").exists());
         agent::resume(&mut state);
-        assert!(state.agent.is_none(), "End must not be undone by Resume");
+        assert!(
+            state.app.borrow_mut().agent.is_none(),
+            "End must not be undone by Resume"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2901,6 +4742,8 @@ mod tests {
         commit_closed_tab(&mut state, &work_tab);
         assert!(
             state
+                .app
+                .borrow_mut()
                 .document
                 .tabs(&state.ui.window, &work_space)
                 .unwrap()
@@ -2908,6 +4751,8 @@ mod tests {
         );
         assert_eq!(
             state
+                .app
+                .borrow_mut()
                 .document
                 .tabs(&state.ui.window, &personal_space)
                 .unwrap()
@@ -2917,6 +4762,227 @@ mod tests {
         );
         assert!(window_has_tabs(&state));
         assert!(!state.ui.browsers.contains_key(&work_tab));
+    }
+
+    #[test]
+    fn command_shift_t_restores_archive_in_its_profile_space_and_plain_command_t_stays_new_tab() {
+        let mut state = initial_state();
+        let mut tx = Tx::default();
+        profiles::configure(&mut state).unwrap();
+        let personal_space = state.ui.space.clone();
+        profiles::add_profile(&mut state, "Work", &mut tx).unwrap();
+        let work_space = state.ui.space.clone();
+        let first = state.active_id().unwrap();
+        let second = SidebarItemID::new("tab-work-second");
+        let work_profile = state
+            .app
+            .borrow()
+            .document
+            .workspace()
+            .window(&state.ui.window)
+            .unwrap()
+            .space(&work_space)
+            .unwrap()
+            .profile_id
+            .clone();
+        state
+            .app
+            .borrow_mut()
+            .document
+            .open_tab(
+                &state.ui.window,
+                &work_space,
+                PaneID::new("pane-work-second"),
+                second.clone(),
+                Some("Second".into()),
+                Some("https://second.example/".into()),
+                true,
+            )
+            .unwrap();
+        commit_closed_tab(&mut state, &second);
+        commit_closed_tab(&mut state, &first);
+        let remote_window = WindowID::new("window-work-remote");
+        let remote_space = SpaceID::new("space-work-remote");
+        let remote_pane = PaneID::new("pane-work-remote");
+        let remote_tab = SidebarItemID::new("tab-work-remote");
+        state
+            .app
+            .borrow_mut()
+            .document
+            .open_window(
+                remote_window.clone(),
+                remote_space.clone(),
+                work_profile,
+                remote_pane,
+                remote_tab.clone(),
+                "Work window",
+                Some("https://remote.example/".into()),
+            )
+            .unwrap();
+        commit_closed_tab(&mut state, &remote_tab);
+        {
+            let app = state.app.borrow();
+            let value = app.document.to_value().unwrap();
+            let archived_profile = value["document"]["archive"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["profileID"]["rawValue"]
+                .as_str()
+                .unwrap();
+            let work_profile = app
+                .document
+                .workspace()
+                .window(&state.ui.window)
+                .unwrap()
+                .space(&work_space)
+                .unwrap()
+                .profile_id
+                .as_str();
+            assert_eq!(archived_profile, work_profile);
+        }
+        state.ui.space = personal_space.clone();
+        state
+            .app
+            .borrow_mut()
+            .document
+            .select_space(&state.ui.window, &personal_space)
+            .unwrap();
+
+        let reopen = KeyEvent {
+            key: Key::Command('t'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert!(key(&mut state, &reopen, &mut tx));
+        {
+            let app = state.app.borrow();
+            let window = app.document.workspace().window(&remote_window).unwrap();
+            assert_eq!(
+                window.active_space_id_for_selection(),
+                Some(&remote_space),
+                "restore must activate the originating window and space"
+            );
+            assert_eq!(
+                app.document.active_item(&remote_window).unwrap().id,
+                remote_tab
+            );
+            assert_eq!(
+                app.document
+                    .tabs(&remote_window, &remote_space)
+                    .unwrap()
+                    .len(),
+                1,
+            );
+            assert_eq!(
+                app.document.to_value().unwrap()["document"]["archive"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+
+        assert!(key(&mut state, &reopen, &mut tx));
+        {
+            let app = state.app.borrow();
+            assert_eq!(
+                app.document.active_item(&state.ui.window).unwrap().id,
+                first
+            );
+            assert_eq!(
+                app.document
+                    .tabs(&state.ui.window, &work_space)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                app.document.to_value().unwrap()["document"]["archive"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+        assert_eq!(state.ui.space, work_space);
+
+        assert!(key(&mut state, &reopen, &mut tx));
+        {
+            let app = state.app.borrow();
+            assert_eq!(
+                app.document.active_item(&state.ui.window).unwrap().id,
+                second
+            );
+            assert!(
+                app.document.to_value().unwrap()["document"]["archive"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        let before = state
+            .app
+            .borrow()
+            .document
+            .tabs(&state.ui.window, &state.ui.space)
+            .unwrap()
+            .len();
+        let new_tab = KeyEvent {
+            key: Key::Command('t'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        assert!(key(&mut state, &new_tab, &mut tx));
+        assert_eq!(
+            state
+                .app
+                .borrow()
+                .document
+                .tabs(&state.ui.window, &state.ui.space)
+                .unwrap()
+                .len(),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn command_shift_t_empty_archive_is_a_noticed_noop() {
+        let mut state = initial_state();
+        profiles::configure(&mut state).unwrap();
+        let event = KeyEvent {
+            key: Key::Command('t'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..Default::default()
+            },
+        };
+        let before = state
+            .app
+            .borrow()
+            .document
+            .tabs(&state.ui.window, &state.ui.space)
+            .unwrap()
+            .len();
+        assert!(key(&mut state, &event, &mut Tx::default()));
+        assert_eq!(state.ui.notice, "No recently closed tabs.");
+        assert_eq!(
+            state
+                .app
+                .borrow()
+                .document
+                .tabs(&state.ui.window, &state.ui.space)
+                .unwrap()
+                .len(),
+            before
+        );
     }
 
     #[test]
@@ -2933,47 +4999,58 @@ mod tests {
             state.ui.notice.is_empty(),
             "off-space close must not produce a space mismatch"
         );
-        assert_eq!(state.document.workspace().profiles.len(), 2);
+        assert_eq!(
+            state.app.borrow_mut().document.workspace().profiles.len(),
+            2
+        );
     }
 
     #[test]
     fn bookmark_toggle_saves_and_removes_for_the_active_profile() {
         let mut state = initial_state();
-        state.initial_url = "https://example.test/".into();
+        state.app.borrow_mut().initial_url = "https://example.test/".into();
         profiles::configure(&mut state).unwrap();
         state
             .ui
             .observed_titles
             .insert(state.active_id().unwrap(), "Example".into());
         toggle_bookmark(&mut state);
-        assert_eq!(state.bookmarks.len(), 1);
-        let saved = state.bookmarks.entries()[0].clone();
+        assert_eq!(state.app.borrow_mut().bookmarks.len(), 1);
+        let saved = state.app.borrow_mut().bookmarks.entries()[0].clone();
         assert_eq!(saved.url, "https://example.test/");
         assert_eq!(saved.title, "Example");
-        let profile_id = state.document.workspace().profiles[0]["id"]["rawValue"]
+        let profile_id = state.app.borrow_mut().document.workspace().profiles[0]["id"]["rawValue"]
             .as_str()
             .unwrap()
             .to_owned();
         assert_eq!(saved.profile_id.unwrap().as_str(), profile_id);
 
         toggle_bookmark(&mut state);
-        assert!(state.bookmarks.is_empty());
+        assert!(state.app.borrow_mut().bookmarks.is_empty());
         assert_eq!(state.ui.notice, "Bookmark removed");
     }
 
     #[test]
     fn address_submission_preserves_supported_urls_and_refuses_executable_schemes() {
         assert_eq!(
-            submitted_url(" https://example.com/path "),
+            submitted_url(
+                " https://example.com/path ",
+                &Settings::default().search_template
+            ),
             Ok("https://example.com/path".into())
         );
         assert_eq!(
-            submitted_url("example.com"),
+            submitted_url("example.com", &Settings::default().search_template),
             Ok("https://example.com/".into())
         );
-        assert!(submitted_url("javascript:alert(1)").is_err());
-        assert!(submitted_url("data:text/html,hello").is_err());
-        assert!(submitted_url(" ").is_err());
+        assert_eq!(
+            submitted_url("rust browser", "https://search.example/?q=%s"),
+            Ok("https://search.example/?q=rust%20browser".into())
+        );
+        let template = Settings::default().search_template;
+        assert!(submitted_url("javascript:alert(1)", &template).is_err());
+        assert!(submitted_url("data:text/html,hello", &template).is_err());
+        assert!(submitted_url(" ", &template).is_err());
     }
 
     #[test]
@@ -3010,6 +5087,8 @@ mod tests {
         let first = state.active_id().unwrap();
         let second = SidebarItemID::new("00000000-0000-4000-8000-000000000007");
         state
+            .app
+            .borrow_mut()
             .document
             .open_tab(
                 &state.ui.window,
@@ -3046,7 +5125,8 @@ mod tests {
         new_tab(&mut state, &mut tx);
 
         let item_id = state.active_id().unwrap();
-        let item = state
+        let app = state.app.borrow();
+        let item = app
             .document
             .workspace()
             .window(&state.ui.window)
@@ -3070,6 +5150,8 @@ mod tests {
         assert_eq!(display_tab_title(&state, &item, "fallback"), "Tab 1");
 
         state
+            .app
+            .borrow_mut()
             .document
             .rename_tab(&state.ui.window, &state.ui.space, &item, None)
             .unwrap();

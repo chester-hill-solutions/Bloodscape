@@ -43,6 +43,7 @@ pub enum SelectionError {
     AgentProfileIsNotRemovable,
     LastProfileIsNotRemovable,
     InvalidProfile(ProfileError),
+    EmptyArchive,
 }
 
 impl std::fmt::Display for SelectionError {
@@ -98,11 +99,21 @@ impl std::fmt::Display for SelectionError {
                 f.write_str("the last person profile cannot be removed")
             }
             Self::InvalidProfile(error) => write!(f, "invalid profile: {error}"),
+            Self::EmptyArchive => f.write_str("archive has no restorable tabs"),
         }
     }
 }
 
 impl std::error::Error for SelectionError {}
+
+/// Shared error type for workspace state reducers.
+pub type StateError = SelectionError;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CloseWindowOutcome {
+    Closed,
+    LastWindow,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct WorkspaceEnvelope {
@@ -192,6 +203,107 @@ impl WorkspaceDocument {
                 extra: Map::new(),
             },
         }
+    }
+
+    /// Opens a normal window with one active space, tab, and pane.
+    ///
+    /// All identities are checked before the workspace is changed, so a refusal
+    /// leaves the document untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_window(
+        &mut self,
+        window_id: WindowID,
+        space_id: SpaceID,
+        profile_id: EngineProfileID,
+        pane_id: PaneID,
+        item_id: SidebarItemID,
+        title: &str,
+        url: Option<String>,
+    ) -> Result<(), StateError> {
+        if self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .any(|window| window.id == window_id)
+        {
+            return Err(SelectionError::DuplicateID);
+        }
+        if !self
+            .profiles()
+            .map_err(SelectionError::InvalidProfile)?
+            .iter()
+            .any(|profile| profile.id == profile_id)
+        {
+            return Err(SelectionError::UnknownProfile);
+        }
+
+        let new_ids = [
+            window_id.as_str(),
+            space_id.as_str(),
+            pane_id.as_str(),
+            item_id.as_str(),
+        ];
+        if new_ids
+            .iter()
+            .enumerate()
+            .any(|(index, id)| new_ids[index + 1..].iter().any(|other| id == other))
+            || self.stable_id_is_in_use(space_id.as_str())
+            || self.stable_id_is_in_use(pane_id.as_str())
+            || self.stable_id_is_in_use(item_id.as_str())
+        {
+            return Err(SelectionError::DuplicateID);
+        }
+
+        let item = make_tab_item(item_id.clone(), Some(title.to_owned()), url);
+        let space = Space {
+            id: space_id.clone(),
+            title: "Personal".into(),
+            profile_id,
+            theme: SpaceTheme::default(),
+            top_apps: vec![],
+            pinned: vec![],
+            unpinned: vec![item],
+            folders: vec![],
+            content: vec![ContentPane {
+                id: pane_id.clone(),
+                item_id,
+                width_mode: PaneWidthMode::Contain,
+                custom_width: None,
+                share: None,
+                extra: Map::new(),
+            }],
+            active_pane_id: Some(pane_id),
+            arrangement: PaneArrangement::Row,
+            pane_layout: None,
+            extra: Map::new(),
+        };
+        self.envelope.document.windows.push(Window {
+            id: window_id,
+            mode: WindowMode::Normal,
+            spaces: vec![space],
+            active_space_id: Some(space_id),
+            extra: Map::new(),
+        });
+        Ok(())
+    }
+
+    /// Closes a window unless it is the last one in the workspace.
+    pub fn close_window(&mut self, window_id: &WindowID) -> Result<CloseWindowOutcome, StateError> {
+        let Some(index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        if self.envelope.document.windows.len() == 1 {
+            return Ok(CloseWindowOutcome::LastWindow);
+        }
+        self.envelope.document.windows.remove(index);
+        Ok(CloseWindowOutcome::Closed)
     }
 
     pub fn from_json(input: &str) -> Result<Self, SelectionError> {
@@ -654,12 +766,112 @@ impl WorkspaceDocument {
                 self.envelope.document.archive.push(serde_json::json!({
                     "id": {"rawValue": item_id.as_str()},
                     "profileID": {"rawValue": archived_profile},
+                    "windowID": {"rawValue": window_id.as_str()},
+                    "spaceID": {"rawValue": space_id.as_str()},
+                    "paneID": {"rawValue": pane.id.as_str()},
                     "item": closed,
                     "archivedAt": archived_at_since_2001
                 }));
             }
         }
         Ok(true)
+    }
+
+    /// Restores the newest archived tab into a new pane in the addressed space.
+    ///
+    /// The archive row is validated before any workspace state is changed.
+    pub fn restore_last_closed_tab(
+        &mut self,
+        window_id: &WindowID,
+        space_id: &SpaceID,
+        pane_id: PaneID,
+    ) -> Result<SidebarItemID, StateError> {
+        let Some(window_index) = self
+            .envelope
+            .document
+            .windows
+            .iter()
+            .position(|window| &window.id == window_id)
+        else {
+            return Err(SelectionError::UnknownWindow);
+        };
+        let Some(space_index) = self.envelope.document.windows[window_index]
+            .spaces
+            .iter()
+            .position(|space| &space.id == space_id)
+        else {
+            return Err(SelectionError::UnknownSpace);
+        };
+
+        let Some(entry) = self.envelope.document.archive.last() else {
+            return Err(SelectionError::EmptyArchive);
+        };
+        let archived_id = entry
+            .get("id")
+            .and_then(|id| id.get("rawValue"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(SidebarItemID::new)
+            .ok_or_else(|| {
+                SelectionError::InvalidDocument("archived tab has no stable ID".into())
+            })?;
+        let archived_item: Value = entry
+            .get("item")
+            .cloned()
+            .ok_or_else(|| SelectionError::InvalidDocument("archive entry has no item".into()))?;
+        let mut item: SidebarItem = serde_json::from_value(archived_item).map_err(|error| {
+            SelectionError::InvalidDocument(format!("archived item is malformed: {error}"))
+        })?;
+        if item.id != archived_id {
+            return Err(SelectionError::InvalidDocument(
+                "archive entry ID does not match its item".into(),
+            ));
+        }
+        if item.content.kind != ItemKind::Tab {
+            return Err(SelectionError::InvalidDocument(
+                "archive entry is not a tab".into(),
+            ));
+        }
+        if self.envelope.document.item_location(&archived_id).is_some()
+            || self
+                .envelope
+                .document
+                .retained_agent_tab_ids
+                .contains(&archived_id)
+            || self.envelope.document.windows.iter().any(|window| {
+                window.spaces.iter().any(|space| {
+                    space.folders.iter().any(|folder| {
+                        folder_id_value(folder) == Some(archived_id.as_str())
+                            || folder_contains_item(folder, &archived_id)
+                    })
+                })
+            })
+            || self
+                .envelope
+                .document
+                .windows
+                .iter()
+                .flat_map(|window| &window.spaces)
+                .flat_map(|space| &space.content)
+                .any(|pane| pane.id == pane_id)
+        {
+            return Err(SelectionError::DuplicateID);
+        }
+
+        item.is_archived = false;
+        let space = &mut self.envelope.document.windows[window_index].spaces[space_index];
+        space.unpinned.push(item);
+        space.content.push(ContentPane {
+            id: pane_id.clone(),
+            item_id: archived_id.clone(),
+            width_mode: PaneWidthMode::Contain,
+            custom_width: None,
+            share: None,
+            extra: Map::new(),
+        });
+        space.active_pane_id = Some(pane_id);
+        self.envelope.document.archive.pop();
+        Ok(archived_id)
     }
 
     /// Updates the stored URL on the typed tab item; no engine/browser state is
@@ -1854,6 +2066,37 @@ impl WorkspaceDocument {
             .windows
             .iter()
             .any(|window| window.spaces.iter().any(|space| &space.id == space_id))
+    }
+
+    fn stable_id_is_in_use(&self, raw_id: &str) -> bool {
+        let workspace = &self.envelope.document;
+        workspace.windows.iter().any(|window| {
+            window.id.as_str() == raw_id
+                || window.spaces.iter().any(|space| {
+                    space.id.as_str() == raw_id
+                        || space
+                            .top_apps
+                            .iter()
+                            .chain(&space.pinned)
+                            .chain(&space.unpinned)
+                            .any(|item| item.id.as_str() == raw_id)
+                        || space.content.iter().any(|pane| pane.id.as_str() == raw_id)
+                        || space
+                            .folders
+                            .iter()
+                            .any(|folder| folder_id_value(folder) == Some(raw_id))
+                })
+        }) || workspace
+            .retained_agent_tab_ids
+            .iter()
+            .any(|id| id.as_str() == raw_id)
+            || workspace.archive.iter().any(|entry| {
+                entry
+                    .get("id")
+                    .and_then(|id| id.get("rawValue"))
+                    .and_then(Value::as_str)
+                    == Some(raw_id)
+            })
     }
 }
 

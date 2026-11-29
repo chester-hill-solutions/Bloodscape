@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "source": "Sources/AgentSurface/ToolCatalog.swift: ToolCatalog.all descriptor array order",
+  "source": "Sources/AgentSurface/ToolCatalog.swift: ToolCatalog.all descriptor array order; list_bookmarks is a Rust desktop extension",
   "source_sha256": "baa292377c87b20bc80121275f2fdd8faca70e235c12772d14bc1e2e39ba138f",
-  "count": 69,
+  "count": 70,
   "tools": [
     {
       "name": "list_windows",
@@ -50,14 +50,21 @@
       "name": "search_history",
       "title": "Search history",
       "summary": "Visited pages in this session's own profile whose title or address matches a query, newest first.",
-      "inputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Match against page title or address.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50}},\"required\":[]}",
+      "inputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Match against page title or address.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50},\"profile_id\":{\"type\":\"string\",\"description\":\"Must be this session's profile (pf_*); other profiles are refused.\"}},\"required\":[]}",
       "returnsPageContent": true
     },
     {
       "name": "list_downloads",
       "title": "List downloads",
       "summary": "Recent downloads recorded for this session's own profile, with their state and origin. Scoped like history: a download started in a person's shared tab belongs to that person's profile and is not listed here, even though the click that started it came from this session.",
-      "inputSchema": "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50}},\"required\":[]}",
+      "inputSchema": "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50},\"profile_id\":{\"type\":\"string\",\"description\":\"Must be this session's profile (pf_*); other profiles are refused.\"}},\"required\":[]}",
+      "returnsPageContent": true
+    },
+    {
+      "name": "list_bookmarks",
+      "title": "List bookmarks",
+      "summary": "Recent bookmarks recorded for this session's own profile.",
+      "inputSchema": "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50},\"profile_id\":{\"type\":\"string\",\"description\":\"Must be this session's profile (pf_*); other profiles are refused.\"}},\"required\":[]}",
       "returnsPageContent": true
     },
     {

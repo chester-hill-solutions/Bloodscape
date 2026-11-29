@@ -108,6 +108,7 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             navigate(state, tx);
         }
         "new_tab" => new_tab(state, tx),
+        "new_window" => open_new_window(state),
         "select_tab" => {
             let Some(item) = text("item") else {
                 return json!({"ok": false, "error": "item is required"});
@@ -142,13 +143,14 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             let Some(position) = crab_state::PaneDropPosition::parse(&position) else {
                 return json!({"ok": false, "error": "position must be left, right, top, bottom or center"});
             };
-            match state.document.move_pane_beside(
+            let moved = state.app.borrow_mut().document.move_pane_beside(
                 &state.ui.window,
                 &state.ui.space,
                 &SidebarItemID::new(source),
                 &SidebarItemID::new(target),
                 position,
-            ) {
+            );
+            match moved {
                 Ok(()) => {
                     state.sync_browsers();
                     tx.wake_after(Duration::from_millis(1));
@@ -163,12 +165,13 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
             ) else {
                 return json!({"ok": false, "error": "split and fraction are required"});
             };
-            match state.document.resize_pane_split(
+            let resized = state.app.borrow_mut().document.resize_pane_split(
                 &state.ui.window,
                 &state.ui.space,
                 &split,
                 fraction,
-            ) {
+            );
+            match resized {
                 Ok(()) => {
                     state.sync_browsers();
                     tx.wake_after(Duration::from_millis(1));
@@ -208,10 +211,13 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
                     None => return json!({"ok": false, "error": "no active tab"}),
                 },
             };
-            match state
-                .document
-                .move_pane_by(&state.ui.window, &state.ui.space, &item, delta)
-            {
+            let moved = state.app.borrow_mut().document.move_pane_by(
+                &state.ui.window,
+                &state.ui.space,
+                &item,
+                delta,
+            );
+            match moved {
                 Ok(()) => {
                     state.sync_browsers();
                     tx.wake_after(Duration::from_millis(1));
@@ -233,7 +239,7 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
         }
         "toggle_sidebar" => state.ui.context_collapsed = !state.ui.context_collapsed,
         "open_settings" => settings::open(state),
-        "quit" => request_close(state, tx),
+        "quit" => request_app_quit(state, tx),
         other => return json!({"ok": false, "error": format!("unknown op {other}")}),
     }
     let mut reply = snapshot(state);
@@ -244,20 +250,22 @@ fn run_op(state: &mut State, tx: &mut Tx, op: &str, request: &Value) -> Value {
 
 /// The shell as an agent sees it: what is open, what is active, what it shows.
 fn snapshot(state: &State) -> Value {
-    let tabs = state
-        .document
-        .tabs(&state.ui.window, &state.ui.space)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|tab| {
-            json!({
-                "id": tab.id.as_str(),
-                "title": display_tab_title(state, &tab.id, &tab.title),
-                "url": tab.url,
-                "active": tab.is_active,
-            })
+    let tabs = {
+        let app = state.app.borrow();
+        app.document
+            .tabs(&state.ui.window, &state.ui.space)
+            .unwrap_or_default()
+    }
+    .into_iter()
+    .map(|tab| {
+        json!({
+            "id": tab.id.as_str(),
+            "title": display_tab_title(state, &tab.id, &tab.title),
+            "url": tab.url,
+            "active": tab.is_active,
         })
-        .collect::<Vec<_>>();
+    })
+    .collect::<Vec<_>>();
     let panes = pane_items(state)
         .into_iter()
         .map(|(pane, item)| {
@@ -268,6 +276,8 @@ fn snapshot(state: &State) -> Value {
         })
         .collect::<Vec<_>>();
     let split = state
+        .app
+        .borrow()
         .document
         .workspace()
         .window(&state.ui.window)
@@ -277,16 +287,16 @@ fn snapshot(state: &State) -> Value {
             crab_state::PaneLayout::Split { id, .. } => Some(id),
             _ => None,
         });
+    let app = state.app.borrow();
     json!({
         "active_tab": state.active_id().map(|item| item.as_str().to_owned()),
-        "active_pane": state
-            .document
+        "active_pane": app.document
             .workspace()
             .window(&state.ui.window)
             .and_then(|window| window.space(&state.ui.space))
             .and_then(|space| space.effective_active_pane_id())
             .map(|pane| pane.as_str().to_owned()),
-        "url": state.document.current_url(&state.ui.window),
+        "url": app.document.current_url(&state.ui.window),
         "address": state.ui.address.text,
         "tabs": tabs,
         "panes": panes,
@@ -295,7 +305,41 @@ fn snapshot(state: &State) -> Value {
         "sidebar_collapsed": state.ui.context_collapsed,
         "settings_open": settings::is_open(state),
         "library_open": library::is_open(state),
-        "agent_connected": state.agent_clients > 0,
+        "agent_connected": app.agent_clients > 0,
         "components_open": state.ui.components.open,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State::new(
+            std::rc::Rc::new(std::cell::RefCell::new(None)),
+            std::rc::Rc::new(std::cell::RefCell::new(AttachmentState::Pending)),
+            "https://control.example/".into(),
+        )
+    }
+
+    #[test]
+    fn snapshot_builds_titles_without_nested_app_borrows() {
+        let state = state();
+        let snapshot = snapshot(&state);
+        assert_eq!(snapshot["tabs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn quit_control_op_shuts_down_all_windows() {
+        let mut state = state();
+        state.app.borrow_mut().open_windows = 2;
+        let reply = run_op(
+            &mut state,
+            &mut Tx::default(),
+            "quit",
+            &json!({"op": "quit"}),
+        );
+        assert_eq!(reply["ok"], true);
+        assert!(state.app.borrow().shutdown);
+    }
 }

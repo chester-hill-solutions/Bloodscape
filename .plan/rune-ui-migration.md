@@ -1,8 +1,8 @@
 # Rune UI migration and product improvement plan
 
-> **Authority update, 2026-11-15:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan and its R1–R7 milestones control this specification. Rust/Rune is the primary product engineering target now, including native CEF, state/stores, agent service and CLI. Old Swift-owner/adapter/fallback architectures, Swift regression prerequisites and gate-first task dependencies below are superseded. V25 already runs on the Rust CEF host; remaining work productizes and completes that implementation. Browser/AX/store/security cases qualify the Rust product for cutover/release; they do not require rebuilding Swift.
+> **Authority update, 2026-11-23:** [MASTER-PLAN.md](../MASTER-PLAN.md) is the sole active execution plan. R1, R2 and R7 are **complete**, the Swift application and Rune/CEF spike are **retired** (`d790af88` / `897c114e`), and `rust/crab-app` (`crabscape`) is the sole product build. Keep this file only as the historical U0–U6 contract reference; any "next milestone" or V25/R1/R2 wording below is historical.
 
-**Status:** active migration specification; implementation is underway, while cutover/release acceptance remains open.\
+**Status:** historical migration specification (R1/R2/R7 complete; active sequencing is in [MASTER-PLAN.md](../MASTER-PLAN.md) §3).
 **Reviewed:** 2026-11-15; current sequencing follows [MASTER-PLAN.md](../MASTER-PLAN.md).\
 **Target:** the complete application in Rust using Rune, starting on macOS: UI, application/state, agent service, CEF integration and platform lifecycle. Retain Chromium/CEF; remove the app-owned Swift build/runtime dependency.\
 **Companion:** [Rune framework research](rune-framework-research.md).\

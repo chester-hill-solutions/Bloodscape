@@ -1,7 +1,8 @@
 # Rust profile parity — identity, switcher and persistence
 
-Status: implemented and accepted on `feat/harbour-har1`; packaged evidence is
-[profile-slice-validation.json](../../evidence/profile-slice-validation.json).
+Status: implemented and accepted (merged on `main`; bookmarks/downloads and Library panel
+subsequently landed too). Packaged evidence is
+[profile-slice-validation.json](../evidence/profile-slice-validation.json).
 Owner: profile slice (person identity), Rust product. Supporting design;
 [MASTER-PLAN.md](../MASTER-PLAN.md) owns scheduling.
 Supersedes: the disposable `--profiles` A/B preview harness.
@@ -88,10 +89,10 @@ slice is deliberately better.
 
 | Item | Why | Where |
 | --- | --- | --- |
-| Per-profile bookmarks/downloads scoping | Those stores are not ported yet | R4 |
-| Per-site permission memory keyed by storage id | Permission UI/memory is not ported | R4 |
+| Per-profile bookmarks/downloads scoping | **Done since this slice** — `bookmarks.json`, `downloads.json`, toolbar star (`⌘D`) and Library panel (`⌘Y`) are implemented and profile-scoped on `main` | Done |
+| Per-site permission memory keyed by storage id | Permission memory persistence is not ported yet | R4 |
 | Agent per-session spaces (`Agent — <client>`) | R5 agent service work, independent of person profiles | R5 |
-| Importing a Swift `workspace.json` | Requires `legacy:pf_*` storage-id migration and backed-up-store qualification | R6 |
+| Importing a Swift `workspace.json` | Deliberately out of scope per [MASTER-PLAN.md](../MASTER-PLAN.md) §4 | Out of scope |
 
 ## 5. History (per-profile attribution)
 
@@ -119,8 +120,8 @@ since 2001) and preserves unported fields. Rules:
   atomic (temp + fsync + rename) and independent of the workspace write.
 
 Limits: only the active tab's settle is observed, so a background tab records
-when it is next active and settles again; there is no history surface yet, and
-bookmarks/downloads are still unported.
+when it is next active and settles again. (History UI, `bookmarks.json` and
+`downloads.json` have since landed in the Library panel on `main`.)
 
 ## 6. Evidence
 
@@ -133,11 +134,11 @@ refusal, engine context kind, Escape routing, delete selection and refusals).
 `crab-cef` tests cover cache-directory removal, symlink refusal and orphan
 purging.
 
-Native: [profile-slice validation receipt](../../evidence/profile-slice-validation.json)
+Native: [profile-slice validation receipt](../evidence/profile-slice-validation.json)
 (create → rename → private → switch → restart, then delete → confirm → startup
 purge, with the workspace projection and clean exits).
 
-## 6. Open risks
+## 7. Open risks
 
 - The switcher is constrained to the 164 pt context column, so a long profile
   list scrolls in a bounded region rather than opening a sheet. The list, create,

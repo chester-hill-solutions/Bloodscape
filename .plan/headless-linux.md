@@ -1,8 +1,9 @@
 # Headless Linux browser for VM delivery
 
-**Date:** 2026-11-18. **Status:** first slice implemented on `feat/harbour-har1`; container
-image authored, not yet built here (no Docker daemon in this environment).
-**Owner:** R8 in [MASTER-PLAN.md](../MASTER-PLAN.md).
+**Date:** 2026-11-18 (reconciled 2026-11-23). **Status:** v1 bar met and merged on `main`;
+hardened OCI container built and verified on Linux arm64 and the user's x86_64 Ubuntu host
+(28 tools, `--probe` ok).
+**Owner:** R8 in [MASTER-PLAN.md](../MASTER-PLAN.md) (sole schedule).
 
 ## Decision
 
@@ -73,7 +74,7 @@ VM can mount the same directory. The socket is never published on TCP in this sl
 | H1 | Frame-scoped perception and actions (`list_frames`, frame handles) | parent | done for same-origin, cross-origin and nested frames; `frame_smoke.py` passes |
 | H2 | Downloads/uploads (`list_downloads`, bounded agent inbox) | parent | done; `transfer_smoke.py` passes |
 | H3 | Remote transport | parent | loopback TCP bridge + SSH tunnel; refuses non-loopback binds |
-| H4 | VM/container qualification | operator/CI | Linux arm64 container built; `--check`, `--probe` 28 tools and a real PNG pass; native x86_64 pending on the Ubuntu machine |
+| H4 | VM/container qualification | operator/CI | Hardened container built and verified on Linux arm64 and x86_64 Ubuntu host (`--check`, `--probe` 28 tools, real PNG); remaining items tracked in [MASTER-PLAN.md](../MASTER-PLAN.md) §3 R8 & [`VM.md`](../rust/crab-headless/VM.md) |
 | H5 | Task eval suite beyond the smoke | delegated then parent | `eval.py` passes; 28 tools |
 | S1 | Extract `crab-browser-core` and move the shell onto it | parent | design in [shell-on-core](shell-on-core.md) |
 
@@ -99,18 +100,15 @@ external check), an interactive per-action approval UI (headless uses a
 launch-time sensitive allowlist plus SSH transport), idle tab reclamation, and
 the shell (S1–S5).
 
-## Next
+## Remaining work (owned by MASTER-PLAN.md §3 R8)
 
-1. **Container qualification:** build and run the image on a Linux VM; verify non-root
-   Chromium, fonts, `/data` socket access, SIGTERM shutdown and a restart.
-2. **Verb completion:** the remaining desktop-only verbs. Frame reads/actions,
-   transfers, waits and the remote bridge are landed.
-3. **Transport:** an authenticated TCP/loopback listener for clients that cannot mount
-   the Unix socket. No unauthenticated remote endpoint.
-4. **Resource bounds:** per-tab memory/page caps, screenshot byte caps, idle tab
-   reclamation and a maximum client count.
-5. **VM image:** pin Chromium, add a systemd unit/health probe, and document the
-   container-versus-VM isolation boundary.
+This file does not schedule work; [MASTER-PLAN.md](../MASTER-PLAN.md) §3 R8 owns the
+remaining headless items (authenticated non-SSH TCP/loopback transport, idle-tab
+reclamation and per-tab memory caps, systemd unit / container-vs-VM isolation note,
+public GHCR package visibility, and signing off [`VM.md`](../rust/crab-headless/VM.md)'s
+qualification checklist). Frame reads/actions, `--probe`, 8 MiB screenshot caps, 12-tab
+caps, client limits (4 MCP / 8 TCP) and hardened arm64/x86_64 container verification are
+already landed.
 
 ## Security notes
 

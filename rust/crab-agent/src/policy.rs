@@ -297,6 +297,7 @@ const TOOL_CAPABILITIES: &[(&str, Capability)] = &[
     ("list_profiles", Capability::ReadSidebar),
     ("search_history", Capability::ReadSidebar),
     ("list_downloads", Capability::ReadSidebar),
+    ("list_bookmarks", Capability::ReadSidebar),
     ("capabilities", Capability::ReadSidebar),
     ("get_journal", Capability::ReadSidebar),
     ("get_cooperation", Capability::ReadSidebar),

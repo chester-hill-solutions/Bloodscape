@@ -13,6 +13,22 @@ ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / "Sources/AgentSurface/ToolCatalog.swift"
 ENGINE = ROOT / "Sources/EngineBridge/EngineTab.swift"
 OUTPUT = Path(__file__).with_name("catalog.json")
+DESKTOP_EXTENSION = {
+    "name": "list_bookmarks",
+    "title": "List bookmarks",
+    "summary": "Recent bookmarks recorded for this session's own profile.",
+    "inputSchema": (
+        '{"type":"object","properties":{"limit":{"type":"integer","minimum":1,'
+        '"maximum":200,"default":50},"profile_id":{"type":"string","description":'
+        '"Must be this session\'s profile (pf_*); other profiles are refused."}},'
+        '"required":[]}'
+    ),
+    "returnsPageContent": True,
+}
+PROFILE_ID_PROPERTY = {
+    "type": "string",
+    "description": "Must be this session's profile (pf_*); other profiles are refused.",
+}
 
 
 def skip_string(source: str, index: int) -> int:
@@ -180,10 +196,22 @@ def extract() -> dict:
             "returnsPageContent": content,
         })
     if len(descriptors) != 69:
-        raise ValueError(f"expected 69 descriptors, extracted {len(descriptors)}")
+        raise ValueError(f"expected 69 Swift descriptors, extracted {len(descriptors)}")
     names = [tool["name"] for tool in descriptors]
     if len(set(names)) != 69:
         raise ValueError("catalog contains duplicate names")
+    for descriptor in descriptors:
+        if descriptor["name"] in {"search_history", "list_downloads"}:
+            schema = json.loads(descriptor["inputSchema"])
+            schema["properties"]["profile_id"] = PROFILE_ID_PROPERTY
+            descriptor["inputSchema"] = json.dumps(schema, separators=(",", ":"))
+    downloads_index = next(
+        index for index, descriptor in enumerate(descriptors) if descriptor["name"] == "list_downloads"
+    )
+    descriptors.insert(downloads_index + 1, DESKTOP_EXTENSION)
+    extended_names = [tool["name"] for tool in descriptors]
+    if len(set(extended_names)) != len(extended_names):
+        raise ValueError("desktop extension duplicates a source tool name")
     for descriptor in descriptors:
         try:
             schema = json.loads(descriptor["inputSchema"])
@@ -193,7 +221,7 @@ def extract() -> dict:
             raise ValueError(f"{descriptor['name']} inputSchema must be a JSON object")
     return {
         "schema_version": 1,
-        "source": "Sources/AgentSurface/ToolCatalog.swift: ToolCatalog.all descriptor array order",
+        "source": "Sources/AgentSurface/ToolCatalog.swift: ToolCatalog.all descriptor array order; list_bookmarks is a Rust desktop extension",
         "source_sha256": hashlib.sha256(section.encode()).hexdigest(),
         "count": len(descriptors),
         "tools": descriptors,

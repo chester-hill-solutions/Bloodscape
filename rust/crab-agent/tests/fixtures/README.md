@@ -2,7 +2,7 @@
 
 These fixtures are sanitized, source-derived compatibility vectors, not live captures.
 
-- `authority_tool_capabilities.json` was mechanically extracted from the complete static `toolCapabilities` table in `Sources/AgentSurface/PolicyEngine.swift` (69 names). A test compares every map entry against the Rust policy implementation so a Swift catalog edit makes drift visible.
+- `authority_tool_capabilities.json` mirrors the static tool capabilities in `Sources/AgentSurface/PolicyEngine.swift`, with the Rust desktop-only `list_bookmarks` extension. A test compares every map entry against the Rust policy implementation so a Swift catalog edit makes drift visible.
 - `authority_grant_readonly.json` records the exact `SessionGrant.readOnly` Codable shape/raw values from `Sources/AgentSurface/SessionGrant.swift`.
 - `authority_policy_cases.json` records selected decisions and exact reason strings from `PolicyEngine.swift`, including the custom decision wire representation.
 - `authority_digest_vectors.json` applies the exact domain-separated SHA-256 input defined by `AuditLog.swift` and the sorting/separation behaviors asserted in `Tests/AgentSurfaceTests/AuditLogTests.swift`.

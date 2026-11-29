@@ -235,7 +235,7 @@ fn read_endpoint_serves_live_tab_and_audits_denied_writer_without_raw_url() {
         request(2, "tools/list", json!({})),
     );
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 69);
+    assert_eq!(tools.len(), 70);
     let tabs = tools
         .iter()
         .find(|tool| tool["name"] == "list_tabs")

@@ -32,7 +32,7 @@ enum FocusField {
 }
 
 #[derive(Default)]
-struct Switcher {
+pub(super) struct Switcher {
     open: bool,
     name: TextEdit,
     rename: TextEdit,
@@ -51,24 +51,22 @@ pub(super) struct ProfileUi {
     pub(super) enabled: bool,
     /// Per-space chat drafts survive a profile switch and stay in memory only.
     drafts: BTreeMap<SpaceID, String>,
-    pending_response_profiles: std::collections::BTreeSet<String>,
     pub(super) private_preview: bool,
     pub(super) private_profile_id: Option<String>,
     pub(super) private_space_id: Option<SpaceID>,
     pub(super) agent_enabled: bool,
     pub(super) agent_profile_id: Option<String>,
     pub(super) agent_space_id: Option<SpaceID>,
-    switcher: Switcher,
 }
 
 pub(super) fn enabled(state: &State) -> bool {
-    state.profile_ui.enabled
+    state.app.borrow().profile_ui.enabled
 }
 
 /// Whether the profile switcher is presented. Chrome focus and Escape routing
 /// consult this so a page never keeps input while the panel is open.
 pub(super) fn switcher_open(state: &State) -> bool {
-    state.profile_ui.switcher.open
+    state.ui.profile_switcher.open
 }
 
 /// First run: one durable person profile with one space and tab. A restored
@@ -85,14 +83,15 @@ pub(super) fn configure(state: &mut State) -> Result<(), String> {
         PaneID::new(DEFAULT_PANE_ID),
         SidebarItemID::new(DEFAULT_ITEM_ID),
         DEFAULT_SPACE_TITLE,
-        Some(state.initial_url.clone()),
+        Some(state.app.borrow_mut().initial_url.clone()),
     );
-    state.document = document;
+    state.app.borrow_mut().document = document;
     state.ui.window = WindowID::new(WINDOW_ID);
     state.ui.space = SpaceID::new(DEFAULT_SPACE_ID);
-    state.profile_ui.enabled = true;
-    state.profile_ui.switcher = Switcher::default();
-    validate_product_document(state, &state.document)
+    state.app.borrow_mut().profile_ui.enabled = true;
+    state.ui.profile_switcher = Switcher::default();
+    let document = state.app.borrow().document.clone();
+    validate_product_document(state, &document)
 }
 
 /// Product topology: person profiles plus, when asked for, one session-only
@@ -103,28 +102,37 @@ pub(super) fn configure_product(
     include_agent: bool,
 ) -> Result<(), String> {
     configure(state)?;
-    state.profile_ui.private_preview = include_private;
-    state.profile_ui.agent_enabled = include_agent;
+    state.app.borrow_mut().profile_ui.private_preview = include_private;
+    state.app.borrow_mut().profile_ui.agent_enabled = include_agent;
     if include_private {
-        state.document =
-            append_fresh_private_entries(state, state.document.clone(), state.initial_url.clone())?;
+        let (document, initial_url) = {
+            let app = state.app.borrow();
+            (app.document.clone(), app.initial_url.clone())
+        };
+        let document = append_fresh_private_entries(state, document, initial_url)?;
+        state.app.borrow_mut().document = document;
     }
     if include_agent {
-        state.document = append_agent_entries(state, state.document.clone(), true)?;
+        let document = state.app.borrow().document.clone();
+        let document = append_agent_entries(state, document, true)?;
+        state.app.borrow_mut().document = document;
     }
-    validate_product_document(state, &state.document)
+    let document = state.app.borrow().document.clone();
+    validate_product_document(state, &document)
 }
 
-pub(super) fn agent_profile_id(state: &State) -> Option<&str> {
-    state.profile_ui.agent_profile_id.as_deref()
+pub(super) fn agent_profile_id(state: &State) -> Option<String> {
+    state.app.borrow().profile_ui.agent_profile_id.clone()
 }
 
-pub(super) fn agent_space_id(state: &State) -> Option<&SpaceID> {
-    state.profile_ui.agent_space_id.as_ref()
+pub(super) fn agent_space_id(state: &State) -> Option<SpaceID> {
+    state.app.borrow().profile_ui.agent_space_id.clone()
 }
 
 pub(super) fn is_private_active(state: &State) -> bool {
     state
+        .app
+        .borrow_mut()
         .profile_ui
         .private_space_id
         .as_ref()
@@ -133,6 +141,8 @@ pub(super) fn is_private_active(state: &State) -> bool {
 
 pub(super) fn is_agent_active(state: &State) -> bool {
     state
+        .app
+        .borrow_mut()
         .profile_ui
         .agent_space_id
         .as_ref()
@@ -147,7 +157,12 @@ pub(super) fn validate_product_document(
     document: &WorkspaceDocument,
 ) -> Result<(), String> {
     let workspace = document.workspace();
-    if workspace.windows.len() != 1 || workspace.windows[0].mode != crab_state::WindowMode::Normal {
+    if workspace.windows.is_empty()
+        || workspace
+            .windows
+            .iter()
+            .any(|window| window.mode != crab_state::WindowMode::Normal)
+    {
         return Err(
             "This Rust profile workspace has an unsupported topology; the file was preserved."
                 .into(),
@@ -161,7 +176,7 @@ pub(super) fn validate_product_document(
         if agent.id.as_str() != AGENT_PROFILE_ID {
             return Err("The dedicated agent profile has the wrong identity".into());
         }
-        if state.profile_ui.agent_enabled
+        if state.app.borrow().profile_ui.agent_enabled
             && workspace
                 .windows
                 .iter()
@@ -169,7 +184,7 @@ pub(super) fn validate_product_document(
         {
             return Err("The agent profile space is missing".into());
         }
-    } else if state.profile_ui.agent_enabled {
+    } else if state.app.borrow().profile_ui.agent_enabled {
         return Err("The dedicated agent profile is missing".into());
     }
     Ok(())
@@ -182,7 +197,12 @@ pub(super) fn validate_product_persisted_document(
     document: &WorkspaceDocument,
 ) -> Result<(), String> {
     let workspace = document.workspace();
-    if workspace.windows.len() != 1 || workspace.windows[0].mode != crab_state::WindowMode::Normal {
+    if workspace.windows.is_empty()
+        || workspace
+            .windows
+            .iter()
+            .any(|window| window.mode != crab_state::WindowMode::Normal)
+    {
         return Err(
             "This Rust profile workspace has an unsupported topology; the file was preserved."
                 .into(),
@@ -214,10 +234,14 @@ pub(super) fn restore_product_document(
     mut document: WorkspaceDocument,
 ) -> Result<WorkspaceDocument, String> {
     validate_product_persisted_document(&document)?;
-    if state.profile_ui.agent_enabled {
+    let (agent_enabled, private_preview) = {
+        let app = state.app.borrow();
+        (app.profile_ui.agent_enabled, app.profile_ui.private_preview)
+    };
+    if agent_enabled {
         document = append_agent_entries(state, document, true)?;
     }
-    if state.profile_ui.private_preview {
+    if private_preview {
         if let Some(space) = first_private_space(&document) {
             adopt_private_space(state, &document, space)?;
         } else {
@@ -254,8 +278,8 @@ fn adopt_private_space(
         .and_then(|window| window.space(&space))
         .map(|space| space.profile_id.as_str().to_owned())
         .ok_or_else(|| "The private space is missing from the window".to_owned())?;
-    state.profile_ui.private_profile_id = Some(profile_id);
-    state.profile_ui.private_space_id = Some(space);
+    state.app.borrow_mut().profile_ui.private_profile_id = Some(profile_id);
+    state.app.borrow_mut().profile_ui.private_space_id = Some(space);
     Ok(())
 }
 
@@ -286,10 +310,15 @@ fn append_fresh_private_entries(
             )
         }
     };
-    let window_id = WindowID::new(WINDOW_ID);
+    let window_id = document
+        .workspace()
+        .windows
+        .first()
+        .map(|window| window.id.clone())
+        .unwrap_or_else(|| state.ui.window.clone());
     if let Some(space) = document.first_space_for_profile(&window_id, &profile.id) {
-        state.profile_ui.private_profile_id = Some(profile.id.as_str().to_owned());
-        state.profile_ui.private_space_id = Some(space);
+        state.app.borrow_mut().profile_ui.private_profile_id = Some(profile.id.as_str().to_owned());
+        state.app.borrow_mut().profile_ui.private_space_id = Some(space);
         return Ok(document);
     }
     let token = fresh_token()?;
@@ -326,8 +355,8 @@ fn append_fresh_private_entries(
             )
             .map_err(|error| error.to_string())?;
     }
-    state.profile_ui.private_profile_id = Some(profile.id.as_str().to_owned());
-    state.profile_ui.private_space_id = Some(space);
+    state.app.borrow_mut().profile_ui.private_profile_id = Some(profile.id.as_str().to_owned());
+    state.app.borrow_mut().profile_ui.private_space_id = Some(space);
     Ok(document)
 }
 
@@ -336,7 +365,12 @@ fn append_agent_entries(
     mut document: WorkspaceDocument,
     fresh_tab: bool,
 ) -> Result<WorkspaceDocument, String> {
-    let window_id = WindowID::new(WINDOW_ID);
+    let window_id = document
+        .workspace()
+        .windows
+        .first()
+        .map(|window| window.id.clone())
+        .unwrap_or_else(|| state.ui.window.clone());
     let profiles = document.profiles().map_err(|error| error.to_string())?;
     let agent_profile = profiles
         .iter()
@@ -408,8 +442,8 @@ fn append_agent_entries(
     if !agent.is_agent_profile || agent.storage_id != AGENT_STORAGE {
         return Err("Agent profile metadata is malformed".into());
     }
-    state.profile_ui.agent_profile_id = Some(AGENT_PROFILE_ID.into());
-    state.profile_ui.agent_space_id = Some(SpaceID::new(AGENT_SPACE_ID));
+    state.app.borrow_mut().profile_ui.agent_profile_id = Some(AGENT_PROFILE_ID.into());
+    state.app.borrow_mut().profile_ui.agent_space_id = Some(SpaceID::new(AGENT_SPACE_ID));
     Ok(document)
 }
 
@@ -432,6 +466,8 @@ fn fresh_token() -> Result<String, String> {
 
 fn spec_for_profile(state: &State, id: &str) -> Result<ProfileSpec, String> {
     let profile = state
+        .app
+        .borrow_mut()
         .document
         .profiles()
         .map_err(|error| error.to_string())?
@@ -450,34 +486,45 @@ fn spec_for_profile(state: &State, id: &str) -> Result<ProfileSpec, String> {
 }
 
 pub(super) fn spec_for_space(state: &State, space_id: &SpaceID) -> Result<ProfileSpec, String> {
-    let workspace = state.document.workspace();
-    let profile_id = workspace
-        .windows
-        .iter()
-        .flat_map(|window| &window.spaces)
-        .find(|space| &space.id == space_id)
-        .map(|space| space.profile_id.as_str().to_owned())
-        .ok_or_else(|| "Space metadata is missing".to_owned())?;
+    let profile_id = {
+        let app = state.app.borrow();
+        app.document
+            .workspace()
+            .windows
+            .iter()
+            .flat_map(|window| &window.spaces)
+            .find(|space| &space.id == space_id)
+            .map(|space| space.profile_id.as_str().to_owned())
+    }
+    .ok_or_else(|| "Space metadata is missing".to_owned())?;
     spec_for_profile(state, &profile_id)
 }
 
 pub(super) fn spec_for_item(state: &State, item: &SidebarItemID) -> Result<ProfileSpec, String> {
-    let workspace = state.document.workspace();
-    let Some((_, space)) = workspace.item_location(item) else {
-        return Err("Tab metadata is missing".to_owned());
+    let space_id = {
+        let app = state.app.borrow();
+        app.document
+            .workspace()
+            .item_location(item)
+            .map(|(_, space)| space.clone())
+            .ok_or_else(|| "Tab metadata is missing".to_owned())?
     };
-    spec_for_space(state, space)
+    spec_for_space(state, &space_id)
 }
 
 fn current_profile(state: &State) -> Option<Profile> {
-    let workspace = state.document.workspace();
-    let space = workspace.window(&state.ui.window)?.space(&state.ui.space)?;
-    state
-        .document
+    let app = state.app.borrow();
+    let workspace = app.document.workspace();
+    let profile_id = workspace
+        .window(&state.ui.window)?
+        .space(&state.ui.space)?
+        .profile_id
+        .clone();
+    app.document
         .profiles()
         .ok()?
         .into_iter()
-        .find(|profile| profile.id == space.profile_id)
+        .find(|profile| profile.id == profile_id)
 }
 
 /// Deliberate page-request Review can select the exact request's space while a
@@ -494,14 +541,19 @@ pub(super) fn select_for_review(
     {
         return Err("Profile selection is unavailable while another review is open".into());
     }
-    let workspace = state.document.workspace();
-    let (window, space) = workspace
-        .item_location(item)
-        .ok_or_else(|| "Requested tab is no longer in the workspace".to_owned())?;
-    if window != &state.ui.window {
-        return Err("Requested tab belongs to another window".into());
-    }
-    select_profile_space_internal(state, space.clone(), tx, true)
+    let space = {
+        let app = state.app.borrow();
+        let (window, space) = app
+            .document
+            .workspace()
+            .item_location(item)
+            .ok_or_else(|| "Requested tab is no longer in the workspace".to_owned())?;
+        if window != &state.ui.window {
+            return Err("Requested tab belongs to another window".into());
+        }
+        space.clone()
+    };
+    select_profile_space_internal(state, space, tx, true)
 }
 
 /// Person-facing space selection through the same draft/focus/browser path the
@@ -534,18 +586,29 @@ fn select_profile_space_internal(
     }
     tab_menu::settle(state, tx);
     omnibox::dismiss(state, tx);
-    let Some(window) = state.document.workspace().window(&state.ui.window) else {
+    let belongs = state
+        .app
+        .borrow()
+        .document
+        .workspace()
+        .window(&state.ui.window)
+        .is_some_and(|window| window.spaces.iter().any(|space| space.id == space_id));
+    if !belongs {
         return Err("Profile window is missing".into());
-    };
-    if !window.spaces.iter().any(|space| space.id == space_id) {
-        return Err("Space does not belong to this window".into());
     }
 
     state
+        .app
+        .borrow_mut()
         .profile_ui
         .drafts
         .insert(state.ui.space.clone(), state.ui.draft.text.clone());
-    if let Err(error) = state.document.select_space(&state.ui.window, &space_id) {
+    if let Err(error) = state
+        .app
+        .borrow_mut()
+        .document
+        .select_space(&state.ui.window, &space_id)
+    {
         return Err(error.to_string());
     }
     state.ui.space = space_id.clone();
@@ -555,11 +618,15 @@ fn select_profile_space_internal(
         state.ui.pending_dialogs.clear();
     }
     let next_url = state
+        .app
+        .borrow_mut()
         .document
         .current_url(&state.ui.window)
         .unwrap_or("about:blank")
         .to_owned();
     let next_draft = state
+        .app
+        .borrow_mut()
         .profile_ui
         .drafts
         .get(&space_id)
@@ -597,7 +664,7 @@ pub(super) fn open_switcher(state: &mut State, tx: &mut Tx) {
     let current_name = current_profile(state)
         .map(|profile| profile.name)
         .unwrap_or_default();
-    let switcher = &mut state.profile_ui.switcher;
+    let switcher = &mut state.ui.profile_switcher;
     switcher.open = true;
     switcher.error = None;
     switcher.confirm_delete = None;
@@ -617,7 +684,7 @@ pub(super) fn open_switcher(state: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn close_switcher(state: &mut State, tx: &mut Tx) {
-    let switcher = &mut state.profile_ui.switcher;
+    let switcher = &mut state.ui.profile_switcher;
     if !switcher.open {
         return;
     }
@@ -643,15 +710,15 @@ const SWITCHER_RENAME_KEY: &str = "rust-profile-rename";
 /// Creates a profile with its own durable storage identity and space, then
 /// selects that space. Validation mirrors the shipped Swift copy.
 fn create_profile(state: &mut State, tx: &mut Tx) -> bool {
-    let name = state.profile_ui.switcher.name.text.clone();
+    let name = state.ui.profile_switcher.name.text.clone();
     match add_profile(state, &name, tx) {
         Ok(()) => {
-            state.profile_ui.switcher.name.replace_text("");
+            state.ui.profile_switcher.name.replace_text("");
             close_switcher(state, tx);
             true
         }
         Err(error) => {
-            state.profile_ui.switcher.error = Some(error);
+            state.ui.profile_switcher.error = Some(error);
             false
         }
     }
@@ -677,7 +744,10 @@ pub(super) fn add_profile(state: &mut State, name: &str, _tx: &mut Tx) -> Result
     let (pane, item) =
         next_tab_ids(state).ok_or_else(|| "Workspace ID sequence is exhausted".to_owned())?;
     let space = SpaceID::new(format!("sp_{token}"));
+    let initial_url = state.app.borrow().initial_url.clone();
     state
+        .app
+        .borrow_mut()
         .document
         .open_profile(
             &state.ui.window,
@@ -687,7 +757,7 @@ pub(super) fn add_profile(state: &mut State, name: &str, _tx: &mut Tx) -> Result
             item,
             name.clone(),
             Some("New tab".into()),
-            Some(state.initial_url.clone()),
+            Some(initial_url),
             true,
         )
         .map_err(|error| selection_error_copy(&error, &name))?;
@@ -703,8 +773,8 @@ fn switch_to_profile(state: &mut State, profile_id: &EngineProfileID, tx: &mut T
     if switcher_blocked(state) {
         return;
     }
-    let Ok(profiles) = state.document.switchable_profiles() else {
-        state.profile_ui.switcher.error = Some("This workspace's profiles cannot be read.".into());
+    let Ok(profiles) = state.app.borrow().document.switchable_profiles() else {
+        state.ui.profile_switcher.error = Some("This workspace's profiles cannot be read.".into());
         return;
     };
     let Some(profile) = profiles
@@ -713,10 +783,12 @@ fn switch_to_profile(state: &mut State, profile_id: &EngineProfileID, tx: &mut T
     else {
         return;
     };
-    if let Some(space) = state
+    let space = state
+        .app
+        .borrow()
         .document
-        .first_space_for_profile(&state.ui.window, &profile.id)
-    {
+        .first_space_for_profile(&state.ui.window, &profile.id);
+    if let Some(space) = space {
         let _ = select_profile_space_internal(state, space, tx, false);
     } else {
         if let Some(space) = open_space_for(state, &profile) {
@@ -731,7 +803,8 @@ fn open_space_for(state: &mut State, profile: &Profile) -> Option<SpaceID> {
     let token = fresh_token().ok()?;
     let (pane, item) = next_tab_ids(state)?;
     let space = SpaceID::new(format!("sp_{token}"));
-    match state.document.open_space_for_profile(
+    let initial_url = state.app.borrow().initial_url.clone();
+    let opened = state.app.borrow_mut().document.open_space_for_profile(
         &state.ui.window,
         &profile.id,
         space.clone(),
@@ -739,12 +812,13 @@ fn open_space_for(state: &mut State, profile: &Profile) -> Option<SpaceID> {
         item,
         profile.name.clone(),
         Some("New tab".into()),
-        Some(state.initial_url.clone()),
+        Some(initial_url),
         true,
-    ) {
+    );
+    match opened {
         Ok(()) => Some(space),
         Err(error) => {
-            state.profile_ui.switcher.error = Some(selection_error_copy(&error, &profile.name));
+            state.ui.profile_switcher.error = Some(selection_error_copy(&error, &profile.name));
             None
         }
     }
@@ -752,18 +826,23 @@ fn open_space_for(state: &mut State, profile: &Profile) -> Option<SpaceID> {
 
 fn rename_current_profile(state: &mut State) -> bool {
     let Some(profile) = current_profile(state) else {
-        state.profile_ui.switcher.error = Some("The current profile is missing.".into());
+        state.ui.profile_switcher.error = Some("The current profile is missing.".into());
         return false;
     };
-    let name = state.profile_ui.switcher.rename.text.trim().to_owned();
-    match state.document.rename_profile(&profile.id, &name) {
+    let name = state.ui.profile_switcher.rename.text.trim().to_owned();
+    match state
+        .app
+        .borrow_mut()
+        .document
+        .rename_profile(&profile.id, &name)
+    {
         Ok(()) => {
-            state.profile_ui.switcher.error = None;
+            state.ui.profile_switcher.error = None;
             state.ui.notice = format!("Renamed profile to {name}");
             true
         }
         Err(error) => {
-            state.profile_ui.switcher.error = Some(selection_error_copy(&error, &name));
+            state.ui.profile_switcher.error = Some(selection_error_copy(&error, &name));
             false
         }
     }
@@ -775,37 +854,45 @@ pub(super) fn open_private_space(state: &mut State, tx: &mut Tx) {
     if switcher_blocked(state) {
         return;
     }
-    if let Some(space) = state.profile_ui.private_space_id.clone() {
+    let private_space = state.app.borrow().profile_ui.private_space_id.clone();
+    if let Some(space) = private_space {
         let _ = select_profile_space_internal(state, space, tx, false);
         state.ui.notice = "Private space — history and tabs are not saved".into();
         close_switcher(state, tx);
         return;
     }
-    let initial_url = state.initial_url.clone();
-    let document = state.document.clone();
+    let initial_url = state.app.borrow_mut().initial_url.clone();
+    let document = state.app.borrow_mut().document.clone();
     match append_fresh_private_entries(state, document, initial_url) {
         Ok(document) => {
-            state.document = document;
-            if let Some(space) = state.profile_ui.private_space_id.clone() {
+            state.app.borrow_mut().document = document;
+            let private_space = state.app.borrow().profile_ui.private_space_id.clone();
+            if let Some(space) = private_space {
                 let _ = select_profile_space_internal(state, space, tx, false);
                 state.ui.notice = "Private space — history and tabs are not saved".into();
             }
             close_switcher(state, tx);
         }
         Err(error) => {
-            state.profile_ui.switcher.error = Some(error);
+            state.ui.profile_switcher.error = Some(error);
         }
     }
 }
 
 fn next_tab_ids(state: &mut State) -> Option<(PaneID, SidebarItemID)> {
-    if state.next_id > 999_999_999_997 {
+    if state.app.borrow_mut().next_id > 999_999_999_997 {
         return None;
     }
-    let item = SidebarItemID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
-    let pane = PaneID::new(format!("00000000-0000-4000-8000-{:012}", state.next_id));
-    state.next_id += 1;
+    let item = SidebarItemID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
+    let pane = PaneID::new(format!(
+        "00000000-0000-4000-8000-{:012}",
+        state.app.borrow_mut().next_id
+    ));
+    state.app.borrow_mut().next_id += 1;
     Some((pane, item))
 }
 
@@ -835,30 +922,31 @@ fn selection_error_copy(error: &SelectionError, name: &str) -> String {
 /// removed when Chromium has released the files (startup purges the rest).
 fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
     let Some(profile) = current_profile(state) else {
-        state.profile_ui.switcher.error = Some("The current profile is missing.".into());
+        state.ui.profile_switcher.error = Some("The current profile is missing.".into());
         return false;
     };
     if profile.is_agent_profile || profile.is_incognito {
-        state.profile_ui.switcher.error = Some("Only a stored profile can be deleted.".into());
+        state.ui.profile_switcher.error = Some("Only a stored profile can be deleted.".into());
         return false;
     }
-    let workspace = state.document.workspace();
-    let mut removed_items = std::collections::BTreeSet::new();
-    for space in workspace
-        .windows
-        .iter()
-        .flat_map(|window| &window.spaces)
-        .filter(|space| space.profile_id == profile.id)
-    {
-        for item in space
-            .top_apps
+    let removed_items = {
+        let app = state.app.borrow();
+        app.document
+            .workspace()
+            .windows
             .iter()
-            .chain(&space.pinned)
-            .chain(&space.unpinned)
-        {
-            removed_items.insert(item.id.clone());
-        }
-    }
+            .flat_map(|window| &window.spaces)
+            .filter(|space| space.profile_id == profile.id)
+            .flat_map(|space| {
+                space
+                    .top_apps
+                    .iter()
+                    .chain(&space.pinned)
+                    .chain(&space.unpinned)
+            })
+            .map(|item| item.id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
     let mut browsers = Vec::new();
     for item in &removed_items {
         if let Some(browser) = state.ui.browsers.remove(item) {
@@ -878,27 +966,31 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
         }
     }
     let old_space = state.ui.space.clone();
-    let removed_spaces = match state.document.delete_profile(&profile.id) {
+    let removed_spaces = match state.app.borrow_mut().document.delete_profile(&profile.id) {
         Ok(spaces) => spaces,
         Err(error) => {
-            state.profile_ui.switcher.error = Some(selection_error_copy(&error, &profile.name));
+            state.ui.profile_switcher.error = Some(selection_error_copy(&error, &profile.name));
             return false;
         }
     };
     for space in &removed_spaces {
-        state.profile_ui.drafts.remove(space);
+        state.app.borrow_mut().profile_ui.drafts.remove(space);
     }
     // Deleting a profile must not leave its visits in the person's log or in
     // another profile's suggestions.
-    state.history.remove_profile(&profile.id);
-    state.bookmarks.remove_profile(&profile.id);
-    state.downloads.remove_profile(&profile.id);
-    if state.profile_ui.private_profile_id.as_deref() == Some(profile.id.as_str()) {
-        state.profile_ui.private_profile_id = None;
-        state.profile_ui.private_space_id = None;
+    state.app.borrow_mut().history.remove_profile(&profile.id);
+    state.app.borrow_mut().bookmarks.remove_profile(&profile.id);
+    state.app.borrow_mut().downloads.remove_profile(&profile.id);
+    let deleting_private_profile =
+        state.app.borrow().profile_ui.private_profile_id.as_deref() == Some(profile.id.as_str());
+    if deleting_private_profile {
+        state.app.borrow_mut().profile_ui.private_profile_id = None;
+        state.app.borrow_mut().profile_ui.private_space_id = None;
     }
     if removed_spaces.contains(&old_space) {
         let next = state
+            .app
+            .borrow_mut()
             .document
             .switchable_profiles()
             .ok()
@@ -909,22 +1001,24 @@ fn delete_current_profile(state: &mut State, tx: &mut Tx) -> bool {
             });
         if let Some(next) = next {
             let space = state
+                .app
+                .borrow()
                 .document
-                .first_space_for_profile(&state.ui.window, &next.id)
-                .or_else(|| open_space_for(state, &next));
+                .first_space_for_profile(&state.ui.window, &next.id);
+            let space = space.or_else(|| open_space_for(state, &next));
             if let Some(space) = space {
                 let _ = select_profile_space_internal(state, space, tx, false);
             }
         }
         // Selection re-records the departing space's draft key; it is gone.
-        state.profile_ui.drafts.remove(&old_space);
+        state.app.borrow_mut().profile_ui.drafts.remove(&old_space);
     }
     if let Ok(id) = ProfileId::new(profile.id.as_str()) {
         if let Some(runtime) = state.engine.borrow_mut().as_mut() {
             let _ = runtime.remove_profile_cache(&id);
         }
     }
-    state.profile_ui.switcher.confirm_delete = None;
+    state.ui.profile_switcher.confirm_delete = None;
     close_switcher(state, tx);
     state.ui.notice = format!("Deleted profile {}", profile.name);
     state.sync_browsers();
@@ -937,12 +1031,12 @@ pub(super) fn key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if !enabled(state) || state.ui.close_flow.window_closing() {
         return false;
     }
-    let composing = state.profile_ui.switcher.name.is_composing()
-        || state.profile_ui.switcher.rename.is_composing();
+    let composing = state.ui.profile_switcher.name.is_composing()
+        || state.ui.profile_switcher.rename.is_composing();
     if composing {
         return false;
     }
-    if state.profile_ui.switcher.open && event.key == Key::Escape {
+    if state.ui.profile_switcher.open && event.key == Key::Escape {
         close_switcher(state, tx);
         return true;
     }
@@ -983,7 +1077,7 @@ pub(super) fn bar(state: &State) -> El {
         .key("rust-profile-open")
         .label(format!("Profiles, currently {name}"))
         .on_press_tx(|state: &mut State, tx| {
-            if state.profile_ui.switcher.open {
+            if state.ui.profile_switcher.open {
                 close_switcher(state, tx);
             } else {
                 open_switcher(state, tx);
@@ -1033,8 +1127,13 @@ pub(super) fn sidebar(state: &State) -> El {
 
 fn switcher_panel(state: &State) -> El {
     let p = harbour::palette();
-    let switcher = &state.profile_ui.switcher;
-    let profiles = state.document.switchable_profiles().unwrap_or_default();
+    let switcher = &state.ui.profile_switcher;
+    let profiles = state
+        .app
+        .borrow_mut()
+        .document
+        .switchable_profiles()
+        .unwrap_or_default();
     let current = current_profile(state);
     let current_id = current.as_ref().map(|profile| profile.id.clone());
     let blocked = switcher_blocked(state);
@@ -1121,7 +1220,7 @@ fn switcher_panel(state: &State) -> El {
                         .key("rust-profile-delete-cancel")
                         .label("Keep this profile")
                         .on_press_tx(|state: &mut State, _tx| {
-                            state.profile_ui.switcher.confirm_delete = None;
+                            state.ui.profile_switcher.confirm_delete = None;
                         }),
                 );
         } else {
@@ -1137,7 +1236,7 @@ fn switcher_panel(state: &State) -> El {
                     .key("rust-profile-delete")
                     .label(format!("Delete profile {name}"))
                     .on_press_tx(move |state: &mut State, _tx| {
-                        state.profile_ui.switcher.confirm_delete = Some(id.clone());
+                        state.ui.profile_switcher.confirm_delete = Some(id.clone());
                     }),
             );
         }
@@ -1171,7 +1270,7 @@ fn switcher_panel(state: &State) -> El {
                 .label("New profile name")
                 .width(None)
                 .placeholder("Name")
-                .on_edit(|state: &mut State| &mut state.profile_ui.switcher.name)
+                .on_edit(|state: &mut State| &mut state.ui.profile_switcher.name)
                 .on_submit(|state: &mut State, tx: &mut Tx| {
                     create_profile(state, tx);
                 })
@@ -1198,7 +1297,7 @@ fn switcher_panel(state: &State) -> El {
                 .label("Current profile name")
                 .width(None)
                 .placeholder("Name")
-                .on_edit(|state: &mut State| &mut state.profile_ui.switcher.rename)
+                .on_edit(|state: &mut State| &mut state.ui.profile_switcher.rename)
                 .on_submit(|state: &mut State, _tx: &mut Tx| {
                     rename_current_profile(state);
                 })
@@ -1253,9 +1352,9 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     let mut focused = false;
-    if let Some(field) = state.profile_ui.switcher.deferred_focus {
-        if state.profile_ui.switcher.defer_focus_once {
-            state.profile_ui.switcher.defer_focus_once = false;
+    if let Some(field) = state.ui.profile_switcher.deferred_focus {
+        if state.ui.profile_switcher.defer_focus_once {
+            state.ui.profile_switcher.defer_focus_once = false;
             tx.wake_after(Duration::from_millis(1));
             focused = true;
         } else {
@@ -1263,7 +1362,7 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 FocusField::NewName => SWITCHER_NAME_KEY,
             };
             tx.focus(key, true);
-            state.profile_ui.switcher.deferred_focus = None;
+            state.ui.profile_switcher.deferred_focus = None;
             focused = true;
         }
     }
@@ -1320,8 +1419,8 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             visible_profiles.insert(expected.id.as_str().to_owned());
         }
     }
-    let changed = state.profile_ui.pending_response_profiles != visible_profiles;
-    state.profile_ui.pending_response_profiles = visible_profiles;
+    let changed = state.ui.pending_response_profiles != visible_profiles;
+    state.ui.pending_response_profiles = visible_profiles;
     changed || focused
 }
 
@@ -1339,6 +1438,8 @@ mod tests_support {
 
     pub(super) fn profile_names(state: &State) -> Vec<String> {
         state
+            .app
+            .borrow_mut()
             .document
             .switchable_profiles()
             .unwrap()
@@ -1349,6 +1450,8 @@ mod tests_support {
 
     fn switch_to(state: &mut State, name: &str) {
         let profile = state
+            .app
+            .borrow_mut()
             .document
             .switchable_profiles()
             .unwrap()
@@ -1362,12 +1465,23 @@ mod tests_support {
     fn first_run_has_one_durable_person_profile() {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
-        validate_product_document(&state, &state.document).unwrap();
-        let workspace = state.document.workspace();
-        assert_eq!(workspace.profiles.len(), 1);
-        assert_eq!(workspace.windows[0].spaces.len(), 1);
+        let document = state.app.borrow().document.clone();
+        validate_product_document(&state, &document).unwrap();
+        let (profile_count, space_count) = {
+            let app = state.app.borrow();
+            let workspace = app.document.workspace();
+            (workspace.profiles.len(), workspace.windows[0].spaces.len())
+        };
+        assert_eq!(profile_count, 1);
+        assert_eq!(space_count, 1);
         assert_eq!(profile_names(&state), vec![DEFAULT_PROFILE_NAME.to_owned()]);
-        let profile = state.document.profiles().unwrap().remove(0);
+        let profile = state
+            .app
+            .borrow_mut()
+            .document
+            .profiles()
+            .unwrap()
+            .remove(0);
         assert!(profile.storage_id.starts_with("st-"));
         assert_eq!(
             spec_for_space(&state, &state.ui.space).unwrap().id.as_str(),
@@ -1376,11 +1490,72 @@ mod tests_support {
     }
 
     #[test]
+    fn product_validation_accepts_multiple_normal_windows_only() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        let mut document = state.app.borrow().document.clone();
+        let profile = document.profiles().unwrap()[0].id.clone();
+        document
+            .open_window(
+                WindowID::new("00000000-0000-4000-8000-000000007001"),
+                SpaceID::new("00000000-0000-4000-8000-000000007002"),
+                profile,
+                PaneID::new("00000000-0000-4000-8000-000000007003"),
+                SidebarItemID::new("00000000-0000-4000-8000-000000007004"),
+                "Second",
+                None,
+            )
+            .unwrap();
+        validate_product_document(&state, &document).unwrap();
+
+        let mut empty = document.to_value().unwrap();
+        empty["document"]["windows"] = serde_json::json!([]);
+        let empty = WorkspaceDocument::from_value(empty).unwrap();
+        assert!(validate_product_document(&state, &empty).is_err());
+
+        let mut non_normal = document.to_value().unwrap();
+        non_normal["document"]["windows"][1]["mode"] = serde_json::json!("incognito");
+        let non_normal = WorkspaceDocument::from_value(non_normal).unwrap();
+        assert!(validate_product_document(&state, &non_normal).is_err());
+    }
+
+    #[test]
+    fn restoring_session_spaces_uses_the_saved_primary_window_id() {
+        let mut state = fresh_state();
+        configure(&mut state).unwrap();
+        state.app.borrow_mut().profile_ui.agent_enabled = true;
+        state.app.borrow_mut().profile_ui.private_preview = true;
+        let primary = WindowID::new("00000000-0000-4000-8000-000000007101");
+        let mut value = state.app.borrow().document.to_value().unwrap();
+        value["document"]["windows"][0]["id"]["rawValue"] = serde_json::json!(primary.as_str());
+        let saved = WorkspaceDocument::from_value(value).unwrap();
+        state.ui.window = primary.clone();
+
+        let restored = restore_product_document(&mut state, saved).unwrap();
+        let window = restored.workspace().window(&primary).unwrap();
+        assert!(window.space(&agent_space_id(&state).unwrap()).is_some());
+        assert!(
+            window
+                .space(
+                    state
+                        .app
+                        .borrow()
+                        .profile_ui
+                        .private_space_id
+                        .as_ref()
+                        .unwrap()
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
     fn product_topology_keeps_person_private_and_agent_profiles_separate() {
         let mut state = fresh_state();
         configure_product(&mut state, true, true).unwrap();
-        validate_product_document(&state, &state.document).unwrap();
-        let profiles = state.document.profiles().unwrap();
+        let document = state.app.borrow().document.clone();
+        validate_product_document(&state, &document).unwrap();
+        let profiles = state.app.borrow_mut().document.profiles().unwrap();
         assert_eq!(profiles.len(), 3);
         assert_eq!(
             profiles
@@ -1396,16 +1571,24 @@ mod tests_support {
                 .count(),
             1
         );
-        let agent_spec = spec_for_space(&state, agent_space_id(&state).unwrap()).unwrap();
+        let agent_spec = spec_for_space(&state, &agent_space_id(&state).unwrap()).unwrap();
         assert_eq!(agent_spec.storage, ProfileStorage::Persistent);
-        let private_space = state.profile_ui.private_space_id.as_ref().unwrap();
+        let private_space = state
+            .app
+            .borrow()
+            .profile_ui
+            .private_space_id
+            .clone()
+            .unwrap();
         assert_eq!(
-            spec_for_space(&state, private_space).unwrap().storage,
+            spec_for_space(&state, &private_space).unwrap().storage,
             ProfileStorage::InMemory
         );
         // The agent profile is never offered as a person profile.
         assert!(
             state
+                .app
+                .borrow_mut()
                 .document
                 .switchable_profiles()
                 .unwrap()
@@ -1419,7 +1602,7 @@ mod tests_support {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
         open_switcher(&mut state, &mut Tx::default());
-        state.profile_ui.switcher.name.replace_text("  Work  ");
+        state.ui.profile_switcher.name.replace_text("  Work  ");
         assert!(create_profile(&mut state, &mut Tx::default()));
         assert_eq!(
             profile_names(&state),
@@ -1429,19 +1612,23 @@ mod tests_support {
         assert_eq!(current.name, "Work");
         assert!(current.storage_id.starts_with("st-"));
         let profile_space = state
+            .app
+            .borrow_mut()
             .document
             .first_space_for_profile(&state.ui.window, &current.id)
             .unwrap();
         assert_eq!(state.ui.space, profile_space);
         assert_eq!(
             state
+                .app
+                .borrow_mut()
                 .document
                 .tabs(&state.ui.window, &profile_space)
                 .unwrap()
                 .len(),
             1
         );
-        assert!(!state.profile_ui.switcher.open);
+        assert!(!state.ui.profile_switcher.open);
     }
 
     #[test]
@@ -1449,10 +1636,10 @@ mod tests_support {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
         open_switcher(&mut state, &mut Tx::default());
-        state.profile_ui.switcher.name.replace_text("personal");
+        state.ui.profile_switcher.name.replace_text("personal");
         assert!(!create_profile(&mut state, &mut Tx::default()));
         assert_eq!(
-            state.profile_ui.switcher.error.as_deref(),
+            state.ui.profile_switcher.error.as_deref(),
             Some("A profile named personal already exists.")
         );
         assert_eq!(profile_names(&state).len(), 1);
@@ -1463,10 +1650,10 @@ mod tests_support {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
         open_switcher(&mut state, &mut Tx::default());
-        state.profile_ui.switcher.name.replace_text("   ");
+        state.ui.profile_switcher.name.replace_text("   ");
         assert!(!create_profile(&mut state, &mut Tx::default()));
         assert_eq!(
-            state.profile_ui.switcher.error.as_deref(),
+            state.ui.profile_switcher.error.as_deref(),
             Some("A profile needs a name.")
         );
     }
@@ -1476,7 +1663,7 @@ mod tests_support {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
         open_switcher(&mut state, &mut Tx::default());
-        state.profile_ui.switcher.name.replace_text("Work");
+        state.ui.profile_switcher.name.replace_text("Work");
         assert!(create_profile(&mut state, &mut Tx::default()));
         state.ui.draft.replace_text("work draft");
         let work_space = state.ui.space.clone();
@@ -1485,7 +1672,8 @@ mod tests_support {
         assert_ne!(state.ui.space, work_space);
         switch_to(&mut state, "Work");
         assert_eq!(state.ui.draft.text, "work draft");
-        let workspace = state.document.workspace();
+        let app = state.app.borrow();
+        let workspace = app.document.workspace();
         let personal = workspace
             .windows
             .iter()
@@ -1511,20 +1699,34 @@ mod tests_support {
         configure(&mut state).unwrap();
         // Drop the only space by removing it from the window directly, which is
         // the state a person reaches by closing a profile's last space.
-        let mut value = state.document.to_value().unwrap();
+        let mut value = state.app.borrow_mut().document.to_value().unwrap();
         value["document"]["windows"][0]["spaces"] = json!([]);
         value["document"]["windows"][0]["activeSpaceID"] = serde_json::Value::Null;
-        state.document = WorkspaceDocument::from_value(value).unwrap();
+        state.app.borrow_mut().document = WorkspaceDocument::from_value(value).unwrap();
 
         switch_to(&mut state, DEFAULT_PROFILE_NAME);
-        let profile = state.document.profiles().unwrap().remove(0);
+        let profile = state
+            .app
+            .borrow_mut()
+            .document
+            .profiles()
+            .unwrap()
+            .remove(0);
         let space = state
+            .app
+            .borrow()
             .document
             .first_space_for_profile(&state.ui.window, &profile.id)
             .unwrap();
         assert_eq!(state.ui.space, space);
         assert_eq!(
-            state.document.tabs(&state.ui.window, &space).unwrap().len(),
+            state
+                .app
+                .borrow()
+                .document
+                .tabs(&state.ui.window, &space)
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -1534,12 +1736,19 @@ mod tests_support {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
         open_switcher(&mut state, &mut Tx::default());
-        state.profile_ui.switcher.rename.replace_text(" Home ");
+        state.ui.profile_switcher.rename.replace_text(" Home ");
         assert!(rename_current_profile(&mut state));
-        let profile = state.document.profiles().unwrap().remove(0);
+        let profile = state
+            .app
+            .borrow_mut()
+            .document
+            .profiles()
+            .unwrap()
+            .remove(0);
         assert_eq!(profile.name, "Home");
         assert!(profile.storage_id.starts_with("st-"));
-        let space = state
+        let app = state.app.borrow();
+        let space = app
             .document
             .workspace()
             .window(&state.ui.window)
@@ -1554,12 +1763,27 @@ mod tests_support {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
         open_private_space(&mut state, &mut Tx::default());
-        let first = state.profile_ui.private_space_id.clone().unwrap();
+        let first = state
+            .app
+            .borrow_mut()
+            .profile_ui
+            .private_space_id
+            .clone()
+            .unwrap();
         assert_eq!(state.ui.space, first);
         assert!(is_private_active(&state));
         open_private_space(&mut state, &mut Tx::default());
-        assert_eq!(state.profile_ui.private_space_id.as_ref().unwrap(), &first);
-        let profiles = state.document.profiles().unwrap();
+        assert_eq!(
+            state
+                .app
+                .borrow_mut()
+                .profile_ui
+                .private_space_id
+                .as_ref()
+                .unwrap(),
+            &first
+        );
+        let profiles = state.app.borrow_mut().document.profiles().unwrap();
         assert_eq!(
             profiles
                 .iter()
@@ -1573,12 +1797,24 @@ mod tests_support {
     fn a_restored_private_space_is_fresh_memory_only_identity() {
         let mut state = fresh_state();
         configure_product(&mut state, true, false).unwrap();
-        let original_private = state.profile_ui.private_profile_id.clone().unwrap();
-        let original_space = state.profile_ui.private_space_id.clone().unwrap();
+        let original_private = state
+            .app
+            .borrow_mut()
+            .profile_ui
+            .private_profile_id
+            .clone()
+            .unwrap();
+        let original_space = state
+            .app
+            .borrow_mut()
+            .profile_ui
+            .private_space_id
+            .clone()
+            .unwrap();
 
         // What the store writes is the person-only projection.
         let stored = WorkspaceDocument::from_value({
-            let mut value = state.document.to_value().unwrap();
+            let mut value = state.app.borrow_mut().document.to_value().unwrap();
             value["document"]["profiles"]
                 .as_array_mut()
                 .unwrap()
@@ -1597,15 +1833,32 @@ mod tests_support {
         let mut startup = fresh_state();
         configure_product(&mut startup, true, false).unwrap();
         let restored = restore_product_document(&mut startup, stored).unwrap();
-        startup.document = restored;
-        let fresh = startup.profile_ui.private_space_id.clone().unwrap();
+        startup.app.borrow_mut().document = restored;
+        let fresh = startup
+            .app
+            .borrow_mut()
+            .profile_ui
+            .private_space_id
+            .clone()
+            .unwrap();
         assert_ne!(fresh, original_space);
         assert_ne!(
-            startup.profile_ui.private_profile_id.clone().unwrap(),
+            startup
+                .app
+                .borrow_mut()
+                .profile_ui
+                .private_profile_id
+                .clone()
+                .unwrap(),
             original_private
         );
         assert_eq!(
-            startup.document.tabs(&startup.ui.window, &fresh).unwrap()[0]
+            startup
+                .app
+                .borrow_mut()
+                .document
+                .tabs(&startup.ui.window, &fresh)
+                .unwrap()[0]
                 .url
                 .as_deref(),
             Some("about:blank")
@@ -1616,7 +1869,7 @@ mod tests_support {
     fn a_saved_workspace_with_duplicate_storage_is_refused() {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
-        let mut value = state.document.to_value().unwrap();
+        let mut value = state.app.borrow_mut().document.to_value().unwrap();
         let mut profile = value["document"]["profiles"][0].clone();
         profile["id"] = json!({"rawValue": "pf_second"});
         profile["name"] = json!("Second");
@@ -1633,12 +1886,17 @@ mod tests_support {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
         open_switcher(&mut state, &mut Tx::default());
-        state.profile_ui.switcher.name.replace_text("Work");
+        state.ui.profile_switcher.name.replace_text("Work");
         assert!(create_profile(&mut state, &mut Tx::default()));
         let work = state.ui.space.clone();
         let work_spec = spec_for_space(&state, &work).unwrap();
         assert_eq!(work_spec.storage, ProfileStorage::Persistent);
-        let item = state.document.tabs(&state.ui.window, &work).unwrap()[0]
+        let item = state
+            .app
+            .borrow_mut()
+            .document
+            .tabs(&state.ui.window, &work)
+            .unwrap()[0]
             .id
             .clone();
         assert_eq!(spec_for_item(&state, &item).unwrap(), work_spec);
@@ -1649,27 +1907,27 @@ mod tests_support {
 
     #[test]
     fn privacy_flags_drive_the_engine_context_kind() {
-        let mut state = fresh_state();
+        let state = fresh_state();
         let item = state.active_id().unwrap();
         assert_eq!(
             spec_for_item(&state, &item).unwrap().storage,
             ProfileStorage::Persistent
         );
 
-        let mut value = state.document.to_value().unwrap();
+        let mut value = state.app.borrow_mut().document.to_value().unwrap();
         value["document"]["profiles"][0]["isIncognito"] = json!(true);
-        state.document = WorkspaceDocument::from_value(value).unwrap();
+        state.app.borrow_mut().document = WorkspaceDocument::from_value(value).unwrap();
         assert_eq!(
             spec_for_item(&state, &item).unwrap().storage,
             ProfileStorage::InMemory
         );
 
-        let mut malformed = state.document.to_value().unwrap();
+        let mut malformed = state.app.borrow_mut().document.to_value().unwrap();
         malformed["document"]["profiles"][0]
             .as_object_mut()
             .unwrap()
             .remove("isIncognito");
-        state.document = WorkspaceDocument::from_value(malformed).unwrap();
+        state.app.borrow_mut().document = WorkspaceDocument::from_value(malformed).unwrap();
         assert!(spec_for_item(&state, &item).is_err());
     }
 
@@ -1679,13 +1937,13 @@ mod tests_support {
         configure(&mut state).unwrap();
         let mut tx = Tx::default();
         open_switcher(&mut state, &mut tx);
-        assert!(state.profile_ui.switcher.open);
+        assert!(state.ui.profile_switcher.open);
         let escape = KeyEvent {
             key: Key::Escape,
             mods: Default::default(),
         };
         assert!(key(&mut state, &escape, &mut tx));
-        assert!(!state.profile_ui.switcher.open);
+        assert!(!state.ui.profile_switcher.open);
     }
 }
 
@@ -1702,17 +1960,32 @@ mod delete_tests {
         add_profile(&mut state, "Work", &mut tx).unwrap();
         let work_space = state.ui.space.clone();
         state.ui.draft.replace_text("work draft");
-        state.profile_ui.switcher.confirm_delete =
+        state.ui.profile_switcher.confirm_delete =
             Some(current_profile(&state).unwrap().id.as_str().to_owned());
 
         assert!(delete_current_profile(&mut state, &mut tx));
-        let workspace = state.document.workspace();
-        assert_eq!(workspace.profiles.len(), 1);
-        assert_eq!(workspace.profiles[0]["name"], "Personal");
-        assert!(workspace.windows[0].space(&work_space).is_none());
+        let (profile_count, profile_name, work_space_exists) = {
+            let app = state.app.borrow();
+            let workspace = app.document.workspace();
+            (
+                workspace.profiles.len(),
+                workspace.profiles[0]["name"].clone(),
+                workspace.windows[0].space(&work_space).is_some(),
+            )
+        };
+        assert_eq!(profile_count, 1);
+        assert_eq!(profile_name, "Personal");
+        assert!(!work_space_exists);
         assert_eq!(state.ui.space.as_str(), DEFAULT_SPACE_ID);
-        assert!(!state.profile_ui.drafts.contains_key(&work_space));
-        assert!(state.profile_ui.switcher.confirm_delete.is_none());
+        assert!(
+            !state
+                .app
+                .borrow_mut()
+                .profile_ui
+                .drafts
+                .contains_key(&work_space)
+        );
+        assert!(state.ui.profile_switcher.confirm_delete.is_none());
         assert!(state.ui.notice.contains("Deleted profile Work"));
     }
 
@@ -1720,14 +1993,17 @@ mod delete_tests {
     fn the_last_profile_is_refused_with_the_shipped_copy() {
         let mut state = fresh_state();
         configure(&mut state).unwrap();
-        state.profile_ui.switcher.confirm_delete =
+        state.ui.profile_switcher.confirm_delete =
             Some(current_profile(&state).unwrap().id.as_str().to_owned());
         assert!(!delete_current_profile(&mut state, &mut Tx::default()));
         assert_eq!(
-            state.profile_ui.switcher.error.as_deref(),
+            state.ui.profile_switcher.error.as_deref(),
             Some("The last profile cannot be deleted.")
         );
-        assert_eq!(state.document.workspace().profiles.len(), 1);
+        assert_eq!(
+            state.app.borrow_mut().document.workspace().profiles.len(),
+            1
+        );
     }
 
     #[test]
@@ -1737,7 +2013,7 @@ mod delete_tests {
         open_private_space(&mut state, &mut Tx::default());
         assert!(!delete_current_profile(&mut state, &mut Tx::default()));
         assert_eq!(
-            state.profile_ui.switcher.error.as_deref(),
+            state.ui.profile_switcher.error.as_deref(),
             Some("Only a stored profile can be deleted.")
         );
         assert!(is_private_active(&state));

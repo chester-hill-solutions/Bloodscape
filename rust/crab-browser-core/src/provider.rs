@@ -17,6 +17,7 @@ const VIEWPORT_HEIGHT: f64 = 800.0;
 const MAX_TABS: usize = 12;
 const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILL_BYTES: usize = 32_768;
+const MAX_PAGE_TEXT_BYTES: usize = MAX_FILL_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -56,6 +57,7 @@ struct TabState {
     url: String,
     title: String,
     loading: bool,
+    last_used: Instant,
 }
 
 pub struct HeadlessBrowser {
@@ -184,6 +186,45 @@ impl HeadlessBrowser {
             })
             .collect()
     }
+    pub fn touch_tab(&mut self, raw: &str) {
+        let Ok(item) = self.resolve(raw) else {
+            return;
+        };
+        self.touch_tab_item(&item);
+    }
+    pub fn touch_active_tab(&mut self) {
+        if let Some(item) = self.active.clone() {
+            self.touch_tab_item(&item);
+        }
+    }
+    pub fn reclaim_idle_tabs(&mut self, max_idle: Duration) -> Vec<String> {
+        let now = Instant::now();
+        let candidates = idle_tab_candidates(
+            self.tabs
+                .iter()
+                .map(|(id, tab)| (id.clone(), tab.last_used))
+                .collect(),
+            self.active.as_ref().map(SidebarItemID::as_str),
+            now,
+            max_idle,
+        );
+        let mut reclaimed = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let request = Request {
+                tool: "close_tab".into(),
+                arguments: serde_json::Map::from_iter([("tab_id".to_string(), json!(id))]),
+            };
+            if self.execute(&request).is_ok() {
+                reclaimed.push(id);
+            }
+        }
+        reclaimed
+    }
+    fn touch_tab_item(&mut self, item: &SidebarItemID) {
+        if let Some(tab) = self.tabs.get_mut(item.as_str()) {
+            tab.last_used = Instant::now();
+        }
+    }
     pub fn tab_url(&self, raw: &str) -> Option<String> {
         let item = self.resolve(raw).ok()?;
         self.tabs.get(item.as_str()).map(|tab| tab.url.clone())
@@ -244,6 +285,7 @@ impl HeadlessBrowser {
                 url: url.to_owned(),
                 title: "New tab".into(),
                 loading: false,
+                last_used: Instant::now(),
             },
         );
         if !url.is_empty() && url != "about:blank" {
@@ -253,6 +295,7 @@ impl HeadlessBrowser {
     }
 
     fn navigate_to(&mut self, item: &SidebarItemID, url: &str) -> Result<(), String> {
+        self.touch_tab_item(item);
         let Some(tab) = self.tabs.get(item.as_str()) else {
             return Err(format!("unknown tab {}", item.as_str()));
         };
@@ -269,6 +312,7 @@ impl HeadlessBrowser {
     }
 
     fn evaluate(&mut self, item: &SidebarItemID, expression: &str) -> Result<Value, String> {
+        self.touch_tab_item(item);
         let Some(tab) = self.tabs.get(item.as_str()) else {
             return Err(format!("unknown tab {}", item.as_str()));
         };
@@ -424,6 +468,9 @@ impl HeadlessBrowser {
 
 impl HeadlessBrowser {
     pub fn execute(&mut self, call: &Request) -> CoreResult<Value> {
+        if let Some(raw) = call.arguments.get("tab_id").and_then(Value::as_str) {
+            self.touch_tab(raw);
+        }
         match call.tool.as_str() {
             "open_tab" => {
                 if self.tabs.len() >= MAX_TABS {
@@ -505,8 +552,8 @@ impl HeadlessBrowser {
                 let limit = call
                     .arguments
                     .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(32_768) as usize;
+                    .map(|limit| page_text_limit(Some(limit)))
+                    .unwrap_or_else(|| page_text_limit(None));
                 let mut start = offset.min(text.len());
                 while start > 0 && !text.is_char_boundary(start) {
                     start -= 1;
@@ -1729,6 +1776,34 @@ impl HeadlessBrowser {
     }
 }
 
+fn idle_tab_candidates(
+    tabs: Vec<(String, Instant)>,
+    active: Option<&str>,
+    now: Instant,
+    max_idle: Duration,
+) -> Vec<String> {
+    if max_idle.is_zero() || tabs.len() <= 1 {
+        return Vec::new();
+    }
+    let keep = active
+        .filter(|active_id| tabs.iter().any(|(id, _)| id == active_id))
+        .map(str::to_owned)
+        .or_else(|| tabs.first().map(|(id, _)| id.clone()));
+    tabs.into_iter()
+        .filter_map(|(id, last_used)| {
+            (Some(id.as_str()) != keep.as_deref()
+                && now.saturating_duration_since(last_used) >= max_idle)
+                .then_some(id)
+        })
+        .collect()
+}
+
+fn page_text_limit(raw: Option<&Value>) -> usize {
+    raw.and_then(Value::as_u64)
+        .unwrap_or(MAX_PAGE_TEXT_BYTES as u64)
+        .clamp(1, MAX_PAGE_TEXT_BYTES as u64) as usize
+}
+
 fn json_string(value: &str) -> String {
     serde_json::to_string(value).expect("string serializes")
 }
@@ -2051,9 +2126,32 @@ impl BrowserCore for HeadlessBrowser {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_png;
+    use super::{idle_tab_candidates, normalize_png, page_text_limit, MAX_PAGE_TEXT_BYTES};
     use serde_json::json;
     use std::io::Cursor;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn idle_tab_selection_keeps_active_and_fresh_tabs_and_can_be_disabled() {
+        let now = Instant::now();
+        let tabs = vec![
+            ("active".to_owned(), now - Duration::from_secs(600)),
+            ("idle".to_owned(), now - Duration::from_secs(120)),
+            ("fresh".to_owned(), now - Duration::from_secs(5)),
+        ];
+        assert_eq!(
+            idle_tab_candidates(tabs.clone(), Some("active"), now, Duration::from_secs(60)),
+            vec!["idle"]
+        );
+        assert!(idle_tab_candidates(tabs, Some("active"), now, Duration::ZERO).is_empty());
+    }
+
+    #[test]
+    fn page_text_requests_are_capped_at_the_existing_32_kibibyte_bound() {
+        assert_eq!(page_text_limit(None), MAX_PAGE_TEXT_BYTES);
+        assert_eq!(page_text_limit(Some(&json!(1))), 1);
+        assert_eq!(page_text_limit(Some(&json!(u64::MAX))), MAX_PAGE_TEXT_BYTES);
+    }
 
     #[test]
     fn keys_and_modifiers_follow_the_desktop_contract() {

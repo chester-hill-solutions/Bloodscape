@@ -1,0 +1,9 @@
+{
+  "runtime_interaction.rs": {
+    "Emulation.set": 1,
+    "Input.dispatch": 10,
+    "Page.captureScreenshot": 1,
+    "send_dev_tools_message": 2,
+    "send_devtools": 9
+  }
+}

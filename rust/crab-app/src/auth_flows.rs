@@ -66,7 +66,7 @@ pub(super) fn needs_response(state: &State, browser: BrowserId) -> bool {
 
 /// Arrival only adds a quiet badge. It never changes the active tab or focus.
 pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
-    if state.shutdown {
+    if state.app.borrow().shutdown {
         return false;
     }
     let pending = state
@@ -158,7 +158,7 @@ fn return_focus(state: &State) -> dialogs::ReturnFocus {
 }
 
 fn begin_review(state: &mut State, id: AuthChallengeId, tx: &mut Tx) {
-    if state.shutdown
+    if state.app.borrow().shutdown
         || state.ui.close_flow.window_closing()
         || state.ui.find.open
         || state.ui.review.is_some()
@@ -194,9 +194,12 @@ fn begin_review(state: &mut State, id: AuthChallengeId, tx: &mut Tx) {
     };
     let prior_focus = return_focus(state);
     if state.active_id().as_ref() != Some(&item) {
-        if let Err(error) = state
-            .document
-            .select_item(&state.ui.window, &state.ui.space, &item)
+        if let Err(error) =
+            state
+                .app
+                .borrow_mut()
+                .document
+                .select_item(&state.ui.window, &state.ui.space, &item)
         {
             state.ui.auth_flows.notice = error.to_string();
             return;

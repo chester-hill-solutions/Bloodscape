@@ -26,6 +26,8 @@ jobs:
           components: rustfmt
       - name: Format
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+      - name: CDP boundary
+        run: python3 scripts/check-cdp-boundary.py
       - name: Packaging boundary tests
         run: python3 -m unittest scripts.test_prepare_rust_cef scripts.test_package_rust_app
       - name: Check workspace

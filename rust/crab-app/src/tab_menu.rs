@@ -64,6 +64,8 @@ pub(super) fn edit(state: &mut State) -> &mut TextEdit {
 /// Starts renaming `item` in its row, with the whole name selected the way Finder does.
 pub(super) fn begin_rename(state: &mut State, item: SidebarItemID) {
     let Some(tab) = state
+        .app
+        .borrow_mut()
         .document
         .tabs(&state.ui.window, &state.ui.space)
         .and_then(|tabs| tabs.into_iter().find(|tab| tab.id == item))
@@ -99,6 +101,8 @@ fn still_there(state: &State, target: &Target) -> bool {
     state.ui.window == target.window
         && state.ui.space == target.space
         && state
+            .app
+            .borrow_mut()
             .document
             .tabs(&target.window, &target.space)
             .is_some_and(|tabs| tabs.iter().any(|tab| tab.id == target.item))
@@ -110,7 +114,7 @@ pub(super) fn commit_rename(state: &mut State, tx: &mut Tx) {
         return;
     };
     let title = rename.edit.text.clone();
-    match state.document.rename_tab(
+    match state.app.borrow_mut().document.rename_tab(
         &rename.target.window,
         &rename.target.space,
         &rename.target.item,
@@ -182,7 +186,8 @@ pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn pinned(state: &State, item: &SidebarItemID) -> Option<bool> {
-    let space = state
+    let app = state.app.borrow();
+    let space = app
         .document
         .workspace()
         .window(&state.ui.window)?
@@ -198,7 +203,8 @@ fn pinned(state: &State, item: &SidebarItemID) -> Option<bool> {
 }
 
 fn other_spaces(state: &State) -> Vec<(SpaceID, String)> {
-    let Some(window) = state.document.workspace().window(&state.ui.window) else {
+    let app = state.app.borrow();
+    let Some(window) = app.document.workspace().window(&state.ui.window) else {
         return Vec::new();
     };
     let Some(space) = window.space(&state.ui.space) else {
@@ -222,10 +228,13 @@ pub(super) fn toggle_pin(state: &mut State, item: SidebarItemID) {
 }
 
 fn set_pinned(state: &mut State, item: SidebarItemID, pinned: bool) {
-    match state
-        .document
-        .set_tab_pinned(&state.ui.window, &state.ui.space, &item, pinned)
-    {
+    let result = state.app.borrow_mut().document.set_tab_pinned(
+        &state.ui.window,
+        &state.ui.space,
+        &item,
+        pinned,
+    );
+    match result {
         Ok(_) => {
             state.sync_browsers();
         }
@@ -244,10 +253,13 @@ fn close_item(state: &mut State, item: SidebarItemID, tx: &mut Tx) {
 }
 
 fn move_to_space(state: &mut State, item: SidebarItemID, destination: SpaceID, tx: &mut Tx) {
-    match state
-        .document
-        .move_tab_to_space(&state.ui.window, &state.ui.space, &item, &destination)
-    {
+    let moved = state.app.borrow_mut().document.move_tab_to_space(
+        &state.ui.window,
+        &state.ui.space,
+        &item,
+        &destination,
+    );
+    match moved {
         Ok(_) => {
             if let Err(error) = profiles::select_space(state, destination, tx) {
                 state.ui.notice = error;

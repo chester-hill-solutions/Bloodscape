@@ -31,6 +31,7 @@
   "grep_page": "read:page",
   "handle_dialog": "act:page",
   "list_downloads": "read:sidebar",
+  "list_bookmarks": "read:sidebar",
   "list_frames": "read:page",
   "list_profiles": "read:sidebar",
   "list_spaces": "read:sidebar",

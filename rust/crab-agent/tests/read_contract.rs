@@ -151,16 +151,16 @@ fn assert_fixture(tool: &str, result: &ToolResult, expected: &str) {
 }
 
 #[test]
-fn catalog_is_complete_and_keeps_the_swift_read_contract() {
+fn catalog_keeps_the_swift_read_contract_and_desktop_extension() {
     let descriptors = catalog::descriptors();
-    assert_eq!(descriptors.len(), 69);
+    assert_eq!(descriptors.len(), 70);
     assert_eq!(
         descriptors
             .iter()
             .map(|d| d.name.as_str())
             .collect::<BTreeSet<_>>()
             .len(),
-        69
+        70
     );
     for descriptor in &descriptors {
         let schema: Value =

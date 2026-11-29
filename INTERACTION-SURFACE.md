@@ -15,13 +15,14 @@ background and returns results for review, and the agent can never take over the
 is produced by a pipeline of coordinated sub-agents (reconnaissance → design → adversarial review),
 with the parent owning reconciliation and this document. Appendix C records what each team changed.
 
-## Progress
+## Historical progress (retired Swift build)
 
 **Product target update, 2026-11-11:** the user approved the [Harbour design target](.plan/harbour-design-target.md)
-and [saved mockup](.plan/design/harbour/approved-dark.html). The new follow-on **Snip** capability uses a
+and [saved mockup](.plan/design/harbour/approved-dark.html). The follow-on **Snip** capability uses a
 crab claw to capture a region, review it and attach it for explicit Send. D14 below records the original
-v1 deferral, not a rejection of this selected goal. HAR-3–HAR-5 now track the work; the basic-browser
-validation gate still comes first. The mockup does not establish native capture or image-turn delivery.
+v1 deferral, not a rejection of this selected goal. HAR-3–HAR-5 track that work under **R3** in
+[MASTER-PLAN.md](MASTER-PLAN.md) §3 (the Swift wave table below is historical; current Rust status lives
+in [MASTER-PLAN.md](MASTER-PLAN.md)). The mockup does not establish native capture or image-turn delivery.
 
 | Wave | Rows | State | Evidence |
 |------|------|-------|----------|

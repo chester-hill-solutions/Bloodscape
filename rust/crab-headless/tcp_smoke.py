@@ -1,13 +1,45 @@
 #!/usr/bin/env python3
-"""Verify the loopback TCP bridge speaks the same MCP protocol."""
-import json, pathlib, socket, subprocess, sys, tempfile, time
+"""Verify the TCP bridge speaks the same MCP protocol."""
+import argparse
+import json
+import pathlib
+import socket
+import subprocess
+import tempfile
+import time
 
-binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "rust/target/debug/crab-headless")
-chrome = sys.argv[2] if len(sys.argv) > 2 else "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("binary", nargs="?", default="rust/target/debug/crab-headless")
+parser.add_argument(
+    "chrome",
+    nargs="?",
+    default="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+)
+parser.add_argument("--token-file", type=pathlib.Path)
+args = parser.parse_args()
+
+binary = pathlib.Path(args.binary)
+chrome = args.chrome
+token = args.token_file.read_bytes() if args.token_file else None
+if token and token.endswith(b"\n"):
+    token = token[:-1]
+
 with tempfile.TemporaryDirectory(prefix="crab-tcp-") as support:
-    process = subprocess.Popen([str(binary), "--agent", "--support-dir", support,
-                                "--chrome", chrome, "--tcp", "127.0.0.1:0"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    command = [
+        str(binary),
+        "--agent",
+        "--support-dir",
+        support,
+        "--chrome",
+        chrome,
+        "--tcp",
+        "127.0.0.1:0",
+    ]
+    if args.token_file:
+        command.extend(["--tcp-token-file", str(args.token_file)])
+    process = subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
     try:
         tcp_path = pathlib.Path(support) / "tcp.json"
         deadline = time.monotonic() + 30
@@ -15,10 +47,16 @@ with tempfile.TemporaryDirectory(prefix="crab-tcp-") as support:
             assert process.poll() is None, "headless browser exited"
             assert time.monotonic() < deadline, "tcp.json never appeared"
             time.sleep(0.1)
-        address = json.loads(tcp_path.read_text())["address"]
+        discovery = json.loads(tcp_path.read_text())
+        address = discovery["address"]
+        assert discovery["auth"] == ("token" if token is not None else "loopback-only")
         host, port = address.rsplit(":", 1)
         with socket.create_connection((host, int(port)), timeout=10) as sock:
             stream = sock.makefile("rb")
+            if token is not None:
+                sock.sendall(b"AUTH " + token + b"\n")
+                auth = json.loads(stream.readline())
+                assert auth == {"auth": "ok"}, auth
             sock.sendall((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                                       "params": {"protocolVersion": "2025-11-25",
                                                  "clientInfo": {"name": "tcp-smoke"}}}) + "\n").encode())
@@ -30,7 +68,16 @@ with tempfile.TemporaryDirectory(prefix="crab-tcp-") as support:
             envelope = json.loads(caps["content"][0]["text"])
             data = json.loads(envelope["data"])
             assert data["tool_count"] >= 28, data
-            print(json.dumps({"result": "pass", "address": address, "tools": data["tool_count"]}))
+            print(
+                json.dumps(
+                    {
+                        "result": "pass",
+                        "address": address,
+                        "auth": discovery["auth"],
+                        "tools": data["tool_count"],
+                    }
+                )
+            )
     finally:
         process.terminate()
         try:

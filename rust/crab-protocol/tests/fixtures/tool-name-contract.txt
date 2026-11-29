@@ -29,6 +29,7 @@ go_back
 go_forward
 grep_page
 handle_dialog
+list_bookmarks
 list_downloads
 list_frames
 list_profiles

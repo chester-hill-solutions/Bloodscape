@@ -123,7 +123,7 @@ pub(super) fn needs_response(state: &State, browser: BrowserId) -> bool {
 }
 
 pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
-    if state.shutdown {
+    if state.app.borrow().shutdown {
         return false;
     }
     let profile = profiles::spec_for_space(state, &state.ui.space).ok();
@@ -199,7 +199,14 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
                 )
             })
             .clone();
-        if state.downloads.entries().iter().any(|row| row.id == id) {
+        if state
+            .app
+            .borrow_mut()
+            .downloads
+            .entries()
+            .iter()
+            .any(|row| row.id == id)
+        {
             continue;
         }
         let download_state = match snapshot.phase {
@@ -208,21 +215,25 @@ pub(super) fn refresh(state: &mut State, tx: &mut Tx) -> bool {
             DownloadPhase::Interrupted { .. } => crab_state::DownloadState::Failed,
             _ => continue,
         };
-        state.downloads.record(crab_state::Download {
-            id,
-            file_name: snapshot.name.clone(),
-            source_url: None,
-            destination: snapshot
-                .destination
-                .as_ref()
-                .map(|path| path.display().to_string()),
-            received_bytes: snapshot.received_bytes.max(0) as u64,
-            total_bytes: snapshot.total_bytes.unwrap_or_default().max(0) as u64,
-            state: download_state,
-            started_at: super::seconds_since_2001(),
-            profile_id: Some(crab_state::EngineProfileID::new(profile.id.as_str())),
-            extra: serde_json::Map::new(),
-        });
+        state
+            .app
+            .borrow_mut()
+            .downloads
+            .record(crab_state::Download {
+                id,
+                file_name: snapshot.name.clone(),
+                source_url: None,
+                destination: snapshot
+                    .destination
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+                received_bytes: snapshot.received_bytes.max(0) as u64,
+                total_bytes: snapshot.total_bytes.unwrap_or_default().max(0) as u64,
+                state: download_state,
+                started_at: super::seconds_since_2001(),
+                profile_id: Some(crab_state::EngineProfileID::new(profile.id.as_str())),
+                extra: serde_json::Map::new(),
+            });
     }
     if profile_changed {
         state.ui.native_flows.downloads.clear();
@@ -505,9 +516,12 @@ fn open_permission_review(state: &mut State, id: PermissionRequestId, tx: &mut T
     };
     let return_focus = capture_return_focus(state);
     if state.active_id().as_ref() != Some(&item) {
-        let _ = state
-            .document
-            .select_item(&state.ui.window, &state.ui.space, &item);
+        let _ =
+            state
+                .app
+                .borrow_mut()
+                .document
+                .select_item(&state.ui.window, &state.ui.space, &item);
         state.sync_browsers();
     }
     state.ui.native_flows.review = Some(PermissionReview {

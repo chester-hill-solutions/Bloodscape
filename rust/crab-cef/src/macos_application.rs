@@ -6,15 +6,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::{collections::VecDeque, sync::atomic::AtomicIsize};
 
+use crate::runtime::HostWindowId;
 use objc2::ffi::object_setClass;
 use objc2::msg_send;
 use objc2::rc::{Retained, Weak};
@@ -39,9 +40,9 @@ const CEF_APP_PROTOCOL_NAME: &CStr = c"CefAppProtocol";
 static HANDLING_SEND_EVENT: AtomicBool = AtomicBool::new(false);
 static TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ALLOW_TERMINATION: AtomicBool = AtomicBool::new(false);
-static HOST_WINDOW_NUMBER: AtomicIsize = AtomicIsize::new(-1);
+static HOST_WINDOW_NUMBERS: OnceLock<Mutex<HashMap<isize, HostWindowId>>> = OnceLock::new();
 static MAINLOOP_WAKER: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
-static APPLICATION_COMMANDS: OnceLock<Mutex<VecDeque<ApplicationCommand>>> = OnceLock::new();
+static APPLICATION_COMMANDS: OnceLock<Mutex<VecDeque<QueuedApplicationCommand>>> = OnceLock::new();
 static NEXT_CLOSE_DELEGATE_CLASS: AtomicIsize = AtomicIsize::new(1);
 
 thread_local! {
@@ -61,10 +62,21 @@ pub enum ApplicationCommand {
     FocusFind,
     NewTab,
     CloseTab,
+    RestoreLastClosedTab,
+    CloseWindow,
+    NewWindow,
+    ToggleBookmark,
+    OpenLibrary,
     Reload,
     ChangeProfile,
     NewProfile,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QueuedApplicationCommand {
+    window: HostWindowId,
+    command: ApplicationCommand,
 }
 
 type WindowShouldCloseImp =
@@ -72,6 +84,7 @@ type WindowShouldCloseImp =
 
 struct WindowCloseState {
     target_window: usize,
+    host_window: HostWindowId,
     original_window_should_close: WindowShouldCloseImp,
 }
 
@@ -123,8 +136,16 @@ pub struct NativeWindowCloseGuard {
 impl NativeWindowCloseGuard {
     /// Install on the existing Winit delegate without replacing its other
     /// window callbacks. The attached window's close button/menu requests are
-    /// translated into the normal `Quit` command and always vetoed at AppKit.
+    /// translated into a per-window close command and always vetoed at AppKit.
     pub fn install(window: &NSWindow) -> Result<Self, WindowCloseGuardError> {
+        Self::install_for_host(window, HostWindowId::PRIMARY)
+    }
+
+    /// Host-window-aware counterpart used by multi-window CEF apps.
+    pub fn install_for_host(
+        window: &NSWindow,
+        host_window: HostWindowId,
+    ) -> Result<Self, WindowCloseGuardError> {
         let _mtm = MainThreadMarker::new().ok_or(WindowCloseGuardError::NotMainThread)?;
         let delegate = window
             .delegate()
@@ -155,6 +176,7 @@ impl NativeWindowCloseGuard {
             close_delegate_subclass(original_class, original_window_should_close)?;
         let state = Rc::new(WindowCloseState {
             target_window: window as *const NSWindow as usize,
+            host_window,
             original_window_should_close,
         });
         WINDOW_CLOSE_GUARDS.with(|guards| {
@@ -297,6 +319,8 @@ impl std::error::Error for ApplicationInstallError {}
 const MENU_TARGET_CLASS_NAME: &std::ffi::CStr = c"CrabCefMenuTarget";
 static PROFILE_MENU_INSTALLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static APPLICATION_MENU_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 thread_local! {
     // AppKit menu targets are unowned; the application keeps this one alive for
     // its lifetime, never crossing a thread.
@@ -304,11 +328,131 @@ thread_local! {
 }
 
 extern "C" fn menu_change_profile(_: &AnyObject, _: Sel, _: Option<&AnyObject>) {
-    queue_menu_command(ApplicationCommand::ChangeProfile);
+    queue_key_window_menu_command(ApplicationCommand::ChangeProfile);
 }
 
 extern "C" fn menu_new_profile(_: &AnyObject, _: Sel, _: Option<&AnyObject>) {
-    queue_menu_command(ApplicationCommand::NewProfile);
+    queue_key_window_menu_command(ApplicationCommand::NewProfile);
+}
+
+macro_rules! app_menu_action {
+    ($name:ident, $command:ident) => {
+        extern "C" fn $name(_: &AnyObject, _: Sel, _: Option<&AnyObject>) {
+            queue_key_window_menu_command(ApplicationCommand::$command);
+        }
+    };
+}
+
+app_menu_action!(menu_focus_location, FocusLocation);
+app_menu_action!(menu_focus_find, FocusFind);
+app_menu_action!(menu_new_tab, NewTab);
+app_menu_action!(menu_close_tab, CloseTab);
+app_menu_action!(menu_restore_tab, RestoreLastClosedTab);
+app_menu_action!(menu_close_window, CloseWindow);
+app_menu_action!(menu_new_window, NewWindow);
+app_menu_action!(menu_toggle_bookmark, ToggleBookmark);
+app_menu_action!(menu_open_library, OpenLibrary);
+app_menu_action!(menu_reload, Reload);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ApplicationMenuItem {
+    title: &'static str,
+    selector: &'static CStr,
+    key: &'static str,
+    shift: bool,
+    command: ApplicationCommand,
+}
+
+const APPLICATION_MENU_ITEMS: &[ApplicationMenuItem] = &[
+    ApplicationMenuItem {
+        title: "New Tab",
+        selector: c"newTab:",
+        key: "t",
+        shift: false,
+        command: ApplicationCommand::NewTab,
+    },
+    ApplicationMenuItem {
+        title: "Close Tab",
+        selector: c"closeTab:",
+        key: "w",
+        shift: false,
+        command: ApplicationCommand::CloseTab,
+    },
+    ApplicationMenuItem {
+        title: "Restore Closed Tab",
+        selector: c"restoreTab:",
+        key: "t",
+        shift: true,
+        command: ApplicationCommand::RestoreLastClosedTab,
+    },
+    ApplicationMenuItem {
+        title: "Close Window",
+        selector: c"closeWindow:",
+        key: "w",
+        shift: true,
+        command: ApplicationCommand::CloseWindow,
+    },
+    ApplicationMenuItem {
+        title: "New Window",
+        selector: c"newWindow:",
+        key: "n",
+        shift: false,
+        command: ApplicationCommand::NewWindow,
+    },
+    ApplicationMenuItem {
+        title: "Focus Location",
+        selector: c"focusLocation:",
+        key: "l",
+        shift: false,
+        command: ApplicationCommand::FocusLocation,
+    },
+    ApplicationMenuItem {
+        title: "Find",
+        selector: c"focusFind:",
+        key: "f",
+        shift: false,
+        command: ApplicationCommand::FocusFind,
+    },
+    ApplicationMenuItem {
+        title: "Toggle Bookmark",
+        selector: c"toggleBookmark:",
+        key: "d",
+        shift: false,
+        command: ApplicationCommand::ToggleBookmark,
+    },
+    ApplicationMenuItem {
+        title: "Library",
+        selector: c"openLibrary:",
+        key: "y",
+        shift: false,
+        command: ApplicationCommand::OpenLibrary,
+    },
+    ApplicationMenuItem {
+        title: "Reload",
+        selector: c"reload:",
+        key: "r",
+        shift: false,
+        command: ApplicationCommand::Reload,
+    },
+];
+
+#[cfg(test)]
+fn application_menu_action(
+    selector: &CStr,
+) -> Option<extern "C" fn(&AnyObject, Sel, Option<&AnyObject>)> {
+    Some(match selector.to_bytes() {
+        b"newTab:" => menu_new_tab,
+        b"closeTab:" => menu_close_tab,
+        b"restoreTab:" => menu_restore_tab,
+        b"closeWindow:" => menu_close_window,
+        b"newWindow:" => menu_new_window,
+        b"focusLocation:" => menu_focus_location,
+        b"focusFind:" => menu_focus_find,
+        b"toggleBookmark:" => menu_toggle_bookmark,
+        b"openLibrary:" => menu_open_library,
+        b"reload:" => menu_reload,
+        _ => return None,
+    })
 }
 
 fn menu_target_class() -> &'static AnyClass {
@@ -327,8 +471,44 @@ fn menu_target_class() -> &'static AnyClass {
             sel!(newProfile:),
             menu_new_profile as extern "C" fn(_, _, _),
         );
+        builder.add_method(sel!(newTab:), menu_new_tab as extern "C" fn(_, _, _));
+        builder.add_method(sel!(closeTab:), menu_close_tab as extern "C" fn(_, _, _));
+        builder.add_method(
+            sel!(restoreTab:),
+            menu_restore_tab as extern "C" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(closeWindow:),
+            menu_close_window as extern "C" fn(_, _, _),
+        );
+        builder.add_method(sel!(newWindow:), menu_new_window as extern "C" fn(_, _, _));
+        builder.add_method(
+            sel!(focusLocation:),
+            menu_focus_location as extern "C" fn(_, _, _),
+        );
+        builder.add_method(sel!(focusFind:), menu_focus_find as extern "C" fn(_, _, _));
+        builder.add_method(
+            sel!(toggleBookmark:),
+            menu_toggle_bookmark as extern "C" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(openLibrary:),
+            menu_open_library as extern "C" fn(_, _, _),
+        );
+        builder.add_method(sel!(reload:), menu_reload as extern "C" fn(_, _, _));
     }
     builder.register()
+}
+
+fn menu_target() -> Retained<AnyObject> {
+    MENU_TARGET.with(|slot| {
+        if let Some(target) = slot.borrow().as_ref() {
+            return target.clone();
+        }
+        let target: Retained<AnyObject> = unsafe { msg_send![menu_target_class(), new] };
+        *slot.borrow_mut() = Some(target.clone());
+        target
+    })
 }
 
 /// Adds a "Profile" menu to the application menu bar. Rune installs its
@@ -348,8 +528,7 @@ pub fn install_profile_menu() -> bool {
     if PROFILE_MENU_INSTALLED.swap(true, Ordering::SeqCst) {
         return true;
     }
-    let target: Retained<AnyObject> = unsafe { msg_send![menu_target_class(), new] };
-    MENU_TARGET.with(|slot| *slot.borrow_mut() = Some(target.clone()));
+    let target = menu_target();
 
     let change = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -384,6 +563,88 @@ pub fn install_profile_menu() -> bool {
     root.addItem(&holder);
     eprintln!("crab-cef: profile menu installed");
     true
+}
+
+/// Install the native File menu shortcuts that must precede a CEF page's
+/// first-responder handling. The command queue targets the current key window.
+pub fn install_application_menu() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let application = NSApplication::sharedApplication(mtm);
+    let Some(root) = application.mainMenu() else {
+        eprintln!("crab-cef: no application menu to extend");
+        return false;
+    };
+    if APPLICATION_MENU_INSTALLED.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    let target = menu_target();
+
+    let file_menu = (0..root.numberOfItems())
+        .filter_map(|index| root.itemAtIndex(index))
+        .find(|item| item.title().to_string() == "File")
+        .and_then(|item| item.submenu())
+        .unwrap_or_else(|| {
+            let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("File"));
+            let holder = NSMenuItem::new(mtm);
+            holder.setTitle(&NSString::from_str("File"));
+            holder.setSubmenu(Some(&menu));
+            root.addItem(&holder);
+            menu
+        });
+
+    for description in APPLICATION_MENU_ITEMS {
+        let action = Sel::register(description.selector);
+        if (0..file_menu.numberOfItems())
+            .filter_map(|index| file_menu.itemAtIndex(index))
+            .any(|item| item.action() == Some(action))
+        {
+            continue;
+        }
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(description.title),
+                Some(action),
+                &NSString::from_str(description.key),
+            )
+        };
+        // SAFETY: `target` is retained in MENU_TARGET for the menu's lifetime.
+        unsafe { item.setTarget(Some(&*target)) };
+        let mut modifiers = NSEventModifierFlags::Command;
+        if description.shift {
+            modifiers |= NSEventModifierFlags::Shift;
+        }
+        item.setKeyEquivalentModifierMask(modifiers);
+        file_menu.addItem(&item);
+    }
+
+    disable_window_close_accelerator(&root);
+    eprintln!("crab-cef: application command menu installed");
+    true
+}
+
+/// Rune's standard Window → Close item sends `performClose:` to the responder
+/// chain with ⌘W. The app-owned Close Tab item claims that equivalent instead;
+/// keep the standard item clickable, but prevent its accelerator winning.
+fn disable_window_close_accelerator(root: &NSMenu) {
+    for top in (0..root.numberOfItems()).filter_map(|index| root.itemAtIndex(index)) {
+        if top.title().to_string() != "Window" {
+            continue;
+        }
+        let Some(menu) = top.submenu() else {
+            continue;
+        };
+        for item in (0..menu.numberOfItems()).filter_map(|index| menu.itemAtIndex(index)) {
+            if item
+                .action()
+                .is_some_and(|action| action.name().to_string_lossy() == "performClose:")
+            {
+                item.setKeyEquivalent(&NSString::from_str(""));
+            }
+        }
+    }
 }
 
 pub fn install_cef_application() -> Result<ApplicationContract, ApplicationInstallError> {
@@ -435,48 +696,124 @@ pub fn set_mainloop_waker(waker: Option<Arc<dyn Fn() + Send + Sync>>) {
     *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = waker;
 }
 
-/// Returns one queued command translated from a native Cmd-key event.
+/// Compatibility accessor for the original single-window API. It drains only
+/// the primary host; multi-window callers should use the targeted variant.
 pub fn take_application_command() -> Option<ApplicationCommand> {
+    take_application_command_for_window(HostWindowId::PRIMARY)
+}
+
+/// Take only a command addressed to this Rune/CEF host window.
+pub fn take_application_command_for_window(window: HostWindowId) -> Option<ApplicationCommand> {
+    let mut commands = APPLICATION_COMMANDS
+        .get_or_init(|| Mutex::new(VecDeque::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = commands.iter().position(|queued| queued.window == window)?;
+    commands.remove(index).map(|queued| queued.command)
+}
+
+/// Queue a command for one host window. Additive counterpart to the legacy
+/// process-wide `take_application_command` API.
+pub fn queue_application_command_for_window(window: HostWindowId, command: ApplicationCommand) {
     APPLICATION_COMMANDS
         .get_or_init(|| Mutex::new(VecDeque::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .pop_front()
+        .push_back(QueuedApplicationCommand { window, command });
+    wake_mainloop();
 }
 
-fn queue_native_close_command() {
+fn queue_native_close_command(window: HostWindowId) {
     eprintln!("crab-cef: native close request intercepted");
     let commands = APPLICATION_COMMANDS.get_or_init(|| Mutex::new(VecDeque::new()));
     let mut commands = commands
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    queue_close_command(&mut commands);
+    queue_close_command(&mut commands, window);
     drop(commands);
     wake_mainloop();
 }
 
-fn queue_menu_command(command: ApplicationCommand) {
-    APPLICATION_COMMANDS
-        .get_or_init(|| Mutex::new(VecDeque::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push_back(command);
-    wake_mainloop();
+fn queue_key_window_menu_command(command: ApplicationCommand) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let application = NSApplication::sharedApplication(mtm);
+    let window: Option<Retained<NSWindow>> = unsafe { msg_send![&*application, keyWindow] };
+    let Some(window) = window else {
+        return;
+    };
+    let Some(window_id) = host_window_for_number(window.windowNumber() as isize) else {
+        return;
+    };
+    queue_application_command_for_window(window_id, command);
 }
 
-fn queue_close_command(commands: &mut VecDeque<ApplicationCommand>) {
+fn queue_close_command(commands: &mut VecDeque<QueuedApplicationCommand>, window: HostWindowId) {
     // Multiple close clicks before the UI loop drains its command queue are
     // one intent. A later click after the queue is drained (including after a
     // before-unload Stay decision) creates a fresh request.
-    if !commands.contains(&ApplicationCommand::Quit) {
-        commands.push_back(ApplicationCommand::Quit);
+    if !commands.contains(&QueuedApplicationCommand {
+        window,
+        command: ApplicationCommand::CloseWindow,
+    }) {
+        commands.push_back(QueuedApplicationCommand {
+            window,
+            command: ApplicationCommand::CloseWindow,
+        });
     }
 }
 
-/// Register the native window that owns the CEF page. Events from other
-/// windows continue through normal AppKit dispatch.
+fn host_window_numbers() -> &'static Mutex<HashMap<isize, HostWindowId>> {
+    HOST_WINDOW_NUMBERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn add_host_window_number(
+    numbers: &mut HashMap<isize, HostWindowId>,
+    window_number: isize,
+    host_window: HostWindowId,
+) {
+    numbers.insert(window_number, host_window);
+}
+
+fn remove_host_window_number(numbers: &mut HashMap<isize, HostWindowId>, window_number: isize) {
+    numbers.remove(&window_number);
+}
+
+pub(crate) fn register_host_window(host_window: HostWindowId, window_number: isize) {
+    let mut numbers = host_window_numbers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    add_host_window_number(&mut numbers, window_number, host_window);
+}
+
+pub(crate) fn unregister_host_window_number(window_number: isize) {
+    let mut numbers = host_window_numbers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    remove_host_window_number(&mut numbers, window_number);
+}
+
+fn host_window_for_number(window_number: isize) -> Option<HostWindowId> {
+    host_window_numbers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&window_number)
+        .copied()
+}
+
+/// Compatibility helper for the original single-window API. `Some` registers
+/// an additional host window; `None` clears all registered host windows.
 pub fn set_host_window_number(window_number: Option<isize>) {
-    HOST_WINDOW_NUMBER.store(window_number.unwrap_or(-1), Ordering::SeqCst);
+    let mut numbers = host_window_numbers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match window_number {
+        Some(window_number) => {
+            add_host_window_number(&mut numbers, window_number, HostWindowId::PRIMARY)
+        }
+        None => numbers.clear(),
+    }
 }
 
 pub(super) fn wake_mainloop() {
@@ -530,7 +867,7 @@ extern "C-unwind" fn intercepted_window_should_close(
         return route_window_close_request(
             state.target_window,
             window.map(|window| window as *const AnyObject as usize),
-            queue_native_close_command,
+            || queue_native_close_command(state.host_window),
             || unsafe { (state.original_window_should_close)(this, selector, window) },
         );
     }
@@ -757,12 +1094,12 @@ extern "C" fn set_handling_send_event(_this: &AnyObject, _cmd: Sel, value: Bool)
 
 extern "C" fn send_event(this: &AnyObject, _cmd: Sel, event: &AnyObject) {
     let previous = HANDLING_SEND_EVENT.swap(true, Ordering::SeqCst);
-    if let Some(command) = native_command_for_event(event) {
+    if let Some((window, command)) = native_command_for_event(event) {
         APPLICATION_COMMANDS
             .get_or_init(|| Mutex::new(VecDeque::new()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push_back(command);
+            .push_back(QueuedApplicationCommand { window, command });
         wake_mainloop();
         HANDLING_SEND_EVENT.store(previous, Ordering::SeqCst);
         return;
@@ -773,60 +1110,47 @@ extern "C" fn send_event(this: &AnyObject, _cmd: Sel, event: &AnyObject) {
     HANDLING_SEND_EVENT.store(previous, Ordering::SeqCst);
 }
 
-fn native_command_for_event(event: &AnyObject) -> Option<ApplicationCommand> {
+fn native_command_for_event(event: &AnyObject) -> Option<(HostWindowId, ApplicationCommand)> {
     let event = event.downcast_ref::<NSEvent>()?;
     if event.r#type() != NSEventType::KeyDown {
         return None;
     }
-    let registered_window = HOST_WINDOW_NUMBER.load(Ordering::SeqCst);
-    if registered_window < 0 {
-        return None;
-    }
-    let window_number = event.windowNumber();
-    let modifiers = event.modifierFlags();
-    if window_number != registered_window
-        || !modifiers.contains(NSEventModifierFlags::Command)
-        || modifiers.intersects(NSEventModifierFlags::Option | NSEventModifierFlags::Control)
-    {
-        return None;
-    }
-    Some(match event.keyCode() {
-        37 => ApplicationCommand::FocusLocation, // L
-        3 => ApplicationCommand::FocusFind,      // F
-        17 => ApplicationCommand::NewTab,
-        13 => ApplicationCommand::CloseTab,
-        15 => ApplicationCommand::Reload,
-        12 => ApplicationCommand::Quit,
-        _ => return None,
-    })
+    let host_window = host_window_for_number(event.windowNumber())?;
+    command_for_key_event(
+        true,
+        event.modifierFlags().bits(),
+        event.keyCode(),
+        NSEventModifierFlags::Command.bits(),
+        (NSEventModifierFlags::Option | NSEventModifierFlags::Control).bits(),
+        NSEventModifierFlags::Shift.bits(),
+    )
+    .map(|command| (host_window, command))
 }
 
-#[cfg(test)]
 fn command_for_key_event(
-    event_type: isize,
-    window_number: isize,
+    is_key_down: bool,
     modifiers: usize,
     key_code: u16,
-    registered_window: isize,
-    key_down: isize,
     command_mask: usize,
     excluded_masks: usize,
+    shift_mask: usize,
 ) -> Option<ApplicationCommand> {
-    if registered_window < 0
-        || event_type != key_down
-        || window_number != registered_window
-        || modifiers & command_mask == 0
-        || modifiers & excluded_masks != 0
-    {
+    if !is_key_down || modifiers & command_mask == 0 || modifiers & excluded_masks != 0 {
         return None;
     }
-    match key_code {
-        37 => Some(ApplicationCommand::FocusLocation), // L
-        3 => Some(ApplicationCommand::FocusFind),      // F
-        17 => Some(ApplicationCommand::NewTab),
-        13 => Some(ApplicationCommand::CloseTab),
-        15 => Some(ApplicationCommand::Reload),
-        12 => Some(ApplicationCommand::Quit),
+    let shift = modifiers & shift_mask != 0;
+    match (key_code, shift) {
+        (37, false) => Some(ApplicationCommand::FocusLocation), // L
+        (3, false) => Some(ApplicationCommand::FocusFind),      // F
+        (17, false) => Some(ApplicationCommand::NewTab),
+        (17, true) => Some(ApplicationCommand::RestoreLastClosedTab),
+        (13, false) => Some(ApplicationCommand::CloseTab),
+        (13, true) => Some(ApplicationCommand::CloseWindow),
+        (45, false) => Some(ApplicationCommand::NewWindow), // N
+        (2, false) => Some(ApplicationCommand::ToggleBookmark), // D
+        (16, false) => Some(ApplicationCommand::OpenLibrary), // Y
+        (15, false) => Some(ApplicationCommand::Reload),
+        (12, false) => Some(ApplicationCommand::Quit),
         _ => None,
     }
 }
@@ -860,15 +1184,34 @@ mod tests {
 
     #[test]
     fn profile_menu_actions_queue_the_app_command() {
-        queue_menu_command(ApplicationCommand::ChangeProfile);
+        let host_window = HostWindowId(99);
+        queue_application_command_for_window(host_window, ApplicationCommand::ChangeProfile);
         assert_eq!(
-            take_application_command(),
+            take_application_command_for_window(host_window),
             Some(ApplicationCommand::ChangeProfile)
         );
-        queue_menu_command(ApplicationCommand::NewProfile);
+        queue_application_command_for_window(host_window, ApplicationCommand::NewProfile);
+        assert_eq!(
+            take_application_command_for_window(host_window),
+            Some(ApplicationCommand::NewProfile)
+        );
+    }
+
+    #[test]
+    fn legacy_command_accessor_never_drains_a_secondary_window_command() {
+        let secondary = HostWindowId(98);
+        queue_application_command_for_window(secondary, ApplicationCommand::NewTab);
+        queue_application_command_for_window(
+            HostWindowId::PRIMARY,
+            ApplicationCommand::FocusLocation,
+        );
         assert_eq!(
             take_application_command(),
-            Some(ApplicationCommand::NewProfile)
+            Some(ApplicationCommand::FocusLocation)
+        );
+        assert_eq!(
+            take_application_command_for_window(secondary),
+            Some(ApplicationCommand::NewTab)
         );
     }
 
@@ -906,79 +1249,83 @@ mod tests {
 
     #[test]
     fn native_shortcuts_are_limited_to_host_window_and_plain_command_modifiers() {
-        let key_down = 10;
         let command = 1 << 20;
         let option = 1 << 19;
         let control = 1 << 18;
+        let shift = 1 << 17;
         assert_eq!(
-            command_for_key_event(
-                key_down,
-                42,
-                command,
-                37,
-                42,
-                key_down,
-                command,
-                option | control
-            ),
+            command_for_key_event(true, command, 37, command, option | control, shift),
             Some(ApplicationCommand::FocusLocation)
         );
         assert_eq!(
-            command_for_key_event(
-                key_down,
-                7,
-                command,
-                17,
-                42,
-                key_down,
-                command,
-                option | control
-            ),
+            command_for_key_event(false, command, 17, command, option | control, shift),
+            None
+        );
+        assert_eq!(
+            command_for_key_event(true, command | option, 17, command, option | control, shift),
             None
         );
         assert_eq!(
             command_for_key_event(
-                key_down,
-                42,
-                command | option,
-                17,
-                42,
-                key_down,
-                command,
-                option | control
-            ),
-            None
-        );
-        assert_eq!(
-            command_for_key_event(
-                key_down,
-                42,
+                true,
                 command | control,
                 13,
-                42,
-                key_down,
                 command,
-                option | control
+                option | control,
+                shift
             ),
             None
         );
         assert_eq!(
-            command_for_key_event(
-                key_down,
-                42,
-                command,
-                12,
-                42,
-                key_down,
-                command,
-                option | control
-            ),
+            command_for_key_event(true, command, 17, command, option | control, shift),
+            Some(ApplicationCommand::NewTab)
+        );
+        assert_eq!(
+            command_for_key_event(true, command | shift, 17, command, option | control, shift,),
+            Some(ApplicationCommand::RestoreLastClosedTab)
+        );
+        assert_eq!(
+            command_for_key_event(true, command, 13, command, option | control, shift,),
+            Some(ApplicationCommand::CloseTab)
+        );
+        assert_eq!(
+            command_for_key_event(true, command | shift, 13, command, option | control, shift,),
+            Some(ApplicationCommand::CloseWindow)
+        );
+        assert_eq!(
+            command_for_key_event(true, command, 12, command, option | control, shift,),
             Some(ApplicationCommand::Quit)
         );
         assert_eq!(
-            command_for_key_event(1, 42, command, 12, 42, key_down, command, option | control),
+            command_for_key_event(false, command, 12, command, option | control, shift,),
             None
         );
+    }
+
+    #[test]
+    fn native_menu_equivalents_are_registered_for_each_application_command() {
+        let equivalents = APPLICATION_MENU_ITEMS
+            .iter()
+            .map(|item| (item.key, item.shift, item.command))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            equivalents,
+            [
+                ("t", false, ApplicationCommand::NewTab),
+                ("w", false, ApplicationCommand::CloseTab),
+                ("t", true, ApplicationCommand::RestoreLastClosedTab),
+                ("w", true, ApplicationCommand::CloseWindow),
+                ("n", false, ApplicationCommand::NewWindow),
+                ("l", false, ApplicationCommand::FocusLocation),
+                ("f", false, ApplicationCommand::FocusFind),
+                ("d", false, ApplicationCommand::ToggleBookmark),
+                ("y", false, ApplicationCommand::OpenLibrary),
+                ("r", false, ApplicationCommand::Reload),
+            ]
+        );
+        for item in APPLICATION_MENU_ITEMS {
+            assert!(application_menu_action(item.selector).is_some());
+        }
     }
 
     #[test]
@@ -997,27 +1344,51 @@ mod tests {
         .expect("AppKit should construct a synthetic NSEvent");
 
         set_host_window_number(Some(42));
+        set_host_window_number(Some(73));
         assert_eq!(native_command_for_event(&nonkeyboard_event), None);
 
         let chars = objc2_foundation::NSString::from_str("l");
-        let key_event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown,
-            NSPoint::new(0.0, 0.0),
-            NSEventModifierFlags::Command,
-            0.0,
-            42,
-            None,
-            &chars,
-            &chars,
-            false,
-            37,
-        )
-        .expect("AppKit should construct a synthetic key event");
+        let key_event_for_window = |window_number| {
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown,
+                NSPoint::new(0.0, 0.0),
+                NSEventModifierFlags::Command,
+                0.0,
+                window_number,
+                None,
+                &chars,
+                &chars,
+                false,
+                37,
+            )
+            .expect("AppKit should construct a synthetic key event")
+        };
+        let key_event = key_event_for_window(42);
         assert_eq!(
             native_command_for_event(&key_event),
-            Some(ApplicationCommand::FocusLocation)
+            Some((HostWindowId::PRIMARY, ApplicationCommand::FocusLocation))
+        );
+        unregister_host_window_number(42);
+        assert_eq!(native_command_for_event(&key_event), None);
+        let other_host_key_event = key_event_for_window(73);
+        assert_eq!(
+            native_command_for_event(&other_host_key_event),
+            Some((HostWindowId::PRIMARY, ApplicationCommand::FocusLocation))
         );
         set_host_window_number(None);
+    }
+
+    #[test]
+    fn host_window_numbers_add_and_remove_independently() {
+        let mut numbers = HashMap::new();
+        add_host_window_number(&mut numbers, 42, HostWindowId::PRIMARY);
+        add_host_window_number(&mut numbers, 73, HostWindowId(7));
+        assert_eq!(numbers.get(&42), Some(&HostWindowId::PRIMARY));
+        assert_eq!(numbers.get(&73), Some(&HostWindowId(7)));
+
+        remove_host_window_number(&mut numbers, 42);
+        assert!(!numbers.contains_key(&42));
+        assert!(numbers.contains_key(&73));
     }
 
     #[test]
@@ -1055,6 +1426,7 @@ mod tests {
                 delegate_address,
                 Rc::new(WindowCloseState {
                     target_window,
+                    host_window: HostWindowId(7),
                     original_window_should_close: original,
                 }),
             );
@@ -1080,13 +1452,8 @@ mod tests {
         assert!(!target_result.as_bool());
         assert_eq!(FORWARDED_CLOSES.load(Ordering::SeqCst), 0);
         assert_eq!(
-            APPLICATION_COMMANDS
-                .get()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .pop_front(),
-            Some(ApplicationCommand::Quit)
+            take_application_command_for_window(HostWindowId(7)),
+            Some(ApplicationCommand::CloseWindow)
         );
 
         let forwarded_result: Bool =
@@ -1129,16 +1496,41 @@ mod tests {
 
     #[test]
     fn native_close_commands_coalesce_until_drained_then_allow_retry() {
-        let mut commands = VecDeque::from([ApplicationCommand::NewTab]);
-        queue_close_command(&mut commands);
-        queue_close_command(&mut commands);
+        let host_window = HostWindowId(1);
+        let mut commands = VecDeque::from([QueuedApplicationCommand {
+            window: host_window,
+            command: ApplicationCommand::NewTab,
+        }]);
+        queue_close_command(&mut commands, host_window);
+        queue_close_command(&mut commands, host_window);
         assert_eq!(
             commands,
-            VecDeque::from([ApplicationCommand::NewTab, ApplicationCommand::Quit])
+            VecDeque::from([
+                QueuedApplicationCommand {
+                    window: host_window,
+                    command: ApplicationCommand::NewTab,
+                },
+                QueuedApplicationCommand {
+                    window: host_window,
+                    command: ApplicationCommand::CloseWindow,
+                },
+            ])
         );
-        assert_eq!(commands.pop_front(), Some(ApplicationCommand::NewTab));
-        assert_eq!(commands.pop_front(), Some(ApplicationCommand::Quit));
-        queue_close_command(&mut commands);
-        assert_eq!(commands, VecDeque::from([ApplicationCommand::Quit]));
+        assert_eq!(
+            commands.pop_front().map(|queued| queued.command),
+            Some(ApplicationCommand::NewTab)
+        );
+        assert_eq!(
+            commands.pop_front().map(|queued| queued.command),
+            Some(ApplicationCommand::CloseWindow)
+        );
+        queue_close_command(&mut commands, host_window);
+        assert_eq!(
+            commands,
+            VecDeque::from([QueuedApplicationCommand {
+                window: host_window,
+                command: ApplicationCommand::CloseWindow,
+            }])
+        );
     }
 }

@@ -89,6 +89,10 @@ impl HeadlessProvider {
         self.browser.chrome_alive()
     }
 
+    pub fn reclaim_idle_tabs(&mut self, max_idle: Duration) -> Vec<String> {
+        self.browser.reclaim_idle_tabs(max_idle)
+    }
+
     pub fn smoke(&mut self, url: &str, png: Option<&Path>) -> Result<Value, String> {
         self.browser.smoke(url, png)
     }
@@ -164,6 +168,7 @@ impl HeadlessProvider {
                 return Some(ProviderStart::Complete(Err(provider_error(error))));
             }
         };
+        self.browser.touch_tab(item.as_str());
         let timeout = call
             .arguments
             .get("timeout_ms")
@@ -366,6 +371,20 @@ impl BrowserProvider for HeadlessProvider {
                 | "get_active_context"
                 | "list_profiles"
         ) {
+            match call.tool.as_str() {
+                "list_tabs" => {
+                    for tab in self.browser.tabs_info() {
+                        self.browser.touch_tab(&tab.id);
+                    }
+                }
+                "get_tab" => {
+                    if let Some(tab) = call.arguments.get("tab_id").and_then(Value::as_str) {
+                        self.browser.touch_tab(tab);
+                    }
+                }
+                "get_active_context" => self.browser.touch_active_tab(),
+                _ => {}
+            }
             let live = self.live();
             let context = ReadContext {
                 document: self.browser.document(),

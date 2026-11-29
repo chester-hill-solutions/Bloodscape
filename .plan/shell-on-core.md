@@ -1,7 +1,7 @@
 # Shell on the browser core
 
-**Date:** 2026-11-18. **Status:** design, starts after the headless bar in
-[.plan/headless-linux.md](headless-linux.md). **Milestone:** R9 in
+**Date:** 2026-11-18 (reconciled 2026-11-23). **Status:** in progress — S1a, S1b, S2, S3a and
+S3b are done on `main`; S3 rest, S4 and S5 remain. **Milestone:** R9 in
 [MASTER-PLAN.md](../MASTER-PLAN.md).
 
 ## The shape

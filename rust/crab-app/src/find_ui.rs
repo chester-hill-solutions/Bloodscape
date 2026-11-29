@@ -67,7 +67,10 @@ impl Default for FindState {
 
 /// Open Find while recording which shell/page field should regain focus.
 pub(super) fn open(state: &mut State, tx: &mut Tx) {
-    if state.shutdown || state.ui.close_flow.window_closing() || state.ui.review.is_some() {
+    if state.app.borrow().shutdown
+        || state.ui.close_flow.window_closing()
+        || state.ui.review.is_some()
+    {
         return;
     }
     if !state.ui.find.open {
@@ -205,7 +208,7 @@ pub(super) fn page_focused(state: &mut State) {
 /// Poll native Find results and retarget the preserved query after tab/document changes.
 /// All host calls and snapshots are copied out before mutating Rune state.
 pub(super) fn poll(state: &mut State, tx: &mut Tx) -> bool {
-    if state.shutdown {
+    if state.app.borrow().shutdown {
         return false;
     }
     let mut changed = false;

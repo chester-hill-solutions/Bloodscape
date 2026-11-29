@@ -4,17 +4,17 @@ use super::*;
 use crab_agent::endpoint::ApprovalDecision;
 
 pub(super) fn pending(state: &State) -> bool {
-    !state.approvals.is_empty()
+    state.app.borrow().agent.is_some() && !state.ui.approvals.is_empty()
 }
 
 pub(super) fn resolve(state: &mut State, decision: ApprovalDecision) {
-    let Some(id) = state.approvals.first().map(|request| request.id) else {
+    let Some(id) = state.ui.approvals.first().map(|request| request.id) else {
         return;
     };
     if !agent::resolve(state, id, decision) {
         state.ui.notice = "That approval request expired before it was answered.".into();
     }
-    state.approvals.retain(|request| request.id != id);
+    state.ui.approvals.retain(|request| request.id != id);
 }
 
 pub(super) fn deny(state: &mut State) {
@@ -39,7 +39,7 @@ fn verb(tool: &str) -> &'static str {
 
 pub(super) fn view(state: &State) -> El {
     let p = harbour::palette();
-    let Some(request) = state.approvals.first() else {
+    let Some(request) = state.ui.approvals.first().cloned() else {
         return el().h(0.0);
     };
     let mut card = col()

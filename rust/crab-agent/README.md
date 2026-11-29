@@ -5,7 +5,7 @@ The primary product composition is now [`crab-app`](../crab-app); see the
 capture-time native/provider evidence and its limits.
 
 Reusable MCP authority, session, audit, catalog-wire, read-provider and bounded
-own-tab journey code for the Swift-free Rust application. The complete 69-tool
+own-tab journey code for the Swift-free Rust application. The complete 70-tool
 catalog remains discoverable; 11 tools execute in the opt-in preview:
 `capabilities`, six browser-state reads (`list_windows`, `list_spaces`,
 `list_tabs`, `get_tab`, `get_active_context`, `list_profiles`), and four own-tab

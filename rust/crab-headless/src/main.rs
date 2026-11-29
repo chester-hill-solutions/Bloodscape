@@ -46,6 +46,9 @@ fn run() -> Result<(), String> {
     let mut sandbox = false;
     let mut allowed_sensitive: Vec<String> = Vec::new();
     let mut tcp_address: Option<SocketAddr> = None;
+    let mut tcp_token_file: Option<PathBuf> = None;
+    let mut tcp_allow_remote = false;
+    let mut idle_tab_secs = 1800_u64;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
@@ -83,14 +86,36 @@ fn run() -> Result<(), String> {
                         .map_err(|error| format!("invalid --tcp address: {error}"))?,
                 );
             }
+            "--idle-tab-secs" => {
+                idle_tab_secs = arguments
+                    .next()
+                    .ok_or("--idle-tab-secs needs a value")?
+                    .parse()
+                    .map_err(|error| format!("invalid --idle-tab-secs value: {error}"))?;
+            }
+            "--tcp-token-file" => {
+                tcp_token_file = Some(PathBuf::from(
+                    arguments.next().ok_or("--tcp-token-file needs a path")?,
+                ));
+            }
+            "--tcp-allow-remote" => tcp_allow_remote = true,
             "--help" | "-h" => {
                 println!(
-                    "crab-headless [--agent] [--once] [--journey] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--tcp 127.0.0.1:PORT] [--allow-sensitive ORIGIN]..."
+                    "crab-headless [--agent] [--once] [--journey] [--check] [--probe] [--url URL] [--png FILE] [--support-dir DIR] [--chrome PATH] [--sandbox] [--idle-tab-secs N] [--tcp 127.0.0.1:PORT] [--tcp-token-file PATH] [--tcp-allow-remote] [--allow-sensitive ORIGIN]...\n\
+\n\
+Agent mode reclaims non-active tabs after 1800 seconds idle by default; --idle-tab-secs 0 disables it.\n\
+TCP is loopback-only by default. Token auth requires a private token file (mode 0600 or stricter, at least 16 bytes). Remote binding requires both --tcp-token-file and --tcp-allow-remote; provide a trusted network boundary or TLS."
                 );
                 return Ok(());
             }
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if tcp_token_file.is_some() && tcp_address.is_none() {
+        return Err("--tcp-token-file requires --tcp".into());
+    }
+    if tcp_allow_remote && (tcp_address.is_none() || tcp_token_file.is_none()) {
+        return Err("--tcp-allow-remote requires both --tcp and --tcp-token-file".into());
     }
     if check {
         return check_endpoint(&support);
@@ -101,6 +126,10 @@ fn run() -> Result<(), String> {
     if once == agent && !journey {
         return Err("choose exactly one of --once or --agent".into());
     }
+    let tcp_token = tcp_token_file
+        .as_deref()
+        .map(tcp::read_token_file)
+        .transpose()?;
     let chrome = chrome
         .filter(|path| path.exists())
         .or_else(default_chrome)
@@ -143,8 +172,12 @@ fn run() -> Result<(), String> {
     let mut endpoint =
         ReadEndpoint::start_headless(&support, grant).map_err(|error| error.to_string())?;
     if let Some(address) = tcp_address {
-        let local = tcp::start(address, support.clone())?;
-        eprintln!("crab-headless TCP bridge on {local} (loopback only; use an SSH tunnel)");
+        let local = tcp::start(address, support.clone(), tcp_token, tcp_allow_remote)?;
+        if tcp_allow_remote {
+            eprintln!("crab-headless authenticated TCP bridge on {local} (remote network boundary/TLS is the operator's responsibility)");
+        } else {
+            eprintln!("crab-headless TCP bridge on {local} (loopback only; use an SSH tunnel)");
+        }
     }
     eprintln!(
         "crab-headless ready support={} chrome={}",
@@ -160,6 +193,12 @@ fn run() -> Result<(), String> {
                 eprintln!("crab-headless: Chromium exited; restarting the service");
                 endpoint.stop_provider(&mut provider);
                 std::process::exit(70);
+            }
+            if idle_tab_secs > 0 {
+                let reclaimed = provider.reclaim_idle_tabs(Duration::from_secs(idle_tab_secs));
+                if !reclaimed.is_empty() {
+                    eprintln!("crab-headless: reclaimed {} idle tab(s)", reclaimed.len());
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(5));

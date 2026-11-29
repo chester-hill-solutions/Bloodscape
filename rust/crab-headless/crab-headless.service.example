@@ -1,0 +1,26 @@
+[Unit]
+Description=Crab headless browser agent (Docker)
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+Environment=CRAB_HEADLESS_IMAGE=ghcr.io/chester-hill-solutions/crab-headless:latest
+ExecStartPre=/usr/bin/install -d -o 10001 -g 10001 -m 0700 /srv/crab-data
+ExecStartPre=-/usr/bin/docker rm -f crab-headless
+ExecStartPre=/usr/bin/docker pull ${CRAB_HEADLESS_IMAGE}
+ExecStart=/usr/bin/docker run --rm --name crab-headless --init --user 10001:10001 --memory 4g --cpus 2 --pids-limit 512 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=512m --security-opt=no-new-privileges:true -e HOME=/tmp -v /srv/crab-data:/data ${CRAB_HEADLESS_IMAGE} --agent --support-dir /data --chrome /usr/bin/chromium --url about:blank --idle-tab-secs 1800
+ExecStop=-/usr/bin/docker stop --time 10 crab-headless
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+# For token-authenticated TCP, add a read-only bind mount for a 0600 token file
+# and append --tcp ADDRESS --tcp-token-file PATH. Non-loopback binding also
+# requires --tcp-allow-remote; it does not enable TLS.
+# Docker's image health check runs `crab-headless --check --support-dir /data`.
+# To verify the complete MCP tool set manually:
+# docker exec crab-headless crab-headless --probe --support-dir /data
+
+[Install]
+WantedBy=multi-user.target
